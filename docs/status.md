@@ -63,7 +63,9 @@ recipe is this repository's (omacom/omarchy-pkgs #3712, merged 2026-11-28).
 0.14.2 did not pass (#3915), so Omarchy still carries 0.14.1: its client
 linked the system's OpenSSL, and Omarchy builds once against the newest
 OpenSSL and ships that build to machines with an older one. The client's TLS
-is built in since (rustls), which the next release carries.
+is the system's libcurl since, named the same on every ring, which the next
+release carries; the package step now refuses a binary linked to anything
+whose name is not (`packaging/release/check-links.sh`).
 `curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash` installs a
 release ahead of Omarchy's sync. The page is published by
 `packages/web/publish.sh`, on the owner's go, as the Cloudflare Worker that

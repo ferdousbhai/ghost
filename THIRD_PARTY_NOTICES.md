@@ -89,10 +89,8 @@ The daemon and the `ghost` command (`ghostd`, `ghost`):
 
 - MIT or Apache-2.0: equivalent, hashbrown, httparse, indexmap, itoa, libc,
   serde_core, serde_json
-- The TLS of the client of a ghost on another machine, built in: rustls and
-  rustls-native-certs (Apache-2.0, ISC or MIT), rustls-webpki and untrusted
-  (ISC), ring (Apache-2.0 and ISC), and getrandom, once_cell, openssl-probe
-  and rustls-pki-types (MIT or Apache-2.0)
+- The TLS of the client of a ghost on another machine is the system's
+  libcurl (curl licence), which is not part of Ghost's package
 - MIT or Apache-2.0, the [RustCrypto](https://github.com/RustCrypto) crates
   that encrypt and sign push alerts: aead, aes, aes-gcm, base16ct,
   block-buffer, cipher, const-oid, cpufeatures, crypto-bigint, crypto-common,

@@ -10,6 +10,7 @@ mod coding_agent;
 mod config;
 mod conversation_host;
 mod conversation_log;
+mod curl;
 pub mod daemon;
 pub mod env;
 mod error;

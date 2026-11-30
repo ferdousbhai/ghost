@@ -4,15 +4,14 @@
 //! uses for the daemon and the daemon for llama-server. Tailscale Serve is
 //! the only thing that ever fronts the server, and it speaks to it the same
 //! way; the client reaches a ghost on another machine through that Serve
-//! address, over TLS (rustls, built in, and the system's trust store).
+//! address, over TLS (`curl`: the system's libcurl and its trust store).
 use crate::abort::{Abort, AbortGuard};
 use crate::error::GhostError;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -26,14 +25,24 @@ fn bad(message: &str) -> io::Error {
 /// A connection: the socket itself, or TLS over it.
 pub(crate) enum Connection {
     Plain(TcpStream),
-    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Tls(crate::curl::Stream),
 }
 
 impl Connection {
     fn socket(&self) -> &TcpStream {
         match self {
             Self::Plain(socket) => socket,
-            Self::Tls(stream) => stream.get_ref(),
+            Self::Tls(stream) => stream.socket(),
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(socket) => socket.set_read_timeout(timeout),
+            Self::Tls(stream) => {
+                stream.set_read_timeout(timeout);
+                Ok(())
+            }
         }
     }
 }
@@ -456,7 +465,7 @@ impl ClientResponse {
 
     /// Change how long a read of the body may wait; None waits for ever.
     pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        self.body.reader.get_ref().socket().set_read_timeout(timeout)
+        self.body.reader.get_ref().set_read_timeout(timeout)
     }
 }
 
@@ -472,48 +481,6 @@ impl From<SocketAddr> for Address<'_> {
     fn from(address: SocketAddr) -> Self {
         Self::Socket(address)
     }
-}
-
-/// TLS with the peer's certificate verified against the system's trust store
-/// and the name asked for. Nothing here can turn that off. It is built in
-/// (rustls) and not the system's OpenSSL, so one package runs wherever it is
-/// installed, whichever OpenSSL is there.
-fn system_tls() -> io::Result<Arc<ClientConfig>> {
-    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let mut roots = RootCertStore::empty();
-            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-            trusting(roots).map_err(|error| error.to_string())
-        })
-        .clone()
-        .map_err(|error| io::Error::other(format!("TLS is unavailable: {error}")))
-}
-
-/// The TLS of a client that trusts `roots`.
-fn trusting(roots: RootCertStore) -> Result<Arc<ClientConfig>, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    Ok(Arc::new(
-        ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth(),
-    ))
-}
-
-/// TLS over `stream` as `host`, with the handshake done, so that what is wrong with a certificate is the error
-/// here and not that of the first read.
-fn handshake(config: Arc<ClientConfig>, host: &str, mut stream: TcpStream) -> io::Result<Connection> {
-    let name = ServerName::try_from(host.to_string()).map_err(|error| io::Error::other(error.to_string()))?;
-    let mut connection = ClientConnection::new(config, name).map_err(|error| io::Error::other(error.to_string()))?;
-    while connection.is_handshaking() {
-        match connection.complete_io(&mut stream) {
-            Ok(_) => {}
-            // The socket's read timeout passed mid-handshake.
-            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake timed out"));
-            }
-            Err(error) => return Err(io::Error::other(error.to_string())),
-        }
-    }
-    Ok(Connection::Tls(Box::new(StreamOwned::new(connection, stream))))
 }
 
 /// Connect to the first of `addresses` that answers.
@@ -547,34 +514,38 @@ pub struct ClientRequest<'a> {
 
 /// Send one request and read the response head; the body is read by the caller.
 pub fn send(request: ClientRequest<'_>) -> io::Result<ClientResponse> {
-    send_over(request, &system_tls)
+    send_over(request, None)
 }
 
-/// `send`, with the TLS connector given: a test's trusts its own certificate.
-fn send_over(request: ClientRequest<'_>, tls: &dyn Fn() -> io::Result<Arc<ClientConfig>>) -> io::Result<ClientResponse> {
+/// `send`, with the certificates TLS trusts in place of the system's: a test's trusts its own.
+fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result<ClientResponse> {
+    let plain = |stream: TcpStream| -> io::Result<Connection> {
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(request.timeout)?;
+        Ok(Connection::Plain(stream))
+    };
     // The `host` header: the default port of the scheme is left out, as a browser leaves it.
-    let (stream, host) = match request.address {
-        Address::Socket(address) => (connect(&[address], request.timeout)?, address.to_string()),
-        Address::Named { host, port, tls } => {
+    let named = |host: &str, port: u16, default: u16| if port == default { host.to_string() } else { format!("{host}:{port}") };
+    let (mut stream, host) = match request.address {
+        Address::Socket(address) => (plain(connect(&[address], request.timeout)?)?, address.to_string()),
+        // The peer's certificate is verified against the trust store and the name asked for, and an abort ends
+        // the connecting too. Nothing here can turn the verifying off.
+        Address::Named { host, port, tls: true } => {
+            (Connection::Tls(crate::curl::connect(host, port, request.timeout, request.abort, authority)?), named(host, port, 443))
+        }
+        Address::Named { host, port, tls: false } => {
             let addresses: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-            let default = if tls { 443 } else { 80 };
-            (connect(&addresses, request.timeout)?, if port == default { host.to_string() } else { format!("{host}:{port}") })
+            (plain(connect(&addresses, request.timeout)?)?, named(host, port, 80))
         }
     };
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(request.timeout)?;
     let guard = match request.abort {
         Some(abort) => {
-            let handle = stream.try_clone()?;
+            let handle = stream.socket().try_clone()?;
             Some(abort.on_abort(move || {
                 let _ = handle.shutdown(Shutdown::Both);
             }))
         }
         None => None,
-    };
-    let mut stream = match request.address {
-        Address::Named { host, tls: true, .. } => handshake(tls()?, host, stream)?,
-        _ => Connection::Plain(stream),
     };
     let mut head = format!("{} {} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n", request.method, request.target);
     for (name, value) in request.headers {
@@ -792,9 +763,10 @@ mod tests {
     /// A TLS server on loopback, as Tailscale Serve is to a client, with a certificate for `localhost` made for
     /// one test and trusted nowhere else: `/events` streams one event and stays open until `release` is aborted,
     /// anything else answers JSON saying what `host` it was asked as. Returns its address and that certificate.
-    fn tls_server(release: Abort) -> (SocketAddr, rustls::pki_types::CertificateDer<'static>) {
+    fn tls_server(release: Abort) -> (SocketAddr, String) {
         let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let certificate = made.cert.der().clone();
+        let trusted = made.cert.pem();
         let key = rustls::pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_safe_default_protocol_versions()
@@ -809,7 +781,7 @@ mod tests {
             for socket in listener.incoming().flatten() {
                 let (config, release) = (config.clone(), release.clone());
                 std::thread::spawn(move || {
-                    let mut stream = StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+                    let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
                     // A client that does not trust the certificate ends the handshake, and so this read.
                     let mut head = Vec::new();
                     let mut byte = [0u8; 1];
@@ -836,7 +808,7 @@ mod tests {
                 });
             }
         });
-        (address, certificate)
+        (address, trusted)
     }
 
     // The path to a ghost on another machine, with a certificate only this test trusts: verified against the
@@ -845,11 +817,10 @@ mod tests {
     fn tls_verifies_the_certificate_and_its_name_and_carries_json_and_an_aborted_stream() {
         let release = Abort::new();
         let (address, certificate) = tls_server(release.clone());
-        let trusting = || {
-            let mut roots = RootCertStore::empty();
-            roots.add(certificate.clone()).unwrap();
-            Ok(trusting(roots).unwrap())
-        };
+        // The file of certificates the client is told to trust in place of the system's.
+        let authority = std::env::temp_dir().join(format!("ghost-tls-{}-{}.pem", std::process::id(), address.port()));
+        std::fs::write(&authority, certificate).unwrap();
+        let trusting = Some(authority.as_path());
         let named = |host| Address::Named { host, port: address.port(), tls: true };
         let request = |address, target, abort| ClientRequest {
             address,
@@ -863,20 +834,20 @@ mod tests {
 
         // The system's trust store does not know the certificate: the shipped client refuses it.
         let refused = send(request(named("localhost"), "/", None)).err().expect("an unknown certificate is refused");
-        assert!(refused.to_string().contains("invalid peer certificate"), "{refused}");
+        assert!(refused.to_string().contains("certificate"), "{refused}");
         // Trusted, but for another name: refused too.
-        let misnamed = send_over(request(named("127.0.0.1"), "/", None), &trusting).err().expect("a certificate for another name is refused");
-        assert!(misnamed.to_string().contains("certificate not valid for name"), "{misnamed}");
+        let misnamed = send_over(request(named("127.0.0.1"), "/", None), trusting).err().expect("a certificate for another name is refused");
+        assert!(misnamed.to_string().contains("no alternative certificate subject name matches"), "{misnamed}");
 
         // Trusted and named: the answer, asked for by host name and port.
-        let mut response = send_over(request(named("localhost"), "/", None), &trusting).unwrap();
+        let mut response = send_over(request(named("localhost"), "/", None), trusting).unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(serde_json::from_str::<Value>(&response.text(4096).unwrap()).unwrap(), json!({ "host": format!("localhost:{}", address.port()) }));
 
         // A stream: its event arrives while the turn goes on, the read after it waits, and an abort from another
         // thread ends that read.
         let abort = Abort::new();
-        let response = send_over(request(named("localhost"), "/events", Some(&abort)), &trusting).unwrap();
+        let response = send_over(request(named("localhost"), "/events", Some(&abort)), trusting).unwrap();
         response.set_read_timeout(None).unwrap();
         let mut events = EventReader::new(response.body);
         assert_eq!(events.next_event().unwrap().as_deref(), Some("{\"n\":1}"));
@@ -888,6 +859,7 @@ mod tests {
         assert!(events.next_event().is_err(), "an aborted stream ends the read");
         stopping.join().unwrap();
         release.abort();
+        std::fs::remove_file(&authority).unwrap();
     }
 
     #[test]

@@ -426,7 +426,7 @@ With it set, every request of both clients goes to that address and none to
 this machine: no daemon port, no token file (which is not read), and no ghost
 home. They send no token and no `Origin`, so the daemon there admits them as
 it admits any request of its owner's through Serve, with every route they
-use; it has nothing of its own for them. TLS is built in (rustls),
+use; it has nothing of its own for them. TLS is the system's libcurl,
 verifying the certificate against the system's trust store and the name asked
 for, and nothing turns that off. A `401` or `403` from there is one sentence
 (exit 4): this machine must be signed in to the same tailnet as the ghost's
