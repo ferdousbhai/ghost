@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-bar"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "ghostd",
  "gtk4",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "ghostd"
-version = "0.14.3"
+version = "0.14.4"
 dependencies = [
  "aes-gcm",
  "hkdf",
