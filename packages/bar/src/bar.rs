@@ -43,9 +43,11 @@ fn offering(found: &Result<Vec<Ghost>, Tailnet>) -> String {
     }
 }
 
-/// `ASK`, naming the machine when the ghost is on another: its commands run there, not here.
-fn asking(machine: Option<&str>) -> String {
-    machine.map_or_else(|| ASK.to_string(), |machine| format!("{ASK} on {machine}"))
+/// `ASK`, naming the machine when the ghost is on another: its commands run there, not here. And saying so when a
+/// cloud model answers it: what is typed then leaves the machine.
+fn asking(machine: Option<&str>, cloud: bool) -> String {
+    let ask = machine.map_or_else(|| ASK.to_string(), |machine| format!("{ASK} on {machine}"));
+    if cloud { format!("{ask} (cloud)") } else { ask }
 }
 /// The panel's border and padding on both sides (`.bar-panel` in style.css), which the answer's width is less by.
 const PANEL_INSET: i32 = 2 * (1 + 18);
@@ -93,6 +95,8 @@ pub struct Bar {
     live: RefCell<Option<Abort>>,
     /// The answer on screen ended while the owner could see it: putting the bar away puts it away for good.
     seen: Cell<bool>,
+    /// A cloud model answers the ghost, as it last said.
+    cloud: Cell<bool>,
 }
 
 /// The transcript (`GET /api/conversation/transcript`) as exchanges: all the ghost said, under what it answered.
@@ -216,7 +220,7 @@ impl Bar {
         panel.append(&status);
         panel.append(&options);
         // The prompt: the field, and where the machine has dictation, a microphone with the key that starts it.
-        let entry = gtk::Entry::builder().placeholder_text(asking(api::machine().as_deref())).hexpand(true).build();
+        let entry = gtk::Entry::builder().placeholder_text(asking(api::machine().as_deref(), false)).hexpand(true).build();
         let prompt = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         prompt.add_css_class("bar-entry");
         prompt.append(&entry);
@@ -254,6 +258,7 @@ impl Bar {
             dirty: Cell::new(false),
             live: RefCell::new(None),
             seen: Cell::new(false),
+            cloud: Cell::new(false),
         });
 
         let this = bar.clone();
@@ -369,7 +374,7 @@ impl Bar {
         self.say("");
         self.note("", false);
         self.options.set_visible(false);
-        self.entry.set_placeholder_text(Some(&asking(api::machine().as_deref())));
+        self.entry.set_placeholder_text(Some(&asking(api::machine().as_deref(), self.cloud.get())));
         self.shape();
     }
 
@@ -457,6 +462,9 @@ impl Bar {
         }
         let transcript = newest_page().await;
         let conversation = api::call("GET", "/api/conversation".to_string(), None).await.unwrap_or(Value::Null);
+        // Whether a cloud model answers: the prompt then says so.
+        let ghost = api::call("GET", "/api/ghost".to_string(), None).await.unwrap_or(Value::Null);
+        self.cloud.set(ghost["model"]["where"] == "cloud");
         if self.live.borrow().is_some() {
             return;
         }
@@ -486,7 +494,7 @@ impl Bar {
             self.entry.set_visible(true);
             self.entry.grab_focus();
         }
-        let ask = asking(api::machine().as_deref());
+        let ask = asking(api::machine().as_deref(), self.cloud.get());
         self.entry.set_placeholder_text(Some(if offered.is_empty() { &ask } else { ANSWER }));
         self.shape();
     }
@@ -740,7 +748,12 @@ mod tests {
 
     #[test]
     fn the_prompt_names_the_machine_only_when_the_ghost_is_on_another() {
-        assert_eq!((asking(None), asking(Some("beelink"))), ("Ask your ghost".to_string(), "Ask your ghost on beelink".to_string()));
+        assert_eq!((asking(None, false), asking(Some("beelink"), false)), ("Ask your ghost".to_string(), "Ask your ghost on beelink".to_string()));
+        // A cloud model is said too: what is typed then leaves the machine.
+        assert_eq!(
+            (asking(None, true), asking(Some("beelink"), true)),
+            ("Ask your ghost (cloud)".to_string(), "Ask your ghost on beelink (cloud)".to_string())
+        );
     }
 
     #[test]

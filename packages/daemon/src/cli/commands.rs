@@ -143,7 +143,7 @@ pub fn character_command(ctx: &mut Context) -> Result<i32, CliError> {
 /// about that machine says so.
 pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
     let about = ctx.request("GET", "/api/ghost", None)?;
-    let (ghost, topics) = (about.get("name").cloned(), about.get("topics").cloned());
+    let (ghost, topics, model) = (about.get("name").cloned(), about.get("topics").cloned(), about.get("model").cloned());
     let remote = ctx.request("GET", "/api/remote", None)?;
     let daemon = ctx.request("GET", "/api/status", None)?;
     let conversation = ctx.request("GET", "/api/conversation", None)?;
@@ -158,6 +158,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ("machine", machine.as_ref().map(|machine| json!(machine))),
         ("tokenFile", token_file.as_ref().map(|file| json!(file))),
         ("ghost", ghost.clone()),
+        ("model", model.clone()),
         ("topics", topics.clone()),
         ("version", Some(json!(version))),
         ("daemonVersion", daemon.get("version").cloned()),
@@ -184,6 +185,8 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         };
         lines.extend([
             format!("ghost          {}", ghost.as_ref().map_or_else(|| "—".to_string(), text)),
+            // What answers its turns, and whether they leave the machine for it.
+            format!("model          {}", model.as_ref().map_or_else(|| "—".to_string(), |model| answers(model, machine.as_deref()))),
             // The ghost's topic documents: plain files, the owner's to read, edit and delete.
             format!("topics         {}{there}", topics.unwrap_or_else(|| "—".to_string())),
             format!("version        {version}{}", if machine.is_some() { " (this machine)" } else { "" }),
@@ -314,6 +317,54 @@ pub fn use_command(ctx: &mut Context) -> Result<i32, CliError> {
     let ghost =
         picked.ok_or_else(|| CliError::usage(format!("\"{typed}\" is not a number from 1 to {}; nothing was changed.", found.ghosts.len())))?;
     using(ctx, ghost.address.as_ref())
+}
+
+// ── What answers ────────────────────────────────────────────────────────
+
+/// What the owner is told, once, before a cloud model is chosen.
+pub const CLOUD_COST: &str = "A cloud model answers on its provider's machines. Each turn sends them the ghost's whole prompt (its character, and what it is told of you), the conversation, and everything its commands print: mail, notes, files. It is the model pi is set to, under your sign-in for it.";
+
+/// What answers the ghost's turns, in one sentence, from `model` as `GET /api/ghost` gives it.
+pub fn answers(model: &Value, machine: Option<&str>) -> String {
+    let place = machine.unwrap_or("this machine");
+    match (model["where"].as_str(), model["name"].as_str()) {
+        (Some("cloud"), name) => format!("{} answers, a cloud model: every turn leaves {place}.", name.unwrap_or("The model pi is set to")),
+        // A daemon from before models were named says only that it has one.
+        _ if *model == Value::Bool(false) => {
+            format!("No model answers on {place}: set `local.model` in ~/.config/ghost/config.json, or run `ghost model cloud`.")
+        }
+        (_, name) => format!("{} answers, on {place}.", name.unwrap_or("A model")),
+    }
+}
+
+/// `ghost model [local|cloud]`: say what answers the ghost's turns, or choose
+/// between a model on its machine and a cloud one. A cloud model is chosen
+/// only by the owner's own yes at a terminal, after what it costs is said.
+pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
+    let chosen = ctx.parsed.positionals.first().cloned();
+    let body = match chosen.as_deref() {
+        None => json!({ "model": ctx.request("GET", "/api/ghost", None)?.get("model").cloned().unwrap_or(Value::Bool(false)) }),
+        Some("local") => ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "local" })))?,
+        Some("cloud") => {
+            if !(ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty) {
+                return Err(CliError::usage("A cloud model is chosen by its owner at a terminal: run `ghost model cloud` in one."));
+            }
+            ctx.out(&format!("{CLOUD_COST}\nType yes to choose it (anything else changes nothing): "));
+            if typed_line(&mut ctx.runtime.stdin.reader) != "yes" {
+                ctx.out("Nothing was changed.\n");
+                return Ok(EXIT_SUCCESS);
+            }
+            ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "cloud" })))?
+        }
+        Some(other) => return Err(CliError::usage(format!("ghost model does not know \"{other}\"; use local or cloud."))),
+    };
+    let machine = ctx.client()?.machine().map(str::to_string);
+    let sentence = format!("{}\n", answers(&body["model"], machine.as_deref()));
+    ctx.emit(&body, || match chosen {
+        Some(_) => Rendered::Secondary(sentence),
+        None => Rendered::Both { human: sentence, quiet: format!("{}\n", body["model"]["where"].as_str().unwrap_or("none")) },
+    });
+    Ok(EXIT_SUCCESS)
 }
 
 // ── Hooks ───────────────────────────────────────────────────────────────

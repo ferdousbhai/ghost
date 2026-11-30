@@ -171,6 +171,10 @@ stopped profile's `Default/Preferences`
 
 ## Not yet verified
 
+- The composer saying "Message (cloud model)" for a machine whose ghost a
+  cloud model answers (`model.where` in `GET /api/ghost`): written, and not
+  yet looked at in a browser.
+
 - The one-chat page on the live site, through a real Tailscale Serve, and on
   a real phone.
 - iPhone Safari: it has no Local Network Access prompt, and its behaviour with

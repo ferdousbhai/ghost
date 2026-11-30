@@ -14,7 +14,9 @@ pub(crate) fn pi() -> Option<String> {
 }
 
 fn answerer(server: &FakeServer, home: &Home, pi: &str) -> PiAnswerer {
-    PiAnswerer { model: Some(server.model.clone()), pi: pi.to_string(), scratch: home.scratch.0.join("pi"), env: home.input("").env }
+    let mut answerer = PiAnswerer::new(pi, home.scratch.0.join("pi"), home.input("").env);
+    answerer.model = Some(server.model.clone());
+    answerer
 }
 
 fn turn(answerer: &PiAnswerer, input: &PassInput) -> (Result<(), String>, Vec<PassEvent>) {
@@ -278,4 +280,91 @@ fn reports_how_much_of_the_context_a_round_took_as_the_server_counted_it() {
     let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("When?"));
     assert_eq!(result, Ok(()));
     assert!(events.iter().any(|event| matches!(event, PassEvent::Context { tokens: 1234, characters } if *characters > 5)), "{events:?}");
+}
+
+// ── What answers ────────────────────────────────────────────────────────
+
+/// A stand-in for pi that keeps the arguments and the wiring it was started with, says which model it answers on,
+/// and answers "From afar.": what ghostd asks of pi, with no model anywhere to ask.
+fn stand_in_pi(home: &Home) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let (path, dir) = (home.scratch.0.join("stand-in-pi"), home.scratch.0.display().to_string());
+    let events = [
+        json!({ "type": "message_start", "message": { "role": "assistant" } }),
+        json!({ "type": "message_update", "assistantMessageEvent": { "type": "text_delta", "delta": "From afar." } }),
+        json!({ "type": "message_end", "message": { "role": "assistant", "stopReason": "stop", "usage": { "totalTokens": 0 } } }),
+    ];
+    let said: Vec<String> = events.iter().map(|event| format!("printf '%s\\n' '{event}'")).collect();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dir}/argv'\nenv | grep '^GHOST_PI_' | sort > '{dir}/wiring'\necho run >> '{dir}/runs'\n\
+         printf '%s' '{{\"name\":\"Cloud Nine\",\"context\":200000}}' > \"$GHOST_PI_SEEN\"\n[ -n \"$GHOST_PI_PROBE\" ] && exit 0\ncat > /dev/null\n{}\n",
+        said.join("\n")
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+fn kept(home: &Home, name: &str) -> String {
+    std::fs::read_to_string(home.scratch.0.join(name)).unwrap_or_default()
+}
+
+#[test]
+fn with_no_model_here_nothing_answers_until_the_owner_chooses_a_cloud_model_and_then_pi_answers_on_its_own() {
+    let home = Home::new();
+    let answerer = PiAnswerer::new(&stand_in_pi(&home), home.scratch.0.join("pi"), home.input("").env);
+    // A cloud model is never fallen back to: pi is not even started.
+    assert_eq!(answerer.answering(), None);
+    assert_eq!(turn(&answerer, &home.input("hi")), (Err(NO_MODEL.to_string()), vec![]));
+    assert_eq!(answerer.complete("hi", &Abort::new()), Err(NO_MODEL.to_string()));
+    assert_eq!(kept(&home, "runs"), "");
+
+    answerer.choose_cloud(true);
+    // What answers is named by pi, asked once and with no request made.
+    let cloud = Some(Answering { cloud: true, name: Some("Cloud Nine".into()), context: Some(200_000) });
+    assert_eq!((answerer.answering(), answerer.answering()), (cloud.clone(), cloud));
+    assert_eq!(kept(&home, "runs"), "run\n");
+    let (result, events) = turn(&answerer, &home.input("hi"));
+    assert_eq!((result, text(&events).as_str()), (Ok(()), "From afar."));
+    // pi is pointed at no model of ghostd's and keeps the owner's sign-in and settings for its own; everything else of pi's stays off.
+    let (argv, wiring) = (kept(&home, "argv"), kept(&home, "wiring"));
+    assert!(!argv.contains("--provider") && !argv.contains("--agent-dir") && !argv.contains("--thinking"), "{argv}");
+    for flag in BARE {
+        assert!(argv.lines().any(|line| line == flag), "{flag} in {argv}");
+    }
+    assert!(!wiring.contains("GHOST_PI_ENDPOINT") && !wiring.contains("GHOST_PI_KEY"), "{wiring}");
+    assert!(wiring.contains("GHOST_PI_PROMPT=") && wiring.contains("GHOST_PI_TOOLS="), "{wiring}");
+
+    // Back to a model on this machine: there is none, so nothing answers again.
+    answerer.choose_cloud(false);
+    assert_eq!(answerer.answering(), None);
+    assert_eq!(turn(&answerer, &home.input("hi")).0, Err(NO_MODEL.to_string()));
+}
+
+#[test]
+fn a_model_omarchys_engine_has_set_up_answers_before_ghostds_own_and_is_held_for_the_pass() {
+    use crate::omarchy_engine::tests::{Scratch as EngineHome, model};
+    let home = Home::new();
+    let server = FakeServer::start(vec![]);
+    let engine_home = EngineHome::new(Some(json!({ "models": { "inkling": model("inkling", "inactive", 11436) }, "last": "inkling" })));
+    let mut answerer = PiAnswerer::new(&stand_in_pi(&home), home.scratch.0.join("pi"), home.input("").env);
+    answerer.model = Some(server.model.clone());
+    answerer.engine = Some(engine_home.engine(0));
+    assert_eq!(answerer.answering(), Some(Answering { cloud: false, name: Some("INKLING".into()), context: Some(65536) }));
+    let (result, events) = turn(&answerer, &home.input("hi"));
+    assert_eq!((result, text(&events).as_str()), (Ok(()), "From afar."));
+    // Said before the wait for a model that had to start.
+    assert_eq!(events[0], PassEvent::Thinking { block: "load".into(), delta: "Loading the local model…".into() });
+    let (argv, wiring) = (kept(&home, "argv"), kept(&home, "wiring"));
+    for expected in ["GHOST_PI_ENDPOINT=http://127.0.0.1:11436/v1", "GHOST_PI_KEY=engine-key", "GHOST_PI_MODEL=inkling", "GHOST_PI_CONTEXT=65536"] {
+        assert!(wiring.lines().any(|line| line == expected), "{expected} in {wiring}");
+    }
+    assert!(argv.contains("--provider\nghost\n--model\ninkling\n--agent-dir\n") && !argv.contains("--thinking"), "{argv}");
+    // Started, held while pi ran, and let go; ghostd's own server was never asked.
+    assert_eq!(engine_home.calls(), "start inkling\nhold inkling\nreleased\n");
+    assert!(server.requests().is_empty());
+
+    // With nothing set up in the engine, ghostd's own model is what answers.
+    answerer.engine = Some(EngineHome::new(None).engine(0));
+    assert_eq!(answerer.answering(), Some(Answering { cloud: false, name: Some("gemma-test".into()), context: Some(1024) }));
 }

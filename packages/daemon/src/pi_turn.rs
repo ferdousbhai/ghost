@@ -1,17 +1,21 @@
 //! One turn answered through pi, the agent harness Omarchy installs
-//! (CONTRACTS.md "Local model"): one `pi` process a pass, given the ghost's
+//! (CONTRACTS.md "What answers"): one `pi` process a pass, given the ghost's
 //! whole prompt, its two tools and the conversation so far, and nothing of
-//! pi's own (`pi_extension.ts`). It answers on the model ghostd runs, or with
-//! none, on the model pi is set to. Ghost keeps the conversation; pi is handed
-//! it anew each pass and keeps nothing.
+//! pi's own (`pi_extension.ts`). It answers on a model on this machine, one
+//! Omarchy's engine has set up or else the one ghostd runs; or, where the
+//! owner chose a cloud model, on the model pi is set to. Ghost keeps the
+//! conversation; pi is handed it anew each pass and keeps nothing.
 use crate::abort::Abort;
-use crate::local_model::{Endpoint, LocalModel};
+use crate::local_model::LocalModel;
+use crate::omarchy_engine::Engine;
 use crate::process::{ProcessOptions, run_process};
-use crate::turn::{Answerer, PassEvent, PassInput, characters, local_tools, tail_chars};
+use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, characters, local_tools, tail_chars};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const EXTENSION: &str = include_str!("pi_extension.ts");
 /// The latest output a running command shows: more than any card displays.
@@ -25,18 +29,38 @@ const BARE: [&str; 8] =
 /// pi's settings where the local model answers, in place of the owner's own for pi, which it then needs none of: a
 /// long conversation is read for minutes before the first token, and pi gives a request five; and a request this
 /// machine's own server failed is not asked again, as one a provider far away dropped is.
+/// Where a pass's extension says which model pi answers on.
+const SEEN: &str = "model.json";
 const LOCAL_SETTINGS: &str = r#"{"httpIdleTimeoutMs":"disabled","retry":{"enabled":false}}"#;
 
 /// pi, as what answers turns.
 pub struct PiAnswerer {
-    /// The model ghostd runs, which pi is pointed at; None, pi answers on the model it is set to.
+    /// The owner chose a cloud model: pi answers on the model it is set to, and what a turn holds leaves the machine.
+    pub cloud: AtomicBool,
+    /// Omarchy's engine: a text model set up with it answers before ghostd's own.
+    pub engine: Option<Engine>,
+    /// The model ghostd runs.
     pub model: Option<LocalModel>,
     /// The pi executable.
-    pub pi: String,
+    pi: String,
     /// Where each pass keeps its files while it runs; they hold the prompt and the conversation.
-    pub scratch: PathBuf,
+    scratch: PathBuf,
     /// What a completion runs with; a turn brings its own.
-    pub env: crate::env::Env,
+    env: crate::env::Env,
+    /// The cloud model pi last said it answers on, its name and context: None until pi is asked, and after the
+    /// choice changes; `Some(None)` when pi named none.
+    seen: Mutex<Option<Option<(String, u64)>>>,
+}
+
+/// A model on this machine, as pi is pointed at it.
+struct Served {
+    /// Its OpenAI-compatible endpoint, `/v1` included.
+    url: String,
+    key: String,
+    name: String,
+    context: u64,
+    /// How deeply it reasons, where Ghost's own config says; else as pi has it.
+    effort: Option<String>,
 }
 
 /// A pass's files, gone with it.
@@ -255,8 +279,12 @@ impl PiAnswerer {
         Ok(files)
     }
 
+    pub fn new(pi: &str, scratch: PathBuf, env: crate::env::Env) -> Self {
+        Self { cloud: AtomicBool::new(false), engine: None, model: None, pi: pi.to_string(), scratch, env, seen: Mutex::new(None) }
+    }
+
     /// Run pi once on `prompt`, in `cwd`, until it ends or `abort` ends it; `on_output` gets what it prints.
-    /// `endpoint` is where the model ghostd runs answers; None, pi answers on the model it is set to.
+    /// `served` is the model on this machine that answers; None, pi answers on the model it is set to.
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -265,7 +293,7 @@ impl PiAnswerer {
         prompt: &str,
         cwd: &Path,
         env: &crate::env::Env,
-        endpoint: Option<&Endpoint>,
+        served: Option<&Served>,
         abort: &Abort,
         on_output: impl FnMut(&str),
     ) -> Result<(), String> {
@@ -280,14 +308,16 @@ impl PiAnswerer {
         let mut env = env.clone();
         env.insert("GHOST_PI_PROMPT".to_string(), file("prompt"));
         env.insert("GHOST_PI_TOOLS".to_string(), file("tools.json"));
-        let (name, effort);
-        if let (Some(model), Some(endpoint)) = (&self.model, endpoint) {
-            (name, effort) = (model.name(), model.config().reasoning_effort.clone());
-            env.insert("GHOST_PI_ENDPOINT".to_string(), format!("http://{}/v1", endpoint.address));
-            env.insert("GHOST_PI_KEY".to_string(), endpoint.key.clone());
-            env.insert("GHOST_PI_MODEL".to_string(), name.clone());
-            env.insert("GHOST_PI_CONTEXT".to_string(), model.context_size().to_string());
-            argv.extend(["--provider", "ghost", "--model", &name, "--thinking", &effort, "--agent-dir", &agent]);
+        env.insert("GHOST_PI_SEEN".to_string(), file(SEEN));
+        if let Some(served) = served {
+            env.insert("GHOST_PI_ENDPOINT".to_string(), served.url.clone());
+            env.insert("GHOST_PI_KEY".to_string(), served.key.clone());
+            env.insert("GHOST_PI_MODEL".to_string(), served.name.clone());
+            env.insert("GHOST_PI_CONTEXT".to_string(), served.context.to_string());
+            argv.extend(["--provider", "ghost", "--model", &served.name, "--agent-dir", &agent]);
+            if let Some(effort) = &served.effort {
+                argv.extend(["--thinking", effort]);
+            }
         }
         // The prompt goes in by stdin: an argument has a length it cannot pass.
         let exit = run_process(
@@ -304,13 +334,57 @@ impl PiAnswerer {
         Ok(())
     }
 
-    /// The model ghostd runs, held for as long as `answer` takes; `on_loading` is told when it has to load first.
-    fn with_model<T>(&self, on_loading: Option<&dyn Fn()>, answer: impl FnOnce(Option<&Endpoint>) -> Result<T, String>) -> Result<T, String> {
-        let Some(model) = &self.model else { return answer(None) };
+    /// What answers, held for as long as `answer` takes: None where the owner chose a cloud model; else the model
+    /// Omarchy's engine has set up; else the one ghostd runs. `on_loading` is told when a model has to load first.
+    /// A cloud model is never fallen back to: with no model here and none chosen, nothing answers.
+    fn with_model<T>(
+        &self,
+        on_loading: Option<&dyn Fn()>,
+        abort: &Abort,
+        answer: impl FnOnce(Option<&Served>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.cloud.load(Ordering::SeqCst) {
+            return answer(None);
+        }
+        if let Some((engine, model)) = self.engine.as_ref().and_then(|engine| Some((engine, engine.model()?))) {
+            let (key, _held) = engine.acquire(&model, on_loading, abort)?;
+            return answer(Some(&Served { url: model.endpoint, key, name: model.recipe, context: model.context, effort: None }));
+        }
+        let Some(model) = &self.model else { return Err(NO_MODEL.to_string()) };
         let endpoint = model.acquire(on_loading)?;
-        let answered = answer(Some(&endpoint));
+        let served = Served {
+            url: format!("http://{}/v1", endpoint.address),
+            key: endpoint.key,
+            name: model.name(),
+            context: model.context_size(),
+            effort: Some(model.config().reasoning_effort.clone()),
+        };
+        let answered = answer(Some(&served));
         model.release();
         answered
+    }
+
+    /// The model pi said it answers on, in the file a pass's extension leaves.
+    fn said(files: &Files) -> Option<(String, u64)> {
+        let seen: Value = serde_json::from_str(&std::fs::read_to_string(files.0.join(SEEN)).ok()?).ok()?;
+        Some((seen["name"].as_str().filter(|name| !name.is_empty())?.to_string(), seen["context"].as_u64()?))
+    }
+
+    /// The cloud model pi is set to, asked of pi once (it starts, says, and ends, with no request made) and
+    /// kept until a pass says otherwise or the owner's choice changes.
+    fn cloud_model(&self) -> Option<(String, u64)> {
+        let mut seen = self.seen.lock().unwrap();
+        if seen.is_none() {
+            let files = self.files("", &local_tools(), &[], &self.scratch).ok()?;
+            let mut env = self.env.clone();
+            env.insert("GHOST_PI_PROBE".to_string(), "1".to_string());
+            let asked = self.run(&files, false, "", &files.0, &env, None, &Abort::new(), |_| {});
+            // A pi that could not start is asked again next time.
+            if asked.is_ok() || Self::said(&files).is_some() {
+                *seen = Some(Self::said(&files));
+            }
+        }
+        seen.clone().flatten()
     }
 }
 
@@ -331,8 +405,16 @@ impl Answerer for PiAnswerer {
         // Said before the wait, so the owner sees why nothing is happening yet.
         let events = std::cell::RefCell::new(on_event);
         let loading = || (events.borrow_mut())(PassEvent::Thinking { block: "load".to_string(), delta: "Loading the local model…".to_string() });
-        let ran = self.with_model(Some(&loading), |endpoint| {
-            self.run(&files, true, &input.prompt, &input.cwd, &input.env, endpoint, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()))
+        let ran = self.with_model(Some(&loading), &stop, |served| {
+            let ran = self
+                .run(&files, true, &input.prompt, &input.cwd, &input.env, served, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()));
+            // The owner may have set pi to another model since it was last asked.
+            if served.is_none()
+                && let Some(said) = Self::said(&files)
+            {
+                *self.seen.lock().unwrap() = Some(Some(said));
+            }
+            ran
         });
         if reading.asked {
             return Ok(());
@@ -344,8 +426,24 @@ impl Answerer for PiAnswerer {
     fn complete(&self, prompt: &str, abort: &Abort) -> Result<String, String> {
         let files = self.files("", &local_tools(), &[], &self.scratch)?;
         let mut answer = String::new();
-        self.with_model(None, |endpoint| self.run(&files, false, prompt, &files.0, &self.env, endpoint, abort, |chunk| answer.push_str(chunk)))?;
+        self.with_model(None, abort, |served| self.run(&files, false, prompt, &files.0, &self.env, served, abort, |chunk| answer.push_str(chunk)))?;
         Ok(answer.trim().to_string())
+    }
+
+    fn answering(&self) -> Option<Answering> {
+        if self.cloud.load(Ordering::SeqCst) {
+            let (name, context) = self.cloud_model().unzip();
+            return Some(Answering { cloud: true, name, context });
+        }
+        if let Some(model) = self.engine.as_ref().and_then(Engine::model) {
+            return Some(Answering { cloud: false, name: Some(model.name), context: Some(model.context) });
+        }
+        self.model.as_ref().map(|model| Answering { cloud: false, name: Some(model.name()), context: Some(model.context_size()) })
+    }
+
+    fn choose_cloud(&self, cloud: bool) {
+        self.cloud.store(cloud, Ordering::SeqCst);
+        *self.seen.lock().unwrap() = None;
     }
 }
 

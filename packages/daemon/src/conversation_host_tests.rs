@@ -444,13 +444,14 @@ fn the_system_prompt_names_the_coding_agent_the_owner_chose() {
 }
 
 #[test]
-fn a_turn_fails_plainly_when_no_local_model_is_configured() {
+fn a_turn_fails_plainly_when_nothing_can_answer_it() {
     let home = Scratch::new();
     let host = ConversationHost::new(home.options(None));
     let events = turn(&host, "hi");
     let last = events.last().unwrap();
     assert_eq!(last["type"], "error");
-    assert!(last["errorMessage"].as_str().unwrap().contains("local.model"), "{last}");
+    assert_eq!(last["errorMessage"], crate::turn::NO_MODEL);
+    assert!(crate::turn::NO_MODEL.contains("`local.model`") && crate::turn::NO_MODEL.contains("`ghost model cloud`"));
     let refusal = host.complete("Review this.", &Abort::new()).unwrap_err();
     assert_eq!((refusal.code.as_str(), refusal.status), ("no_local_model", 409));
 }
@@ -1545,7 +1546,8 @@ fn complete_runs_on_the_daemons_own_local_model_with_no_persona_or_tools() {
     };
     let endpoint = crate::local_model::Endpoint { address: server.address, key: "k".to_string() };
     let model = LocalModel::with_endpoint(config, Logger::silent(), home.env(), endpoint);
-    let answerer = crate::pi_turn::PiAnswerer { model: Some(model.clone()), pi, scratch: home.root.join("pi"), env: home.env() };
+    let mut answerer = crate::pi_turn::PiAnswerer::new(&pi, home.root.join("pi"), home.env());
+    answerer.model = Some(model.clone());
     let host = ConversationHost::new(ConversationHostOptions { local_model: Some(model), answerer: Some(Arc::new(answerer)), ..home.options(None) });
 
     let answer = host.complete("Review this.", &Abort::new());

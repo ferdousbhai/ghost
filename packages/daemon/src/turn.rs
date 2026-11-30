@@ -61,12 +61,33 @@ pub struct PassInput {
 /// The question and the answers offered; an error is said to the model.
 pub type Ask = std::sync::Arc<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
 
+/// What a turn would be answered by, for a client to name and the conversation to be bound by.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Answering {
+    /// A cloud model: what a turn holds leaves the machine.
+    pub cloud: bool,
+    /// What the model is called, where that is known.
+    pub name: Option<String>,
+    /// Its context in tokens, where that is known.
+    pub context: Option<u64>,
+}
+
+/// What a turn ends in where nothing can answer it.
+pub const NO_MODEL: &str =
+    "No model answers on this machine: set `local.model` in ~/.config/ghost/config.json, or choose a cloud model with `ghost model cloud`.";
+
 /// What answers a ghost's turns and its hooks' completions.
 pub trait Answerer: Send + Sync {
     /// One pass; an error is the message the turn reports.
     fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String>;
     /// One completion with no persona, conversation, or tools.
     fn complete(&self, prompt: &str, abort: &Abort) -> Result<String, String>;
+    /// What a turn would be answered by now; None, nothing here can answer one.
+    fn answering(&self) -> Option<Answering> {
+        Some(Answering::default())
+    }
+    /// The owner's choice between a model on this machine and a cloud one.
+    fn choose_cloud(&self, _cloud: bool) {}
 }
 
 /// The two tools, as the chat API is told of them. Every description is sent

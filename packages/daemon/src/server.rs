@@ -82,6 +82,11 @@ enum Reply {
     Stream(Box<dyn FnOnce(Responder) + Send>),
 }
 
+/// What answers the ghost's turns, as `GET /api/ghost` says it: `false` with nothing to answer one.
+fn answering(host: &ConversationHost) -> Value {
+    host.answering().map_or(json!(false), |answering| json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name }))
+}
+
 fn ok(body: Value) -> Result<Reply> {
     Ok(Reply::Json(200, body))
 }
@@ -94,6 +99,7 @@ enum Route {
     HooksConfig,
     Status,
     Ghost,
+    ModelPut,
     CharacterGet,
     CharacterPut,
     Complete,
@@ -124,6 +130,7 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("DELETE", "api/push/subscription", Route::PushDelete),
     ("POST", "api/push/test", Route::PushTest),
     ("GET", "api/ghost", Route::Ghost),
+    ("PUT", "api/ghost/model", Route::ModelPut),
     ("GET", "api/character", Route::CharacterGet),
     ("PUT", "api/character", Route::CharacterPut),
     ("POST", "api/complete", Route::Complete),
@@ -392,9 +399,20 @@ impl Shared {
                 let topics = options.ghost.topics_dir();
                 ok(json!({
                     "name": options.ghost.name(),
-                    "model": options.host.has_model(),
+                    "model": answering(&options.host),
                     "topics": { "path": topics.to_string_lossy(), "count": crate::topics::count(&topics) },
                 }))
+            }
+            Route::ModelPut => {
+                let cloud = match context.body()?.get("model").and_then(Value::as_str) {
+                    Some("cloud") => true,
+                    Some("local") => false,
+                    _ => return Err(GhostError::invalid("model must be \"local\" or \"cloud\".")),
+                };
+                // Saved first: a choice that could not be kept is not made.
+                crate::config::save_cloud(&options.env, &options.home, cloud).map_err(|error| GhostError::new("config_unwritable", error, 500))?;
+                options.host.choose_cloud(cloud);
+                ok(json!({ "model": answering(&options.host) }))
             }
             Route::CharacterGet => {
                 let character = options.ghost.read_character(false)?;

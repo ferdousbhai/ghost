@@ -1,7 +1,7 @@
 // What makes pi answer as the ghost (`pi_turn.rs`): the ghost's prompt and
 // none of pi's, the ghost's two tools and none of pi's, and no compaction.
 import { createBashTool } from "@earendil-works/pi-coding-agent";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 
 export default function (pi: any) {
   // Read once and then gone: what the ghost runs in its shell inherits pi's environment.
@@ -14,6 +14,8 @@ export default function (pi: any) {
   const key = take("GHOST_PI_KEY");
   const model = take("GHOST_PI_MODEL");
   const context = Number(take("GHOST_PI_CONTEXT"));
+  const seen = take("GHOST_PI_SEEN");
+  const probe = take("GHOST_PI_PROBE");
   const prompt = readFileSync(take("GHOST_PI_PROMPT")!, "utf8");
   const tools = JSON.parse(readFileSync(take("GHOST_PI_TOOLS")!, "utf8"));
 
@@ -51,6 +53,12 @@ export default function (pi: any) {
       ),
     }));
   }
+  // Which model answers, for ghostd to name and to bound the conversation by; asked only that, pi ends here.
+  pi.on("session_start", (_event: any, ctx: any) => {
+    const model = ctx.model;
+    if (seen && model) writeFileSync(seen, JSON.stringify({ name: model.name || model.id, context: model.contextWindow }));
+    if (probe) process.exit(0);
+  });
   pi.on("before_agent_start", (event: any) => {
     event.systemPromptOptions.forceSystemPrompt = prompt;
   });

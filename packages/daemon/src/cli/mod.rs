@@ -266,6 +266,16 @@ fn commands() -> Vec<Command> {
             commands::use_command,
         ),
         command(
+            "model",
+            "model [local|cloud] [--json] [-q]",
+            "Say what answers the ghost's turns, or choose between a model on its machine and a cloud one.",
+            "ghost model cloud",
+            (0, 1),
+            none,
+            none,
+            commands::model_command,
+        ),
+        command(
             "help",
             &format!("help [command|exit-codes|{}]", HELP_TOPICS.join("|")),
             "Show command help, the exit-code table, or one recipe the ghost's prompt points at.",

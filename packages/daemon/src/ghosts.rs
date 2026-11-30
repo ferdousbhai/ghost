@@ -160,7 +160,7 @@ pub fn use_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Resu
             }
             Probe::NoModel => {
                 return Err(Refusal::Failed(format!(
-                    "The ghost on {machine} has no model to answer with, so nothing was saved: set `local.model` in ~/.config/ghost/config.json there."
+                    "The ghost on {machine} has no model to answer with, so nothing was saved: set `local.model` in ~/.config/ghost/config.json there, or run `ghost model cloud` there."
                 )));
             }
         }
@@ -249,11 +249,12 @@ pub fn find(env: &Env, home: &Path, run: &TailscaleRunner) -> Result<Found, NotF
 }
 
 /// Whether this machine has nothing of its own to ask: no address of another's
-/// ghost is set and no local model is configured, so nothing here could answer
-/// a turn, whether or not its daemon runs. False while the config cannot be
+/// ghost is set, no local model is configured or set up with Omarchy's engine,
+/// and no cloud model is chosen, so nothing here could answer a turn, whether or not its daemon runs. False while the config cannot be
 /// read, which is its own error.
 pub fn wanting(env: &Env, home: &Path) -> bool {
-    load_config(&Overrides::default(), env, home).is_ok_and(|config| config.ghost.is_none() && config.local.is_none())
+    load_config(&Overrides::default(), env, home).is_ok_and(|config| config.ghost.is_none() && config.local.is_none() && !config.cloud)
+        && crate::omarchy_engine::Engine::new(home, env.clone()).model().is_none()
 }
 
 /// The ghosts on the owner's other machines, which the bar offers a machine

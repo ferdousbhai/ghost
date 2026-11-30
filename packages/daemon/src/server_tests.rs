@@ -375,7 +375,8 @@ fn names_the_machines_one_ghost() {
     // With whether it has a model to answer on, where its topic documents are, the owner's to read, edit and
     // delete, and how many there are.
     let topics = daemon.ghost_dir.join("topics");
-    assert_eq!(response.json(), json!({ "name": "casper", "model": true, "topics": { "path": topics.to_string_lossy(), "count": 0 } }));
+    let model = json!({ "where": "local", "name": null });
+    assert_eq!(response.json(), json!({ "name": "casper", "model": model, "topics": { "path": topics.to_string_lossy(), "count": 0 } }));
     std::fs::create_dir_all(&topics).unwrap();
     std::fs::write(topics.join("boat-trip.md"), "The Heron leaves at nine.\n").unwrap();
     assert_eq!(daemon.get("/api/ghost").json()["topics"]["count"], 1);
@@ -383,6 +384,37 @@ fn names_the_machines_one_ghost() {
     assert_eq!(response.header("cache-control"), Some("no-store"));
     assert_eq!(response.header("connection"), Some("close"));
     assert_eq!(response.header("content-length"), Some(response.body.len().to_string().as_str()));
+}
+
+// What answers is the owner's to choose: saved in the config before it takes effect, and undone the same way.
+#[test]
+fn the_owner_chooses_a_cloud_model_or_one_on_the_machine_and_the_choice_is_saved() {
+    let daemon = Daemon::start();
+    let route = "/api/ghost/model";
+    let config = daemon.root.join(".config/ghost/config.json");
+    let saved = || std::fs::read_to_string(&config).ok().map(|text| serde_json::from_str::<Value>(&text).unwrap());
+    assert_eq!(saved(), None);
+
+    let cloud = json!({ "where": "cloud", "name": "Cloud Nine" });
+    let chosen = daemon.put(route, &json!({ "model": "cloud" }));
+    assert_eq!((chosen.status, chosen.json()), (200, json!({ "model": cloud })));
+    assert_eq!(saved(), Some(json!({ "model": "cloud" })));
+    assert_eq!(daemon.get("/api/ghost").json()["model"], cloud);
+
+    // Back to a model on the machine: the key goes, and every other key of the file stays.
+    std::fs::write(&config, json!({ "port": 7000, "model": "cloud" }).to_string()).unwrap();
+    let back = daemon.put(route, &json!({ "model": "local" }));
+    assert_eq!((back.status, back.json()), (200, json!({ "model": { "where": "local", "name": null } })));
+    assert_eq!(saved(), Some(json!({ "port": 7000 })));
+
+    // Anything else is no choice, and a config that cannot be kept changes nothing.
+    for refused in [json!({ "model": "fast" }), json!({ "model": true }), json!({})] {
+        assert_eq!(daemon.put(route, &refused).status, 400, "{refused}");
+    }
+    std::fs::write(&config, "not json").unwrap();
+    let unkept = daemon.put(route, &json!({ "model": "cloud" }));
+    assert_eq!((unkept.status, unkept.json()["error"]["code"].clone()), (500, json!("config_unwritable")));
+    assert_eq!(daemon.get("/api/ghost").json()["model"]["where"], "local");
 }
 
 #[test]
@@ -901,6 +933,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/push/test", &["POST"]),
     ("/api/ghost", &["GET"]),
     ("/api/character", &["GET", "PUT"]),
+    ("/api/ghost/model", &["PUT"]),
     ("/api/complete", &["POST"]),
     ("/api/messages", &["POST"]),
     ("/api/events", &["GET"]),

@@ -224,7 +224,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     assert_eq!(
         use_it(&empty),
         Err(Refusal::Failed(
-            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set `local.model` in ~/.config/ghost/config.json there."
+            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set `local.model` in ~/.config/ghost/config.json there, or run `ghost model cloud` there."
                 .to_string()
         ))
     );
@@ -258,7 +258,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     let Err(Refusal::Failed(refused)) = use_it(&there) else { panic!("the config is not rewritten") };
     assert!(
         refused.starts_with("Nothing was saved: ")
-            && refused.ends_with("unknown \"prot\"; the keys are \"port\", \"home\", \"remote\", \"local\", \"ghost\"."),
+            && refused.ends_with("unknown \"prot\"; the keys are \"port\", \"home\", \"remote\", \"local\", \"model\", \"ghost\"."),
         "{refused}"
     );
     assert_eq!(scratch.config(), before);
@@ -357,6 +357,17 @@ fn only_a_machine_with_no_model_and_no_ghost_set_is_wanting_and_is_offered_the_g
     assert!(!wants(&scratch.env));
     scratch.write_config(json!({ "ghost": address }));
     assert!(!wants(&scratch.env));
+    // Nor is one whose owner chose a cloud model, or set a model up with Omarchy's engine.
+    scratch.write_config(json!({ "model": "cloud" }));
+    assert!(!wants(&scratch.env));
+    scratch.write_config(json!({ "model": "local" }));
+    assert!(wants(&scratch.env));
+    let engine = scratch.dir.join(".local/state/omarchy/agent-local");
+    std::fs::create_dir_all(&engine).unwrap();
+    let set_up = json!({ "kind": "text", "name": "Inkling", "ctx": 65536, "endpoint": "http://127.0.0.1:11435/v1", "unit": "inactive" });
+    std::fs::write(engine.join("status.json"), json!({ "models": { "inkling": set_up }, "last": null }).to_string()).unwrap();
+    assert!(!wants(&scratch.env));
+    std::fs::remove_dir_all(&engine).unwrap();
     scratch.write_config(json!({}));
     let mut env = scratch.env.clone();
     env.insert("GHOST_AT".into(), address.clone());

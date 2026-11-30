@@ -3,7 +3,7 @@
 //! persona, its output streamed to the client and recorded in the conversation
 //! log. ghostd owns the persona, the log, the owner's hooks, and the ghost's
 //! lifecycle; nothing of a turn leaves the machine unless a command the model
-//! runs sends it.
+//! runs sends it, or the owner chose a cloud model (CONTRACTS.md "What answers").
 use crate::abort::Abort;
 use crate::attachments::{Attachment, read_attachment, save_attachment};
 use crate::clock;
@@ -20,7 +20,7 @@ use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::stable_policy_sections;
 use crate::sidecars::{OwnerQuestion, QUESTION_OPTIONS, read_question, read_read_at, remove_question, write_question, write_read_at};
 use crate::text;
-use crate::turn::{Answerer, PassEvent, PassInput, conversation_messages};
+use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, conversation_messages};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -33,7 +33,6 @@ const MAX_QUESTION_LENGTH: usize = 2_000;
 const MAX_QUESTION_OPTION_LENGTH: usize = 120;
 const DEFAULT_TRANSCRIPT_LIMIT: usize = 1_000;
 const MAX_TRANSCRIPT_LIMIT: usize = 2_000;
-const NO_LOCAL_MODEL: &str = "No local model is configured: set `local.model` in ~/.config/ghost/config.json.";
 
 /// Where a turn's events go (the turn wire, CONTRACTS.md).
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
@@ -381,9 +380,9 @@ impl ConversationHost {
         Ok(terminal)
     }
 
-    /// The model's context, in tokens.
+    /// The context of the model that answers, in tokens: what the conversation may grow to.
     fn context_size(&self) -> u64 {
-        self.inner.local_model.as_ref().map_or(crate::config::DEFAULT_LOCAL_CONTEXT, LocalModel::context_size)
+        self.answering().and_then(|answering| answering.context).unwrap_or(crate::config::DEFAULT_LOCAL_CONTEXT)
     }
 
     /// How much of the context the conversation fills: what the server
@@ -412,7 +411,7 @@ impl ConversationHost {
     /// (`wait_for_handoff`) and then runs from the note. A note replaces, for
     /// later turns, the entries it was written from. The log keeps all of it.
     fn start_handoff_if_due(&self) {
-        if self.inner.answerer.is_none() {
+        if self.answering().is_none() {
             return;
         }
         let Ok(Some(entries)) = read_log(&self.dir()) else { return };
@@ -523,16 +522,24 @@ impl ConversationHost {
         }
     }
 
-    /// Whether a turn can be answered at all: a local model is configured.
-    pub fn has_model(&self) -> bool {
-        self.inner.answerer.is_some()
+    /// What a turn would be answered by now; None, nothing here can answer one.
+    pub fn answering(&self) -> Option<Answering> {
+        self.inner.answerer.as_ref()?.answering()
+    }
+
+    /// The owner's choice between a model on this machine and a cloud one, from the next pass on.
+    pub fn choose_cloud(&self, cloud: bool) {
+        if let Some(answerer) = &self.inner.answerer {
+            answerer.choose_cloud(cloud);
+        }
+        self.announce();
     }
 
     /// Run one prompt on the local model, handed the conversation so far as
     /// the messages it was: the model keeps no session of its own. Returns the terminal error, or None on success.
     fn run_turn_on_model(&self, prompt: &str, emit: &Emit, blocks: &mut usize, abort: &Abort) -> Result<Option<Value>> {
-        if self.inner.answerer.is_none() {
-            return Ok(Some(error_event("error", NO_LOCAL_MODEL)));
+        if self.answering().is_none() {
+            return Ok(Some(error_event("error", NO_MODEL)));
         }
         let dir = self.dir();
         // Every pass's prompt is already the log's last entry: the owner's message, a follow-up, or a hook's feedback.
@@ -578,7 +585,9 @@ impl ConversationHost {
         if prompt.trim().is_empty() {
             return Err(GhostError::invalid("prompt must be a non-empty string."));
         }
-        let Some(answerer) = &self.inner.answerer else { return Err(GhostError::new("no_local_model", NO_LOCAL_MODEL, 409)) };
+        let Some(answerer) = self.inner.answerer.as_ref().filter(|answerer| answerer.answering().is_some()) else {
+            return Err(GhostError::new("no_local_model", NO_MODEL, 409));
+        };
         let text = answerer.complete(prompt, abort).map_err(internal)?;
         let text = text.trim();
         if text.is_empty() {
@@ -597,7 +606,7 @@ impl ConversationHost {
         abort: &Abort,
         ask: crate::turn::Ask,
     ) -> Result<PassResult> {
-        let Some(answerer) = self.inner.answerer.as_ref() else { return Err(GhostError::new("no_local_model", NO_LOCAL_MODEL, 409)) };
+        let Some(answerer) = self.inner.answerer.as_ref() else { return Err(GhostError::new("no_local_model", NO_MODEL, 409)) };
         let dir = self.dir();
         let persona = self.render_persona()?;
         let cwd = dir.to_string_lossy().into_owned();

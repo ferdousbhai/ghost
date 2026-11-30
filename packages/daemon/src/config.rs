@@ -99,6 +99,8 @@ pub struct DaemonConfig {
     pub config_path: PathBuf,
     pub hooks_path: PathBuf,
     pub local: Option<LocalModelConfig>,
+    /// The owner chose a cloud model (`"model": "cloud"`, which `ghost model cloud` saves): turns then leave the machine.
+    pub cloud: bool,
     /// Where the `ghost` command and the bar find the ghost when it is not
     /// this machine's: `$GHOST_AT`, else the file's `ghost`. ghostd reads
     /// neither.
@@ -193,6 +195,7 @@ struct ConfigFile {
     owner: Option<String>,
     apps: Option<Vec<String>>,
     local: Option<LocalModelConfig>,
+    cloud: bool,
     ghost: Option<GhostAddress>,
 }
 
@@ -203,7 +206,7 @@ fn read_config_file(path: &Path, home: &Path) -> Result<Option<ConfigFile>, Stri
     };
     let parsed: Value = serde_json::from_str(&text).map_err(|error| format!("{shown} is not valid JSON: {error}"))?;
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    only_keys(file, &["port", "home", "remote", "local", "ghost"], "", &shown)?;
+    only_keys(file, &["port", "home", "remote", "local", "model", "ghost"], "", &shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -228,6 +231,13 @@ fn read_config_file(path: &Path, home: &Path) -> Result<Option<ConfigFile>, Stri
     if let Some(local) = file.get("local") {
         config.local = Some(parse_local(local, &shown, home)?);
     }
+    if let Some(model) = file.get("model") {
+        config.cloud = match model.as_str() {
+            Some("cloud") => true,
+            Some("local") => false,
+            _ => return Err(format!("{shown}: \"model\" must be \"local\" or \"cloud\".")),
+        };
+    }
     if let Some(ghost) = file.get("ghost") {
         let address = ghost.as_str().and_then(GhostAddress::parse);
         config.ghost = Some(address.ok_or_else(|| {
@@ -247,10 +257,20 @@ pub fn saved_ghost(env: &Env, home: &Path) -> Result<Option<GhostAddress>, Strin
     Ok(read_config_file(&config_path(env, home), home)?.and_then(|file| file.ghost))
 }
 
-/// Set the file's `ghost` to `address`, or remove it (None: this machine's own ghost), keeping every other key.
+/// Set the file's `ghost` to `address`, or remove it (None: this machine's own ghost).
+pub fn save_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Result<(), String> {
+    save_key(env, home, "ghost", address.map(|address| Value::String(address.written())))
+}
+
+/// Set the file's `model` to `cloud`, or remove it: a model on this machine is what answers unless the owner says otherwise.
+pub fn save_cloud(env: &Env, home: &Path, cloud: bool) -> Result<(), String> {
+    save_key(env, home, "model", cloud.then(|| Value::String("cloud".to_string())))
+}
+
+/// Set one top-level key of the file, or remove it (None), keeping every other key.
 /// The file and its directory are made when absent, private, and the file is replaced whole, through one rename.
 /// A file ghostd would refuse is not rewritten: the error says what is wrong with it.
-pub fn save_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Result<(), String> {
+fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     let path = config_path(env, home);
     // A link (a dotfiles checkout) is written through, to the file it names.
@@ -260,10 +280,10 @@ pub fn save_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Res
     let mut document: Value =
         text.as_deref().map_or(Ok(Value::Object(Default::default())), serde_json::from_str).map_err(|error| error.to_string())?;
     let keys = document.as_object_mut().ok_or_else(|| format!("{} must contain a JSON object.", path.display()))?;
-    match address {
-        Some(address) => drop(keys.insert("ghost".to_string(), Value::String(address.written()))),
+    match value {
+        Some(value) => drop(keys.insert(key.to_string(), value)),
         // Nothing to take out: the file is left as it is, or absent.
-        None if keys.shift_remove("ghost").is_none() => return Ok(()),
+        None if keys.shift_remove(key).is_none() => return Ok(()),
         None => {}
     }
     let written = |error: std::io::Error| format!("Cannot write {}: {error}", path.display());
@@ -304,6 +324,7 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         hooks_path: resolve(&cwd, &hooks),
         config_path,
         local: file.local,
+        cloud: file.cloud,
         ghost,
     })
 }
@@ -501,6 +522,28 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // What answers is a model on the machine unless the file says the owner chose a cloud one.
+    #[test]
+    fn the_owners_choice_of_a_cloud_model_is_one_key_saved_and_removed_like_any_other() {
+        let (dir, env) = scratch(Some(json!({ "port": 7000 })));
+        let path = dir.join(".config/ghost/config.json");
+        let cloud = |dir: &Path| load(dir, &env).map(|config| config.cloud);
+        assert_eq!(cloud(&dir), Ok(false));
+        assert_eq!(save_cloud(&env, &dir, true), Ok(()));
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "port": 7000, "model": "cloud" }));
+        assert_eq!(cloud(&dir), Ok(true));
+        assert_eq!(save_cloud(&env, &dir, false), Ok(()));
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "port": 7000 }));
+        // Written by hand, `local` says the same as no key; anything else is refused by name.
+        std::fs::write(&path, json!({ "model": "local" }).to_string()).unwrap();
+        assert_eq!(cloud(&dir), Ok(false));
+        for refused in [json!("fast"), json!(true), json!(null)] {
+            std::fs::write(&path, json!({ "model": refused }).to_string()).unwrap();
+            assert_eq!(cloud(&dir), Err(format!("{}: \"model\" must be \"local\" or \"cloud\".", path.display())), "{refused}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     // `ghost use` and the bar's offer write one key: every other key, and the file's privacy, survive it.
     #[test]
     fn saving_where_the_ghost_is_keeps_every_other_key_and_the_file_private() {
@@ -622,7 +665,7 @@ mod tests {
         // A key ghostd does not read is named, with the ones it does, wherever it is.
         assert_eq!(
             refused(json!({ "host": "0.0.0.0", "prot": 1 })),
-            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"local\", \"ghost\"."
+            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"local\", \"model\", \"ghost\"."
         );
         assert_eq!(refused(json!({ "remote": { "port": 443 } })), "unknown \"remote.port\"; the keys are \"remote.owner\", \"remote.apps\".");
         assert_eq!(

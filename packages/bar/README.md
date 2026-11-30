@@ -45,9 +45,10 @@ afresh for each request, which gives up after 5 s. A port, config or token
 file it cannot use is an error line in the bar. Where the owner's ghost is on
 another machine, the empty prompt says which ("Ask your ghost on beelink"),
 and a ghost there that cannot be reached or refuses this machine is that
-error line.
+error line. Where a cloud model answers the ghost, the empty prompt says that
+too ("Ask your ghost (cloud)"): what is typed then leaves the machine.
 
-On a machine with no model of its own and no ghost set, the bar has nothing
+On a machine with no model of its own, no cloud model chosen and no ghost set, the bar has nothing
 to ask, so when it is summoned it looks for the owner's ghost on their other
 machines, as `ghost use` does, and shows "No model on this machine. Use the
 ghost on:" with a row for each machine whose ghost answers. The rows are

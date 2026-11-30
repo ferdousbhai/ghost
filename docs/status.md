@@ -71,13 +71,20 @@ Git history.
      shell bounds it (its last 2000 lines or 50 KB, where ghostd's loop gave
      200 000 characters), so one command outgrows the context far less
      easily. With no `local.model` nothing answers yet.
-  4. Not done: the choice of model. Omarchy's engine (`omarchy-local-ai`,
-     `omarchy models use best text`) where it has a model, which Ghost then
-     neither names nor downloads; else the owner's choice of Ghost's own
-     `llama-server` from `local.model` or a cloud model. The engine runs on
-     none of the owner's machines yet: no Apple Silicon, and no supported
-     GPU on the ThinkPad. With a cloud model the context ghostd hands off at
-     has to be that model's, not `local.contextSize`'s default.
+  4. Done (2026-12-01), not released: the choice of model
+     ([CONTRACTS.md](../CONTRACTS.md#what-answers)). A model Omarchy's engine
+     has set up answers first, then `local.model`; a cloud model only where
+     the owner chose it with `ghost model cloud`, which says what it costs
+     and wants `yes` typed at a terminal. `ghost model` and `ghost status`
+     name what answers; the bar and the page say `cloud` in the prompt.
+     Tried on this machine with a scratch daemon and no local model: nothing
+     answered until the choice, then two turns took 4 and 1 s on pi's own
+     model, and `ghost model local` went back. Not tried: Omarchy's engine,
+     which runs on none of the owner's machines (no Apple Silicon, and no
+     supported GPU on the ThinkPad), so that path is built from the engine's
+     documentation and proven on a stand-in only; the page's wording in a
+     browser; and any of it on the ThinkPad or the beelink, which need a
+     release, and on the beelink `pi-coding-agent` signed in.
 
 ## Releases
 

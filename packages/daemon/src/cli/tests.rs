@@ -473,7 +473,7 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "show", "new", "hooks", "character", "status", "use", "help"]);
+    assert_eq!(verbs, ["say", "stop", "show", "new", "hooks", "character", "status", "use", "model", "help"]);
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -648,9 +648,10 @@ fn hooks_set_acknowledges_in_words_json_keeps_the_api_body_and_q_prints_nothing(
 
 const SERVE_COMMAND: &str = "tailscale serve --bg --https=443 http://127.0.0.1:7717";
 
-/// `GET /api/ghost`: the ghost's name, and its topic documents.
+/// `GET /api/ghost`: the ghost's name, what answers it, and its topic documents.
 fn casper() -> Value {
-    json!({ "name": "casper", "topics": { "path": "/home/owner/.local/share/ghost/topics", "count": 3 } })
+    let model = json!({ "where": "local", "name": "Inkling 2 Mini" });
+    json!({ "name": "casper", "model": model, "topics": { "path": "/home/owner/.local/share/ghost/topics", "count": 3 } })
 }
 
 /// A daemon answering `ghost status`'s four reads, `/api/status` with `daemon`, while Tailscale is stopped.
@@ -700,7 +701,7 @@ fn reports_the_running_daemons_version_commit_source_root_and_remote_access() {
     assert_eq!(
         response.stdout,
         format!(
-            "daemon         {url}\ntoken file     {token}\nghost          casper\n\
+            "daemon         {url}\ntoken file     {token}\nghost          casper\nmodel          Inkling 2 Mini answers, on this machine.\n\
              topics         3 in /home/owner/.local/share/ghost/topics\nversion        {version}\ndaemon version 1.4.0\n\
              daemon commit  0123456789abcdef0123456789abcdef01234567\ndaemon source  /home/owner/src/ghost\n\
              daemon started 2026-10-28T12:40:53.000Z\nremote         unavailable (Tailscale is not running.)\nconversation   empty\n"
@@ -716,6 +717,7 @@ fn reports_the_running_daemons_version_commit_source_root_and_remote_access() {
             "daemon",
             "tokenFile",
             "ghost",
+            "model",
             "topics",
             "version",
             "daemonVersion",
@@ -742,7 +744,7 @@ fn says_when_the_code_on_disk_is_newer_than_the_running_daemon() {
     let running =
         json!({ "version": "1.4.0", "source": { "commit": null, "root": null }, "startedAt": "2026-10-28T12:40:53.000Z", "restartNeeded": true });
     let stdout = status_daemon(json!([]), running, empty_conversation()).run(&["status"]).stdout;
-    assert!(stdout.contains("\nghost          —\ntopics         —\n"), "{stdout}");
+    assert!(stdout.contains("\nghost          —\nmodel          —\ntopics         —\n"), "{stdout}");
     assert!(stdout.contains("\ndaemon commit  unknown\ndaemon source  packaged install\ndaemon started 2026-10-28T12:40:53.000Z\n"), "{stdout}");
     assert!(stdout.contains("\nrestart needed code on disk is newer than this daemon (ghost help self)\n"), "{stdout}");
 }
@@ -1084,7 +1086,7 @@ fn a_ghost_on_another_machine_answers_every_verb_and_status_says_where_it_is() {
         (
             0,
             format!(
-                "ghost at       {address}\nghost          casper\n\
+                "ghost at       {address}\nghost          casper\nmodel          Inkling 2 Mini answers, on 127.0.0.1.\n\
                  topics         3 in /home/owner/.local/share/ghost/topics (on 127.0.0.1)\nversion        {version} (this machine)\n\
                  daemon version 1.4.0 (on 127.0.0.1)\ndaemon commit  unknown (on 127.0.0.1)\ndaemon source  packaged install (on 127.0.0.1)\n\
                  daemon started 2026-10-28T12:40:53.000Z (on 127.0.0.1)\n\
@@ -1195,6 +1197,71 @@ fn run_at_a_terminal(daemon: &Fake, args: &[&str], typed: &str) -> Output {
     Output { code, stdout: String::from_utf8(stdout).unwrap(), stderr: String::from_utf8(stderr).unwrap() }
 }
 
+// ── ghost model ─────────────────────────────────────────────────────────
+
+// `ghost model`: what answers, in a sentence. A cloud model is chosen only by a yes typed at a terminal, after what it
+// costs is said; going back to a model on the machine asks nothing.
+#[test]
+fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_terminal() {
+    let local = json!({ "where": "local", "name": "Inkling 2 Mini" });
+    let cloud = json!({ "where": "cloud", "name": "Cloud Nine" });
+    let (here, afar) = (local.clone(), cloud.clone());
+    let daemon = fake(move |request, responder| match request.line().as_str() {
+        "GET /api/ghost" => responder.json(200, &json!({ "name": "casper", "model": here })),
+        "PUT /api/ghost/model" => {
+            let chosen = request.body.as_ref().is_some_and(|body| body["model"] == "cloud");
+            responder.json(200, &json!({ "model": if chosen { &afar } else { &here } }))
+        }
+        _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })),
+    });
+    let said = daemon.run(&["model"]);
+    assert_eq!((said.code, said.stdout.as_str()), (0, "Inkling 2 Mini answers, on this machine.\n"));
+    assert_eq!(daemon.run(&["model", "-q"]).stdout, "local\n");
+    assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["model", "--json"]).stdout).unwrap(), json!({ "model": local }));
+
+    // With nobody at a terminal to say yes, nothing is asked of the daemon.
+    let piped = daemon.run(&["model", "cloud"]);
+    assert_eq!(
+        (piped.code, piped.stdout.as_str(), piped.stderr.as_str()),
+        (2, "", "ghost: A cloud model is chosen by its owner at a terminal: run `ghost model cloud` in one.\n")
+    );
+    // At one, what it costs is said first, and anything but yes changes nothing.
+    let asked = format!("{}\nType yes to choose it (anything else changes nothing): ", commands::CLOUD_COST);
+    for typed in ["\n", "y\n", "no\n"] {
+        let kept = run_at_a_terminal(&daemon, &["model", "cloud"], typed);
+        assert_eq!((kept.code, kept.stdout), (0, format!("{asked}Nothing was changed.\n")), "{typed:?}");
+    }
+    assert!(daemon.requests().iter().all(|(line, _)| line == "GET /api/ghost"));
+    let chosen = run_at_a_terminal(&daemon, &["model", "cloud"], "yes\n");
+    assert_eq!((chosen.code, chosen.stdout), (0, format!("{asked}Cloud Nine answers, a cloud model: every turn leaves this machine.\n")));
+    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "cloud" })))));
+    assert!(commands::CLOUD_COST.contains("leave") || commands::CLOUD_COST.contains("sends"));
+
+    // Back to a model on the machine: no question.
+    let back = daemon.run(&["model", "local"]);
+    assert_eq!((back.code, back.stdout.as_str()), (0, "Inkling 2 Mini answers, on this machine.\n"));
+    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "local" })))));
+    assert_eq!(daemon.run(&["model", "local", "-q"]).stdout, "");
+    let unknown = daemon.run(&["model", "fast"]);
+    assert_eq!((unknown.code, unknown.stderr.as_str()), (2, "ghost: ghost model does not know \"fast\"; use local or cloud.\n"));
+}
+
+#[test]
+fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
+    let answers = commands::answers;
+    assert_eq!(answers(&json!({ "where": "local", "name": "Inkling" }), Some("alarm")), "Inkling answers, on alarm.");
+    assert_eq!(
+        answers(&json!({ "where": "cloud", "name": null }), Some("alarm")),
+        "The model pi is set to answers, a cloud model: every turn leaves alarm."
+    );
+    assert_eq!(
+        answers(&json!(false), None),
+        "No model answers on this machine: set `local.model` in ~/.config/ghost/config.json, or run `ghost model cloud`."
+    );
+    // A daemon from before models were named says only that it has one.
+    assert_eq!(answers(&json!(true), None), "A model answers, on this machine.");
+}
+
 // `ghost use <machine>`: a short name is looked up in Tailscale, the ghost there is asked, and only then is it saved;
 // every verb after it goes there. `local`, or this machine's own name, is the way back.
 #[test]
@@ -1268,7 +1335,7 @@ fn use_writes_nothing_and_says_which_thing_failed() {
         failed(&["use", &no_model]),
         (
             1,
-            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set `local.model` in ~/.config/ghost/config.json there.\n"
+            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set `local.model` in ~/.config/ghost/config.json there, or run `ghost model cloud` there.\n"
                 .to_string()
         )
     );

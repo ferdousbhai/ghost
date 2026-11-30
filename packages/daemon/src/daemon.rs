@@ -206,13 +206,16 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let remote_serve = Arc::new(RemoteServe::new(config.port, &config.remote, tailscale.clone()));
     let links = remote_serve.clone();
     let local_model = config.local.clone().map(|local| LocalModel::new(local, logger.child(json!({ "part": "local-model" })), env.clone()));
-    // pi answers every turn, on the local model: with none configured nothing answers.
-    let answerer = local_model.clone().map(|model| {
-        let scratch = crate::xdg::base_dir(&env, crate::xdg::Base::State, home).join("ghost").join("pi");
-        // What a pass that never ended left behind.
-        let _ = std::fs::remove_dir_all(&scratch);
-        Arc::new(crate::pi_turn::PiAnswerer { model: Some(model), pi: "pi".to_string(), scratch, env: env.clone() }) as Arc<dyn crate::turn::Answerer>
-    });
+    // pi answers every turn: on a model Omarchy's engine has set up, else on ghostd's own, or on the cloud model
+    // pi is set to where the owner chose that.
+    let scratch = crate::xdg::base_dir(&env, crate::xdg::Base::State, home).join("ghost").join("pi");
+    // What a pass that never ended left behind.
+    let _ = std::fs::remove_dir_all(&scratch);
+    let mut answerer = crate::pi_turn::PiAnswerer::new("pi", scratch, env.clone());
+    answerer.cloud = config.cloud.into();
+    answerer.engine = Some(crate::omarchy_engine::Engine::new(home, env.clone()));
+    answerer.model = local_model.clone();
+    let answerer = Some(Arc::new(answerer) as Arc<dyn crate::turn::Answerer>);
     let host = ConversationHost::new(ConversationHostOptions {
         ghost: ghost.clone(),
         owner_home: home.to_path_buf(),

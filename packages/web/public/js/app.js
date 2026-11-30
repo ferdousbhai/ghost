@@ -76,7 +76,10 @@ function refreshMachine(m) {
     try {
       const who = await api(m.host, "/remote/whoami");
       m.role = who.role;
-      m.ghost = (await api(m.host, "/ghost")).name;
+      const about = await api(m.host, "/ghost");
+      m.ghost = about.name;
+      // A cloud model answers there: what is typed then leaves that machine, and the composer says so.
+      m.cloud = about.model?.where === "cloud";
       m.seen = Date.now();
       m.status = "online";
       m.error = null;
@@ -679,7 +682,7 @@ function drawMeta() {
       options.append(button);
     }
   }
-  prompt.placeholder = question ? "Type something" : runningHere() ? "Add to this turn" : "Message";
+  prompt.placeholder = question ? "Type something" : runningHere() ? "Add to this turn" : m.cloud ? "Message (cloud model)" : "Message";
   if (!turnHere()) {
     if (c?.running) readQueue().catch(() => {});
     else $("queue").hidden = true;

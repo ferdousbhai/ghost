@@ -22,10 +22,11 @@ to reuse. Ask the owner before breaking these rules.
 Ghost owns persona and history. The owner's data stays in the products that
 hold it, each with its own app; the ghost reaches it from its shell, through
 each product's command line and skill, and Ghost keeps no second view of it.
-A [local model](#local-model), which ghostd runs, answers every turn, so the
-owner's data stays on the machine; Ghost runs no turn on a cloud model. The
-loop over it is pi's, the agent harness Omarchy installs, given the ghost's
-prompt and tools and none of its own. A coding agent the owner has (Claude Code, Codex,
+A model on the machine answers every turn, so the owner's data stays there,
+unless the owner chooses a cloud model for a machine that cannot run one;
+Ghost never falls back to one by itself ([What answers](#what-answers)). The
+loop over the model is pi's, the agent harness Omarchy installs, given the
+ghost's prompt and tools and none of its own. A coding agent the owner has (Claude Code, Codex,
 Antigravity) is a command the model runs from its shell, with that agent's
 own sign-in, tools, and limits.
 `ghostd` owns the conversation and its state transitions; the bar and CLI are
@@ -243,8 +244,9 @@ project's instructions and nothing of Ghost's.
 
 ### Turns
 
-A turn runs on the [local model](#local-model), and on nothing else: with no
-`local.model` configured it ends in an error that says so. Each pass is
+A turn runs on [what answers](#what-answers): a model on the machine, or the
+cloud model the owner chose. With neither it ends in an error that says how
+to get one. Each pass is
 handed the ghost's persona and the conversation so far, replayed from the log
 as the chat messages it was, since the model keeps no session of its own. Its
 commands run in the conversation directory with the daemon's resolved
@@ -325,9 +327,10 @@ Route parsing, validation, status codes, and reverse states are executable in
 |---|---|
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ name, model, topics: { path, count } }`, the machine's one ghost, whether a local model is configured for it (with none it answers no turn), and its [topic documents](#topic-documents). No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
+| `GET /api/ghost` | `{ name, model, topics: { path, count } }`, the machine's one ghost, [what answers](#what-answers) its turns, and its [topic documents](#topic-documents). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
+| `PUT /api/ghost/model` | `{ model: "local" \| "cloud" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
 | `GET\|PUT /api/character` | Read or atomically replace the character file; the write refuses an oversize body, the read serves one so it can be shortened. |
-| `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on the local model, with no persona, conversation, or tools (`409 no_local_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
+| `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_local_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/events` | Conversation invalidation SSE, each event `{ type: "conversation-updated", updatedAt }`; a client that stops reading is dropped. Clients reconnect and refetch state to cover missed invalidations. |
 | `GET /api/conversation` | The conversation, `{ preview, updatedAt, messageCount, unread, running, question }`: `preview` and `updatedAt` are null until a message lands (an owner `!command` the transcript shows counts); `updatedAt` is the last owner or ghost entry; `unread` is true when that is later than the read mark; `running` marks a turn or `!command` in progress, whichever client started it, and a turn's start, each later pass, and its end announce on `/api/events`; `question` is the ghost's open question, or null. |
@@ -413,8 +416,9 @@ ghosts but this command and the bar's offer, when they are run; none of it
 needs a daemon on this machine.
 
 The bar offers the same by itself on a machine that has nothing of its own
-to ask: no `ghost` address and no `local` model in its config, whether or not
-its daemon runs. Summoned there, it looks for the ghosts on the owner's
+to ask: no `ghost` address, no `local` model and no cloud model chosen in its
+config, and no model set up with Omarchy's engine, whether or not its daemon
+runs. Summoned there, it looks for the ghosts on the owner's
 other machines as `ghost use` does and shows one line ("No model on this
 machine. Use the ghost on:") with a row for each, chosen as the answers of a
 question are. Choosing one asks and saves it through the same code
@@ -450,9 +454,10 @@ The terminal client never edits a ghost home; every command that changes ghost
 state goes through the daemon. `ghost use` changes no ghost: it writes where
 this machine's clients find one, in this machine's config
 ([A ghost on another machine](#a-ghost-on-another-machine)). Its command catalog is defined in
-[`cli/mod.rs`](packages/daemon/src/cli/mod.rs). What a ghost needs to drive
+[`cli/mod.rs`](packages/daemon/src/cli/mod.rs). `ghost model` says or
+chooses [what answers](#what-answers). What a ghost needs to drive
 and verify itself is a named verb there (character, the conversation's say,
-show, stop and starting over, hooks, and status, which also says where the
+show, stop and starting over, hooks, and status, which also says what answers, where the
 topic documents are, how many there are, and what the conversation is doing),
 so it needs no raw HTTP. Attaching a photo, push subscriptions, the machine
 list, and marking the conversation read are the page's alone. `-q` keeps only
@@ -467,12 +472,14 @@ daemon; they are prompt-visible contract text like the policy sections.
 ## Limits and credentials
 
 Apart from the [local model](#local-model), Ghost has no model, provider, or
-credential of its own. A coding agent the model runs reads its sign-in from
+credential of its own: a cloud model, where the owner chose one, is pi's,
+under the owner's sign-in for pi, which Ghost neither reads nor keeps. A coding agent the model runs reads its sign-in from
 its own configuration exactly as when the owner runs it by hand, and its
 environment is the daemon's own, unscrubbed. Credential values never enter
 logs or API responses. What the model hands a coding agent goes wherever that
-agent sends it; nothing else of a turn leaves the machine but an encrypted
-[push alert](#push-alerts).
+agent sends it. With a model on the machine nothing else of a turn leaves it but an encrypted
+[push alert](#push-alerts); with a cloud model every turn does
+([What answers](#what-answers)).
 
 The ghost runs unthrottled: Ghost adds no turn, concurrency, or spend cap.
 
@@ -536,6 +543,53 @@ signed-in Chromium over loopback CDP, each task in its own tab under one
 owner-wide `flock`; tabs survive Ghost restarts. The conventions, setup and
 recovery are `ghost help browser`.
 
+### What answers
+
+Every pass is run by pi ([Local model](#local-model)); what differs is the
+model pi asks. In order
+([`pi_turn.rs`](packages/daemon/src/pi_turn.rs)), decided anew for each pass:
+
+1. **The cloud model the owner chose**: `"model": "cloud"` at the top of
+   `~/.config/ghost/config.json`. pi then answers on the model it is set to,
+   with the owner's sign-in and settings for it, and with everything else of
+   pi's still off: Ghost's prompt and two tools are all the model is sent.
+2. **A text model set up with Omarchy's engine** (`omarchy models use …`,
+   [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)): the last
+   one started, else one that is running, else the first set up, read from
+   the engine's own `~/.local/state/omarchy/agent-local/status.json`. Ghost
+   neither names nor downloads it. A pass starts it when it is not running
+   (`omarchy-local-ai start`), holds it as in use while it runs
+   (`omarchy-local-ai hold`), and points pi at its endpoint with the engine's
+   key. Built from the engine's documentation and proven on a stand-in only:
+   the engine runs on none of the owner's machines yet.
+3. **ghostd's own `llama-server`**, from `local.model`
+   ([Local model](#local-model)).
+
+With none of these nothing answers, and a turn ends in an error that names
+the two ways to get one. A cloud model is never fallen back to: not when no
+model is set up, and not when one fails.
+
+The choice is the owner's, made with `ghost model cloud` and undone with
+`ghost model local` (`PUT /api/ghost/model`, which saves the key and takes
+effect from the next pass); `ghost model` says what answers. `ghost model
+cloud` needs a terminal on both sides: it says once what a cloud model costs
+(each turn sends its provider the ghost's whole prompt, the conversation, and
+everything the ghost's commands print) and changes nothing unless `yes` is
+typed. Nothing else asks: no flag stands for the yes, and neither the bar nor
+the page offers the choice. The ghost acts as its owner and could make the
+same request from its shell; nothing but its instructions stops that.
+
+What answers is named wherever the ghost is: `model` in `GET /api/ghost`,
+the `model` line of `ghost status`, and, for a cloud model only, the bar and
+the page, which then say `cloud` beside the prompt. A cloud model's name and
+context are pi's own account of the model it is set to, asked of pi once
+(it starts, says, and ends, with no request made) and again at each pass.
+
+The conversation is bound by the context of the model that answers: the
+engine's `ctx`, `local.contextSize`, or the cloud model's context window, and
+32768 where pi names none. A conversation is whole across a change of model:
+the next pass is handed it as it is handed any other.
+
 ### Local model
 
 `local` in `~/.config/ghost/config.json` is
@@ -543,7 +597,7 @@ recovery are `ghost help browser`.
 the `llama-server` executable (default: `llama-server` on `PATH`; on Asahi, point it at a Vulkan build),
 the context in tokens (32768), the idle minutes before it stops (5), and how
 deeply the model reasons, as its chat template names the depths (`low`).
-It is what every turn runs on ([Turns](#turns)); nothing else can be chosen.
+It is what a turn runs on where nothing above it does ([What answers](#what-answers)).
 
 [`local_model.rs`](packages/daemon/src/local_model.rs) spawns one
 `llama-server` on the first turn, on a loopback port picked at spawn
@@ -564,15 +618,15 @@ The conversation the slot held is then not read again.
 
 A pass is one run of pi ([`pi_turn.rs`](packages/daemon/src/pi_turn.rs)),
 the agent harness Omarchy installs (`pi-coding-agent`, which the package
-depends on: 125 MiB that an Omarchy machine already has), pointed at ghostd's
-`llama-server`. Ghost keeps no loop of its own. pi is given nothing of its
+depends on: 125 MiB that an Omarchy machine already has), pointed at the
+model that answers. Ghost keeps no loop of its own. pi is given nothing of its
 own and nothing of the owner's setup for it: no extensions, skills, context
-files, prompt templates, MCP servers, themes or built-in tools, no settings,
+files, prompt templates, MCP servers, themes or built-in tools,
 no start-up fetch, no compaction, and no session it keeps. One extension of
 Ghost's ([`pi_extension.ts`](packages/daemon/src/pi_extension.ts)) puts the
 ghost's whole system prompt in place of pi's and declares the two tools
-below, so what the model is sent is Ghost's and no more. For this model pi
-also sets no length for an answer, puts no time limit on a request (a long
+below, so what the model is sent is Ghost's and no more. For a model on the
+machine pi is also given none of the owner's settings for it, sets no length for an answer, puts no time limit on a request (a long
 conversation is read for minutes before the first token) and does not ask
 again after a failed one. A pass's files (the extension, the prompt, and the
 conversation written as a pi session) are in a 0700 directory of its own

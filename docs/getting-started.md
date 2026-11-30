@@ -137,13 +137,21 @@ machine and when, is in
 [local-models.md](https://github.com/ferdousbhai/ghost/blob/master/docs/local-models.md). Ghost starts the server on
 the first turn and stops it after five idle minutes.
 
+A machine that cannot run a model can have a cloud model answer instead,
+by your choice alone: `ghost model cloud`, in a terminal, says what that
+costs and asks for a typed `yes`. Each turn then sends the model's provider
+the ghost's whole prompt, the conversation, and everything its commands
+print. It is the model `pi` is set to, under your sign-in for it; `ghost
+model local` goes back, and `ghost model` or `ghost status` says which
+answers. Ghost never chooses a cloud model by itself.
+
 The model has two tools, a shell that runs as you and a question to you
-with answers to pick from, and Ghost has no other
-model, model picker, or provider login. For work on code it runs your coding
+with answers to pick from, and Ghost has no
+model picker or provider login of its own. For work on code it runs your coding
 agent (Claude Code, Codex, or Antigravity, when it is your Omarchy default
 agent) by that agent's own command, in the
 project's directory, with that agent's own sign-in. What it hands that agent
-leaves the machine; nothing else does.
+leaves the machine; with a model on your machine, nothing else does.
 
 ## 6. First conversation
 

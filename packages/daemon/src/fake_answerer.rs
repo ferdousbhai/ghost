@@ -106,11 +106,13 @@ pub(crate) struct Fake {
     calls: Arc<Seen<FakeCall>>,
     /// One for each held call that ended because its caller stopped it.
     stops: Arc<Seen<()>>,
+    /// The owner chose a cloud model.
+    cloud: std::sync::atomic::AtomicBool,
 }
 
 impl Fake {
     pub(crate) fn new(turns: Vec<FakeTurn>) -> Arc<Self> {
-        Arc::new(Self { script: Mutex::new(turns), calls: Seen::new(), stops: Seen::new() })
+        Arc::new(Self { script: Mutex::new(turns), calls: Seen::new(), stops: Seen::new(), cloud: Default::default() })
     }
 
     /// Add a turn to the end of the script.
@@ -180,6 +182,15 @@ impl Answerer for Fake {
             return Err(failure);
         }
         Ok(turn.events.iter().filter_map(|event| if let PassEvent::Text { delta, .. } = event { Some(delta.as_str()) } else { None }).collect())
+    }
+
+    fn answering(&self) -> Option<crate::turn::Answering> {
+        let cloud = self.cloud.load(std::sync::atomic::Ordering::SeqCst);
+        Some(crate::turn::Answering { cloud, name: cloud.then(|| "Cloud Nine".to_string()), context: None })
+    }
+
+    fn choose_cloud(&self, cloud: bool) {
+        self.cloud.store(cloud, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
