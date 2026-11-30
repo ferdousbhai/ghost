@@ -53,6 +53,8 @@ fn pi_is_sent_the_ghosts_prompt_and_its_two_tools_and_nothing_of_its_own() {
         }
         assert_eq!(request["model"], "gemma-test");
         assert_eq!(request["reasoning_effort"], "low");
+        // No length is set for the answer: the model's server ends it where its context ends.
+        assert!(request.get("max_completion_tokens").is_none() && request.get("max_tokens").is_none());
     }
     assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 2);
 
@@ -208,4 +210,13 @@ fn writes_the_conversation_as_a_pi_session() {
     assert_eq!(lines[2]["message"]["content"][1], json!({ "type": "toolCall", "id": "c1", "name": "ask", "arguments": { "question": "Q" } }));
     assert_eq!(lines[2]["message"]["stopReason"], "toolUse");
     assert_eq!(lines[3]["message"]["toolName"], "ask");
+}
+
+#[test]
+fn counts_a_request_the_model_refused_for_its_length() {
+    let refusal = r#"400: {"code":400,"message":"request (9404 tokens) exceeds the available context size (6144 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":9404,"n_ctx":6144}"#;
+    assert_eq!(asked_tokens(refusal), Some(9404));
+    assert!(failure(refusal).starts_with(crate::local_turn::NO_FIT));
+    assert_eq!(asked_tokens("529 overloaded"), None);
+    assert_eq!(failure("529 overloaded"), "529 overloaded");
 }

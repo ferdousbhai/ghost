@@ -123,6 +123,12 @@ fn failure(message: &str) -> String {
     }
 }
 
+/// How many tokens a request was, in llama-server's refusal of one longer than its context, as pi passes it on.
+fn asked_tokens(error: &str) -> Option<u64> {
+    let refusal = serde_json::from_str::<Value>(&error[error.find('{')?..]).ok()?;
+    refusal["n_prompt_tokens"].as_u64().or_else(|| refusal["error"]["n_prompt_tokens"].as_u64())
+}
+
 /// What a pass has come to, as pi's events tell it.
 struct Reading<'a> {
     input: &'a PassInput,
@@ -176,6 +182,10 @@ impl Reading<'_> {
             "message_end" if event["message"]["role"] == "assistant" => {
                 let message = &event["message"];
                 self.error = (message["stopReason"] == "error").then(|| message["errorMessage"].as_str().unwrap_or("The model failed.").to_string());
+                // A request refused for its length is counted too, so the next turn starts with a handoff.
+                if let Some(tokens) = self.error.as_deref().and_then(asked_tokens) {
+                    on_event(PassEvent::Context { tokens, characters: self.characters });
+                }
                 if let Some(tokens) = message["usage"]["totalTokens"].as_u64().filter(|tokens| *tokens > 0) {
                     on_event(PassEvent::Context { tokens, characters: self.characters });
                 }

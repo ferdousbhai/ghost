@@ -39,6 +39,12 @@ export default function (pi: any) {
   // The local model is never handed its own reasoning back, in a turn or after it: the conversation as ghostd
   // replays it has none, and the server reads again whatever differs. A model of pi's own keeps what it needs.
   if (endpoint) {
+    // Nor is an answer given a length: pi sets one from its own guess at the room left, which near a full
+    // context is next to none; the model's server knows its context and ends an answer there itself.
+    pi.on("before_provider_request", (event: any) => {
+      const { max_completion_tokens: _guessed, max_tokens: _too, ...payload } = event.payload;
+      return payload;
+    });
     pi.on("context", (event: any) => ({
       messages: event.messages.map((message: any) =>
         message.role === "assistant" ? { ...message, content: message.content.filter((part: any) => part.type !== "thinking") } : message,

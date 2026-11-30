@@ -60,10 +60,12 @@ Git history.
      27, 22, 8, 8 and 4 s on ghostd's loop and 31, 26, 4, 4 and 5 s through pi,
      all answers right, and a conversation replayed to pi reaches the model
      byte for byte as first sent. With no local model the same turns took 1 to
-     4 s on pi's signed-in model. Not tried through pi: a handoff, a
-     conversation that outgrows the context, a turn stopped mid-command, and a
-     prompt the model takes more than five minutes to read (pi's request
-     timeout).
+     4 s on pi's signed-in model. With `contextSize` 6000, through pi: a turn
+     stopped mid-command ended its command; a handoff wrote a topic document
+     and its note, and the turn after answered from them; a turn too long for
+     the context said so and the next turn answered. Not tried: a prompt the
+     model takes more than five minutes to read (pi's request timeout), and
+     the bar and the page on a ghost answered through pi.
   3. Not done: delete ghostd's loop (`LocalAnswerer`) and the switch.
   4. Not done: the choice of model. Omarchy's engine (`omarchy-local-ai`,
      `omarchy models use best text`) where it has a model, which Ghost then
