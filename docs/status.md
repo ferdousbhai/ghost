@@ -64,8 +64,9 @@ Git history.
      stopped mid-command ended its command; a handoff wrote a topic document
      and its note, and the turn after answered from them; a turn too long for
      the context said so and the next turn answered. Not tried: a prompt the
-     model takes more than five minutes to read (pi's request timeout), and
-     the bar and the page on a ghost answered through pi.
+     model takes more than five minutes to read (pi's request timeout is
+     lifted for the local model, which a short delay showed works), and the
+     bar and the page on a ghost answered through pi.
   3. Not done: delete ghostd's loop (`LocalAnswerer`) and the switch.
   4. Not done: the choice of model. Omarchy's engine (`omarchy-local-ai`,
      `omarchy models use best text`) where it has a model, which Ghost then

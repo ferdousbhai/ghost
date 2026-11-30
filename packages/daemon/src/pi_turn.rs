@@ -22,6 +22,10 @@ const LATEST_CHARS: usize = 4_000;
 const BARE: [&str; 8] =
     ["--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp", "--no-themes", "--offline", "--no-builtin-tools"];
 
+/// pi's settings where the local model answers, in place of the owner's own for pi, which it then needs none of: a
+/// long conversation is read for minutes before the first token, and pi gives a request five.
+const LOCAL_SETTINGS: &str = r#"{"httpIdleTimeoutMs":"disabled"}"#;
+
 /// pi, as what answers turns.
 pub struct PiAnswerer {
     /// The model ghostd runs, which pi is pointed at; None, pi answers on the model it is set to.
@@ -244,6 +248,8 @@ impl PiAnswerer {
             .and_then(|()| write("prompt", persona))
             .and_then(|()| write("tools.json", &tools.to_string()))
             .and_then(|()| write("session.jsonl", &session(history, cwd)))
+            .and_then(|()| std::fs::create_dir(files.0.join("agent")))
+            .and_then(|()| write("agent/settings.json", LOCAL_SETTINGS))
             .map_err(|error| format!("pi's files could not be written in {}: {error}", self.scratch.display()))?;
         Ok(files)
     }
@@ -263,7 +269,7 @@ impl PiAnswerer {
         on_output: impl FnMut(&str),
     ) -> Result<(), String> {
         let file = |name: &str| files.0.join(name).to_string_lossy().into_owned();
-        let (extension, session) = (file("ghost.ts"), file("session.jsonl"));
+        let (extension, session, agent) = (file("ghost.ts"), file("session.jsonl"), file("agent"));
         let mut argv =
             vec![self.pi.as_str(), "--print", "--mode", if tools { "json" } else { "text" }, "--extension", &extension, "--session", &session];
         argv.extend(BARE);
@@ -280,7 +286,7 @@ impl PiAnswerer {
             env.insert("GHOST_PI_KEY".to_string(), endpoint.key.clone());
             env.insert("GHOST_PI_MODEL".to_string(), name.clone());
             env.insert("GHOST_PI_CONTEXT".to_string(), model.context_size().to_string());
-            argv.extend(["--provider", "ghost", "--model", &name, "--thinking", &effort]);
+            argv.extend(["--provider", "ghost", "--model", &name, "--thinking", &effort, "--agent-dir", &agent]);
         }
         // The prompt goes in by stdin: an argument has a length it cannot pass.
         let exit = run_process(
