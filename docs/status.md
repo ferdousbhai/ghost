@@ -27,12 +27,11 @@ Git history.
   write them.
 - The bar on a real desktop: dictation into it, and turning to another
   window putting it away.
-- The bar and `ghost` command against a ghost on a second physical machine
-  (`ghost` in the config, 2026-11-28): proven only by `ghost status` through
-  this machine's own Serve address, and by the tests' stand-in for Serve.
-  The same holds for `ghost use` and the bar's offer (2026-11-28): a ghost
-  has been saved, and the bar's rows chosen, only against that stand-in and
-  a stand-in `tailscale`.
+- The bar against a ghost on a second physical machine: its prompt naming
+  that machine, its offer of ghosts on a machine with no model, and dictation
+  into it. The `ghost` command is proven there (2026-11-30, from a ThinkPad
+  to this machine over Tailscale Serve): `ghost use alarm`, `ghost status`
+  and a turn that streamed its answer.
 - The page (`packages/web`) as one chat per machine is not published, and its
   own list of what is unverified is in
   [its README](../packages/web/README.md#not-yet-verified).
@@ -56,7 +55,7 @@ Git history.
 
 ## Releases
 
-The last release is 0.14.3 (2026-11-30). Omarchy's package repository follows each
+The last release is 0.14.4 (2026-11-30). Omarchy's package repository follows each
 release by itself: a bot opens the version's pull request there within six
 hours and merges it once the package builds and loads on every ring. Its
 recipe is this repository's (omacom/omarchy-pkgs #3712, merged 2026-11-28).
@@ -65,7 +64,9 @@ and Omarchy builds once against the newest OpenSSL and ships that build to
 machines with an older one. Since 0.14.3 the client's TLS is the system's
 libcurl, named the same on every ring, and the package step refuses a binary
 linked to anything whose name is not (`packaging/release/check-links.sh`).
-Whether Omarchy's build of 0.14.3 passes is still to be seen.
+0.14.3's client crashed on reaching another machine's ghost (HTTP/2 agreed
+on in the handshake); 0.14.4 is the fix. Whether Omarchy's build of it
+passes is still to be seen.
 `curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash` installs a
 release ahead of Omarchy's sync. The page is published by
 `packages/web/publish.sh`, on the owner's go, as the Cloudflare Worker that
