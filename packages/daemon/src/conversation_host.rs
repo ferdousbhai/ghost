@@ -1007,7 +1007,7 @@ impl ConversationHost {
             close();
         }
         if let Some(model) = &self.inner.local_model {
-            model.stop("daemon stopping");
+            model.close();
         }
     }
 }

@@ -59,6 +59,8 @@ const SLOT_SAVING: &str = "slot.saving";
 /// minutes. The unit's `TimeoutStopSec` is longer than this and `STOP_GRACE`
 /// together (a test below holds it to that), so a stop never kills a save.
 const SLOT_TIMEOUT: Duration = Duration::from_secs(120);
+/// What a turn is told when it asks for the model as the daemon stops.
+const CLOSED: &str = "The local model is stopped: ghostd is stopping.";
 
 #[derive(Default)]
 struct State {
@@ -68,6 +70,8 @@ struct State {
     /// A stop is saving the slot and ending the server; a turn that arrives meanwhile waits to start the next.
     stopping: bool,
     users: u32,
+    /// The daemon is stopping: no server is started again.
+    closed: bool,
     /// Bumped whenever the idle clock restarts, so a superseded timer does nothing.
     idle_generation: u64,
 }
@@ -186,6 +190,10 @@ impl LocalModel {
         state.users += 1;
         state.idle_generation += 1;
         state = inner.changed.wait_while(state, |state| state.stopping).unwrap();
+        if state.closed {
+            state.users = state.users.saturating_sub(1);
+            return Err(CLOSED.to_string());
+        }
         // A server that died since its last turn is started again.
         if state.child.as_mut().is_some_and(|child| !matches!(child.try_wait(), Ok(None))) {
             state.child = None;
@@ -214,11 +222,18 @@ impl LocalModel {
         let started = self.start();
         let mut state = inner.state.lock().unwrap();
         state.loading = false;
-        if let Ok(endpoint) = &started {
+        // Closed while it loaded: the server that came up is ended, not left behind the daemon.
+        let closed = state.closed;
+        if let (Ok(endpoint), false) = (&started, closed) {
             state.endpoint = Some(endpoint.clone());
         }
         drop(state);
         inner.changed.notify_all();
+        if closed {
+            self.end_server("daemon stopping");
+            self.release();
+            return Err(CLOSED.to_string());
+        }
         if started.is_err() {
             self.release();
         }
@@ -358,6 +373,13 @@ impl LocalModel {
         Err("The local model took too long to load.".to_string())
     }
 
+    /// Stop the server for good, as the daemon stops: a turn or a handoff still about to ask for it is refused, so
+    /// that none starts a server the daemon will not be there to end.
+    pub fn close(&self) {
+        self.inner.state.lock().unwrap().closed = true;
+        self.stop("daemon stopping");
+    }
+
     /// Stop the server now, saving its slot first; the next local turn starts it again and restores it.
     pub fn stop(&self, why: &str) {
         let endpoint = {
@@ -457,6 +479,18 @@ mod tests {
         assert_eq!(error, "The local model could not start: exited with status 3\ntwo\nthree\nfour\nerror: cannot open the model");
         let state = model.inner.state.lock().unwrap();
         assert!(state.child.is_none() && state.endpoint.is_none() && !state.loading && state.users == 0);
+        drop(state);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_closed_model_starts_no_server_again() {
+        let directory = scratch();
+        let model = model(&directory, "/nowhere/llama-server");
+        model.close();
+        assert_eq!(model.acquire(None).unwrap_err(), CLOSED);
+        let state = model.inner.state.lock().unwrap();
+        assert!(state.child.is_none() && !state.loading && state.users == 0);
         drop(state);
         std::fs::remove_dir_all(directory).unwrap();
     }

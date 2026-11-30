@@ -131,6 +131,7 @@ GHOST_HOME="$task_canary_dir/ghost" \
 GHOSTD_CONFIG="$task_canary_dir/config.json" \
 GHOSTD_HOOKS="$task_canary_dir/hooks.json" \
 XDG_STATE_HOME="$task_canary_dir/state" \
+XDG_CACHE_HOME="$task_canary_dir/cache" \
   target/release/ghostd --port 7799
 ```
 
@@ -140,7 +141,9 @@ with `GHOSTD_PORT=7799` and
 before deleting the scratch directory. Functional verification of the bar
 uses `packages/bar/dev/qa.sh`, never the owner's session.
 
-The scratch `GHOSTD_HOOKS` is what keeps the owner's live hooks from running.
+The scratch `GHOSTD_HOOKS` is what keeps the owner's live hooks from running,
+and the scratch `XDG_CACHE_HOME` what keeps a canary with a local model from
+saving its model's state over the live ghost's.
 Every canary uses its own ghost home.
 
 ## Rollback
