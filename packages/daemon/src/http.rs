@@ -774,6 +774,9 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![certificate.clone()], key)
             .unwrap();
+        // As Tailscale Serve does, it offers HTTP/2 first: the client must ask for HTTP/1.1 alone.
+        let mut config = config;
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let config = Arc::new(config);
         let listener = TcpListener::bind(local()).unwrap();
         let address = listener.local_addr().unwrap();
@@ -800,7 +803,8 @@ mod tests {
                         release.wait(Duration::from_secs(30));
                         let _ = stream.write_all(b"0\r\n\r\n");
                     } else {
-                        let body = json!({ "host": host }).to_string();
+                        let agreed = stream.conn.alpn_protocol().map(|agreed| String::from_utf8_lossy(agreed).into_owned());
+                        let body = json!({ "host": host, "agreed": agreed }).to_string();
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len());
                     }
                     stream.conn.send_close_notify();
@@ -842,7 +846,10 @@ mod tests {
         // Trusted and named: the answer, asked for by host name and port.
         let mut response = send_over(request(named("localhost"), "/", None), trusting).unwrap();
         assert_eq!(response.status, 200);
-        assert_eq!(serde_json::from_str::<Value>(&response.text(4096).unwrap()).unwrap(), json!({ "host": format!("localhost:{}", address.port()) }));
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.text(4096).unwrap()).unwrap(),
+            json!({ "host": format!("localhost:{}", address.port()), "agreed": "http/1.1" })
+        );
 
         // A stream: its event arrives while the turn goes on, the read after it waits, and an abort from another
         // thread ends that read.

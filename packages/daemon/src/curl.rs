@@ -37,6 +37,7 @@ unsafe extern "C" {
 // From curl/curl.h, which names them for good: a number there is never reused.
 const GLOBAL_DEFAULT: c_long = 3;
 const OPT_NOPROGRESS: c_int = 43;
+const OPT_HTTP_VERSION: c_int = 84;
 const OPT_NOSIGNAL: c_int = 99;
 const OPT_CONNECT_ONLY: c_int = 141;
 const OPT_CONNECTTIMEOUT_MS: c_int = 156;
@@ -46,6 +47,7 @@ const OPT_XFERINFODATA: c_int = 10057;
 const OPT_CAINFO: c_int = 10065;
 const OPT_XFERINFOFUNCTION: c_int = 20219;
 const INFO_ACTIVESOCKET: c_int = 0x500000 + 44;
+const HTTP_VERSION_1_1: c_long = 2;
 const E_OK: c_int = 0;
 const E_OPERATION_TIMEDOUT: c_int = 28;
 const E_AGAIN: c_int = 81;
@@ -102,6 +104,9 @@ pub(crate) fn connect(host: &str, port: u16, timeout: Option<Duration>, abort: O
         curl_easy_setopt(easy, OPT_URL, url.as_ptr());
         // Connect, shake hands and stop: the bytes after that are ours.
         curl_easy_setopt(easy, OPT_CONNECT_ONLY, 1 as c_long);
+        // HTTP/1.1 is what `http` speaks over these bytes, so it is all the handshake offers: where HTTP/2 was
+        // agreed on instead (Tailscale Serve offers both), libcurl read the answer as HTTP/2 frames and crashed.
+        curl_easy_setopt(easy, OPT_HTTP_VERSION, HTTP_VERSION_1_1);
         // Signals are the process's, not a library's: several threads connect.
         curl_easy_setopt(easy, OPT_NOSIGNAL, 1 as c_long);
         curl_easy_setopt(easy, OPT_CONNECTTIMEOUT_MS, milliseconds);
