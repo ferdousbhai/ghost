@@ -8,16 +8,16 @@ Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at t
 
 ## Authoritative contract
 
-`CONTRACTS.md` defines the ghost-home layout, daemon API, the local model's loop, package boundaries, and lifecycle invariants. Read and update it with every contract change; do not duplicate those contracts here or in code comments. It stays trustworthy only through use: when you find a claim the code contradicts, fixing that drift (doc or code, whichever is wrong) is part of the task at hand, not a follow-up.
+`CONTRACTS.md` defines the ghost-home layout, daemon API, the local model and what runs a pass on it, package boundaries, and lifecycle invariants. Read and update it with every contract change; do not duplicate those contracts here or in code comments. It stays trustworthy only through use: when you find a claim the code contradicts, fixing that drift (doc or code, whichever is wrong) is part of the task at hand, not a follow-up.
 
 ## Glossary
 
 - **owner** — the one person this machine and its ghost belong to. There is no other user role.
 - **ghost** — a machine's one persona, reached from elsewhere over Tailscale; **ghost home** — its directory, `~/.local/share/ghost/` (layout in `CONTRACTS.md`); **character** — `character.md` there, the whole of who the ghost is.
-- **local model** — the GGUF model ghostd runs and loops over; every turn runs on it. **coding agent** — an agent CLI the owner already has (claude, codex, agy), which the model runs from its shell.
+- **local model** — the GGUF model ghostd runs; every turn runs on it, through **pi**, the agent harness Omarchy installs, which is given the ghost's prompt and tools and none of its own. **coding agent** — an agent CLI the owner already has (claude, codex, agy), which the model runs from its shell.
 - **daemon** (`ghostd`) — the HTTP API that owns the conversation; **bar** (`ghost-bar`) — the prompt near the bottom of the screen with the answer above it, a client of it. Ghost has no window. **page** — summonghost.com (`packages/web`), the client on a phone.
 - **conversation** — the one continuous exchange between the owner and the ghost; there are no threads.
-- **turn** — one owner message and all the ghost does in answer to it; **pass** — one run of the model's loop inside a turn (a hook's continuation or a follow-up starts another).
+- **turn** — one owner message and all the ghost does in answer to it; **pass** — one run of pi inside a turn (a hook's continuation or a follow-up starts another).
 - **follow-up** — text sent while a turn runs, which becomes that turn's next pass.
 - **handoff** — the background pass, near the model's context limit, that brings the topic documents up to date and writes the note later turns are handed in place of the conversation before it.
 - **topic documents** — `topics/*.md` in the ghost home, one per topic the conversation has dealt with: the ghost's own memory, which outlives the conversation. The owner-shared memory is the `Notes` folder of their Documents.

@@ -5,8 +5,8 @@ use super::fake_answerer::{Fake, FakeTurn, Gate, Seen, replies, said, says};
 use super::*;
 use crate::config::LocalModelConfig;
 use crate::hooks::HookCommandResult;
-use crate::local_turn::Answerer;
 use crate::sidecars::{question_path, read_path};
+use crate::turn::Answerer;
 use std::sync::OnceLock;
 use std::thread::JoinHandle;
 
@@ -152,7 +152,7 @@ fn assert_has(events: &[Value], expected: Value) {
 
 /// What a handoff asks while the ghost has no topic documents yet.
 fn handoff_prompt(home: &Scratch) -> String {
-    crate::local_turn::handoff_prompt(&home.topics_dir(), None)
+    crate::turn::handoff_prompt(&home.topics_dir(), None)
 }
 
 fn messages(host: &ConversationHost) -> Vec<Value> {
@@ -1519,6 +1519,7 @@ fn complete_answers_a_session_stop_hook_while_the_turn_awaiting_it_holds_its_adm
 
 #[test]
 fn complete_runs_on_the_daemons_own_local_model_with_no_persona_or_tools() {
+    let Some(pi) = crate::pi_turn::tests::pi() else { return };
     let home = Scratch::new();
     // A stand-in llama-server, already answering: it keeps what each request asked and says " APPROVE " to every chat.
     let asked = Seen::new();
@@ -1530,7 +1531,8 @@ fn complete_runs_on_the_daemons_own_local_model_with_no_persona_or_tools() {
         let body: Value = serde_json::from_slice(&request.read_body(1 << 20).unwrap_or_default()).unwrap_or(Value::Null);
         kept.push(json!({ "path": request.path, "messages": body["messages"], "tools": body.get("tools").is_some() }));
         let reply = json!({ "choices": [{ "delta": { "content": " APPROVE " } }] });
-        responder.bytes(200, &[("content-type", "text/event-stream")], format!("data: {reply}\n\ndata: [DONE]\n\n").as_bytes());
+        let end = json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] });
+        responder.bytes(200, &[("content-type", "text/event-stream")], format!("data: {reply}\n\ndata: {end}\n\ndata: [DONE]\n\n").as_bytes());
     })
     .unwrap();
     // Nothing here is ever run: the model's server is that one.
@@ -1543,7 +1545,8 @@ fn complete_runs_on_the_daemons_own_local_model_with_no_persona_or_tools() {
     };
     let endpoint = crate::local_model::Endpoint { address: server.address, key: "k".to_string() };
     let model = LocalModel::with_endpoint(config, Logger::silent(), home.env(), endpoint);
-    let host = ConversationHost::new(ConversationHostOptions { local_model: Some(model), ..home.options(None) });
+    let answerer = crate::pi_turn::PiAnswerer { model: Some(model.clone()), pi, scratch: home.root.join("pi"), env: home.env() };
+    let host = ConversationHost::new(ConversationHostOptions { local_model: Some(model), answerer: Some(Arc::new(answerer)), ..home.options(None) });
 
     let answer = host.complete("Review this.", &Abort::new());
     host.shut_down();
@@ -1553,7 +1556,7 @@ fn complete_runs_on_the_daemons_own_local_model_with_no_persona_or_tools() {
     assert_eq!(
         asked.all(),
         vec![
-            json!({ "path": "/v1/chat/completions", "messages": [{ "role": "user", "content": "Review this." }], "tools": false }),
+            json!({ "path": "/v1/chat/completions", "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Review this." }] }], "tools": false }),
             json!({ "path": "/slots/0", "messages": null, "tools": false }),
         ]
     );

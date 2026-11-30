@@ -53,9 +53,7 @@ Git history.
   silently, and what is answering is to be named in `ghost status`, the bar
   and the page. pi is given the ghost's prompt and its two tools and nothing
   of its own (`pi_turn.rs`, `pi_extension.ts`). In order:
-  1. Done: pi answers behind `GHOST_ANSWERER=pi` in ghostd's environment, a
-     trial switch. With `local.model` it answers on that model; with none, on
-     the model pi is set to.
+  1. Done: pi can answer a turn, first behind a trial switch.
   2. Done on this machine, one run each on Inkling 2 Mini: five turns took
      27, 22, 8, 8 and 4 s on ghostd's loop and 31, 26, 4, 4 and 5 s through pi,
      all answers right, and a conversation replayed to pi reaches the model
@@ -67,7 +65,12 @@ Git history.
      model takes more than five minutes to read (pi's request timeout is
      lifted for the local model, which a short delay showed works), and the
      bar and the page on a ghost answered through pi.
-  3. Not done: delete ghostd's loop (`LocalAnswerer`) and the switch.
+  3. Done (2026-12-01), not released: ghostd's own loop and the switch are
+     gone, pi answers every turn on `local.model`, and the package depends on
+     `pi-coding-agent`. A command's output now reaches the model as pi's
+     shell bounds it (its last 2000 lines or 50 KB, where ghostd's loop gave
+     200 000 characters), so one command outgrows the context far less
+     easily. With no `local.model` nothing answers yet.
   4. Not done: the choice of model. Omarchy's engine (`omarchy-local-ai`,
      `omarchy models use best text`) where it has a model, which Ghost then
      neither names nor downloads; else the owner's choice of Ghost's own

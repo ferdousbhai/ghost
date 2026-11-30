@@ -22,9 +22,10 @@ to reuse. Ask the owner before breaking these rules.
 Ghost owns persona and history. The owner's data stays in the products that
 hold it, each with its own app; the ghost reaches it from its shell, through
 each product's command line and skill, and Ghost keeps no second view of it.
-A [local model](#local-model), which ghostd runs and loops over itself,
-answers every turn, so the owner's data stays on the machine; Ghost runs no
-turn on a cloud model. A coding agent the owner has (Claude Code, Codex,
+A [local model](#local-model), which ghostd runs, answers every turn, so the
+owner's data stays on the machine; Ghost runs no turn on a cloud model. The
+loop over it is pi's, the agent harness Omarchy installs, given the ghost's
+prompt and tools and none of its own. A coding agent the owner has (Claude Code, Codex,
 Antigravity) is a command the model runs from its shell, with that agent's
 own sign-in, tools, and limits.
 `ghostd` owns the conversation and its state transitions; the bar and CLI are
@@ -483,7 +484,7 @@ CLI, user unit, docs and licenses, and the bar with its launcher entry and
 icons. Removing it preserves owner data.
 
 - [`packages/daemon`](packages/daemon/src/daemon.rs) owns the ghost home and the
-  persona prompt, configuration, authentication, the conversation, the local model and its loop, hooks, lifecycle,
+  persona prompt, configuration, authentication, the conversation, the local model and the passes pi runs on it, hooks, lifecycle,
   HTTP, and the `ghost` CLI. It is a native Rust binary.
 - [`packages/bar`](packages/bar/README.md) is Ghost's bar (`ghost-bar`, app
   id `io.github.ferdousbhai.Ghost`): a prompt near the bottom of the screen
@@ -561,9 +562,26 @@ writes `slot.saving`, which becomes `slot.bin` by rename once whole, and
 `slot.json` is written last, so a save that fails or is cut leaves no slot.
 The conversation the slot held is then not read again.
 
-A pass ([`local_turn.rs`](packages/daemon/src/local_turn.rs)) is the
-smallest loop that works: it sends the ghost's whole system prompt as the system message, the same bytes every turn; then the
-conversation so far as the messages it was (`conversation_messages`: what
+A pass is one run of pi ([`pi_turn.rs`](packages/daemon/src/pi_turn.rs)),
+the agent harness Omarchy installs (`pi-coding-agent`, which the package
+depends on: 125 MiB that an Omarchy machine already has), pointed at ghostd's
+`llama-server`. Ghost keeps no loop of its own. pi is given nothing of its
+own and nothing of the owner's setup for it: no extensions, skills, context
+files, prompt templates, MCP servers, themes or built-in tools, no settings,
+no start-up fetch, no compaction, and no session it keeps. One extension of
+Ghost's ([`pi_extension.ts`](packages/daemon/src/pi_extension.ts)) puts the
+ghost's whole system prompt in place of pi's and declares the two tools
+below, so what the model is sent is Ghost's and no more. For this model pi
+also sets no length for an answer, puts no time limit on a request (a long
+conversation is read for minutes before the first token) and does not ask
+again after a failed one. A pass's files (the extension, the prompt, and the
+conversation written as a pi session) are in a 0700 directory of its own
+under `$XDG_STATE_HOME/ghost/pi`, removed when the pass ends; what a pass
+that never ended left there goes at the daemon's next start.
+
+The model is sent the ghost's whole system prompt as the system message, the same bytes every turn; then the
+conversation so far as the messages it was (`conversation_messages` in
+[`turn.rs`](packages/daemon/src/turn.rs): what
 each side said, and each earlier call with what it returned, whole;
 reasoning is not handed on);
 then the prompt. Nothing in it changes between turns, the time included (the
@@ -613,7 +631,7 @@ A request the server refuses for length is retried once with the newest of
 the conversation that fits, and the handoff that follows is written from
 that same newest part.
 
-It offers two tools ([`local_turn.rs`](packages/daemon/src/local_turn.rs)).
+It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs).
 `ask(question, options)` puts a question to the owner: 2 to 4 ways forward
 the model has worked out, the one it recommends first (any other number is refused,
 said to the model). It records the conversation's open question
@@ -636,13 +654,16 @@ prints nothing until it ends), `codex exec` and `agy -p`: Omarchy's default agen
 ([`coding_agent.rs`](packages/daemon/src/coding_agent.rs)); otherwise it names none. Ghost teaches the
 model no command of its own for this.
 
-The loop runs the model's commands until it answers without one. There is no
+pi runs the model's commands until it answers without one. There is no
 cap on rounds, no final round without the tool, and no trimming of the
-conversation: a turn that runs on is the owner's to stop, which ends the
+conversation: a turn that runs on is the owner's to stop, which ends pi, the
 running command and everything it started. A command cannot be typed into.
-One result is bounded at 200 000 characters, its start and its end kept and
-what lies between counted, and reaches the model inside a bare `<output>` block. A call that is neither `bash` with a `command`
-nor `ask` is answered with what was wrong, and nothing runs.
+The shell is pi's own, so one result is bounded as pi bounds it: the last
+2000 lines or 50 KB of what was printed, whichever is less, with the whole
+of a longer output in a file under `/tmp` that the result names, and a
+status other than 0 said after it. It reaches the model inside a bare
+`<output>` block. A call that is neither `bash` with a `command` nor `ask`
+is answered with what was wrong, and nothing runs.
 
 ## Lifecycle invariants
 

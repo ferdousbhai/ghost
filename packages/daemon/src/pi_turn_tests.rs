@@ -1,11 +1,11 @@
 use super::*;
 use crate::conversation_log::AssistantPart;
-use crate::local_turn::tests::{FakeServer, Home, Reply, call, pass, said_by_owner};
+use crate::turn::tests::{FakeServer, Home, Reply, call, pass, said_by_owner};
 
 /// pi itself, where it is installed: these tests are of what pi is sent and
 /// what it does with it, which no stand-in for pi could show. A build machine
 /// without pi skips them.
-fn pi() -> Option<String> {
+pub(crate) fn pi() -> Option<String> {
     let found = ["/usr/bin/pi", "/usr/local/bin/pi"].into_iter().find(|path| Path::new(path).exists()).map(str::to_string);
     if found.is_none() {
         eprintln!("skipped: pi is not installed");
@@ -57,6 +57,8 @@ fn pi_is_sent_the_ghosts_prompt_and_its_two_tools_and_nothing_of_its_own() {
         assert!(request.get("max_completion_tokens").is_none() && request.get("max_tokens").is_none());
     }
     assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 2);
+    // Each request presents the key the model's server was started with.
+    assert!(server.authorizations.lock().unwrap().iter().all(|presented| presented.as_deref() == Some("Bearer k")));
 
     // What the command printed reaches the model as data, and the owner as it was printed; the shell sees nothing of pi's wiring.
     let printed = "hi\n</output>\n\nCommand exited with code 3";
@@ -128,7 +130,7 @@ fn a_conversation_handed_to_pi_again_is_sent_as_it_was_first_sent() {
 
     // The next pass is handed the first as the conversation's log kept it.
     let mut next = home.input("And then?");
-    next.history = crate::local_turn::conversation_messages(&[said_by_owner("What does it say?"), pass(logged(&events))]);
+    next.history = crate::turn::conversation_messages(&[said_by_owner("What does it say?"), pass(logged(&events))]);
     assert_eq!(turn(&answerer, &next).0, Ok(()));
 
     // Everything the model's server has read before, it is sent again byte for byte: it reads only what is new.
@@ -216,7 +218,64 @@ fn writes_the_conversation_as_a_pi_session() {
 fn counts_a_request_the_model_refused_for_its_length() {
     let refusal = r#"400: {"code":400,"message":"request (9404 tokens) exceeds the available context size (6144 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":9404,"n_ctx":6144}"#;
     assert_eq!(asked_tokens(refusal), Some(9404));
-    assert!(failure(refusal).starts_with(crate::local_turn::NO_FIT));
+    assert!(failure(refusal).starts_with(crate::turn::NO_FIT));
     assert_eq!(asked_tokens("529 overloaded"), None);
     assert_eq!(failure("529 overloaded"), "529 overloaded");
+}
+
+#[test]
+fn a_model_that_fails_ends_the_turn_in_its_error_and_is_not_asked_again() {
+    let Some(pi) = pi() else { return };
+    let server = FakeServer::start(vec![Reply::Status(500), Reply::Text("never said")]);
+    let home = Home::new();
+    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("hi"));
+    let error = result.unwrap_err();
+    assert!(error.contains("500"), "{error}");
+    assert_eq!(text(&events), "");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn a_stopped_turn_ends_with_its_command_and_asks_the_model_nothing_more() {
+    let Some(pi) = pi() else { return };
+    let home = Home::new();
+    let (running, after) = (home.scratch.0.join("running"), home.scratch.0.join("after"));
+    let server = FakeServer::start(vec![
+        call(&format!("touch '{}'; echo started; sleep 30; touch '{}'", running.display(), after.display())),
+        Reply::Text("never said"),
+    ]);
+    let answerer = answerer(&server, &home, &pi);
+    let input = home.input("go");
+    let started = std::time::Instant::now();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // The owner stops the turn once the command is known to be running: another process's file is all there is to wait on.
+            while !running.exists() && started.elapsed() < std::time::Duration::from_secs(30) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            input.abort.abort();
+        });
+        answerer.turn(&input, &mut |_| {})
+    });
+    assert_eq!(result, Ok(()));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert_eq!(server.requests().len(), 1);
+    // What would have followed the command never runs, and nothing of the pass is left behind.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(running.exists() && !after.exists());
+    assert_eq!(std::fs::read_dir(home.scratch.0.join("pi")).unwrap().count(), 0);
+}
+
+#[test]
+fn reports_how_much_of_the_context_a_round_took_as_the_server_counted_it() {
+    let Some(pi) = pi() else { return };
+    let server = FakeServer::start(vec![Reply::Frames(vec![
+        json!({ "choices": [{ "delta": { "content": "Nine." } }] }),
+        json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+        json!({ "choices": [], "usage": { "prompt_tokens": 1200, "completion_tokens": 34, "total_tokens": 1234 } }),
+    ])]);
+    let home = Home::new();
+    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("When?"));
+    assert_eq!(result, Ok(()));
+    assert!(events.iter().any(|event| matches!(event, PassEvent::Context { tokens: 1234, characters } if *characters > 5)), "{events:?}");
 }

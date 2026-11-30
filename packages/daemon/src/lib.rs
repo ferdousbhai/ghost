@@ -21,7 +21,6 @@ mod home;
 mod hooks;
 pub mod http;
 mod local_model;
-mod local_turn;
 mod log;
 mod persona;
 mod pi_turn;
@@ -38,6 +37,7 @@ mod text;
 pub mod token;
 mod topics;
 mod trash;
+mod turn;
 mod xdg;
 
 /// The release version, the one in this crate's manifest.

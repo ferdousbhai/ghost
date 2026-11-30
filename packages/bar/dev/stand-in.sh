@@ -39,7 +39,8 @@ stand_in_ghostd() {
   local tools=$root/tools tool path
   mkdir -p "$tools"
   # By link, not by their directory: /usr/bin would bring the owner's real product CLIs and accounts with it.
-  for tool in sh bash env cat printf date sed gio git; do
+  # pi is what runs each pass, on the stand-in model server.
+  for tool in sh bash env cat printf date sed gio git pi; do
     path=$(command -v "$tool" 2>/dev/null) && ln -sf "$path" "$tools/$tool"
   done
 

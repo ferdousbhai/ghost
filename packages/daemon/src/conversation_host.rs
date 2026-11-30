@@ -1,5 +1,5 @@
-//! The ghost's one conversation, as ghostd hosts it: each turn runs on the
-//! local model (`local_turn.rs`) in the conversation directory with the ghost's
+//! The ghost's one conversation, as ghostd hosts it: each turn is answered
+//! through pi (`pi_turn.rs`) in the conversation directory with the ghost's
 //! persona, its output streamed to the client and recorded in the conversation
 //! log. ghostd owns the persona, the log, the owner's hooks, and the ghost's
 //! lifecycle; nothing of a turn leaves the machine unless a command the model
@@ -14,13 +14,13 @@ use crate::error::{GhostError, Result};
 use crate::home::{Home, is_seeded_character};
 use crate::hooks::{HookEvent, HookRunner, SESSION_STOP};
 use crate::local_model::LocalModel;
-use crate::local_turn::{Answerer, LocalAnswerer, PassEvent, PassInput, conversation_messages};
 use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
 use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::stable_policy_sections;
 use crate::sidecars::{OwnerQuestion, QUESTION_OPTIONS, read_question, read_read_at, remove_question, write_question, write_read_at};
 use crate::text;
+use crate::turn::{Answerer, PassEvent, PassInput, conversation_messages};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -48,9 +48,9 @@ pub struct ConversationHostOptions {
     pub hooks: Arc<HookRunner>,
     /// The app's link to this machine, for an alert's `url`.
     pub app_url: Option<AppUrl>,
-    /// The model ghostd runs (CONTRACTS.md "Local model"); without one no turn can run.
+    /// The model ghostd runs (CONTRACTS.md "Local model"): its context is the conversation's bound, and it is closed with the host.
     pub local_model: Option<LocalModel>,
-    /// What answers in place of the local model; a test supplies a script.
+    /// What answers turns (`pi_turn.rs`; a test supplies a script); without one no turn can run.
     pub answerer: Option<Arc<dyn Answerer>>,
     /// The owner's coding agent, which a turn's prompt names; None asks Omarchy.
     pub coding_agent: Option<CodingAgent>,
@@ -195,7 +195,6 @@ fn valid_question(text: &str, options: &[String]) -> Result<OwnerQuestion> {
 
 impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
-        let answerer = options.answerer.or_else(|| options.local_model.clone().map(|model| Arc::new(LocalAnswerer { model }) as Arc<dyn Answerer>));
         let env = options.env;
         let agent_env = env.clone();
         let coding_agent = options.coding_agent.unwrap_or_else(|| Box::new(move || choose_coding_agent(&agent_env)));
@@ -206,7 +205,7 @@ impl ConversationHost {
                 logger: options.logger,
                 hooks: options.hooks,
                 app_url: options.app_url,
-                answerer,
+                answerer: options.answerer,
                 coding_agent,
                 local_model: options.local_model,
                 env,
@@ -392,7 +391,7 @@ impl ConversationHost {
     /// that the first count replaces.
     fn context_used(&self, messages: &[Value]) -> u64 {
         let counted = self.inner.state.lock().unwrap().context.map(|(tokens, _)| tokens);
-        counted.unwrap_or((crate::local_turn::characters(messages) / 3) as u64)
+        counted.unwrap_or((crate::turn::characters(messages) / 3) as u64)
     }
 
     /// The newest of `messages` that fit in half the context, by how many
@@ -402,7 +401,7 @@ impl ConversationHost {
             Some((tokens, characters)) if tokens > 0 => (characters as f64 / tokens as f64).max(1.0),
             _ => 2.0,
         };
-        crate::local_turn::newest(messages, (self.context_size() as f64 / 2.0 * per_token) as usize)
+        crate::turn::newest(messages, (self.context_size() as f64 / 2.0 * per_token) as usize)
     }
 
     /// The conversation grows as long as the model's context permits. Once a
@@ -457,10 +456,10 @@ impl ConversationHost {
                 return;
             }
         }
-        let prompt = crate::local_turn::handoff_prompt(&topics, crate::topics::index(&topics).as_deref());
+        let prompt = crate::turn::handoff_prompt(&topics, crate::topics::index(&topics).as_deref());
         // Nobody is watching a handoff, and the owner is not there to be asked.
         let quiet: Emit = Arc::new(|_| {});
-        let ask: crate::local_turn::Ask = Arc::new(|_, _| Err("a handoff asks the owner nothing.".to_string()));
+        let ask: crate::turn::Ask = Arc::new(|_, _| Err("a handoff asks the owner nothing.".to_string()));
         let written = self.run_pass(prompt, history, &quiet, &mut 0, abort, ask);
         // The handoff's own requests are not the conversation: what the last turn counted still stands.
         self.inner.state.lock().unwrap().context = counted;
@@ -479,7 +478,7 @@ impl ConversationHost {
         let note = note.join("\n\n");
         if written.error.is_some() || note.trim().is_empty() {
             // The handoff itself outgrew the context: the next is written from the newest of the conversation that fits.
-            if written.error.as_deref().is_some_and(|error| error.starts_with(crate::local_turn::NO_FIT)) {
+            if written.error.as_deref().is_some_and(|error| error.starts_with(crate::turn::NO_FIT)) {
                 self.inner.state.lock().unwrap().outgrown = true;
             }
             self.inner.logger.warn("no handoff note was written", json!({ "reason": written.error }));
@@ -557,11 +556,11 @@ impl ConversationHost {
                 }
             };
             let host = self.clone();
-            let ask: crate::local_turn::Ask =
+            let ask: crate::turn::Ask =
                 Arc::new(move |question, options| host.set_question(question, options).map(|_| ()).map_err(|error| error.to_string()));
             let result = self.run_pass(pass_prompt, history, emit, blocks, abort, ask)?;
             // Refused for length before anything was said or done: once more, with what fits.
-            let refused = result.content.is_empty() && result.error.as_deref().is_some_and(|error| error.starts_with(crate::local_turn::NO_FIT));
+            let refused = result.content.is_empty() && result.error.as_deref().is_some_and(|error| error.starts_with(crate::turn::NO_FIT));
             if !refused || attempt > 0 {
                 break result;
             }
@@ -596,7 +595,7 @@ impl ConversationHost {
         emit: &Emit,
         blocks: &mut usize,
         abort: &Abort,
-        ask: crate::local_turn::Ask,
+        ask: crate::turn::Ask,
     ) -> Result<PassResult> {
         let Some(answerer) = self.inner.answerer.as_ref() else { return Err(GhostError::new("no_local_model", NO_LOCAL_MODEL, 409)) };
         let dir = self.dir();

@@ -61,7 +61,7 @@ export default function (pi: any) {
   const text = (text: string) => [{ type: "text", text }];
 
   // pi's shell, declared as the ghost declares it. What a command printed is
-  // someone else's words, so it goes inside <output> (`local_turn::printed`).
+  // someone else's words, so it goes inside <output> (`turn::printed`).
   const bash = createBashTool(process.cwd());
   const printed = (output: string) => `<output>\n${output.replace(/<\/(?=output)/gi, "<\\/")}\n</output>`;
   pi.registerTool({

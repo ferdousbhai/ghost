@@ -4,7 +4,7 @@
 //! given, so assertions are made against what a pass receives.
 use crate::abort::Abort;
 use crate::env::Env;
-use crate::local_turn::{Answerer, PassEvent, PassInput};
+use crate::turn::{Answerer, PassEvent, PassInput};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};

@@ -170,7 +170,7 @@ mod tests {
             .map(|section| (section["## ".len()..section.find('\n').expect("a heading line")].to_string(), text::len(section)))
             .collect();
         let mut told = Vec::new();
-        descriptions(&crate::local_turn::local_tools(), &mut told);
+        descriptions(&crate::turn::local_tools(), &mut told);
         sizes.push(("Tools".to_string(), told.iter().map(|description| text::len(description)).sum()));
         sizes
     }

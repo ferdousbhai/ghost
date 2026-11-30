@@ -23,6 +23,11 @@ const ANSWERS: [&str; 3] = ["The north pier", "The south pier", "Neither"];
 /// The command its one tool call runs: a shell builtin, so it needs nothing of the scratch home.
 const COMMAND: &str = "echo 'The boat leaves at nine from the north pier.'";
 
+/// How a reply ends, as a real server ends one: pi takes a stream with no finish reason for a broken one.
+fn ended(reason: &str) -> String {
+    format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": reason }] }))
+}
+
 fn llama_server(args: &[String]) {
     let port: u16 =
         args.iter().position(|arg| arg == "--port").and_then(|at| args.get(at + 1)).and_then(|port| port.parse().ok()).expect("--port <n>");
@@ -38,7 +43,7 @@ fn llama_server(args: &[String]) {
             if asking {
                 let call = json!([{ "index": 0, "id": "call-ask", "function": { "name": "ask", "arguments": json!({ "question": QUESTION, "options": ANSWERS }).to_string() } }]);
                 let _ = events.write(&format!("data: {}\n\n", json!({ "choices": [{ "delta": { "tool_calls": call } }] })));
-                let _ = events.write("data: [DONE]\n\n");
+                let _ = events.write(&ended("tool_calls"));
                 return;
             }
             if !answering {
@@ -53,7 +58,7 @@ fn llama_server(args: &[String]) {
                         return;
                     }
                 }
-                let _ = events.write("data: [DONE]\n\n");
+                let _ = events.write(&ended("tool_calls"));
                 return;
             }
             for word in REPLY.split_inclusive(' ') {
@@ -62,7 +67,7 @@ fn llama_server(args: &[String]) {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            let _ = events.write("data: [DONE]\n\n");
+            let _ = events.write(&ended("stop"));
         }
         _ => responder.bytes(404, &[], b"not found"),
     })

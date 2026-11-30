@@ -6,8 +6,8 @@
 //! it anew each pass and keeps nothing.
 use crate::abort::Abort;
 use crate::local_model::{Endpoint, LocalModel};
-use crate::local_turn::{Answerer, PassEvent, PassInput, characters, local_tools, tail_chars};
 use crate::process::{ProcessOptions, run_process};
+use crate::turn::{Answerer, PassEvent, PassInput, characters, local_tools, tail_chars};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt;
@@ -23,8 +23,9 @@ const BARE: [&str; 8] =
     ["--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp", "--no-themes", "--offline", "--no-builtin-tools"];
 
 /// pi's settings where the local model answers, in place of the owner's own for pi, which it then needs none of: a
-/// long conversation is read for minutes before the first token, and pi gives a request five.
-const LOCAL_SETTINGS: &str = r#"{"httpIdleTimeoutMs":"disabled"}"#;
+/// long conversation is read for minutes before the first token, and pi gives a request five; and a request this
+/// machine's own server failed is not asked again, as one a provider far away dropped is.
+const LOCAL_SETTINGS: &str = r#"{"httpIdleTimeoutMs":"disabled","retry":{"enabled":false}}"#;
 
 /// pi, as what answers turns.
 pub struct PiAnswerer {
@@ -47,7 +48,7 @@ impl Drop for Files {
     }
 }
 
-/// What a command printed, out of the `<output>` the extension put it in (`local_turn::printed`, undone).
+/// What a command printed, out of the `<output>` the extension put it in (`turn::printed`, undone).
 fn unprinted(text: &str) -> String {
     let Some(inner) = text.strip_prefix("<output>\n").and_then(|text| text.strip_suffix("\n</output>")) else { return text.to_string() };
     let mut plain = String::with_capacity(inner.len());
@@ -73,7 +74,7 @@ fn said(content: &Value) -> String {
 }
 
 /// The conversation so far as a pi session (pi's docs/session-format.md), from
-/// the chat messages it is kept as (`local_turn::conversation_messages`). Each
+/// the chat messages it is kept as (`turn::conversation_messages`). Each
 /// message is written as pi itself holds one, so that pi sends the model the
 /// same bytes it sent when the message was new, and the model's server reads
 /// only what it has not read.
@@ -116,12 +117,12 @@ pub(crate) fn session(history: &[Value], cwd: &Path) -> String {
 }
 
 /// What pi said went wrong, as a turn reports it: a request that was more
-/// than the model's context starts as `local_turn::NO_FIT` does, so the next
+/// than the model's context starts as `turn::NO_FIT` does, so the next
 /// turn starts with a handoff.
 fn failure(message: &str) -> String {
     let lower = message.to_lowercase();
     if lower.contains("context") && ["exceed", "too long", "too large", "n_ctx", "overflow"].iter().any(|sign| lower.contains(sign)) {
-        format!("{} ({message}).", crate::local_turn::NO_FIT)
+        format!("{} ({message}).", crate::turn::NO_FIT)
     } else {
         message.to_string()
     }
@@ -350,4 +351,4 @@ impl Answerer for PiAnswerer {
 
 #[cfg(test)]
 #[path = "pi_turn_tests.rs"]
-mod tests;
+pub(crate) mod tests;

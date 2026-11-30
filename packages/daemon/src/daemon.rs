@@ -206,14 +206,12 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let remote_serve = Arc::new(RemoteServe::new(config.port, &config.remote, tailscale.clone()));
     let links = remote_serve.clone();
     let local_model = config.local.clone().map(|local| LocalModel::new(local, logger.child(json!({ "part": "local-model" })), env.clone()));
-    // A trial, until pi's turns are measured against ghostd's own loop (docs/status.md): `GHOST_ANSWERER=pi` has
-    // pi answer, on the local model where there is one, else on the model pi is set to.
-    let answerer = (env.get("GHOST_ANSWERER").map(String::as_str) == Some("pi")).then(|| {
+    // pi answers every turn, on the local model: with none configured nothing answers.
+    let answerer = local_model.clone().map(|model| {
         let scratch = crate::xdg::base_dir(&env, crate::xdg::Base::State, home).join("ghost").join("pi");
         // What a pass that never ended left behind.
         let _ = std::fs::remove_dir_all(&scratch);
-        Arc::new(crate::pi_turn::PiAnswerer { model: local_model.clone(), pi: "pi".to_string(), scratch, env: env.clone() })
-            as Arc<dyn crate::local_turn::Answerer>
+        Arc::new(crate::pi_turn::PiAnswerer { model: Some(model), pi: "pi".to_string(), scratch, env: env.clone() }) as Arc<dyn crate::turn::Answerer>
     });
     let host = ConversationHost::new(ConversationHostOptions {
         ghost: ghost.clone(),
