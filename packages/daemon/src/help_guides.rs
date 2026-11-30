@@ -103,7 +103,7 @@ pub const BROWSER_LINES: &[&str] = &[
     r"changing browser configuration. Preserve existing flags and sign-ins; never",
     r"kill by name, move a live profile, or silently switch to an empty profile.",
     r"Launch a needed browser outside ghostd's cgroup with",
-    r"`systemd-run --user --scope chromium`. Do not expose CDP through Tailscale or",
+    r"`systemd-run --user --scope <their browser>`. Do not expose CDP through Tailscale or",
     r"a public interface. Unavailable CDP is a setup error, not permission to launch",
     r"a replacement browser.",
     r"",

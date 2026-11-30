@@ -4,15 +4,17 @@
 set -euo pipefail
 here="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
-chromium="${CHROMIUM:-$(command -v chromium || true)}"
-[[ -n "$chromium" ]] || { printf 'web check: chromium is not installed\n' >&2; exit 1; }
+# Whichever browser of Chromium's family the owner has: Omarchy lets them
+# choose, and one of them is not Chromium itself.
+chromium="${CHROMIUM:-$(command -v chromium google-chrome-stable brave | head -n 1)}"
+[[ -n "$chromium" ]] || { printf 'web check: no chromium, google-chrome-stable or brave is installed\n' >&2; exit 1; }
 
 scripts="$(cd "$here/public/js" && printf '%s,' *.js)"
 profile="$(mktemp -d "${TMPDIR:-/tmp}/ghost-web-check.XXXXXX")"
 trap 'rm -rf -- "$profile"' EXIT
 
 # --allow-file-access-from-files lets the page load its modules from disk.
-# The empty XDG_CONFIG_HOME keeps the owner's chromium-flags.conf (their
+# The empty XDG_CONFIG_HOME keeps the owner's flags file (chromium-flags.conf or chrome-flags.conf: their
 # profile, extensions and debugging port) out of this run.
 dom="$(XDG_CONFIG_HOME="$profile" timeout 60 "$chromium" --headless --disable-gpu --no-sandbox \
   --user-data-dir="$profile/data" --allow-file-access-from-files \
