@@ -58,6 +58,13 @@ for name in ghost ghost-bar; do
   [[ "$("$pkgdir/usr/bin/$name" --version)" == "$version" ]] || refuse "$name is not version $version"
 done
 
+# That they load here says nothing of a machine with older libraries: only
+# libraries named the same everywhere, and no glibc newer than this. Raising
+# it is a decision, to be checked against Omarchy's stable ring.
+bash "$source_root/packaging/release/check-links.sh" 2.39 \
+  "$pkgdir/usr/bin/ghostd" "$pkgdir/usr/bin/ghost" "$pkgdir/usr/bin/ghost-bar" ||
+  refuse 'a binary would not load on every machine the package is installed on'
+
 # A Chromium the ghost starts in the unit's cgroup needs its sandbox's user
 # namespaces.
 if grep -Eq '^[[:space:]]*RestrictNamespaces=' "$pkgdir/usr/lib/systemd/user/ghostd.service"; then

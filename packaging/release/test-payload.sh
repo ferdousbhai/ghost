@@ -35,4 +35,22 @@ for leaked in "$work/cargo/registry/src/x/lib.rs" "$work/home/src/ghost/main.rs"
   find -P "$work/leaked" -depth -delete
 done
 
+# A binary that links a library the check does not name, or needs a newer
+# glibc than it is allowed, is refused by name; one within both passes.
+links="$source_root/packaging/release/check-links.sh"
+printf 'int main(void) { return 0; }\n' > "$work/main.c"
+cc -o "$work/plain" "$work/main.c"
+cc -o "$work/zlib" "$work/main.c" -Wl,--no-as-needed -lz
+bash "$links" 2.39 "$work/plain" "$binaries/ghostd"
+if bash "$links" 2.39 "$work/zlib" 2> "$work/refusal"; then
+  printf 'check-links.sh accepted a binary linking libz\n' >&2
+  exit 1
+fi
+grep -Fq 'links libz.so.1, which' "$work/refusal"
+if bash "$links" 2.1 "$work/plain" 2> "$work/refusal"; then
+  printf 'check-links.sh accepted a binary above its glibc\n' >&2
+  exit 1
+fi
+grep -Eq 'needs glibc [0-9.]+, above the 2\.1 ' "$work/refusal"
+
 printf 'Package payload check passed\n'
