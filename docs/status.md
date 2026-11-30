@@ -56,16 +56,16 @@ Git history.
 
 ## Releases
 
-The last release is 0.14.2. Omarchy's package repository follows each
+The last release is 0.14.3 (2026-11-30). Omarchy's package repository follows each
 release by itself: a bot opens the version's pull request there within six
 hours and merges it once the package builds and loads on every ring. Its
 recipe is this repository's (omacom/omarchy-pkgs #3712, merged 2026-11-28).
-0.14.2 did not pass (#3915), so Omarchy still carries 0.14.1: its client
-linked the system's OpenSSL, and Omarchy builds once against the newest
-OpenSSL and ships that build to machines with an older one. The client's TLS
-is the system's libcurl since, named the same on every ring, which the next
-release carries; the package step now refuses a binary linked to anything
-whose name is not (`packaging/release/check-links.sh`).
+0.14.2 never reached it (#3915): its client linked the system's OpenSSL,
+and Omarchy builds once against the newest OpenSSL and ships that build to
+machines with an older one. Since 0.14.3 the client's TLS is the system's
+libcurl, named the same on every ring, and the package step refuses a binary
+linked to anything whose name is not (`packaging/release/check-links.sh`).
+Whether Omarchy's build of 0.14.3 passes is still to be seen.
 `curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash` installs a
 release ahead of Omarchy's sync. The page is published by
 `packages/web/publish.sh`, on the owner's go, as the Cloudflare Worker that
