@@ -1,0 +1,211 @@
+use super::*;
+use crate::conversation_log::AssistantPart;
+use crate::local_turn::tests::{FakeServer, Home, Reply, call, pass, said_by_owner};
+
+/// pi itself, where it is installed: these tests are of what pi is sent and
+/// what it does with it, which no stand-in for pi could show. A build machine
+/// without pi skips them.
+fn pi() -> Option<String> {
+    let found = ["/usr/bin/pi", "/usr/local/bin/pi"].into_iter().find(|path| Path::new(path).exists()).map(str::to_string);
+    if found.is_none() {
+        eprintln!("skipped: pi is not installed");
+    }
+    found
+}
+
+fn answerer(server: &FakeServer, home: &Home, pi: &str) -> PiAnswerer {
+    PiAnswerer { model: Some(server.model.clone()), pi: pi.to_string(), scratch: home.scratch.0.join("pi"), env: home.input("").env }
+}
+
+fn turn(answerer: &PiAnswerer, input: &PassInput) -> (Result<(), String>, Vec<PassEvent>) {
+    let mut events = Vec::new();
+    let result = answerer.turn(input, &mut |event| events.push(event));
+    (result, events)
+}
+
+fn text(events: &[PassEvent]) -> String {
+    events.iter().filter_map(|event| if let PassEvent::Text { delta, .. } = event { Some(delta.as_str()) } else { None }).collect()
+}
+
+#[test]
+fn pi_is_sent_the_ghosts_prompt_and_its_two_tools_and_nothing_of_its_own() {
+    let Some(pi) = pi() else { return };
+    let server = FakeServer::start(vec![call("echo hi; printf '<%soutput>' /; env | grep GHOST_PI_; exit 3"), Reply::Text("It said hi.")]);
+    let home = Home::new();
+    let answerer = answerer(&server, &home, &pi);
+    let input = home.input("What does it say?");
+    let (result, events) = turn(&answerer, &input);
+    assert_eq!(result, Ok(()));
+    assert_eq!(text(&events), "It said hi.");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        // The whole prompt is the ghost's, and the tools are its two as it declares them.
+        assert_eq!(request["messages"][0], json!({ "role": "system", "content": input.persona.trim_end() }));
+        let declared: Vec<Value> = request["tools"].as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
+        let ghosts: Vec<Value> = local_tools().as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
+        assert_eq!(declared.len(), 2);
+        for (declared, ghosts) in declared.iter().zip(&ghosts) {
+            assert_eq!(declared["name"], ghosts["name"]);
+            assert_eq!(declared["parameters"], ghosts["parameters"]);
+            assert_eq!(declared["description"].as_str().unwrap_or_default(), ghosts["description"].as_str().unwrap_or_default());
+        }
+        assert_eq!(request["model"], "gemma-test");
+        assert_eq!(request["reasoning_effort"], "low");
+    }
+    assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 2);
+
+    // What the command printed reaches the model as data, and the owner as it was printed; the shell sees nothing of pi's wiring.
+    let printed = "hi\n</output>\n\nCommand exited with code 3";
+    assert_eq!(requests[1]["messages"][3]["content"], format!("<output>\n{}\n</output>", printed.replace("</", "<\\/")));
+    let ended = events
+        .iter()
+        .find_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.as_str())) } else { None });
+    assert_eq!(ended, Some((true, printed)));
+    assert!(events.iter().any(
+        |event| matches!(event, PassEvent::ToolStart { name, args, .. } if name == "bash" && args["command"].as_str().unwrap().starts_with("echo hi"))
+    ));
+    // Nothing of the pass is left behind.
+    assert_eq!(std::fs::read_dir(home.scratch.0.join("pi")).unwrap().count(), 0);
+}
+
+/// A pass as the conversation's log keeps it, from its events (what `ConversationHost` does with them).
+fn logged(events: &[PassEvent]) -> Vec<AssistantPart> {
+    let mut content: Vec<AssistantPart> = Vec::new();
+    for event in events {
+        match event {
+            PassEvent::Text { delta, .. } => match content.last_mut() {
+                Some(AssistantPart::Text { text }) => text.push_str(delta),
+                _ => content.push(AssistantPart::Text { text: delta.clone() }),
+            },
+            PassEvent::Thinking { delta, .. } => match content.last_mut() {
+                Some(AssistantPart::Thinking { text }) => text.push_str(delta),
+                _ => content.push(AssistantPart::Thinking { text: delta.clone() }),
+            },
+            PassEvent::ToolStart { id, name, args } => {
+                content.push(AssistantPart::ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone(), failed: false, output: None })
+            }
+            PassEvent::ToolEnd { id: ended, is_error, output: returned } => {
+                for part in &mut content {
+                    if let AssistantPart::ToolCall { id, failed, output, .. } = part
+                        && id == ended
+                    {
+                        (*failed, *output) = (*is_error, Some(returned.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    content
+}
+
+#[test]
+fn a_conversation_handed_to_pi_again_is_sent_as_it_was_first_sent() {
+    let Some(pi) = pi() else { return };
+    let thought = |text: &str| json!({ "choices": [{ "delta": { "reasoning_content": text } }] });
+    let server = FakeServer::start(vec![
+        Reply::Frames(vec![
+            thought("I should look."),
+            json!({ "choices": [{ "delta": { "content": "Let me look." } }] }),
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call-1", "function": { "name": "bash", "arguments": "{\"command\": \"echo hi; exit 3\"}" } }] } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+        ]),
+        Reply::Frames(vec![
+            thought("It printed hi."),
+            json!({ "choices": [{ "delta": { "content": "It said hi." } }] }),
+            json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
+        ]),
+        Reply::Text("Nothing more."),
+    ]);
+    let home = Home::new();
+    let answerer = answerer(&server, &home, &pi);
+    let (result, events) = turn(&answerer, &home.input("What does it say?"));
+    assert_eq!(result, Ok(()));
+
+    // The next pass is handed the first as the conversation's log kept it.
+    let mut next = home.input("And then?");
+    next.history = crate::local_turn::conversation_messages(&[said_by_owner("What does it say?"), pass(logged(&events))]);
+    assert_eq!(turn(&answerer, &next).0, Ok(()));
+
+    // Everything the model's server has read before, it is sent again byte for byte: it reads only what is new.
+    let requests = server.requests();
+    let (live, replayed) = (requests[1]["messages"].as_array().unwrap(), requests[2]["messages"].as_array().unwrap());
+    assert_eq!(&replayed[..live.len()], &live[..]);
+    assert_eq!(replayed[live.len()], json!({ "role": "assistant", "content": "It said hi." }));
+    assert_eq!(replayed[live.len() + 1], json!({ "role": "user", "content": [{ "type": "text", "text": "And then?" }] }));
+    assert_eq!(replayed.len(), live.len() + 2);
+}
+
+#[test]
+fn a_question_through_pi_is_put_to_the_owner_and_ends_the_turn() {
+    let Some(pi) = pi() else { return };
+    let options = json!(["The pier: it is nearer", "The quay: it is quieter"]);
+    let server = FakeServer::start(vec![
+        Reply::Call("ask", json!({ "question": "Which way?", "options": ["only one"] })),
+        Reply::Call("ask", json!({ "question": "Which way?", "options": options })),
+        Reply::Text("never said"),
+    ]);
+    let home = Home::new();
+    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Where do I go?"));
+    assert_eq!(result, Ok(()));
+    assert_eq!(server.requests().len(), 2);
+    assert_eq!(
+        *home.asked.lock().unwrap(),
+        vec![("Which way?".to_string(), vec!["The pier: it is nearer".to_string(), "The quay: it is quieter".to_string()])]
+    );
+    assert_eq!(text(&events), "Which way?\n\n1. The pier: it is nearer\n2. The quay: it is quieter");
+    let ends: Vec<(bool, &str)> = events
+        .iter()
+        .filter_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.as_str())) } else { None })
+        .collect();
+    assert_eq!(ends, vec![(true, "Nothing was asked: offer 2 to 4 ways forward in options."), (false, "Asked.")]);
+}
+
+#[test]
+fn pi_completes_a_prompt_with_no_persona_conversation_or_tools() {
+    let Some(pi) = pi() else { return };
+    let server = FakeServer::start(vec![Reply::Text(" A title. ")]);
+    let home = Home::new();
+    assert_eq!(answerer(&server, &home, &pi).complete("Name this.", &Abort::new()), Ok("A title.".to_string()));
+    let request = &server.requests()[0];
+    assert_eq!(request["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(request["messages"][0]["role"], "user");
+    assert!(request.get("tools").is_none());
+}
+
+#[test]
+fn a_pi_that_cannot_start_is_the_turns_error() {
+    let server = FakeServer::start(vec![]);
+    let home = Home::new();
+    let (result, events) = turn(&answerer(&server, &home, "/nowhere/pi"), &home.input("Hello?"));
+    assert!(result.unwrap_err().starts_with("pi could not start (/nowhere/pi)"));
+    assert!(events.is_empty() && server.requests().is_empty());
+}
+
+#[test]
+fn takes_printed_output_back_out_of_its_label() {
+    assert_eq!(unprinted("<output>\nhi\n</output>"), "hi");
+    assert_eq!(unprinted("<output>\na <\\/output> b <\\/OUTPUT> c <\\/p>\n</output>"), "a </output> b </OUTPUT> c <\\/p>");
+    assert_eq!(unprinted("Asked."), "Asked.");
+}
+
+#[test]
+fn writes_the_conversation_as_a_pi_session() {
+    let history = vec![
+        json!({ "role": "user", "content": "Hello" }),
+        json!({ "role": "assistant", "content": "Looking.", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "ask", "arguments": "{\"question\":\"Q\"}" } }] }),
+        json!({ "role": "tool", "tool_call_id": "c1", "content": "Asked." }),
+    ];
+    let lines: Vec<Value> = session(&history, Path::new("/somewhere")).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines[0]["type"], "session");
+    assert_eq!(lines[0]["cwd"], "/somewhere");
+    assert_eq!(lines.len(), 4);
+    assert_eq!((lines[1]["parentId"].clone(), lines[2]["parentId"].clone()), (Value::Null, lines[1]["id"].clone()));
+    assert_eq!(lines[3]["parentId"], lines[2]["id"]);
+    assert_eq!(lines[1]["message"]["content"], json!([{ "type": "text", "text": "Hello" }]));
+    assert_eq!(lines[2]["message"]["content"][1], json!({ "type": "toolCall", "id": "c1", "name": "ask", "arguments": { "question": "Q" } }));
+    assert_eq!(lines[2]["message"]["stopReason"], "toolUse");
+    assert_eq!(lines[3]["message"]["toolName"], "ask");
+}

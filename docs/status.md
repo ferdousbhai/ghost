@@ -45,13 +45,33 @@ Git history.
 - Speed. Inkling 2 Mini answers through the loop on the owner's M1 Max at
   about 8 tokens a second: a minute for a one-command answer, at reasoning
   effort `low` ([local-models.md](local-models.md)).
-- Omarchy's model engine. The owner decided on 2026-11-26 that Ghost follows
-  Omarchy for the model: its engine (`omarchy-local-ai`, `omarchy models use
-  best text`) picks, pins and serves the recommended one, so Ghost names none
-  and downloads none. That engine does not support Apple Silicon yet. Until
-  it runs on the owner's machine Ghost starts its own `llama-server` from
-  `local.model`; when it does, Ghost (and Lastbook) should use its endpoint,
-  and `local_model.rs` goes.
+- What answers. The owner decided on 2026-11-30 that pi, the agent harness
+  Omarchy installs, runs every turn, and ghostd's own loop goes: one harness
+  then reaches Omarchy's model engine, a `llama-server` of Ghost's own, and a
+  cloud model. A local model stays the preference; a cloud model is for a
+  machine that cannot run one, chosen by its owner and never fallen back to
+  silently, and what is answering is to be named in `ghost status`, the bar
+  and the page. pi is given the ghost's prompt and its two tools and nothing
+  of its own (`pi_turn.rs`, `pi_extension.ts`). In order:
+  1. Done: pi answers behind `GHOST_ANSWERER=pi` in ghostd's environment, a
+     trial switch. With `local.model` it answers on that model; with none, on
+     the model pi is set to.
+  2. Done on this machine, one run each on Inkling 2 Mini: five turns took
+     27, 22, 8, 8 and 4 s on ghostd's loop and 31, 26, 4, 4 and 5 s through pi,
+     all answers right, and a conversation replayed to pi reaches the model
+     byte for byte as first sent. With no local model the same turns took 1 to
+     4 s on pi's signed-in model. Not tried through pi: a handoff, a
+     conversation that outgrows the context, a turn stopped mid-command, and a
+     prompt the model takes more than five minutes to read (pi's request
+     timeout).
+  3. Not done: delete ghostd's loop (`LocalAnswerer`) and the switch.
+  4. Not done: the choice of model. Omarchy's engine (`omarchy-local-ai`,
+     `omarchy models use best text`) where it has a model, which Ghost then
+     neither names nor downloads; else the owner's choice of Ghost's own
+     `llama-server` from `local.model` or a cloud model. The engine runs on
+     none of the owner's machines yet: no Apple Silicon, and no supported
+     GPU on the ThinkPad. With a cloud model the context ghostd hands off at
+     has to be that model's, not `local.contextSize`'s default.
 
 ## Releases
 

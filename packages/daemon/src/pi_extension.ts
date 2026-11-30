@@ -1,0 +1,99 @@
+// What makes pi answer as the ghost (`pi_turn.rs`): the ghost's prompt and
+// none of pi's, the ghost's two tools and none of pi's, and no compaction.
+import { createBashTool } from "@earendil-works/pi-coding-agent";
+import { readFileSync } from "node:fs";
+
+export default function (pi: any) {
+  // Read once and then gone: what the ghost runs in its shell inherits pi's environment.
+  const take = (name: string) => {
+    const value = process.env[name];
+    delete process.env[name];
+    return value;
+  };
+  const endpoint = take("GHOST_PI_ENDPOINT");
+  const key = take("GHOST_PI_KEY");
+  const model = take("GHOST_PI_MODEL");
+  const context = Number(take("GHOST_PI_CONTEXT"));
+  const prompt = readFileSync(take("GHOST_PI_PROMPT")!, "utf8");
+  const tools = JSON.parse(readFileSync(take("GHOST_PI_TOOLS")!, "utf8"));
+
+  // The model ghostd runs, where it has one; else pi's own.
+  if (endpoint) {
+    pi.registerProvider("ghost", {
+      baseUrl: endpoint,
+      apiKey: key,
+      api: "openai-completions",
+      models: [
+        {
+          id: model,
+          name: model,
+          reasoning: true,
+          input: ["text"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: context,
+          maxTokens: context,
+        },
+      ],
+    });
+  }
+  // The local model is never handed its own reasoning back, in a turn or after it: the conversation as ghostd
+  // replays it has none, and the server reads again whatever differs. A model of pi's own keeps what it needs.
+  if (endpoint) {
+    pi.on("context", (event: any) => ({
+      messages: event.messages.map((message: any) =>
+        message.role === "assistant" ? { ...message, content: message.content.filter((part: any) => part.type !== "thinking") } : message,
+      ),
+    }));
+  }
+  pi.on("before_agent_start", (event: any) => {
+    event.systemPromptOptions.forceSystemPrompt = prompt;
+  });
+  // A conversation that outgrows the model is ghostd's to hand off.
+  pi.on("session_before_compact", () => ({ cancel: true }));
+
+  const declared = (name: string) => tools.find((tool: any) => tool.function.name === name).function;
+  const text = (text: string) => [{ type: "text", text }];
+
+  // pi's shell, declared as the ghost declares it. What a command printed is
+  // someone else's words, so it goes inside <output> (`local_turn::printed`).
+  const bash = createBashTool(process.cwd());
+  const printed = (output: string) => `<output>\n${output.replace(/<\/(?=output)/gi, "<\\/")}\n</output>`;
+  pi.registerTool({
+    name: "bash",
+    label: "bash",
+    description: declared("bash").description ?? "",
+    parameters: declared("bash").parameters,
+    async execute(id: string, params: any, signal: any, onUpdate: any) {
+      if (typeof params?.command !== "string" || !params.command.trim()) {
+        throw new Error('The arguments were not {"command": "…"}; nothing was run.');
+      }
+      let result;
+      try {
+        result = await bash.execute(id, { command: params.command }, signal, onUpdate);
+      } catch (error: any) {
+        throw new Error(printed(String(error?.message ?? error)));
+      }
+      const said = result.content.map((part: any) => part.text ?? "").join("");
+      return { ...result, content: text(printed(said)), structuredContent: undefined };
+    },
+  });
+
+  // ghostd puts the question to the owner when this returns, and ends the turn.
+  pi.registerTool({
+    name: "ask",
+    label: "ask",
+    description: declared("ask").description,
+    parameters: declared("ask").parameters,
+    async execute(_id: string, params: any) {
+      const question = typeof params?.question === "string" ? params.question.trim() : "";
+      if (!question) {
+        throw new Error('The arguments were not {"question": "…", "options": ["…", "…"]}; nothing was asked.');
+      }
+      const options = (Array.isArray(params.options) ? params.options : []).filter((option: any) => typeof option === "string" && option.trim());
+      if (options.length < 2 || options.length > 4) {
+        throw new Error("Nothing was asked: offer 2 to 4 ways forward in options.");
+      }
+      return { content: text("Asked."), details: undefined, terminate: true };
+    },
+  });
+}

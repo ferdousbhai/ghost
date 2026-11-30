@@ -1,0 +1,337 @@
+//! One turn answered through pi, the agent harness Omarchy installs
+//! (CONTRACTS.md "Local model"): one `pi` process a pass, given the ghost's
+//! whole prompt, its two tools and the conversation so far, and nothing of
+//! pi's own (`pi_extension.ts`). It answers on the model ghostd runs, or with
+//! none, on the model pi is set to. Ghost keeps the conversation; pi is handed
+//! it anew each pass and keeps nothing.
+use crate::abort::Abort;
+use crate::local_model::{Endpoint, LocalModel};
+use crate::local_turn::{Answerer, PassEvent, PassInput, characters, local_tools, tail_chars};
+use crate::process::{ProcessOptions, run_process};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+const EXTENSION: &str = include_str!("pi_extension.ts");
+/// The latest output a running command shows: more than any card displays.
+const LATEST_CHARS: usize = 4_000;
+/// pi with nothing of its own: no extensions but the ghost's, no skills,
+/// context files, prompt templates, servers, themes or start-up fetches, and no
+/// tools but those the extension declares.
+const BARE: [&str; 8] =
+    ["--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp", "--no-themes", "--offline", "--no-builtin-tools"];
+
+/// pi, as what answers turns.
+pub struct PiAnswerer {
+    /// The model ghostd runs, which pi is pointed at; None, pi answers on the model it is set to.
+    pub model: Option<LocalModel>,
+    /// The pi executable.
+    pub pi: String,
+    /// Where each pass keeps its files while it runs; they hold the prompt and the conversation.
+    pub scratch: PathBuf,
+    /// What a completion runs with; a turn brings its own.
+    pub env: crate::env::Env,
+}
+
+/// A pass's files, gone with it.
+struct Files(PathBuf);
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What a command printed, out of the `<output>` the extension put it in (`local_turn::printed`, undone).
+fn unprinted(text: &str) -> String {
+    let Some(inner) = text.strip_prefix("<output>\n").and_then(|text| text.strip_suffix("\n</output>")) else { return text.to_string() };
+    let mut plain = String::with_capacity(inner.len());
+    let mut from = 0;
+    for (at, _) in inner.match_indices("<\\/") {
+        if inner.as_bytes()[at + 3..].get(..6).is_some_and(|tag| tag.eq_ignore_ascii_case(b"output")) {
+            plain.push_str(&inner[from..at]);
+            plain.push_str("</");
+            from = at + 3;
+        }
+    }
+    plain.push_str(&inner[from..]);
+    plain
+}
+
+/// The text of a tool's result, or of a message's content.
+fn said(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts.iter().filter_map(|part| part["text"].as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+/// The conversation so far as a pi session (pi's docs/session-format.md), from
+/// the chat messages it is kept as (`local_turn::conversation_messages`). Each
+/// message is written as pi itself holds one, so that pi sends the model the
+/// same bytes it sent when the message was new, and the model's server reads
+/// only what it has not read.
+pub(crate) fn session(history: &[Value], cwd: &Path) -> String {
+    const WHEN: &str = "2000-01-01T00:00:00.000Z";
+    let text = |text: &str| json!([{ "type": "text", "text": text }]);
+    let nothing = json!({ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0 } });
+    let mut lines = vec![json!({ "type": "session", "version": 3, "id": "ghost", "timestamp": WHEN, "cwd": cwd })];
+    // The tool each call named, for its result.
+    let mut named: HashMap<String, String> = HashMap::new();
+    for message in history {
+        let content = message["content"].as_str().unwrap_or_default();
+        let entry = match message["role"].as_str() {
+            Some("user") => json!({ "role": "user", "content": text(content), "timestamp": 0 }),
+            Some("assistant") => {
+                let mut parts = if content.is_empty() { Vec::new() } else { vec![json!({ "type": "text", "text": content })] };
+                let calls = message.get("tool_calls").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                for call in calls {
+                    let (id, name) = (call["id"].as_str().unwrap_or_default(), call["function"]["name"].as_str().unwrap_or_default());
+                    named.insert(id.to_string(), name.to_string());
+                    let arguments =
+                        call["function"]["arguments"].as_str().and_then(|raw| serde_json::from_str::<Value>(raw).ok()).unwrap_or_else(|| json!({}));
+                    parts.push(json!({ "type": "toolCall", "id": id, "name": name, "arguments": arguments }));
+                }
+                json!({
+                    "role": "assistant", "content": parts, "api": "openai-completions", "provider": "ghost", "model": "ghost",
+                    "usage": nothing, "stopReason": if calls.is_empty() { "stop" } else { "toolUse" }, "timestamp": 0,
+                })
+            }
+            Some("tool") => {
+                let id = message["tool_call_id"].as_str().unwrap_or_default();
+                json!({ "role": "toolResult", "toolCallId": id, "toolName": named.get(id).map_or("bash", String::as_str), "content": text(content), "isError": false, "timestamp": 0 })
+            }
+            _ => continue,
+        };
+        let parent = if lines.len() == 1 { Value::Null } else { json!(format!("{:08x}", lines.len() - 2)) };
+        lines.push(json!({ "type": "message", "id": format!("{:08x}", lines.len() - 1), "parentId": parent, "timestamp": WHEN, "message": entry }));
+    }
+    lines.iter().map(|line| format!("{line}\n")).collect()
+}
+
+/// What pi said went wrong, as a turn reports it: a request that was more
+/// than the model's context starts as `local_turn::NO_FIT` does, so the next
+/// turn starts with a handoff.
+fn failure(message: &str) -> String {
+    let lower = message.to_lowercase();
+    if lower.contains("context") && ["exceed", "too long", "too large", "n_ctx", "overflow"].iter().any(|sign| lower.contains(sign)) {
+        format!("{} ({message}).", crate::local_turn::NO_FIT)
+    } else {
+        message.to_string()
+    }
+}
+
+/// What a pass has come to, as pi's events tell it.
+struct Reading<'a> {
+    input: &'a PassInput,
+    /// Ends pi alone: a question put to the owner ends the turn.
+    stop: Abort,
+    /// A line still arriving.
+    partial: String,
+    /// The assistant messages so far: each is a round.
+    round: usize,
+    /// Each call's name and arguments, from its start to its end.
+    calls: HashMap<String, (String, Value)>,
+    /// The size of everything the model has been sent and has said, in characters.
+    characters: usize,
+    /// The error the last assistant message ended in.
+    error: Option<String>,
+    asked: bool,
+}
+
+impl Reading<'_> {
+    fn chunk(&mut self, chunk: &str, on_event: &mut dyn FnMut(PassEvent)) {
+        self.partial.push_str(chunk);
+        while let Some(end) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=end).collect();
+            if let Ok(event) = serde_json::from_str::<Value>(line.trim_end()) {
+                self.event(&event, on_event);
+            }
+        }
+    }
+
+    fn event(&mut self, event: &Value, on_event: &mut dyn FnMut(PassEvent)) {
+        // Whatever pi goes on to do after a question was put is not the turn's.
+        if self.asked {
+            return;
+        }
+        let id = || event["toolCallId"].as_str().unwrap_or_default().to_string();
+        match event["type"].as_str().unwrap_or_default() {
+            "message_start" if event["message"]["role"] == "assistant" => self.round += 1,
+            "message_update" => {
+                let update = &event["assistantMessageEvent"];
+                let Some(delta) = update["delta"].as_str().filter(|delta| !delta.is_empty()) else { return };
+                let block = format!("r{}", self.round);
+                match update["type"].as_str() {
+                    Some("text_delta") => {
+                        self.characters += delta.len();
+                        on_event(PassEvent::Text { block, delta: delta.to_string() });
+                    }
+                    Some("thinking_delta") => on_event(PassEvent::Thinking { block, delta: delta.to_string() }),
+                    _ => {}
+                }
+            }
+            "message_end" if event["message"]["role"] == "assistant" => {
+                let message = &event["message"];
+                self.error = (message["stopReason"] == "error").then(|| message["errorMessage"].as_str().unwrap_or("The model failed.").to_string());
+                if let Some(tokens) = message["usage"]["totalTokens"].as_u64().filter(|tokens| *tokens > 0) {
+                    on_event(PassEvent::Context { tokens, characters: self.characters });
+                }
+            }
+            "tool_execution_start" => {
+                let name = event["toolName"].as_str().unwrap_or_default().to_string();
+                let args = if event["args"].is_object() { event["args"].clone() } else { json!({}) };
+                self.characters += args.to_string().len();
+                self.calls.insert(id(), (name.clone(), args.clone()));
+                on_event(PassEvent::ToolStart { id: id(), name, args });
+            }
+            "tool_execution_update" => {
+                let output = said(&event["partialResult"]["content"]);
+                if !output.is_empty() {
+                    on_event(PassEvent::ToolUpdate { id: id(), output: tail_chars(&output, LATEST_CHARS).to_string() });
+                }
+            }
+            "tool_execution_end" => {
+                let Some((name, args)) = self.calls.remove(&id()) else { return };
+                let returned = said(&event["result"]["content"]);
+                self.characters += returned.len();
+                let mut is_error = event["isError"].as_bool().unwrap_or(false);
+                let mut output = unprinted(&returned);
+                if name == "ask" && !is_error {
+                    // The extension has seen to the question's shape; putting it to the owner is ghostd's.
+                    let question = args["question"].as_str().unwrap_or_default().trim().to_string();
+                    let options: Vec<String> =
+                        args["options"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).map(str::to_string).collect();
+                    match (self.input.ask)(&question, &options) {
+                        Ok(()) => {
+                            let offered: Vec<String> = options.iter().enumerate().map(|(index, option)| format!("{}. {option}", index + 1)).collect();
+                            on_event(PassEvent::Text { block: format!("ask-{}", id()), delta: format!("{question}\n\n{}", offered.join("\n")) });
+                        }
+                        Err(message) => (is_error, output) = (true, format!("Nothing was asked: {message}")),
+                    }
+                    self.asked = true;
+                    self.stop.abort();
+                }
+                on_event(PassEvent::ToolEnd { id: id(), is_error, output });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl PiAnswerer {
+    /// A pass's files, in a directory only the owner reads: the extension, the prompt, the tools as declared, and the conversation so far.
+    fn files(&self, persona: &str, tools: &Value, history: &[Value], cwd: &Path) -> Result<Files, String> {
+        let files = Files(self.scratch.join(crate::random::uuid()));
+        let write = |name: &str, text: &str| std::fs::write(files.0.join(name), text);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&files.0)
+            .and_then(|()| write("ghost.ts", EXTENSION))
+            .and_then(|()| write("prompt", persona))
+            .and_then(|()| write("tools.json", &tools.to_string()))
+            .and_then(|()| write("session.jsonl", &session(history, cwd)))
+            .map_err(|error| format!("pi's files could not be written in {}: {error}", self.scratch.display()))?;
+        Ok(files)
+    }
+
+    /// Run pi once on `prompt`, in `cwd`, until it ends or `abort` ends it; `on_output` gets what it prints.
+    /// `endpoint` is where the model ghostd runs answers; None, pi answers on the model it is set to.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        files: &Files,
+        tools: bool,
+        prompt: &str,
+        cwd: &Path,
+        env: &crate::env::Env,
+        endpoint: Option<&Endpoint>,
+        abort: &Abort,
+        on_output: impl FnMut(&str),
+    ) -> Result<(), String> {
+        let file = |name: &str| files.0.join(name).to_string_lossy().into_owned();
+        let (extension, session) = (file("ghost.ts"), file("session.jsonl"));
+        let mut argv =
+            vec![self.pi.as_str(), "--print", "--mode", if tools { "json" } else { "text" }, "--extension", &extension, "--session", &session];
+        argv.extend(BARE);
+        if !tools {
+            argv.push("--no-tools");
+        }
+        let mut env = env.clone();
+        env.insert("GHOST_PI_PROMPT".to_string(), file("prompt"));
+        env.insert("GHOST_PI_TOOLS".to_string(), file("tools.json"));
+        let (name, effort);
+        if let (Some(model), Some(endpoint)) = (&self.model, endpoint) {
+            (name, effort) = (model.name(), model.config().reasoning_effort.clone());
+            env.insert("GHOST_PI_ENDPOINT".to_string(), format!("http://{}/v1", endpoint.address));
+            env.insert("GHOST_PI_KEY".to_string(), endpoint.key.clone());
+            env.insert("GHOST_PI_MODEL".to_string(), name.clone());
+            env.insert("GHOST_PI_CONTEXT".to_string(), model.context_size().to_string());
+            argv.extend(["--provider", "ghost", "--model", &name, "--thinking", &effort]);
+        }
+        // The prompt goes in by stdin: an argument has a length it cannot pass.
+        let exit = run_process(
+            ProcessOptions { argv: &argv, cwd, env: &env, abort, timeout: None, stdin: Some(prompt), merge_stderr: false, tick: false },
+            on_output,
+        );
+        if let Some(error) = exit.spawn_error {
+            return Err(format!("pi could not start ({}): {error}", self.pi));
+        }
+        if exit.code != Some(0) && !abort.is_aborted() {
+            let stderr = exit.stderr.trim();
+            return Err(if stderr.is_empty() { format!("pi ended with status {:?}.", exit.code.or(exit.signal)) } else { failure(stderr) });
+        }
+        Ok(())
+    }
+
+    /// The model ghostd runs, held for as long as `answer` takes; `on_loading` is told when it has to load first.
+    fn with_model<T>(&self, on_loading: Option<&dyn Fn()>, answer: impl FnOnce(Option<&Endpoint>) -> Result<T, String>) -> Result<T, String> {
+        let Some(model) = &self.model else { return answer(None) };
+        let endpoint = model.acquire(on_loading)?;
+        let answered = answer(Some(&endpoint));
+        model.release();
+        answered
+    }
+}
+
+impl Answerer for PiAnswerer {
+    fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        let files = self.files(input.persona.trim_end(), &local_tools(), &input.history, &input.cwd)?;
+        let (stop, _linked) = input.abort.child();
+        let mut reading = Reading {
+            input,
+            stop: stop.clone(),
+            partial: String::new(),
+            round: 0,
+            calls: HashMap::new(),
+            characters: input.persona.len() + characters(&input.history) + input.prompt.len(),
+            error: None,
+            asked: false,
+        };
+        // Said before the wait, so the owner sees why nothing is happening yet.
+        let events = std::cell::RefCell::new(on_event);
+        let loading = || (events.borrow_mut())(PassEvent::Thinking { block: "load".to_string(), delta: "Loading the local model…".to_string() });
+        let ran = self.with_model(Some(&loading), |endpoint| {
+            self.run(&files, true, &input.prompt, &input.cwd, &input.env, endpoint, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()))
+        });
+        if reading.asked {
+            return Ok(());
+        }
+        ran?;
+        reading.error.map_or(Ok(()), |error| Err(failure(&error)))
+    }
+
+    fn complete(&self, prompt: &str, abort: &Abort) -> Result<String, String> {
+        let files = self.files("", &local_tools(), &[], &self.scratch)?;
+        let mut answer = String::new();
+        self.with_model(None, |endpoint| self.run(&files, false, prompt, &files.0, &self.env, endpoint, abort, |chunk| answer.push_str(chunk)))?;
+        Ok(answer.trim().to_string())
+    }
+}
+
+#[cfg(test)]
+#[path = "pi_turn_tests.rs"]
+mod tests;

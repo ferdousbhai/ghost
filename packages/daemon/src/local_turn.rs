@@ -305,7 +305,7 @@ struct ToolResult {
 }
 
 /// The last `max` characters of `text`.
-fn tail_chars(text: &str, max: usize) -> &str {
+pub(crate) fn tail_chars(text: &str, max: usize) -> &str {
     let count = text.chars().count();
     if count <= max {
         return text;
@@ -588,4 +588,4 @@ impl Answerer for LocalAnswerer {
 
 #[cfg(test)]
 #[path = "local_turn_tests.rs"]
-mod tests;
+pub(crate) mod tests;

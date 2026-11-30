@@ -5,7 +5,7 @@ use crate::log::Logger;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     fn new() -> Self {
@@ -21,7 +21,7 @@ impl Drop for Scratch {
     }
 }
 
-enum Reply {
+pub(crate) enum Reply {
     Text(&'static str),
     Call(&'static str, Value),
     Status(u16),
@@ -29,21 +29,21 @@ enum Reply {
     Frames(Vec<Value>),
 }
 
-fn call(command: &str) -> Reply {
+pub(crate) fn call(command: &str) -> Reply {
     Reply::Call("bash", json!({ "command": command }))
 }
 
 /// An OpenAI-style chat server that streams the scripted replies in order and
 /// keeps each request, standing where llama-server would.
-struct FakeServer {
+pub(crate) struct FakeServer {
     server: Server,
     requests: Arc<Mutex<Vec<Value>>>,
     authorizations: Arc<Mutex<Vec<Option<String>>>>,
-    model: LocalModel,
+    pub(crate) model: LocalModel,
 }
 
 impl FakeServer {
-    fn start(script: Vec<Reply>) -> Self {
+    pub(crate) fn start(script: Vec<Reply>) -> Self {
         let script = Mutex::new(VecDeque::from(script));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let authorizations = Arc::new(Mutex::new(Vec::new()));
@@ -61,10 +61,16 @@ impl FakeServer {
             presented.lock().unwrap().push(request.header("authorization").map(str::to_string));
             let frames = match script.lock().unwrap().pop_front().unwrap_or(Reply::Text("(no more replies)")) {
                 Reply::Status(status) => return responder.bytes(status, &[], b"model failed"),
-                Reply::Text(text) => vec![json!({ "choices": [{ "delta": { "content": text } }] })],
-                Reply::Call(name, args) => vec![json!({ "choices": [{ "delta": { "tool_calls": [{
-                    "index": 0, "id": format!("call-{count}"), "function": { "name": name, "arguments": args.to_string() },
-                }] } }] })],
+                // Each ends as a real server ends it: pi takes a stream without a finish reason for a broken one.
+                Reply::Text(text) => {
+                    vec![json!({ "choices": [{ "delta": { "content": text } }] }), json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })]
+                }
+                Reply::Call(name, args) => vec![
+                    json!({ "choices": [{ "delta": { "tool_calls": [{
+                        "index": 0, "id": format!("call-{count}"), "function": { "name": name, "arguments": args.to_string() },
+                    }] } }] }),
+                    json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+                ],
                 Reply::Frames(frames) => frames,
             };
             let Ok(mut stream) = responder.event_stream() else { return };
@@ -91,7 +97,7 @@ impl FakeServer {
         LocalAnswerer { model: self.model.clone() }
     }
 
-    fn requests(&self) -> Vec<Value> {
+    pub(crate) fn requests(&self) -> Vec<Value> {
         self.requests.lock().unwrap().clone()
     }
 }
@@ -103,18 +109,18 @@ impl Drop for FakeServer {
 }
 
 /// A question and the answers offered with it.
-type Asked = (String, Vec<String>);
+pub(crate) type Asked = (String, Vec<String>);
 
 /// An owner's home with one note, and a conversation's directory in it.
-struct Home {
-    scratch: Scratch,
-    cwd: PathBuf,
+pub(crate) struct Home {
+    pub(crate) scratch: Scratch,
+    pub(crate) cwd: PathBuf,
     /// What the `ask` tool put to the owner: each question and its answers.
-    asked: std::sync::Arc<Mutex<Vec<Asked>>>,
+    pub(crate) asked: std::sync::Arc<Mutex<Vec<Asked>>>,
 }
 
 impl Home {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let scratch = Scratch::new();
         let notes = scratch.0.join("Documents").join("Notes");
         std::fs::create_dir_all(&notes).unwrap();
@@ -124,7 +130,7 @@ impl Home {
         Self { scratch, cwd, asked: Default::default() }
     }
 
-    fn input(&self, prompt: &str) -> PassInput {
+    pub(crate) fn input(&self, prompt: &str) -> PassInput {
         PassInput {
             prompt: prompt.to_string(),
             history: Vec::new(),
@@ -538,11 +544,11 @@ fn an_open_ended_or_refused_question_is_said_to_the_model_and_the_turn_goes_on()
 
 // ── The conversation so far, as the messages it was ─────────────────────
 
-fn said_by_owner(text: &str) -> LogEntry {
+pub(crate) fn said_by_owner(text: &str) -> LogEntry {
     LogEntry::User { at: "2026-11-25T08:21:20.123Z".into(), text: text.into(), origin: None }
 }
 
-fn pass(content: Vec<AssistantPart>) -> LogEntry {
+pub(crate) fn pass(content: Vec<AssistantPart>) -> LogEntry {
     LogEntry::Assistant { at: "2026-11-25T08:21:30.123Z".into(), content, error: None }
 }
 
