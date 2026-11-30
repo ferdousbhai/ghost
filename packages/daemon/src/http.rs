@@ -4,10 +4,11 @@
 //! uses for the daemon and the daemon for llama-server. Tailscale Serve is
 //! the only thing that ever fronts the server, and it speaks to it the same
 //! way; the client reaches a ghost on another machine through that Serve
-//! address, over TLS (the system's OpenSSL and its trust store).
+//! address, over TLS (rustls, built in, and the system's trust store).
 use crate::abort::{Abort, AbortGuard};
 use crate::error::GhostError;
-use openssl::ssl::{HandshakeError, SslConnector, SslMethod, SslStream};
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -25,7 +26,7 @@ fn bad(message: &str) -> io::Error {
 /// A connection: the socket itself, or TLS over it.
 pub(crate) enum Connection {
     Plain(TcpStream),
-    Tls(Box<SslStream<TcpStream>>),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
 }
 
 impl Connection {
@@ -473,15 +474,46 @@ impl From<SocketAddr> for Address<'_> {
     }
 }
 
-/// TLS as the system's OpenSSL does it by default: the peer's certificate is
-/// verified against the system's trust store and the name asked for. Nothing
-/// here can turn that off.
-fn system_tls() -> io::Result<SslConnector> {
-    static CONNECTOR: OnceLock<Result<SslConnector, String>> = OnceLock::new();
-    CONNECTOR
-        .get_or_init(|| SslConnector::builder(SslMethod::tls()).map(|builder| builder.build()).map_err(|error| error.to_string()))
+/// TLS with the peer's certificate verified against the system's trust store
+/// and the name asked for. Nothing here can turn that off. It is built in
+/// (rustls) and not the system's OpenSSL, so one package runs wherever it is
+/// installed, whichever OpenSSL is there.
+fn system_tls() -> io::Result<Arc<ClientConfig>> {
+    static CONFIG: OnceLock<Result<Arc<ClientConfig>, String>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+            trusting(roots).map_err(|error| error.to_string())
+        })
         .clone()
         .map_err(|error| io::Error::other(format!("TLS is unavailable: {error}")))
+}
+
+/// The TLS of a client that trusts `roots`.
+fn trusting(roots: RootCertStore) -> Result<Arc<ClientConfig>, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    Ok(Arc::new(
+        ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth(),
+    ))
+}
+
+/// TLS over `stream` as `host`, with the handshake done, so that what is wrong with a certificate is the error
+/// here and not that of the first read.
+fn handshake(config: Arc<ClientConfig>, host: &str, mut stream: TcpStream) -> io::Result<Connection> {
+    let name = ServerName::try_from(host.to_string()).map_err(|error| io::Error::other(error.to_string()))?;
+    let mut connection = ClientConnection::new(config, name).map_err(|error| io::Error::other(error.to_string()))?;
+    while connection.is_handshaking() {
+        match connection.complete_io(&mut stream) {
+            Ok(_) => {}
+            // The socket's read timeout passed mid-handshake.
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake timed out"));
+            }
+            Err(error) => return Err(io::Error::other(error.to_string())),
+        }
+    }
+    Ok(Connection::Tls(Box::new(StreamOwned::new(connection, stream))))
 }
 
 /// Connect to the first of `addresses` that answers.
@@ -519,7 +551,7 @@ pub fn send(request: ClientRequest<'_>) -> io::Result<ClientResponse> {
 }
 
 /// `send`, with the TLS connector given: a test's trusts its own certificate.
-fn send_over(request: ClientRequest<'_>, tls: &dyn Fn() -> io::Result<SslConnector>) -> io::Result<ClientResponse> {
+fn send_over(request: ClientRequest<'_>, tls: &dyn Fn() -> io::Result<Arc<ClientConfig>>) -> io::Result<ClientResponse> {
     // The `host` header: the default port of the scheme is left out, as a browser leaves it.
     let (stream, host) = match request.address {
         Address::Socket(address) => (connect(&[address], request.timeout)?, address.to_string()),
@@ -541,12 +573,7 @@ fn send_over(request: ClientRequest<'_>, tls: &dyn Fn() -> io::Result<SslConnect
         None => None,
     };
     let mut stream = match request.address {
-        Address::Named { host, tls: true, .. } => match tls()?.connect(host, stream) {
-            Ok(stream) => Connection::Tls(Box::new(stream)),
-            // The socket's read timeout passed mid-handshake.
-            Err(HandshakeError::WouldBlock(_)) => return Err(io::Error::new(io::ErrorKind::TimedOut, "the TLS handshake timed out")),
-            Err(error) => return Err(io::Error::other(error.to_string())),
-        },
+        Address::Named { host, tls: true, .. } => handshake(tls()?, host, stream)?,
         _ => Connection::Plain(stream),
     };
     let mut head = format!("{} {} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n", request.method, request.target);
@@ -762,75 +789,66 @@ mod tests {
         server.close();
     }
 
-    /// A key and a certificate for `localhost` signed by that key, made for one test and trusted nowhere else.
-    fn self_signed() -> (openssl::pkey::PKey<openssl::pkey::Private>, openssl::x509::X509) {
-        use openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
-        let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
-        let key = openssl::pkey::PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap();
-        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
-        name.append_entry_by_text("CN", "localhost").unwrap();
-        let name = name.build();
-        let mut builder = openssl::x509::X509::builder().unwrap();
-        builder.set_version(2).unwrap();
-        builder.set_serial_number(&openssl::bn::BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap()).unwrap();
-        builder.set_subject_name(&name).unwrap();
-        builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&key).unwrap();
-        builder.set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap()).unwrap();
-        builder.set_not_after(&openssl::asn1::Asn1Time::days_from_now(1).unwrap()).unwrap();
-        builder.append_extension(BasicConstraints::new().critical().ca().build().unwrap()).unwrap();
-        let names = SubjectAlternativeName::new().dns("localhost").build(&builder.x509v3_context(None, None)).unwrap();
-        builder.append_extension(names).unwrap();
-        builder.sign(&key, openssl::hash::MessageDigest::sha256()).unwrap();
-        (key, builder.build())
-    }
-
-    /// A TLS server on loopback, as Tailscale Serve is to a client: `/events` streams one event and stays open
-    /// until `release` is aborted, anything else answers JSON saying what `host` it was asked as.
-    fn tls_server(key: &openssl::pkey::PKey<openssl::pkey::Private>, certificate: &openssl::x509::X509, release: Abort) -> SocketAddr {
-        let mut acceptor = openssl::ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-        acceptor.set_private_key(key).unwrap();
-        acceptor.set_certificate(certificate).unwrap();
-        let acceptor = acceptor.build();
+    /// A TLS server on loopback, as Tailscale Serve is to a client, with a certificate for `localhost` made for
+    /// one test and trusted nowhere else: `/events` streams one event and stays open until `release` is aborted,
+    /// anything else answers JSON saying what `host` it was asked as. Returns its address and that certificate.
+    fn tls_server(release: Abort) -> (SocketAddr, rustls::pki_types::CertificateDer<'static>) {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certificate = made.cert.der().clone();
+        let key = rustls::pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap();
+        let config = Arc::new(config);
         let listener = TcpListener::bind(local()).unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let (acceptor, release) = (acceptor.clone(), release.clone());
+            for socket in listener.incoming().flatten() {
+                let (config, release) = (config.clone(), release.clone());
                 std::thread::spawn(move || {
-                    // A client that does not trust the certificate ends the handshake.
-                    let Ok(stream) = acceptor.accept(stream) else { return };
-                    let mut reader = BufReader::new(Connection::Tls(Box::new(stream)));
-                    let Ok(head) = read_head(&mut reader) else { return };
+                    let mut stream = StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+                    // A client that does not trust the certificate ends the handshake, and so this read.
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
                     let head = String::from_utf8_lossy(&head).into_owned();
                     let host = head.lines().find_map(|line| line.strip_prefix("host: ")).unwrap_or("").to_string();
-                    let stream = reader.get_mut();
                     if head.starts_with("GET /events ") {
                         let event = "data: {\"n\":1}\n\n";
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n", event.len());
+                        let _ = stream.flush();
                         release.wait(Duration::from_secs(30));
                         let _ = stream.write_all(b"0\r\n\r\n");
                     } else {
                         let body = json!({ "host": host }).to_string();
                         let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len());
                     }
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
                 });
             }
         });
-        address
+        (address, certificate)
     }
 
     // The path to a ghost on another machine, with a certificate only this test trusts: verified against the
     // trust store and the name, a JSON round-trip, and a stream that an abort ends mid-read.
     #[test]
     fn tls_verifies_the_certificate_and_its_name_and_carries_json_and_an_aborted_stream() {
-        let (key, certificate) = self_signed();
         let release = Abort::new();
-        let address = tls_server(&key, &certificate, release.clone());
+        let (address, certificate) = tls_server(release.clone());
         let trusting = || {
-            let mut builder = SslConnector::builder(SslMethod::tls()).unwrap();
-            builder.cert_store_mut().add_cert(certificate.clone()).unwrap();
-            Ok(builder.build())
+            let mut roots = RootCertStore::empty();
+            roots.add(certificate.clone()).unwrap();
+            Ok(trusting(roots).unwrap())
         };
         let named = |host| Address::Named { host, port: address.port(), tls: true };
         let request = |address, target, abort| ClientRequest {
@@ -845,10 +863,10 @@ mod tests {
 
         // The system's trust store does not know the certificate: the shipped client refuses it.
         let refused = send(request(named("localhost"), "/", None)).err().expect("an unknown certificate is refused");
-        assert!(refused.to_string().contains("certificate verify failed"), "{refused}");
+        assert!(refused.to_string().contains("invalid peer certificate"), "{refused}");
         // Trusted, but for another name: refused too.
         let misnamed = send_over(request(named("127.0.0.1"), "/", None), &trusting).err().expect("a certificate for another name is refused");
-        assert!(misnamed.to_string().contains("certificate verify failed"), "{misnamed}");
+        assert!(misnamed.to_string().contains("certificate not valid for name"), "{misnamed}");
 
         // Trusted and named: the answer, asked for by host name and port.
         let mut response = send_over(request(named("localhost"), "/", None), &trusting).unwrap();

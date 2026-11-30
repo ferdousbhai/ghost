@@ -87,12 +87,12 @@ named. `Cargo.lock` holds the exact versions.
 
 The daemon and the `ghost` command (`ghostd`, `ghost`):
 
-- MIT or Apache-2.0: bitflags, equivalent, foreign-types,
-  foreign-types-shared, hashbrown, httparse, indexmap, itoa, libc, serde_core,
-  serde_json
-- Apache-2.0: openssl, the binding to the system's OpenSSL (itself
-  Apache-2.0, and not part of Ghost's package), which is the TLS of the client
-  of a ghost on another machine
+- MIT or Apache-2.0: equivalent, hashbrown, httparse, indexmap, itoa, libc,
+  serde_core, serde_json
+- The TLS of the client of a ghost on another machine, built in: rustls and
+  rustls-native-certs (Apache-2.0, ISC or MIT), rustls-webpki and untrusted
+  (ISC), ring (Apache-2.0 and ISC), and getrandom, once_cell, openssl-probe
+  and rustls-pki-types (MIT or Apache-2.0)
 - MIT or Apache-2.0, the [RustCrypto](https://github.com/RustCrypto) crates
   that encrypt and sign push alerts: aead, aes, aes-gcm, base16ct,
   block-buffer, cipher, const-oid, cpufeatures, crypto-bigint, crypto-common,
@@ -100,7 +100,7 @@ The daemon and the `ghost` command (`ghostd`, `ghost`):
   inout, opaque-debug, p256, polyval, primeorder, rand_core, rfc6979, sec1,
   sha2, signature, typenum, universal-hash, zeroize; and cfg-if
 - BSD-3-Clause: subtle
-- MIT: generic-array, openssl-sys, zmij
+- MIT: generic-array, zmij
 - Unlicense or MIT: memchr
 - Zlib: foldhash
 
