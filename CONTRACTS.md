@@ -666,7 +666,8 @@ A request the server refuses for length is retried once with the newest of
 the conversation that fits, and the handoff that follows is written from
 that same newest part.
 
-It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `bash` with no
+It offers three tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `handoff`
+(below), `bash` with no
 description, which its name and one parameter make unnecessary, and
 `question`, in the name, words and shape of pi's own `question` tool, because
 models have met pi's tools and need not be taught Ghost's.
@@ -698,6 +699,25 @@ follows goes on from that result with no message of its own beside it. pi
 starts a pass only on a prompt, so that pass is started on one the extension
 keeps from the model. A stop hook's words answer nothing. The log keeps the
 owner's message as theirs, which is what every client shows.
+`handoff({ prompt?, note? })` is the model handing the conversation off
+itself, either part or both. pi has handoff only as a command a person
+types (`/handoff <goal>`, which has a second model call write a
+self-contained prompt for a new session); here the model that holds the
+conversation writes that prompt, in the same form: the context and decisions
+that matter, the files, then the task.
+
+- `note: { name, content }` creates or replaces a topic document
+  (`topics/<name>.md`; a name with a path is refused), and the pass goes on.
+- `prompt` ends the pass. ghostd logs it as the conversation's handoff note,
+  which stands for everything before it in every later turn, and the turn
+  goes on at once in a fresh pass handed the prompt alone. A turn may hand
+  itself off 8 times; past that its passes have no such tool.
+
+A model cannot see how full its context is, so past three quarters the
+extension tells it, as the last thing in each request and nowhere in what it
+has already read: `Your context is 78% full. Hand off now with the handoff
+tool.` A handoff's own background pass has no `handoff` tool.
+
 `bash(command)` is a command line run as the owner in the conversation's
 directory, with the conversation's environment, no sandbox and no
 confirmation. The owner's products are command lines with a skill each under
@@ -719,8 +739,7 @@ The shell underneath is pi's own, so one result is bounded as pi bounds it: the 
 2000 lines or 50 KB of what was printed, whichever is less, with the whole
 of a longer output in a file under `/tmp` that the result names, and a
 status other than 0 said after it. It reaches the model inside a bare
-`<output>` block. A call that is neither `bash` with a `command` nor
-`question` is answered with what was wrong, and nothing runs.
+`<output>` block. A call to any other tool, or `bash` with no `command`, is answered with what was wrong, and nothing runs.
 
 ## Lifecycle invariants
 

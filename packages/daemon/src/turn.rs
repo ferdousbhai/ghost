@@ -41,6 +41,11 @@ pub enum PassEvent {
         tokens: u64,
         characters: usize,
     },
+    /// The model handed the conversation off (its `handoff` tool): this prompt replaces all before it, and the
+    /// turn goes on from it in a fresh context.
+    Handoff {
+        prompt: String,
+    },
 }
 
 pub struct PassInput {
@@ -56,6 +61,9 @@ pub struct PassInput {
     pub abort: Abort,
     /// Puts a question to the owner in this conversation (the `question` tool).
     pub ask: Ask,
+    /// Where the `handoff` tool saves a note: the ghost's topic documents. None, the pass has no such tool
+    /// (it is itself a handoff's).
+    pub topics: Option<PathBuf>,
 }
 
 /// The question and the answers offered; an error is said to the model.
@@ -90,7 +98,7 @@ pub trait Answerer: Send + Sync {
     fn choose_cloud(&self, _cloud: bool) {}
 }
 
-/// The two tools, as the chat API is told of them: `bash` with no description,
+/// The tools, as the chat API is told of them: `bash` with no description,
 /// since its name and its one parameter say what it is, and `question` in the
 /// words and shape of pi's own, which models have met. Every description is
 /// sent with every request, so each is in the prompt budget (`prompt_policy.rs`).
@@ -124,6 +132,26 @@ pub(crate) fn local_tools() -> Value {
                     },
                 },
                 "required": ["question", "options"],
+            },
+        },
+    }, {
+        "type": "function",
+        "function": {
+            "name": "handoff",
+            "description": "Hand off when your context is nearly full or the work moves on. `prompt` restarts you with only that prompt in place of this conversation: make it self-contained (context, decisions, files, then the task). `note` saves a topic document for later. Give either or both.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "note": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "The topic, as a file name" },
+                            "content": { "type": "string", "description": "The whole document, its first line a summary" },
+                        },
+                        "required": ["name", "content"],
+                    },
+                },
             },
         },
     }])

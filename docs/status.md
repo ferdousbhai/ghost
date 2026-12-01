@@ -93,6 +93,13 @@ Git history.
      the same day and dropped for Ghost's bare `bash` and its question tool: about 1,050
      fewer tokens a request, and no less reliable on Claude Opus 5.5
      (`packages/daemon/dev/tool-eval`).
+  6. Done (2026-12-01), not released: the ghost asks with pi's `question`
+     tool, the owner's answer coming back as that call's result, and hands
+     the conversation off itself with a `handoff` tool (a note saved as a
+     topic document, a prompt a fresh pass carries the turn on from, or
+     both), told when its context passes three quarters. Each was tried once
+     on Claude Opus 5.5 through a scratch daemon. The background handoff and
+     the trim to the newest part are still there behind it.
 
 ## Releases
 

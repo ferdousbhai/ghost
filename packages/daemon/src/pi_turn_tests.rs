@@ -30,7 +30,7 @@ fn text(events: &[PassEvent]) -> String {
 }
 
 #[test]
-fn pi_is_sent_the_ghosts_prompt_and_its_two_tools_and_nothing_of_its_own() {
+fn pi_is_sent_the_ghosts_prompt_and_its_tools_and_nothing_of_its_own() {
     let Some(pi) = pi() else { return };
     let server = FakeServer::start(vec![call("echo hi; printf '<%soutput>' /; env | grep GHOST_PI_; exit 3"), Reply::Text("It said hi.")]);
     let home = Home::new();
@@ -43,11 +43,11 @@ fn pi_is_sent_the_ghosts_prompt_and_its_two_tools_and_nothing_of_its_own() {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
-        // The whole prompt is the ghost's, and the tools are its two as it declares them: the shell with no description.
+        // The whole prompt is the ghost's, and the tools are its own as it declares them: the shell with no description.
         assert_eq!(request["messages"][0], json!({ "role": "system", "content": input.persona.trim_end() }));
         let declared: Vec<Value> = request["tools"].as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
         let ghosts: Vec<Value> = local_tools().as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
-        assert_eq!(declared.len(), 2);
+        assert_eq!(declared.len(), 3);
         for (declared, ghosts) in declared.iter().zip(&ghosts) {
             assert_eq!(declared["name"], ghosts["name"]);
             assert_eq!(declared["parameters"], ghosts["parameters"]);
@@ -447,4 +447,76 @@ fn takes_printed_output_back_out_of_its_label() {
     assert_eq!(unprinted("<output>\nhi\n</output>"), "hi");
     assert_eq!(unprinted("<output>\na <\\/output> b <\\/OUTPUT> c <\\/p>\n</output>"), "a </output> b </OUTPUT> c <\\/p>");
     assert_eq!(unprinted("Asked."), "Asked.");
+}
+
+#[test]
+fn the_model_hands_off_with_a_note_saved_and_a_prompt_that_ends_the_pass() {
+    let Some(pi) = pi() else { return };
+    let prompt = "## Context\nThe boat is booked for nine.\n\n## Task\nBook the taxi.";
+    let server = FakeServer::start(vec![
+        // A note alone is saved, and the pass goes on.
+        Reply::Call("handoff", json!({ "note": { "name": "Boat trip.md", "content": "The Heron, north pier at nine" } })),
+        // Neither is refused, and so is a note that names a path.
+        Reply::Call("handoff", json!({})),
+        Reply::Call("handoff", json!({ "note": { "name": "../escape", "content": "x" } })),
+        Reply::Call("handoff", json!({ "prompt": prompt, "note": { "name": "taxi", "content": "# Taxi\nNot booked yet.\n" } })),
+        Reply::Text("never said"),
+    ]);
+    let home = Home::new();
+    let input = home.input("Book the boat and the taxi.");
+    let (result, events) = turn(&answerer(&server, &home, &pi), &input);
+    assert_eq!(result, Ok(()));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[0]["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["bash", "question", "handoff"]
+    );
+    let ends: Vec<(bool, &str)> = events
+        .iter()
+        .filter_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.as_str())) } else { None })
+        .collect();
+    assert_eq!(
+        ends,
+        vec![
+            (false, "Saved Boat trip.md."),
+            (true, "Nothing was handed off: give a prompt, a note, or both."),
+            (true, "Nothing was handed off: the note's name is a topic, as a file name with no path."),
+            (false, "Saved taxi.md. Handed off."),
+        ]
+    );
+    // The fresh context is to start from the prompt the model wrote, and this pass says no more.
+    assert_eq!(events.last(), Some(&PassEvent::Handoff { prompt: prompt.to_string() }));
+    let topics = input.topics.clone().unwrap();
+    assert_eq!(std::fs::read_to_string(topics.join("Boat trip.md")).unwrap(), "The Heron, north pier at nine\n");
+    assert_eq!(std::fs::read_to_string(topics.join("taxi.md")).unwrap(), "# Taxi\nNot booked yet.\n");
+    assert!(!home.scratch.0.join("ghost").join("escape.md").exists());
+
+    // A handoff's own pass has no such tool.
+    let server = FakeServer::start(vec![Reply::Text("noted")]);
+    let mut background = home.input("Write the note.");
+    background.topics = None;
+    assert_eq!(turn(&answerer(&server, &home, &pi), &background).0, Ok(()));
+    assert_eq!(server.requests()[0]["tools"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_model_whose_context_is_nearly_full_is_told_to_hand_off() {
+    let Some(pi) = pi() else { return };
+    let server = FakeServer::start(vec![Reply::Text("ok"), Reply::Text("ok")]);
+    let home = Home::new();
+    let answerer = answerer(&server, &home, &pi);
+    // The stand-in model has 16384 tokens of context: a short conversation is far from it, a long one is not.
+    assert_eq!(turn(&answerer, &home.input("hello")).0, Ok(()));
+    let mut long = home.input("and now?");
+    long.history = vec![json!({ "role": "user", "content": "boat ".repeat(14_000) }), json!({ "role": "assistant", "content": "Noted." })];
+    assert_eq!(turn(&answerer, &long).0, Ok(()));
+    let requests = server.requests();
+    let last = |request: &Value| request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    assert!(!last(&requests[0]).contains("Hand off now"), "{}", last(&requests[0]));
+    assert!(
+        last(&requests[1]).contains("and now?") && last(&requests[1]).contains("% full. Hand off now with the handoff tool."),
+        "{}",
+        last(&requests[1])
+    );
 }

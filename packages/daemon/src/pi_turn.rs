@@ -172,6 +172,8 @@ struct Reading<'a> {
     /// The error the last assistant message ended in.
     error: Option<String>,
     asked: bool,
+    /// The model handed the conversation off: the pass is over, and its prompt is the next one's.
+    handed: bool,
     /// A `question` call the model is still writing: its arguments so far, and how much of the question has been shown.
     writing: Option<(String, String)>,
     /// The question's block in the reply, and what of it was shown while it was written.
@@ -223,8 +225,8 @@ impl Reading<'_> {
     }
 
     fn event(&mut self, event: &Value, on_event: &mut dyn FnMut(PassEvent)) {
-        // Whatever pi goes on to do after a question was put is not the turn's.
-        if self.asked {
+        // Whatever pi goes on to do after a question was put, or the conversation handed off, is not the turn's.
+        if self.asked || self.handed {
             return;
         }
         let id = || event["toolCallId"].as_str().unwrap_or_default().to_string();
@@ -312,6 +314,12 @@ impl Reading<'_> {
                     self.stop.abort();
                 }
                 on_event(PassEvent::ToolEnd { id: id(), is_error, output });
+                // The fresh context starts from the prompt the model wrote; this one ends here.
+                if let Some(prompt) = args["prompt"].as_str().map(str::trim).filter(|prompt| name == "handoff" && !is_error && !prompt.is_empty()) {
+                    on_event(PassEvent::Handoff { prompt: prompt.to_string() });
+                    self.handed = true;
+                    self.stop.abort();
+                }
             }
             _ => {}
         }
@@ -445,6 +453,7 @@ impl Answerer for PiAnswerer {
             characters: input.persona.len() + characters(&input.history) + input.prompt.len(),
             error: None,
             asked: false,
+            handed: false,
             writing: None,
             shown: None,
         };
@@ -457,6 +466,9 @@ impl Answerer for PiAnswerer {
         if input.prompt.is_empty() {
             env.insert("GHOST_PI_RESUME".to_string(), RESUME.to_string());
         }
+        if let Some(topics) = &input.topics {
+            env.insert("GHOST_PI_TOPICS".to_string(), topics.to_string_lossy().into_owned());
+        }
         let ran = self.with_model(Some(&loading), &stop, |served| {
             let ran = self.run(&files, true, prompt, &input.cwd, &env, served, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()));
             // The owner may have set pi to another model since it was last asked.
@@ -467,7 +479,7 @@ impl Answerer for PiAnswerer {
             }
             ran
         });
-        if reading.asked {
+        if reading.asked || reading.handed {
             return Ok(());
         }
         ran?;

@@ -1130,6 +1130,42 @@ fn the_owners_answer_is_handed_on_as_the_questions_result_and_the_pass_goes_on_f
     assert_eq!((later.prompt.as_str(), &later.history[2]["content"]), ("thanks", &json!("User selected: 2. South pier")));
 }
 
+// The model's `handoff` tool: its prompt stands for the conversation before it, and the turn goes on from it.
+#[test]
+fn a_turn_the_model_hands_off_goes_on_in_a_fresh_context_from_its_prompt() {
+    let home = Scratch::new();
+    let prompt = "## Context\nThe boat is booked for nine.\n\n## Task\nBook the taxi.";
+    let handing = FakeTurn {
+        events: vec![PassEvent::Text { block: "a".into(), delta: "One moment.".into() }, PassEvent::Handoff { prompt: prompt.to_string() }],
+        ..FakeTurn::default()
+    };
+    let fake = Fake::new([replies(&["The boat is booked."]), vec![handing], replies(&["The taxi is booked.", "Yes, both."])].concat());
+    let host = home.host(&fake);
+    turn(&host, "book the boat");
+    let events = turn(&host, "and the taxi");
+    // One turn, two passes: the second is handed the prompt alone, and what it says ends the turn.
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].history.len(), 2);
+    assert_eq!(
+        (calls[2].prompt.as_str(), calls[2].history.len()),
+        (format!("The conversation before this was handed off. Its note:\n\n{prompt}").as_str(), 0)
+    );
+    assert_eq!(text(&events), "One moment.The taxi is booked.");
+    assert_eq!(events.iter().filter(|event| event["type"] == "done").count(), 1);
+    // Later turns start from it too.
+    turn(&host, "all set?");
+    let later = &fake.calls()[3];
+    assert_eq!(later.prompt, "all set?");
+    assert_eq!(
+        later.history,
+        vec![json!({ "role": "user", "content": calls[2].prompt }), json!({ "role": "assistant", "content": "The taxi is booked." })]
+    );
+    // The log keeps everything, the note as a handoff.
+    let log = read_log(&home.conversation_dir()).unwrap().unwrap();
+    assert!(log.iter().any(|entry| matches!(entry, LogEntry::Assistant { content, .. } if content.iter().any(|part| matches!(part, AssistantPart::Handoff { text, .. } if text == prompt)))));
+}
+
 #[test]
 fn repeated_identical_owner_requests_have_distinct_hook_identities() {
     let home = Scratch::new();

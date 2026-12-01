@@ -82,7 +82,7 @@ impl FakeServer {
         .unwrap();
         // Nothing is started: the engine's record says the model is this server, already answering.
         let model =
-            json!({ "kind": "text", "name": "Gemma Test", "ctx": 1024, "endpoint": format!("http://{}/v1", server.address), "unit": "active" });
+            json!({ "kind": "text", "name": "Gemma Test", "ctx": 16384, "endpoint": format!("http://{}/v1", server.address), "unit": "active" });
         let engine_home = crate::omarchy_engine::tests::Scratch::new(Some(json!({ "models": { "gemma-test": model }, "last": "gemma-test" })));
         Self { server, requests, authorizations, engine_home }
     }
@@ -143,6 +143,7 @@ impl Home {
                     Ok(())
                 })
             },
+            topics: Some(self.scratch.0.join("ghost").join("topics")),
         }
     }
 }
