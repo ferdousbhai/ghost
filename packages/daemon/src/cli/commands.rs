@@ -412,25 +412,14 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
         ctx.out(&table);
         return Ok(EXIT_SUCCESS);
     }
-    // For the widget: each provider's models, its newest first (`model_dates.rs`).
-    let mut providers: Vec<(String, Vec<String>)> = Vec::new();
-    for line in table.lines().skip(1) {
-        let mut words = line.split_whitespace();
-        let (Some(provider), Some(model)) = (words.next(), words.next()) else { continue };
-        if crate::config::model_choice(&format!("{provider}/{model}")).is_none() {
-            continue;
-        }
-        match providers.iter_mut().find(|(name, _)| name == provider) {
-            Some((_, models)) => models.push(model.to_string()),
-            None => providers.push((provider.to_string(), vec![model.to_string()])),
-        }
-    }
-    let names: Vec<String> = providers.iter().map(|(name, _)| name.clone()).collect();
-    let dates = crate::model_dates::dates(ctx.runtime.env, ctx.runtime.home, &names);
-    let models: Vec<Value> = providers
-        .iter()
-        .flat_map(|(provider, models)| {
-            crate::model_dates::newest_first(provider, models, &dates).into_iter().map(move |model| json!({ "provider": provider, "model": model }))
+    // For the widget: each line of it, by provider and model, in pi's own order.
+    let models: Vec<Value> = table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (provider, model) = (words.next()?, words.next()?);
+            crate::config::model_choice(&format!("{provider}/{model}")).map(|_| json!({ "provider": provider, "model": model }))
         })
         .collect();
     ctx.emit(&json!({ "models": models }), || Rendered::Secondary(String::new()));

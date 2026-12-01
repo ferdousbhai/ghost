@@ -216,18 +216,15 @@ turn is on, with Stop; and whether a phone can reach it, with its link to
 copy. While a turn runs, the icon's tooltip says what the ghost is doing: the
 command it runs, or the line it is thinking or writing, with no angle
 bracket of it, since the bar's tooltip may read markup. The card shows no word of the conversation but an open question. It has one
-setting, the model: the providers pi is signed in to, read with `ghost
-model list --json` when the card opens, three models of the one picked (the one in use,
-then the newest: the plain newest model of each family, families by release
-date, [`model_dates.rs`](packages/daemon/src/model_dates.rs)), the one in use marked, and a click that
-chooses one with `ghost model <provider>/<model>`. Every other model, and
-signing in to a provider, are the command line's: the card says both
-commands. pi's list has no dates, so `ghost model list --json` takes each
-model's release date and family from models.dev, the public catalog pi's
-own lists are made from: one plain request with `curl`, at most once a
-week, kept in `~/.cache/ghost/model-dates.json`, and never needed (with no
-network, or `GHOST_MODEL_DATES=off`, the names' own version numbers order
-the list).
+setting, the model, as a drop-down: a row that names the model in use and
+opens on the providers pi is signed in to (read with `ghost model list
+--json` when the card opens) and every model of the one picked, in a list
+that scrolls, the one in use first and marked. A click on a model chooses
+it with `ghost model <provider>/<model>`. Nothing ranks the models: pi's
+list has no dates, and a ranking by the names, and then by a public
+catalog's release dates and prices, each left out a model the owner wanted
+(2026-12-01). Signing in to a provider is a terminal's: the card says the
+command.
 
 The same plugin is a service too (`Glow.qml`): when a turn ends with
 something for the owner, an answer not yet looked at or a question, a ring

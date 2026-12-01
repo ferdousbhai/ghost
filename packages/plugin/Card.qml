@@ -20,9 +20,11 @@ Column {
 
   readonly property color ink: Commons.Color.popups.text
   readonly property real faint: 0.6
-  // The models of the provider picked, and how many of them the card shows.
+  // The models of the provider picked, whether the list of them is open, and how many rows of it show at once.
   readonly property var listed: widget.modelsOf(widget.showing)
-  readonly property int few: 3
+  property bool picking: false
+  readonly property int rows: 7
+  readonly property real rowHeight: Style.font.body + Style.space(18)
 
   spacing: Style.space(12)
 
@@ -162,7 +164,8 @@ Column {
     maximumLineCount: 2
   }
 
-  // What answers: the providers pi is signed in to, and the models of the one picked. A click chooses a model.
+  // What answers, and the choice of it: a row that names the model in use and opens, as a drop-down does, on the
+  // providers pi is signed in to and every model of the one picked. A click on a model chooses it.
   Column {
     visible: card.widget.state_ !== "away" && card.widget.providers.length > 0
     width: parent.width
@@ -175,7 +178,41 @@ Column {
       text: card.words.t("card.model")
       foreground: card.ink
     }
+    Rectangle {
+      id: current
+      width: parent.width
+      height: currentName.implicitHeight + Style.space(10)
+      radius: Style.cornerRadius
+      color: currentMouse.containsMouse ? Style.hoverFill : "transparent"
+      border.width: 1
+      border.color: Qt.alpha(card.ink, card.picking ? 0.6 : 0.18)
+
+      Plain {
+        id: currentName
+        anchors.left: parent.left
+        anchors.right: arrow.left
+        anchors.leftMargin: Style.spacing.controlPaddingX
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.widget.chosen !== "" ? card.widget.chosen : card.words.t("card.model.own")
+      }
+      Plain {
+        id: arrow
+        anchors.right: parent.right
+        anchors.rightMargin: Style.spacing.controlPaddingX
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.picking ? "▴" : "▾"
+        opacity: card.faint
+      }
+      MouseArea {
+        id: currentMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: card.picking = !card.picking
+      }
+    }
     Flow {
+      visible: card.picking
       width: parent.width
       spacing: Style.space(6)
 
@@ -192,48 +229,55 @@ Column {
         }
       }
     }
-    Repeater {
-      // A provider has dozens: the one in use and its newest, three in all. The rest are the command line's.
-      model: card.listed.slice(0, card.few)
+    // Every model of the provider, a few rows high: the list scrolls.
+    ListView {
+      id: list
+      visible: card.picking
+      width: parent.width
+      height: Math.min(count, card.rows) * (card.rowHeight + spacing) - (count > 0 ? spacing : 0)
+      spacing: Style.space(4)
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      model: card.listed
 
       delegate: Rectangle {
         id: row
         required property string modelData
-        readonly property bool current: card.widget.chosen === card.widget.showing + "/" + modelData
+        readonly property bool inUse: card.widget.chosen === card.widget.showing + "/" + modelData
 
-        width: card.width
-        height: name.implicitHeight + Style.space(10)
+        width: list.width
+        height: card.rowHeight
         radius: Style.cornerRadius
         color: rowMouse.containsMouse ? Style.hoverFill : "transparent"
         border.width: 1
-        border.color: Qt.alpha(card.ink, row.current ? 0.6 : 0.18)
+        border.color: Qt.alpha(card.ink, row.inUse ? 0.6 : 0.18)
 
         Plain {
-          id: name
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.leftMargin: Style.spacing.controlPaddingX
           anchors.rightMargin: Style.spacing.controlPaddingX
           anchors.verticalCenter: parent.verticalCenter
           text: row.modelData
-          font.bold: row.current
+          font.bold: row.inUse
         }
         MouseArea {
           id: rowMouse
           anchors.fill: parent
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
-          onClicked: card.widget.choose(card.widget.showing, row.modelData)
+          onClicked: { card.widget.choose(card.widget.showing, row.modelData); card.picking = false }
         }
       }
     }
     Plain {
+      visible: card.picking
       width: parent.width
       text: card.words.t("card.signin")
       font.pixelSize: Style.font.bodySmall
       opacity: card.faint
       wrapMode: Text.WordWrap
-      maximumLineCount: 3
+      maximumLineCount: 2
     }
   }
 

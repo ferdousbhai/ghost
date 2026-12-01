@@ -23,7 +23,6 @@ pub mod http;
 mod identity;
 mod inbox;
 mod log;
-mod model_dates;
 mod notes;
 mod omarchy_engine;
 mod persona;

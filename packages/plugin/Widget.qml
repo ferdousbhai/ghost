@@ -150,10 +150,11 @@ BarWidget {
   readonly property string showing: provider !== "" && providers.indexOf(provider) !== -1 ? provider
     : chosen.indexOf("/") > 0 && providers.indexOf(chosen.slice(0, chosen.indexOf("/"))) !== -1 ? chosen.slice(0, chosen.indexOf("/"))
     : providers.length > 0 ? providers[0] : ""
-  // A provider's models as `ghost model list` orders them, its newest first, with the one in use before them.
+  // Every model of a provider, the one in use first. pi lists them by name, which puts a provider's oldest first:
+  // read from the end, the later names are at the top, where a list that scrolls is looked at.
   function modelsOf(name) {
     var out = []
-    for (var i = 0; i < models.length; i++) if (models[i].provider === name) out.push(models[i].model)
+    for (var i = models.length - 1; i >= 0; i--) if (models[i].provider === name) out.push(models[i].model)
     var used = chosen.indexOf(name + "/") === 0 ? out.indexOf(chosen.slice(name.length + 1)) : -1
     if (used > 0) out.unshift(out.splice(used, 1)[0])
     return out
