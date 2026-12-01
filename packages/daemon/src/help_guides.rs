@@ -62,7 +62,12 @@ fn product_table(products: &[Product]) -> Vec<String> {
             _ => code(&product.cli),
         };
         let install: Vec<String> = [
-            product.install.as_deref().filter(|install| !install.is_empty()).map(code),
+            // An install is a line, or two to run in order (download the installer, then check and run it): a cell holds one line.
+            product
+                .install
+                .as_deref()
+                .filter(|install| !install.is_empty())
+                .map(|install| install.lines().map(code).collect::<Vec<_>>().join(", then ")),
             product.note.clone(),
             product.section.as_deref().filter(|section| !section.is_empty()).map(|section| format!("see {section} below")),
         ]

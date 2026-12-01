@@ -93,6 +93,9 @@ mod tests {
                 assert!(text.contains(&format!("\n## {section}\n")), "{}", product.name);
             }
         }
+        // An install of two lines (download the installer, then check and run it) is still one row.
+        assert!(text.contains("/install.sh`, then `echo \""));
+        assert!(text.lines().filter(|line| line.starts_with("| ")).all(|row| row.ends_with(" |")));
         // One row as the table renders it: a skill named apart from its CLI, an install command and a note.
         assert!(text.contains(
             "| Apple Notes, Reminders, Photos and Find My as native apps and iCloud Drive as a synced folder, on one iCloud sign in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud-session`, skill `icloud`) | `curl -fsSL https://ferdousbhai.com/icloud/install.sh \\| sudo bash`; it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes) |\n"
