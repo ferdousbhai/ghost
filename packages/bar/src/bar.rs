@@ -132,9 +132,28 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
 
 /// What the ghost said in asking, without the answers it offers: the daemon writes them under the question, numbered,
 /// for the clients that have nothing else to show them with, and the bar shows them as buttons.
-fn without_answers<'a>(said: &'a str, offered: &[String]) -> &'a str {
-    let numbered: Vec<String> = offered.iter().enumerate().map(|(index, answer)| format!("{}. {answer}", index + 1)).collect();
+fn without_answers<'a>(said: &'a str, offered: &[Offered]) -> &'a str {
+    let numbered: Vec<String> = offered
+        .iter()
+        .enumerate()
+        .map(|(index, (label, description))| match description {
+            Some(description) => format!("{}. {label}: {description}", index + 1),
+            None => format!("{}. {label}", index + 1),
+        })
+        .collect();
     said.trim_end().strip_suffix(&numbered.join("\n")).map_or(said, str::trim_end)
+}
+
+/// An answer the ghost's question offers (`question.options` of `GET /api/conversation`): its label, which is what
+/// choosing it says, and what choosing it means.
+type Offered = (String, Option<String>);
+
+fn offered_by(conversation: &Value) -> Vec<Offered> {
+    let text = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(String::from);
+    conversation["question"]["options"]
+        .as_array()
+        .map(|options| options.iter().filter_map(|option| Some((text(&option["label"])?, text(&option["description"])))).collect())
+        .unwrap_or_default()
 }
 
 /// Where the conversation's newest page starts, when `page`, read from its oldest message, is not all of it.
@@ -478,10 +497,7 @@ impl Bar {
         }
         // The answer area's name tells a screen reader, and the scripted QA, that what it shows is all there is.
         self.scroll.update_property(&[Property::Label("Answer")]);
-        let offered: Vec<String> = conversation["question"]["options"]
-            .as_array()
-            .map(|options| options.iter().filter_map(Value::as_str).map(String::from).collect())
-            .unwrap_or_default();
+        let offered = offered_by(&conversation);
         self.rows(&offered, Vec::new());
         // A question waits on screen for its answer: what the ghost said, without the answers it numbered there (they
         // are the buttons), and the prompt, for an answer of the owner's own.
@@ -501,18 +517,27 @@ impl Bar {
 
     /// The rows under what is on screen, each a button: a question's answers, or, with `machines`, the machines
     /// whose ghost can be used. The first is where the arrows start (the ghost's recommendation is its first).
-    fn rows(self: &Rc<Self>, labels: &[String], machines: Vec<GhostAddress>) {
+    fn rows(self: &Rc<Self>, offered: &[Offered], machines: Vec<GhostAddress>) {
         omui::clear(&self.options);
-        for (index, text) in labels.iter().enumerate() {
-            let label = gtk::Label::builder().label(text).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build();
-            let button = gtk::Button::builder().child(&label).css_classes(["chip"]).focus_on_click(false).build();
+        let labels: Vec<String> = offered.iter().map(|(label, _)| label.clone()).collect();
+        for (index, (text, description)) in offered.iter().enumerate() {
+            let line = |text: &str| gtk::Label::builder().label(text).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build();
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            row.append(&line(text));
+            // What choosing it means, under its label and quieter.
+            if let Some(description) = description {
+                let meaning = line(description);
+                meaning.add_css_class("bar-option-meaning");
+                row.append(&meaning);
+            }
+            let button = gtk::Button::builder().child(&row).css_classes(["chip"]).focus_on_click(false).build();
             button.update_property(&[Property::Label(text)]);
             let this = self.clone();
             button.connect_clicked(move |_| this.pick(index));
             self.options.append(&button);
         }
         self.options.set_visible(!labels.is_empty());
-        *self.offered.borrow_mut() = labels.to_vec();
+        *self.offered.borrow_mut() = labels;
         *self.machines.borrow_mut() = machines;
         self.choice.set(0);
         self.choose(0);
@@ -540,7 +565,7 @@ impl Bar {
         self.seen.set(true);
         self.note(&offering(&found), false);
         let ghosts = found.unwrap_or_default();
-        let labels: Vec<String> = ghosts.iter().map(|ghost| ghost.machine.clone()).collect();
+        let labels: Vec<Offered> = ghosts.iter().map(|ghost| (ghost.machine.clone(), None)).collect();
         self.rows(&labels, ghosts.into_iter().filter_map(|ghost| ghost.address).collect());
         self.shape();
     }
@@ -706,7 +731,7 @@ impl Bar {
             "tool_execution_start" => {
                 let shown = match event["arguments"]["command"].as_str() {
                     Some(command) => format!("$ {}", command.trim().lines().next().unwrap_or_default()),
-                    None if event["toolName"] == "ask" => "Asking you".to_string(),
+                    None if event["toolName"] == "question" => "Asking you".to_string(),
                     None => "Running…".to_string(),
                 };
                 self.note(&shown, false);
@@ -772,12 +797,16 @@ mod tests {
 
     #[test]
     fn a_question_is_shown_without_the_answers_numbered_under_it() {
-        let offered = vec!["The north pier".to_string(), "The south pier".to_string()];
-        let said = "I found two.\n\nWhich pier?\n\n1. The north pier\n2. The south pier";
+        let conversation = json!({ "question": { "options": [{ "label": "The north pier", "description": "Ten minutes' walk" }, { "label": "The south pier" }, { "description": "no label" }] } });
+        let offered = offered_by(&conversation);
+        assert_eq!(offered, [("The north pier".to_string(), Some("Ten minutes' walk".to_string())), ("The south pier".to_string(), None)]);
+        // The answers are listed as the daemon lists them, each with what it means.
+        let said = "I found two.\n\nWhich pier?\n\n1. The north pier: Ten minutes' walk\n2. The south pier";
         assert_eq!(without_answers(said, &offered), "I found two.\n\nWhich pier?");
         // Anything else the ghost said is left as it is.
         assert_eq!(without_answers("Which pier?", &offered), "Which pier?");
         assert_eq!(without_answers("1. The north pier\n2. The south pier\n\nWhich?", &offered), "1. The north pier\n2. The south pier\n\nWhich?");
+        assert_eq!(offered_by(&json!({ "question": null })), []);
     }
 
     #[test]

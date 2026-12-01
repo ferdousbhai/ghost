@@ -808,7 +808,7 @@ fn no_session_stop_hook_runs_while_the_ghosts_question_waits_on_the_owner() {
     let (events, running) = start(&host, "draft your character");
     fake.wait_for_calls(1);
     // The ghost asks during its pass.
-    let options = ["Write it".to_string(), "Change something first".to_string()];
+    let options: [QuestionOption; 2] = ["Write it".into(), "Change something first".into()];
     let asked = host.set_question("Write this as my character file?", &options).unwrap();
     gate.release();
     running.join().unwrap();
@@ -819,7 +819,10 @@ fn no_session_stop_hook_runs_while_the_ghosts_question_waits_on_the_owner() {
     assert_eq!(events.last().unwrap(), &json!({ "type": "done" }));
     // The question is the conversation's until the owner's next message answers it.
     assert_eq!(conversation(&host)["question"], asked);
-    assert_carries(&asked, json!({ "text": "Write this as my character file?", "options": options }));
+    assert_carries(
+        &asked,
+        json!({ "text": "Write this as my character file?", "options": [{ "label": "Write it" }, { "label": "Change something first" }] }),
+    );
     turn(&host, "Write it");
     assert_eq!(conversation(&host)["question"], Value::Null);
 }
@@ -835,7 +838,7 @@ fn a_hook_continuation_leaves_the_open_question_for_the_owners_next_message_to_a
     let (events, running) = start(&host, "do it");
     // The hook is running, and answers only once it is let go: the question is asked before its continuation.
     wait_for_event(&events, "hook_start");
-    let asked = host.set_question("Ship it?", &["Yes".to_string(), "Not yet".to_string()]).unwrap();
+    let asked = host.set_question("Ship it?", &["Yes".into(), "Not yet".into()]).unwrap();
     stop.go();
     running.join().unwrap();
 
@@ -1075,7 +1078,7 @@ fn a_new_conversation_is_told_of_the_topic_documents_there_are_as_it_starts() {
     assert!(fake.calls()[2].history.is_empty());
 }
 
-// The model's `ask` tool reaches the same open question a pass is handed the way to set.
+// The model's `question` tool reaches the same open question a pass is handed the way to set.
 #[test]
 fn a_pass_puts_its_question_to_the_owner_and_the_owners_next_message_removes_it() {
     let home = Scratch::new();
@@ -1085,7 +1088,7 @@ fn a_pass_puts_its_question_to_the_owner_and_the_owners_next_message_removes_it(
     let host = home.host(&fake);
     turn(&host, "book the boat");
     let asked = conversation(&host)["question"].clone();
-    assert_carries(&asked, json!({ "text": "Which pier?", "options": options }));
+    assert_carries(&asked, json!({ "text": "Which pier?", "options": [{ "label": "North pier" }, { "label": "South pier" }] }));
     assert!(clock::parse_iso(asked["askedAt"].as_str().unwrap()).is_some(), "{asked}");
     // It is kept beside the log, as the conversation gives it.
     let file = question_path(&home.conversation_dir());
@@ -1096,6 +1099,35 @@ fn a_pass_puts_its_question_to_the_owner_and_the_owners_next_message_removes_it(
     assert!(!file.exists());
     // The answer's pass is handed the question, as the reply said it.
     assert!(json!(fake.calls()[1].history).to_string().contains("Which pier?"));
+}
+
+// The owner's answer is the question call's result, so the pass that follows has no prompt of its own.
+#[test]
+fn the_owners_answer_is_handed_on_as_the_questions_result_and_the_pass_goes_on_from_it() {
+    let home = Scratch::new();
+    let arguments = json!({ "question": "Which pier?", "options": [{ "label": "North pier" }, { "label": "South pier" }] });
+    let asking = FakeTurn {
+        ask: Some(("Which pier?".to_string(), vec!["North pier".to_string(), "South pier".to_string()])),
+        events: vec![
+            PassEvent::ToolStart { id: "q1".into(), name: "question".into(), args: arguments.clone() },
+            PassEvent::ToolEnd { id: "q1".into(), is_error: false, output: "Asked.".into() },
+            PassEvent::Text { block: "q".into(), delta: "Which pier?\n\n1. North pier\n2. South pier".into() },
+        ],
+        ..FakeTurn::default()
+    };
+    let fake = Fake::new([vec![asking], replies(&["booked", "noted"])].concat());
+    let host = home.host(&fake);
+    turn(&host, "book the boat");
+    turn(&host, "South pier");
+    let answer = &fake.calls()[1];
+    assert_eq!(answer.prompt, "");
+    assert_eq!(answer.history.last(), Some(&json!({ "role": "tool", "tool_call_id": "q1", "content": "User selected: 2. South pier" })));
+    assert_eq!(answer.history.len(), 3);
+    // The transcript still shows what the owner said, and a later turn is handed the same result again.
+    assert_eq!(conversation(&host)["messageCount"], 4);
+    turn(&host, "thanks");
+    let later = &fake.calls()[2];
+    assert_eq!((later.prompt.as_str(), &later.history[2]["content"]), ("thanks", &json!("User selected: 2. South pier")));
 }
 
 #[test]
@@ -1195,7 +1227,7 @@ fn starting_over_moves_the_whole_conversation_directory_to_trash() {
     }
     turn(&host, "Plan the zine");
     let photo = host.save_attachment(b"\x89PNG\r\n\x1a\nrest").unwrap();
-    host.set_question("Which paper?", &["Newsprint".to_string(), "Cotton".to_string()]).unwrap();
+    host.set_question("Which paper?", &["Newsprint".into(), "Cotton".into()]).unwrap();
     host.mark_read(clock::now_ms()).unwrap();
     let dir = home.conversation_dir();
     let kept = [log_path(&dir), dir.join(&photo), question_path(&dir), read_path(&dir)];
@@ -1229,7 +1261,7 @@ fn starting_over_moves_the_whole_conversation_directory_to_trash() {
 fn nothing_is_marked_asked_or_trashed_before_there_is_a_conversation() {
     let home = Scratch::new();
     let host = home.host(&Fake::new(replies(&["hi"])));
-    let two = ["Yes".to_string(), "No".to_string()];
+    let two: [QuestionOption; 2] = ["Yes".into(), "No".into()];
     for refusal in [host.mark_read(0).unwrap_err(), host.set_question("Well?", &two).unwrap_err(), host.delete_conversation().unwrap_err()] {
         assert_eq!((refusal.code.as_str(), refusal.status, refusal.message.as_str()), ("not_found", 404, "There is no conversation yet."));
     }
@@ -1238,20 +1270,22 @@ fn nothing_is_marked_asked_or_trashed_before_there_is_a_conversation() {
     turn(&host, "hello");
     assert_eq!(code(host.set_question("  ", &two)), "invalid_request");
     // A question is trimmed, and its answers deduplicated.
-    let answers = |list: &[&str]| list.iter().map(|answer| answer.to_string()).collect::<Vec<_>>();
+    let answers = |list: &[&str]| list.iter().map(|answer| QuestionOption::from(*answer)).collect::<Vec<_>>();
     host.set_question(" Shall I? ", &answers(&[" Yes ", "Yes", "", "No"])).unwrap();
-    assert_carries(&conversation(&host)["question"], json!({ "text": "Shall I?", "options": ["Yes", "No"] }));
-    // It offers 2 to 4 different answers: fewer or more is refused, and the open question stays.
-    for refused in [answers(&[]), answers(&["Yes", " Yes"]), answers(&["a", "b", "c", "d", "e"])] {
+    assert_carries(&conversation(&host)["question"], json!({ "text": "Shall I?", "options": [{ "label": "Yes" }, { "label": "No" }] }));
+    // It offers at least one answer: none is refused in pi's words, and the open question stays.
+    for refused in [answers(&[]), answers(&["", " "])] {
         let refusal = host.set_question("Again?", &refused).unwrap_err();
-        assert_eq!(
-            (refusal.code.as_str(), refusal.message.as_str()),
-            ("invalid_request", "A question offers 2 to 4 different options."),
-            "{refused:?}"
-        );
+        assert_eq!((refusal.code.as_str(), refusal.message.as_str()), ("invalid_request", "No options provided."), "{refused:?}");
     }
-    host.set_question("Which?", &answers(&["a", "b", "c", "d"])).unwrap();
-    assert_carries(&conversation(&host)["question"], json!({ "text": "Which?", "options": ["a", "b", "c", "d"] }));
+    // Any number of them, each with what it means or without.
+    let mut many = answers(&["a", "b", "c", "d", "e", "f"]);
+    many[1].description = Some(" The second ".to_string());
+    host.set_question("Which?", &many).unwrap();
+    assert_carries(
+        &conversation(&host)["question"],
+        json!({ "text": "Which?", "options": [{ "label": "a" }, { "label": "b", "description": "The second" }, { "label": "c" }, { "label": "d" }, { "label": "e" }, { "label": "f" }] }),
+    );
 }
 
 #[test]

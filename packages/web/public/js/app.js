@@ -676,9 +676,11 @@ function drawMeta() {
     options.replaceChildren();
     for (const option of question.options || []) {
       // The ghost lists the answer it recommends first.
-      const button = el("button", options.childElementCount ? "" : "recommended", option);
+      const button = el("button", options.childElementCount ? "" : "recommended", option.label);
+      // What choosing it means, under its label.
+      if (option.description) button.append(el("small", "", option.description));
       button.type = "button";
-      button.onclick = () => { prompt.value = option; grow(); submit().catch(show); };
+      button.onclick = () => { prompt.value = option.label; grow(); submit().catch(show); };
       options.append(button);
     }
   }

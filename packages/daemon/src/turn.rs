@@ -54,12 +54,12 @@ pub struct PassInput {
     pub cwd: PathBuf,
     pub env: Env,
     pub abort: Abort,
-    /// Puts a question to the owner in this conversation (the `ask` tool).
+    /// Puts a question to the owner in this conversation (the `question` tool).
     pub ask: Ask,
 }
 
 /// The question and the answers offered; an error is said to the model.
-pub type Ask = std::sync::Arc<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
+pub type Ask = std::sync::Arc<dyn Fn(&str, &[crate::sidecars::QuestionOption]) -> Result<(), String> + Send + Sync>;
 
 /// What a turn would be answered by, for a client to name and the conversation to be bound by.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -91,7 +91,8 @@ pub trait Answerer: Send + Sync {
 }
 
 /// The two tools, as the chat API is told of them: `bash` with no description,
-/// since its name and its one parameter say what it is. Every description is
+/// since its name and its one parameter say what it is, and `question` in the
+/// words and shape of pi's own, which models have met. Every description is
 /// sent with every request, so each is in the prompt budget (`prompt_policy.rs`).
 pub(crate) fn local_tools() -> Value {
     json!([{
@@ -103,13 +104,24 @@ pub(crate) fn local_tools() -> Value {
     }, {
         "type": "function",
         "function": {
-            "name": "ask",
-            "description": "Ask the owner a question and end your turn; their next message answers it. Never open-ended: work out the ways forward and offer them. The owner can still answer otherwise.",
+            "name": "question",
+            "description": "Ask the user a question and let them pick from options. Use when you need user input to proceed.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "question": { "type": "string", "description": "The whole question, with what the owner needs to decide it." },
-                    "options": { "type": "array", "items": { "type": "string" }, "description": "2 to 4 ways forward, your recommendation first: each a few words and what it leads to." },
+                    "question": { "type": "string", "description": "The question to ask the user" },
+                    "options": {
+                        "type": "array",
+                        "description": "Options for the user to choose from",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "label": { "type": "string", "description": "Display label for the option" },
+                                "description": { "type": "string", "description": "Optional description shown below label" },
+                            },
+                            "required": ["label"],
+                        },
+                    },
                 },
                 "required": ["question", "options"],
             },
@@ -183,7 +195,8 @@ const NOT_RECORDED: &str = "(nothing was recorded)";
 /// them when the conversation started or the note was written: never as they
 /// are now, which would change what the server has already read.
 /// Reasoning is not handed on, nor a question's text as the owner was shown
-/// it: the `ask` call before it already says it.
+/// it: the `question` call before it already says it. The owner's answer to a
+/// question is that call's result.
 /// Nothing says what time it is (a model runs `date` unprompted), so no
 /// message changes between turns.
 pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
@@ -216,8 +229,17 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
             None => messages.push(json!({ "role": role, "content": text })),
         }
     };
+    // A question still waiting for its answer: where its call's result is, and what it offered.
+    let mut awaiting: Option<(usize, &Value)> = None;
     for entry in entries {
+        let waiting = awaiting.take();
         match entry {
+            // The owner's next message answers the question the ghost ended on: it is that call's result, as the
+            // model expects of the tool, and not a message beside it.
+            LogEntry::User { text, origin, .. } if waiting.is_some() && *origin != Some(Origin::Hook) => {
+                let (at, arguments) = waiting.expect("a question waits");
+                messages[at]["content"] = json!(answered(arguments, text));
+            }
             LogEntry::User { text, origin, .. } => {
                 say(&mut messages, "user", if *origin == Some(Origin::Hook) { format!("{STOP_HOOK_FEEDBACK_PREFIX}{text}") } else { text.clone() });
             }
@@ -233,6 +255,7 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
                 let mut calls: Vec<Call> = Vec::new();
                 // The last part was a question put to the owner.
                 let mut asked = false;
+                let mut open: Option<(&str, &Value)> = None;
                 let flush = |messages: &mut Vec<Value>, text: &mut String, calls: &mut Vec<Call>| {
                     if calls.is_empty() {
                         if !text.trim().is_empty() {
@@ -253,6 +276,7 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
                     match part {
                         AssistantPart::Text { .. } if std::mem::take(&mut asked) => {}
                         AssistantPart::Text { text: said } => {
+                            open = None;
                             if !calls.is_empty() {
                                 flush(&mut messages, &mut text, &mut calls);
                             }
@@ -262,18 +286,46 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
                             text.push_str(said);
                         }
                         AssistantPart::ToolCall { id, name, arguments, output, failed } => {
-                            asked = name == "ask" && !failed && output.is_some();
+                            asked = is_question(name) && !failed && output.is_some();
+                            open = None;
+                            if asked {
+                                // The question was shown as it was written; the call already says it.
+                                let question = arguments["question"].as_str().unwrap_or_default().trim();
+                                if let Some(before) = text.trim_end().strip_suffix(question).filter(|_| !question.is_empty()) {
+                                    text = before.trim_end().to_string();
+                                }
+                                open = Some((id.as_str(), arguments));
+                            }
                             calls.push((id, name, arguments, output.as_deref()));
                         }
                         AssistantPart::Thinking { .. } | AssistantPart::Handoff { .. } => {}
                     }
                 }
                 flush(&mut messages, &mut text, &mut calls);
+                // The question a pass ended on waits for its answer: the owner's next message.
+                awaiting = open.and_then(|(id, arguments)| Some((messages.iter().rposition(|message| message["tool_call_id"] == id)?, arguments)));
             }
             _ => {}
         }
     }
     messages
+}
+
+/// Whether a call put a question to the owner: `question`, or `ask` as the tool was named before.
+fn is_question(name: &str) -> bool {
+    name == "question" || name == "ask"
+}
+
+/// What a `question` call returns once the owner has answered, in the words pi's own tool uses.
+fn answered(arguments: &Value, answer: &str) -> String {
+    let answer = answer.trim();
+    let labels = arguments["options"].as_array().into_iter().flatten().filter_map(crate::sidecars::QuestionOption::from_json);
+    // An option by its label, as a button gives it, or by its number in the list the owner was shown.
+    let numbered = answer.parse::<usize>().ok();
+    match labels.enumerate().find(|(index, option)| option.label == answer || numbered == Some(index + 1)) {
+        Some((index, option)) => format!("User selected: {}. {}", index + 1, option.label),
+        None => format!("User wrote: {answer}"),
+    }
 }
 
 fn size(message: &Value) -> usize {

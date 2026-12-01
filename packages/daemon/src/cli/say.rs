@@ -101,8 +101,8 @@ fn tool_name(event: &Value) -> &str {
 /// A call as it is shown: a command whole, as a shell would echo it; anything else by name and arguments.
 fn tool_description(event: &Value) -> String {
     // The question and its answers are the reply itself.
-    if tool_name(event) == "ask" {
-        return "⚙ ask".to_string();
+    if tool_name(event) == "question" {
+        return "⚙ question".to_string();
     }
     let arguments = event.get("arguments").filter(|arguments| !arguments.is_null());
     match arguments.filter(|arguments| arguments.is_object()).and_then(|arguments| arguments.get("command")).and_then(Value::as_str) {
@@ -189,7 +189,9 @@ impl Turn {
         if kind == "tool_execution_start" {
             ctx.err(&format!("{}\n", dim(&tool_description(event), tty)));
         } else if kind == "tool_execution_end" && !self.owner_command {
-            if let Some(output) = text("output").map(str::trim_end).filter(|output| !output.is_empty()) {
+            // A question returns nothing worth reading until the owner answers it.
+            let asked = tool_name(event) == "question" && event.get("isError") != Some(&Value::Bool(true));
+            if let Some(output) = text("output").map(str::trim_end).filter(|output| !output.is_empty() && !asked) {
                 ctx.err(&format!("{}\n", dim(output, tty)));
             }
             if event.get("isError") == Some(&Value::Bool(true)) {

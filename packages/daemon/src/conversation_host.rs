@@ -17,7 +17,7 @@ use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
 use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::stable_policy_sections;
-use crate::sidecars::{OwnerQuestion, QUESTION_OPTIONS, read_question, read_read_at, remove_question, write_question, write_read_at};
+use crate::sidecars::{OwnerQuestion, QuestionOption, read_question, read_read_at, remove_question, write_question, write_read_at};
 use crate::text;
 use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, conversation_messages};
 use serde_json::{Value, json};
@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 const TOOL_SUMMARY_MAX: usize = 800;
 const MAX_QUESTION_LENGTH: usize = 2_000;
 const MAX_QUESTION_OPTION_LENGTH: usize = 120;
+const MAX_QUESTION_DESCRIPTION_LENGTH: usize = 300;
 const DEFAULT_TRANSCRIPT_LIMIT: usize = 1_000;
 const MAX_TRANSCRIPT_LIMIT: usize = 2_000;
 
@@ -164,8 +165,8 @@ fn internal(error: impl std::fmt::Display) -> GhostError {
     GhostError::internal(error.to_string())
 }
 
-/// A question as asked: trimmed, bounded, its 2 to 4 options deduplicated in order.
-fn valid_question(text: &str, options: &[String]) -> Result<OwnerQuestion> {
+/// A question as asked: trimmed, bounded, its options deduplicated by label in order, at least one.
+fn valid_question(text: &str, options: &[QuestionOption]) -> Result<OwnerQuestion> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(GhostError::invalid("A question needs text."));
@@ -173,17 +174,22 @@ fn valid_question(text: &str, options: &[String]) -> Result<OwnerQuestion> {
     if text::len(trimmed) > MAX_QUESTION_LENGTH {
         return Err(GhostError::invalid(format!("A question must be at most {MAX_QUESTION_LENGTH} characters.")));
     }
-    let mut kept: Vec<String> = Vec::new();
-    for option in options.iter().map(|option| option.trim()).filter(|option| !option.is_empty()) {
-        if !kept.iter().any(|seen| seen == option) {
-            kept.push(option.to_string());
+    let mut kept: Vec<QuestionOption> = Vec::new();
+    for option in options {
+        let label = option.label.trim();
+        if !label.is_empty() && !kept.iter().any(|seen| seen.label == label) {
+            let description = option.description.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string);
+            kept.push(QuestionOption { label: label.to_string(), description });
         }
     }
-    if !QUESTION_OPTIONS.contains(&kept.len()) {
-        return Err(GhostError::invalid(format!("A question offers {} to {} different options.", QUESTION_OPTIONS.start(), QUESTION_OPTIONS.end())));
+    if kept.is_empty() {
+        return Err(GhostError::invalid("No options provided."));
     }
-    if kept.iter().any(|option| text::len(option) > MAX_QUESTION_OPTION_LENGTH) {
-        return Err(GhostError::invalid(format!("Each option must be at most {MAX_QUESTION_OPTION_LENGTH} characters.")));
+    if kept.iter().any(|option| text::len(&option.label) > MAX_QUESTION_OPTION_LENGTH) {
+        return Err(GhostError::invalid(format!("Each option's label must be at most {MAX_QUESTION_OPTION_LENGTH} characters.")));
+    }
+    if kept.iter().any(|option| option.description.as_deref().is_some_and(|text| text::len(text) > MAX_QUESTION_DESCRIPTION_LENGTH)) {
+        return Err(GhostError::invalid(format!("Each option's description must be at most {MAX_QUESTION_DESCRIPTION_LENGTH} characters.")));
     }
     Ok(OwnerQuestion { text: trimmed.to_string(), options: kept, asked_at: clock::now_iso() })
 }
@@ -345,7 +351,7 @@ impl ConversationHost {
             }
             // The owner's own queued message is the next instruction: a stop hook
             // is not asked while one waits, and loses to one sent while it ran.
-            // Nor while the ghost's own question waits (its `ask` tool): the turn is
+            // Nor while the ghost's own question waits (its `question` tool): the turn is
             // waiting on the owner, and a hook's "keep going" is not their answer.
             let continued = if failed || self.queued() > 0 || read_question(&dir).is_some() {
                 None
@@ -552,6 +558,11 @@ impl ConversationHost {
             let mut history = if trimmed { self.fitting(whole.clone()) } else { whole.clone() };
             let pass_prompt = match history.pop() {
                 Some(last) if last["role"] == "user" => last["content"].as_str().unwrap_or(prompt).to_string(),
+                // The owner's message answered the ghost's question: it is that call's result, and the pass goes on from it.
+                Some(last) if last["role"] == "tool" => {
+                    history.push(last);
+                    String::new()
+                }
                 other => {
                     history.extend(other);
                     prompt.to_string()
@@ -591,7 +602,7 @@ impl ConversationHost {
         Ok(text.to_string())
     }
 
-    /// One pass on what answers turns, streamed to `emit`; `ask` is what its `ask` tool does.
+    /// One pass on what answers turns, streamed to `emit`; `ask` is what its `question` tool does.
     fn run_pass(
         &self,
         prompt: String,
@@ -915,7 +926,7 @@ impl ConversationHost {
 
     /// Record what the ghost asks the owner, replacing an earlier open
     /// question. It stays until the owner's next message.
-    fn set_question(&self, text: &str, options: &[String]) -> Result<Value> {
+    fn set_question(&self, text: &str, options: &[QuestionOption]) -> Result<Value> {
         let question = valid_question(text, options)?;
         self.require_conversation()?;
         write_question(&self.dir(), &question)?;

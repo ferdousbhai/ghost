@@ -203,6 +203,7 @@ main { overflow-anchor: none; gap: .55rem; padding-inline: max(.9rem, env(safe-a
 .question div, .queue { display: flex; flex-wrap: wrap; gap: .4rem; }
 .question button { border: 1px solid var(--amber-line); color: var(--amber); border-radius: 1rem; padding: .3rem .8rem; font-size: .9rem; text-align: left; }
 .question button.recommended { background: var(--amber-soft); font-weight: 600; }
+.question button small { display: block; font-size: .8rem; font-weight: 400; opacity: .8; }
 .queue span { font-size: .8rem; color: var(--dim); background: var(--surface); border: 1px dashed var(--line); border-radius: 1rem; padding: .15rem .7rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue span::before { content: "next: "; color: var(--faint); font-family: var(--mono); font-size: .7rem; }
 

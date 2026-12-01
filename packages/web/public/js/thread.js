@@ -26,7 +26,7 @@ const words = (parts) => parts.filter((p) => p.type === "text" && p.text?.trim()
 function stepOf(part) {
   if (part.type === "thinking" || part.type === "handoff") return part.text?.trim() ? { type: part.type, text: part.text.trim() } : null;
   if (part.type !== "toolCall") return null;
-  const step = { type: "call", asks: part.name === "ask", line: toolCall(part.name, part.arguments), output: (part.output || "").trimEnd() };
+  const step = { type: "call", asks: part.name === "question" || part.name === "ask", line: toolCall(part.name, part.arguments), output: (part.output || "").trimEnd() };
   if (part.failed) step.failed = true;
   if (part.running) step.running = true;
   return step;
@@ -80,7 +80,8 @@ export function thread(messages) {
 
 /** What the ghost said without its question's numbered answers under it: only that exact ending is taken off. */
 export function withoutAnswers(said, offered) {
-  const numbered = offered.map((answer, index) => `${index + 1}. ${answer}`).join("\n"), text = said.trimEnd();
+  const line = (option, index) => `${index + 1}. ${option.label}${option.description ? `: ${option.description}` : ""}`;
+  const numbered = offered.map(line).join("\n"), text = said.trimEnd();
   return numbered && text.endsWith(numbered) ? text.slice(0, -numbered.length).trimEnd() : said;
 }
 

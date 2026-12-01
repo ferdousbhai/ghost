@@ -84,7 +84,7 @@ pub(crate) struct FakeTurn {
     pub(crate) fail: Option<String>,
     /// Hold the turn until this is released, or the turn is stopped.
     pub(crate) gate: Option<Gate>,
-    /// Put this question and its answers to the owner, as the `ask` tool does.
+    /// Put this question and its answers to the owner, as the `question` tool does.
     pub(crate) ask: Option<(String, Vec<String>)>,
 }
 
@@ -167,7 +167,8 @@ impl Answerer for Fake {
         };
         let turn = self.enter(call, &input.abort)?;
         if let Some((question, options)) = &turn.ask {
-            (input.ask)(question, options)?;
+            let options: Vec<crate::sidecars::QuestionOption> = options.iter().map(|option| option.as_str().into()).collect();
+            (input.ask)(question, &options)?;
         }
         for event in turn.events {
             on_event(event);

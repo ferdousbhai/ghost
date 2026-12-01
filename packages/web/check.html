@@ -99,7 +99,7 @@ try {
       { type: "handoff", text: "Earlier: the trip.", covers: 4 }, { type: "thinking", text: " The note says. " }, bash("cat note", "nine\n"),
       text("At nine."), text("From the north pier."),
       bash("false", "", { failed: true }), bash("date", "Fri"), text("Today."),
-      { type: "toolCall", id: "q", name: "ask", arguments: { question: "Book it?", options: ["Yes", "No"] }, output: "Asked." },
+      { type: "toolCall", id: "q", name: "question", arguments: { question: "Book it?", options: [{ label: "Yes" }, { label: "No" }] }, output: "Asked." },
     ] },
     { role: "hook", entryId: "e3", content: [text("Run the tests.")] },
     { role: "user", entryId: "e4", content: [text("!ls")] },
@@ -122,7 +122,7 @@ try {
   equal(new Set(items.map((item) => item.key)).size, items.length, "bubble keys repeat");
 
   // An open question's answers are buttons: the last bubble says the question without them numbered under it.
-  const piers = ["The north pier", "The south pier"], listed = "1. The north pier\n2. The south pier";
+  const piers = [{ label: "The north pier", description: "Ten minutes' walk" }, { label: "The south pier" }], listed = "1. The north pier: Ten minutes' walk\n2. The south pier";
   equal(withoutAnswers(`I found two.\n\nWhich pier?\n\n${listed}\n`, piers), "I found two.\n\nWhich pier?", "the numbered answers under a question");
   equal(withoutAnswers("Which pier?", piers), "Which pier?", "a question with no list under it");
   equal(withoutAnswers("Which pier?\n\n1. The north pier\n2. The west pier", piers), "Which pier?\n\n1. The north pier\n2. The west pier", "a list that is not the answers");

@@ -74,7 +74,8 @@ Owners' instructions are in [docs/mobile.md](../../docs/mobile.md).
   uploaded on send; the follow-up queue (while a turn runs the send button
   queues, and stops when the composer is empty); stop, which hands queued
   text back to the composer; the ghost's open question, its answers as
-  buttons above the composer, the first (the ghost's recommendation) marked,
+  buttons above the composer, each with what it means under its label, the
+  first marked,
   while the last bubble says the question without the numbered answers the
   reply carries and the composer reads "Type something" (an answered
   question keeps its numbered list in the thread: that is the record); read

@@ -17,22 +17,59 @@ pub fn read_path(conversation_dir: &Path) -> PathBuf {
     conversation_dir.join(".read.json")
 }
 
-/// How many answers a question offers: the `ask` tool's bound, held wherever a question is.
-pub const QUESTION_OPTIONS: std::ops::RangeInclusive<usize> = 2..=4;
+/// One answer a question offers, in the shape of pi's `question` tool: what the owner picks, and what picking it means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+impl QuestionOption {
+    /// An option as the model or a stored question gives it: `{ label, description? }`, or bare text for a label.
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let text = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string);
+        match value {
+            Value::String(_) => Some(Self { label: text(value)?, description: None }),
+            Value::Object(_) => Some(Self { label: text(&value["label"])?, description: text(&value["description"]) }),
+            _ => None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match &self.description {
+            Some(description) => json!({ "label": self.label, "description": description }),
+            None => json!({ "label": self.label }),
+        }
+    }
+
+    /// The option as the reply lists it, numbered from 1: `2. Label: what it means`.
+    pub fn line(&self, index: usize) -> String {
+        match &self.description {
+            Some(description) => format!("{}. {}: {description}", index + 1, self.label),
+            None => format!("{}. {}", index + 1, self.label),
+        }
+    }
+}
+
+impl From<&str> for QuestionOption {
+    fn from(label: &str) -> Self {
+        Self { label: label.to_string(), description: None }
+    }
+}
 
 /// What the ghost asked the owner, waiting for their next message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerQuestion {
     pub text: String,
-    /// The answers offered, `QUESTION_OPTIONS` of them; the owner may answer anything.
-    pub options: Vec<String>,
+    /// The answers offered, at least one; the owner may answer anything.
+    pub options: Vec<QuestionOption>,
     pub asked_at: String,
 }
 
 impl OwnerQuestion {
     /// As the file and the API carry it: `text`, `options`, `askedAt`.
     pub fn to_json(&self) -> Value {
-        json!({ "text": self.text, "options": self.options, "askedAt": self.asked_at })
+        json!({ "text": self.text, "options": self.options.iter().map(QuestionOption::to_json).collect::<Vec<_>>(), "askedAt": self.asked_at })
     }
 }
 
@@ -45,21 +82,20 @@ fn timestamp(value: &Value) -> Option<String> {
     Some(iso(parse_iso(value.as_str()?)?))
 }
 
-/// The open question; one without text, a parseable time, or 2 to 4 answers that are all text is none.
+/// The open question; one without text, a parseable time, or at least one answer, each an option, is none.
 pub fn read_question(conversation_dir: &Path) -> Option<OwnerQuestion> {
     let stored = read(&question_path(conversation_dir))?;
     let text = stored.get("text").and_then(Value::as_str).filter(|text| !text.is_empty())?;
     let asked_at = stored.get("askedAt").and_then(timestamp)?;
     let options = stored.get("options")?.as_array()?;
-    let options: Vec<String> =
-        options.iter().map(|option| option.as_str().filter(|text| !text.is_empty()).map(str::to_string)).collect::<Option<_>>()?;
-    QUESTION_OPTIONS.contains(&options.len()).then(|| OwnerQuestion { text: text.to_string(), options, asked_at })
+    let options: Vec<QuestionOption> = options.iter().map(QuestionOption::from_json).collect::<Option<_>>()?;
+    (!options.is_empty()).then(|| OwnerQuestion { text: text.to_string(), options, asked_at })
 }
 
-/// Record the question; one that does not offer 2 to 4 answers is refused.
+/// Record the question; one that offers no answer is refused.
 pub fn write_question(conversation_dir: &Path, question: &OwnerQuestion) -> io::Result<()> {
-    if !QUESTION_OPTIONS.contains(&question.options.len()) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a question offers 2 to 4 answers"));
+    if question.options.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "a question offers at least one answer"));
     }
     write_json_atomic(&question_path(conversation_dir), &question.to_json())
 }
@@ -150,25 +186,29 @@ mod tests {
             std::fs::write(question_path(&root.0), body).unwrap();
             assert_eq!(read_question(&root.0), None, "{body:?}");
         }
-        // Fewer than two answers, more than four, or one that is not text: no question either.
-        for options in [r#""yes""#, "[]", r#"["yes"]"#, r#"["a","b","c","d","e"]"#, r#"["yes","",3,"no"]"#] {
+        // No answers, or one that is no option: no question either.
+        for options in [r#""yes""#, "[]", r#"["yes","",3,"no"]"#, r#"[{"description":"no label"}]"#] {
             std::fs::write(question_path(&root.0), format!(r#"{{"text":"Tea?","options":{options},"askedAt":"2026-08-25T10:11:12Z"}}"#)).unwrap();
             assert_eq!(read_question(&root.0), None, "{options}");
         }
         std::fs::write(question_path(&root.0), r#"{"text":"Tea?","options":["yes","no"],"askedAt":"2026-08-25T10:11:12Z"}"#).unwrap();
         let tea = OwnerQuestion { text: "Tea?".into(), options: vec!["yes".into(), "no".into()], asked_at: "2026-08-25T10:11:12.000Z".into() };
         assert_eq!(read_question(&root.0), Some(tea.clone()));
-        let four = OwnerQuestion { options: ["a", "b", "c", "d"].map(String::from).to_vec(), ..tea.clone() };
-        write_question(&root.0, &four).unwrap();
-        assert_eq!(read_question(&root.0), Some(four));
-        for count in [0, 1, 5] {
-            let off = OwnerQuestion { options: vec!["x".to_string(); count], ..tea.clone() };
-            assert_eq!(write_question(&root.0, &off).unwrap_err().kind(), io::ErrorKind::InvalidInput, "{count}");
-        }
+        // Any number of answers, each with what it means or without.
+        let north = QuestionOption { label: "North".into(), description: Some("Ten minutes' walk".into()) };
+        let many = OwnerQuestion {
+            options: ["a", "b", "c", "d", "e", "f"].map(QuestionOption::from).into_iter().chain([north.clone()]).collect(),
+            ..tea.clone()
+        };
+        write_question(&root.0, &many).unwrap();
+        assert_eq!(read_question(&root.0), Some(many));
+        assert_eq!((north.line(1), QuestionOption::from("South").line(0)), ("2. North: Ten minutes' walk".to_string(), "1. South".to_string()));
+        let none = OwnerQuestion { options: Vec::new(), ..tea.clone() };
+        assert_eq!(write_question(&root.0, &none).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         write_question(&root.0, &tea).unwrap();
         assert_eq!(read_question(&root.0), Some(tea.clone()));
         assert_eq!(mode(&question_path(&root.0)), 0o600);
-        assert_eq!(tea.to_json().to_string(), r#"{"text":"Tea?","options":["yes","no"],"askedAt":"2026-08-25T10:11:12.000Z"}"#);
+        assert_eq!(tea.to_json().to_string(), r#"{"text":"Tea?","options":[{"label":"yes"},{"label":"no"}],"askedAt":"2026-08-25T10:11:12.000Z"}"#);
     }
 
     #[test]

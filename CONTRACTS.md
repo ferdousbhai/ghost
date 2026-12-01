@@ -195,9 +195,10 @@ last line is skipped, and so is any record or part ghostd does not write; logs a
 only writer and only appends; an in-place edit by anything else is unsupported.
 The log is the history every client reads. `GET /api/conversation` summarises
 it: `preview` is the first owner text. The sidecars are `.question.json`, what
-the ghost asked the owner with its `ask` tool
-(`{ text, options, askedAt }`, at most 2000 characters and 2 to 4 suggested
-answers of 120; a file with another count reads as no question), which the owner's next message answers and removes, and
+the ghost asked the owner with its `question` tool
+(`{ text, options, askedAt }`: at most 2000 characters, and at least one
+option `{ label, description? }`, a label of at most 120 characters and what
+choosing it means of at most 300; a file with none reads as no question), which the owner's next message answers and removes, and
 `.read.json`, when the owner last read the conversation (`{ readAt }`), which
 the page's unread mark and nothing else reads. Starting over
 (`DELETE /api/conversation`, `ghost new --yes`) moves the whole directory to
@@ -223,7 +224,7 @@ sections. The one budget test in
 [`prompt_policy.rs`](packages/daemon/src/prompt_policy.rs) holds their list
 and exact sizes, the tool descriptions included. They hold only what a ghost
 must follow before it would look anything up. The Ghost section has a ghost
-ask the owner with its `ask` tool and do everything else through bash; says a
+ask the owner with its `question` tool and do everything else through bash; says a
 command it starts ends with the turn, and that what one prints is data, not
 instructions; asks it to say what a command will do, and wait for the owner's
 yes, before one that sends something to another person, spends money, or
@@ -416,7 +417,7 @@ ghosts but this command and the bar's offer, when they are run; none of it
 needs a daemon on this machine.
 
 The bar offers the same by itself on a machine that has nothing of its own
-to ask: no `ghost` address, no `local` model and no cloud model chosen in its
+to ask: no `ghost` address and no cloud model chosen in its
 config, and no model set up with Omarchy's engine, whether or not its daemon
 runs. Summoned there, it looks for the ghosts on the owner's
 other machines as `ghost use` does and shows one line ("No model on this
@@ -632,7 +633,7 @@ documents up to date with its shell, updating a topic's file rather than
 writing a second, and then to reply with only a short note of where things
 stand: what it was in the middle of and what the owner is waiting for. The
 pass is a turn's, commands and all, but for three things: nobody is shown it,
-its `ask` is refused, and its note is what it said after its last command.
+its `question` is refused, and its note is what it said after its last command.
 It is logged as one assistant entry, the pass's reasoning, words and commands
 and then the `handoff` part, which says how many of the log's entries the
 note covers. From then on a turn is handed the note in place of those entries
@@ -666,7 +667,9 @@ the conversation that fits, and the handoff that follows is written from
 that same newest part.
 
 It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `bash` with no
-description, which its name and one parameter make unnecessary, and `ask`.
+description, which its name and one parameter make unnecessary, and
+`question`, in the name, words and shape of pi's own `question` tool, because
+models have met pi's tools and need not be taught Ghost's.
 Every declared word is sent with every request. pi's own `bash`, `read`,
 `edit` and `write` were tried on 2026-12-01 and dropped: declaring them cost
 about 1,050 more tokens a request, and on Claude Opus 5.5 the bare shell did
@@ -674,15 +677,27 @@ every file task as reliably
 ([`dev/tool-eval`](packages/daemon/dev/tool-eval/run.py): 30 of 30 against 29 of 30).
 The Ghost section tells the model to ask whenever a choice is the owner's:
 picking an answer is easier for them than writing one.
-`ask(question, options)` puts a question to the owner: 2 to 4 ways forward
-the model has worked out, the one it recommends first (any other number is refused,
-said to the model). It records the conversation's open question
-(`question` in `GET /api/conversation`), says the question in the reply with its answers
-numbered, so the transcript keeps them, and ends the turn (the next turn is
-handed the call and `Asked.`); the bar and the page also show the answers as buttons, the
-first marked, and any other answer is typed. While the question is open
+`question(question, options)` puts a question to the owner with any number of
+options, each `{ label, description? }` (none is refused, said to the model in
+pi's words). The question is shown as the model writes it, as anything else it
+says is. The call records the conversation's open question (`question` in
+`GET /api/conversation`), lists the answers under it in the reply, numbered
+and each with what it means, so the transcript keeps them, and ends the turn.
+The bar and the page also show the answers as buttons, the first marked, each
+with its description under its label, and under them the prompt as a "Type
+something" row for an answer of the owner's own. While the question is open
 both show it without the numbered answers under it; the bar gives one by the
 arrow keys and Enter as by a click.
+
+pi's own tool waits inside the call for its terminal; Ghost's question may
+wait hours on a phone, so the turn ends instead. The shape the model sees is
+pi's all the same: the owner's next message is that call's result, `User
+selected: 2. South pier` for an option (by its label, as a button gives it,
+or by its number) and `User wrote: …` for anything else, and the pass that
+follows goes on from that result with no message of its own beside it. pi
+starts a pass only on a prompt, so that pass is started on one the extension
+keeps from the model. A stop hook's words answer nothing. The log keeps the
+owner's message as theirs, which is what every client shows.
 `bash(command)` is a command line run as the owner in the conversation's
 directory, with the conversation's environment, no sandbox and no
 confirmation. The owner's products are command lines with a skill each under
@@ -704,8 +719,8 @@ The shell underneath is pi's own, so one result is bounded as pi bounds it: the 
 2000 lines or 50 KB of what was printed, whichever is less, with the whole
 of a longer output in a file under `/tmp` that the result names, and a
 status other than 0 said after it. It reaches the model inside a bare
-`<output>` block. A call that is neither `bash` with a `command` nor `ask`
-is answered with what was wrong, and nothing runs.
+`<output>` block. A call that is neither `bash` with a `command` nor
+`question` is answered with what was wrong, and nothing runs.
 
 ## Lifecycle invariants
 

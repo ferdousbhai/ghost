@@ -8,6 +8,7 @@
 use crate::abort::Abort;
 use crate::omarchy_engine::Engine;
 use crate::process::{ProcessOptions, run_process};
+use crate::sidecars::QuestionOption;
 use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, characters, local_tools, tail_chars};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -30,6 +31,8 @@ const BARE: [&str; 8] =
 /// machine's own server failed is not asked again, as one a provider far away dropped is.
 /// Where a pass's extension says which model pi answers on.
 const SEEN: &str = "model.json";
+/// What pi is started on when a pass has no prompt of its own; the model is not sent it.
+const RESUME: &str = "Continue.";
 const LOCAL_SETTINGS: &str = r#"{"httpIdleTimeoutMs":"disabled","retry":{"enabled":false}}"#;
 
 /// pi, as what answers turns.
@@ -169,6 +172,43 @@ struct Reading<'a> {
     /// The error the last assistant message ended in.
     error: Option<String>,
     asked: bool,
+    /// A `question` call the model is still writing: its arguments so far, and how much of the question has been shown.
+    writing: Option<(String, String)>,
+    /// The question's block in the reply, and what of it was shown while it was written.
+    shown: Option<(String, String)>,
+}
+
+/// The question in a `question` call's arguments as far as they have been written: JSON that may stop anywhere.
+fn question_so_far(arguments: &str) -> String {
+    let Some(key) = arguments.find("\"question\"") else { return String::new() };
+    let after = arguments[key + "\"question\"".len()..].trim_start();
+    let Some(value) = after.strip_prefix(':').map(str::trim_start).and_then(|rest| rest.strip_prefix('"')) else { return String::new() };
+    // Up to the quote that ends it, or to where the writing has got.
+    let mut end = value.len();
+    let mut escaped = false;
+    for (at, character) in value.char_indices() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => {
+                end = at;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut written = &value[..end];
+    // An escape cut short is not text yet: back off to before it until what is left reads.
+    for _ in 0..4 {
+        if let Ok(text) = serde_json::from_str::<String>(&format!("\"{written}\"")) {
+            return text;
+        }
+        match written.rfind('\\') {
+            Some(at) => written = &written[..at],
+            None => break,
+        }
+    }
+    String::new()
 }
 
 impl Reading<'_> {
@@ -192,7 +232,25 @@ impl Reading<'_> {
             "message_start" if event["message"]["role"] == "assistant" => self.round += 1,
             "message_update" => {
                 let update = &event["assistantMessageEvent"];
+                // A question is shown as it is written, like anything else the ghost says.
+                if update["type"] == "toolcall_start" {
+                    self.writing = (update["toolName"] == "question").then(String::new).map(|written| (written, String::new()));
+                    if self.writing.is_some() {
+                        self.shown = Some((format!("q{}-{}", self.round, update["contentIndex"]), String::new()));
+                    }
+                }
                 let Some(delta) = update["delta"].as_str().filter(|delta| !delta.is_empty()) else { return };
+                if update["type"] == "toolcall_delta" {
+                    if let (Some((written, _)), Some((block, shown))) = (&mut self.writing, &mut self.shown) {
+                        written.push_str(delta);
+                        let question = question_so_far(written);
+                        if let Some(more) = question.strip_prefix(shown.as_str()).filter(|more| !more.is_empty()) {
+                            on_event(PassEvent::Text { block: block.clone(), delta: more.to_string() });
+                            *shown = question;
+                        }
+                    }
+                    return;
+                }
                 let block = format!("r{}", self.round);
                 match update["type"].as_str() {
                     Some("text_delta") => {
@@ -233,15 +291,20 @@ impl Reading<'_> {
                 self.characters += returned.len();
                 let mut is_error = event["isError"].as_bool().unwrap_or(false);
                 let mut output = unprinted(&returned);
-                if name == "ask" && !is_error {
+                if name == "question" && !is_error {
                     // The extension has seen to the question's shape; putting it to the owner is ghostd's.
                     let question = args["question"].as_str().unwrap_or_default().trim().to_string();
-                    let options: Vec<String> =
-                        args["options"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::trim).map(str::to_string).collect();
+                    let options: Vec<QuestionOption> =
+                        args["options"].as_array().into_iter().flatten().filter_map(QuestionOption::from_json).collect();
                     match (self.input.ask)(&question, &options) {
                         Ok(()) => {
-                            let offered: Vec<String> = options.iter().enumerate().map(|(index, option)| format!("{}. {option}", index + 1)).collect();
-                            on_event(PassEvent::Text { block: format!("ask-{}", id()), delta: format!("{question}\n\n{}", offered.join("\n")) });
+                            // Whatever of the question was not shown as it was written, then its answers, numbered.
+                            let (block, shown) = self.shown.take().unwrap_or_else(|| (format!("q-{}", id()), String::new()));
+                            let rest = question.strip_prefix(shown.trim_start()).unwrap_or(if shown.is_empty() { &question } else { "" });
+                            let offered: Vec<String> = options.iter().enumerate().map(|(index, option)| option.line(index)).collect();
+                            // The list is a paragraph of its own under the question, which a call between them has already ended.
+                            let between = if rest.is_empty() { "" } else { "\n\n" };
+                            on_event(PassEvent::Text { block, delta: format!("{rest}{between}{}", offered.join("\n")) });
                         }
                         Err(message) => (is_error, output) = (true, format!("Nothing was asked: {message}")),
                     }
@@ -382,13 +445,20 @@ impl Answerer for PiAnswerer {
             characters: input.persona.len() + characters(&input.history) + input.prompt.len(),
             error: None,
             asked: false,
+            writing: None,
+            shown: None,
         };
         // Said before the wait, so the owner sees why nothing is happening yet.
         let events = std::cell::RefCell::new(on_event);
         let loading = || (events.borrow_mut())(PassEvent::Thinking { block: "load".to_string(), delta: "Loading the local model…".to_string() });
+        // With no prompt the pass goes on from the conversation's last message, the owner's answer to a question
+        // as that call's result: pi starts only on a prompt, so it is given one the extension keeps from the model.
+        let (prompt, mut env) = (if input.prompt.is_empty() { RESUME } else { &input.prompt }, input.env.clone());
+        if input.prompt.is_empty() {
+            env.insert("GHOST_PI_RESUME".to_string(), RESUME.to_string());
+        }
         let ran = self.with_model(Some(&loading), &stop, |served| {
-            let ran = self
-                .run(&files, true, &input.prompt, &input.cwd, &input.env, served, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()));
+            let ran = self.run(&files, true, prompt, &input.cwd, &env, served, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()));
             // The owner may have set pi to another model since it was last asked.
             if served.is_none()
                 && let Some(said) = Self::said(&files)

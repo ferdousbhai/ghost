@@ -90,7 +90,7 @@ Git history.
      the machine is one Omarchy's engine set up; until that engine supports
      the owner's machines, or they change, every machine answers on a cloud
      model, each by `ghost model cloud`. pi's own `bash`, `read`, `edit` and `write` were tried
-     the same day and dropped for Ghost's bare `bash` and `ask`: about 1,050
+     the same day and dropped for Ghost's bare `bash` and its question tool: about 1,050
      fewer tokens a request, and no less reliable on Claude Opus 5.5
      (`packages/daemon/dev/tool-eval`).
 

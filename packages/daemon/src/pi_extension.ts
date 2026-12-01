@@ -16,6 +16,7 @@ export default function (pi: any) {
   const context = Number(take("GHOST_PI_CONTEXT"));
   const seen = take("GHOST_PI_SEEN");
   const probe = take("GHOST_PI_PROBE");
+  const resume = take("GHOST_PI_RESUME");
   const prompt = readFileSync(take("GHOST_PI_PROMPT")!, "utf8");
   const tools = JSON.parse(readFileSync(take("GHOST_PI_TOOLS")!, "utf8"));
 
@@ -47,12 +48,22 @@ export default function (pi: any) {
       const { max_completion_tokens: _guessed, max_tokens: _too, ...payload } = event.payload;
       return payload;
     });
-    pi.on("context", (event: any) => ({
-      messages: event.messages.map((message: any) =>
-        message.role === "assistant" ? { ...message, content: message.content.filter((part: any) => part.type !== "thinking") } : message,
-      ),
-    }));
   }
+  // What the model is sent of the conversation. A model on this machine is never handed its own reasoning back
+  // (above). A pass that goes on from the owner's answer to a question was started on a prompt of ghostd's only
+  // because pi starts on one: the model is sent the conversation up to that answer, and not the prompt.
+  pi.on("context", (event: any) => {
+    let messages = event.messages;
+    const last = messages[messages.length - 1];
+    const said = (message: any) => (typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part: any) => part.text ?? "").join(""));
+    if (resume && last?.role === "user" && said(last).trim() === resume) messages = messages.slice(0, -1);
+    if (endpoint) {
+      messages = messages.map((message: any) =>
+        message.role === "assistant" ? { ...message, content: message.content.filter((part: any) => part.type !== "thinking") } : message,
+      );
+    }
+    return resume || endpoint ? { messages } : undefined;
+  });
   // Which model answers, for ghostd to name and to bound the conversation by; asked only that, pi ends here.
   pi.on("session_start", (_event: any, ctx: any) => {
     const model = ctx.model;
@@ -92,20 +103,22 @@ export default function (pi: any) {
     },
   });
 
-  // ghostd puts the question to the owner when this returns, and ends the turn.
+  // pi's `question` tool in its shape. ghostd puts the question to the owner when this returns, and ends the
+  // turn; the owner's answer comes back as this call's result when the next pass starts.
   pi.registerTool({
-    name: "ask",
-    label: "ask",
-    description: declared("ask").description,
-    parameters: declared("ask").parameters,
+    name: "question",
+    label: "question",
+    description: declared("question").description,
+    parameters: declared("question").parameters,
     async execute(_id: string, params: any) {
       const question = typeof params?.question === "string" ? params.question.trim() : "";
       if (!question) {
-        throw new Error('The arguments were not {"question": "…", "options": ["…", "…"]}; nothing was asked.');
+        throw new Error('The arguments were not {"question": "…", "options": [{"label": "…"}]}; nothing was asked.');
       }
-      const options = (Array.isArray(params.options) ? params.options : []).filter((option: any) => typeof option === "string" && option.trim());
-      if (options.length < 2 || options.length > 4) {
-        throw new Error("Nothing was asked: offer 2 to 4 ways forward in options.");
+      const labelled = (option: any) => (typeof option === "string" ? option : option?.label);
+      const options = (Array.isArray(params.options) ? params.options : []).filter((option: any) => typeof labelled(option) === "string" && labelled(option).trim());
+      if (options.length === 0) {
+        throw new Error("Error: No options provided");
       }
       return { content: text("Asked."), details: undefined, terminate: true };
     },

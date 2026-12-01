@@ -13,8 +13,8 @@ answer stays until the owner puts the bar away: all of it, as Markdown,
 scrolling past about half the screen's height, with the command that is
 running as one status line. Reasoning, commands and what they printed are not
 in it: `ghost show` lists them. The ghost's open question is shown with the
-answers it offers as buttons under it, its recommendation first, and not
-also written out. The arrow keys move among them while nothing is typed, and
+answers it offers as buttons under it, each with what it means under its
+label, and not also written out. The arrow keys move among them while nothing is typed, and
 `Enter` or a click gives one. Any other answer is typed into the prompt,
 which is there under them as their last row and says "Type something";
 what is typed is what `Enter` gives.

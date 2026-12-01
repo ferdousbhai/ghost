@@ -2,7 +2,7 @@
 //!
 //!   stand_in model --port <n>            a model server that, for every turn, reasons, runs one command and gives one
 //!                                        short reply, so Ask can be checked without loading a model (stand-in.sh
-//!                                        starts it); told "Which pier?", it asks that with its `ask` tool
+//!                                        starts it); told "Which pier?", it asks that with its `question` tool
 //!   stand_in port                        a loopback port that is free now
 //!   stand_in serve <port> <to> <login>   what Tailscale Serve is to a daemon on loopback port <to>, but for the TLS:
 //!                                        every request to <port> is passed on, stamped as that tailnet login's
@@ -41,7 +41,7 @@ fn model(args: &[String]) {
             // A question for the owner ends the turn: the server is not called again for it.
             let asking = body["messages"].as_array().and_then(|messages| messages.last()).is_some_and(|last| last["role"] == "user" && last["content"].to_string().contains(ASK_FOR));
             if asking {
-                let call = json!([{ "index": 0, "id": "call-ask", "function": { "name": "ask", "arguments": json!({ "question": QUESTION, "options": ANSWERS }).to_string() } }]);
+                let call = json!([{ "index": 0, "id": "call-ask", "function": { "name": "question", "arguments": json!({ "question": QUESTION, "options": ANSWERS.map(|label| json!({ "label": label })) }).to_string() } }]);
                 let _ = events.write(&format!("data: {}\n\n", json!({ "choices": [{ "delta": { "tool_calls": call } }] })));
                 let _ = events.write(&ended("tool_calls"));
                 return;

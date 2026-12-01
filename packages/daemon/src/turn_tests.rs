@@ -139,7 +139,7 @@ impl Home {
                     if question.contains("refuse me") {
                         return Err("A question needs text.".to_string());
                     }
-                    asked.lock().unwrap().push((question.to_string(), options.to_vec()));
+                    asked.lock().unwrap().push((question.to_string(), options.iter().map(|option| option.label.clone()).collect()));
                     Ok(())
                 })
             },
@@ -246,10 +246,29 @@ fn replays_a_question_once_and_what_ghostd_said_of_a_call_as_it_was_first_sent()
             json!({ "role": "tool", "tool_call_id": "c2", "content": "The arguments were not {\"command\": \"…\"}; nothing was run." }),
             json!({ "role": "tool", "tool_call_id": "c3", "content": "Nothing was asked: offer 2 to 4 ways forward in options." }),
             json!({ "role": "assistant", "content": "Two piers.", "tool_calls": [call("c4", "ask", &question)] }),
-            json!({ "role": "tool", "tool_call_id": "c4", "content": "Asked." }),
-            json!({ "role": "user", "content": "2" }),
+            // The owner's next message is the question's answer: that call's result, in the words of pi's own tool.
+            json!({ "role": "tool", "tool_call_id": "c4", "content": "User selected: 2. South" }),
         ]
     );
+    let answered = |answer: LogEntry| conversation_messages(&[entries[..2].to_vec(), vec![answer]].concat());
+    // By its label, as a button gives it; anything else is what the owner wrote.
+    assert_eq!(answered(said_by_owner(" North "))[6]["content"], "User selected: 1. North");
+    assert_eq!(answered(said_by_owner("Neither, cancel it"))[6]["content"], "User wrote: Neither, cancel it");
+    assert_eq!(answered(said_by_owner("Neither, cancel it")).len(), 7);
+    // A question as it was shown while it was written is in the call alone.
+    let shown = [
+        said_by_owner("book the boat"),
+        pass(vec![
+            AssistantPart::text("Two piers.\n\nWhich pier?"),
+            called("c4", "question", question.clone(), false, "Asked."),
+            AssistantPart::text("1. North\n2. South"),
+        ]),
+    ];
+    assert_eq!(conversation_messages(&shown)[1]["content"], "Two piers.");
+    assert_eq!(conversation_messages(&shown)[2]["content"], "Asked.");
+    // A stop hook's words answer nothing: the question still waits.
+    let hooked = answered(LogEntry::User { at: "now".into(), text: "tests are red".into(), origin: Some(Origin::Hook) });
+    assert_eq!((&hooked[6]["content"], &hooked[7]["role"]), (&json!("Asked."), &json!("user")));
 }
 
 #[test]

@@ -147,26 +147,109 @@ fn a_conversation_handed_to_pi_again_is_sent_as_it_was_first_sent() {
 #[test]
 fn a_question_through_pi_is_put_to_the_owner_and_ends_the_turn() {
     let Some(pi) = pi() else { return };
-    let options = json!(["The pier: it is nearer", "The quay: it is quieter"]);
+    let options = json!([{ "label": "The pier", "description": "It is nearer" }, { "label": "The quay" }, { "label": "The road" }, { "label": "The ferry" }, { "label": "The bridge" }]);
     let server = FakeServer::start(vec![
-        Reply::Call("ask", json!({ "question": "Which way?", "options": ["only one"] })),
-        Reply::Call("ask", json!({ "question": "Which way?", "options": options })),
+        Reply::Call("question", json!({ "question": "Which way?", "options": [] })),
+        Reply::Call("question", json!({ "question": "Which way?", "options": options })),
         Reply::Text("never said"),
     ]);
     let home = Home::new();
     let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Where do I go?"));
     assert_eq!(result, Ok(()));
-    assert_eq!(server.requests().len(), 2);
-    assert_eq!(
-        *home.asked.lock().unwrap(),
-        vec![("Which way?".to_string(), vec!["The pier: it is nearer".to_string(), "The quay: it is quieter".to_string()])]
-    );
-    assert_eq!(text(&events), "Which way?\n\n1. The pier: it is nearer\n2. The quay: it is quieter");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    // The tool is pi's own `question`, in its words and shape: any number of options, each a label and what it means.
+    let declared = &requests[0]["tools"][1]["function"];
+    assert_eq!(declared["name"], "question");
+    assert_eq!(declared["description"], "Ask the user a question and let them pick from options. Use when you need user input to proceed.");
+    assert_eq!(declared["parameters"]["properties"]["options"]["items"]["required"], json!(["label"]));
+    let labels = ["The pier", "The quay", "The road", "The ferry", "The bridge"].map(String::from).to_vec();
+    assert_eq!(*home.asked.lock().unwrap(), vec![("Which way?".to_string(), labels)]);
+    // The question the model was refused was shown as it wrote it, and stays; then the one that was asked.
+    assert_eq!(text(&events), "Which way?Which way?1. The pier: It is nearer\n2. The quay\n3. The road\n4. The ferry\n5. The bridge");
     let ends: Vec<(bool, &str)> = events
         .iter()
         .filter_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.as_str())) } else { None })
         .collect();
-    assert_eq!(ends, vec![(true, "Nothing was asked: offer 2 to 4 ways forward in options."), (false, "Asked.")]);
+    assert_eq!(ends, vec![(true, "Error: No options provided"), (false, "Asked.")]);
+}
+
+#[test]
+fn a_question_is_shown_as_the_model_writes_it() {
+    let Some(pi) = pi() else { return };
+    // The call arrives in pieces, cut inside the question and inside an escape.
+    let piece = |arguments: &str| json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": arguments } }] } }] });
+    let server = FakeServer::start(vec![Reply::Frames(vec![
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call-1", "function": { "name": "question", "arguments": "" } }] } }] }),
+        piece("{\"question\": \"Which "),
+        piece("pier,\\"),
+        piece("n north or "),
+        piece("south?\", \"options\": [{\"label\": \"North\"}, {\"label\": \"South\"}]}"),
+        json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
+    ])]);
+    let home = Home::new();
+    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Book the boat."));
+    assert_eq!(result, Ok(()));
+    let said: Vec<&str> =
+        events.iter().filter_map(|event| if let PassEvent::Text { delta, .. } = event { Some(delta.as_str()) } else { None }).collect();
+    // Each piece of the question as it came, before the call was whole; then the answers, numbered.
+    assert_eq!(said, ["Which ", "pier,", "\n north or ", "south?", "1. North\n2. South"]);
+    let blocks: std::collections::BTreeSet<&str> =
+        events.iter().filter_map(|event| if let PassEvent::Text { block, .. } = event { Some(block.as_str()) } else { None }).collect();
+    assert_eq!(blocks.len(), 1);
+    let first_text = events.iter().position(|event| matches!(event, PassEvent::Text { .. })).unwrap();
+    let call = events.iter().position(|event| matches!(event, PassEvent::ToolStart { .. })).unwrap();
+    assert!(first_text < call);
+}
+
+#[test]
+fn reads_a_question_out_of_arguments_that_stop_anywhere() {
+    for (arguments, question) in [
+        ("", ""),
+        ("{\"quest", ""),
+        ("{\"question\":", ""),
+        ("{\"question\": \"Wh", "Wh"),
+        ("{\"question\":\"A \\", "A "),
+        ("{\"question\":\"A \\\"quoted\\\" one\\u00", "A \"quoted\" one"),
+        ("{\"question\":\"Caf\\u00e9?\", \"options\": [{\"label\": \"question\"", "Café?"),
+        ("{\"options\": [], \"question\": \"Later\"}", "Later"),
+    ] {
+        assert_eq!(question_so_far(arguments), question, "{arguments}");
+    }
+}
+
+#[test]
+fn the_owners_answer_to_a_question_reaches_the_model_as_that_calls_result() {
+    let Some(pi) = pi() else { return };
+    let server = FakeServer::start(vec![Reply::Text("North it is.")]);
+    let home = Home::new();
+    // A pass with no prompt goes on from the conversation: the question, and the answer as its result.
+    let mut input = home.input("");
+    let question = json!({ "question": "Which pier?", "options": [{ "label": "North" }, { "label": "South" }] });
+    input.history = crate::turn::conversation_messages(&[
+        said_by_owner("Book the boat."),
+        pass(vec![
+            AssistantPart::text("Which pier?"),
+            AssistantPart::ToolCall {
+                id: "call-1".into(),
+                name: "question".into(),
+                arguments: question.clone(),
+                output: Some("Asked.".into()),
+                failed: false,
+            },
+            AssistantPart::text("1. North\n2. South"),
+        ]),
+        said_by_owner("South"),
+    ]);
+    let (result, events) = turn(&answerer(&server, &home, &pi), &input);
+    assert_eq!((result, text(&events).as_str()), (Ok(()), "North it is."));
+    let sent = server.requests()[0]["messages"].as_array().unwrap().clone();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent[1], json!({ "role": "user", "content": [{ "type": "text", "text": "Book the boat." }] }));
+    // The question is in the call alone, and nothing of ghostd's own stands after its result.
+    assert_eq!(sent[2]["content"], Value::Null);
+    assert_eq!(sent[2]["tool_calls"][0]["function"]["name"], "question");
+    assert_eq!(sent[3], json!({ "role": "tool", "tool_call_id": "call-1", "content": "User selected: 2. South" }));
 }
 
 #[test]

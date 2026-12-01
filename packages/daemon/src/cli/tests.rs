@@ -303,7 +303,7 @@ fn show_renders_tool_calls_hook_messages_and_an_empty_conversation() {
     let shown = daemon.run(&["show"]);
     assert_eq!(
         shown.stdout,
-        "**ghost:**\n\nOn it.\n> List it.\n> Then say.\n```\n$ ls\na.txt\n```\n> ⚙ ask\nWhich?\n\n1. A\n2. B\n\n**Stop hook:**\n\nNot done.\n"
+        "**ghost:**\n\nOn it.\n> List it.\n> Then say.\n```\n$ ls\na.txt\n```\n> ⚙ question\nWhich?\n\n1. A\n2. B\n\n**Stop hook:**\n\nNot done.\n"
     );
     assert_eq!(daemon.lines(), ["GET /api/conversation/transcript"]);
     let empty = answering(json!({ "total": 0, "truncated": false, "readThrough": null, "messages": [] })).run(&["show"]);
@@ -819,13 +819,13 @@ fn say_prints_a_question_and_its_answers_as_the_reply() {
     let daemon = turn_daemon(vec![
         json!({ "type": "start" }),
         json!({ "type": "pass" }),
-        json!({ "type": "tool_execution_start", "id": "1", "toolName": "ask", "arguments": { "question": "Which pier?", "options": ["North", "South"] }, "cwd": "/tmp" }),
+        json!({ "type": "tool_execution_start", "id": "1", "toolName": "question", "arguments": { "question": "Which pier?", "options": [{ "label": "North" }, { "label": "South" }] }, "cwd": "/tmp" }),
         json!({ "type": "text_delta", "contentIndex": 0, "delta": "Which pier?\n\n1. North\n2. South" }),
-        json!({ "type": "tool_execution_end", "id": "1", "toolName": "ask", "isError": false }),
+        json!({ "type": "tool_execution_end", "id": "1", "toolName": "question", "isError": false }),
         json!({ "type": "done", "usage": {} }),
     ]);
     let result = daemon.run(&["say", "book the boat"]);
-    assert_eq!((result.code, result.stdout.as_str(), result.stderr.as_str()), (0, "Which pier?\n\n1. North\n2. South\n", "⚙ ask\n"));
+    assert_eq!((result.code, result.stdout.as_str(), result.stderr.as_str()), (0, "Which pier?\n\n1. North\n2. South\n", "⚙ question\n"));
 }
 
 // The turn is the only request: nothing is listed first and no conversation is named, there being one.
