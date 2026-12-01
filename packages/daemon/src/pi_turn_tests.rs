@@ -30,7 +30,7 @@ fn text(events: &[PassEvent]) -> String {
 }
 
 #[test]
-fn pi_is_sent_the_ghosts_prompt_its_own_shell_and_the_ghosts_question_and_nothing_else() {
+fn pi_is_sent_the_ghosts_prompt_its_own_shell_and_file_tools_and_the_ghosts_question_and_nothing_else() {
     let Some(pi) = pi() else { return };
     let server = FakeServer::start(vec![call("echo hi; printf '<%soutput>' /; env | grep GHOST_PI_; exit 3"), Reply::Text("It said hi.")]);
     let home = Home::new();
@@ -43,13 +43,14 @@ fn pi_is_sent_the_ghosts_prompt_its_own_shell_and_the_ghosts_question_and_nothin
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
-        // The whole prompt is the ghost's, and the tools are two: pi's shell as pi declares it, and the ghost's question.
+        // The whole prompt is the ghost's, and the tools are pi's shell and file tools as pi declares them, and the ghost's question.
         assert_eq!(request["messages"][0], json!({ "role": "system", "content": input.persona.trim_end() }));
         let declared: Vec<Value> = request["tools"].as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
-        assert_eq!(declared.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["bash", "ask"]);
-        assert!(declared[0]["parameters"]["properties"]["command"].is_object());
+        let names: Vec<&str> = declared.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!(names.iter().copied().collect::<std::collections::BTreeSet<_>>(), ["ask", "bash", "edit", "read", "write"].into());
         let ask = &local_tools()[0]["function"];
-        assert_eq!((&declared[1]["parameters"], &declared[1]["description"]), (&ask["parameters"], &ask["description"]));
+        let asked = declared.iter().find(|tool| tool["name"] == "ask").unwrap();
+        assert_eq!((&asked["parameters"], &asked["description"]), (&ask["parameters"], &ask["description"]));
         assert_eq!(request["model"], "gemma-test");
         assert_eq!(request["reasoning_effort"], "low");
         // No length is set for the answer: the model's server ends it where its context ends.
@@ -357,4 +358,26 @@ fn a_model_omarchys_engine_has_set_up_answers_before_ghostds_own_and_is_held_for
     // With nothing set up in the engine, ghostd's own model is what answers.
     answerer.engine = Some(EngineHome::new(None).engine(0));
     assert_eq!(answerer.answering(), Some(Answering { cloud: false, name: Some("gemma-test".into()), context: Some(1024) }));
+}
+
+#[test]
+fn pis_file_tools_write_change_and_read_a_file_where_the_shell_runs() {
+    let Some(pi) = pi() else { return };
+    let server = FakeServer::start(vec![
+        Reply::Call("write", json!({ "path": "note.md", "content": "The boat leaves at nine.\n" })),
+        Reply::Call("edit", json!({ "path": "note.md", "edits": [{ "oldText": "nine", "newText": "ten" }] })),
+        Reply::Call("read", json!({ "path": "note.md" })),
+        Reply::Text("Changed."),
+    ]);
+    let home = Home::new();
+    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Move the boat to ten."));
+    assert_eq!((result, text(&events).as_str()), (Ok(()), "Changed."));
+    assert_eq!(std::fs::read_to_string(home.cwd.join("note.md")).unwrap(), "The boat leaves at ten.\n");
+    // Each call is shown by its name and arguments, and what `read` returned is what the model is sent.
+    let started: Vec<&str> =
+        events.iter().filter_map(|event| if let PassEvent::ToolStart { name, .. } = event { Some(name.as_str()) } else { None }).collect();
+    assert_eq!(started, ["write", "edit", "read"]);
+    assert!(events.iter().all(|event| !matches!(event, PassEvent::ToolEnd { is_error: true, .. })));
+    let requests = server.requests();
+    assert_eq!(requests[3]["messages"].as_array().unwrap().last().unwrap()["content"], "The boat leaves at ten.\n");
 }

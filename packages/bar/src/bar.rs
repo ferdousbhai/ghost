@@ -707,7 +707,11 @@ impl Bar {
                 let shown = match event["arguments"]["command"].as_str() {
                     Some(command) => format!("$ {}", command.trim().lines().next().unwrap_or_default()),
                     None if event["toolName"] == "ask" => "Asking you".to_string(),
-                    None => "Running…".to_string(),
+                    // pi's file tools: which, and on what.
+                    None => match (event["toolName"].as_str(), event["arguments"]["path"].as_str()) {
+                        (Some(tool), Some(path)) => format!("{tool} {path}"),
+                        _ => "Running…".to_string(),
+                    },
                 };
                 self.note(&shown, false);
             }

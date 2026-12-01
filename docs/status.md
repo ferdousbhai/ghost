@@ -51,8 +51,8 @@ Git history.
   cloud model. A local model stays the preference; a cloud model is for a
   machine that cannot run one, chosen by its owner and never fallen back to
   silently, and what is answering is to be named in `ghost status`, the bar
-  and the page. pi is given the ghost's prompt and two tools, its own shell and the
-  ghost's question, and nothing else of its own (`pi_turn.rs`, `pi_extension.ts`). In order:
+  and the page. pi is given the ghost's prompt, its own shell and file tools (`read`,
+  `edit`, `write`) and the ghost's question, and nothing else of its own (`pi_turn.rs`, `pi_extension.ts`). In order:
   1. Done: pi can answer a turn, first behind a trial switch.
   2. Done on this machine, one run each on Inkling 2 Mini: five turns took
      27, 22, 8, 8 and 4 s on ghostd's loop and 31, 26, 4, 4 and 5 s through pi,

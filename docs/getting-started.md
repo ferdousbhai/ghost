@@ -145,8 +145,8 @@ print. It is the model `pi` is set to, under your sign-in for it; `ghost
 model local` goes back, and `ghost model` or `ghost status` says which
 answers. Ghost never chooses a cloud model by itself.
 
-The model has two tools, a shell that runs as you and a question to you
-with answers to pick from, and Ghost has no
+The model has a shell that runs as you, tools to read, edit and write a
+file, and a question to you with answers to pick from, and Ghost has no
 model picker or provider login of its own. For work on code it runs your coding
 agent (Claude Code, Codex, or Antigravity, when it is your Omarchy default
 agent) by that agent's own command, in the

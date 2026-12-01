@@ -552,7 +552,7 @@ model pi asks. In order
 1. **The cloud model the owner chose**: `"model": "cloud"` at the top of
    `~/.config/ghost/config.json`. pi then answers on the model it is set to,
    with the owner's sign-in and settings for it, and with everything else of
-   pi's still off: Ghost's prompt and the two tools are all the model is sent.
+   pi's still off: Ghost's prompt and those tools are all the model is sent.
 2. **A text model set up with Omarchy's engine** (`omarchy models use …`,
    [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)): the last
    one started, else one that is running, else the first set up, read from
@@ -621,11 +621,13 @@ the agent harness Omarchy installs (`pi-coding-agent`, which the package
 depends on: 125 MiB that an Omarchy machine already has), pointed at the
 model that answers. Ghost keeps no loop of its own. pi is given nothing of its
 own and nothing of the owner's setup for it: no extensions, skills, context
-files, prompt templates, MCP servers or themes, no built-in tool but its shell,
+files, prompt templates, MCP servers or themes, no built-in tool but its shell
+and its three file tools,
 no start-up fetch, no compaction, and no session it keeps. One extension of
 Ghost's ([`pi_extension.ts`](packages/daemon/src/pi_extension.ts)) puts the
 ghost's whole system prompt in place of pi's and declares `ask`, so what the
-model is sent is Ghost's prompt, pi's `bash` as pi declares it, and `ask`. For a model on the
+model is sent is Ghost's prompt, pi's `bash`, `read`, `edit` and `write` as pi
+declares them, and `ask`. For a model on the
 machine pi is also given none of the owner's settings for it, sets no length for an answer, puts no time limit on a request (a long
 conversation is read for minutes before the first token) and does not ask
 again after a failed one. A pass's files (the extension, the prompt, and the
@@ -685,7 +687,9 @@ A request the server refuses for length is retried once with the newest of
 the conversation that fits, and the handoff that follows is written from
 that same newest part.
 
-It offers two tools: pi's own `bash`, and `ask`, declared in [`turn.rs`](packages/daemon/src/turn.rs).
+It offers five tools: pi's own `bash`, `read`, `edit` and `write`, and `ask`,
+declared in [`turn.rs`](packages/daemon/src/turn.rs). The file tools act as the owner, as the shell does,
+and are bounded as pi bounds them (`read` gives 2000 lines or 50 KB at a time).
 `ask(question, options)` puts a question to the owner: 2 to 4 ways forward
 the model has worked out, the one it recommends first (any other number is refused,
 said to the model). It records the conversation's open question

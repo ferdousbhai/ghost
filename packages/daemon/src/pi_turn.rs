@@ -1,6 +1,6 @@
 //! One turn answered through pi, the agent harness Omarchy installs
 //! (CONTRACTS.md "What answers"): one `pi` process a pass, given the ghost's
-//! whole prompt, two tools (pi's shell and the ghost's question) and the
+//! whole prompt, pi's shell and file tools, the ghost's question and the
 //! conversation so far, and nothing else of pi's (`pi_extension.ts`). It answers on a model on this machine, one
 //! Omarchy's engine has set up or else the one ghostd runs; or, where the
 //! owner chose a cloud model, on the model pi is set to. Ghost keeps the
@@ -23,8 +23,8 @@ const LATEST_CHARS: usize = 4_000;
 /// pi with nothing of its own: no extensions but the ghost's, no skills,
 /// context files, prompt templates, servers, themes or start-up fetches.
 const BARE: [&str; 7] = ["--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp", "--no-themes", "--offline"];
-/// The tools a pass has: pi's own shell, and the question the extension declares.
-const TOOLS: &str = "bash,ask";
+/// The tools a pass has: pi's own shell and file tools, and the question the extension declares.
+const TOOLS: &str = "bash,read,edit,write,ask";
 
 /// pi's settings where the local model answers, in place of the owner's own for pi, which it then needs none of: a
 /// long conversation is read for minutes before the first token, and pi gives a request five; and a request this
