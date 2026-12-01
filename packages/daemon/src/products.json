@@ -21,8 +21,7 @@
       "install": "curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.3/install.sh\necho \"fccfd14360cee9308338b1f4c4e1739008370827ffe2a152dce7dd74c8ce99cb  install.sh\" | sha256sum -c && sudo bash install.sh",
       "site": "/cloudmail",
       "replaces": "Mail",
-      "icloud": "cloudmail account add icloud",
-      "hint": "Cloudmail: Gmail, HEY and mail on your own domains are added with: cloudmail init"
+      "icloud": "cloudmail account add icloud"
     },
     {
       "id": "cloud-calendar",
@@ -53,11 +52,11 @@
       "source": "https://github.com/ferdousbhai/icloud-for-omarchy",
       "cli": "icloud-session",
       "skill": "icloud",
-      "install": "curl -fsSL https://ferdousbhai.com/icloud/install.sh | sudo bash",
+      "install": "curl -fsSLO https://github.com/ferdousbhai/icloud-for-omarchy/releases/download/v0.15.0/install-everything.sh\necho \"b871c1bf21904cd410670a4ae68a7c6230293de4ca90a87141e91e25fd9ea8c5  install-everything.sh\" | sha256sum -c && sudo bash install-everything.sh",
+      "alone": "curl -fsSLO https://github.com/ferdousbhai/icloud-for-omarchy/releases/download/v0.14.0/install.sh\necho \"d8565a78a62dda37c4b5f8a49cc7909ba5858dc302bc4aaca69646f8ab691292  install.sh\" | sha256sum -c && sudo bash install.sh",
       "site": "/icloud",
       "replaces": "Notes, Reminders, Photos, Find My and iCloud Drive",
-      "note": "it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes)",
-      "script": "https://github.com/ferdousbhai/icloud-for-omarchy/releases/latest/download/install.sh"
+      "note": "it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes)"
     },
     {
       "id": "omacloud",
@@ -76,7 +75,7 @@
       "source": "https://github.com/ferdousbhai/messages-for-omarchy",
       "cli": "wacli",
       "skill": "wacli",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/messages-for-omarchy/releases/download/v0.29.1/install.sh\necho \"805a8fde5d19f84a3d70b8d16e72c40ff96beb4ffc063fd659d86eff4fd090ce  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSLO https://github.com/ferdousbhai/messages-for-omarchy/releases/download/v0.29.2/install.sh\necho \"1fa7aa34e5b87d9d32bab22eff8de9a3886568b31e8d29120c0000f354ecbea4  install.sh\" | sha256sum -c && sudo bash install.sh",
       "section": "wacli"
     },
     {
@@ -88,8 +87,7 @@
       "skill": "recall",
       "install": "curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.2/install.sh\necho \"dc0de2c3fe21d3ebdc2e38be77c77d0c4991b16fbdc042228d5a987ae7137781  install.sh\" | sha256sum -c && sudo bash install.sh",
       "section": "Recall",
-      "site": "/recall",
-      "offer": "Add Recall? It adds search by meaning to these apps and to your files (about 865 MB of models)."
+      "site": "/recall"
     },
     {
       "id": "keep-going",
