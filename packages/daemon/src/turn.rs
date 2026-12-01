@@ -133,7 +133,7 @@ pub(crate) fn local_tools() -> Value {
                     "question": { "type": "string", "description": "The question to ask the user" },
                     "options": {
                         "type": "array",
-                        "description": "Options for the user to choose from",
+                        "description": "Options for the user to choose from, your recommendation first",
                         "items": {
                             "type": "object",
                             "properties": {

@@ -730,8 +730,11 @@ Every declared word is sent with every request. pi's own `bash`, `read`,
 about 1,050 more tokens a request, and on Claude Opus 5.5 the bare shell did
 every file task as reliably
 ([`dev/tool-eval`](packages/daemon/dev/tool-eval/run.py): 30 of 30 against 29 of 30).
-The Ghost section tells the model to ask whenever a choice is the owner's:
-picking an answer is easier for them than writing one.
+The Ghost section tells the model to find facts itself and to ask the owner
+for a decision that is theirs, one question at a time, first the one the
+others depend on. The one addition to pi's words is in the options'
+description: the model's recommendation comes first, which is where the
+bar's arrows start.
 `question(question, options)` puts a question to the owner with any number of
 options, each `{ label, description? }` (none is refused, said to the model in
 pi's words). The question is shown as the model writes it, as anything else it

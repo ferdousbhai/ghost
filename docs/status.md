@@ -106,7 +106,8 @@ Git history.
      The ghost has a widget in Omarchy's bar again (`packages/plugin`),
      fed by a state file ghostd writes; its icon was rendered with
      `omarchy agent look plugin`, its card never seen on screen. The question was tried on Claude Opus 5.5 through a scratch
-     daemon. The trim to the newest part is still there behind the handoff.
+     daemon. Since then the prompt also says to find facts itself and to ask one
+     question at a time, and the tool to put its recommendation first: not tried on a model. The trim to the newest part is still there behind the handoff.
 
 ## Releases
 
