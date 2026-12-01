@@ -219,7 +219,8 @@ bracket of it, since the bar's tooltip may read markup. The card shows no word o
 setting, the model, as a drop-down: a row that names the model in use and
 opens on the providers pi is signed in to (read with `ghost model list
 --json` when the card opens) and every model of the one picked, in a list
-that scrolls, the one in use first and marked. A click on a model chooses
+that scrolls: pi's own order, as `pi --list-models` prints it, with the one
+in use first and marked. A click on a model chooses
 it with `ghost model <provider>/<model>`. Nothing ranks the models: pi's
 list has no dates, and a ranking by the names, and then by a public
 catalog's release dates and prices, each left out a model the owner wanted
