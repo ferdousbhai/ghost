@@ -8,7 +8,7 @@ data and works with it through each app's command line; the apps show it.
 What they said it must be:
 
 - A local model answers, always. Its tools stay minimal: a shell, and a
-  question to the owner.
+  question to the owner. (Changed on 2026-12-01: see "What answers" below.)
 - Coding agents run in the background, with their work visible in Ghost as a
   sub-agent's is in a coding agent.
 - One continuous conversation, not separate threads, whose handoffs keep a
@@ -42,9 +42,9 @@ Git history.
   command inside the turn (`claude -p`, `codex exec` or `agy -p`, whichever is
   Omarchy's default agent): the turn waits for it, and its steps show as the
   command running.
-- Speed. Inkling 2 Mini answers through the loop on the owner's M1 Max at
-  about 8 tokens a second: a minute for a one-command answer, at reasoning
-  effort `low` ([local-models.md](local-models.md)).
+- Speed. Inkling 2 Mini answered on the owner's M1 Max at about 8 tokens a
+  second, a minute for a one-command answer, and made the machine unusable
+  while it ran: the owner dropped Ghost's own `llama-server` on 2026-12-01.
 - What answers. The owner decided on 2026-11-30 that pi, the agent harness
   Omarchy installs, runs every turn, and ghostd's own loop goes: one harness
   then reaches Omarchy's model engine, a `llama-server` of Ghost's own, and a
@@ -85,6 +85,12 @@ Git history.
      documentation and proven on a stand-in only; the page's wording in a
      browser; and any of it on the ThinkPad or the beelink, which need a
      release, and on the beelink `pi-coding-agent` signed in.
+  5. Done (2026-12-01), not released: Ghost's own `llama-server` is gone
+     ("it's currently too slow and makes my computer unusable"). A model on
+     the machine is one Omarchy's engine set up; until that engine supports
+     the owner's machines, or they change, every machine answers on a cloud
+     model, each by `ghost model cloud`. The model has pi's own `bash`,
+     `read`, `edit` and `write` as pi declares them, beside Ghost's `ask`.
 
 ## Releases
 

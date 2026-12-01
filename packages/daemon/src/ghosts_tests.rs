@@ -224,7 +224,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     assert_eq!(
         use_it(&empty),
         Err(Refusal::Failed(
-            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set `local.model` in ~/.config/ghost/config.json there, or run `ghost model cloud` there."
+            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model cloud` there."
                 .to_string()
         ))
     );
@@ -258,7 +258,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     let Err(Refusal::Failed(refused)) = use_it(&there) else { panic!("the config is not rewritten") };
     assert!(
         refused.starts_with("Nothing was saved: ")
-            && refused.ends_with("unknown \"prot\"; the keys are \"port\", \"home\", \"remote\", \"local\", \"model\", \"ghost\"."),
+            && refused.ends_with("unknown \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"ghost\"."),
         "{refused}"
     );
     assert_eq!(scratch.config(), before);
@@ -352,9 +352,10 @@ fn only_a_machine_with_no_model_and_no_ghost_set_is_wanting_and_is_offered_the_g
     assert!(wants(&scratch.env));
     scratch.write_config(json!({ "port": 7000, "remote": { "owner": "me@example.com" } }));
     assert!(wants(&scratch.env));
-    // A machine with a model has its own ghost, and one whose ghost is set has that one.
+    // The model ghostd once ran itself is none: a config that still names it changes nothing.
     scratch.write_config(json!({ "local": { "model": "/m.gguf" } }));
-    assert!(!wants(&scratch.env));
+    assert!(wants(&scratch.env));
+    // A machine whose ghost is set has that one.
     scratch.write_config(json!({ "ghost": address }));
     assert!(!wants(&scratch.env));
     // Nor is one whose owner chose a cloud model, or set a model up with Omarchy's engine.

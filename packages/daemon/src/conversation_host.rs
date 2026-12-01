@@ -13,7 +13,6 @@ use crate::env::Env;
 use crate::error::{GhostError, Result};
 use crate::home::{Home, is_seeded_character};
 use crate::hooks::{HookEvent, HookRunner, SESSION_STOP};
-use crate::local_model::LocalModel;
 use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
 use crate::process::{ProcessOptions, run_process, signal_name};
@@ -47,8 +46,6 @@ pub struct ConversationHostOptions {
     pub hooks: Arc<HookRunner>,
     /// The app's link to this machine, for an alert's `url`.
     pub app_url: Option<AppUrl>,
-    /// The model ghostd runs (CONTRACTS.md "Local model"): its context is the conversation's bound, and it is closed with the host.
-    pub local_model: Option<LocalModel>,
     /// What answers turns (`pi_turn.rs`; a test supplies a script); without one no turn can run.
     pub answerer: Option<Arc<dyn Answerer>>,
     /// The owner's coding agent, which a turn's prompt names; None asks Omarchy.
@@ -101,7 +98,6 @@ struct Inner {
     app_url: Option<AppUrl>,
     answerer: Option<Arc<dyn Answerer>>,
     coding_agent: CodingAgent,
-    local_model: Option<LocalModel>,
     env: Env,
     push: Arc<crate::push::Push>,
     state: Mutex<State>,
@@ -206,7 +202,6 @@ impl ConversationHost {
                 app_url: options.app_url,
                 answerer: options.answerer,
                 coding_agent,
-                local_model: options.local_model,
                 env,
                 push: options.push,
                 state: Mutex::new(State::default()),
@@ -382,7 +377,7 @@ impl ConversationHost {
 
     /// The context of the model that answers, in tokens: what the conversation may grow to.
     fn context_size(&self) -> u64 {
-        self.answering().and_then(|answering| answering.context).unwrap_or(crate::config::DEFAULT_LOCAL_CONTEXT)
+        self.answering().and_then(|answering| answering.context).unwrap_or(crate::config::DEFAULT_CONTEXT)
     }
 
     /// How much of the context the conversation fills: what the server
@@ -1013,9 +1008,6 @@ impl ConversationHost {
         }
         for close in closers {
             close();
-        }
-        if let Some(model) = &self.inner.local_model {
-            model.close();
         }
     }
 }

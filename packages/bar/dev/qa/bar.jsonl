@@ -1,4 +1,4 @@
-# The bar on the stand-in model (`stand_in llama-server`): a question by Enter, the prompt gone and the whole answer
+# The bar on the stand-in model (`stand_in model`): a question by Enter, the prompt gone and the whole answer
 # in its place, the conversation gone back through with Up and Down, and the bar put away. dev/qa.sh runs it.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}

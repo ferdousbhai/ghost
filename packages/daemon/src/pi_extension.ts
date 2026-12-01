@@ -19,7 +19,7 @@ export default function (pi: any) {
   const prompt = readFileSync(take("GHOST_PI_PROMPT")!, "utf8");
   const tools = JSON.parse(readFileSync(take("GHOST_PI_TOOLS")!, "utf8"));
 
-  // The model ghostd runs, where it has one; else pi's own.
+  // A model on this machine, where ghostd names one; else pi's own.
   if (endpoint) {
     pi.registerProvider("ghost", {
       baseUrl: endpoint,
@@ -38,7 +38,7 @@ export default function (pi: any) {
       ],
     });
   }
-  // The local model is never handed its own reasoning back, in a turn or after it: the conversation as ghostd
+  // A model on this machine is never handed its own reasoning back, in a turn or after it: the conversation as ghostd
   // replays it has none, and the server reads again whatever differs. A model of pi's own keeps what it needs.
   if (endpoint) {
     // Nor is an answer given a length: pi sets one from its own guess at the room left, which near a full

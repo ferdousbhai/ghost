@@ -3,7 +3,9 @@
 # session bus, or port 7717.
 #
 #   stand_in_home      exports HOME, the XDG directories and GHOST_HOME under $root
-#   stand_in_ghostd    starts ghostd on a spare port (sets daemon_pid, exports GHOSTD_PORT) with the ghost home its first start makes
+#   stand_in_ghostd    starts the stand-in model server (sets model_pid) and ghostd on a spare port (sets daemon_pid,
+#                      exports GHOSTD_PORT) with the ghost home its first start makes; the model is one Omarchy's
+#                      engine is recorded as having set up and running, which is how ghostd finds a model
 #   stand_in_serve     starts what Tailscale Serve is to that ghostd, but for the TLS (sets serve_pid and serve_port):
 #                      a loopback port whose requests reach it stamped as its owner's tailnet login, so a client
 #                      whose `GHOST_AT` is `http://127.0.0.1:$serve_port` is taken for the owner's with no token
@@ -12,8 +14,8 @@
 #                      tailnet that bar looks for ghosts on. A name is a machine's MagicDNS name, read as any address
 #                      is, so `http://localhost:$serve_port` is a machine called localhost whose ghost is the stand-in
 #
-# The caller sets `root` (an empty directory of its own) and a private XDG_RUNTIME_DIR, and kills `daemon_pid` and
-# `serve_pid` when it ends.
+# The caller sets `root` (an empty directory of its own) and a private XDG_RUNTIME_DIR, and kills `daemon_pid`,
+# `model_pid` and `serve_pid` when it ends.
 stand_in_dir=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 stand_in_repo=$(realpath -e -- "$stand_in_dir/../../..")
 # rustup's own directory when no cargo is on PATH.
@@ -44,17 +46,26 @@ stand_in_ghostd() {
     path=$(command -v "$tool" 2>/dev/null) && ln -sf "$path" "$tools/$tool"
   done
 
-  # A spare port, with the stand-in model server.
+  # The stand-in model server, and Omarchy's engine as it would record a model set up and running there: its
+  # status, its key, and a command line whose `hold` waits as the real one does.
+  local model_port
+  model_port=$("$stand_in_tool" port)
+  "$stand_in_tool" model --port "$model_port" > "$root/model.log" 2>&1 &
+  model_pid=$!
+  mkdir -p "$HOME/.local/state/omarchy/agent-local" "$HOME/.config/omarchy/agent-local"
+  printf '{"models":{"stand-in":{"kind":"text","name":"Stand-in","ctx":32768,"endpoint":"http://127.0.0.1:%s/v1","unit":"active"}},"last":"stand-in"}\n' \
+    "$model_port" > "$HOME/.local/state/omarchy/agent-local/status.json"
+  printf 'stand-in-key\n' > "$HOME/.config/omarchy/agent-local/key"
+  printf '#!/bin/sh\n[ "$1" = hold ] && cat > /dev/null\nexit 0\n' > "$root/bin/omarchy-local-ai"
+  chmod 755 "$root/bin/omarchy-local-ai"
+
+  # A spare port for ghostd.
   local port
   port=$("$stand_in_tool" port)
   [[ $port != 7717 ]] || { echo "stand-in: refusing port 7717" >&2; exit 1; }
   export GHOSTD_PORT=$port
-  printf '#!/bin/sh\nexec %q llama-server "$@"\n' "$stand_in_tool" > "$root/bin/fake-llama-server"
-  chmod 755 "$root/bin/fake-llama-server"
-  : > "$root/model.gguf"
   mkdir -p "$XDG_CONFIG_HOME/ghost"
-  printf '{"local":{"model":"%s","server":"%s"},"remote":{"owner":"%s"}}\n' "$root/model.gguf" "$root/bin/fake-llama-server" "$stand_in_owner" \
-    > "$XDG_CONFIG_HOME/ghost/config.json"
+  printf '{"remote":{"owner":"%s"}}\n' "$stand_in_owner" > "$XDG_CONFIG_HOME/ghost/config.json"
   # No session bus: nothing ghostd might announce reaches the desktop this runs from.
   PATH=$root/bin:$tools DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
     "$stand_in_ghostd_binary" > "$root/ghostd.log" 2>&1 &

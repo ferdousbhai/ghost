@@ -20,7 +20,6 @@ mod help_topics;
 mod home;
 mod hooks;
 pub mod http;
-mod local_model;
 mod log;
 mod omarchy_engine;
 mod persona;

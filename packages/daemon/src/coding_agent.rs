@@ -1,5 +1,5 @@
 //! Which coding agent a turn's prompt names: Omarchy's default agent, when it
-//! is one Ghost has a one-shot command for. Ghost runs none of them itself; the local model
+//! is one Ghost has a one-shot command for. Ghost runs none of them itself; the model
 //! runs the one named from its shell (CONTRACTS.md "Local model").
 use crate::env::{Env, which};
 use crate::process::run_command;

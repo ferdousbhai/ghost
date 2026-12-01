@@ -1,8 +1,8 @@
 //! Stand-ins for the bar's scripted QA (`packages/bar/dev/stand-in.sh`):
 //!
-//!   stand_in llama-server … --port <n>   a model server that, for every turn, reasons, runs one command and gives one
-//!                                        short reply, so Ask can be checked without loading a model (ghostd spawns it
-//!                                        as `local.server`); told "Which pier?", it asks that with its `ask` tool
+//!   stand_in model --port <n>            a model server that, for every turn, reasons, runs one command and gives one
+//!                                        short reply, so Ask can be checked without loading a model (stand-in.sh
+//!                                        starts it); told "Which pier?", it asks that with its `ask` tool
 //!   stand_in port                        a loopback port that is free now
 //!   stand_in serve <port> <to> <login>   what Tailscale Serve is to a daemon on loopback port <to>, but for the TLS:
 //!                                        every request to <port> is passed on, stamped as that tailnet login's
@@ -28,7 +28,7 @@ fn ended(reason: &str) -> String {
     format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": reason }] }))
 }
 
-fn llama_server(args: &[String]) {
+fn model(args: &[String]) {
     let port: u16 =
         args.iter().position(|arg| arg == "--port").and_then(|at| args.get(at + 1)).and_then(|port| port.parse().ok()).expect("--port <n>");
     Server::start(SocketAddr::from(([127, 0, 0, 1], port)), |mut request, responder| match request.path.as_str() {
@@ -110,13 +110,13 @@ fn serve(args: &[String]) {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("llama-server") => llama_server(&args[1..]),
+        Some("model") => model(&args[1..]),
         Some("serve") => serve(&args[1..]),
         Some("port") => {
             println!("{}", std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|listener| listener.local_addr()).expect("a free port").port())
         }
         _ => {
-            eprintln!("usage: stand_in llama-server --port <n> | port | serve <port> <to> <login>");
+            eprintln!("usage: stand_in model --port <n> | port | serve <port> <to> <login>");
             std::process::exit(2);
         }
     }

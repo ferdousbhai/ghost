@@ -146,9 +146,10 @@ Trusted command hooks that need a classifier can invoke
 `{ "prompt": "..." }` from stdin (other fields are ignored), asks the
 daemon (`POST /api/complete`, at the port and
 token a hook's environment names), and returns `{ "text": "..." }`: one
-completion on the daemon's own loaded [local model](../CONTRACTS.md#local-model), with no persona,
-conversation, or tools, so a hook's prompt stays on the machine. It is
-refused with no local model configured, and so is a call when the daemon is not
+completion on the model that answers turns ([What answers](../CONTRACTS.md#what-answers)), with no persona,
+conversation, or tools. A hook's prompt stays on the machine unless the owner
+chose a cloud model. It is
+refused where no model answers, and so is a call when the daemon is not
 running. `hook-complete` sets no deadline of its own: the calling hook's
 `timeout` kills its process group, which closes the request and stops the
 completion.

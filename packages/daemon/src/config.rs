@@ -9,10 +9,8 @@ use std::path::{Path, PathBuf};
 /// The web apps admitted to call this daemon with a tailnet identity (CONTRACTS.md "Daemon HTTP API").
 const DEFAULT_REMOTE_APPS: &[&str] = &["https://summonghost.com"];
 pub const DEFAULT_PORT: u16 = 7717;
-pub const DEFAULT_LOCAL_CONTEXT: u64 = 32_768;
-const DEFAULT_LOCAL_IDLE_MINUTES: u64 = 5;
-/// A model's own default can be its deepest: Inkling 2 Mini's took six minutes over three commands.
-const DEFAULT_LOCAL_REASONING_EFFORT: &str = "low";
+/// The context a conversation is bounded by while what answers has not said its own.
+pub const DEFAULT_CONTEXT: u64 = 32_768;
 
 /// Who may reach the daemon through `tailscale serve`: `owner` is the login
 /// that owns the ghost (default: the login this node belongs to), the only
@@ -75,20 +73,6 @@ impl GhostAddress {
     }
 }
 
-/// The model ghostd runs itself (CONTRACTS.md "Local model").
-#[derive(Clone, Debug, PartialEq)]
-pub struct LocalModelConfig {
-    /// The GGUF file, used in place.
-    pub model: PathBuf,
-    /// The llama-server executable.
-    pub server: String,
-    pub context_size: u64,
-    /// Unused this long, the server stops and its memory returns.
-    pub idle_ms: u64,
-    /// How deeply the model reasons before it answers, as its chat template names the depths.
-    pub reasoning_effort: String,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct DaemonConfig {
     pub port: u16,
@@ -98,7 +82,6 @@ pub struct DaemonConfig {
     /// The config file read; it need not exist.
     pub config_path: PathBuf,
     pub hooks_path: PathBuf,
-    pub local: Option<LocalModelConfig>,
     /// The owner chose a cloud model (`"model": "cloud"`, which `ghost model cloud` saves): turns then leave the machine.
     pub cloud: bool,
     /// Where the `ghost` command and the bar find the ghost when it is not
@@ -159,54 +142,27 @@ fn app_origin(value: &Value) -> Option<String> {
     (host_ok(host) && port_ok).then(|| text.to_string())
 }
 
-/// `local`: `{ model, server?, contextSize?, idleMinutes?, reasoningEffort? }`, paths `~`-expanded.
-fn parse_local(raw: &Value, path: &str, home: &Path) -> Result<LocalModelConfig, String> {
-    let object = raw.as_object().ok_or_else(|| format!("{path}: \"local\" must be a JSON object."))?;
-    only_keys(object, &["model", "server", "contextSize", "idleMinutes", "reasoningEffort"], "local.", path)?;
-    let text = |key: &str| object.get(key).map(|value| value.as_str().map(str::trim).filter(|text| !text.is_empty()));
-    let model = text("model").flatten().ok_or_else(|| format!("{path}: \"local.model\" must be the path of a GGUF file."))?;
-    let server = match text("server") {
-        None => "llama-server".to_string(),
-        Some(Some(server)) => expand_home(server, home).to_string_lossy().into_owned(),
-        Some(None) => return Err(format!("{path}: \"local.server\" must be the llama-server executable.")),
-    };
-    let reasoning_effort = match text("reasoningEffort") {
-        None => DEFAULT_LOCAL_REASONING_EFFORT.to_string(),
-        Some(Some(effort)) => effort.to_string(),
-        Some(None) => return Err(format!("{path}: \"local.reasoningEffort\" must be a reasoning depth the model names, such as \"low\".")),
-    };
-    let positive = |key: &str, fallback: u64| match object.get(key) {
-        None => Ok(fallback),
-        Some(value) => value.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("{path}: \"local.{key}\" must be a positive whole number.")),
-    };
-    Ok(LocalModelConfig {
-        model: resolve(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")), &expand_home(model, home)),
-        server,
-        context_size: positive("contextSize", DEFAULT_LOCAL_CONTEXT)?,
-        idle_ms: positive("idleMinutes", DEFAULT_LOCAL_IDLE_MINUTES)? * 60_000,
-        reasoning_effort,
-    })
-}
-
 #[derive(Default)]
 struct ConfigFile {
     port: Option<u16>,
     home: Option<String>,
     owner: Option<String>,
     apps: Option<Vec<String>>,
-    local: Option<LocalModelConfig>,
     cloud: bool,
     ghost: Option<GhostAddress>,
 }
 
-fn read_config_file(path: &Path, home: &Path) -> Result<Option<ConfigFile>, String> {
+fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
     let shown = path.display().to_string();
     let Some(text) = crate::private_file::read_text(path).map_err(|error| format!("Cannot read {shown}: {error}"))? else {
         return Ok(None);
     };
     let parsed: Value = serde_json::from_str(&text).map_err(|error| format!("{shown} is not valid JSON: {error}"))?;
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    only_keys(file, &["port", "home", "remote", "local", "model", "ghost"], "", &shown)?;
+    // `local` named the model ghostd once ran itself: a file that still has it is read, and the key ignored.
+    let mut read = file.clone();
+    read.remove("local");
+    only_keys(&read, &["port", "home", "remote", "model", "ghost"], "", &shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -227,9 +183,6 @@ fn read_config_file(path: &Path, home: &Path) -> Result<Option<ConfigFile>, Stri
             config.apps =
                 Some(origins.ok_or_else(|| format!("{shown}: \"remote.apps\" must be a list of origins like \"https://summonghost.com\"."))?);
         }
-    }
-    if let Some(local) = file.get("local") {
-        config.local = Some(parse_local(local, &shown, home)?);
     }
     if let Some(model) = file.get("model") {
         config.cloud = match model.as_str() {
@@ -254,7 +207,7 @@ fn config_path(env: &Env, home: &Path) -> PathBuf {
 
 /// The file's own `ghost`: what `ghost use` saved, whatever `$GHOST_AT` says for one command.
 pub fn saved_ghost(env: &Env, home: &Path) -> Result<Option<GhostAddress>, String> {
-    Ok(read_config_file(&config_path(env, home), home)?.and_then(|file| file.ghost))
+    Ok(read_config_file(&config_path(env, home))?.and_then(|file| file.ghost))
 }
 
 /// Set the file's `ghost` to `address`, or remove it (None: this machine's own ghost).
@@ -275,7 +228,7 @@ fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(
     let path = config_path(env, home);
     // A link (a dotfiles checkout) is written through, to the file it names.
     let path = std::fs::canonicalize(&path).unwrap_or(path);
-    read_config_file(&path, home)?;
+    read_config_file(&path)?;
     let text = crate::private_file::read_text(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
     let mut document: Value =
         text.as_deref().map_or(Ok(Value::Object(Default::default())), serde_json::from_str).map_err(|error| error.to_string())?;
@@ -295,7 +248,7 @@ fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(
 
 pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<DaemonConfig, String> {
     let config_path = overrides.config_path.clone().unwrap_or_else(|| config_path(env, home));
-    let file = read_config_file(&config_path, home)?.unwrap_or_default();
+    let file = read_config_file(&config_path)?.unwrap_or_default();
     let env_port = var(env, "GHOSTD_PORT")
         .map(|raw| raw.parse::<u16>().map_err(|_| format!("Invalid port from GHOSTD_PORT: {}", Value::String(raw.to_string()))))
         .transpose()?;
@@ -323,7 +276,6 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         remote: RemoteConfig { owner: file.owner, apps: file.apps.unwrap_or_else(|| RemoteConfig::default().apps) },
         hooks_path: resolve(&cwd, &hooks),
         config_path,
-        local: file.local,
         cloud: file.cloud,
         ghost,
     })
@@ -355,7 +307,6 @@ mod tests {
         assert_eq!(config.home, dir.join(".local/share/ghost"));
         assert_eq!(config.hooks_path, dir.join(".config/ghost/hooks.json"));
         assert_eq!(config.remote, RemoteConfig::default());
-        assert_eq!(config.local, None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -364,58 +315,10 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_local_model_expanding_home_with_defaults() {
-        let (dir, env) = scratch(Some(json!({ "local": { "model": "~/models/gemma.gguf" } })));
-        assert_eq!(
-            load(&dir, &env).unwrap().local,
-            Some(LocalModelConfig {
-                model: dir.join("models/gemma.gguf"),
-                server: "llama-server".into(),
-                context_size: 32_768,
-                idle_ms: 300_000,
-                reasoning_effort: "low".into(),
-            })
-        );
-        rewrite(
-            &dir,
-            json!({ "local": { "model": "/m.gguf", "server": "~/bin/llama-server", "contextSize": 8192, "idleMinutes": 1, "reasoningEffort": " minimal " } }),
-        );
-        assert_eq!(
-            load(&dir, &env).unwrap().local,
-            Some(LocalModelConfig {
-                model: PathBuf::from("/m.gguf"),
-                server: dir.join("bin/llama-server").to_string_lossy().into_owned(),
-                context_size: 8192,
-                idle_ms: 60_000,
-                reasoning_effort: "minimal".into(),
-            })
-        );
-        // A relative model is under the directory ghostd runs in, as `home` is.
-        rewrite(&dir, json!({ "local": { "model": "models/../m.gguf" } }));
-        assert_eq!(load(&dir, &env).unwrap().local.unwrap().model, std::env::current_dir().unwrap().join("m.gguf"));
-        for local in [
-            json!({}),
-            json!({ "model": "" }),
-            json!({ "model": "/m.gguf", "idleMinutes": 0 }),
-            json!({ "model": "/m.gguf", "idleMinutes": 1.5 }),
-            json!({ "model": "/m.gguf", "contextSize": -1 }),
-            json!({ "model": "/m.gguf", "contextSize": "8192" }),
-            json!({ "model": "/m.gguf", "reasoningEffort": 1 }),
-            json!({ "model": "/m.gguf", "reasoningEffort": " " }),
-            json!("gemma"),
-        ] {
-            rewrite(&dir, json!({ "local": local }));
-            assert!(load(&dir, &env).unwrap_err().contains("\"local"), "{local}");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn a_number_is_a_plain_whole_one() {
+        // `local`, from before pi answered, is still read and means nothing.
         let (dir, env) = scratch(Some(json!({ "port": 8123, "local": { "model": "/m.gguf", "contextSize": 8192, "idleMinutes": 2 } })));
-        let config = load(&dir, &env).unwrap();
-        let local = config.local.unwrap();
-        assert_eq!((config.port, local.context_size, local.idle_ms), (8123, 8192, 120_000));
+        assert_eq!(load(&dir, &env).unwrap().port, 8123);
         // Port 0 is any free port.
         rewrite(&dir, json!({ "port": 0 }));
         assert_eq!(load(&dir, &env).unwrap().port, 0);
@@ -423,10 +326,6 @@ mod tests {
         for port in ["70000", "-1", "80.5", "8123.0", "8.123e3", "\"7717\"", "null"] {
             std::fs::write(&path, format!("{{ \"port\": {port} }}")).unwrap();
             assert_eq!(load(&dir, &env).unwrap_err(), format!("{}: \"port\" must be a whole number from 0 to 65535.", path.display()), "{port}");
-        }
-        for size in ["8192.0", "8.192e3"] {
-            std::fs::write(&path, format!("{{ \"local\": {{ \"model\": \"/m.gguf\", \"contextSize\": {size} }} }}")).unwrap();
-            assert!(load(&dir, &env).unwrap_err().ends_with("\"local.contextSize\" must be a positive whole number."), "{size}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -569,7 +468,7 @@ mod tests {
         // Back to this machine's own: the key goes, the rest stays; with no key there is nothing to write.
         save_ghost(&env, &dir, None).unwrap();
         let config = load(&dir, &env).unwrap();
-        assert_eq!((config.ghost, config.port, config.remote.owner.as_deref(), config.local.is_some()), (None, 8123, Some("me@example.com"), true));
+        assert_eq!((config.ghost, config.port, config.remote.owner.as_deref()), (None, 8123, Some("me@example.com")));
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
         save_ghost(&env, &dir, None).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
@@ -665,13 +564,9 @@ mod tests {
         // A key ghostd does not read is named, with the ones it does, wherever it is.
         assert_eq!(
             refused(json!({ "host": "0.0.0.0", "prot": 1 })),
-            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"local\", \"model\", \"ghost\"."
+            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"ghost\"."
         );
         assert_eq!(refused(json!({ "remote": { "port": 443 } })), "unknown \"remote.port\"; the keys are \"remote.owner\", \"remote.apps\".");
-        assert_eq!(
-            refused(json!({ "local": { "model": "/m.gguf", "context": 8192 } })),
-            "unknown \"local.context\"; the keys are \"local.model\", \"local.server\", \"local.contextSize\", \"local.idleMinutes\", \"local.reasoningEffort\"."
-        );
         assert_eq!(refused(json!({ "home": 7 })), "\"home\" must be a string.");
         rewrite(&dir, json!([]));
         assert_eq!(load(&dir, &env).unwrap_err(), format!("{} must contain a JSON object.", path.display()));

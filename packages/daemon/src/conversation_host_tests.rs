@@ -3,7 +3,6 @@
 //! and what the owner's hooks are told.
 use super::fake_answerer::{Fake, FakeTurn, Gate, Seen, replies, said, says};
 use super::*;
-use crate::config::LocalModelConfig;
 use crate::hooks::HookCommandResult;
 use crate::sidecars::{question_path, read_path};
 use crate::turn::Answerer;
@@ -72,7 +71,6 @@ impl Scratch {
             logger: Logger::silent(),
             hooks: Arc::new(HookRunner::from_config(&self.root.join("hooks.json"), Logger::silent(), self.env()).unwrap()),
             app_url: None,
-            local_model: None,
             answerer: answerer.map(|fake| fake as Arc<dyn Answerer>),
             coding_agent: Some(Box::new(|| None)),
             env: self.env(),
@@ -451,7 +449,7 @@ fn a_turn_fails_plainly_when_nothing_can_answer_it() {
     let last = events.last().unwrap();
     assert_eq!(last["type"], "error");
     assert_eq!(last["errorMessage"], crate::turn::NO_MODEL);
-    assert!(crate::turn::NO_MODEL.contains("`local.model`") && crate::turn::NO_MODEL.contains("`ghost model cloud`"));
+    assert!(crate::turn::NO_MODEL.contains("`omarchy models use best text`") && crate::turn::NO_MODEL.contains("`ghost model cloud`"));
     let refusal = host.complete("Review this.", &Abort::new()).unwrap_err();
     assert_eq!((refusal.code.as_str(), refusal.status), ("no_local_model", 409));
 }
@@ -1519,10 +1517,10 @@ fn complete_answers_a_session_stop_hook_while_the_turn_awaiting_it_holds_its_adm
 }
 
 #[test]
-fn complete_runs_on_the_daemons_own_local_model_with_no_persona_or_tools() {
+fn complete_runs_on_the_model_on_this_machine_with_no_persona_or_tools() {
     let Some(pi) = crate::pi_turn::tests::pi() else { return };
     let home = Scratch::new();
-    // A stand-in llama-server, already answering: it keeps what each request asked and says " APPROVE " to every chat.
+    // A stand-in model server, already answering: it keeps what each request asked and says " APPROVE " to every chat.
     let asked = Seen::new();
     let kept = asked.clone();
     let server = crate::http::Server::start("127.0.0.1:0".parse().unwrap(), move |mut request, responder| {
@@ -1536,30 +1534,22 @@ fn complete_runs_on_the_daemons_own_local_model_with_no_persona_or_tools() {
         responder.bytes(200, &[("content-type", "text/event-stream")], format!("data: {reply}\n\ndata: {end}\n\ndata: [DONE]\n\n").as_bytes());
     })
     .unwrap();
-    // Nothing here is ever run: the model's server is that one.
-    let config = LocalModelConfig {
-        model: home.root.join("gemma-test.gguf"),
-        server: "/nowhere/llama-server".to_string(),
-        context_size: 8_192,
-        idle_ms: 600_000,
-        reasoning_effort: "low".to_string(),
-    };
-    let endpoint = crate::local_model::Endpoint { address: server.address, key: "k".to_string() };
-    let model = LocalModel::with_endpoint(config, Logger::silent(), home.env(), endpoint);
+    // Omarchy's engine says the model set up and running is that one.
+    let model = json!({ "kind": "text", "name": "Gemma Test", "ctx": 8192, "endpoint": format!("http://{}/v1", server.address), "unit": "active" });
+    let engine = crate::omarchy_engine::tests::Scratch::new(Some(json!({ "models": { "gemma-test": model }, "last": "gemma-test" })));
     let mut answerer = crate::pi_turn::PiAnswerer::new(&pi, home.root.join("pi"), home.env());
-    answerer.model = Some(model.clone());
-    let host = ConversationHost::new(ConversationHostOptions { local_model: Some(model), answerer: Some(Arc::new(answerer)), ..home.options(None) });
+    answerer.engine = Some(engine.engine(0));
+    let host = ConversationHost::new(ConversationHostOptions { answerer: Some(Arc::new(answerer)), ..home.options(None) });
 
     let answer = host.complete("Review this.", &Abort::new());
     host.shut_down();
     server.close();
     assert_eq!(answer.map_err(|error| error.message), Ok("APPROVE".to_string()));
-    // One completion, then, as the host shuts down, the model's slot saved for its next start.
+    // One completion, and nothing else asked of the model's server.
     assert_eq!(
         asked.all(),
         vec![
-            json!({ "path": "/v1/chat/completions", "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Review this." }] }], "tools": false }),
-            json!({ "path": "/slots/0", "messages": null, "tools": false }),
+            json!({ "path": "/v1/chat/completions", "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Review this." }] }], "tools": false })
         ]
     );
 }

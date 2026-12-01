@@ -1,12 +1,11 @@
 //! One turn answered through pi, the agent harness Omarchy installs
 //! (CONTRACTS.md "What answers"): one `pi` process a pass, given the ghost's
 //! whole prompt, pi's shell and file tools, the ghost's question and the
-//! conversation so far, and nothing else of pi's (`pi_extension.ts`). It answers on a model on this machine, one
-//! Omarchy's engine has set up or else the one ghostd runs; or, where the
-//! owner chose a cloud model, on the model pi is set to. Ghost keeps the
+//! conversation so far, and nothing else of pi's (`pi_extension.ts`). It answers on a model
+//! Omarchy's engine has set up on this machine; or, where the owner chose a
+//! cloud model, on the model pi is set to. Ghost keeps the
 //! conversation; pi is handed it anew each pass and keeps nothing.
 use crate::abort::Abort;
-use crate::local_model::LocalModel;
 use crate::omarchy_engine::Engine;
 use crate::process::{ProcessOptions, run_process};
 use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, characters, local_tools, tail_chars};
@@ -26,7 +25,7 @@ const BARE: [&str; 7] = ["--no-extensions", "--no-skills", "--no-context-files",
 /// The tools a pass has: pi's own shell and file tools, and the question the extension declares.
 const TOOLS: &str = "bash,read,edit,write,ask";
 
-/// pi's settings where the local model answers, in place of the owner's own for pi, which it then needs none of: a
+/// pi's settings where a model on this machine answers, in place of the owner's own for pi, which it then needs none of: a
 /// long conversation is read for minutes before the first token, and pi gives a request five; and a request this
 /// machine's own server failed is not asked again, as one a provider far away dropped is.
 /// Where a pass's extension says which model pi answers on.
@@ -37,10 +36,8 @@ const LOCAL_SETTINGS: &str = r#"{"httpIdleTimeoutMs":"disabled","retry":{"enable
 pub struct PiAnswerer {
     /// The owner chose a cloud model: pi answers on the model it is set to, and what a turn holds leaves the machine.
     pub cloud: AtomicBool,
-    /// Omarchy's engine: a text model set up with it answers before ghostd's own.
+    /// Omarchy's engine: a text model set up with it is the model on this machine.
     pub engine: Option<Engine>,
-    /// The model ghostd runs.
-    pub model: Option<LocalModel>,
     /// The pi executable.
     pi: String,
     /// Where each pass keeps its files while it runs; they hold the prompt and the conversation.
@@ -59,8 +56,6 @@ struct Served {
     key: String,
     name: String,
     context: u64,
-    /// How deeply it reasons, where Ghost's own config says; else as pi has it.
-    effort: Option<String>,
 }
 
 /// A pass's files, gone with it.
@@ -136,7 +131,7 @@ fn failure(message: &str) -> String {
     }
 }
 
-/// How many tokens a request was, in llama-server's refusal of one longer than its context, as pi passes it on.
+/// How many tokens a request was, in a llama.cpp server's refusal of one longer than its context, as pi passes it on.
 fn asked_tokens(error: &str) -> Option<u64> {
     let refusal = serde_json::from_str::<Value>(&error[error.find('{')?..]).ok()?;
     refusal["n_prompt_tokens"].as_u64().or_else(|| refusal["error"]["n_prompt_tokens"].as_u64())
@@ -264,7 +259,7 @@ impl PiAnswerer {
     }
 
     pub fn new(pi: &str, scratch: PathBuf, env: crate::env::Env) -> Self {
-        Self { cloud: AtomicBool::new(false), engine: None, model: None, pi: pi.to_string(), scratch, env, seen: Mutex::new(None) }
+        Self { cloud: AtomicBool::new(false), engine: None, pi: pi.to_string(), scratch, env, seen: Mutex::new(None) }
     }
 
     /// Run pi once on `prompt`, in `cwd`, until it ends or `abort` ends it; `on_output` gets what it prints.
@@ -301,9 +296,6 @@ impl PiAnswerer {
             env.insert("GHOST_PI_MODEL".to_string(), served.name.clone());
             env.insert("GHOST_PI_CONTEXT".to_string(), served.context.to_string());
             argv.extend(["--provider", "ghost", "--model", &served.name, "--agent-dir", &agent]);
-            if let Some(effort) = &served.effort {
-                argv.extend(["--thinking", effort]);
-            }
         }
         // The prompt goes in by stdin: an argument has a length it cannot pass.
         let exit = run_process(
@@ -321,7 +313,7 @@ impl PiAnswerer {
     }
 
     /// What answers, held for as long as `answer` takes: None where the owner chose a cloud model; else the model
-    /// Omarchy's engine has set up; else the one ghostd runs. `on_loading` is told when a model has to load first.
+    /// Omarchy's engine has set up. `on_loading` is told when a model has to load first.
     /// A cloud model is never fallen back to: with no model here and none chosen, nothing answers.
     fn with_model<T>(
         &self,
@@ -334,20 +326,9 @@ impl PiAnswerer {
         }
         if let Some((engine, model)) = self.engine.as_ref().and_then(|engine| Some((engine, engine.model()?))) {
             let (key, _held) = engine.acquire(&model, on_loading, abort)?;
-            return answer(Some(&Served { url: model.endpoint, key, name: model.recipe, context: model.context, effort: None }));
+            return answer(Some(&Served { url: model.endpoint, key, name: model.recipe, context: model.context }));
         }
-        let Some(model) = &self.model else { return Err(NO_MODEL.to_string()) };
-        let endpoint = model.acquire(on_loading)?;
-        let served = Served {
-            url: format!("http://{}/v1", endpoint.address),
-            key: endpoint.key,
-            name: model.name(),
-            context: model.context_size(),
-            effort: Some(model.config().reasoning_effort.clone()),
-        };
-        let answered = answer(Some(&served));
-        model.release();
-        answered
+        Err(NO_MODEL.to_string())
     }
 
     /// The model pi said it answers on, in the file a pass's extension leaves.
@@ -424,7 +405,7 @@ impl Answerer for PiAnswerer {
         if let Some(model) = self.engine.as_ref().and_then(Engine::model) {
             return Some(Answering { cloud: false, name: Some(model.name), context: Some(model.context) });
         }
-        self.model.as_ref().map(|model| Answering { cloud: false, name: Some(model.name()), context: Some(model.context_size()) })
+        None
     }
 
     fn choose_cloud(&self, cloud: bool) {

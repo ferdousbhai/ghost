@@ -1,8 +1,6 @@
 use super::*;
-use crate::config::LocalModelConfig;
 use crate::http::Server;
-use crate::local_model::{Endpoint, LocalModel};
-use crate::log::Logger;
+use crate::omarchy_engine::Engine;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
@@ -35,12 +33,13 @@ pub(crate) fn call(command: &str) -> Reply {
 }
 
 /// An OpenAI-style chat server that streams the scripted replies in order and
-/// keeps each request, standing where llama-server would.
+/// keeps each request, standing where a model's server would: Omarchy's engine,
+/// as `engine` has it, says this is the model set up and running.
 pub(crate) struct FakeServer {
     server: Server,
     requests: Arc<Mutex<Vec<Value>>>,
     pub(crate) authorizations: Arc<Mutex<Vec<Option<String>>>>,
-    pub(crate) model: LocalModel,
+    engine_home: crate::omarchy_engine::tests::Scratch,
 }
 
 impl FakeServer {
@@ -81,17 +80,16 @@ impl FakeServer {
             let _ = stream.write("data: [DONE]\n\n");
         })
         .unwrap();
-        // Nothing here is ever run: the server is this one, already answering.
-        let config = LocalModelConfig {
-            model: PathBuf::from("/nowhere/gemma-test.gguf"),
-            server: "/nowhere/llama-server".to_string(),
-            context_size: 1024,
-            idle_ms: 60_000,
-            reasoning_effort: "low".to_string(),
-        };
-        let endpoint = Endpoint { address: server.address, key: "k".to_string() };
-        let model = LocalModel::with_endpoint(config, Logger::silent(), Env::new(), endpoint);
-        Self { server, requests, authorizations, model }
+        // Nothing is started: the engine's record says the model is this server, already answering.
+        let model =
+            json!({ "kind": "text", "name": "Gemma Test", "ctx": 1024, "endpoint": format!("http://{}/v1", server.address), "unit": "active" });
+        let engine_home = crate::omarchy_engine::tests::Scratch::new(Some(json!({ "models": { "gemma-test": model }, "last": "gemma-test" })));
+        Self { server, requests, authorizations, engine_home }
+    }
+
+    /// Omarchy's engine with this server as its one model, its key `engine-key`.
+    pub(crate) fn engine(&self) -> Engine {
+        self.engine_home.engine(0)
     }
 
     pub(crate) fn requests(&self) -> Vec<Value> {

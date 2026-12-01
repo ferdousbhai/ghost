@@ -1,7 +1,7 @@
 //! HTTP/1.1, both ways, and nothing more than Ghost uses: the daemon's
 //! loopback server (one request per connection, answered and closed, so an
 //! event stream simply ends when the connection does) and the client the CLI
-//! uses for the daemon and the daemon for llama-server. Tailscale Serve is
+//! uses for the daemon. Tailscale Serve is
 //! the only thing that ever fronts the server, and it speaks to it the same
 //! way; the client reaches a ghost on another machine through that Serve
 //! address, over TLS (`curl`: the system's libcurl and its trust store).
@@ -470,7 +470,7 @@ impl ClientResponse {
 }
 
 /// Where a request goes: a socket address, spoken to in plain HTTP (the
-/// daemon and llama-server on loopback), or a named host, over TLS or not.
+/// daemon on loopback), or a named host, over TLS or not.
 #[derive(Clone, Copy, Debug)]
 pub enum Address<'a> {
     Socket(SocketAddr),

@@ -1,6 +1,6 @@
 # ghost
 
-**Work resumed on 2026-11-24, with a narrower aim: one persona per machine, answered by a local model, that works with the owner's data through the apps that hold it. Ghost shows none of that data itself. No release, and no publish of the page, without the owner's go. Read `docs/status.md` before starting anything.**
+**Work resumed on 2026-11-24, with a narrower aim: one persona per machine, answered by a model on the machine or, since 2026-12-01, a cloud model its owner chose, that works with the owner's data through the apps that hold it. Ghost shows none of that data itself. No release, and no publish of the page, without the owner's go. Read `docs/status.md` before starting anything.**
 
 Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at the bottom of the screen, a page for reaching it from a phone, and Bash browser automation.
 
@@ -8,13 +8,13 @@ Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at t
 
 ## Authoritative contract
 
-`CONTRACTS.md` defines the ghost-home layout, daemon API, the local model and what runs a pass on it, package boundaries, and lifecycle invariants. Read and update it with every contract change; do not duplicate those contracts here or in code comments. It stays trustworthy only through use: when you find a claim the code contradicts, fixing that drift (doc or code, whichever is wrong) is part of the task at hand, not a follow-up.
+`CONTRACTS.md` defines the ghost-home layout, daemon API, what answers and what runs a pass on it, package boundaries, and lifecycle invariants. Read and update it with every contract change; do not duplicate those contracts here or in code comments. It stays trustworthy only through use: when you find a claim the code contradicts, fixing that drift (doc or code, whichever is wrong) is part of the task at hand, not a follow-up.
 
 ## Glossary
 
 - **owner** — the one person this machine and its ghost belong to. There is no other user role.
 - **ghost** — a machine's one persona, reached from elsewhere over Tailscale; **ghost home** — its directory, `~/.local/share/ghost/` (layout in `CONTRACTS.md`); **character** — `character.md` there, the whole of who the ghost is.
-- **local model** — the GGUF model ghostd runs; every turn runs on it (or on one Omarchy's engine set up, or on a **cloud model** where the owner chose one with `ghost model cloud`: never by itself), through **pi**, the agent harness Omarchy installs, which is given the ghost's prompt and tools and none of its own. **coding agent** — an agent CLI the owner already has (claude, codex, agy), which the model runs from its shell.
+- **local model** — a text model Omarchy's engine set up on the machine (ghostd runs none of its own); a turn runs on it, or on a **cloud model** where the owner chose one with `ghost model cloud` (never by itself), through **pi**, the agent harness Omarchy installs, which is given the ghost's prompt and tools and none of its own. **coding agent** — an agent CLI the owner already has (claude, codex, agy), which the model runs from its shell.
 - **daemon** (`ghostd`) — the HTTP API that owns the conversation; **bar** (`ghost-bar`) — the prompt near the bottom of the screen with the answer above it, a client of it. Ghost has no window. **page** — summonghost.com (`packages/web`), the client on a phone.
 - **conversation** — the one continuous exchange between the owner and the ghost; there are no threads.
 - **turn** — one owner message and all the ghost does in answer to it; **pass** — one run of pi inside a turn (a hook's continuation or a follow-up starts another).
@@ -41,7 +41,7 @@ If a rule here fights the task in front of you, say so loudly and get sign-off b
 
 The common defect here is a change that works on the path you tested and is missing everywhere else. Before calling work done, walk this list and say which entries applied:
 
-- **Surfaces.** Daemon API, `ghost` CLI, the bar, the summonghost.com page (`packages/web`, rules in its README), the local model's tools. A behavior reachable from one is usually reachable from another.
+- **Surfaces.** Daemon API, `ghost` CLI, the bar, the summonghost.com page (`packages/web`, rules in its README), the model's tools. A behavior reachable from one is usually reachable from another.
 - **Contracts.** Anything crossing a package boundary or the wire is in `CONTRACTS.md`. Change it first; the consumers follow in the same commit.
 - **Reverse states.** If you added a way in, add the way out and the way to see it. Starting over needs Trash. A one-way door is a bug.
 - **Prompt-visible policy.** The system prompt's policy sections and the `ghost help <topic>` recipes its Ghost section indexes (`help_topics.rs`) are contract text the ghost acts on, not prose about the code. A change to restart, unit naming, or CLI flags must keep those recipes true in the same commit. Every sentence the ghost reads is paid for on every turn: say each fact once, in the fewest exact words, cross-reference another section rather than restate it, and set its size in the one budget test in `packages/daemon/src/prompt_policy.rs`, which holds every section and the tool descriptions at their exact sizes, so growth is always a decision.

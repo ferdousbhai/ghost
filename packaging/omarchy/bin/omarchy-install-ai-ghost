@@ -16,5 +16,5 @@ systemctl --user enable --now ghostd.service
 echo ""
 echo "Ghost is installed. Ghost in your app launcher, or a key bound to ghost-bar, summons it at the bottom of the screen."
 echo ""
-echo "Or talk to your ghost from a terminal:  ghost say \"hello\"   (its turns run on a model on this machine: set local.model in ~/.config/ghost/config.json)"
+echo "Or talk to your ghost from a terminal:  ghost say \"hello\"   (what answers: ghost model)"
 echo "Is your ghost on another of your machines? Summon the bar, or run:  ghost use"

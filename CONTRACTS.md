@@ -562,10 +562,8 @@ model pi asks. In order
    (`omarchy-local-ai hold`), and points pi at its endpoint with the engine's
    key. Built from the engine's documentation and proven on a stand-in only:
    the engine runs on none of the owner's machines yet.
-3. **ghostd's own `llama-server`**, from `local.model`
-   ([Local model](#local-model)).
 
-With none of these nothing answers, and a turn ends in an error that names
+With neither nothing answers, and a turn ends in an error that names
 the two ways to get one. A cloud model is never fallen back to: not when no
 model is set up, and not when one fails.
 
@@ -586,35 +584,18 @@ context are pi's own account of the model it is set to, asked of pi once
 (it starts, says, and ends, with no request made) and again at each pass.
 
 The conversation is bound by the context of the model that answers: the
-engine's `ctx`, `local.contextSize`, or the cloud model's context window, and
-32768 where pi names none. A conversation is whole across a change of model:
+engine's `ctx` or the cloud model's context window, and 32768 where pi names
+none. A conversation is whole across a change of model:
 the next pass is handed it as it is handed any other.
 
 ### Local model
 
-`local` in `~/.config/ghost/config.json` is
-`{ model, server?, contextSize?, idleMinutes?, reasoningEffort? }`: a GGUF file used in place,
-the `llama-server` executable (default: `llama-server` on `PATH`; on Asahi, point it at a Vulkan build),
-the context in tokens (32768), the idle minutes before it stops (5), and how
-deeply the model reasons, as its chat template names the depths (`low`).
-It is what a turn runs on where nothing above it does ([What answers](#what-answers)).
-
-[`local_model.rs`](packages/daemon/src/local_model.rs) spawns one
-`llama-server` on the first turn, on a loopback port picked at spawn
-with a key minted at spawn, every layer on the GPU, and stops it once unused
-for the idle minutes, on daemon stop, or after a failed load. ghostd kills
-only that process. Another program loading the same file (Lastbook) holds its
-own copy; Ghost does not stop it, and frees its own when idle.
-
-What the server has read is kept across a stop. It runs with
-`--slot-save-path $XDG_CACHE_HOME/ghost/slot` (a 0700 directory); before
-every stop ghostd saves its one slot there (`slot.bin`, made 0600, about
-150 KB a token, so up to some 5 GB at a full 32K context), with `slot.json`
-naming the model and context it was saved from, and after the next start
-restores it when those match. One file, replaced at each stop: the server
-writes `slot.saving`, which becomes `slot.bin` by rename once whole, and
-`slot.json` is written last, so a save that fails or is cut leaves no slot.
-The conversation the slot held is then not read again.
+A model on this machine is one Omarchy's engine has set up
+([What answers](#what-answers)). ghostd runs no model server of its own: it
+once spawned a `llama-server` on a GGUF file named by `local` in
+`~/.config/ghost/config.json`, which the owner dropped on 2026-12-01 as too
+slow on their machines. A config that still has `local` is read, and the key
+means nothing.
 
 A pass is one run of pi ([`pi_turn.rs`](packages/daemon/src/pi_turn.rs)),
 the agent harness Omarchy installs (`pi-coding-agent`, which the package
@@ -641,7 +622,7 @@ conversation so far as the messages it was (`conversation_messages` in
 each side said, and each earlier call with what it returned, whole;
 reasoning is not handed on);
 then the prompt. Nothing in it changes between turns, the time included (the
-model runs `date`), so llama-server reuses what it has already read and only
+model runs `date`), so a model's server reuses what it has already read and only
 the new message costs time. Nothing is searched ahead of the model.
 
 The conversation grows as long as the context permits, by the server's own
@@ -676,10 +657,9 @@ is therefore not in the index until the next handoff.
 
 A turn that arrives during a handoff waits for it, saying so,
 and then runs from the note. It waits rather than running beside it because
-the model server has one slot (`--parallel 1`) and answers one request at a
-time: a second slot would halve the context each gets, share the GPU between
-the two, and make the note's slot read the whole conversation again, since
-what a slot has read is its own. So the wait is the handoff's own length, and
+the note is written from the conversation the turn would add to: beside it,
+a model on this machine would share its GPU between the two and read the
+whole conversation a second time. So the wait is the handoff's own length, and
 nothing is cancelled or done twice, unless the owner stops it: a stop ends
 the handoff and its running command with the turn.
 

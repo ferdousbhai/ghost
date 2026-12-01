@@ -74,7 +74,7 @@ pub struct Answering {
 
 /// What a turn ends in where nothing can answer it.
 pub const NO_MODEL: &str =
-    "No model answers on this machine: set `local.model` in ~/.config/ghost/config.json, or choose a cloud model with `ghost model cloud`.";
+    "No model answers on this machine: set one up with `omarchy models use best text`, or choose a cloud model with `ghost model cloud`.";
 
 /// What answers a ghost's turns and its hooks' completions.
 pub trait Answerer: Send + Sync {

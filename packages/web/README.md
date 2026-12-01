@@ -142,7 +142,7 @@ loopback, against scratch ghostds and never the owner's:
 - a scratch ghostd per machine, started as
   [`packages/bar/dev/stand-in.sh`](../bar/dev/stand-in.sh) does, with
   `remote.owner` set in its config so no Tailscale is asked, and a scripted
-  model server as `local.server`;
+  model server recorded as one Omarchy's engine set up;
 - one small TLS server standing in for both ends: for `summonghost.com` it
   serves `public/` with the headers of [`_headers`](public/_headers), the CSP
   included; for each `<machine>.<tailnet>.ts.net` it does Serve's part,

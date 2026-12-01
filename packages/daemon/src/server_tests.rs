@@ -214,7 +214,6 @@ impl Daemon {
                 let app_url = app_url.clone();
                 move || app_url.lock().unwrap().clone()
             })),
-            local_model: None,
             answerer: Some(fake.clone()),
             coding_agent: Some(Box::new(|| None)),
             env: env.clone(),

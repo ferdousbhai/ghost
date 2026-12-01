@@ -4,7 +4,6 @@ use crate::conversation_host::{ConversationHost, ConversationHostOptions};
 use crate::env::Env;
 use crate::home::Home;
 use crate::hooks::HookRunner;
-use crate::local_model::LocalModel;
 use crate::log::{Level, Logger, stderr_is_journal};
 use crate::remote::{RemoteAccess, RemoteServe, tailscale_runner};
 use crate::running_source::{resolve_running_source, running_executable};
@@ -30,7 +29,7 @@ Subcommands:
                            restart.
   hook-complete            Command-hook bridge. Reads a prompt as JSON on
                            stdin, asks the running daemon, and writes one
-                           completion as JSON on stdout, from the local model.
+                           completion as JSON on stdout, from the model that answers.
 
 Options:
   -p, --port <port>        TCP port to bind on 127.0.0.1 (default 7717)
@@ -205,16 +204,14 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let tailscale = tailscale_runner(env.clone());
     let remote_serve = Arc::new(RemoteServe::new(config.port, &config.remote, tailscale.clone()));
     let links = remote_serve.clone();
-    let local_model = config.local.clone().map(|local| LocalModel::new(local, logger.child(json!({ "part": "local-model" })), env.clone()));
-    // pi answers every turn: on a model Omarchy's engine has set up, else on ghostd's own, or on the cloud model
-    // pi is set to where the owner chose that.
+    // pi answers every turn: on a model Omarchy's engine has set up, or on the cloud model pi is set to where
+    // the owner chose that.
     let scratch = crate::xdg::base_dir(&env, crate::xdg::Base::State, home).join("ghost").join("pi");
     // What a pass that never ended left behind.
     let _ = std::fs::remove_dir_all(&scratch);
     let mut answerer = crate::pi_turn::PiAnswerer::new("pi", scratch, env.clone());
     answerer.cloud = config.cloud.into();
     answerer.engine = Some(crate::omarchy_engine::Engine::new(home, env.clone()));
-    answerer.model = local_model.clone();
     let answerer = Some(Arc::new(answerer) as Arc<dyn crate::turn::Answerer>);
     let host = ConversationHost::new(ConversationHostOptions {
         ghost: ghost.clone(),
@@ -222,7 +219,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         logger: logger.clone(),
         hooks: hooks.clone(),
         app_url: Some(Box::new(move || links.machine_url())),
-        local_model,
         answerer,
         coding_agent: None,
         env: env.clone(),
@@ -263,8 +259,8 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     // Caught before the daemon says it is up, so a stop sent the moment it does is a clean one.
     let shutdown = ShutdownSignal::install();
     logger.info("listening", summary);
-    // Stop accepting work, abort the running turn, save the model's slot, and
-    // close everything. A second signal ends the process outright; systemd's
+    // Stop accepting work, abort the running turn, and close
+    // everything. A second signal ends the process outright; systemd's
     // `TimeoutStopSec` (contrib/ghostd.service) is longer than the whole stop can take.
     let signal = shutdown.wait();
     logger.info("shutting down", json!({ "signal": signal }));

@@ -4,7 +4,6 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Clone, Copy)]
 pub enum Base {
-    Cache,
     Config,
     Data,
     State,
@@ -13,7 +12,6 @@ pub enum Base {
 /// An XDG base directory: the variable when it names an absolute path, else its default under `home`.
 pub fn base_dir(env: &Env, base: Base, home: &Path) -> PathBuf {
     let (variable, fallback) = match base {
-        Base::Cache => ("XDG_CACHE_HOME", ".cache"),
         Base::Config => ("XDG_CONFIG_HOME", ".config"),
         Base::Data => ("XDG_DATA_HOME", ".local/share"),
         Base::State => ("XDG_STATE_HOME", ".local/state"),
@@ -85,7 +83,6 @@ mod tests {
         let home = Path::new("/home/o");
         assert_eq!(base_dir(&env(&[("XDG_STATE_HOME", "/s")]), Base::State, home), Path::new("/s"));
         assert_eq!(base_dir(&env(&[("XDG_STATE_HOME", "rel")]), Base::State, home), Path::new("/home/o/.local/state"));
-        assert_eq!(base_dir(&env(&[]), Base::Cache, home), Path::new("/home/o/.cache"));
     }
 
     #[test]

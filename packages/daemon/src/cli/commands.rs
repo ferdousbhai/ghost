@@ -331,7 +331,7 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
         (Some("cloud"), name) => format!("{} answers, a cloud model: every turn leaves {place}.", name.unwrap_or("The model pi is set to")),
         // A daemon from before models were named says only that it has one.
         _ if *model == Value::Bool(false) => {
-            format!("No model answers on {place}: set `local.model` in ~/.config/ghost/config.json, or run `ghost model cloud`.")
+            format!("No model answers on {place}: run `omarchy models use best text`, or `ghost model cloud`.")
         }
         (_, name) => format!("{} answers, on {place}.", name.unwrap_or("A model")),
     }

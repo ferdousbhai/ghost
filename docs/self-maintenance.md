@@ -141,9 +141,9 @@ with `GHOSTD_PORT=7799` and
 before deleting the scratch directory. Functional verification of the bar
 uses `packages/bar/dev/qa.sh`, never the owner's session.
 
-The scratch `GHOSTD_HOOKS` is what keeps the owner's live hooks from running,
-and the scratch `XDG_CACHE_HOME` what keeps a canary with a local model from
-saving its model's state over the live ghost's.
+The scratch `GHOSTD_HOOKS` is what keeps the owner's live hooks from running.
+A scratch `HOME` keeps a canary from the model Omarchy's engine set up for
+the owner.
 Every canary uses its own ghost home.
 
 ## Rollback

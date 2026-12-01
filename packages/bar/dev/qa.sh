@@ -39,6 +39,7 @@ binary=$(realpath -e -- "$binary")
 root=$(mktemp -d /tmp/ghost-bar-qa.XXXXXX)
 broadway_pid=""
 daemon_pid=""
+model_pid=""
 serve_pid=""
 app_pid=""
 cleanup() {
@@ -46,10 +47,10 @@ cleanup() {
   trap - EXIT INT TERM
   local pid
   # Only the PIDs this script started.
-  for pid in "$app_pid" "$broadway_pid" "$serve_pid" "$daemon_pid"; do
+  for pid in "$app_pid" "$broadway_pid" "$serve_pid" "$daemon_pid" "$model_pid"; do
     [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || true
   done
-  for pid in "$app_pid" "$broadway_pid" "$serve_pid" "$daemon_pid"; do
+  for pid in "$app_pid" "$broadway_pid" "$serve_pid" "$daemon_pid" "$model_pid"; do
     [[ -z $pid ]] || wait "$pid" 2>/dev/null || true
   done
   [[ -z $root || $root != /tmp/ghost-bar-qa.* ]] || rm -rf -- "$root"
@@ -89,9 +90,11 @@ for script in "${scripts[@]}"; do
   status=0
   elsewhere=()
   name=${script##*/}
-  # A machine of its own, with nothing but a tailnet: no model, no daemon, and a config file that is not there yet.
+  # A machine of its own, with nothing but a tailnet: no daemon, a config file that is not there yet, and a home
+  # where Omarchy's engine has set no model up.
   machine=$root/machine-${name%.jsonl}
-  no_model=(GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
+  mkdir -p "$machine/home"
+  no_model=(HOME="$machine/home" GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
   case $name in
     elsewhere.jsonl) elsewhere=(GHOST_AT="http://127.0.0.1:$serve_port" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token) ;;
     offer.jsonl | offer-click.jsonl) stand_in_tailnet "$machine" "http://localhost:$serve_port"; elsewhere=("${no_model[@]}") ;;

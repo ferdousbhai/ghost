@@ -3,10 +3,11 @@
 > **Resumed on 2026-11-24 with a narrower aim.** See
 > [docs/status.md](https://github.com/ferdousbhai/ghost/blob/master/docs/status.md).
 
-**Your own ghost, answered by a model on your machine.** Ghost runs locally
+**Your own ghost, answered by a model on your machine or one you choose.** Ghost runs locally
 on [Omarchy](https://omarchy.org): a persona that works with your notes,
 reminders, mail, chats, files and photos through the apps that already hold
-them. Every turn runs on a local model, so none of it leaves the computer.
+them. A turn runs on a model Omarchy has set up on the machine, so none of it
+leaves the computer; or, where you choose it, on a cloud model.
 
 Talk to it from its bar at the bottom of the screen or the terminal; a ghost
 has one conversation, and both are in it:

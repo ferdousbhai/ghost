@@ -11,9 +11,9 @@ What the pieces are, and why Ghost stops where it does, is in
   Arch/Hyprland support promise.
 - **The package's dependencies** —
   pacman installs them with the package.
-- **A model on this machine.** Every turn runs on a local model, so your
-  notes, chats, mail and files stay on the computer: a GGUF file and
-  `llama-server` ([section 5](#5-the-local-model)). Without one Ghost answers nothing.
+- **A model to answer.** One Omarchy's engine has set up on this machine,
+  so your notes, chats, mail and files stay on the computer, or a cloud
+  model you choose ([section 5](#5-the-model)). Without one Ghost answers nothing.
 
 ## 1. Install the package
 
@@ -122,20 +122,18 @@ helps with what you asked first, learns about you in the gaps, and offers a
 character draft for your approval before writing itself. Nothing is blocked
 waiting for that.
 
-## 5. The local model
+## 5. The model
 
-Set `local` in `~/.config/ghost/config.json` and restart ghostd:
+A turn runs on a text model Omarchy's engine has set up on this machine:
 
-```json
-{ "local": { "model": "/path/to/model.gguf", "server": "/path/to/llama-server" } }
+```sh
+omarchy models use best text
 ```
 
-`server` may be left out when `llama-server` is on your `PATH`. What to
-install is in `ghost help products`, under "The local model". No guide names
-a model, since the best one changes too often; what was measured, on which
-machine and when, is in
-[local-models.md](https://github.com/ferdousbhai/ghost/blob/master/docs/local-models.md). Ghost starts the server on
-the first turn and stops it after five idle minutes.
+Ghost finds it from the engine's own record, starts it when a turn needs it
+and holds it while the turn runs. Ghost runs no model server of its own.
+Omarchy offers a model only where it has measured one for the machine's GPU;
+`omarchy models list` says which fit.
 
 A machine that cannot run a model can have a cloud model answer instead,
 by your choice alone: `ghost model cloud`, in a terminal, says what that
@@ -230,11 +228,10 @@ codes.
 | Path | What |
 |---|---|
 | `~/.local/share/ghost/` | the ghost home: `character.md`; `conversation/`, the one conversation (its log, attachments, and the directory the ghost's commands run in); and `topics/`, the ghost's topic documents |
-| `~/.config/ghost/config.json` | daemon config (port, ghost home, remote owner and apps, and the local model), and `ghost`, the address of a ghost on another machine, which `ghost use` writes — optional; a missing file is fine, a malformed one or an unknown key is an error |
+| `~/.config/ghost/config.json` | daemon config (port, ghost home, remote owner and apps, and `model`, your choice of a cloud model), and `ghost`, the address of a ghost on another machine, which `ghost use` writes — optional; a missing file is fine, a malformed one or an unknown key is an error |
 | `~/.config/ghost/hooks.json` | hook configuration, also edited with `ghost hooks` |
 | `~/.local/state/ghost/api-token` | the daemon bearer token |
 | `~/.local/state/ghost/push.json` | the devices that get alerts, with their keys |
-| `~/.cache/ghost/slot/` | what the model had read when it last stopped (up to some 5 GB), so the conversation is not read again; safe to delete |
 | XDG Pictures | browser screenshots, unless you name another destination |
 
 `GHOST_HOME` moves the ghost home, `GHOSTD_CONFIG` the config file, and
@@ -267,7 +264,7 @@ leaves the ghost home, the conversation, tokens, and your documents untouched.
 |---|---|
 | `cannot reach ghostd` / "ghostd is not answering" | `systemctl --user status ghostd.service`; `journalctl --user -u ghostd -e` |
 | `unauthorized` (exit 4) | `ghostd api-token` as the owner; the bar and CLI read `~/.local/state/ghost/api-token` |
-| A turn fails at once | Is `local.model` set in `~/.config/ghost/config.json`, and does `llama-server` start? `journalctl --user -u ghostd -e` has its error |
+| A turn fails at once | `ghost model` says what answers, or that nothing does; `journalctl --user -u ghostd -e` has the error |
 
 After an upgrade, restart the daemon to load the new build:
 

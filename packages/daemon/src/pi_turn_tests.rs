@@ -15,7 +15,7 @@ pub(crate) fn pi() -> Option<String> {
 
 fn answerer(server: &FakeServer, home: &Home, pi: &str) -> PiAnswerer {
     let mut answerer = PiAnswerer::new(pi, home.scratch.0.join("pi"), home.input("").env);
-    answerer.model = Some(server.model.clone());
+    answerer.engine = Some(server.engine());
     answerer
 }
 
@@ -52,13 +52,12 @@ fn pi_is_sent_the_ghosts_prompt_its_own_shell_and_file_tools_and_the_ghosts_ques
         let asked = declared.iter().find(|tool| tool["name"] == "ask").unwrap();
         assert_eq!((&asked["parameters"], &asked["description"]), (&ask["parameters"], &ask["description"]));
         assert_eq!(request["model"], "gemma-test");
-        assert_eq!(request["reasoning_effort"], "low");
         // No length is set for the answer: the model's server ends it where its context ends.
         assert!(request.get("max_completion_tokens").is_none() && request.get("max_tokens").is_none());
     }
     assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 2);
     // Each request presents the key the model's server was started with.
-    assert!(server.authorizations.lock().unwrap().iter().all(|presented| presented.as_deref() == Some("Bearer k")));
+    assert!(server.authorizations.lock().unwrap().iter().all(|presented| presented.as_deref() == Some("Bearer engine-key")));
 
     // What the command printed reaches the model and the owner as pi's shell gives it; the shell sees nothing of pi's wiring.
     let printed = "hi\n</output>\n\nCommand exited with code 3";
@@ -333,13 +332,11 @@ fn with_no_model_here_nothing_answers_until_the_owner_chooses_a_cloud_model_and_
 }
 
 #[test]
-fn a_model_omarchys_engine_has_set_up_answers_before_ghostds_own_and_is_held_for_the_pass() {
+fn a_model_omarchys_engine_has_set_up_is_started_and_held_for_the_pass() {
     use crate::omarchy_engine::tests::{Scratch as EngineHome, model};
     let home = Home::new();
-    let server = FakeServer::start(vec![]);
     let engine_home = EngineHome::new(Some(json!({ "models": { "inkling": model("inkling", "inactive", 11436) }, "last": "inkling" })));
     let mut answerer = PiAnswerer::new(&stand_in_pi(&home), home.scratch.0.join("pi"), home.input("").env);
-    answerer.model = Some(server.model.clone());
     answerer.engine = Some(engine_home.engine(0));
     assert_eq!(answerer.answering(), Some(Answering { cloud: false, name: Some("INKLING".into()), context: Some(65536) }));
     let (result, events) = turn(&answerer, &home.input("hi"));
@@ -351,13 +348,12 @@ fn a_model_omarchys_engine_has_set_up_answers_before_ghostds_own_and_is_held_for
         assert!(wiring.lines().any(|line| line == expected), "{expected} in {wiring}");
     }
     assert!(argv.contains("--provider\nghost\n--model\ninkling\n--agent-dir\n") && !argv.contains("--thinking"), "{argv}");
-    // Started, held while pi ran, and let go; ghostd's own server was never asked.
+    // Started, held while pi ran, and let go.
     assert_eq!(engine_home.calls(), "start inkling\nhold inkling\nreleased\n");
-    assert!(server.requests().is_empty());
 
-    // With nothing set up in the engine, ghostd's own model is what answers.
+    // With nothing set up in the engine, nothing on this machine answers.
     answerer.engine = Some(EngineHome::new(None).engine(0));
-    assert_eq!(answerer.answering(), Some(Answering { cloud: false, name: Some("gemma-test".into()), context: Some(1024) }));
+    assert_eq!(answerer.answering(), None);
 }
 
 #[test]
