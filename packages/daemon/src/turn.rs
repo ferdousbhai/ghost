@@ -48,17 +48,17 @@ pub enum PassEvent {
 /// A handoff as it is asked for: by the ghost's `handoff` tool, or by ghostd as the context fills (`automatic`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HandoffRequest {
-    /// What the ghost wants the handoff's writer to know or attend to.
-    pub prompt: Option<String>,
-    /// Whether the topic documents are brought up to date first.
-    pub notes: bool,
-    /// Whether the note replaces the conversation before it in later turns.
-    pub replace: bool,
+    /// What the ghost wants the handoff's writer to attend to: `/compact [instructions]`, in pi's word for it.
+    pub instructions: Option<String>,
+    /// Whether the notes are brought up to date first.
+    pub update_notes: bool,
+    /// Whether the note replaces the conversation before it in later turns: compaction, in pi's word for it.
+    pub compact: bool,
 }
 
 impl HandoffRequest {
     pub fn automatic() -> Self {
-        Self { prompt: None, notes: true, replace: true }
+        Self { instructions: None, update_notes: true, compact: true }
     }
 }
 
@@ -75,8 +75,19 @@ pub struct PassInput {
     pub abort: Abort,
     /// Puts a question to the owner in this conversation (the `question` tool).
     pub ask: Ask,
-    /// Whether the pass has the `handoff` tool: a handoff's own pass has none.
-    pub handoff: bool,
+    /// The tools the pass has.
+    pub tools: PassTools,
+}
+
+/// The tools a pass has: a handoff's own has no shell, no question and no handoff.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PassTools {
+    /// A turn's: the shell, the question and the handoff.
+    Turn,
+    /// A handoff's that keeps the notes: `read`, `edit` and `write`, on the files of this directory alone.
+    Notes(PathBuf),
+    /// A handoff's that writes its note and touches nothing.
+    None,
 }
 
 /// The question and the answers offered; an error is said to the model.
@@ -151,13 +162,13 @@ pub(crate) fn local_tools() -> Value {
         "type": "function",
         "function": {
             "name": "handoff",
-            "description": "Have this conversation handed off once the turn ends: in the background a copy of you brings your topic documents up to date from it, then writes the note that replaces it. Call it when your context is nearly full or a piece of work is done.",
+            "description": "Have this conversation handed off once the turn ends: in the background a copy of you brings your notes up to date from it, then writes the handoff note that replaces it. Call it when your context is nearly full or a piece of work is done.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string", "description": "Anything to tell the copy that writes it" },
-                    "notes": { "type": "boolean", "description": "false leaves the topic documents as they are" },
-                    "replace": { "type": "boolean", "description": "false keeps the conversation, with the note beside it" },
+                    "instructions": { "type": "string", "description": "What the handoff should attend to" },
+                    "updateNotes": { "type": "boolean", "description": "Bring the notes up to date first (default true)" },
+                    "compact": { "type": "boolean", "description": "Replace this conversation with the handoff note (default true); false keeps both" },
                 },
             },
         },
@@ -202,30 +213,30 @@ fn tool_message(id: &str, name: &str, args: &Value, output: Option<&str>) -> Val
 }
 
 /// What a handoff's writer is asked, in the background: to bring the ghost's
-/// topic documents (`topics.rs`) up to date with its shell, unless the
-/// request leaves them, then to write the note that, with them, replaces the
-/// conversation, or is kept beside it. It is sent as the conversation's next message, so the
-/// server has already read everything before it. `index` is the documents
-/// there are, so none is written twice.
-pub fn handoff_prompt(topics_dir: &Path, index: Option<&str>, request: &HandoffRequest) -> String {
-    let mut asked = if request.replace {
-        "This conversation is being handed off: your topic documents and the note you write now replace it.".to_string()
+/// notes (`notes.rs`) up to date, unless the request leaves them, then to
+/// write the handoff note that, with them, replaces the conversation, or is
+/// kept beside it. It is sent as the conversation's next message, so a model
+/// that keeps what it has read has already read everything before it.
+/// `listing` is the notes there are, which the writer has no way to list.
+pub fn handoff_prompt(notes_dir: &Path, listing: Option<&str>, request: &HandoffRequest) -> String {
+    let mut asked = if request.compact {
+        "This conversation is being handed off: your notes and the handoff note you write now replace it.".to_string()
     } else {
         "Write a handoff note for this conversation, which stays as it is.".to_string()
     };
-    if request.notes {
-        let have = index.map_or_else(String::new, |index| format!("; those you have:\n{index}\n"));
+    if request.update_notes {
+        let have = listing.map_or_else(String::new, |listing| format!("; those there are:\n{listing}\n"));
         let then = if have.is_empty() { ". Then reply" } else { "Then reply" };
         asked.push_str(&format!(
-            " First, with bash, bring the topic documents in {} up to date. They are your memory once this conversation is gone, so miss nothing that matters: one Markdown file for each topic this conversation dealt with, named for the topic, its first line a one-line summary, then what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Update a topic's file rather than write a second for it, and delete what no longer holds{have}{then}",
-            crate::persona::quoted_path(topics_dir)
+            " First bring your notes up to date, with read, edit and write, which work on the files of {} alone. They are your memory once this conversation is gone, and the owner reads them too, so miss nothing that matters: what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Read a note before changing it, update the one that covers a subject rather than write a second, and write a file empty to delete it when it no longer holds{have}{then}",
+            crate::persona::quoted_path(notes_dir)
         ));
     } else {
-        asked.push_str(" Leave the topic documents as they are. Reply");
+        asked.push_str(" Leave your notes as they are. Reply");
     }
-    asked.push_str(" with only a short note of where things stand now: what you were in the middle of, and what the owner is waiting for.");
-    if let Some(prompt) = request.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty()) {
-        asked.push_str(&format!("\n\nYou asked this of the handoff when you called for it: {prompt}"));
+    asked.push_str(" with only a short handoff note of where things stand now: what you were in the middle of, and what the owner is waiting for.");
+    if let Some(instructions) = request.instructions.as_deref().map(str::trim).filter(|instructions| !instructions.is_empty()) {
+        asked.push_str(&format!("\n\nYou asked this of the handoff when you called for it: {instructions}"));
     }
     asked
 }
@@ -254,23 +265,18 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
     let note = entries.iter().enumerate().rev().find_map(|(index, entry)| match entry {
         LogEntry::Assistant { content, .. } => content.iter().find_map(|part| match part {
             // One that covers nothing was kept beside the conversation, and replaces none of it.
-            AssistantPart::Handoff { text, covers, topics } if *covers > 0 => Some(((*covers).min(index), text.as_str(), topics.as_deref())),
+            AssistantPart::Handoff { text, covers, notes } if *covers > 0 => Some(((*covers).min(index), text.as_str(), notes.as_deref())),
             _ => None,
         }),
         _ => None,
     });
     let entries = match note {
-        Some((covers, text, topics)) => {
-            let topics = topics.map_or_else(String::new, |topics| format!("\n\n{topics}"));
-            messages.push(json!({ "role": "user", "content": format!("{HANDOFF_OPENING}{text}{topics}") }));
+        Some((covers, text, notes)) => {
+            let notes = notes.map_or_else(String::new, |notes| format!("\n\n{notes}"));
+            messages.push(json!({ "role": "user", "content": format!("{HANDOFF_OPENING}{text}{notes}") }));
             &entries[covers..]
         }
-        None => {
-            if let Some(LogEntry::Conversation { topics: Some(topics), .. }) = entries.first() {
-                messages.push(json!({ "role": "user", "content": topics }));
-            }
-            entries
-        }
+        None => entries,
     };
     let say = |messages: &mut Vec<Value>, role: &str, text: String| {
         // Two messages in a row from one side are one message: some chat templates refuse anything else.
@@ -296,7 +302,7 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
             LogEntry::Command { command, output, excluded: false, .. } => {
                 say(&mut messages, "user", format!("I ran this myself:\n$ {command}\n{output}"))
             }
-            // A handoff's own pass is not handed on: the note stands for it, and its commands only kept the topic documents.
+            // A handoff's own pass is not handed on: the note stands for it, and what it did only kept the notes.
             LogEntry::Assistant { content, .. } if content.iter().any(|part| matches!(part, AssistantPart::Handoff { .. })) => {}
             LogEntry::Assistant { content, .. } => {
                 // One pass may hold several rounds: text, then the calls it made, then text again.

@@ -50,9 +50,9 @@ impl Scratch {
         self.ghost().conversation_dir()
     }
 
-    /// Where the ghost keeps its topic documents.
-    fn topics_dir(&self) -> PathBuf {
-        self.ghost().topics_dir()
+    /// Where the ghost's notes are: the `Notes` folder of the owner's documents.
+    fn notes_dir(&self) -> PathBuf {
+        self.owner_home().join("Documents").join("Notes")
     }
 
     fn env(&self) -> Env {
@@ -148,9 +148,9 @@ fn assert_has(events: &[Value], expected: Value) {
     assert!(events.iter().any(|event| carries(event, &expected)), "no event carries {expected} in {events:?}");
 }
 
-/// What a handoff asks while the ghost has no topic documents yet.
+/// What a handoff asks while the ghost has no notes yet.
 fn handoff_prompt(home: &Scratch) -> String {
-    crate::turn::handoff_prompt(&home.topics_dir(), None, &HandoffRequest::automatic())
+    crate::turn::handoff_prompt(&home.notes_dir(), None, &HandoffRequest::automatic())
 }
 
 fn messages(host: &ConversationHost) -> Vec<Value> {
@@ -880,7 +880,7 @@ fn a_conversation_near_the_models_context_is_handed_off_in_the_background_and_a_
     assert_eq!(fake.calls().len(), 2);
     gate.release();
     running.join().unwrap();
-    assert_has(&events.all(), json!({ "type": "thinking", "delta": "Handing off: updating the topic documents and writing a note…\n" }));
+    assert_has(&events.all(), json!({ "type": "thinking", "delta": "Handing off: updating the notes and writing a handoff note…\n" }));
     // It then runs from the note, with the owner's words.
     let calls = fake.calls();
     assert_eq!(calls.len(), 3);
@@ -939,21 +939,21 @@ fn a_conversation_that_outgrew_the_context_mid_turn_is_handed_off_from_what_stil
     assert!(calls[3].prompt.ends_with("a note of what fits\n\nthird"), "{}", &calls[3].prompt[..80]);
 }
 
-// A handoff keeps the ghost's topic documents: it runs commands as a turn
-// does, and only what it says after the last of them is the note.
+// A handoff keeps the ghost's notes: it works as a turn does, and only what
+// it says after the last of its calls is the handoff note.
 #[test]
-fn a_handoff_brings_the_topic_documents_up_to_date_and_the_next_turn_is_handed_its_note_and_their_index() {
+fn a_handoff_brings_the_notes_up_to_date_and_the_next_turn_is_handed_its_note_and_what_it_wrote() {
     let home = Scratch::new();
     let long = "x".repeat(80_000);
     let gate = Gate::default();
-    let write = "printf 'The Heron leaves the north pier at nine.\\n' > ../topics/boat-trip.md";
+    let written = json!({ "path": "Travel/boat-trip.md", "content": "The Heron leaves the north pier at nine.\n" });
     let handing_off = FakeTurn {
         gate: Some(gate.clone()),
         events: vec![
-            PassEvent::Thinking { block: "r1".into(), delta: "One topic: the boat.".into() },
+            PassEvent::Thinking { block: "r1".into(), delta: "One subject: the boat.".into() },
             said("r1", "Writing it down."),
-            PassEvent::ToolStart { id: "c1".into(), name: "bash".into(), args: json!({ "command": write }) },
-            PassEvent::ToolEnd { id: "c1".into(), is_error: false, output: "(no output)".into() },
+            PassEvent::ToolStart { id: "c1".into(), name: "write".into(), args: written.clone() },
+            PassEvent::ToolEnd { id: "c1".into(), is_error: false, output: "Wrote 41 bytes.".into() },
             said("r2", "Waiting on the owner to pick a pier."),
         ],
         ..Default::default()
@@ -962,38 +962,38 @@ fn a_handoff_brings_the_topic_documents_up_to_date_and_the_next_turn_is_handed_i
     let host = home.host(&fake);
     turn(&host, "when does the boat leave?");
     fake.wait_for_calls(2);
-    // The directory is there for the ghost's first document, and the pass's commands run where a turn's do.
-    assert!(home.topics_dir().is_dir());
+    // The folder is there for the ghost's first note.
+    assert!(home.notes_dir().is_dir());
     assert_eq!(fake.calls()[1].prompt, handoff_prompt(&home));
-    assert_eq!(fake.calls()[1].cwd, home.conversation_dir());
-    // What the scripted command stands for.
-    std::fs::write(home.topics_dir().join("boat-trip.md"), "The Heron leaves the north pier at nine.\n").unwrap();
+    // What the scripted call stands for.
+    let note = home.notes_dir().join("Travel/boat-trip.md");
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    std::fs::write(&note, "The Heron leaves the north pier at nine.\n").unwrap();
     gate.release();
 
     turn(&host, "which pier?");
-    let index = format!(
-        "Your topic documents are in \"{}\"; `cat` one when the conversation returns to its topic:\n- boat-trip.md: The Heron leaves the north pier at nine.",
-        home.topics_dir().display()
-    );
-    let opening = format!("The conversation before this was handed off. Its note:\n\nWaiting on the owner to pick a pier.\n\n{index}");
-    // The next turn is handed the note and the index, and none of the handoff's own commands.
+    let wrote = format!("Your notes are in \"{}\". This handoff wrote:\n- Travel/boat-trip.md", home.notes_dir().display());
+    let opening = format!("The conversation before this was handed off. Its note:\n\nWaiting on the owner to pick a pier.\n\n{wrote}");
+    // The next turn is handed the note and which notes the handoff wrote, and none of the handoff's own calls.
     let calls = fake.calls();
     assert_eq!((calls[2].prompt.as_str(), &calls[2].history), (format!("{opening}\n\nwhich pier?").as_str(), &Vec::new()));
-    // The log keeps what the handoff did, in order, and its note says what it covers and what was told of the documents.
-    let handoff = &messages(&host)[2]["content"];
+    // The log keeps what the handoff did, in order, the note it changed shown as any change is.
+    let handoff = messages(&host)[2]["content"].clone();
+    let shown = format!("[Notes/Travel/boat-trip.md](file://{}) new, +1\n```diff\n+The Heron leaves the north pier at nine.\n```", note.display());
     assert_eq!(
         handoff,
-        &json!([
-            { "type": "thinking", "text": "One topic: the boat." },
+        json!([
+            { "type": "thinking", "text": "One subject: the boat." },
             { "type": "text", "text": "Writing it down." },
-            { "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": write }, "output": "(no output)" },
-            { "type": "handoff", "text": "Waiting on the owner to pick a pier.", "covers": 3, "topics": index },
+            { "type": "toolCall", "id": "c1", "name": "write", "arguments": written, "output": "Wrote 41 bytes." },
+            { "type": "text", "text": shown, "change": { "path": note, "added": 1, "removed": 0 } },
+            { "type": "handoff", "text": "Waiting on the owner to pick a pier.", "covers": 3, "notes": wrote },
         ])
     );
 
-    // Nothing a turn is handed changes between turns: the owner's edit and a new document wait for the next handoff.
-    std::fs::write(home.topics_dir().join("boat-trip.md"), "Cancelled.\n").unwrap();
-    std::fs::write(home.topics_dir().join("taxes.md"), "Filed.\n").unwrap();
+    // Nothing a turn is handed changes between turns: the owner's edit and a new note change no word of it.
+    std::fs::write(&note, "Cancelled.\n").unwrap();
+    std::fs::write(home.notes_dir().join("taxes.md"), "Filed.\n").unwrap();
     turn(&host, "and when?");
     assert_eq!(fake.calls()[3].history[0], json!({ "role": "user", "content": format!("{opening}\n\nwhich pier?") }));
 }
@@ -1038,44 +1038,25 @@ fn a_stop_stops_a_handoff_and_the_conversation_carries_on_whole() {
     assert_eq!(host.stop_turn().unwrap_err().code, "conversation_not_streaming");
 }
 
-// Starting over clears the conversation, not what the ghost knows: a new
-// conversation is told of the topic documents there are, once, as it starts.
+// Starting over clears the conversation, not what the ghost knows: its notes stay where they are, and a new
+// conversation is told nothing of them, since the ghost finds a note when it needs one.
 #[test]
-fn a_new_conversation_is_told_of_the_topic_documents_there_are_as_it_starts() {
+fn starting_over_leaves_the_notes_and_a_new_conversation_is_handed_only_the_owners_words() {
     let home = Scratch::new();
-    std::fs::create_dir_all(home.topics_dir()).unwrap();
-    std::fs::write(home.topics_dir().join("boat-trip.md"), "# The Heron, north pier at nine\n\nBooked on 2026-11-20.\n").unwrap();
-    let fake = Fake::new(replies(&["Hello.", "Yes.", "Hello again."]));
+    std::fs::create_dir_all(home.notes_dir()).unwrap();
+    std::fs::write(home.notes_dir().join("boat-trip.md"), "# The Heron, north pier at nine\n").unwrap();
+    let fake = Fake::new(replies(&["Hello.", "Hello again."]));
     let host = home.host(&fake);
     turn(&host, "hello");
-    let told = |index: &str| {
-        format!("Your topic documents are in \"{}\"; `cat` one when the conversation returns to its topic:\n{index}", home.topics_dir().display())
-    };
-    let first = format!("{}\n\nhello", told("- boat-trip.md: The Heron, north pier at nine"));
-    assert_eq!((fake.calls()[0].prompt.as_str(), &fake.calls()[0].history), (first.as_str(), &Vec::new()));
-    // The log's first line keeps what it was told, so a document written since changes nothing the server has read.
-    let header = &read_log(&home.conversation_dir()).unwrap().unwrap()[0];
-    assert!(
-        matches!(header, LogEntry::Conversation { topics: Some(topics), .. } if *topics == told("- boat-trip.md: The Heron, north pier at nine"))
-    );
-    std::fs::write(home.topics_dir().join("taxes.md"), "Filed on 2026-11-26.\n").unwrap();
-    turn(&host, "still there?");
-    assert_eq!(fake.calls()[1].history[0], json!({ "role": "user", "content": first }));
-    // The owner sees nothing of it: their message is their own words.
-    assert_eq!(messages(&host)[0]["content"][0]["text"], "hello");
-
+    assert_eq!((fake.calls()[0].prompt.as_str(), &fake.calls()[0].history), ("hello", &Vec::new()));
     if crate::env::which("gio", &home.env()).is_none() {
         eprintln!("skipped: gio is not installed");
         return;
     }
-    // Starting over leaves the documents where they are, and the new conversation is told of them as they now stand.
     host.delete_conversation().unwrap();
     turn(&host, "hello");
-    assert_eq!(
-        fake.calls()[2].prompt,
-        format!("{}\n\nhello", told("- boat-trip.md: The Heron, north pier at nine\n- taxes.md: Filed on 2026-11-26."))
-    );
-    assert!(fake.calls()[2].history.is_empty());
+    assert_eq!((fake.calls()[1].prompt.as_str(), fake.calls()[1].history.len()), ("hello", 0));
+    assert!(home.notes_dir().join("boat-trip.md").is_file());
 }
 
 // The model's `question` tool reaches the same open question a pass is handed the way to set.
@@ -1138,7 +1119,7 @@ fn a_handoff_the_ghost_asks_for_is_written_when_the_turn_ends_as_it_was_asked() 
         events: vec![PassEvent::Text { block: "a".into(), delta: "Done.".into() }, PassEvent::Handoff(request)],
         ..FakeTurn::default()
     };
-    let said_only = HandoffRequest { prompt: Some("Mind the taxi.".into()), notes: false, replace: false };
+    let said_only = HandoffRequest { instructions: Some("Mind the taxi.".into()), update_notes: false, compact: false };
     let fake = Fake::new(
         [
             vec![asking(said_only.clone())],
@@ -1154,10 +1135,8 @@ fn a_handoff_the_ghost_asks_for_is_written_when_the_turn_ends_as_it_was_asked() 
     // The conversation is nowhere near its context: the handoff was written because the ghost asked.
     let calls = fake.calls();
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].prompt, crate::turn::handoff_prompt(&home.topics_dir(), None, &said_only));
-    assert!(
-        calls[1].prompt.contains("Leave the topic documents as they are.") && calls[1].prompt.ends_with("when you called for it: Mind the taxi.")
-    );
+    assert_eq!(calls[1].prompt, crate::turn::handoff_prompt(&home.notes_dir(), None, &said_only));
+    assert!(calls[1].prompt.contains("Leave your notes as they are.") && calls[1].prompt.ends_with("when you called for it: Mind the taxi."));
     // A note that replaces nothing is kept beside the conversation: the next turn is handed all of it.
     turn(&host, "and the taxi");
     assert_eq!(fake.calls()[2].history.len(), 2);

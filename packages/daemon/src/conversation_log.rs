@@ -38,14 +38,14 @@ pub enum AssistantPart {
     /// The note the ghost wrote when the conversation neared the model's
     /// context: later turns are handed it in place of the log's first
     /// `covers` entries. It is written in the background, so entries may have
-    /// been added after those and before the note itself. `topics` is what
-    /// those turns are told of the topic documents, as they stood when the
-    /// note was written; None when there were none. The entry's other parts
-    /// are what the ghost did to bring those documents up to date.
+    /// been added after those and before the note itself. `notes` is what
+    /// those turns are told of the notes the handoff wrote; None when it wrote
+    /// none. The entry's other parts are what the ghost did to bring its notes
+    /// up to date.
     Handoff {
         text: String,
         covers: usize,
-        topics: Option<String>,
+        notes: Option<String>,
     },
     /// A document the ghost changed with a command (`changes.rs`): `text` is how the reply shows it, in
     /// Markdown, and to a client it is text like any other. It is never handed back to the model, which knows
@@ -63,7 +63,7 @@ impl AssistantPart {
         Self::Text { text: text.into() }
     }
 
-    /// As the log and the API carry it: `type`, then `text` (a handoff's with `covers`, and `topics` when it has them), or `id`, `name`, `arguments`, `failed` only when true, and `output` once the call has ended.
+    /// As the log and the API carry it: `type`, then `text` (a handoff's with `covers`, and `notes` when it wrote any), or `id`, `name`, `arguments`, `failed` only when true, and `output` once the call has ended.
     pub fn to_json(&self) -> Value {
         match self {
             Self::Text { text } => json!({ "type": "text", "text": text }),
@@ -71,10 +71,10 @@ impl AssistantPart {
             Self::Change { text, path, added, removed } => {
                 json!({ "type": "text", "text": text, "change": { "path": path, "added": added, "removed": removed } })
             }
-            Self::Handoff { text, covers, topics } => {
+            Self::Handoff { text, covers, notes } => {
                 let mut part = json!({ "type": "handoff", "text": text, "covers": covers });
-                if let Some(topics) = topics {
-                    part["topics"] = json!(topics);
+                if let Some(notes) = notes {
+                    part["notes"] = json!(notes);
                 }
                 part
             }
@@ -106,7 +106,7 @@ impl AssistantPart {
             },
             Some("thinking") => text("text").map(|text| Self::Thinking { text }),
             Some("handoff") => match (text("text"), value.get("covers").and_then(Value::as_u64)) {
-                (Some(note), Some(covers)) => Some(Self::Handoff { text: note, covers: covers as usize, topics: text("topics") }),
+                (Some(note), Some(covers)) => Some(Self::Handoff { text: note, covers: covers as usize, notes: text("notes") }),
                 _ => None,
             },
             Some("toolCall") => match (text("id"), text("name"), value.get("arguments")) {
@@ -143,11 +143,8 @@ impl Origin {
 /// One line of the log. `at` and `created_at` are ISO times as `crate::clock` writes them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LogEntry {
-    /// `topics` is what the conversation is told of the topic documents, as
-    /// they stood when it started; None when there were none.
     Conversation {
         created_at: String,
-        topics: Option<String>,
     },
     /// `origin` is None for an owner message.
     User {
@@ -187,13 +184,7 @@ impl LogEntry {
     /// The line's JSON, its keys in the order the log's tests pin.
     pub fn to_json(&self) -> Value {
         match self {
-            Self::Conversation { created_at, topics } => {
-                let mut entry = json!({ "type": "conversation", "createdAt": created_at });
-                if let Some(topics) = topics {
-                    entry["topics"] = json!(topics);
-                }
-                entry
-            }
+            Self::Conversation { created_at } => json!({ "type": "conversation", "createdAt": created_at }),
             Self::User { at, text, origin } => {
                 let mut entry = json!({ "type": "user", "at": at, "text": text });
                 if let Some(origin) = origin {
@@ -222,9 +213,7 @@ impl LogEntry {
         let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
         let at = || text("at");
         Some(match entry.get("type")?.as_str()? {
-            "conversation" => {
-                Self::Conversation { created_at: text("createdAt"), topics: entry.get("topics").and_then(Value::as_str).map(str::to_string) }
-            }
+            "conversation" => Self::Conversation { created_at: text("createdAt") },
             "user" => {
                 let origin = match entry.get("origin") {
                     None => None,
@@ -303,9 +292,9 @@ pub fn read_log(conversation_dir: &Path) -> io::Result<Option<Vec<LogEntry>>> {
     Ok(Some(bytes.split(|byte| *byte == b'\n').filter_map(parse_entry).collect()))
 }
 
-/// The first line of a new log; `topics` is what the conversation is told of the topic documents (`topics::opening`).
-pub fn new_conversation_entry(now_ms: i64, topics: Option<String>) -> LogEntry {
-    LogEntry::Conversation { created_at: crate::clock::iso(now_ms), topics }
+/// The first line of a new log.
+pub fn new_conversation_entry(now_ms: i64) -> LogEntry {
+    LogEntry::Conversation { created_at: crate::clock::iso(now_ms) }
 }
 
 /// What `GET /api/conversation` says of the log.

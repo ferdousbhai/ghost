@@ -138,12 +138,12 @@ pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
 
 /// `ghost status`: that the daemon answers and accepts the token, what it
 /// runs, whether the code on disk has changed under it, where the ghost's
-/// topic documents are and how many, and what the conversation is doing.
+/// notes are, and what the conversation is doing.
 /// Of a ghost on another machine it leads with the address, and every line
 /// about that machine says so.
 pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
     let about = ctx.request("GET", "/api/ghost", None)?;
-    let (ghost, topics, model) = (about.get("name").cloned(), about.get("topics").cloned(), about.get("model").cloned());
+    let (ghost, notes, model) = (about.get("name").cloned(), about.get("notes").cloned(), about.get("model").cloned());
     let remote = ctx.request("GET", "/api/remote", None)?;
     let daemon = ctx.request("GET", "/api/status", None)?;
     let conversation = ctx.request("GET", "/api/conversation", None)?;
@@ -159,7 +159,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ("tokenFile", token_file.as_ref().map(|file| json!(file))),
         ("ghost", ghost.clone()),
         ("model", model.clone()),
-        ("topics", topics.clone()),
+        ("notes", notes.clone()),
         ("version", Some(json!(version))),
         ("daemonVersion", daemon.get("version").cloned()),
         ("source", daemon.get("source").cloned()),
@@ -176,7 +176,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
     ctx.emit(&Value::Object(result), || {
         // What the daemon left out or sent as null is a dash.
         let text = |value: &Value| value.as_str().unwrap_or("—").to_string();
-        let topics = topics.as_ref().and_then(|topics| Some(format!("{} in {}", topics["count"].as_u64()?, topics["path"].as_str()?)));
+        let notes = notes.as_ref().and_then(|notes| notes["path"].as_str()).map(str::to_string);
         // Where a line is about the ghost's machine and that is not this one, it says which.
         let there = machine.as_ref().map_or_else(String::new, |machine| format!(" (on {machine})"));
         let mut lines = match &token_file {
@@ -187,8 +187,8 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
             format!("ghost          {}", ghost.as_ref().map_or_else(|| "—".to_string(), text)),
             // What answers its turns, and whether they leave the machine for it.
             format!("model          {}", model.as_ref().map_or_else(|| "—".to_string(), |model| answers(model, machine.as_deref()))),
-            // The ghost's topic documents: plain files, the owner's to read, edit and delete.
-            format!("topics         {}{there}", topics.unwrap_or_else(|| "—".to_string())),
+            // The ghost's notes: plain files, the owner's to read, edit and delete.
+            format!("notes          {}{there}", notes.unwrap_or_else(|| "—".to_string())),
             format!("version        {version}{}", if machine.is_some() { " (this machine)" } else { "" }),
             format!("daemon version {}{there}", text(&daemon["version"])),
             format!("daemon commit  {}{there}", daemon["source"]["commit"].as_str().unwrap_or("unknown")),

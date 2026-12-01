@@ -1,7 +1,8 @@
 // What makes pi answer as the ghost (`pi_turn.rs`): the ghost's prompt and
 // none of pi's, the ghost's two tools and none of pi's, and no compaction.
-import { createBashTool } from "@earendil-works/pi-coding-agent";
-import { readFileSync, writeFileSync } from "node:fs";
+import { createBashTool, createEditTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
 
 export default function (pi: any) {
   // Read once and then gone: what the ghost runs in its shell inherits pi's environment.
@@ -18,6 +19,7 @@ export default function (pi: any) {
   const probe = take("GHOST_PI_PROBE");
   const resume = take("GHOST_PI_RESUME");
   const handoff = take("GHOST_PI_HANDOFF");
+  const notes = take("GHOST_PI_NOTES");
   const prompt = readFileSync(take("GHOST_PI_PROMPT")!, "utf8");
   const tools = JSON.parse(readFileSync(take("GHOST_PI_TOOLS")!, "utf8"));
 
@@ -90,8 +92,47 @@ export default function (pi: any) {
   // A conversation that outgrows the model is ghostd's to hand off.
   pi.on("session_before_compact", () => ({ cancel: true }));
 
-  const declared = (name: string) => tools.find((tool: any) => tool.function.name === name).function;
   const text = (text: string) => [{ type: "text", text }];
+
+  // A handoff's own pass keeps the ghost's notes and does nothing else: pi's read, edit and write, on the files of
+  // the notes' directory alone, declared with no description (their names and parameters say what they are, and
+  // every declared word is sent with every request). It has no shell, no question and no handoff.
+  if (notes) {
+    const inside = (path: unknown) => {
+      if (typeof path !== "string" || !path.trim()) throw new Error("The path names no file.");
+      const whole = resolve(notes, path);
+      const under = relative(notes, whole);
+      if (!under || under.startsWith("..") || isAbsolute(under)) throw new Error(`Only the files of ${notes} can be read or written here.`);
+      return whole;
+    };
+    // A schema as pi declares it, without the words that describe it.
+    const bare = (schema: any): any =>
+      Array.isArray(schema)
+        ? schema.map(bare)
+        : schema && typeof schema === "object"
+          ? Object.fromEntries(Object.entries(schema).filter(([key, value]) => key !== "description" || typeof value !== "string").map(([key, value]) => [key, bare(value)]))
+          : schema;
+    for (const tool of [createReadTool(notes), createEditTool(notes), createWriteTool(notes)] as any[]) {
+      pi.registerTool({
+        name: tool.name,
+        label: tool.name,
+        description: "",
+        parameters: bare(tool.parameters),
+        async execute(id: string, params: any, signal: any, onUpdate: any) {
+          const path = inside(params?.path);
+          // A document written empty is deleted: there is no shell to remove it with.
+          if (tool.name === "write" && typeof params.content === "string" && !params.content.trim()) {
+            if (existsSync(path)) rmSync(path);
+            return { content: text("Deleted."), details: undefined };
+          }
+          return tool.execute(id, { ...params, path }, signal, onUpdate);
+        },
+      });
+    }
+    return;
+  }
+
+  const declared = (name: string) => tools.find((tool: any) => tool.function.name === name).function;
 
   // pi's shell, declared as the ghost declares it. What a command printed is
   // someone else's words, so it goes inside <output> (`turn::printed`).

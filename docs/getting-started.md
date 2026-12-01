@@ -114,11 +114,11 @@ how it shows things, and what you told it to do always; `ghost instructions`
 prints it.
 
 The conversation is one, and outlasts the model's context: when it nears
-that, the ghost writes what it knows of each topic into a Markdown document
-in `~/.local/share/ghost/topics/` and carries on from a short note and the
-list of those documents, reading one when you return to its topic. They are
+that, a copy of the ghost brings the notes in your `Notes` folder up to date
+and the conversation carries on from a short handoff note. The notes are
+what the ghost knows: they are
 ordinary files, yours to read, correct or delete; `ghost status` says where
-they are and how many. `ghost new --yes` starts the conversation over and
+they are. `ghost new --yes` starts the conversation over and
 leaves them.
 
 The ghost's icon in Omarchy's bar shows whether it is at rest, working, or
@@ -236,7 +236,7 @@ codes.
 
 | Path | What |
 |---|---|
-| `~/.local/share/ghost/` | the ghost home: `instructions.md`; `conversation/`, the one conversation (its log, attachments, and the directory the ghost's commands run in); and `topics/`, the ghost's topic documents |
+| `~/.local/share/ghost/` | the ghost home: `instructions.md`; `conversation/`, the one conversation (its log, attachments, and the directory the ghost's commands run in) |
 | `~/.config/ghost/config.json` | daemon config (port, ghost home, remote owner and apps, and `model`, your choice of a cloud model), and `ghost`, the address of a ghost on another machine, which `ghost use` writes — optional; a missing file is fine, a malformed one or an unknown key is an error |
 | `~/.config/ghost/hooks.json` | hook configuration, also edited with `ghost hooks` |
 | `~/.local/state/ghost/api-token` | the daemon bearer token |

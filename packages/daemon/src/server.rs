@@ -395,12 +395,12 @@ impl Shared {
                 }))
             }
             Route::Ghost => {
-                // The topic documents are the owner's to read, edit and delete: where they are, and how many.
-                let topics = options.ghost.topics_dir();
+                // The ghost's notes are the owner's to read, edit and delete: where they are.
+                let notes = options.host.notes_path();
                 ok(json!({
                     "name": options.ghost.name(),
                     "model": answering(&options.host),
-                    "topics": { "path": topics.to_string_lossy(), "count": crate::topics::count(&topics) },
+                    "notes": { "path": notes.to_string_lossy() },
                 }))
             }
             Route::ModelPut => {

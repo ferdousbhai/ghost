@@ -96,13 +96,16 @@ Git history.
   6. Done (2026-12-01), not released: the ghost asks with pi's `question`
      tool, the owner's answer coming back as that call's result, and asks
      for a handoff itself with a `handoff` tool: the background pass that
-     keeps the topic documents and writes the note, with what the ghost
+     keeps the notes and writes the handoff note, with what the ghost
      wants minded, and optionally without touching the documents or without
      replacing the conversation. It is told when its context passes three
      quarters. `character.md` is `instructions.md`, with a new seed. A
      Markdown document a command changes is shown in the reply with its
      lines added and removed, its name a link that opens it; seen in the
      bar's scripted run only, the click and Enter never on a real desktop.
+     The ghost's state is the owner's `Notes` folder and nothing else:
+     the topic documents of 0.14.0 are gone, and a handoff's writer has
+     pi's `read`, `edit` and `write` on that folder alone, with no shell.
      The ghost has a widget in Omarchy's bar again (`packages/plugin`),
      fed by a state file ghostd writes; its icon was rendered with
      `omarchy agent look plugin`, its card never seen on screen. The question was tried on Claude Opus 5.5 through a scratch

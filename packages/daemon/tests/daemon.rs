@@ -165,7 +165,7 @@ fn starts_serves_the_ghost_and_stops_cleanly_on_sigterm() {
     let token = ghostd::token::read_api_token(Path::new(&scratch.path("state/api-token"))).unwrap().expect("a minted token");
     let (status, about) = get(port, "/api/ghost", Some(&token));
     // Nothing set up and no cloud model chosen: it says it has no model to answer on.
-    assert_eq!((status, &about["name"], &about["model"], &about["topics"]["count"]), (200, &json!("ghost"), &json!(false), &json!(0)));
+    assert_eq!((status, &about["name"], &about["model"], &about["notes"]["path"].is_string()), (200, &json!("ghost"), &json!(false), &true));
     let (status, refusal) = get(port, "/api/ghost", None);
     assert_eq!((status, refusal["error"]["code"].is_string()), (401, true));
     assert_eq!(get(port, "/api/ghost", Some(&"0".repeat(64))).0, 401);

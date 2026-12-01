@@ -118,7 +118,7 @@ mod tests {
 
     /// The exact rendered size of each when its ceiling was last set.
     const CEILINGS: [(&str, usize); 5] =
-        [("Instructions file", 349), ("Ghost", 1220), ("Owner context", 575), ("First meeting", 333), ("Tools", 630)];
+        [("Instructions file", 349), ("Ghost", 1220), ("Owner context", 575), ("First meeting", 333), ("Tools", 651)];
 
     /// The instructions-file section is internal to the prompt builder, so it is
     /// measured where it is shipped: in a prompt built with an unwritten

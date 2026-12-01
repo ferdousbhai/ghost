@@ -454,7 +454,7 @@ fn the_model_asks_for_a_handoff_and_the_pass_goes_on() {
     let Some(pi) = pi() else { return };
     let server = FakeServer::start(vec![
         Reply::Call("handoff", json!({})),
-        Reply::Call("handoff", json!({ "prompt": " Mind the taxi. ", "notes": false, "replace": false })),
+        Reply::Call("handoff", json!({ "instructions": " Mind the taxi. ", "updateNotes": false, "compact": false })),
         Reply::Text("Done."),
     ]);
     let home = Home::new();
@@ -462,22 +462,74 @@ fn the_model_asks_for_a_handoff_and_the_pass_goes_on() {
     assert_eq!((result, text(&events).as_str()), (Ok(()), "Done."));
     let requests = server.requests();
     assert_eq!(requests.len(), 3);
-    assert_eq!(
-        requests[0]["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["bash", "question", "handoff"]
-    );
+    let names = |request: &Value| {
+        request["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&requests[0]), ["bash", "question", "handoff"]);
+    // Its options are named as pi names them: `/compact [instructions]`, and compaction for what replaces a conversation.
+    let options = requests[0]["tools"][2]["function"]["parameters"]["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(options, ["instructions", "updateNotes", "compact"]);
     assert_eq!(requests[1]["messages"].as_array().unwrap().last().unwrap()["content"], "A handoff will be written when this turn ends.");
-    // Each asking reaches ghostd as it was made: with nothing said, the documents are kept and the note replaces.
+    // Each asking reaches ghostd as it was made: with nothing said, the notes are kept and the note replaces.
     let asked: Vec<&HandoffRequest> =
         events.iter().filter_map(|event| if let PassEvent::Handoff(request) = event { Some(request) } else { None }).collect();
-    assert_eq!(asked, [&HandoffRequest::automatic(), &HandoffRequest { prompt: Some("Mind the taxi.".into()), notes: false, replace: false }]);
+    assert_eq!(
+        asked,
+        [&HandoffRequest::automatic(), &HandoffRequest { instructions: Some("Mind the taxi.".into()), update_notes: false, compact: false }]
+    );
+}
 
-    // A handoff's own pass has no such tool.
+#[test]
+fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alone() {
+    let Some(pi) = pi() else { return };
+    let home = Home::new();
+    let notes = home.scratch.0.join("notes");
+    std::fs::create_dir_all(notes.join("Travel")).unwrap();
+    std::fs::write(notes.join("old.md"), "No longer true.\n").unwrap();
+    std::fs::write(home.scratch.0.join("outside.md"), "Not a note.\n").unwrap();
+    let server = FakeServer::start(vec![
+        Reply::Call("write", json!({ "path": "Travel/boat.md", "content": "The Heron\n" })),
+        Reply::Call("edit", json!({ "path": notes.join("Travel/boat.md"), "edits": [{ "oldText": "Heron", "newText": "Heron, north pier" }] })),
+        Reply::Call("read", json!({ "path": "Travel/boat.md" })),
+        // A document written empty is deleted; nothing outside the notes is read or written.
+        Reply::Call("write", json!({ "path": "old.md", "content": "" })),
+        Reply::Call("read", json!({ "path": "../outside.md" })),
+        Reply::Call("write", json!({ "path": "/tmp/ghost-escape.md", "content": "x" })),
+        Reply::Text("The boat is the Heron."),
+    ]);
+    let mut input = home.input("Write the handoff.");
+    input.tools = PassTools::Notes(notes.clone());
+    let (result, events) = turn(&answerer(&server, &home, &pi), &input);
+    assert_eq!((result, text(&events).as_str()), (Ok(()), "The boat is the Heron."));
+    let requests = server.requests();
+    let declared = requests[0]["tools"].as_array().unwrap();
+    assert_eq!(declared.iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>(), ["read", "edit", "write"]);
+    // No word describes them: their names and parameters say what they are.
+    assert!(
+        !declared
+            .iter()
+            .any(|tool| tool.to_string().contains("\"description\":\"") && !tool["function"]["description"].as_str().unwrap_or_default().is_empty())
+    );
+    assert!(declared.iter().all(|tool| !tool["function"]["parameters"].to_string().contains("\"description\"")), "{declared:?}");
+    assert_eq!(std::fs::read_to_string(notes.join("Travel/boat.md")).unwrap(), "The Heron, north pier\n");
+    assert!(!notes.join("old.md").exists());
+    assert_eq!(std::fs::read_to_string(home.scratch.0.join("outside.md")).unwrap(), "Not a note.\n");
+    assert!(!Path::new("/tmp/ghost-escape.md").exists());
+    let ends: Vec<(bool, String)> = events
+        .iter()
+        .filter_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.clone())) } else { None })
+        .collect();
+    assert_eq!(ends.iter().map(|(failed, _)| *failed).collect::<Vec<_>>(), [false, false, false, false, true, true]);
+    assert_eq!(ends[2].1, "The Heron, north pier\n");
+    assert_eq!(ends[3].1, "Deleted.");
+    assert!(ends[4].1.contains("Only the files of") && ends[5].1.contains("Only the files of"), "{ends:?}");
+
+    // A handoff that leaves the notes alone has no tool at all.
     let server = FakeServer::start(vec![Reply::Text("noted")]);
-    let mut background = home.input("Write the note.");
-    background.handoff = false;
-    assert_eq!(turn(&answerer(&server, &home, &pi), &background).0, Ok(()));
-    assert_eq!(server.requests()[0]["tools"].as_array().unwrap().len(), 2);
+    let mut bare = home.input("Write the note.");
+    bare.tools = PassTools::None;
+    assert_eq!(turn(&answerer(&server, &home, &pi), &bare).0, Ok(()));
+    assert!(server.requests()[0].get("tools").is_none());
 }
 
 #[test]

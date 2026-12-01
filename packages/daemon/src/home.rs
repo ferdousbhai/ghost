@@ -75,11 +75,6 @@ impl Home {
         self.dir.join("conversation")
     }
 
-    /// The ghost's topic documents (`topics.rs`), which outlive the conversation.
-    pub(crate) fn topics_dir(&self) -> PathBuf {
-        self.dir.join("topics")
-    }
-
     pub(crate) fn instructions_file(&self) -> PathBuf {
         self.dir.join(INSTRUCTIONS_FILENAME)
     }
@@ -157,7 +152,7 @@ mod tests {
         let fixture = Fixture::new();
         let home = Home::open(fixture.home.dir.clone()).unwrap();
         assert_eq!((home.dir(), home.name().as_str()), (fixture.root.join("casper").as_path(), "Casper"));
-        assert_eq!((home.conversation_dir(), home.topics_dir()), (home.dir.join("conversation"), home.dir.join("topics")));
+        assert_eq!(home.conversation_dir(), home.dir.join("conversation"));
         // Rewritten instructions rename it; one without a title is `ghost`.
         fixture.write("\n# Wraith \n\nYou are Wraith.\n");
         assert_eq!(home.name(), "Wraith");

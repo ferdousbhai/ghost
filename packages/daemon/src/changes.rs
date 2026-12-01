@@ -1,5 +1,5 @@
-//! What the ghost changed in the owner's Markdown documents and its own topic
-//! documents (CONTRACTS.md "Document changes"): after each command, every
+//! What the ghost changed in the owner's Markdown documents, its notes among
+//! them (CONTRACTS.md "Document changes"): after each command, every
 //! `.md` file under the watched directories that was written, created or
 //! deleted, with the lines added and removed. The ghost writes with its shell,
 //! so nothing says which files a command touched: the directories are looked

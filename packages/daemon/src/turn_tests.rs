@@ -143,7 +143,7 @@ impl Home {
                     Ok(())
                 })
             },
-            handoff: true,
+            tools: PassTools::Turn,
         }
     }
 }
@@ -171,7 +171,7 @@ fn ran(id: &str, command: &str, output: Option<&str>) -> AssistantPart {
 #[test]
 fn replays_each_side_and_each_call_with_its_output_in_the_shapes_they_were_sent_in() {
     let entries = [
-        LogEntry::Conversation { created_at: "2026-11-25T08:21:00.000Z".into(), topics: None },
+        LogEntry::Conversation { created_at: "2026-11-25T08:21:00.000Z".into() },
         said_by_owner("When does the boat leave?"),
         pass(vec![
             AssistantPart::Thinking { text: "Read the note.".into() },
@@ -283,7 +283,7 @@ fn an_earlier_output_is_replayed_whole_and_a_handoff_note_stands_for_all_before_
         said_by_owner("old question"),
         pass(vec![AssistantPart::text("old answer")]),
         said_by_owner("meanwhile"),
-        pass(vec![AssistantPart::Handoff { text: "The boat is Heron.".into(), covers: 2, topics: None }]),
+        pass(vec![AssistantPart::Handoff { text: "The boat is Heron.".into(), covers: 2, notes: None }]),
         pass(vec![AssistantPart::text("noted")]),
         said_by_owner("and the pier?"),
     ];
@@ -299,29 +299,21 @@ fn an_earlier_output_is_replayed_whole_and_a_handoff_note_stands_for_all_before_
     // The newest note is the one that counts.
     let again = [
         &entries[..],
-        &[
-            pass(vec![AssistantPart::text("north")]),
-            pass(vec![AssistantPart::Handoff { text: "Heron, north pier.".into(), covers: 7, topics: None }]),
-        ],
+        &[pass(vec![AssistantPart::text("north")]), pass(vec![AssistantPart::Handoff { text: "Heron, north pier.".into(), covers: 7, notes: None }])],
     ]
     .concat();
     assert_eq!(conversation_messages(&again).len(), 1);
     assert!(conversation_messages(&again)[0]["content"].as_str().unwrap().ends_with("Heron, north pier."));
 }
 
-// The index of topic documents is handed on as the log recorded it, where
-// the conversation opens: its first line, or the newest handoff.
+// A handoff note is handed on with the notes its handoff wrote, as the log recorded them.
 #[test]
-fn the_conversation_opens_with_the_topic_documents_as_recorded_and_a_handoffs_own_pass_is_not_handed_on() {
-    let started =
-        LogEntry::Conversation { created_at: "2026-11-27T08:00:00.000Z".into(), topics: Some("In \"/g/topics\":\n- boat.md: Heron".into()) };
+fn a_handoff_note_opens_the_conversation_with_the_notes_it_wrote_and_its_own_pass_is_not_handed_on() {
+    let started = LogEntry::Conversation { created_at: "2026-11-27T08:00:00.000Z".into() };
     let entries = [started, said_by_owner("and the pier?"), pass(vec![AssistantPart::text("North.")])];
     assert_eq!(
         conversation_messages(&entries),
-        vec![
-            json!({ "role": "user", "content": "In \"/g/topics\":\n- boat.md: Heron\n\nand the pier?" }),
-            json!({ "role": "assistant", "content": "North." })
-        ]
+        vec![json!({ "role": "user", "content": "and the pier?" }), json!({ "role": "assistant", "content": "North." })]
     );
 
     // A handoff: its commands kept the documents, and what it said after the last of them is the note.
@@ -330,11 +322,11 @@ fn the_conversation_opens_with_the_topic_documents_as_recorded_and_a_handoffs_ow
         &[
             pass(vec![
                 AssistantPart::text("Writing it down."),
-                ran("c1", "cat ../topics/boat.md", Some("Heron")),
+                ran("c1", "cat boat.md", Some("Heron")),
                 AssistantPart::Handoff {
                     text: "Nothing is open.".into(),
                     covers: 3,
-                    topics: Some("In \"/g/topics\":\n- boat.md: Heron, north pier".into()),
+                    notes: Some("Your notes are in \"/n\". This handoff wrote:\n- boat.md".into()),
                 },
             ]),
             said_by_owner("thanks"),
@@ -345,31 +337,31 @@ fn the_conversation_opens_with_the_topic_documents_as_recorded_and_a_handoffs_ow
         conversation_messages(&handed_off),
         vec![json!({
             "role": "user",
-            "content": "The conversation before this was handed off. Its note:\n\nNothing is open.\n\nIn \"/g/topics\":\n- boat.md: Heron, north pier\n\nthanks",
+            "content": "The conversation before this was handed off. Its note:\n\nNothing is open.\n\nYour notes are in \"/n\". This handoff wrote:\n- boat.md\n\nthanks",
         })]
     );
 }
 
 // Contract text the ghost acts on, word for word: paid for once at each handoff.
 #[test]
-fn the_handoff_asks_for_the_topic_documents_first_and_then_a_short_note() {
-    let dir = Path::new("/home/owner/.local/share/ghost/topics");
+fn the_handoff_asks_for_the_notes_first_and_then_a_short_note() {
+    let dir = Path::new("/home/owner/Documents/Notes");
     let asked = handoff_prompt(dir, None, &HandoffRequest::automatic());
     assert_eq!(
         asked,
-        "This conversation is being handed off: your topic documents and the note you write now replace it. First, with bash, bring the topic documents in \"/home/owner/.local/share/ghost/topics\" up to date. They are your memory once this conversation is gone, so miss nothing that matters: one Markdown file for each topic this conversation dealt with, named for the topic, its first line a one-line summary, then what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Update a topic's file rather than write a second for it, and delete what no longer holds. Then reply with only a short note of where things stand now: what you were in the middle of, and what the owner is waiting for."
+        "This conversation is being handed off: your notes and the handoff note you write now replace it. First bring your notes up to date, with read, edit and write, which work on the files of \"/home/owner/Documents/Notes\" alone. They are your memory once this conversation is gone, and the owner reads them too, so miss nothing that matters: what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Read a note before changing it, update the one that covers a subject rather than write a second, and write a file empty to delete it when it no longer holds. Then reply with only a short handoff note of where things stand now: what you were in the middle of, and what the owner is waiting for."
     );
-    assert_eq!(crate::text::len(&asked), 843);
+    assert_eq!(crate::text::len(&asked), 850);
     // As the ghost asked for it: the documents left alone, the conversation kept, and what it wanted minded.
-    let own = HandoffRequest { prompt: Some(" Mind the taxi. ".into()), notes: false, replace: false };
+    let own = HandoffRequest { instructions: Some(" Mind the taxi. ".into()), update_notes: false, compact: false };
     assert_eq!(
-        handoff_prompt(dir, Some("- boat.md: Heron"), &own),
-        "Write a handoff note for this conversation, which stays as it is. Leave the topic documents as they are. Reply with only a short note of where things stand now: what you were in the middle of, and what the owner is waiting for.\n\nYou asked this of the handoff when you called for it: Mind the taxi."
+        handoff_prompt(dir, Some("- boat.md"), &own),
+        "Write a handoff note for this conversation, which stays as it is. Leave your notes as they are. Reply with only a short handoff note of where things stand now: what you were in the middle of, and what the owner is waiting for.\n\nYou asked this of the handoff when you called for it: Mind the taxi."
     );
-    // The documents there are, so none is written twice.
-    let again = handoff_prompt(dir, Some("- boat.md: Heron\n- taxes.md: Filed"), &HandoffRequest::automatic());
+    // The notes there are, which its writer has no way to list.
+    let again = handoff_prompt(dir, Some("- boat.md\n- taxes.md"), &HandoffRequest::automatic());
     assert!(
-        again.contains(" and delete what no longer holds; those you have:\n- boat.md: Heron\n- taxes.md: Filed\nThen reply with only a short note "),
+        again.contains(" when it no longer holds; those there are:\n- boat.md\n- taxes.md\nThen reply with only a short handoff note "),
         "{again}"
     );
 }

@@ -651,7 +651,7 @@ const SERVE_COMMAND: &str = "tailscale serve --bg --https=443 http://127.0.0.1:7
 /// `GET /api/ghost`: the ghost's name, what answers it, and its topic documents.
 fn casper() -> Value {
     let model = json!({ "where": "local", "name": "Inkling 2 Mini" });
-    json!({ "name": "casper", "model": model, "topics": { "path": "/home/owner/.local/share/ghost/topics", "count": 3 } })
+    json!({ "name": "casper", "model": model, "notes": { "path": "/home/owner/Documents/Notes" } })
 }
 
 /// A daemon answering `ghost status`'s four reads, `/api/status` with `daemon`, while Tailscale is stopped.
@@ -702,7 +702,7 @@ fn reports_the_running_daemons_version_commit_source_root_and_remote_access() {
         response.stdout,
         format!(
             "daemon         {url}\ntoken file     {token}\nghost          casper\nmodel          Inkling 2 Mini answers, on this machine.\n\
-             topics         3 in /home/owner/.local/share/ghost/topics\nversion        {version}\ndaemon version 1.4.0\n\
+             notes          /home/owner/Documents/Notes\nversion        {version}\ndaemon version 1.4.0\n\
              daemon commit  0123456789abcdef0123456789abcdef01234567\ndaemon source  /home/owner/src/ghost\n\
              daemon started 2026-10-28T12:40:53.000Z\nremote         unavailable (Tailscale is not running.)\nconversation   empty\n"
         )
@@ -718,7 +718,7 @@ fn reports_the_running_daemons_version_commit_source_root_and_remote_access() {
             "tokenFile",
             "ghost",
             "model",
-            "topics",
+            "notes",
             "version",
             "daemonVersion",
             "source",
@@ -729,8 +729,8 @@ fn reports_the_running_daemons_version_commit_source_root_and_remote_access() {
         ]
     );
     assert_eq!(
-        (&json["daemon"], &json["tokenFile"], &json["ghost"], &json["topics"], &json["version"]),
-        (&json!(url), &json!(token), &json!("casper"), &casper()["topics"], &json!(version))
+        (&json["daemon"], &json["tokenFile"], &json["ghost"], &json["notes"], &json["version"]),
+        (&json!(url), &json!(token), &json!("casper"), &casper()["notes"], &json!(version))
     );
     assert_eq!((&json["daemonVersion"], &json["source"], &json["restartNeeded"]), (&json!("1.4.0"), &source, &json!(false)));
     assert_eq!(json["remote"]["state"], "unavailable");
@@ -744,7 +744,7 @@ fn says_when_the_code_on_disk_is_newer_than_the_running_daemon() {
     let running =
         json!({ "version": "1.4.0", "source": { "commit": null, "root": null }, "startedAt": "2026-10-28T12:40:53.000Z", "restartNeeded": true });
     let stdout = status_daemon(json!([]), running, empty_conversation()).run(&["status"]).stdout;
-    assert!(stdout.contains("\nghost          —\nmodel          —\ntopics         —\n"), "{stdout}");
+    assert!(stdout.contains("\nghost          —\nmodel          —\nnotes          —\n"), "{stdout}");
     assert!(stdout.contains("\ndaemon commit  unknown\ndaemon source  packaged install\ndaemon started 2026-10-28T12:40:53.000Z\n"), "{stdout}");
     assert!(stdout.contains("\nrestart needed code on disk is newer than this daemon (ghost help self)\n"), "{stdout}");
 }
@@ -1087,7 +1087,7 @@ fn a_ghost_on_another_machine_answers_every_verb_and_status_says_where_it_is() {
             0,
             format!(
                 "ghost at       {address}\nghost          casper\nmodel          Inkling 2 Mini answers, on 127.0.0.1.\n\
-                 topics         3 in /home/owner/.local/share/ghost/topics (on 127.0.0.1)\nversion        {version} (this machine)\n\
+                 notes          /home/owner/Documents/Notes (on 127.0.0.1)\nversion        {version} (this machine)\n\
                  daemon version 1.4.0 (on 127.0.0.1)\ndaemon commit  unknown (on 127.0.0.1)\ndaemon source  packaged install (on 127.0.0.1)\n\
                  daemon started 2026-10-28T12:40:53.000Z (on 127.0.0.1)\n\
                  restart needed code on disk is newer than this daemon (ghost help self) (on 127.0.0.1)\n\

@@ -49,8 +49,8 @@ Its one piece in Omarchy's shell is a widget in the bar
 
 Durable state has three scopes:
 
-- **Ghost-private:** the instructions, the conversation and the ghost's topic
-  documents live in one ghost home.
+- **Ghost-private:** the instructions and the conversation live in one ghost
+  home.
 - **Owner-shared:** notes, knowledge, decisions, and plans live in the `Notes`
   folder of the owner's XDG Documents directory, and the owner's to-do list
   in its `Reminders` folder; the ghost reads and writes both ([Notes and
@@ -115,7 +115,6 @@ A machine has one ghost, and its home is one fixed directory,
 ~/.local/share/ghost/
   instructions.md
   conversation/        (the one conversation)
-  topics/              (one Markdown document per topic, kept by the ghost)
 ```
 
 A daemon start that finds no `instructions.md` there makes one, seeded
@@ -124,7 +123,7 @@ home. The ghost's name is its
 instructions' title, the leading `# ` heading of `instructions.md`, read when it is
 needed, else `ghost`; to rename the ghost, retitle its instructions. No route,
 command or URL carries the name; `GET /api/ghost` reports it, with whether
-it has a model and where the topic documents are and how many. Another
+it has a model and where its notes are. Another
 machine's ghost is reached at that machine, over Tailscale
 ([Daemon HTTP API](#daemon-http-api)). The directory is the whole ghost: to remove
 it, `gio trash` it.
@@ -178,13 +177,13 @@ argument and never part of a shell's line.
 ### Document changes
 
 When a command of the ghost's writes, creates or deletes a Markdown file under
-the owner's documents directory or among its own topic documents, the reply
+the owner's documents directory, its notes among them, the reply
 shows it where it happened ([`changes.rs`](packages/daemon/src/changes.rs)):
 the document's name, linked by its `file://` address, how many lines it gained
 and lost, and those lines in a `diff` block, 60 at most with the rest counted.
 The ghost writes with its shell, so nothing names the files a command touched:
-ghostd looks at every `.md` file under those two directories (hidden entries
-apart, 8 levels deep, 20,000 files a directory, text kept for files up to
+ghostd looks at every `.md` file under that directory (hidden entries
+apart, 8 levels deep, 20,000 files, text kept for files up to
 512 KB) before a pass and after each of its commands. What changed while no
 pass ran is not shown: it was not the ghost's doing.
 
@@ -196,29 +195,24 @@ prompt; it draws the lines gained and lost in two colours, as the page does.
 On the page the name is not a link: the file is on the ghost's machine. A
 change is never handed back to the model, which knows what it wrote.
 
-### Topic documents
-
-`topics/` holds one Markdown file per topic the conversation has dealt with,
-named for the topic, its first line a one-line summary
-([`topics.rs`](packages/daemon/src/topics.rs)). They are the ghost's lasting
-memory of each topic: what the owner asked for and decided, what was done and
-found, what is still open, what it was told to remember. The ghost writes
-them with its shell at each handoff ([Local model](#local-model)) and reads
-one with `cat` when the conversation returns to its topic. A note of a note
-would let old topics fade; a document per topic does not. They outlive the
-conversation: starting over clears the conversation, not what the ghost
-knows. They are plain files, the owner's to read, edit and delete, and
-`ghost status` says where they are and how many. Ghost keeps no index of
-them: ghostd lists `topics/*.md` (not hidden files) with each file's first
-line, cut at 120 characters, when a conversation starts and when a handoff
-is written, and at no other time.
-
 ### Notes and reminders
 
-Apart from the topic documents there is no ghost-private memory store. What
-the owner should also read is a note in the `Notes` folder of their Documents
-directory: Markdown the owner and the ghost both read and write, which the
-ghost keeps current and tidy unasked. Beside it is `Reminders`, the owner's
+The ghost's lasting state is the `Notes` folder of the owner's documents
+directory ([`notes.rs`](packages/daemon/src/notes.rs)): Markdown the owner
+and the ghost both read and write. There is no ghost-private memory store and
+no second copy: what the ghost knows once a conversation is gone is there,
+where the owner reads it too. The ghost keeps it current and tidy unasked in
+a turn, and a handoff ([Local model](#local-model)) brings it up to date from
+the whole conversation. Starting over clears the conversation, not the notes.
+Ghost keeps no index of them and tells a conversation nothing of them as it
+starts: the ghost finds a note when it needs one (`ghost help memory`).
+`ghost status` says where they are.
+
+The ghost may look at anything else its owner gave it access to: the whole of
+the computer's storage, and mail, messages and the rest through the apps that
+hold them. Those are sources. The notes are the state.
+
+Beside the notes is `Reminders`, the owner's
 to-do list, one Markdown checklist per list (`Reminders/<List>.md`:
 `- [ ] text 📅 YYYY-MM-DD`, indented lines its notes, `- [x]` done), to which
 the ghost adds what now waits on the owner. Both are kept whether or not
@@ -226,7 +220,7 @@ iCloud is connected, and are the folders and formats icloud-notes and
 icloud-reminders sync, so connecting iCloud later syncs what is already
 there. The ghost's own later work is a systemd user timer, never a reminder.
 How the ghost keeps all of this is the Owner context section of its prompt
-and `ghost help memory`; ghostd itself runs no memory maintenance.
+and `ghost help memory`.
 
 ### The conversation
 
@@ -236,13 +230,11 @@ commands run in, holding Ghost's log, `.conversation.jsonl`
 ([`conversation_log.rs`](packages/daemon/src/conversation_log.rs)), the
 images the owner attached (`attachments/`), and two sidecars
 ([`sidecars.rs`](packages/daemon/src/sidecars.rs)). The log is one JSON
-object per line — the conversation header (with `topics`, what the
-conversation was told of the topic documents as it started, when there were
-any), owner and follow-up and hook
+object per line — the conversation header, owner and follow-up and hook
 messages, the assistant's parts in the order they happened (`thinking`, its
 reasoning; `handoff`, the note that stands for the conversation before it,
-with `covers`, how many of the log's entries that is, and `topics` as the
-header has it, after the parts of the pass that wrote it;
+with `covers`, how many of the log's entries that is, and `notes`, which
+notes its handoff wrote, after the parts of the pass that wrote it;
 `text`; `toolCall` with its `arguments`, `output`, the whole of
 what it returned as the model was given it, and `failed` on one that
 failed; a failed turn carries `error`), and the owner's `!` commands. A torn
@@ -383,7 +375,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 |---|---|
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ name, model, topics: { path, count } }`, the machine's one ghost, [what answers](#what-answers) its turns, and its [topic documents](#topic-documents). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
+| `GET /api/ghost` | `{ name, model, notes: { path } }`, the machine's one ghost, [what answers](#what-answers) its turns, and its [topic documents](#topic-documents). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
 | `PUT /api/ghost/model` | `{ model: "local" \| "cloud" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
@@ -514,7 +506,7 @@ this machine's clients find one, in this machine's config
 chooses [what answers](#what-answers). What a ghost needs to drive
 and verify itself is a named verb there (instructions, the conversation's say,
 show, stop and starting over, hooks, and status, which also says what answers, where the
-topic documents are, how many there are, and what the conversation is doing),
+notes are, and what the conversation is doing),
 so it needs no raw HTTP. Attaching a photo, push subscriptions, the machine
 list, and marking the conversation read are the page's alone. `-q` keeps only
 a verb's primary output: what a read prints (a transcript without its paging
@@ -680,33 +672,31 @@ the new message costs time. Nothing is searched ahead of the model.
 
 The conversation grows as long as the context permits, by the server's own
 count of each request. When a turn ends past three quarters of the context,
-a handoff starts in the background: the ghost is asked, as the conversation's
-own next message (`handoff_prompt`, which lists the
-[topic documents](#topic-documents) there are), first to bring those
-documents up to date with its shell, updating a topic's file rather than
-writing a second, and then to reply with only a short note of where things
-stand: what it was in the middle of and what the owner is waiting for. The
-pass is a turn's, commands and all, but for three things: nobody is shown it,
-its `question` is refused, and its note is what it said after its last command.
-It is logged as one assistant entry, the pass's reasoning, words and commands
-and then the `handoff` part, which says how many of the log's entries the
-note covers. From then on a turn is handed the note in place of those entries
-and of the handoff's own pass. The log and every client still hold the whole
-conversation. A handoff that ends without a note, or is stopped, logs
-nothing and is tried again after the next turn (from the newest part that
-fits, when it was the handoff that outgrew the context); what it had already
-written to the documents stays.
+a handoff starts in the background: a copy of the ghost is asked, as the
+conversation's own next message (`handoff_prompt`), first to bring the
+[notes](#notes-and-reminders) up to date, and then to reply with only a short
+handoff note of where things stand: what it was in the middle of and what the
+owner is waiting for.
 
-The first message a turn is handed says where the topic documents are, to
-`cat` one when the conversation returns to its topic, and which there are:
-the index as ghostd derived it when the conversation started (the log's
-header) or when the newest note was written (after that note), read back from
-the log and never from the directory. Those are the two moments at which the
-server reads everything after the system message anyway, so the index costs
-no second reading; in the persona, or derived at each turn, a document
-written or edited mid-conversation would change what the server has already
-read and make it read the whole conversation again. A document written since
-is therefore not in the index until the next handoff.
+That pass is not a turn's. Its tools are pi's `read`, `edit` and `write` and
+no others: no shell, no `question`, no `handoff`. They are declared with no
+description and no described parameter, since their names say what they are
+and every declared word is sent with every request, and they work on the
+files of the notes folder alone (a path outside it is refused, said to the
+model). A file written empty is deleted, there being no shell to remove it
+with. It cannot list the folder either, so its instruction lists the notes
+there are, by their path in the folder, 400 at most with the rest counted.
+Nobody is shown the pass, and its note is what it said after its last call.
+
+It is logged as one assistant entry: the pass's reasoning, words and calls,
+each note it changed as any [document change](#document-changes) is, and then
+the `handoff` part, which says how many of the log's entries the note covers
+and which notes the handoff wrote. From then on a turn is handed the note,
+with that list after it, in place of those entries and of the handoff's own
+pass. The log and every client still hold the whole conversation. A handoff
+that ends without a note, or is stopped, logs nothing and is tried again
+after the next turn (from the newest part that fits, when it was the handoff
+that outgrew the context); what it had already written to the notes stays.
 
 A turn that arrives during a handoff waits for it, saying so,
 and then runs from the note. It waits rather than running beside it because
@@ -756,23 +746,23 @@ follows goes on from that result with no message of its own beside it. pi
 starts a pass only on a prompt, so that pass is started on one the extension
 keeps from the model. A stop hook's words answer nothing. The log keeps the
 owner's message as theirs, which is what every client shows.
-`handoff({ prompt?, notes?, replace? })` is the ghost asking for a handoff
-itself: when its context is nearly full, or a piece of work is done. The
-call returns at once and the turn goes on; the handoff is written in the
+`handoff({ instructions?, updateNotes?, compact? })` is the ghost asking for a
+handoff itself: when its context is nearly full, or a piece of work is done.
+The call returns at once and the turn goes on; the handoff is written in the
 background once the turn ends, by the same pass that ghostd starts on its own
-when a turn ends past three quarters of the context (below). That pass is a
-copy of the ghost, handed the whole conversation, with its shell and no
-`question` or `handoff` of its own.
+when a turn ends past three quarters of the context (below). Its options are
+named as pi names the same things:
 
-- By default it first brings the topic documents up to date: it writes,
-  updates and deletes them so that nothing that matters is only in the
-  conversation. `notes: false` leaves them as they are.
-- Then it writes the note. By default the note replaces the conversation it
-  was written from in every later turn, which is also how a conversation is
-  kept within the model's context. `replace: false` keeps the conversation
-  as it is: the note is logged beside it and covers nothing.
-- `prompt` is whatever the ghost wants that pass to know or attend to; it is
-  put after the pass's own instruction.
+- `instructions`, as in pi's `/compact [instructions]`: what the handoff
+  should attend to. It is put after the pass's own instruction.
+- `updateNotes` (default true): bring the notes up to date first, so that
+  nothing that matters is only in the conversation. With `false` the pass has
+  no tool at all and only writes its note.
+- `compact` (default true), pi's word for replacing a conversation with what
+  stands for it: the handoff note replaces the conversation it was written
+  from in every later turn, which is also how a conversation is kept within
+  the model's context. With `false` the conversation stays as it is and the
+  note is logged beside it, covering nothing.
 
 A model cannot see how full its context is, so past three quarters the
 extension tells it, as the last thing in each request and nowhere in what it

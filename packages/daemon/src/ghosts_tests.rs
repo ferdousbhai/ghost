@@ -82,7 +82,7 @@ impl There {
 
     /// A ghost that answers its owner and has a model.
     fn ghost() -> Self {
-        Self::new(200, json!({ "name": "casper", "model": true, "topics": { "path": "/t", "count": 0 } }))
+        Self::new(200, json!({ "name": "casper", "model": true, "notes": { "path": "/n" } }))
     }
 
     /// Its address, by number or as `localhost`.
@@ -220,7 +220,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
             )))
         );
     }
-    let empty = There::new(200, json!({ "name": "casper", "model": false, "topics": { "path": "/t", "count": 0 } }));
+    let empty = There::new(200, json!({ "name": "casper", "model": false, "notes": { "path": "/n" } }));
     assert_eq!(
         use_it(&empty),
         Err(Refusal::Failed(

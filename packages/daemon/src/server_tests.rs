@@ -373,12 +373,9 @@ fn names_the_machines_one_ghost() {
     assert_eq!(response.status, 200);
     // With whether it has a model to answer on, where its topic documents are, the owner's to read, edit and
     // delete, and how many there are.
-    let topics = daemon.ghost_dir.join("topics");
+    let notes = daemon.ghost_dir.parent().unwrap().join(".owner").join("Documents").join("Notes");
     let model = json!({ "where": "local", "name": null });
-    assert_eq!(response.json(), json!({ "name": "casper", "model": model, "topics": { "path": topics.to_string_lossy(), "count": 0 } }));
-    std::fs::create_dir_all(&topics).unwrap();
-    std::fs::write(topics.join("boat-trip.md"), "The Heron leaves at nine.\n").unwrap();
-    assert_eq!(daemon.get("/api/ghost").json()["topics"]["count"], 1);
+    assert_eq!(response.json(), json!({ "name": "casper", "model": model, "notes": { "path": notes.to_string_lossy() } }));
     assert_eq!(response.header("content-type"), Some("application/json; charset=utf-8"));
     assert_eq!(response.header("cache-control"), Some("no-store"));
     assert_eq!(response.header("connection"), Some("close"));
