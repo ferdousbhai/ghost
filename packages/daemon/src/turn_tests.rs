@@ -291,7 +291,7 @@ fn an_earlier_output_is_replayed_whole_and_a_handoff_note_stands_for_all_before_
     assert_eq!(
         conversation_messages(&entries),
         vec![
-            json!({ "role": "user", "content": "The conversation before this was handed off. Its note:\n\nThe boat is Heron.\n\nmeanwhile" }),
+            json!({ "role": "user", "content": "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nThe boat is Heron.\n\nmeanwhile" }),
             json!({ "role": "assistant", "content": "noted" }),
             json!({ "role": "user", "content": "and the pier?" }),
         ]
@@ -337,7 +337,7 @@ fn a_handoff_note_opens_the_conversation_with_the_notes_it_wrote_and_its_own_pas
         conversation_messages(&handed_off),
         vec![json!({
             "role": "user",
-            "content": "The conversation before this was handed off. Its note:\n\nNothing is open.\n\nYour notes are in \"/n\". This handoff wrote:\n- boat.md\n\nthanks",
+            "content": "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nNothing is open.\n\nYour notes are in \"/n\". This handoff wrote:\n- boat.md\n\nthanks",
         })]
     );
 }

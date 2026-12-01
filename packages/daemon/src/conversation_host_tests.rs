@@ -877,7 +877,7 @@ fn a_conversation_near_the_models_context_is_handed_off_in_the_background_and_a_
     assert_eq!(calls[2].history, Vec::<Value>::new());
     assert_eq!(
         calls[2].prompt,
-        "The conversation before this was handed off. Its note:\n\nThe owner said hello; I answered at length.\n\nare you there?"
+        "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nThe owner said hello; I answered at length.\n\nare you there?"
     );
     // The log keeps everything, the note among it and saying what it covers, and the owner reads it all.
     let logged = messages(&host);
@@ -927,6 +927,36 @@ fn a_conversation_that_outgrew_the_context_mid_turn_is_handed_off_from_what_stil
     assert_eq!(calls[2].history.len(), 2);
     assert_eq!(calls[2].history[0], json!({ "role": "user", "content": "second" }));
     assert!(calls[3].prompt.ends_with("a note of what fits\n\nthird"), "{}", &calls[3].prompt[..80]);
+}
+
+// As pi keeps the newest of a session after compacting it: a handoff covers what is older, its note is
+// written from that alone, and the newest turns stay as they were said, after the note.
+#[test]
+fn a_handoff_covers_the_older_part_and_the_newest_turns_stay_as_they_were_said() {
+    let home = Scratch::new();
+    // More than the tail holds (a quarter of this context), and less than starts a handoff by itself.
+    let long = "x".repeat(30_000);
+    let fake = Fake::new(replies(&[&long, "At nine.", "Boats were explained at length.", "Yes."]));
+    let host = home.host(&fake);
+    turn(&host, "tell me about boats");
+    turn(&host, "and when does it leave?");
+    host.request_handoff().unwrap();
+    fake.wait_for_calls(3);
+    // The note is written from the older turn alone.
+    let handoff = &fake.calls()[2];
+    assert_eq!(handoff.prompt, handoff_prompt(&home));
+    assert_eq!(handoff.history, vec![json!({ "role": "user", "content": "tell me about boats" }), json!({ "role": "assistant", "content": long })]);
+    // The next turn waits for it, and is handed the note and then the newest turn, word for word.
+    turn(&host, "sure?");
+    let after = &fake.calls()[3];
+    assert_eq!(after.history.len(), 2, "{:?}", after.history);
+    assert!(
+        after.history[0]["content"].as_str().unwrap().ends_with("Boats were explained at length.\n\nand when does it leave?"),
+        "{:?}",
+        after.history[0]
+    );
+    assert_eq!(after.history[1], json!({ "role": "assistant", "content": "At nine." }));
+    assert_eq!(after.prompt, "sure?");
 }
 
 // A request the server refuses for length is not sent again with its older part cut away: the
@@ -1016,7 +1046,9 @@ fn a_handoff_brings_the_notes_up_to_date_and_the_next_turn_is_handed_its_note_an
 
     turn(&host, "which pier?");
     let wrote = format!("Your notes are in \"{}\". This handoff wrote:\n- Travel/boat-trip.md", home.notes_dir().display());
-    let opening = format!("The conversation before this was handed off. Its note:\n\nWaiting on the owner to pick a pier.\n\n{wrote}");
+    let opening = format!(
+        "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nWaiting on the owner to pick a pier.\n\n{wrote}"
+    );
     // The next turn is handed the note and which notes the handoff wrote, and none of the handoff's own calls.
     let calls = fake.calls();
     assert_eq!((calls[2].prompt.as_str(), &calls[2].history), (format!("{opening}\n\nwhich pier?").as_str(), &Vec::new()));
@@ -1179,14 +1211,17 @@ fn a_handoff_asked_for_is_written_when_the_running_turn_ends_or_at_once() {
     let next = &fake.calls()[2];
     assert_eq!(
         (next.prompt.as_str(), next.history.len()),
-        ("The conversation before this was handed off. Its note:\n\nBoat booked.\n\nand the taxi", 0)
+        ("The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nBoat booked.\n\nand the taxi", 0)
     );
     // Asked with no turn running, as the owner does from a terminal: written at once.
     assert_eq!(host.request_handoff().unwrap(), json!({ "handoff": "started" }));
     fake.wait_for_calls(4);
     assert_eq!(fake.calls()[3].prompt, handoff_prompt(&home));
     turn(&host, "all set?");
-    assert_eq!(fake.calls()[4].prompt, "The conversation before this was handed off. Its note:\n\nTaxi booked.\n\nall set?");
+    assert_eq!(
+        fake.calls()[4].prompt,
+        "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nTaxi booked.\n\nall set?"
+    );
 }
 
 // A document a command changed is shown in the reply where it happened, and never handed back to the model.

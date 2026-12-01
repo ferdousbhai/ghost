@@ -189,7 +189,7 @@ pub fn handoff_prompt(notes_dir: &Path, listing: Option<&str>) -> String {
         crate::persona::quoted_path(notes_dir)
     )
 }
-const HANDOFF_OPENING: &str = "The conversation before this was handed off. Its note:\n\n";
+const HANDOFF_OPENING: &str = "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\n";
 /// The prefix Claude Code and Codex put on a Stop hook's continuation prompt.
 const STOP_HOOK_FEEDBACK_PREFIX: &str = "Stop hook feedback:\n";
 /// What stands for the result of a call the log has no end for.
