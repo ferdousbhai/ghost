@@ -135,7 +135,7 @@ BarWidget {
   onPopupOpenChanged: if (popupOpen) { reach = null; reaching.running = true; listing.running = true }
 
   // The models the owner can choose from, asked of pi (through `ghost model list`) when the card opens: those of
-  // the providers pi is signed in to, each `{ provider, model }`, a provider's newest names first. A name is
+  // the providers pi is signed in to, each `{ provider, model }`. A name is
   // letters, digits and a few signs, or it is not kept: it becomes an argument of `ghost model`.
   property var models: []
   // The model the owner named, as `<provider>/<model>`; "" where pi's own is used or a model here answers.
@@ -150,9 +150,28 @@ BarWidget {
   readonly property string showing: provider !== "" && providers.indexOf(provider) !== -1 ? provider
     : chosen.indexOf("/") > 0 && providers.indexOf(chosen.slice(0, chosen.indexOf("/"))) !== -1 ? chosen.slice(0, chosen.indexOf("/"))
     : providers.length > 0 ? providers[0] : ""
+  // A provider's models, the one in use first and then the newest as far as a name tells: pi's list has no dates,
+  // so a name's numbers are read as its version (a date at its end is not one), higher first, and of two with one
+  // version the shorter name, which is the plain model and not a variant of it.
+  function version(name) {
+    var found = String(name).match(/\d+/g) || [], out = []
+    for (var i = 0; i < found.length; i++) if (found[i].length < 6) out.push(Number(found[i]))
+    return out
+  }
+  function newerFirst(a, b) {
+    var x = version(a), y = version(b)
+    for (var i = 0; i < Math.max(x.length, y.length); i++) {
+      var d = (y[i] === undefined ? -1 : y[i]) - (x[i] === undefined ? -1 : x[i])
+      if (d !== 0) return d
+    }
+    return a.length !== b.length ? a.length - b.length : (a < b ? -1 : a > b ? 1 : 0)
+  }
   function modelsOf(name) {
     var out = []
-    for (var i = models.length - 1; i >= 0; i--) if (models[i].provider === name) out.push(models[i].model)
+    for (var i = 0; i < models.length; i++) if (models[i].provider === name) out.push(models[i].model)
+    out.sort(newerFirst)
+    var used = chosen.indexOf(name + "/") === 0 ? out.indexOf(chosen.slice(name.length + 1)) : -1
+    if (used > 0) out.unshift(out.splice(used, 1)[0])
     return out
   }
   Process {

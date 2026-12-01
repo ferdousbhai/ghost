@@ -20,10 +20,9 @@ Column {
 
   readonly property color ink: Commons.Color.popups.text
   readonly property real faint: 0.6
-  // The models of the provider picked, how many are shown before "more", and whether all are.
+  // The models of the provider picked, and how many of them the card shows.
   readonly property var listed: widget.modelsOf(widget.showing)
-  readonly property int few: 6
-  property bool all: false
+  readonly property int few: 3
 
   spacing: Style.space(12)
 
@@ -189,13 +188,13 @@ Column {
           bordered: true
           foreground: card.ink
           opacity: modelData === card.widget.showing ? 1 : card.faint
-          onClicked: { card.widget.provider = modelData; card.all = false }
+          onClicked: card.widget.provider = modelData
         }
       }
     }
     Repeater {
-      // A provider has dozens: its newest few, and the rest on asking.
-      model: card.all ? card.listed : card.listed.slice(0, card.few)
+      // A provider has dozens: the one in use and its newest, three in all. The rest are the command line's.
+      model: card.listed.slice(0, card.few)
 
       delegate: Rectangle {
         id: row
@@ -228,20 +227,13 @@ Column {
         }
       }
     }
-    Button {
-      visible: !card.all && card.listed.length > card.few
-      text: card.words.tn("card.more", card.listed.length - card.few).arg(card.listed.length - card.few)
-      bordered: true
-      foreground: card.ink
-      onClicked: card.all = true
-    }
     Plain {
       width: parent.width
       text: card.words.t("card.signin")
       font.pixelSize: Style.font.bodySmall
       opacity: card.faint
       wrapMode: Text.WordWrap
-      maximumLineCount: 2
+      maximumLineCount: 3
     }
   }
 

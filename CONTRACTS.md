@@ -217,10 +217,12 @@ copy. While a turn runs, the icon's tooltip says what the ghost is doing: the
 command it runs, or the line it is thinking or writing, with no angle
 bracket of it, since the bar's tooltip may read markup. The card shows no word of the conversation but an open question. It has one
 setting, the model: the providers pi is signed in to, read with `ghost
-model list --json` when the card opens, the models of the one picked (its
-six newest names, and the rest on asking), the one in use marked, and a
-click that chooses one with `ghost model <provider>/<model>`. Signing in
-to a provider is a terminal's: the card says the command.
+model list --json` when the card opens, three models of the one picked (the one in use,
+then the newest as far as a name tells: pi's list has no dates, so a name's
+numbers are read as its version), the one in use marked, and a click that
+chooses one with `ghost model <provider>/<model>`. Every other model, and
+signing in to a provider, are the command line's: the card says both
+commands.
 
 The same plugin is a service too (`Glow.qml`): when a turn ends with
 something for the owner, an answer not yet looked at or a question, a ring
