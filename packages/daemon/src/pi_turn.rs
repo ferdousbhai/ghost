@@ -155,6 +155,18 @@ fn failure(message: &str) -> String {
     }
 }
 
+/// pi's word that it is asking again (`auto_retry_start`), as a turn says it: "Retrying, 2 of 3: 529 overloaded".
+fn retrying(event: &Value) -> String {
+    let count = match (event["attempt"].as_u64(), event["maxAttempts"].as_u64()) {
+        (Some(attempt), Some(most)) => format!(", {attempt} of {most}"),
+        (Some(attempt), None) => format!(", {attempt}"),
+        _ => String::new(),
+    };
+    let why = failure(event["errorMessage"].as_str().unwrap_or_default().trim());
+    let why = why.split_whitespace().collect::<Vec<_>>().join(" ");
+    if why.is_empty() { format!("Retrying{count}…") } else { format!("Retrying{count}: {}", crate::text::prefix(&why, 160)) }
+}
+
 /// How many tokens a request was, in a llama.cpp server's refusal of one longer than its context, as pi passes it on.
 fn asked_tokens(error: &str) -> Option<u64> {
     let refusal = serde_json::from_str::<Value>(&error[error.find('{')?..]).ok()?;
@@ -273,6 +285,9 @@ impl Reading<'_> {
         let id = || event["toolCallId"].as_str().unwrap_or_default().to_string();
         match event["type"].as_str().unwrap_or_default() {
             "message_start" if event["message"]["role"] == "assistant" => self.round += 1,
+            // pi asks again by itself after a failure that may pass (overloaded, a rate limit, a dropped connection),
+            // waiting longer each time. It says so, and so does the turn: a notice, as the model's loading is.
+            "auto_retry_start" => on_event(PassEvent::Thinking { block: "load".to_string(), delta: retrying(event) }),
             "message_update" => {
                 let update = &event["assistantMessageEvent"];
                 // A question's preview is shown as it is written, like anything else the ghost says, and the question under it.

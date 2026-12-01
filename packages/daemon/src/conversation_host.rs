@@ -846,8 +846,11 @@ impl ConversationHost {
                 }
                 let new_block = thought_block.as_ref().is_some_and(|previous| *previous != block);
                 let delta = if new_block { format!("\n{delta}") } else { delta };
-                // "Loading the local model…" is a notice, not reasoning.
-                if block != "load" {
+                // "Loading the local model…" and "Retrying, 2 of 3: …" are notices, not reasoning: they are not
+                // logged, and they are what the ghost is doing while they stand.
+                if block == "load" {
+                    self.doing(Some(text::prefix(delta.trim(), 200).to_string()));
+                } else {
                     close_block(&mut open, &mut content, emit);
                     match thinking.and_then(|part| content.get_mut(part)) {
                         Some(AssistantPart::Thinking { text }) => text.push_str(&delta),

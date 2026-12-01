@@ -234,7 +234,9 @@ minutes means the daemon is gone. It holds
 `{ at, model, running, doing, question, unread, inbox }`: `at` in seconds,
 `model` as in `GET /api/ghost`, `doing` what a turn is on (`$` and the first line of the
 command it runs, or `Thinking: ` or `Writing: ` and the last line of that
-so far, 200 characters at most, told about once a second), `question` as in `GET /api/conversation`, `inbox` how many things
+so far, 200 characters at most, told about once a second; or a notice
+as it stands, `Loading the local model…` or pi's `Retrying, 2 of 3: 529
+overloaded`), `question` as in `GET /api/conversation`, `inbox` how many things
 wait in the [inbox](#inbox). A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the
 `ghost` command line (`say`, `stop`, and `status --json` for reach, asked
@@ -875,6 +877,17 @@ which is the default, their accounts and limits, and the models on the
 machine are Omarchy's to say (`omarchy default agent`, `omarchy agent`), and
 the section already sends the model to Omarchy's commands and skill. Ghost
 keeps no list of agents.
+
+A request that fails is pi's to handle, as it handles its own sessions. On
+a cloud model pi runs with the owner's own settings: a failure that may
+pass (overloaded, a rate limit, a server's error, a dropped connection) is
+asked again by pi itself, three times at most, after 2 seconds and then
+longer; each try is said as a notice, `Retrying, 2 of 3: 529 overloaded`,
+which the widget's tooltip, the bar's status line and the page show. A
+failure that cannot pass by waiting (no credit, a usage limit, a bad
+request, no sign in) is not asked again: the turn ends with the provider's
+own words. On a model on this machine ghostd turns pi's retries off, since
+a request its own server failed is not worth asking again.
 
 pi runs the model's commands until it answers without one. There is no
 cap on rounds, no final round without the tool, and no trimming of the

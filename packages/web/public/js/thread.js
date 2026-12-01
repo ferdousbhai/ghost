@@ -130,8 +130,9 @@ export function fold(messages, ev) {
     add("user", [{ type: "text", text: ev.text }]);
   } else if (ev.type === "thinking") {
     const parts = said(), last = parts.at(-1);
-    if (last?.type === "thinking") last.text += ev.delta;
-    else if (ev.delta.trimStart().startsWith("Loading the local model")) return ev.delta.trim();
+    // A notice is told from reasoning by its words alone, and is never part of it.
+    if (["Loading the local model", "Retrying"].some((start) => ev.delta.trimStart().startsWith(start))) return ev.delta.trim();
+    else if (last?.type === "thinking") last.text += ev.delta;
     else parts.push({ type: "thinking", text: ev.delta.trimStart() });
   } else if (ev.type === "text_start") {
     said().push({ type: "text", text: "" });

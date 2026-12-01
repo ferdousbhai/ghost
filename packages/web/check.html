@@ -150,10 +150,11 @@ try {
     { type: "owner_message", text: "When is the ferry?" }, { type: "start" }, { type: "pass" },
     { type: "thinking", delta: "Loading the local model…" },
     { type: "thinking", delta: " The note" }, { type: "thinking", delta: " says." },
+    { type: "thinking", delta: "\nRetrying, 1 of 3: 529 overloaded" },
     { type: "tool_execution_start", id: "c1", toolName: "bash", arguments: { command: "cat note" } },
     { type: "tool_execution_update", id: "c1", summary: "ni" },
   ].map((ev) => fold(live, ev));
-  same(notices.filter(Boolean), ["Loading the local model…"], "the loading notice is not reasoning");
+  same(notices.filter(Boolean), ["Loading the local model…", "Retrying, 1 of 3: 529 overloaded"], "a notice is not reasoning, wherever it comes");
   same(thread(live).at(-1).steps, [{ type: "thinking", text: "The note says." }, { type: "call", asks: false, line: "$ cat note", output: "ni", running: true }], "a command while it runs");
   for (const ev of [
     { type: "tool_execution_end", id: "c1", toolName: "bash", isError: false, summary: "nine", output: "nine\n" },

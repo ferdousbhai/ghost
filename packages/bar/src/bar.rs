@@ -795,7 +795,8 @@ impl Bar {
             // "Loading the local model…" is a notice, which the wire tells from reasoning by its words alone; the
             // reasoning itself is `ghost show`'s to list.
             "thinking" => {
-                if let Some(text) = event["delta"].as_str().filter(|text| text.trim_start().starts_with("Loading the local model")) {
+                let notice = |text: &&str| ["Loading the local model", "Retrying"].iter().any(|start| text.trim_start().starts_with(start));
+                if let Some(text) = event["delta"].as_str().filter(notice) {
                     self.note(text.trim(), false);
                 }
             }

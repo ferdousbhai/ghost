@@ -345,6 +345,16 @@ fn counts_a_request_the_model_refused_for_its_length() {
     assert_eq!(failure(refused), "Your credit balance is too low to access the API.");
     assert_eq!(failure("Connection error."), "Connection error.");
     assert_eq!(failure("500 {not json"), "500 {not json");
+    // pi asking again by itself is said as it stands, the provider's words made plain the same way.
+    assert_eq!(
+        retrying(&json!({ "type": "auto_retry_start", "attempt": 2, "maxAttempts": 3, "delayMs": 4000, "errorMessage": "529 overloaded" })),
+        "Retrying, 2 of 3: 529 overloaded"
+    );
+    assert_eq!(
+        retrying(&json!({ "attempt": 1, "maxAttempts": 3, "errorMessage": "529 {\"type\":\"error\",\"error\":{\"message\":\"Overloaded\"}}" })),
+        "Retrying, 1 of 3: Overloaded"
+    );
+    assert_eq!(retrying(&json!({})), "Retrying…");
     assert_eq!(asked_tokens("529 overloaded"), None);
     assert_eq!(failure("529 overloaded"), "529 overloaded");
 }
