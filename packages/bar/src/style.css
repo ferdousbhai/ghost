@@ -3,26 +3,38 @@
 
 /* Nothing of a window shows, only the answer and the prompt over whatever is on screen. */
 .bar-window { background: transparent; }
+/* Room round the bar for its glow, which a widget's own edge would cut. */
+.bar-root { padding: 28px; }
+/* What the ghost said: a card of the prompt's own ground, lifted off whatever is behind it. */
 .bar-panel {
-  background: alpha(@om_bg, 0.94);
-  border: 1px solid alpha(@om_border, 0.6);
-  border-radius: 10px;
-  padding: 12px 18px;
+  background: alpha(@om_bg, 0.95);
+  border: 1px solid alpha(@om_border, 0.55);
+  border-radius: 22px;
+  padding: 18px 24px;
+  box-shadow: 0 14px 40px alpha(black, 0.42);
 }
 .bar-asked { color: @om_dim_text; }
 .bar-said { font-size: 1.08em; }
 /* The keys that do something now, under the prompt and quieter than anything in it.
    It has the prompt's own ground: the bar floats over whatever is on screen, where bare text cannot be read. */
-.bar-hints { color: alpha(@om_text, 0.72); background: alpha(@om_bg, 0.94); border: 1px solid alpha(@om_border, 0.6); border-radius: 8px; font-size: 0.82em; padding: 4px 12px; margin-top: 6px; }
+.bar-hints { color: alpha(@om_text, 0.62); background: alpha(@om_bg, 0.9); border-radius: 999px; font-size: 0.78em; padding: 4px 14px; margin-top: 2px; }
 .bar-status { color: @om_dim_text; font-family: monospace; font-size: 0.92em; }
+/* The prompt: a pill, as the dictation's indicator is, with the ghost at its head and the accent's light round it. */
 .bar-entry {
-  background: alpha(@om_bg, 0.94);
-  border: 1px solid alpha(@om_border, 0.8);
-  border-radius: 10px;
-  padding: 10px 14px;
+  background: alpha(@om_bg, 0.95);
+  border: 1px solid alpha(@om_accent, 0.45);
+  border-radius: 999px;
+  padding: 12px 22px;
   font-size: 1.3em;
+  box-shadow: 0 0 0 1px alpha(@om_accent, 0.10), 0 0 22px alpha(@om_accent, 0.22), 0 14px 40px alpha(black, 0.42);
+  transition: box-shadow 160ms ease-out, border-color 160ms ease-out;
 }
-.bar-entry:focus-within { border-color: @om_accent; }
+.bar-entry:focus-within {
+  border-color: alpha(@om_accent, 0.85);
+  box-shadow: 0 0 0 1px alpha(@om_accent, 0.22), 0 0 34px alpha(@om_accent, 0.38), 0 14px 40px alpha(black, 0.42);
+}
+/* The ghost, at the prompt's head: whose prompt this is. */
+.bar-ghost { color: @om_accent; font-size: 1.1em; margin-right: 4px; }
 /* The field is the prompt's own box: it draws none of its own. */
 .bar-entry > entry {
   background: none;
@@ -56,5 +68,5 @@
 }
 
 /* The answers the ghost's question offers: a row each, the one the arrows are on marked as omui marks a chosen chip. */
-.bar-options > button.chip { padding: 6px 12px; }
+.bar-options > button.chip { padding: 8px 14px; border-radius: 12px; }
 .bar-option-meaning { color: @om_dim_text; font-size: 0.92em; }

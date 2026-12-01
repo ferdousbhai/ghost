@@ -86,7 +86,7 @@ compositor and dies with it, and binds `127.0.0.1:7717`. Ghost in your app
 launcher summons the bar (`ghost-bar`): a prompt near the bottom of the
 screen, with what you ask and the ghost's answer above it.
 Bind a key to it in `~/.config/hypr/bindings.lua` so it is always one press
-away, for example `o.bind("SUPER + A", "Ghost", "ghost-bar")`. To speak
+away, for example `o.bind("ALT + G", "Ghost", "ghost-bar")`. To speak
 instead of typing, press your dictation key while the prompt is open (the
 prompt shows it beside a microphone); what you said is in the prompt, and
 `Enter` sends it.

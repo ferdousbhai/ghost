@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::{api, dictation, md};
 
-const WIDTH: i32 = 880;
+const WIDTH: i32 = 760;
 /// What the empty prompt says: to ask, and, under the ghost's open question, that an answer can be typed instead of
 /// chosen (the last row of Claude Code's own question).
 const ASK: &str = "Ask your ghost";
@@ -105,6 +105,8 @@ pub struct Bar {
     cloud: Cell<bool>,
 }
 
+/// How long the bar takes to come onto the screen.
+const ARRIVE: Duration = Duration::from_millis(140);
 /// How long the bar takes to fade off the screen once the ghost has the message.
 const FADE: Duration = Duration::from_millis(160);
 
@@ -224,6 +226,7 @@ impl Bar {
     pub fn build(app: &gtk::Application) {
         let window = surface(app);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        root.add_css_class("bar-root");
         root.set_halign(gtk::Align::Center);
         root.set_valign(gtk::Align::End);
         // The keyboard's place once the prompt has gone, so the bar's keys still reach it.
@@ -251,6 +254,10 @@ impl Bar {
         let entry = gtk::Entry::builder().placeholder_text(asking(api::machine().as_deref(), false)).hexpand(true).build();
         let prompt = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         prompt.add_css_class("bar-entry");
+        // The ghost at the prompt's head: Omarchy's own glyph for it, as the desktop's widget draws it.
+        let ghost = gtk::Label::builder().label("\u{f02a0}").css_classes(["bar-ghost"]).build();
+        ghost.set_accessible_role(gtk::AccessibleRole::Presentation);
+        prompt.append(&ghost);
         prompt.append(&entry);
         entry.bind_property("visible", &prompt, "visible").sync_create().build();
         let caps = gtk::Box::new(gtk::Orientation::Horizontal, 3);
@@ -264,8 +271,8 @@ impl Bar {
             prompt.append(&caps);
         }
         let hints = line("bar-hints");
-        // As wide as its words, at the prompt's right end.
-        hints.set_halign(gtk::Align::End);
+        // As wide as its words, under the prompt's middle.
+        hints.set_halign(gtk::Align::Center);
         root.append(&panel);
         root.append(&prompt);
         root.append(&hints);
@@ -375,9 +382,26 @@ impl Bar {
     /// The prompt back with the keyboard, and the conversation as it now is (the `ghost` command and the phone's
     /// page write to the same one).
     fn summon(self: &Rc<Self>) {
-        self.shown.set(self.shown.get() + 1);
+        // It comes as it goes: a short fade, unless it is on screen already.
+        let arriving = self.shown.get() + 1;
+        self.shown.set(arriving);
         if let Some(root) = self.window.child() {
-            root.set_opacity(1.0);
+            if self.window.is_visible() {
+                root.set_opacity(1.0);
+            } else {
+                root.set_opacity(0.0);
+                let (this, started) = (self.clone(), std::time::Instant::now());
+                glib::timeout_add_local(Duration::from_millis(16), move || {
+                    let shown = (started.elapsed().as_secs_f64() / ARRIVE.as_secs_f64()).min(1.0);
+                    // Put away or sent off meanwhile: that stands, and the next arrival starts clear.
+                    if this.shown.get() != arriving {
+                        return glib::ControlFlow::Break;
+                    }
+                    // An ease out: most of the way at once, the rest settling.
+                    root.set_opacity(1.0 - (1.0 - shown).powi(3));
+                    if shown >= 1.0 { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+                });
+            }
         }
         self.entry.set_visible(true);
         // Presented, not only shown: a bar that faded away is given the keyboard again.
