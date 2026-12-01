@@ -494,7 +494,11 @@ mod tests {
         assert_eq!(cloud(&dir), Ok(false));
         for refused in [json!("fast"), json!(true), json!(null)] {
             std::fs::write(&path, json!({ "model": refused }).to_string()).unwrap();
-            assert_eq!(cloud(&dir), Err(format!("{}: \"model\" must be \"local\", \"cloud\", or a cloud model as pi names it, \"<provider>/<model>\".", path.display())), "{refused}");
+            assert_eq!(
+                cloud(&dir),
+                Err(format!("{}: \"model\" must be \"local\", \"cloud\", or a cloud model as pi names it, \"<provider>/<model>\".", path.display())),
+                "{refused}"
+            );
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
