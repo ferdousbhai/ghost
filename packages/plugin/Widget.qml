@@ -170,6 +170,18 @@ BarWidget {
     copying.running = true
   }
 
+  // How strongly the working ghost is drawn, 1 at rest. It moves only while a turn runs, and not at all when the
+  // owner has turned animations off (`Style.duration` is then 0).
+  property real breath: 1
+  readonly property bool breathing: state_ === "working" && Style.duration(1) > 0
+  onBreathingChanged: if (!breathing) breath = 1
+  SequentialAnimation on breath {
+    running: root.breathing
+    loops: Animation.Infinite
+    NumberAnimation { to: 0.35; duration: 900; easing.type: Easing.InOutSine }
+    NumberAnimation { to: 1; duration: 900; easing.type: Easing.InOutSine }
+  }
+
   WidgetButton {
     id: button
     anchors.fill: parent
@@ -178,8 +190,11 @@ BarWidget {
     text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
     // Lit in the theme's yellow while it works, as a working agent is in herdr on the terminal's own palette,
     // and in the bar's active colour, as the Agents widget turns, when it waits on you: it asks, or it has answered.
+    // While it works the yellow breathes, so a glance tells working from waiting without reading a colour.
     active: root.state_ === "working" || root.state_ === "asking" || root.state_ === "unread"
-    activeColor: root.state_ === "working" ? Commons.Color.warning : (root.bar ? root.bar.urgent : Commons.Color.urgent)
+    activeColor: root.state_ === "working"
+      ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
+      : (root.bar ? root.bar.urgent : Commons.Color.urgent)
     dimmed: root.state_ === "away"
     tooltipText: strings.t("tooltip.hint").arg(root.standing)
     onPressed: function(mouseButton) {

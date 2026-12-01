@@ -206,7 +206,7 @@ which shows what was said, does not show it.
 ### The widget
 
 The ghost has an icon in Omarchy's bar (`packages/plugin`, id
-`ferdousbhai.ghost`): the ghost at rest; in outline and the theme's yellow while a turn
+`ferdousbhai.ghost`): the ghost at rest; in outline and the theme's yellow, breathing, while a turn
 runs (the shell's `warning` colour, which is what a working agent has in
 herdr on the terminal's own palette); in the bar's active colour when it has
 a question or an answer not yet looked at; and struck through when no daemon
