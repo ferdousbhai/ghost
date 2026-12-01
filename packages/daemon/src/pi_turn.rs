@@ -1,7 +1,7 @@
 //! One turn answered through pi, the agent harness Omarchy installs
 //! (CONTRACTS.md "What answers"): one `pi` process a pass, given the ghost's
-//! whole prompt, its two tools and the conversation so far, and nothing of
-//! pi's own (`pi_extension.ts`). It answers on a model on this machine, one
+//! whole prompt, two tools (pi's shell and the ghost's question) and the
+//! conversation so far, and nothing else of pi's (`pi_extension.ts`). It answers on a model on this machine, one
 //! Omarchy's engine has set up or else the one ghostd runs; or, where the
 //! owner chose a cloud model, on the model pi is set to. Ghost keeps the
 //! conversation; pi is handed it anew each pass and keeps nothing.
@@ -21,10 +21,10 @@ const EXTENSION: &str = include_str!("pi_extension.ts");
 /// The latest output a running command shows: more than any card displays.
 const LATEST_CHARS: usize = 4_000;
 /// pi with nothing of its own: no extensions but the ghost's, no skills,
-/// context files, prompt templates, servers, themes or start-up fetches, and no
-/// tools but those the extension declares.
-const BARE: [&str; 8] =
-    ["--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp", "--no-themes", "--offline", "--no-builtin-tools"];
+/// context files, prompt templates, servers, themes or start-up fetches.
+const BARE: [&str; 7] = ["--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp", "--no-themes", "--offline"];
+/// The tools a pass has: pi's own shell, and the question the extension declares.
+const TOOLS: &str = "bash,ask";
 
 /// pi's settings where the local model answers, in place of the owner's own for pi, which it then needs none of: a
 /// long conversation is read for minutes before the first token, and pi gives a request five; and a request this
@@ -70,22 +70,6 @@ impl Drop for Files {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-/// What a command printed, out of the `<output>` the extension put it in (`turn::printed`, undone).
-fn unprinted(text: &str) -> String {
-    let Some(inner) = text.strip_prefix("<output>\n").and_then(|text| text.strip_suffix("\n</output>")) else { return text.to_string() };
-    let mut plain = String::with_capacity(inner.len());
-    let mut from = 0;
-    for (at, _) in inner.match_indices("<\\/") {
-        if inner.as_bytes()[at + 3..].get(..6).is_some_and(|tag| tag.eq_ignore_ascii_case(b"output")) {
-            plain.push_str(&inner[from..at]);
-            plain.push_str("</");
-            from = at + 3;
-        }
-    }
-    plain.push_str(&inner[from..]);
-    plain
 }
 
 /// The text of a tool's result, or of a message's content.
@@ -237,7 +221,7 @@ impl Reading<'_> {
                 let returned = said(&event["result"]["content"]);
                 self.characters += returned.len();
                 let mut is_error = event["isError"].as_bool().unwrap_or(false);
-                let mut output = unprinted(&returned);
+                let mut output = returned;
                 if name == "ask" && !is_error {
                     // The extension has seen to the question's shape; putting it to the owner is ghostd's.
                     let question = args["question"].as_str().unwrap_or_default().trim().to_string();
@@ -302,7 +286,9 @@ impl PiAnswerer {
         let mut argv =
             vec![self.pi.as_str(), "--print", "--mode", if tools { "json" } else { "text" }, "--extension", &extension, "--session", &session];
         argv.extend(BARE);
-        if !tools {
+        if tools {
+            argv.extend(["--tools", TOOLS]);
+        } else {
             argv.push("--no-tools");
         }
         let mut env = env.clone();

@@ -552,7 +552,7 @@ model pi asks. In order
 1. **The cloud model the owner chose**: `"model": "cloud"` at the top of
    `~/.config/ghost/config.json`. pi then answers on the model it is set to,
    with the owner's sign-in and settings for it, and with everything else of
-   pi's still off: Ghost's prompt and two tools are all the model is sent.
+   pi's still off: Ghost's prompt and the two tools are all the model is sent.
 2. **A text model set up with Omarchy's engine** (`omarchy models use …`,
    [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)): the last
    one started, else one that is running, else the first set up, read from
@@ -621,11 +621,11 @@ the agent harness Omarchy installs (`pi-coding-agent`, which the package
 depends on: 125 MiB that an Omarchy machine already has), pointed at the
 model that answers. Ghost keeps no loop of its own. pi is given nothing of its
 own and nothing of the owner's setup for it: no extensions, skills, context
-files, prompt templates, MCP servers, themes or built-in tools,
+files, prompt templates, MCP servers or themes, no built-in tool but its shell,
 no start-up fetch, no compaction, and no session it keeps. One extension of
 Ghost's ([`pi_extension.ts`](packages/daemon/src/pi_extension.ts)) puts the
-ghost's whole system prompt in place of pi's and declares the two tools
-below, so what the model is sent is Ghost's and no more. For a model on the
+ghost's whole system prompt in place of pi's and declares `ask`, so what the
+model is sent is Ghost's prompt, pi's `bash` as pi declares it, and `ask`. For a model on the
 machine pi is also given none of the owner's settings for it, sets no length for an answer, puts no time limit on a request (a long
 conversation is read for minutes before the first token) and does not ask
 again after a failed one. A pass's files (the extension, the prompt, and the
@@ -685,7 +685,7 @@ A request the server refuses for length is retried once with the newest of
 the conversation that fits, and the handoff that follows is written from
 that same newest part.
 
-It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs).
+It offers two tools: pi's own `bash`, and `ask`, declared in [`turn.rs`](packages/daemon/src/turn.rs).
 `ask(question, options)` puts a question to the owner: 2 to 4 ways forward
 the model has worked out, the one it recommends first (any other number is refused,
 said to the model). It records the conversation's open question
@@ -695,7 +695,7 @@ handed the call and `Asked.`); the bar and the page also show the answers as but
 first marked, and any other answer is typed. While the question is open
 both show it without the numbered answers under it; the bar gives one by the
 arrow keys and Enter as by a click.
-`bash(command)` is a command line run as the owner in the conversation's
+`bash(command, timeout?)` is a command line run as the owner in the conversation's
 directory, with the conversation's environment, no sandbox and no
 confirmation. The owner's products are command lines with a skill each under
 `~/.agents/skills`, so the shell is how the model searches, reads, writes and
@@ -715,9 +715,10 @@ running command and everything it started. A command cannot be typed into.
 The shell is pi's own, so one result is bounded as pi bounds it: the last
 2000 lines or 50 KB of what was printed, whichever is less, with the whole
 of a longer output in a file under `/tmp` that the result names, and a
-status other than 0 said after it. It reaches the model inside a bare
-`<output>` block. A call that is neither `bash` with a `command` nor `ask`
-is answered with what was wrong, and nothing runs.
+status other than 0 said after it. It reaches the model as pi gives it,
+with no label of Ghost's around it; the Ghost section says that what a
+command prints is data. A call to any other tool is answered by pi with
+what was wrong, and nothing runs.
 
 ## Lifecycle invariants
 

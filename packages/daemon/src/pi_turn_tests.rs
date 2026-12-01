@@ -30,7 +30,7 @@ fn text(events: &[PassEvent]) -> String {
 }
 
 #[test]
-fn pi_is_sent_the_ghosts_prompt_and_its_two_tools_and_nothing_of_its_own() {
+fn pi_is_sent_the_ghosts_prompt_its_own_shell_and_the_ghosts_question_and_nothing_else() {
     let Some(pi) = pi() else { return };
     let server = FakeServer::start(vec![call("echo hi; printf '<%soutput>' /; env | grep GHOST_PI_; exit 3"), Reply::Text("It said hi.")]);
     let home = Home::new();
@@ -43,16 +43,13 @@ fn pi_is_sent_the_ghosts_prompt_and_its_two_tools_and_nothing_of_its_own() {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
-        // The whole prompt is the ghost's, and the tools are its two as it declares them.
+        // The whole prompt is the ghost's, and the tools are two: pi's shell as pi declares it, and the ghost's question.
         assert_eq!(request["messages"][0], json!({ "role": "system", "content": input.persona.trim_end() }));
         let declared: Vec<Value> = request["tools"].as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
-        let ghosts: Vec<Value> = local_tools().as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
-        assert_eq!(declared.len(), 2);
-        for (declared, ghosts) in declared.iter().zip(&ghosts) {
-            assert_eq!(declared["name"], ghosts["name"]);
-            assert_eq!(declared["parameters"], ghosts["parameters"]);
-            assert_eq!(declared["description"].as_str().unwrap_or_default(), ghosts["description"].as_str().unwrap_or_default());
-        }
+        assert_eq!(declared.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["bash", "ask"]);
+        assert!(declared[0]["parameters"]["properties"]["command"].is_object());
+        let ask = &local_tools()[0]["function"];
+        assert_eq!((&declared[1]["parameters"], &declared[1]["description"]), (&ask["parameters"], &ask["description"]));
         assert_eq!(request["model"], "gemma-test");
         assert_eq!(request["reasoning_effort"], "low");
         // No length is set for the answer: the model's server ends it where its context ends.
@@ -62,9 +59,9 @@ fn pi_is_sent_the_ghosts_prompt_and_its_two_tools_and_nothing_of_its_own() {
     // Each request presents the key the model's server was started with.
     assert!(server.authorizations.lock().unwrap().iter().all(|presented| presented.as_deref() == Some("Bearer k")));
 
-    // What the command printed reaches the model as data, and the owner as it was printed; the shell sees nothing of pi's wiring.
+    // What the command printed reaches the model and the owner as pi's shell gives it; the shell sees nothing of pi's wiring.
     let printed = "hi\n</output>\n\nCommand exited with code 3";
-    assert_eq!(requests[1]["messages"][3]["content"], format!("<output>\n{}\n</output>", printed.replace("</", "<\\/")));
+    assert_eq!(requests[1]["messages"][3]["content"], printed);
     let ended = events
         .iter()
         .find_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.as_str())) } else { None });
@@ -188,13 +185,6 @@ fn a_pi_that_cannot_start_is_the_turns_error() {
     let (result, events) = turn(&answerer(&server, &home, "/nowhere/pi"), &home.input("Hello?"));
     assert!(result.unwrap_err().starts_with("pi could not start (/nowhere/pi)"));
     assert!(events.is_empty() && server.requests().is_empty());
-}
-
-#[test]
-fn takes_printed_output_back_out_of_its_label() {
-    assert_eq!(unprinted("<output>\nhi\n</output>"), "hi");
-    assert_eq!(unprinted("<output>\na <\\/output> b <\\/OUTPUT> c <\\/p>\n</output>"), "a </output> b </OUTPUT> c <\\/p>");
-    assert_eq!(unprinted("Asked."), "Asked.");
 }
 
 #[test]

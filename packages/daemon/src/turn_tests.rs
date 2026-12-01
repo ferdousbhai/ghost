@@ -187,7 +187,6 @@ fn replays_each_side_and_each_call_with_its_output_in_the_shapes_they_were_sent_
         pass(vec![AssistantPart::text("North.")]),
         LogEntry::User { at: "now".into(), text: "tests are red".into(), origin: Some(Origin::Hook) },
     ];
-    let data = |text: &str| format!("<output>\n{text}\n</output>");
     assert_eq!(
         conversation_messages(&entries),
         vec![
@@ -197,7 +196,7 @@ fn replays_each_side_and_each_call_with_its_output_in_the_shapes_they_were_sent_
                 { "id": "call-1", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"cat trip.md\"}" } },
                 { "id": "call-2", "type": "function", "function": { "name": "bash", "arguments": "{\"command\":\"date\"}" } },
             ] }),
-            json!({ "role": "tool", "tool_call_id": "call-1", "content": data("nine\n") }),
+            json!({ "role": "tool", "tool_call_id": "call-1", "content": "nine\n" }),
             // A call that never ended still has its answer: the chat format needs one for each.
             json!({ "role": "tool", "tool_call_id": "call-2", "content": "(nothing was recorded)" }),
             json!({ "role": "assistant", "content": "At nine." }),

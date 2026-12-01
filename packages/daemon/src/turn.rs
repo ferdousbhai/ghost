@@ -1,5 +1,5 @@
 //! What a turn is made of, whatever answers it (CONTRACTS.md "What answers"):
-//! a pass's input and events, the ghost's two tools as they are declared, and
+//! a pass's input and events, the ghost's own tool as it is declared, and
 //! the conversation so far as the chat messages it is handed on as. pi runs
 //! the pass (`pi_turn.rs`).
 use crate::abort::Abort;
@@ -90,16 +90,11 @@ pub trait Answerer: Send + Sync {
     fn choose_cloud(&self, _cloud: bool) {}
 }
 
-/// The two tools, as the chat API is told of them. Every description is sent
-/// with every request, so each is in the prompt budget (`prompt_policy.rs`).
+/// The ghost's own tool, as the chat API is told of it; the shell is pi's and
+/// declared by pi. Every description is sent with every request, so this one
+/// is in the prompt budget (`prompt_policy.rs`).
 pub(crate) fn local_tools() -> Value {
     json!([{
-        "type": "function",
-        "function": {
-            "name": "bash",
-            "parameters": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] },
-        },
-    }, {
         "type": "function",
         "function": {
             "name": "ask",
@@ -116,40 +111,10 @@ pub(crate) fn local_tools() -> Value {
     }])
 }
 
-/// The command a `bash` call runs, when its arguments name one.
-fn bash_command<'a>(name: &str, args: &'a Value) -> Option<&'a str> {
-    args.get("command").and_then(Value::as_str).filter(|command| name == "bash" && !command.trim().is_empty())
-}
-
-/// What a command printed, as the model sees it: mail, files and a coding
-/// agent's reply are someone else's words, so it goes inside `<output>`,
-/// which the Ghost section says is data, and a closing tag inside it cannot
-/// end the label early.
-fn printed(text: &str) -> String {
-    let mut inner = String::with_capacity(text.len());
-    let mut from = 0;
-    for (at, _) in text.match_indices("</") {
-        if text.as_bytes()[at + 2..].get(..6).is_some_and(|tag| tag.eq_ignore_ascii_case(b"output")) {
-            inner.push_str(&text[from..at]);
-            inner.push_str("<\\/");
-            from = at + 2;
-        }
-    }
-    inner.push_str(&text[from..]);
-    format!("<output>\n{inner}\n</output>")
-}
-
-/// What a call returned, as a chat message: what a command printed is data;
-/// what ghostd itself says of a call (no such tool, bad arguments, a question
-/// asked or refused, a call with no end recorded) is said bare. The log keeps
-/// a call's name and arguments, so a replayed result is the bytes it was
-/// first sent as.
-fn tool_message(id: &str, name: &str, args: &Value, output: Option<&str>) -> Value {
-    let content = match output {
-        Some(output) if bash_command(name, args).is_some() => printed(output),
-        Some(output) => output.to_string(),
-        None => NOT_RECORDED.to_string(),
-    };
+/// What a call returned, as a chat message. The log keeps what a call
+/// returned, so a replayed result is the bytes it was first sent as.
+fn tool_message(id: &str, output: Option<&str>) -> Value {
+    let content = output.unwrap_or(NOT_RECORDED);
     json!({ "role": "tool", "tool_call_id": id, "content": content })
 }
 
@@ -244,8 +209,8 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
                         .map(|(id, name, arguments, _)| json!({ "id": id, "type": "function", "function": { "name": name, "arguments": arguments.to_string() } }))
                         .collect();
                     messages.push(json!({ "role": "assistant", "content": std::mem::take(text), "tool_calls": made }));
-                    for (id, name, arguments, output) in calls.drain(..) {
-                        messages.push(tool_message(id, name, arguments, output));
+                    for (id, _, _, output) in calls.drain(..) {
+                        messages.push(tool_message(id, output));
                     }
                 };
                 for part in content {

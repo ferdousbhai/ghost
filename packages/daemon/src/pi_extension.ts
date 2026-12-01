@@ -1,6 +1,6 @@
 // What makes pi answer as the ghost (`pi_turn.rs`): the ghost's prompt and
-// none of pi's, the ghost's two tools and none of pi's, and no compaction.
-import { createBashTool } from "@earendil-works/pi-coding-agent";
+// none of pi's, pi's shell and the ghost's question and no other tool, and no
+// compaction.
 import { readFileSync, writeFileSync } from "node:fs";
 
 export default function (pi: any) {
@@ -67,30 +67,6 @@ export default function (pi: any) {
 
   const declared = (name: string) => tools.find((tool: any) => tool.function.name === name).function;
   const text = (text: string) => [{ type: "text", text }];
-
-  // pi's shell, declared as the ghost declares it. What a command printed is
-  // someone else's words, so it goes inside <output> (`turn::printed`).
-  const bash = createBashTool(process.cwd());
-  const printed = (output: string) => `<output>\n${output.replace(/<\/(?=output)/gi, "<\\/")}\n</output>`;
-  pi.registerTool({
-    name: "bash",
-    label: "bash",
-    description: declared("bash").description ?? "",
-    parameters: declared("bash").parameters,
-    async execute(id: string, params: any, signal: any, onUpdate: any) {
-      if (typeof params?.command !== "string" || !params.command.trim()) {
-        throw new Error('The arguments were not {"command": "…"}; nothing was run.');
-      }
-      let result;
-      try {
-        result = await bash.execute(id, { command: params.command }, signal, onUpdate);
-      } catch (error: any) {
-        throw new Error(printed(String(error?.message ?? error)));
-      }
-      const said = result.content.map((part: any) => part.text ?? "").join("");
-      return { ...result, content: text(printed(said)), structuredContent: undefined };
-    },
-  });
 
   // ghostd puts the question to the owner when this returns, and ends the turn.
   pi.registerTool({
