@@ -2,7 +2,7 @@
   "products": [
     {
       "id": "ghost",
-      "need": "Your own persona on Omarchy, answered by a model on your machine",
+      "need": "Your own assistant on Omarchy, answered by a model on your machine or a cloud model you choose",
       "name": "Ghost",
       "source": "https://github.com/ferdousbhai/ghost",
       "site": "/ghost",
@@ -60,7 +60,7 @@
     },
     {
       "id": "omacloud",
-      "need": "Your files and settings on every Omarchy computer, end to end encrypted, with versions and machine migration",
+      "need": "Your files and settings on every Omarchy computer, end-to-end encrypted, with versions and machine migration",
       "name": "Omacloud",
       "source": "https://github.com/ferdousbhai/omacloud",
       "cli": "omacloud",
