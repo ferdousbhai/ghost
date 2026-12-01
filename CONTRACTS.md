@@ -387,7 +387,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `GET /api/conversation/transcript` | Paged renderable history projected from the conversation log, `{ messages, total, truncated, readThrough }`: `?limit=` messages (default 1000, at most 2000) from `?offset=` (counted from the oldest, default 0), both whole numbers of zero or more, else `400`, out of `total` (0, not a 404, with no log yet), `truncated` when the page is not all of them. Each message is `{ role, content, entryId }`: `role` is `user`, `assistant`, or `hook`, `content` a part list, and `entryId` unique per message (`e<n>` for log entry n, counting every entry from 0; `e<n>o` for a `!command`'s output). An owner or hook message's optional `contentTruncated: true` marks text cut to the log bound, an assistant message's `errorMessage` a failed turn. An owner `!command` reads as the owner's `!command` followed by its output. |
 | `POST /api/conversation/attachments` | An image body (PNG, JPEG, GIF, or WebP by its bytes, at most 20 MiB) → `201 { path }`, `attachments/<file>` relative to the conversation directory, which need not hold a turn yet. A message names it on its own line as `![image](attachments/<file>)`; the model opens it from its shell and clients show it as a picture. |
 | `GET /api/conversation/attachments/:file` | The stored image. |
-| `POST /api/conversation/handoff` | Ask for a [handoff](#local-model) with `{ instructions?, updateNotes?, compact? }` (both flags default true): `{ handoff: "started" }` when no turn is running and it is written at once in the background, `{ handoff: "after_turn" }` when one is and it is written as that turn ends. `404` with no conversation, `409 conversation_busy` while a handoff is being written. |
+| `POST /api/conversation/handoff` | Ask for a [handoff](#local-model), with no body: `{ handoff: "started" }` when no turn is running and it is written at once in the background, `{ handoff: "after_turn" }` when one is and it is written as that turn ends. `404` with no conversation, `409 conversation_busy` while a handoff is being written. |
 | `POST /api/conversation/stop` | Abort the running turn or `!command`; its stream ends `aborted`. A handoff under way is stopped too, with the turn waiting for it or on its own. With none of them running, `409 conversation_not_streaming`. |
 | `GET\|POST /api/conversation/queue` | Inspect (`{ streaming, followUp }`) or enqueue `{ text }` into a live turn; it runs as the next pass of the same stream, even after a pass that failed. A stop ends the turn without running it. With none running, `409 conversation_not_streaming`; `ghost say --follow-up` then posts the text as a new turn instead. A running `!command` answers `409 conversation_busy`, which `ghost say --follow-up` waits out (for up to ten minutes) before it sends. |
 | `DELETE /api/conversation` | Start over: move the conversation directory to Trash. A running turn refuses it with `409 conversation_busy`; `404` when there is no conversation. |
@@ -748,24 +748,12 @@ starts a pass only on a prompt, so that pass is started on one the extension
 keeps from the model. A stop hook's words answer nothing. The log keeps the
 owner's message as theirs, which is what every client shows.
 A handoff has no tool: a tool is declared on every request, and a handoff is
-rare. The ghost asks for one from its shell, with
-`ghost handoff [text] [--keep-notes] [--keep-conversation]`
+rare. The ghost asks for one from its shell, with `ghost handoff`
 (`POST /api/conversation/handoff`), and so can the owner from a terminal. The
-command returns at once. Asked from inside a turn, the handoff is written in
-the background once that turn ends; with no turn running, at once. It is the
-same pass that ghostd starts on its own when a turn ends past three quarters
-of the context (above):
-
-- the words after the verb are what the handoff should attend to. They are
-  put after the pass's own instruction.
-- `--keep-notes` (`updateNotes: false`) leaves the notes as they are: the
-  pass has no tool at all and only writes its note. Without it the notes are
-  brought up to date first, so that nothing that matters is only in the
-  conversation.
-- `--keep-conversation` (`compact: false`) keeps the conversation as it is,
-  with the note logged beside it, covering nothing. Without it the handoff
-  note replaces the conversation it was written from in every later turn,
-  which is also how a conversation is kept within the model's context.
+command takes no words and no options, and returns at once. Asked from
+inside a turn, the handoff is written in the background once that turn ends;
+with no turn running, at once. It is the same pass that ghostd starts on its
+own when a turn ends past three quarters of the context (above).
 
 A model cannot see how full its context is, and is told of `ghost handoff`
 nowhere else, so past three quarters the extension tells it both, as the

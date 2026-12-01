@@ -460,11 +460,9 @@ impl Answerer for PiAnswerer {
         match &input.tools {
             PassTools::Turn => drop(env.insert("GHOST_PI_HINT".to_string(), "1".to_string())),
             PassTools::Notes(dir) => drop(env.insert("GHOST_PI_NOTES".to_string(), dir.to_string_lossy().into_owned())),
-            PassTools::None => {}
         }
-        let tools = input.tools != PassTools::None;
         let ran = self.with_model(Some(&loading), &stop, |served| {
-            let ran = self.run(&files, tools, prompt, &input.cwd, &env, served, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()));
+            let ran = self.run(&files, true, prompt, &input.cwd, &env, served, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()));
             // The owner may have set pi to another model since it was last asked.
             if served.is_none()
                 && let Some(said) = Self::said(&files)

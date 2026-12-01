@@ -152,7 +152,7 @@ fn assert_has(events: &[Value], expected: Value) {
 
 /// What a handoff asks while the ghost has no notes yet.
 fn handoff_prompt(home: &Scratch) -> String {
-    crate::turn::handoff_prompt(&home.notes_dir(), None, &HandoffRequest::automatic())
+    crate::turn::handoff_prompt(&home.notes_dir(), None)
 }
 
 fn messages(host: &ConversationHost) -> Vec<Value> {
@@ -1101,49 +1101,39 @@ fn the_owners_answer_is_handed_on_as_the_questions_result_and_the_pass_goes_on_f
     assert_eq!((later.prompt.as_str(), &later.history[2]["content"]), ("thanks", &json!("User selected: 2. South pier")));
 }
 
-// `ghost handoff`: a handoff is written in the background as it was asked for, when the running turn ends or at once.
+// `ghost handoff`: a handoff is written in the background, when the running turn ends or at once.
 #[test]
 fn a_handoff_asked_for_is_written_when_the_running_turn_ends_or_at_once() {
     let home = Scratch::new();
     let gate = Gate::default();
-    let said_only = HandoffRequest { instructions: Some("Mind the taxi.".into()), update_notes: false, compact: false };
     let fake = Fake::new(
-        [
-            vec![FakeTurn { gate: Some(gate.clone()), ..says("Done.") }],
-            replies(&["The boat is booked; the taxi is not.", "Yes.", "Boat booked.", "All set."]),
-        ]
-        .concat(),
+        [vec![FakeTurn { gate: Some(gate.clone()), ..says("Done.") }], replies(&["Boat booked.", "Yes.", "Taxi booked.", "All set."])].concat(),
     );
     let host = home.host(&fake);
     // With no conversation there is nothing to hand off.
-    assert_eq!(host.request_handoff(HandoffRequest::automatic()).unwrap_err().status, 404);
+    assert_eq!(host.request_handoff().unwrap_err().status, 404);
     // Asked from inside a turn, as the ghost does from its shell: written when that turn ends.
     let (_events, running) = start(&host, "book the boat");
     fake.wait_for_calls(1);
-    assert_eq!(host.request_handoff(said_only.clone()).unwrap(), json!({ "handoff": "after_turn" }));
+    assert_eq!(host.request_handoff().unwrap(), json!({ "handoff": "after_turn" }));
     gate.release();
     running.join().unwrap();
     fake.wait_for_calls(2);
     // The conversation is nowhere near its context: the handoff was written because it was asked for.
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].prompt, crate::turn::handoff_prompt(&home.notes_dir(), None, &said_only));
-    assert!(calls[1].prompt.contains("Leave your notes as they are.") && calls[1].prompt.ends_with("Asked of this handoff: Mind the taxi."));
-    // A note that replaces nothing is kept beside the conversation: the next turn is handed all of it.
+    assert_eq!(fake.calls()[1].prompt, handoff_prompt(&home));
+    // The note stands for everything before it: it and the owner's words are all the next pass is handed.
     turn(&host, "and the taxi");
-    assert_eq!(fake.calls()[2].history.len(), 2);
-    // Asked with no turn running, as the owner does from a terminal: written at once. By default the note replaces
-    // what it was written from.
-    assert_eq!(host.request_handoff(HandoffRequest::automatic()).unwrap(), json!({ "handoff": "started" }));
+    let next = &fake.calls()[2];
+    assert_eq!(
+        (next.prompt.as_str(), next.history.len()),
+        ("The conversation before this was handed off. Its note:\n\nBoat booked.\n\nand the taxi", 0)
+    );
+    // Asked with no turn running, as the owner does from a terminal: written at once.
+    assert_eq!(host.request_handoff().unwrap(), json!({ "handoff": "started" }));
     fake.wait_for_calls(4);
     assert_eq!(fake.calls()[3].prompt, handoff_prompt(&home));
     turn(&host, "all set?");
-    // The note stands for everything before it: it and the owner's words are all the pass is handed.
-    let later = &fake.calls()[4];
-    assert_eq!(
-        (later.prompt.as_str(), later.history.len()),
-        ("The conversation before this was handed off. Its note:\n\nBoat booked.\n\nall set?", 0)
-    );
+    assert_eq!(fake.calls()[4].prompt, "The conversation before this was handed off. Its note:\n\nTaxi booked.\n\nall set?");
 }
 
 // A document a command changed is shown in the reply where it happened, and never handed back to the model.

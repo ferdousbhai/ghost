@@ -18,7 +18,7 @@ use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::stable_policy_sections;
 use crate::sidecars::{OwnerQuestion, QuestionOption, read_question, read_read_at, remove_question, write_question, write_read_at};
 use crate::text;
-use crate::turn::{Answerer, Answering, HandoffRequest, NO_MODEL, PassEvent, PassInput, PassTools, conversation_messages};
+use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, PassTools, conversation_messages};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ struct State {
     handoff: Option<(u64, Abort)>,
     next_handoff: u64,
     /// A handoff was asked for (`ghost handoff`) while a turn ran: written when the turn ends.
-    asked_handoff: Option<HandoffRequest>,
+    asked_handoff: bool,
     /// What the running turn is doing now, for the desktop's widget: the command it runs, or that it is asking.
     doing: Option<String>,
 }
@@ -490,20 +490,19 @@ impl ConversationHost {
         let Ok(Some(entries)) = read_log(&self.dir()) else { return };
         let mut history = conversation_messages(&entries);
         let used = self.context_used(&history);
-        let (abort, generation, outgrown, request) = {
+        let (abort, generation, outgrown) = {
             let mut state = self.inner.state.lock().unwrap();
             let outgrown = state.outgrown;
             // The ghost asked for one, or the conversation is past three quarters of the context.
-            let asked = state.asked_handoff.take();
-            let due = !history.is_empty() && (asked.is_some() || outgrown || used >= self.context_size() * 3 / 4);
+            let asked = std::mem::take(&mut state.asked_handoff);
+            let due = !history.is_empty() && (asked || outgrown || used >= self.context_size() * 3 / 4);
             if !due || state.shutting_down || state.reserved || state.handoff.is_some() {
                 return;
             }
-            let request = asked.unwrap_or_else(HandoffRequest::automatic);
             state.next_handoff += 1;
             let (generation, abort) = (state.next_handoff, Abort::new());
             state.handoff = Some((generation, abort.clone()));
-            (abort, generation, outgrown, request)
+            (abort, generation, outgrown)
         };
         // Already too long for the note's own request to fit: the note is written from the newest of it that does.
         if outgrown || used >= self.context_size() * 9 / 10 {
@@ -511,7 +510,7 @@ impl ConversationHost {
         }
         let (host, covers) = (self.clone(), entries.len());
         std::thread::spawn(move || {
-            host.write_handoff(history, covers, &abort, &request);
+            host.write_handoff(history, covers, &abort);
             let mut state = host.inner.state.lock().unwrap();
             if state.handoff.as_ref().is_some_and(|(running, _)| *running == generation) {
                 state.handoff = None;
@@ -520,7 +519,7 @@ impl ConversationHost {
         });
     }
 
-    fn write_handoff(&self, history: Vec<Value>, covers: usize, abort: &Abort, request: &HandoffRequest) {
+    fn write_handoff(&self, history: Vec<Value>, covers: usize, abort: &Abort) {
         let counted = self.inner.state.lock().unwrap().context;
         let notes = self.notes_dir();
         // Made for the ghost, private as the conversation is, so its first document needs no `mkdir`.
@@ -531,12 +530,12 @@ impl ConversationHost {
                 return;
             }
         }
-        let prompt = crate::turn::handoff_prompt(&notes, crate::notes::listing(&notes).as_deref(), request);
+        let prompt = crate::turn::handoff_prompt(&notes, crate::notes::listing(&notes).as_deref());
         // Nobody is watching a handoff, and the owner is not there to be asked.
         let quiet: Emit = Arc::new(|_| {});
         let ask: crate::turn::Ask = Arc::new(|_, _| Err("a handoff asks the owner nothing.".to_string()));
-        // Its tools are the three that read and write the documents, and nothing else; or none.
-        let tools = if request.update_notes { PassTools::Notes(notes.clone()) } else { PassTools::None };
+        // Its tools are the three that read and write the notes, and nothing else.
+        let tools = PassTools::Notes(notes.clone());
         let written = self.run_pass(prompt, history, &quiet, &mut 0, abort, ask, tools);
         // The handoff's own requests are not the conversation: what the last turn counted still stands.
         self.inner.state.lock().unwrap().context = counted;
@@ -566,8 +565,6 @@ impl ConversationHost {
             return;
         }
         // The log keeps what the handoff did to the documents; later turns are handed only the note and the index (`conversation_messages`).
-        // A note that replaces nothing covers nothing (`conversation_messages`): it is kept beside the conversation.
-        let covers = if request.compact { covers } else { 0 };
         // Later turns are told which notes this handoff wrote, so they know where what it knew now is.
         let wrote: Vec<String> = content
             .iter()
@@ -586,7 +583,7 @@ impl ConversationHost {
         if self.require_conversation().is_err() || append_log(&self.dir(), &[logged]).is_err() {
             return;
         }
-        if request.compact {
+        {
             let mut state = self.inner.state.lock().unwrap();
             state.context = None;
             state.outgrown = false;
@@ -990,17 +987,17 @@ impl ConversationHost {
         json!({ "streaming": turn.is_some(), "followUp": turn.map(|turn| turn.follow_ups.clone()).unwrap_or_default() })
     }
 
-    /// Hand the conversation off as asked (`ghost handoff`): at once in the
+    /// Hand the conversation off now (`ghost handoff`): at once in the
     /// background when no turn is running, else when the running one ends,
-    /// since the ghost asks from inside its own turn. The newest asking stands.
-    pub fn request_handoff(&self, request: HandoffRequest) -> Result<Value> {
+    /// since the ghost asks from inside its own turn.
+    pub fn request_handoff(&self) -> Result<Value> {
         self.require_conversation()?;
         let running = {
             let mut state = self.inner.state.lock().unwrap();
             if state.handoff.is_some() {
                 return Err(GhostError::new("conversation_busy", "A handoff is already being written.", 409));
             }
-            state.asked_handoff = Some(request);
+            state.asked_handoff = true;
             state.admission.is_some()
         };
         if !running {

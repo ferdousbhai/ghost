@@ -639,16 +639,14 @@ fn a_handoff_is_asked_for_over_the_api_and_written_when_the_running_turn_ends() 
     assert_eq!(daemon.post("/api/conversation/handoff", &json!({})).status, 404);
     let response = daemon.open_turn(&turn_body("hold"));
     daemon.fake.wait_for_calls(1);
-    let wrong = daemon.post("/api/conversation/handoff", &json!({ "compact": "no" }));
-    assert_eq!((wrong.status, wrong.json()["error"]["message"].as_str()), (400, Some("\"compact\" must be true or false.")));
-    let asked = daemon.post("/api/conversation/handoff", &json!({ "instructions": " Mind the taxi. ", "updateNotes": false }));
+    let asked = daemon.post("/api/conversation/handoff", &json!({}));
     assert_eq!((asked.status, asked.json()), (200, json!({ "handoff": "after_turn" })));
     gate.release();
     finish(response);
-    // The handoff's own pass, asked as the request said: the notes left alone, and what to attend to.
+    // The handoff's own pass: the notes first, then the note.
     daemon.fake.wait_for_calls(2);
     let prompt = &daemon.fake.calls()[1].prompt;
-    assert!(prompt.contains("Leave your notes as they are.") && prompt.ends_with("Asked of this handoff: Mind the taxi."), "{prompt}");
+    assert!(prompt.starts_with("This conversation is being handed off.") && prompt.contains("First, update your notes"), "{prompt}");
 }
 
 // ── GET /api/events ─────────────────────────────────────────────────────

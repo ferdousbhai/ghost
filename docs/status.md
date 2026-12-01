@@ -99,8 +99,7 @@ Git history.
      for a handoff itself with `ghost handoff`, from its shell (a tool until
      the same day, dropped so that nothing is declared for it on every
      request): the background pass that keeps the notes and writes the
-     handoff note, with what the ghost wants minded, and optionally without
-     touching the notes or without replacing the conversation. It is told
+     handoff note. The command takes no words and no options. It is told
      of the command when its context passes three quarters, and nowhere
      else. `character.md` is `instructions.md`, with a new seed. A
      Markdown document a command changes is shown in the reply with its

@@ -178,29 +178,21 @@ fn write_token(path: &Path, letter: char) {
 // ── The conversation ────────────────────────────────────────────────────
 
 #[test]
-fn handoff_asks_for_one_as_it_was_typed_and_says_when_it_is_written() {
-    let daemon = fake(|request, responder| match request.line().as_str() {
-        "POST /api/conversation/handoff" => {
-            let waits = request.body.as_ref().is_some_and(|body| body["instructions"].is_string());
-            responder.json(200, &json!({ "handoff": if waits { "after_turn" } else { "started" } }))
-        }
-        _ => unexpected(responder),
-    });
-    let said = daemon.run(&["handoff"]);
-    assert_eq!((said.code, said.stdout.as_str()), (0, "Handing off.\n"));
-    // From inside a turn, as the ghost runs it; the words after the verb are what the handoff is to attend to.
-    let asked = daemon.run(&["handoff", "Mind", "the taxi.", "--keep-notes", "--keep-conversation"]);
-    assert_eq!((asked.code, asked.stdout.as_str()), (0, "A handoff will be written when this turn ends.\n"));
-    let quiet = daemon.run(&["handoff", "-q"]);
-    assert_eq!((quiet.code, quiet.stdout.as_str()), (0, ""));
-    assert_eq!(
-        daemon.requests(),
-        vec![
-            sent("POST /api/conversation/handoff", json!({ "updateNotes": true, "compact": true })),
-            sent("POST /api/conversation/handoff", json!({ "instructions": "Mind the taxi.", "updateNotes": false, "compact": false })),
-            sent("POST /api/conversation/handoff", json!({ "updateNotes": true, "compact": true })),
-        ]
-    );
+fn handoff_asks_for_one_and_says_when_it_is_written() {
+    // From a terminal no turn is running; the ghost runs it from inside its own.
+    for (state, sentence) in [("started", "Handing off.\n"), ("after_turn", "A handoff will be written when this turn ends.\n")] {
+        let daemon = fake(move |request, responder| match request.line().as_str() {
+            "POST /api/conversation/handoff" => responder.json(200, &json!({ "handoff": state })),
+            _ => unexpected(responder),
+        });
+        let said = daemon.run(&["handoff"]);
+        assert_eq!((said.code, said.stdout.as_str()), (0, sentence));
+        let quiet = daemon.run(&["handoff", "-q"]);
+        assert_eq!((quiet.code, quiet.stdout.as_str()), (0, ""));
+        assert_eq!(daemon.requests(), vec![sent("POST /api/conversation/handoff", json!({})); 2]);
+        // It takes no words and no options.
+        assert_eq!(daemon.run(&["handoff", "now"]).code, 2);
+    }
 }
 
 #[test]

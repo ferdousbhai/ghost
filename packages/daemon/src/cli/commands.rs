@@ -109,15 +109,9 @@ pub fn new_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost handoff [text]`: the notes brought up to date and a short note written in the background, which
-/// replaces the conversation. `--keep-notes` leaves the notes as they are; `--keep-conversation` keeps it beside the note.
+/// `ghost handoff`: the notes brought up to date and a short note written in the background, which replaces the conversation.
 pub fn handoff_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let instructions = ctx.parsed.positionals.join(" ");
-    let mut body = json!({ "updateNotes": !ctx.parsed.boolean("keep-notes"), "compact": !ctx.parsed.boolean("keep-conversation") });
-    if !instructions.trim().is_empty() {
-        body["instructions"] = json!(instructions.trim());
-    }
-    let response = ctx.request("POST", "/api/conversation/handoff", Some(&body))?;
+    let response = ctx.request("POST", "/api/conversation/handoff", Some(&json!({})))?;
     let waits = response["handoff"] == "after_turn";
     ctx.emit(&response, || {
         Rendered::Secondary(if waits { "A handoff will be written when this turn ends.\n".to_string() } else { "Handing off.\n".to_string() })

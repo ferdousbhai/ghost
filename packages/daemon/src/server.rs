@@ -504,20 +504,7 @@ impl Shared {
                 host.stop_turn()?;
                 ok(json!({ "stopped": true }))
             }
-            Route::Handoff => {
-                let body = context.body()?;
-                let flag = |name: &str| match body.get(name) {
-                    None => Ok(true),
-                    Some(Value::Bool(value)) => Ok(*value),
-                    Some(_) => Err(GhostError::invalid(format!("\"{name}\" must be true or false."))),
-                };
-                let instructions = body.get("instructions").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
-                ok(host.request_handoff(crate::turn::HandoffRequest {
-                    instructions: instructions.map(str::to_string),
-                    update_notes: flag("updateNotes")?,
-                    compact: flag("compact")?,
-                })?)
-            }
+            Route::Handoff => ok(host.request_handoff()?),
             Route::QueueGet => ok(host.queued_messages()),
             Route::QueuePost => {
                 let body = context.body()?;

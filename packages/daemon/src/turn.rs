@@ -43,23 +43,6 @@ pub enum PassEvent {
     },
 }
 
-/// A handoff as it is asked for: by `ghost handoff`, or by ghostd as the context fills (`automatic`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct HandoffRequest {
-    /// What the handoff's writer is to attend to.
-    pub instructions: Option<String>,
-    /// Whether the notes are brought up to date first.
-    pub update_notes: bool,
-    /// Whether the note replaces the conversation before it in later turns.
-    pub compact: bool,
-}
-
-impl HandoffRequest {
-    pub fn automatic() -> Self {
-        Self { instructions: None, update_notes: true, compact: true }
-    }
-}
-
 pub struct PassInput {
     /// What this pass answers: the owner's message, or a hook's feedback.
     pub prompt: String,
@@ -82,10 +65,8 @@ pub struct PassInput {
 pub enum PassTools {
     /// A turn's: the shell and the question.
     Turn,
-    /// A handoff's that keeps the notes: `read`, `edit` and `write`, on the files of this directory alone.
+    /// A handoff's: `read`, `edit` and `write`, on the files of this directory alone.
     Notes(PathBuf),
-    /// A handoff's that writes its note and touches nothing.
-    None,
 }
 
 /// The question and the answers offered; an error is said to the model.
@@ -196,32 +177,17 @@ fn tool_message(id: &str, name: &str, args: &Value, output: Option<&str>) -> Val
 }
 
 /// What a handoff's writer is asked, in the background: to bring the ghost's
-/// notes (`notes.rs`) up to date, unless the request leaves them, then to
-/// write the handoff note that, with them, replaces the conversation, or is
-/// kept beside it. It is sent as the conversation's next message, so a model
-/// that keeps what it has read has already read everything before it.
-/// `listing` is the notes there are, which the writer has no way to list.
-pub fn handoff_prompt(notes_dir: &Path, listing: Option<&str>, request: &HandoffRequest) -> String {
-    let mut asked = if request.compact {
-        "This conversation is being handed off. Your notes and the handoff note that you write now replace it.".to_string()
-    } else {
-        "Write a handoff note for this conversation. The conversation stays as it is.".to_string()
-    };
-    if request.update_notes {
-        let have = listing.map_or_else(String::new, |listing| format!(" The notes are:\n{listing}\n"));
-        let then = if have.is_empty() { " Then reply" } else { "Then reply" };
-        asked.push_str(&format!(
-            " First, update your notes with read, edit and write, which work only on the files of {}. The owner reads them too. Record what matters: what the owner asked for and decided, what you did and found, what is still open, and what you were told to remember. Give exact names, paths, numbers and dates. Update the note that covers a subject; do not write a second. To delete a note, write its file empty.{have}{then}",
-            crate::persona::quoted_path(notes_dir)
-        ));
-    } else {
-        asked.push_str(" Leave your notes as they are. Reply");
-    }
-    asked.push_str(" with only a short handoff note: what you were doing, and what the owner waits for.");
-    if let Some(instructions) = request.instructions.as_deref().map(str::trim).filter(|instructions| !instructions.is_empty()) {
-        asked.push_str(&format!("\n\nAsked of this handoff: {instructions}"));
-    }
-    asked
+/// notes (`notes.rs`) up to date, then to write the handoff note that, with
+/// them, replaces the conversation. It is sent as the conversation's next
+/// message, so a model that keeps what it has read has already read
+/// everything before it. `listing` is the notes there are, which the writer
+/// has no way to list.
+pub fn handoff_prompt(notes_dir: &Path, listing: Option<&str>) -> String {
+    let have = listing.map_or_else(|| " ".to_string(), |listing| format!(" The notes are:\n{listing}\n"));
+    format!(
+        "This conversation is being handed off. Your notes and the handoff note that you write now replace it. First, update your notes with read, edit and write, which work only on the files of {}. The owner reads them too. Record what matters: what the owner asked for and decided, what you did and found, what is still open, and what you were told to remember. Give exact names, paths, numbers and dates. Update the note that covers a subject; do not write a second. To delete a note, write its file empty.{have}Then reply with only a short handoff note: what you were doing, and what the owner waits for.",
+        crate::persona::quoted_path(notes_dir)
+    )
 }
 const HANDOFF_OPENING: &str = "The conversation before this was handed off. Its note:\n\n";
 /// The prefix Claude Code and Codex put on a Stop hook's continuation prompt.
@@ -247,8 +213,7 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
     // The newest handoff note, then everything it does not cover: what was said while it was being written, and since.
     let note = entries.iter().enumerate().rev().find_map(|(index, entry)| match entry {
         LogEntry::Assistant { content, .. } => content.iter().find_map(|part| match part {
-            // One that covers nothing was kept beside the conversation, and replaces none of it.
-            AssistantPart::Handoff { text, covers, notes } if *covers > 0 => Some(((*covers).min(index), text.as_str(), notes.as_deref())),
+            AssistantPart::Handoff { text, covers, notes } => Some(((*covers).min(index), text.as_str(), notes.as_deref())),
             _ => None,
         }),
         _ => None,

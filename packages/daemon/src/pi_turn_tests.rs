@@ -506,13 +506,6 @@ fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alo
     assert_eq!(ends[2].1, "The Heron, north pier\n");
     assert_eq!(ends[3].1, "Deleted.");
     assert!(ends[4].1.contains("Only the files of") && ends[5].1.contains("Only the files of"), "{ends:?}");
-
-    // A handoff that leaves the notes alone has no tool at all.
-    let server = FakeServer::start(vec![Reply::Text("noted")]);
-    let mut bare = home.input("Write the note.");
-    bare.tools = PassTools::None;
-    assert_eq!(turn(&answerer(&server, &home, &pi), &bare).0, Ok(()));
-    assert!(server.requests()[0].get("tools").is_none());
 }
 
 #[test]
