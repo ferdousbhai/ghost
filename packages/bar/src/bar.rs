@@ -97,9 +97,14 @@ pub struct Bar {
     live: RefCell<Option<Abort>>,
     /// The answer on screen ended while the owner could see it: putting the bar away puts it away for good.
     seen: Cell<bool>,
+    /// Counts each time the bar is shown or sent away, so a fade that was overtaken leaves the bar alone.
+    shown: Cell<u64>,
     /// A cloud model answers the ghost, as it last said.
     cloud: Cell<bool>,
 }
+
+/// How long the bar takes to fade off the screen once the ghost has the message.
+const FADE: Duration = Duration::from_millis(160);
 
 /// The transcript (`GET /api/conversation/transcript`) as exchanges: all the ghost said, under what it answered.
 /// Its reasoning, its commands and what they printed are `ghost show`'s to list.
@@ -280,6 +285,7 @@ impl Bar {
             dirty: Cell::new(false),
             live: RefCell::new(None),
             seen: Cell::new(false),
+            shown: Cell::new(0),
             cloud: Cell::new(false),
         });
 
@@ -331,6 +337,11 @@ impl Bar {
         // Summoned again (a second `ghost-bar`): the prompt, with the keyboard. omui's own handler shows the window.
         let this = bar.clone();
         app.connect_activate(move |_| this.summon());
+        // Summoning by name too: what the scripted run does, where a second launch is not to be had.
+        let summon = gtk::gio::SimpleAction::new("summon", None);
+        let this = bar.clone();
+        summon.connect_activate(move |_, _| this.summon());
+        app.add_action(&summon);
 
         // Its screen is known once it is on one.
         let this = bar.clone();
@@ -355,8 +366,13 @@ impl Bar {
     /// The prompt back with the keyboard, and the conversation as it now is (the `ghost` command and the phone's
     /// page write to the same one).
     fn summon(self: &Rc<Self>) {
+        self.shown.set(self.shown.get() + 1);
+        if let Some(root) = self.window.child() {
+            root.set_opacity(1.0);
+        }
         self.entry.set_visible(true);
-        self.window.set_visible(true);
+        // Presented, not only shown: a bar that faded away is given the keyboard again.
+        self.window.present();
         self.entry.grab_focus();
         let this = self.clone();
         glib::spawn_future_local(async move {
@@ -383,10 +399,44 @@ impl Bar {
     /// Off the screen. A turn that is running runs on, and is on screen again when the bar is summoned; an answer
     /// that had ended is not, though Up brings it back.
     fn put_away(&self) {
+        self.shown.set(self.shown.get() + 1);
         self.window.set_visible(false);
         if self.seen.get() {
             self.clear();
         }
+    }
+
+    /// The ghost has the message and is working: the bar fades off the screen and leaves it to the owner. The
+    /// widget in the desktop's bar says the ghost is working, and lights when it has answered or asks; summoned
+    /// then, the bar shows what it said. Summoned sooner, it shows the turn so far.
+    fn fade_away(self: &Rc<Self>) {
+        let Some(root) = self.window.child() else { return self.put_away() };
+        let fading = self.shown.get() + 1;
+        self.shown.set(fading);
+        let (this, started) = (self.clone(), std::time::Instant::now());
+        glib::timeout_add_local(Duration::from_millis(16), move || {
+            // Summoned or put away meanwhile: that stands.
+            if this.shown.get() != fading {
+                return glib::ControlFlow::Break;
+            }
+            let left = 1.0 - started.elapsed().as_secs_f64() / FADE.as_secs_f64();
+            if left > 0.0 {
+                root.set_opacity(left);
+                return glib::ControlFlow::Continue;
+            }
+            this.window.set_visible(false);
+            root.set_opacity(1.0);
+            glib::ControlFlow::Break
+        });
+    }
+
+    /// On the screen again as it was, a fade under way or done: there is something the owner has to see.
+    fn back(&self) {
+        self.shown.set(self.shown.get() + 1);
+        if let Some(root) = self.window.child() {
+            root.set_opacity(1.0);
+        }
+        self.window.set_visible(true);
     }
 
     fn clear(&self) {
@@ -493,7 +543,8 @@ impl Bar {
         }
         // What is on screen has been looked at: the conversation is read, which is what puts the desktop's widget out.
         // An answer that ended while the bar was away waits until the bar is summoned.
-        if self.window.is_visible() && transcript.is_ok() && conversation["unread"] == true {
+        let unread = self.window.is_visible() && transcript.is_ok() && conversation["unread"] == true;
+        if unread {
             let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(json!({}))).await;
         }
         match transcript {
@@ -508,6 +559,16 @@ impl Bar {
         self.scroll.update_property(&[Property::Label("Answer")]);
         let offered = offered_by(&conversation);
         self.rows(&offered, Vec::new());
+        // Summoned to an answer not read yet, with nothing of it on screen (this bar did not carry the turn): it is shown.
+        if unread
+            && offered.is_empty()
+            && self.at.get().is_none()
+            && self.text.borrow().trim().is_empty()
+            && let Some(exchange) = self.exchanges.borrow().last()
+        {
+            self.show(&self.asked, &exchange.asked);
+            self.say(&exchange.said);
+        }
         // A question waits on screen for its answer: what the ghost said, without the answers it numbered there (they
         // are the buttons), and the prompt, for an answer of the owner's own.
         if !offered.is_empty()
@@ -659,8 +720,17 @@ impl Bar {
             loop {
                 match events.try_recv() {
                     Ok(Ok(event)) => {
+                        // The daemon has the message: the screen is the owner's again while the ghost works.
+                        // (Not under GHOST_BAR_STAYS, which the scripted run sets where it goes on to press keys.)
+                        if !taken && std::env::var_os("GHOST_BAR_STAYS").is_none() {
+                            this.fade_away();
+                        }
                         taken = true;
                         closed |= matches!(event["type"].as_str(), Some("done" | "error"));
+                        // A turn that failed is said where the owner sent it from, not left for them to find.
+                        if event["type"] == "error" {
+                            this.back();
+                        }
                         this.on_event(&event);
                     }
                     Ok(Err(error)) => {

@@ -95,12 +95,16 @@ for script in "${scripts[@]}"; do
   machine=$root/machine-${name%.jsonl}
   mkdir -p "$machine/home"
   no_model=(HOME="$machine/home" GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
+  # The bar fades away once the ghost has a message, and broadway gives a window hidden and shown again no keyboard:
+  # only the script that is about the fade lets it, and presses no key after.
+  stays=(GHOST_BAR_STAYS=1)
+  [[ $name != fade.jsonl ]] || stays=()
   case $name in
     elsewhere.jsonl) elsewhere=(GHOST_AT="http://127.0.0.1:$serve_port" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token) ;;
     offer.jsonl | offer-click.jsonl) stand_in_tailnet "$machine" "http://localhost:$serve_port"; elsewhere=("${no_model[@]}") ;;
     offer-none.jsonl) stand_in_tailnet "$machine"; elsewhere=("${no_model[@]}") ;;
   esac
-  (cd "$shots" && exec env -u WAYLAND_DISPLAY -u DISPLAY -u GTK_THEME "${elsewhere[@]}" \
+  (cd "$shots" && exec env -u WAYLAND_DISPLAY -u DISPLAY -u GTK_THEME "${elsewhere[@]}" "${stays[@]}" \
     DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TZ=UTC \
     GDK_BACKEND=broadway BROADWAY_DISPLAY=":$display" OMUI_QA=1 OMUI_QA_INPUT="127.0.0.1:$input_port" OMUI_QA_FD=3 \
     timeout "${OMUI_QA_TIMEOUT:-120}" "$binary" < "$script" 3> "$root/answers") &

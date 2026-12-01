@@ -176,8 +176,10 @@ BarWidget {
     bar: root.bar
     // The ghost; in outline while it works; struck through when there is none.
     text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
-    // The bar's own active colour, as the Agents widget turns: it waits on you.
-    active: root.state_ === "asking" || root.state_ === "unread"
+    // Lit in the theme's yellow while it works, as a working agent is in herdr on the terminal's own palette,
+    // and in the bar's active colour, as the Agents widget turns, when it waits on you: it asks, or it has answered.
+    active: root.state_ === "working" || root.state_ === "asking" || root.state_ === "unread"
+    activeColor: root.state_ === "working" ? Commons.Color.warning : (root.bar ? root.bar.urgent : Commons.Color.urgent)
     dimmed: root.state_ === "away"
     tooltipText: strings.t("tooltip.hint").arg(root.standing)
     onPressed: function(mouseButton) {

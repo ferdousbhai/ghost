@@ -1,0 +1,18 @@
+# Once the ghost has the message the bar fades off the screen while it works, and summoned again it shows what the
+# ghost said. Every other script runs with GHOST_BAR_STAYS, since broadway gives a window that was hidden and shown
+# again no keyboard, and they go on to press keys. dev/qa.sh runs it.
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"type","text":"When does the boat leave?"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"window","name":"Ghost","visible":false,"timeout_ms":15000}
+{"do":"action","name":"app.summon"}
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+# What was asked, the whole answer, and the prompt again for the next thing.
+{"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
+{"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}
+{"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"text-box","name":"Ask your ghost","visible":true}
+{"do":"shot","path":"qa-bar-fade.png"}
+{"do":"quit"}

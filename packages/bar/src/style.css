@@ -17,7 +17,7 @@
   border: 1px solid alpha(@om_border, 0.8);
   border-radius: 10px;
   padding: 10px 14px;
-  font-size: 1.15em;
+  font-size: 1.3em;
 }
 .bar-entry:focus-within { border-color: @om_accent; }
 /* The field is the prompt's own box: it draws none of its own. */

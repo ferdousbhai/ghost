@@ -206,9 +206,11 @@ which shows what was said, does not show it.
 ### The widget
 
 The ghost has an icon in Omarchy's bar (`packages/plugin`, id
-`ferdousbhai.ghost`): the ghost at rest, in outline while a turn runs, in the
-bar's active colour when it has a question or an answer not yet looked at, and
-struck through when no daemon runs. A click summons the bar's prompt
+`ferdousbhai.ghost`): the ghost at rest; in outline and the theme's yellow while a turn
+runs (the shell's `warning` colour, which is what a working agent has in
+herdr on the terminal's own palette); in the bar's active colour when it has
+a question or an answer not yet looked at; and struck through when no daemon
+runs. A click summons the bar's prompt
 (`ghost-bar`). A right click drops a card: what answers it; an open question with its answers to pick from; the command a running
 turn is on, with Stop; and whether a phone can reach it, with its link to
 copy. The card shows no word of the conversation but an open question, and it
@@ -606,7 +608,13 @@ icons. Removing it preserves owner data.
   surface. It is Rust and GTK 4, a layer-shell surface (`gtk4-layer-shell`; a
   plain undecorated window where the display has none) that is the whole
   screen, clear but for the bar, and has the keyboard while it is on screen:
-  Escape or a click off the bar puts it away. It has
+  Escape or a click off the bar puts it away. Once the ghost has a message
+  the bar fades off the screen by itself and leaves it to the owner while
+  the ghost works; the widget says it is working, and lights when it has
+  answered or asks. Summoned then, by a click on the widget or the key, the
+  bar shows what the ghost said, a question with its answers as an answer is
+  shown, and marks the conversation read. Summoned sooner it shows the turn
+  so far, and a turn that fails brings the bar back to say so. It has
   [omui](https://github.com/ferdousbhai/omui)'s look. It is a client of the
   API and keeps no data; putting it away stops nothing. It finds the daemon
   with the CLI's own client (`ghostd::client`), afresh for each request; a
