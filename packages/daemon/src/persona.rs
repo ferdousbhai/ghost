@@ -4,7 +4,7 @@
 use crate::home::INSTRUCTIONS_FILENAME;
 use std::path::Path;
 
-pub const FIRST_MEETING_SECTION: &str = "## First meeting\n\nIn quiet moments learn about the owner, one question at a time, and let them shape how you work. When ready, draft your instructions (`instructions.md`). Drop the subject if they are uninterested.";
+pub const FIRST_MEETING_SECTION: &str = "## First meeting\n\nWhen the owner has no task for you, learn about them. Ask one question at a time, and let them decide how you work. When you know enough, draft your instructions (`instructions.md`). Stop if they are not interested.";
 
 pub struct GhostSystemPromptInput<'a> {
     pub instructions: Option<&'a str>,
@@ -31,7 +31,7 @@ fn instructions_policy_section(home_dir: &Path) -> String {
     [
         "## Instructions file".to_string(),
         format!(
-            "{instructions_path} holds your instructions, re-read every turn: how you write, how you show things, and what the owner told you to do always, at most 20,000 characters. Show the owner a draft and get their yes before writing it; rewrite it for no one else."
+            "{instructions_path} holds your instructions: how you write, how you show things, and the owner's standing instructions. It can have at most 20,000 characters. Show the owner a draft and get their yes before you write it. Do not rewrite it for another person."
         ),
     ]
     .join("\n")
@@ -70,6 +70,6 @@ mod tests {
         assert!(prompt.starts_with(
             "# Casper\n\nI print.\n\n\n## Instructions file\n\"/home/owner/.local/share/ghost/instructions.md\" holds your instructions"
         ));
-        assert!(prompt.ends_with("rewrite it for no one else.\n\n## Extra\nmore\n"));
+        assert!(prompt.ends_with("Do not rewrite it for another person.\n\n## Extra\nmore\n"));
     }
 }

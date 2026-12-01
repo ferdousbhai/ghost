@@ -162,7 +162,7 @@ pub(crate) fn local_tools() -> Value {
         "type": "function",
         "function": {
             "name": "handoff",
-            "description": "Have this conversation handed off once the turn ends: in the background a copy of you brings your notes up to date from it, then writes the handoff note that replaces it. Call it when your context is nearly full or a piece of work is done.",
+            "description": "Hand off this conversation when the turn ends. In the background, a copy of you updates your notes from the conversation, then writes the handoff note that replaces it. Call this when your context is almost full or a piece of work is complete.",
             "parameters": {
                 "type": "object",
                 "properties": {
