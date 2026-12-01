@@ -775,10 +775,11 @@ directory, with the conversation's environment, no sandbox and no
 confirmation. The owner's products are command lines with a skill each under
 `~/.agents/skills`, so the shell is how the model searches, reads, writes and
 acts, and how it runs a coding agent, by that agent's own command. The
-Ghost section names no agent and no command: it says that
-`omarchy default agent` names the owner's, whichever of Omarchy's agents
-that is, a model on the machine among them. Ghost teaches the model no
-command for this, and keeps no list of agents.
+Ghost section names no agent and no command. Which agents the owner has,
+which is the default, their accounts and limits, and the models on the
+machine are Omarchy's to say (`omarchy default agent`, `omarchy agent`), and
+the section already sends the model to Omarchy's commands and skill. Ghost
+keeps no list of agents.
 
 pi runs the model's commands until it answers without one. There is no
 cap on rounds, no final round without the tool, and no trimming of the

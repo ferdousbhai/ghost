@@ -429,7 +429,7 @@ fn the_system_prompt_keeps_its_sections_in_order() {
     let persona = &fake.calls()[0].persona;
     let at = |text: &str| persona.find(text).unwrap_or_else(|| panic!("{text} is not in the prompt"));
     assert!(at("\n\n## Instructions file\n") < at("\n\n## Ghost\n"));
-    assert!(at("\n\n## Ghost\n") < at("`omarchy default agent` names it.\n\n## Owner context\n"));
+    assert!(at("\n\n## Ghost\n") < at("before the first use.\n\n## Owner context\n"));
 }
 
 #[test]
