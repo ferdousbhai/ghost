@@ -145,7 +145,7 @@ is instructions and not a persona to choose among. The seed
 ([`home.rs`](packages/daemon/src/home.rs)) asks for short, plain sentences
 close to Simplified Technical English, and for anything longer than a few
 lines, or with structure, to be a Markdown document in the owner's Notes
-folder, with a Mermaid diagram where a picture is clearer. A seeded or blank
+folder. A seeded or blank
 file marks onboarding; the ghost shows the owner a draft and waits for
 confirmation before replacing it.
 
