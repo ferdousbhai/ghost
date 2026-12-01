@@ -414,28 +414,26 @@ fn pi_for_owner(ctx: &mut Context, command: &[&str], from: usize, terminal: bool
 
 pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
     let chosen = ctx.parsed.positionals.first().cloned();
+    if ctx.parsed.positionals.len() > 1 && !matches!(chosen.as_deref(), Some("list" | "login")) {
+        return Err(CliError::usage("ghost model takes a second word only after list or login."));
+    }
     let body = match chosen.as_deref() {
         None => json!({ "model": ctx.request("GET", "/api/ghost", None)?.get("model").cloned().unwrap_or(Value::Bool(false)) }),
         Some("local") => ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "local" })))?,
-        Some("cloud") => {
-            // Which cloud model, by pi's own name for it; without one, the model pi is set to.
-            let named = ctx.parsed.positionals.get(1).cloned();
-            if let Some(named) = &named
-                && crate::config::model_choice(named).is_none_or(|(_, name)| name.is_none())
-            {
-                return Err(CliError::usage(format!(
-                    "\"{named}\" is not a model as pi names one, <provider>/<model>: `ghost model list` shows them."
-                )));
-            }
+        // A cloud model: `cloud` is the model pi is set to, and a name with a slash in it is that model, by pi's own
+        // name for it. Either is the owner's to choose, at a terminal, told once what it costs.
+        Some(said) if said == "cloud" || crate::config::model_choice(said).is_some_and(|(_, named)| named.is_some()) => {
             if !(ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty) {
                 return Err(CliError::usage("A cloud model is chosen by its owner at a terminal: run `ghost model cloud` in one."));
             }
-            ctx.out(&format!("{CLOUD_COST}\nType yes to choose it (anything else changes nothing): "));
+            // Which model it is: pi's own, or the one named.
+            let cost = if said == "cloud" { CLOUD_COST.to_string() } else { CLOUD_COST.replace("the model pi is set to", said) };
+            ctx.out(&format!("{cost}\nType yes to choose it (anything else changes nothing): "));
             if typed_line(&mut ctx.runtime.stdin.reader) != "yes" {
                 ctx.out("Nothing was changed.\n");
                 return Ok(EXIT_SUCCESS);
             }
-            ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": named.as_deref().unwrap_or("cloud") })))?
+            ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": said })))?
         }
         // The models and the sign in are pi's: these two are pi's own commands, run for the owner.
         Some("list") => return pi_for_owner(ctx, &["--list-models"], 1, false),
@@ -445,11 +443,13 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
             }
             return pi_for_owner(ctx, &["auth", "login"], 1, true);
         }
-        Some(other) => return Err(CliError::usage(format!("ghost model does not know \"{other}\"; use local, cloud, list or login."))),
+        Some(other) => {
+            return Err(CliError::usage(format!(
+                "ghost model does not know \"{other}\"; use local, cloud, a model as `ghost model list` names it (<provider>/<model>), list or login."
+            )));
+        }
     };
-    if ctx.parsed.positionals.len() > 1 && chosen.as_deref() != Some("cloud") {
-        return Err(CliError::usage("ghost model takes a second word only after cloud, list or login."));
-    }
+
     let machine = ctx.client()?.machine().map(str::to_string);
     let sentence = format!("{}\n", answers(&body["model"], machine.as_deref()));
     ctx.emit(&body, || match chosen {

@@ -158,7 +158,7 @@ Omarchy offers a model only where it has measured one for the machine's GPU;
 A machine that cannot run a model can have a cloud model answer instead,
 by your choice alone: `ghost model cloud`, in a terminal, says what that
 costs and asks for a typed `yes`. `ghost model list` shows the models,
-`ghost model cloud <provider>/<model>` chooses one of them, and
+`ghost model <provider>/<model>` chooses one of them, and
 `ghost model login <provider>` signs you in to its provider; all three
 hand to `pi`, which keeps the models and the sign in. Each turn then sends the model's provider
 the ghost's whole prompt, the conversation, and everything its commands

@@ -159,7 +159,7 @@ fn failure(message: &str) -> String {
 
 /// What a cloud model's failure is followed by: the model and the sign in are pi's, so the way out is pi's commands.
 /// A conversation that is too long is not helped by either, and a model on this machine is Omarchy's to set up.
-pub(crate) const WAY_OUT: &str = "To use another model, run `ghost model cloud <provider>/<model>` (`ghost model list` shows them). To sign in to a provider, run `ghost model login <provider>`.";
+pub(crate) const WAY_OUT: &str = "To use another model, run `ghost model <provider>/<model>` (`ghost model list` shows them). To sign in to a provider, run `ghost model login <provider>`.";
 
 fn with_way_out(failed: String, cloud: bool) -> String {
     if cloud && !failed.starts_with(crate::turn::NO_FIT) { format!("{failed}\n\n{WAY_OUT}") } else { failed }

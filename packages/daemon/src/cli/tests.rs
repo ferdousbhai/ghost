@@ -1296,13 +1296,16 @@ fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_termin
     assert!(commands::CLOUD_COST.contains("leave") || commands::CLOUD_COST.contains("sends"));
 
     // A cloud model named by pi's own name for it: the same question, and that name is what the daemon is told.
-    let named = run_at_a_terminal(&daemon, &["model", "cloud", "anthropic/claude-opus-5-5"], "yes\n");
+    let named = run_at_a_terminal(&daemon, &["model", "anthropic/claude-opus-5-5"], "yes\n");
     assert_eq!(named.code, 0, "{}", named.stderr);
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "anthropic/claude-opus-5-5" })))));
     let asked_of = daemon.requests().len();
-    let unknown = run_at_a_terminal(&daemon, &["model", "cloud", "opus"], "yes\n");
-    assert_eq!((unknown.code, unknown.stdout.as_str()), (2, ""));
-    assert!(unknown.stderr.contains("`ghost model list` shows them"), "{}", unknown.stderr);
+    // A word that is no model's name, and a second word where none belongs, ask nothing.
+    for wrong in [&["model", "opus"][..], &["model", "cloud", "anthropic/claude-opus-5-5"][..]] {
+        let unknown = run_at_a_terminal(&daemon, wrong, "yes\n");
+        assert_eq!((unknown.code, unknown.stdout.as_str()), (2, ""), "{wrong:?}");
+    }
+    assert!(run_at_a_terminal(&daemon, &["model", "opus"], "").stderr.contains("`ghost model list`"));
     assert_eq!(daemon.requests().len(), asked_of);
 
     // Back to a model on the machine: no question.
@@ -1311,7 +1314,13 @@ fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_termin
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "local" })))));
     assert_eq!(daemon.run(&["model", "local", "-q"]).stdout, "");
     let unknown = daemon.run(&["model", "fast"]);
-    assert_eq!((unknown.code, unknown.stderr.as_str()), (2, "ghost: ghost model does not know \"fast\"; use local, cloud, list or login.\n"));
+    assert_eq!(
+        (unknown.code, unknown.stderr.as_str()),
+        (
+            2,
+            "ghost: ghost model does not know \"fast\"; use local, cloud, a model as `ghost model list` names it (<provider>/<model>), list or login.\n"
+        )
+    );
 }
 
 #[test]

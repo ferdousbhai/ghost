@@ -360,7 +360,7 @@ fn counts_a_request_the_model_refused_for_its_length() {
     assert_eq!(with_way_out("The server stopped.".into(), false), "The server stopped.");
     let long = format!("{} (9404 of 6144 tokens).", crate::turn::NO_FIT);
     assert_eq!(with_way_out(long.clone(), true), long);
-    assert!(WAY_OUT.contains("`ghost model cloud <provider>/<model>`") && WAY_OUT.contains("`ghost model login <provider>`"));
+    assert!(WAY_OUT.contains("`ghost model <provider>/<model>`") && WAY_OUT.contains("`ghost model login <provider>`"));
     assert_eq!(asked_tokens("529 overloaded"), None);
     assert_eq!(failure("529 overloaded"), "529 overloaded");
 }

@@ -717,7 +717,8 @@ list [search]` is `pi --list-models`, and `ghost model login <provider>` is
 command is typed on. When pi's own model is one it is not signed in to, pi
 answers on another that is; naming the model says which.
 
-The choice is the owner's, made with `ghost model cloud [<provider>/<model>]` and undone with
+The choice is the owner's, made with `ghost model cloud` (the model pi is set to) or
+`ghost model <provider>/<model>` (that one), and undone with
 `ghost model local` (`PUT /api/ghost/model`, which saves the key and takes
 effect from the next pass); `ghost model` says what answers. `ghost model
 cloud` needs a terminal on both sides: it says once what a cloud model costs
