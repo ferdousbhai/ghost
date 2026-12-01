@@ -154,8 +154,10 @@ on in the handshake); 0.14.4 is the fix. Omarchy built it and merged it on
 rewrites only the version and checksums): every turn now needs
 `pi-coding-agent`, and the recipe there did not depend on it.
 omacom/omarchy-pkgs #4252, opened 2026-12-01 with the owner's go, adds the
-dependency and drops the `ghost-runtime` replacement; it was open when
-0.15.0 was published. Until it merges, a machine with no pi (the beelink)
+dependency; it was open, its checks passing, when 0.15.0 was published.
+It keeps the `ghost-runtime` conflict and replacement this tree's recipe
+has dropped: removing them there also changes Omarchy's
+`release/owners.json` and an approval, which is a pull request of its own. Until it merges, a machine with no pi (the beelink)
 that takes 0.15.0 from Omarchy has a ghost nothing answers. The same
 recipe can later call `packaging/check.sh` in `check()`, after which
 `packaging/arch/test-check-dependencies.sh` can go.
