@@ -31,9 +31,6 @@ diff -r "$work/022" "$work/077"
   source "$work/022/PKGBUILD"
   [[ "$pkgver" == "$version" && "${sha256sums[0]}" == "$source_sha" ]]
   [[ "${source[0]}" == "ghost-$version.tar.gz::https://github.com/ferdousbhai/ghost/releases/download/v$version/ghost-$version.tar.gz" ]]
-  # A machine holding 0.11.9's two packages takes this one in their place;
-  # without it `omarchy update` stops on a file conflict.
-  [[ " ${replaces[*]} " == *' ghost-runtime '* && " ${conflicts[*]} " == *' ghost-runtime '* ]]
   # package() hands install-payload.sh what it takes, in its order.
   srcdir="$work/src" pkgdir="$work/pkg"
   mkdir -p "$srcdir/ghost-$version"

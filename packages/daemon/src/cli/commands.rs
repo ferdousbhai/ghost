@@ -329,7 +329,6 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
     let place = machine.unwrap_or("this machine");
     match (model["where"].as_str(), model["name"].as_str()) {
         (Some("cloud"), name) => format!("{} answers, a cloud model: every turn leaves {place}.", name.unwrap_or("The model pi is set to")),
-        // A daemon from before models were named says only that it has one.
         _ if *model == Value::Bool(false) => {
             format!("No model answers on {place}: run `omarchy models use best text`, or `ghost model cloud`.")
         }

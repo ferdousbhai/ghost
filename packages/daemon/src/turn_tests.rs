@@ -110,7 +110,7 @@ pub(crate) type Asked = (String, Vec<String>);
 pub(crate) struct Home {
     pub(crate) scratch: Scratch,
     pub(crate) cwd: PathBuf,
-    /// What the `ask` tool put to the owner: each question and its answers.
+    /// What the `question` tool put to the owner: each question and its answers.
     pub(crate) asked: std::sync::Arc<Mutex<Vec<Asked>>>,
 }
 

@@ -159,10 +159,7 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
     };
     let parsed: Value = serde_json::from_str(&text).map_err(|error| format!("{shown} is not valid JSON: {error}"))?;
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    // `local` named the model ghostd once ran itself: a file that still has it is read, and the key ignored.
-    let mut read = file.clone();
-    read.remove("local");
-    only_keys(&read, &["port", "home", "remote", "model", "ghost"], "", &shown)?;
+    only_keys(file, &["port", "home", "remote", "model", "ghost"], "", &shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -316,8 +313,7 @@ mod tests {
 
     #[test]
     fn a_number_is_a_plain_whole_one() {
-        // `local`, from before pi answered, is still read and means nothing.
-        let (dir, env) = scratch(Some(json!({ "port": 8123, "local": { "model": "/m.gguf", "contextSize": 8192, "idleMinutes": 2 } })));
+        let (dir, env) = scratch(Some(json!({ "port": 8123 })));
         assert_eq!(load(&dir, &env).unwrap().port, 8123);
         // Port 0 is any free port.
         rewrite(&dir, json!({ "port": 0 }));
@@ -452,12 +448,12 @@ mod tests {
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         let alarm = GhostAddress::parse("alarm.tailnet.ts.net").unwrap();
         // The owner's file, in their order, readable by them alone.
-        std::fs::write(&path, "{\"port\": 8123, \"remote\": {\"owner\": \"me@example.com\"},\n \"local\": {\"model\": \"/m.gguf\"}}").unwrap();
+        std::fs::write(&path, "{\"port\": 8123, \"remote\": {\"owner\": \"me@example.com\"},\n \"model\": \"cloud\"}").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         save_ghost(&env, &dir, Some(&alarm)).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
-            "{\n  \"port\": 8123,\n  \"remote\": {\n    \"owner\": \"me@example.com\"\n  },\n  \"local\": {\n    \"model\": \"/m.gguf\"\n  },\n  \"ghost\": \"alarm.tailnet.ts.net\"\n}\n"
+            "{\n  \"port\": 8123,\n  \"remote\": {\n    \"owner\": \"me@example.com\"\n  },\n  \"model\": \"cloud\",\n  \"ghost\": \"alarm.tailnet.ts.net\"\n}\n"
         );
         assert_eq!((mode(&path), saved_ghost(&env, &dir)), (0o600, Ok(Some(alarm.clone()))));
         assert_eq!(std::fs::read_dir(dir.join(".config/ghost")).unwrap().count(), 1, "no temporary file is left");

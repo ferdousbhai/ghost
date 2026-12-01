@@ -112,7 +112,7 @@ async function discover(m) {
   try {
     listed = (await api(m.host, "/remote/machines")).machines;
   } catch {
-    return; // A Ghost without discovery still works alone.
+    return; // A machine whose tailnet cannot be asked still works alone.
   }
   if (!Array.isArray(listed)) return;
   await Promise.all(listed.map(async (entry) => {

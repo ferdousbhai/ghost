@@ -83,7 +83,6 @@ try {
   equal(routeHost("#/desk.tail1.ts.net"), "desk.tail1.ts.net", "a machine's route");
   equal(routeHost("#/desk.tail1.ts.net%3A8443"), "desk.tail1.ts.net:8443", "a route with a port");
   equal(routeHost(link("desk.tail1.ts.net:8443")), "desk.tail1.ts.net:8443", "a link read back");
-  equal(routeHost("#/desk.tail1.ts.net/app-1"), "desk.tail1.ts.net", "a link from before one conversation");
   for (const hash of ["", "#", "#/", "#/%E0%A4%A"]) equal(routeHost(hash), null, `the machine list at ${JSON.stringify(hash)}`);
   equal(link(), "#/", "the machine list's link");
 

@@ -612,17 +612,18 @@ impl ConversationHost {
             return Err(GhostError::invalid("prompt must be a non-empty string."));
         }
         let Some(answerer) = self.inner.answerer.as_ref().filter(|answerer| answerer.answering().is_some()) else {
-            return Err(GhostError::new("no_local_model", NO_MODEL, 409));
+            return Err(GhostError::new("no_model", NO_MODEL, 409));
         };
         let text = answerer.complete(prompt, abort).map_err(internal)?;
         let text = text.trim();
         if text.is_empty() {
-            return Err(GhostError::new("completion_failed", "The local model returned no text for the prompt.", 502));
+            return Err(GhostError::new("completion_failed", "The model returned no text for the prompt.", 502));
         }
         Ok(text.to_string())
     }
 
     /// One pass on what answers turns, streamed to `emit`; `ask` is what its `question` tool does.
+    #[allow(clippy::too_many_arguments)]
     fn run_pass(
         &self,
         prompt: String,
@@ -634,7 +635,7 @@ impl ConversationHost {
         // Whether the model may hand the conversation off itself: not in a handoff's own pass.
         may_hand_off: bool,
     ) -> Result<PassResult> {
-        let Some(answerer) = self.inner.answerer.as_ref() else { return Err(GhostError::new("no_local_model", NO_MODEL, 409)) };
+        let Some(answerer) = self.inner.answerer.as_ref() else { return Err(GhostError::new("no_model", NO_MODEL, 409)) };
         let dir = self.dir();
         let persona = self.render_persona()?;
         let cwd = dir.to_string_lossy().into_owned();

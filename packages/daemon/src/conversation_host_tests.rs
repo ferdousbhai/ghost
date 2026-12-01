@@ -451,7 +451,7 @@ fn a_turn_fails_plainly_when_nothing_can_answer_it() {
     assert_eq!(last["errorMessage"], crate::turn::NO_MODEL);
     assert!(crate::turn::NO_MODEL.contains("`omarchy models use best text`") && crate::turn::NO_MODEL.contains("`ghost model cloud`"));
     let refusal = host.complete("Review this.", &Abort::new()).unwrap_err();
-    assert_eq!((refusal.code.as_str(), refusal.status), ("no_local_model", 409));
+    assert_eq!((refusal.code.as_str(), refusal.status), ("no_model", 409));
 }
 
 // ── Queued follow-ups and aborts ───────────────────────────────────────

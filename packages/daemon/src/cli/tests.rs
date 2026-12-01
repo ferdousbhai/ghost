@@ -1255,8 +1255,6 @@ fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
         "The model pi is set to answers, a cloud model: every turn leaves alarm."
     );
     assert_eq!(answers(&json!(false), None), "No model answers on this machine: run `omarchy models use best text`, or `ghost model cloud`.");
-    // A daemon from before models were named says only that it has one.
-    assert_eq!(answers(&json!(true), None), "A model answers, on this machine.");
 }
 
 // `ghost use <machine>`: a short name is looked up in Tailscale, the ghost there is asked, and only then is it saved;

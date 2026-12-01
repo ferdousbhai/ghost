@@ -236,10 +236,6 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     assert_eq!(use_it(&there), Ok("The ghost on 127.0.0.1 answers here now.".to_string()));
     assert_eq!(there.asked(), ["GET /api/ghost None"]);
     assert_eq!(scratch.config(), Some(format!("{{\n  \"ghost\": \"{}\"\n}}\n", there.at("127.0.0.1"))));
-    // One from before the daemon said whether it has a model is taken at its word that it is a ghost.
-    let older = There::new(200, json!({ "name": "casper", "topics": { "path": "/t", "count": 0 } }));
-    assert!(use_it(&older).is_ok());
-    assert_eq!(saved_ghost(&scratch.env, &scratch.dir), Ok(Some(older.address())));
 
     // A failure leaves the one saved before as it was.
     let before = scratch.config();
@@ -351,9 +347,6 @@ fn only_a_machine_with_no_model_and_no_ghost_set_is_wanting_and_is_offered_the_g
     // No config at all: nothing here could answer, whether or not a daemon runs.
     assert!(wants(&scratch.env));
     scratch.write_config(json!({ "port": 7000, "remote": { "owner": "me@example.com" } }));
-    assert!(wants(&scratch.env));
-    // The model ghostd once ran itself is none: a config that still names it changes nothing.
-    scratch.write_config(json!({ "local": { "model": "/m.gguf" } }));
     assert!(wants(&scratch.env));
     // A machine whose ghost is set has that one.
     scratch.write_config(json!({ "ghost": address }));

@@ -331,7 +331,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `GET /api/ghost` | `{ name, model, topics: { path, count } }`, the machine's one ghost, [what answers](#what-answers) its turns, and its [topic documents](#topic-documents). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
 | `PUT /api/ghost/model` | `{ model: "local" \| "cloud" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
 | `GET\|PUT /api/character` | Read or atomically replace the character file; the write refuses an oversize body, the read serves one so it can be shortened. |
-| `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_local_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
+| `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/events` | Conversation invalidation SSE, each event `{ type: "conversation-updated", updatedAt }`; a client that stops reading is dropped. Clients reconnect and refetch state to cover missed invalidations. |
 | `GET /api/conversation` | The conversation, `{ preview, updatedAt, messageCount, unread, running, question }`: `preview` and `updatedAt` are null until a message lands (an owner `!command` the transcript shows counts); `updatedAt` is the last owner or ghost entry; `unread` is true when that is later than the read mark; `running` marks a turn or `!command` in progress, whichever client started it, and a turn's start, each later pass, and its end announce on `/api/events`; `question` is the ghost's open question, or null. |
@@ -528,8 +528,8 @@ model and no ghost set it offers the ghosts on the owner's other machines. One
   client on a phone: static files with no build step, a client of the API that
   keeps only its machine list, in the browser. It is in no package; the
   owner publishes it with
-  [`publish.sh`](packages/web/publish.sh), apart from releases, so it keeps
-  working against the last released daemon. The gate runs its checks
+  [`publish.sh`](packages/web/publish.sh), with the release whose daemon it
+  speaks to: it keeps no shape an earlier daemon had. The gate runs its checks
   ([`check.sh`](packages/web/check.sh)) in headless Chromium.
 - [`packaging`](packaging) owns package assembly, its checks
   ([`check.sh`](packaging/check.sh)), and release inputs, not user data or service activation policy. The Arch package is
@@ -592,11 +592,7 @@ the next pass is handed it as it is handed any other.
 ### Local model
 
 A model on this machine is one Omarchy's engine has set up
-([What answers](#what-answers)). ghostd runs no model server of its own: it
-once spawned a `llama-server` on a GGUF file named by `local` in
-`~/.config/ghost/config.json`, which the owner dropped on 2026-12-01 as too
-slow on their machines. A config that still has `local` is read, and the key
-means nothing.
+([What answers](#what-answers)); ghostd runs no model server of its own.
 
 A pass is one run of pi ([`pi_turn.rs`](packages/daemon/src/pi_turn.rs)),
 the agent harness Omarchy installs (`pi-coding-agent`, which the package
