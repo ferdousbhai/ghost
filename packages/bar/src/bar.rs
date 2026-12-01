@@ -110,8 +110,13 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
                 let asked = parts.filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join(" ").trim().to_string();
                 exchanges.push(Exchange { asked, said: String::new() });
             }
-            // A handoff is the ghost's own housekeeping, said to no one.
-            Some("assistant") if message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "handoff")) => {}
+            // A handoff written in the background is the ghost's own housekeeping, said to no one. One the ghost made
+            // itself, with its `handoff` tool in the middle of a turn, came after words that were said to the owner.
+            Some("assistant")
+                if message["content"].as_array().is_some_and(|parts| {
+                    parts.iter().any(|part| part["type"] == "handoff")
+                        && !parts.iter().any(|part| part["type"] == "toolCall" && part["name"] == "handoff")
+                }) => {}
             Some("assistant") => {
                 let mut said: Vec<&str> =
                     parts.filter(|part| part["type"] == "text").filter_map(|part| part["text"].as_str()).map(str::trim).collect();
@@ -821,11 +826,19 @@ mod tests {
             ] },
             { "role": "assistant", "content": [{ "type": "text", "text": "Writing it down." }, { "type": "handoff", "text": "Note." }] },
             { "role": "user", "content": [{ "type": "text", "text": "And then?" }] },
+            { "role": "assistant", "content": [
+                { "type": "text", "text": "One moment." },
+                { "type": "toolCall", "name": "handoff", "arguments": { "prompt": "Carry on." }, "output": "Handed off." },
+                { "type": "handoff", "text": "Carry on." },
+            ] },
             { "role": "assistant", "content": [], "errorMessage": "The model stopped." },
             { "role": "user", "content": [{ "type": "text", "text": "Unanswered" }] },
         ] });
         let exchange = |asked: &str, said: &str| Exchange { asked: asked.into(), said: said.into() };
-        assert_eq!(exchanges_of(&transcript), [exchange("When?", "I will look.\n\nAt **nine**."), exchange("And then?", "The model stopped.")]);
+        assert_eq!(
+            exchanges_of(&transcript),
+            [exchange("When?", "I will look.\n\nAt **nine**."), exchange("And then?", "One moment.\n\nThe model stopped.")]
+        );
     }
 
     #[test]
