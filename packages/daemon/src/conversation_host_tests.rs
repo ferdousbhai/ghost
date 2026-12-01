@@ -929,6 +929,59 @@ fn a_conversation_that_outgrew_the_context_mid_turn_is_handed_off_from_what_stil
     assert!(calls[3].prompt.ends_with("a note of what fits\n\nthird"), "{}", &calls[3].prompt[..80]);
 }
 
+// A request the server refuses for length is not sent again with its older part cut away: the
+// conversation is handed off inside the turn, as pi compacts and retries, and the turn runs once more from the note.
+#[test]
+fn a_turn_refused_for_length_is_handed_off_and_run_once_more_from_the_note() {
+    let home = Scratch::new();
+    let refused =
+        || FakeTurn { fail: Some("The conversation no longer fits the model's context (40000 of 32768 tokens).".to_string()), ..Default::default() };
+    let fake = Fake::new([replies(&["Sure."]), vec![refused()], replies(&["a note of it", "carrying on"])].concat());
+    let host = home.host(&fake);
+    turn(&host, "first");
+    let events = turn(&host, "second");
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 4);
+    // The note is written from the conversation before the message being answered, which stays after it.
+    assert_eq!(calls[2].prompt, handoff_prompt(&home));
+    assert_eq!(calls[2].history, vec![json!({ "role": "user", "content": "first" }), json!({ "role": "assistant", "content": "Sure." })]);
+    assert!(calls[3].prompt.ends_with("a note of it\n\nsecond") && calls[3].history.is_empty(), "{:?}", calls[3]);
+    assert!(events.iter().any(|event| event["type"] == "thinking" && event["delta"].as_str().unwrap().starts_with("Handing off")), "{events:?}");
+    assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
+
+    // Refused again after the note: the turn fails saying so, and is not tried a third time.
+    let fake = Fake::new([replies(&["Sure."]), vec![refused()], replies(&["a note"]), vec![refused()]].concat());
+    let home = Scratch::new();
+    let host = home.host(&fake);
+    turn(&host, "first");
+    let events = turn(&host, "second");
+    assert_eq!(fake.calls().len(), 4);
+    assert!(events.last().unwrap()["errorMessage"].as_str().unwrap().starts_with("The conversation no longer fits"), "{events:?}");
+}
+
+// No note could be written: the turn fails, rather than answering from a conversation with a part missing.
+#[test]
+fn a_turn_refused_for_length_fails_when_no_handoff_note_can_be_written() {
+    let home = Scratch::new();
+    let refused =
+        FakeTurn { fail: Some("The conversation no longer fits the model's context (40000 of 32768 tokens).".to_string()), ..Default::default() };
+    let no_note = FakeTurn { fail: Some("the model stopped".to_string()), ..Default::default() };
+    let fake = Fake::new([replies(&["Sure."]), vec![refused, no_note], replies(&["Here."])].concat());
+    let host = home.host(&fake);
+    turn(&host, "first");
+    let events = turn(&host, "second");
+    // The refused request and the handoff, and nothing after: no request with only the newest part.
+    assert_eq!(fake.calls().len(), 3);
+    let last = events.last().unwrap();
+    assert_eq!(
+        (last["type"].as_str(), last["errorMessage"].as_str()),
+        (Some("error"), Some("The conversation no longer fits the model's context, and no handoff note could be written. Try again, or start over."))
+    );
+    // Nothing was lost: the next turn is handed the whole conversation again.
+    turn(&host, "third");
+    assert_eq!(fake.calls()[3].history[0], json!({ "role": "user", "content": "first" }));
+}
+
 // A handoff keeps the ghost's notes: it works as a turn does, and only what
 // it says after the last of its calls is the handoff note.
 #[test]

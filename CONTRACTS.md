@@ -763,9 +763,14 @@ whole conversation a second time. So the wait is the handoff's own length, and
 nothing is cancelled or done twice, unless the owner stops it: a stop ends
 the handoff and its running command with the turn.
 
-A request the server refuses for length is retried once with the newest of
-the conversation that fits, and the handoff that follows is written from
-that same newest part.
+A turn the conversation no longer fits (the context is full, or the server
+refuses the request for length before anything is said) is handled as pi
+handles its own sessions: the conversation is handed off inside the turn,
+which waits saying so, and the turn runs once more from the note. That
+handoff covers everything before the message being answered and is written
+from the newest of it that fits. If no note is written, or the request is
+refused again, the turn fails saying so. A conversation is never sent with
+its older part cut away and nothing in its place.
 
 It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `bash` with no
 description, which its name and one parameter make unnecessary, and

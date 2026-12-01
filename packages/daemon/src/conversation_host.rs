@@ -80,7 +80,7 @@ struct State {
     /// How much of the model's context the conversation filled at its last
     /// round, in tokens as the server counted them, and in characters.
     context: Option<(u64, usize)>,
-    /// The last turn was sent only the conversation's newest part, for want of room: it is due a handoff note.
+    /// A handoff's own request outgrew the context: the next is written from the newest part that fits.
     outgrown: bool,
     /// The handoff note being written in the background, with its own stop.
     handoff: Option<(u64, Abort)>,
@@ -131,6 +131,9 @@ struct OwnerCommand {
 }
 
 /// One pass: what it said and did, and how it ended.
+/// What a turn fails with when the conversation no longer fits and could not be handed off.
+const NO_NOTE: &str = "The conversation no longer fits the model's context, and no handoff note could be written. Try again, or start over.";
+
 struct PassResult {
     content: Vec<AssistantPart>,
     error: Option<String>,
@@ -653,6 +656,23 @@ impl ConversationHost {
         self.announce();
     }
 
+    /// The conversation no longer fits, mid-turn: hand it off now, as pi compacts
+    /// and tries again, with the turn waiting. The note is written from the
+    /// newest of the conversation that fits, up to the message the turn is
+    /// answering, which stays after it. Whether a note was written.
+    fn hand_off_within_turn(&self, entries: &[LogEntry], emit: &Emit, abort: &Abort) -> bool {
+        let covers = entries.len().saturating_sub(1);
+        let history = self.fitting(conversation_messages(&entries[..covers]));
+        if history.is_empty() {
+            return false;
+        }
+        emit(json!({ "type": "thinking", "delta": "Handing off: updating the notes and writing a handoff note…\n" }));
+        // Stopping the turn stops it: it runs on the turn's own stop.
+        self.write_handoff(history, covers, abort);
+        let handed = |entry: &LogEntry| matches!(entry, LogEntry::Assistant { content, .. } if content.iter().any(|part| matches!(part, AssistantPart::Handoff { .. })));
+        read_log(&self.dir()).ok().flatten().is_some_and(|after| after.len() > entries.len() && after.last().is_some_and(handed))
+    }
+
     /// Run one prompt on the local model, handed the conversation so far as
     /// the messages it was: the model keeps no session of its own. Returns the terminal error, or None on success.
     fn run_turn_on_model(&self, prompt: &str, emit: &Emit, blocks: &mut usize, abort: &Abort) -> Result<Option<Value>> {
@@ -660,19 +680,22 @@ impl ConversationHost {
             return Ok(Some(error_event("error", NO_MODEL)));
         }
         let dir = self.dir();
-        // Every pass's prompt is already the log's last entry: the owner's message, a follow-up, or a hook's feedback.
-        let entries = read_log(&dir)?.unwrap_or_default();
-        let whole = conversation_messages(&entries);
         emit(json!({ "type": "pass" }));
-        let mut attempt = 0;
+        // The conversation was handed off inside this turn, for want of room.
+        let mut handed_off = false;
         let result = loop {
-            // No note could be written and the context is full, or the server has just
-            // said so: the newest of it that fits is sent, rather than the turn failing.
-            let trimmed = attempt > 0 || self.context_used(&whole) >= self.context_size();
-            if trimmed {
-                self.inner.state.lock().unwrap().outgrown = true;
+            // Every pass's prompt is already the log's last entry: the owner's message, a follow-up, or a hook's feedback.
+            let entries = read_log(&dir)?.unwrap_or_default();
+            let mut history = conversation_messages(&entries);
+            // The context is full, or the server has just said so: the conversation is handed off and the
+            // turn runs once more, from the note. It is never sent with its older part missing and nothing in its place.
+            if !handed_off && self.context_used(&history) >= self.context_size() {
+                handed_off = true;
+                if self.hand_off_within_turn(&entries, emit, abort) {
+                    continue;
+                }
+                break PassResult { content: Vec::new(), error: Some(NO_NOTE.to_string()), aborted: abort.is_aborted() };
             }
-            let mut history = if trimmed { self.fitting(whole.clone()) } else { whole.clone() };
             let pass_prompt = match history.pop() {
                 Some(last) if last["role"] == "user" => last["content"].as_str().unwrap_or(prompt).to_string(),
                 // The owner's message answered the ghost's question: it is that call's result, and the pass goes on from it.
@@ -689,12 +712,15 @@ impl ConversationHost {
             let ask: crate::turn::Ask =
                 Arc::new(move |question, options| host.set_question(question, options).map(|_| ()).map_err(|error| error.to_string()));
             let result = self.run_pass(pass_prompt, history, emit, blocks, abort, ask, PassTools::Turn)?;
-            // Refused for length before anything was said or done: once more, with what fits.
+            // Refused for length before anything was said or done.
             let refused = result.content.is_empty() && result.error.as_deref().is_some_and(|error| error.starts_with(crate::turn::NO_FIT));
-            if !refused || attempt > 0 {
+            if !refused || handed_off {
                 break result;
             }
-            attempt += 1;
+            handed_off = true;
+            if !self.hand_off_within_turn(&entries, emit, abort) {
+                break PassResult { content: Vec::new(), error: Some(NO_NOTE.to_string()), aborted: abort.is_aborted() };
+            }
         };
         append_log(&dir, &[LogEntry::Assistant { at: clock::now_iso(), content: result.content, error: result.error.clone() }])?;
         Ok(result.error.map(|message| error_event(if result.aborted { "aborted" } else { "error" }, &message)))
