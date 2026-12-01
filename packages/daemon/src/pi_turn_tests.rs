@@ -360,7 +360,7 @@ fn counts_a_request_the_model_refused_for_its_length() {
     assert_eq!(with_way_out("The server stopped.".into(), false), "The server stopped.");
     let long = format!("{} (9404 of 6144 tokens).", crate::turn::NO_FIT);
     assert_eq!(with_way_out(long.clone(), true), long);
-    assert!(WAY_OUT.contains("`/model`") && WAY_OUT.contains("`pi auth login <provider>`"));
+    assert!(WAY_OUT.contains("`ghost model cloud <provider>/<model>`") && WAY_OUT.contains("`ghost model login <provider>`"));
     assert_eq!(asked_tokens("529 overloaded"), None);
     assert_eq!(failure("529 overloaded"), "529 overloaded");
 }
@@ -459,7 +459,7 @@ fn with_no_model_here_nothing_answers_until_the_owner_chooses_a_cloud_model_and_
     assert_eq!(answerer.complete("hi", &Abort::new()), Err(NO_MODEL.to_string()));
     assert_eq!(kept(&home, "runs"), "");
 
-    answerer.choose_cloud(true);
+    answerer.choose_cloud(true, None);
     // What answers is named by pi, asked once and with no request made.
     let cloud = Some(Answering { cloud: true, name: Some("Cloud Nine".into()), context: Some(200_000) });
     assert_eq!((answerer.answering(), answerer.answering()), (cloud.clone(), cloud));
@@ -468,15 +468,23 @@ fn with_no_model_here_nothing_answers_until_the_owner_chooses_a_cloud_model_and_
     assert_eq!((result, text(&events).as_str()), (Ok(()), "From afar."));
     // pi is pointed at no model of ghostd's and keeps the owner's sign-in and settings for its own; everything else of pi's stays off.
     let (argv, wiring) = (kept(&home, "argv"), kept(&home, "wiring"));
-    assert!(!argv.contains("--provider") && !argv.contains("--agent-dir") && !argv.contains("--thinking"), "{argv}");
+    assert!(!argv.contains("--provider") && !argv.contains("--agent-dir") && !argv.contains("--thinking") && !argv.contains("--model"), "{argv}");
     for flag in BARE {
         assert!(argv.lines().any(|line| line == flag), "{flag} in {argv}");
     }
     assert!(!wiring.contains("GHOST_PI_ENDPOINT") && !wiring.contains("GHOST_PI_KEY"), "{wiring}");
     assert!(wiring.contains("GHOST_PI_PROMPT=") && wiring.contains("GHOST_PI_TOOLS="), "{wiring}");
 
+    // A cloud model the owner named is pi's to find: its own `--model`, by its own name, and nothing else changes.
+    answerer.choose_cloud(true, Some("anthropic/claude-opus-5-5".to_string()));
+    assert_eq!(turn(&answerer, &home.input("hi")).0, Ok(()));
+    let argv = kept(&home, "argv");
+    let words: Vec<&str> = argv.lines().collect();
+    assert!(words.windows(2).any(|pair| pair == ["--model", "anthropic/claude-opus-5-5"]), "{argv}");
+    assert!(!argv.contains("--provider") && !argv.contains("--agent-dir"), "{argv}");
+
     // Back to a model on this machine: there is none, so nothing answers again.
-    answerer.choose_cloud(false);
+    answerer.choose_cloud(false, None);
     assert_eq!(answerer.answering(), None);
     assert_eq!(turn(&answerer, &home.input("hi")).0, Err(NO_MODEL.to_string()));
 }

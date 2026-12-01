@@ -445,7 +445,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
 | `GET /api/ghost` | `{ owner, machine, model, notes: { path } }`, the machine's one ghost, whose it is and where, [what answers](#what-answers) its turns, and its [notes](#notes-and-reminders). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
-| `PUT /api/ghost/model` | `{ model: "local" \| "cloud" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
+| `PUT /api/ghost/model` | `{ model: "local" \| "cloud" \| "<provider>/<model>" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
@@ -692,8 +692,10 @@ model pi asks. In order
 ([`pi_turn.rs`](packages/daemon/src/pi_turn.rs)), decided anew for each pass:
 
 1. **The cloud model the owner chose**: `"model": "cloud"` at the top of
-   `~/.config/ghost/config.json`. pi then answers on the model it is set to,
-   with the owner's sign-in and settings for it, and with everything else of
+   `~/.config/ghost/config.json`, or a model by pi's own name for it,
+   `"model": "<provider>/<model>"`. pi then answers on the model it is set
+   to, or on the one named, which ghostd gives it untouched as its own
+   `--model`; with the owner's sign-in and settings for it, and with everything else of
    pi's still off: Ghost's prompt and two tools are all the model is sent.
 2. **A text model set up with Omarchy's engine** (`omarchy models use …`,
    [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)): the last
@@ -709,7 +711,13 @@ With neither nothing answers, and a turn ends in an error that names
 the two ways to get one. A cloud model is never fallen back to: not when no
 model is set up, and not when one fails.
 
-The choice is the owner's, made with `ghost model cloud` and undone with
+The models and the sign in are pi's, and Ghost keeps neither: `ghost model
+list [search]` is `pi --list-models`, and `ghost model login <provider>` is
+`pi auth login <provider>`, each run for the owner on the machine the
+command is typed on. When pi's own model is one it is not signed in to, pi
+answers on another that is; naming the model says which.
+
+The choice is the owner's, made with `ghost model cloud [<provider>/<model>]` and undone with
 `ghost model local` (`PUT /api/ghost/model`, which saves the key and takes
 effect from the next pass); `ghost model` says what answers. `ghost model
 cloud` needs a terminal on both sides: it says once what a cloud model costs

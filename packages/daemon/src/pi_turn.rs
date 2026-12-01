@@ -39,6 +39,8 @@ const LOCAL_SETTINGS: &str = r#"{"httpIdleTimeoutMs":"disabled","retry":{"enable
 pub struct PiAnswerer {
     /// The owner chose a cloud model: pi answers on the model it is set to, and what a turn holds leaves the machine.
     pub cloud: AtomicBool,
+    /// The cloud model the owner named, given to pi as its own `--model`; None, pi answers on the model it is set to.
+    pub named: Mutex<Option<String>>,
     /// Omarchy's engine: a text model set up with it is the model on this machine.
     pub engine: Option<Engine>,
     /// The pi executable.
@@ -157,7 +159,7 @@ fn failure(message: &str) -> String {
 
 /// What a cloud model's failure is followed by: the model and the sign in are pi's, so the way out is pi's commands.
 /// A conversation that is too long is not helped by either, and a model on this machine is Omarchy's to set up.
-pub(crate) const WAY_OUT: &str = "To use another model, run `pi` and type `/model`. To sign in to a provider, run `pi auth login <provider>`.";
+pub(crate) const WAY_OUT: &str = "To use another model, run `ghost model cloud <provider>/<model>` (`ghost model list` shows them). To sign in to a provider, run `ghost model login <provider>`.";
 
 fn with_way_out(failed: String, cloud: bool) -> String {
     if cloud && !failed.starts_with(crate::turn::NO_FIT) { format!("{failed}\n\n{WAY_OUT}") } else { failed }
@@ -406,7 +408,7 @@ impl PiAnswerer {
     }
 
     pub fn new(pi: &str, scratch: PathBuf, env: crate::env::Env) -> Self {
-        Self { cloud: AtomicBool::new(false), engine: None, pi: pi.to_string(), scratch, env, seen: Mutex::new(None) }
+        Self { cloud: AtomicBool::new(false), named: Mutex::new(None), engine: None, pi: pi.to_string(), scratch, env, seen: Mutex::new(None) }
     }
 
     /// Run pi once on `prompt`, in `cwd`, until it ends or `abort` ends it; `on_output` gets what it prints.
@@ -425,6 +427,8 @@ impl PiAnswerer {
     ) -> Result<(), String> {
         let file = |name: &str| files.0.join(name).to_string_lossy().into_owned();
         let (extension, session, agent) = (file("ghost.ts"), file("session.jsonl"), file("agent"));
+        // The owner's named cloud model is pi's to find: its own `--model`, by its own name for it.
+        let named = served.is_none().then(|| self.named.lock().unwrap().clone()).flatten();
         let mut argv =
             vec![self.pi.as_str(), "--print", "--mode", if tools { "json" } else { "text" }, "--extension", &extension, "--session", &session];
         argv.extend(BARE);
@@ -441,6 +445,9 @@ impl PiAnswerer {
             env.insert("GHOST_PI_MODEL".to_string(), served.name.clone());
             env.insert("GHOST_PI_CONTEXT".to_string(), served.context.to_string());
             argv.extend(["--provider", "ghost", "--model", &served.name, "--agent-dir", &agent]);
+        }
+        if let Some(named) = &named {
+            argv.extend(["--model", named]);
         }
         // The prompt goes in by stdin: an argument has a length it cannot pass.
         let exit = run_process(
@@ -565,8 +572,9 @@ impl Answerer for PiAnswerer {
         None
     }
 
-    fn choose_cloud(&self, cloud: bool) {
+    fn choose_cloud(&self, cloud: bool, named: Option<String>) {
         self.cloud.store(cloud, Ordering::SeqCst);
+        *self.named.lock().unwrap() = named.filter(|_| cloud);
         *self.seen.lock().unwrap() = None;
     }
 }

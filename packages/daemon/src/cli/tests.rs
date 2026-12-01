@@ -1217,6 +1217,46 @@ fn run_at_a_terminal(daemon: &Fake, args: &[&str], typed: &str) -> Output {
 
 // ── ghost model ─────────────────────────────────────────────────────────
 
+// The models and the sign in are pi's: `ghost model list` and `ghost model login` are pi's own commands, run for the owner.
+#[test]
+fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut daemon = fake(|_, responder| responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })));
+    let bin = daemon.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let asked = daemon.dir.join("asked");
+    let pi = format!(
+        "#!/bin/sh\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{}'\n[ \"$1\" = --list-models ] && echo 'provider   model'\nexit 0\n",
+        asked.display()
+    );
+    std::fs::write(bin.join("pi"), pi).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    daemon.env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
+    let words = || std::fs::read_to_string(&asked).unwrap_or_default();
+
+    let listed = daemon.run(&["model", "list", "opus"]);
+    assert_eq!((listed.code, listed.stdout.as_str()), (0, "provider   model\n"), "{}", listed.stderr);
+    assert_eq!(words(), "--list-models\nopus\n");
+    assert_eq!(daemon.run(&["model", "list"]).code, 0);
+    assert_eq!(words(), "--list-models\n");
+
+    // A sign in is the owner's, at a terminal: pi is given it, and the provider as it was typed.
+    let piped = daemon.run(&["model", "login", "anthropic"]);
+    assert_eq!(piped.code, 2);
+    assert!(piped.stderr.contains("at a terminal"), "{}", piped.stderr);
+    let signed = run_at_a_terminal(&daemon, &["model", "login", "anthropic"], "");
+    assert_eq!(signed.code, 0, "{}", signed.stderr);
+    assert_eq!(words(), "auth\nlogin\nanthropic\n");
+    assert_eq!(run_at_a_terminal(&daemon, &["model", "login"], "").code, 2);
+    // Neither asks the daemon anything.
+    assert!(daemon.requests().is_empty());
+    // Without pi there is nothing to run, and it is said how to get it.
+    daemon.env.insert("PATH".to_string(), "/nonexistent".to_string());
+    let none = daemon.run(&["model", "list"]);
+    assert_eq!(none.code, 1);
+    assert!(none.stderr.contains("pi is not installed"), "{}", none.stderr);
+}
+
 // `ghost model`: what answers, in a sentence. A cloud model is chosen only by a yes typed at a terminal, after what it
 // costs is said; going back to a model on the machine asks nothing.
 #[test]
@@ -1255,13 +1295,23 @@ fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_termin
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "cloud" })))));
     assert!(commands::CLOUD_COST.contains("leave") || commands::CLOUD_COST.contains("sends"));
 
+    // A cloud model named by pi's own name for it: the same question, and that name is what the daemon is told.
+    let named = run_at_a_terminal(&daemon, &["model", "cloud", "anthropic/claude-opus-5-5"], "yes\n");
+    assert_eq!(named.code, 0, "{}", named.stderr);
+    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "anthropic/claude-opus-5-5" })))));
+    let asked_of = daemon.requests().len();
+    let unknown = run_at_a_terminal(&daemon, &["model", "cloud", "opus"], "yes\n");
+    assert_eq!((unknown.code, unknown.stdout.as_str()), (2, ""));
+    assert!(unknown.stderr.contains("`ghost model list` shows them"), "{}", unknown.stderr);
+    assert_eq!(daemon.requests().len(), asked_of);
+
     // Back to a model on the machine: no question.
     let back = daemon.run(&["model", "local"]);
     assert_eq!((back.code, back.stdout.as_str()), (0, "Inkling 2 Mini answers, on this machine.\n"));
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "local" })))));
     assert_eq!(daemon.run(&["model", "local", "-q"]).stdout, "");
     let unknown = daemon.run(&["model", "fast"]);
-    assert_eq!((unknown.code, unknown.stderr.as_str()), (2, "ghost: ghost model does not know \"fast\"; use local or cloud.\n"));
+    assert_eq!((unknown.code, unknown.stderr.as_str()), (2, "ghost: ghost model does not know \"fast\"; use local, cloud, list or login.\n"));
 }
 
 #[test]

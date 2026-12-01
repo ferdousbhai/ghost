@@ -702,9 +702,9 @@ impl ConversationHost {
     }
 
     /// The owner's choice between a model on this machine and a cloud one, from the next pass on.
-    pub fn choose_cloud(&self, cloud: bool) {
+    pub fn choose_cloud(&self, cloud: bool, named: Option<String>) {
         if let Some(answerer) = &self.inner.answerer {
-            answerer.choose_cloud(cloud);
+            answerer.choose_cloud(cloud, named);
         }
         self.announce();
     }

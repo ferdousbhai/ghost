@@ -211,6 +211,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let _ = std::fs::remove_dir_all(&scratch);
     let mut answerer = crate::pi_turn::PiAnswerer::new("pi", scratch, env.clone());
     answerer.cloud = config.cloud.into();
+    answerer.named = std::sync::Mutex::new(config.cloud_model.clone());
     answerer.engine = Some(crate::omarchy_engine::Engine::new(home, env.clone()));
     let answerer = Some(Arc::new(answerer) as Arc<dyn crate::turn::Answerer>);
     let host = ConversationHost::new(ConversationHostOptions {

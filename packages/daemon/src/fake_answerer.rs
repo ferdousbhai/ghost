@@ -190,7 +190,7 @@ impl Answerer for Fake {
         Some(crate::turn::Answering { cloud, name: cloud.then(|| "Cloud Nine".to_string()), context: None })
     }
 
-    fn choose_cloud(&self, cloud: bool) {
+    fn choose_cloud(&self, cloud: bool, _named: Option<String>) {
         self.cloud.store(cloud, std::sync::atomic::Ordering::SeqCst);
     }
 }

@@ -85,6 +85,9 @@ pub struct DaemonConfig {
     pub hooks_path: PathBuf,
     /// The owner chose a cloud model (`"model": "cloud"`, which `ghost model cloud` saves): turns then leave the machine.
     pub cloud: bool,
+    /// The cloud model the owner named (`"model": "<provider>/<model>"`), which pi is given as its own `--model`;
+    /// None, pi answers on the model it is set to.
+    pub cloud_model: Option<String>,
     /// Where the `ghost` command and the bar find the ghost when it is not
     /// this machine's: `$GHOST_AT`, else the file's `ghost`. ghostd reads
     /// neither.
@@ -152,6 +155,7 @@ struct ConfigFile {
     owner: Option<String>,
     apps: Option<Vec<String>>,
     cloud: bool,
+    cloud_model: Option<String>,
     ghost: Option<GhostAddress>,
     events: BTreeMap<String, Vec<String>>,
 }
@@ -209,11 +213,10 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
         }
     }
     if let Some(model) = file.get("model") {
-        config.cloud = match model.as_str() {
-            Some("cloud") => true,
-            Some("local") => false,
-            _ => return Err(format!("{shown}: \"model\" must be \"local\" or \"cloud\".")),
-        };
+        (config.cloud, config.cloud_model) = model
+            .as_str()
+            .and_then(model_choice)
+            .ok_or_else(|| format!("{shown}: \"model\" must be \"local\", \"cloud\", or a cloud model as pi names it, \"<provider>/<model>\"."))?;
     }
     if let Some(events) = file.get("events") {
         config.events = parse_events(events, &shown)?;
@@ -242,9 +245,25 @@ pub fn save_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Res
     save_key(env, home, "ghost", address.map(|address| Value::String(address.written())))
 }
 
-/// Set the file's `model` to `cloud`, or remove it: a model on this machine is what answers unless the owner says otherwise.
-pub fn save_cloud(env: &Env, home: &Path, cloud: bool) -> Result<(), String> {
-    save_key(env, home, "model", cloud.then(|| Value::String("cloud".to_string())))
+/// Set the file's `model` to `cloud` or to the cloud model named, or remove it: a model on this machine is what
+/// answers unless the owner says otherwise.
+pub fn save_cloud(env: &Env, home: &Path, cloud: bool, named: Option<&str>) -> Result<(), String> {
+    save_key(env, home, "model", cloud.then(|| Value::String(named.unwrap_or("cloud").to_string())))
+}
+
+/// The owner's choice as the file and the API say it: `local`, `cloud` (the model pi is set to), or a cloud model
+/// by pi's own name for it, `<provider>/<model>`, which is given to pi untouched. Whether it is cloud, and the name.
+pub fn model_choice(said: &str) -> Option<(bool, Option<String>)> {
+    match said {
+        "local" => Some((false, None)),
+        "cloud" => Some((true, None)),
+        named => {
+            let (provider, model) = named.split_once('/')?;
+            let plain =
+                |part: &str| !part.is_empty() && !part.starts_with('-') && part.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@".contains(c));
+            (named.len() <= 160 && plain(provider) && !provider.contains('/') && plain(model)).then(|| (true, Some(named.to_string())))
+        }
+    }
 }
 
 /// Set one top-level key of the file, or remove it (None), keeping every other key.
@@ -304,6 +323,7 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         hooks_path: resolve(&cwd, &hooks),
         config_path,
         cloud: file.cloud,
+        cloud_model: file.cloud_model,
         ghost,
         events: file.events,
     })
@@ -455,17 +475,26 @@ mod tests {
         let path = dir.join(".config/ghost/config.json");
         let cloud = |dir: &Path| load(dir, &env).map(|config| config.cloud);
         assert_eq!(cloud(&dir), Ok(false));
-        assert_eq!(save_cloud(&env, &dir, true), Ok(()));
+        assert_eq!(save_cloud(&env, &dir, true, None), Ok(()));
         assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "port": 7000, "model": "cloud" }));
         assert_eq!(cloud(&dir), Ok(true));
-        assert_eq!(save_cloud(&env, &dir, false), Ok(()));
+        assert_eq!(save_cloud(&env, &dir, false, None), Ok(()));
+        // A cloud model the owner named is kept by pi's own name for it, and is a cloud choice.
+        assert_eq!(save_cloud(&env, &dir, true, Some("anthropic/claude-opus-5-5")), Ok(()));
+        let named = load(&dir, &env).unwrap();
+        assert_eq!((named.cloud, named.cloud_model.as_deref()), (true, Some("anthropic/claude-opus-5-5")));
+        assert_eq!(save_cloud(&env, &dir, false, None), Ok(()));
+        assert_eq!(model_choice("openrouter/meta/llama-4:free"), Some((true, Some("openrouter/meta/llama-4:free".to_string()))));
+        for refused in ["", "opus", "/opus", "anthropic/", "--model/x", "a b/c", "a/b c", "a/-x; rm"] {
+            assert_eq!(model_choice(refused), None, "{refused:?}");
+        }
         assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "port": 7000 }));
         // Written by hand, `local` says the same as no key; anything else is refused by name.
         std::fs::write(&path, json!({ "model": "local" }).to_string()).unwrap();
         assert_eq!(cloud(&dir), Ok(false));
         for refused in [json!("fast"), json!(true), json!(null)] {
             std::fs::write(&path, json!({ "model": refused }).to_string()).unwrap();
-            assert_eq!(cloud(&dir), Err(format!("{}: \"model\" must be \"local\" or \"cloud\".", path.display())), "{refused}");
+            assert_eq!(cloud(&dir), Err(format!("{}: \"model\" must be \"local\", \"cloud\", or a cloud model as pi names it, \"<provider>/<model>\".", path.display())), "{refused}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

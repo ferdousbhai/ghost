@@ -97,8 +97,8 @@ pub trait Answerer: Send + Sync {
     fn answering(&self) -> Option<Answering> {
         Some(Answering::default())
     }
-    /// The owner's choice between a model on this machine and a cloud one.
-    fn choose_cloud(&self, _cloud: bool) {}
+    /// The owner's choice between a model on this machine and a cloud one, and of which cloud model where they named one.
+    fn choose_cloud(&self, _cloud: bool, _named: Option<String>) {}
 }
 
 /// The tools, as the chat API is told of them: `bash` with no description,
