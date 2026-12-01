@@ -108,8 +108,9 @@ linked to anything whose name is not (`packaging/release/check-links.sh`).
 0.14.3's client crashed on reaching another machine's ghost (HTTP/2 agreed
 on in the handshake); 0.14.4 is the fix. Whether Omarchy's build of it
 passes is still to be seen.
-`curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash` installs a
-release ahead of Omarchy's sync. The page is published by
+A release's `install.sh`, downloaded and checked against its SHA-256 before
+it runs ([getting-started.md](getting-started.md#1-install-the-package)),
+installs a release ahead of Omarchy's sync. The page is published by
 `packages/web/publish.sh`, on the owner's go, as the Cloudflare Worker that
 serves summonghost.com.
 

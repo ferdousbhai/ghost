@@ -30,10 +30,12 @@ Omarchy's repository takes a few hours or more to carry a new release. To
 install the latest release now, run this as yourself:
 
 ```sh
-curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.14.4/install.sh
+echo "056d4f02ab759a6b1e7b860a261b8ed1184bde8d6e7b03ee95608659dfcc468b  install.sh" | sha256sum -c && bash install.sh
 ```
 
-It installs from Omarchy's repository when that already has the latest
+The second line runs the installer only if it is the file this page was
+written for (its SHA-256), so nothing unchecked runs. It installs from Omarchy's repository when that already has the latest
 release, and otherwise builds Omarchy's own recipe for it; either way the
 package is the same, and `omarchy update` keeps it current afterwards.
 It also starts Ghost for your login (section 3).

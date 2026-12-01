@@ -44,6 +44,11 @@ release carrying:
   else built with makepkg from the recipe, never from a second package
   repository, so `omarchy update` carries on from there.
   [`test-install-script.sh`](test-install-script.sh) checks its choices.
+  The docs install it by a release's version with the SHA-256 it must have,
+  never piped from a download; the same test holds that pin to this tree's
+  file, and `publish.sh` refuses a release whose docs name another release's
+  installer. So when `install.sh` changes, point `docs/getting-started.md` at
+  the version that will carry it, with its new SHA-256, before releasing.
 
 Users install the `ghost` package from Omarchy's repository.
 [`omarchy-install-ai-ghost`](../omarchy/bin/omarchy-install-ai-ghost) is the
@@ -73,9 +78,9 @@ the Omarchy repository itself are in [`../omarchy/`](../omarchy/).
 Nothing is pushed to omarchy-pkgs for a release. Within six hours its
 `sync-upstream` bumps `pkgbuilds/ghost` to the release, and owners get it
 from `omarchy update` once Omarchy has built and promoted it; that schedule
-is Omarchy's, not the release's. Meanwhile the release's `install.sh`
-(`curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash`) builds it from
-`ghost-recipe.tar.gz`. Two things do not follow the tag on their own:
+is Omarchy's, not the release's. Meanwhile the release's `install.sh`, downloaded and checked as
+[getting-started.md](../../docs/getting-started.md#1-install-the-package)
+says, builds it from `ghost-recipe.tar.gz`. Two things do not follow the tag on their own:
 
 - **Recipe changes.** The sync rewrites only the version and checksums. A
   change to the recipe itself (dependencies, descriptions, install

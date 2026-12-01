@@ -98,6 +98,15 @@ rm -rf -- "$work"
 
 # The installer itself, and the Install menu's steps it ends with.
 install -m 755 -- "$source_root/packaging/release/install.sh" "$out/install.sh"
+# The docs' install command names a release and the SHA-256 its install.sh must
+# have (test-install-script.sh holds that to this tree's file). The release it
+# names is this one, or an earlier one that published this same file.
+pinned=$(sed -n 's|^curl -fsSLO https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$source_root/docs/getting-started.md" | sort -u)
+if [[ $pinned != "$version" ]]; then
+  [[ $pinned =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && git -C "$source_root" show "v$pinned:packaging/release/install.sh" 2>/dev/null | cmp -s - "$out/install.sh" \
+    || { echo "docs/getting-started.md installs from v${pinned:-?}, whose install.sh is not this release's. Point it at v$version (and its SHA-256) first." >&2; exit 1; }
+fi
+installer_sha=$(sha256sum "$out/install.sh" | cut -d' ' -f1)
 install -m 755 -- "$source_root/packaging/omarchy/bin/omarchy-install-ai-ghost" "$out/omarchy-install-ai-ghost"
 
 printf '\nrelease inputs for %s %s (%s):\n' "$repository" "$tag" "$commit"
@@ -112,7 +121,7 @@ git push origin "$tag"
 gh release create "$tag" \
   --repo "$repository" \
   --title "ghost $version" \
-  --notes "Install on Omarchy: \`omarchy pkg add ghost\`, from Omarchy's package repository. Ahead of it, \`curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash\` builds Omarchy's own recipe for this release. The source archive is what Omarchy builds the package from." \
+  --notes "Install on Omarchy: \`omarchy pkg add ghost\`, from Omarchy's package repository. Ahead of it, download this release's install.sh, check it (\`echo \"$installer_sha  install.sh\" | sha256sum -c\`) and run \`bash install.sh\`: it builds Omarchy's own recipe for this release. The source archive is what Omarchy builds the package from." \
   -- \
   "$out/ghost-$version.tar.gz" \
   "$out/SHA256SUMS" \

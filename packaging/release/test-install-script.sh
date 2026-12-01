@@ -109,4 +109,21 @@ run "0.10.0-1" "0.8.1-1"
 ! grep -qE '^(pacman|makepkg)' "$work/actions" || exit 1
 grep -Fxq menu "$work/actions"
 
+# The install command in the docs runs the installer only after checking it: a
+# release's install.sh by its version, with the SHA-256 it must have. No page
+# pipes a download into a shell. The pinned file is this tree's install.sh
+# (publish.sh refuses a pin that is not what its version published), so a
+# change to install.sh needs the pin moved to the release that will carry it.
+pinned=0
+for page in README.md CONTRACTS.md docs/*.md packaging/release/README.md packages/*/README.md; do
+  ! grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|`|$)' "$page" \
+    || { echo "$page pipes into a shell: download install.sh, check its SHA-256, then run it" >&2; exit 1; }
+  while read -r version; do
+    grep -qF "echo \"$(sha256sum "$installer" | cut -d' ' -f1)  install.sh\" | sha256sum -c && bash install.sh" "$page" \
+      || { echo "$page downloads v$version's install.sh without checking it against this tree's SHA-256" >&2; exit 1; }
+    pinned=$((pinned + 1))
+  done < <(sed -n 's|^curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$page")
+done
+(( pinned >= 1 )) || { echo "No page has a checked install command" >&2; exit 1; }
+
 echo "install.sh test passed"
