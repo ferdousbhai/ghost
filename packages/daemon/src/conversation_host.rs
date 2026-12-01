@@ -7,7 +7,6 @@
 use crate::abort::Abort;
 use crate::attachments::{Attachment, read_attachment, save_attachment};
 use crate::clock;
-use crate::coding_agent::{choose_coding_agent, coding_agent_command};
 use crate::conversation_log::{AssistantPart, LogEntry, Origin, append_log, log_path, log_state, new_conversation_entry, read_log, transcript_page};
 use crate::env::Env;
 use crate::error::{GhostError, Result};
@@ -37,7 +36,6 @@ const MAX_TRANSCRIPT_LIMIT: usize = 2_000;
 /// Where a turn's events go (the turn wire, CONTRACTS.md).
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 type AppUrl = Box<dyn Fn() -> Option<String> + Send + Sync>;
-type CodingAgent = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
 pub struct ConversationHostOptions {
     /// The ghost home.
@@ -49,8 +47,6 @@ pub struct ConversationHostOptions {
     pub app_url: Option<AppUrl>,
     /// What answers turns (`pi_turn.rs`; a test supplies a script); without one no turn can run.
     pub answerer: Option<Arc<dyn Answerer>>,
-    /// The owner's coding agent, which a turn's prompt names; None asks Omarchy.
-    pub coding_agent: Option<CodingAgent>,
     /// The environment commands run with.
     pub env: Env,
     /// The owner's devices that get an alert when a turn ends.
@@ -102,7 +98,6 @@ struct Inner {
     hooks: Arc<HookRunner>,
     app_url: Option<AppUrl>,
     answerer: Option<Arc<dyn Answerer>>,
-    coding_agent: CodingAgent,
     env: Env,
     push: Arc<crate::push::Push>,
     state: Mutex<State>,
@@ -203,8 +198,6 @@ fn valid_question(text: &str, options: &[QuestionOption]) -> Result<OwnerQuestio
 impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;
-        let agent_env = env.clone();
-        let coding_agent = options.coding_agent.unwrap_or_else(|| Box::new(move || choose_coding_agent(&agent_env)));
         Self {
             inner: Arc::new(Inner {
                 ghost: options.ghost,
@@ -213,7 +206,6 @@ impl ConversationHost {
                 hooks: options.hooks,
                 app_url: options.app_url,
                 answerer: options.answerer,
-                coding_agent,
                 env,
                 push: options.push,
                 state: Mutex::new(State::default()),
@@ -344,8 +336,7 @@ impl ConversationHost {
         let instructions = ghost.read_instructions(true)?;
         let documents = crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home);
         let first_meeting = is_seeded_instructions(instructions.as_deref());
-        let coding_agent = (self.inner.coding_agent)().and_then(|agent| coding_agent_command(&agent));
-        let sections = stable_policy_sections(&documents, first_meeting, coding_agent);
+        let sections = stable_policy_sections(&documents, first_meeting);
         Ok(build_ghost_system_prompt(&GhostSystemPromptInput {
             instructions: instructions.as_deref(),
             home_dir: ghost.dir(),

@@ -217,7 +217,6 @@ impl Daemon {
                 move || app_url.lock().unwrap().clone()
             })),
             answerer: Some(fake.clone()),
-            coding_agent: Some(Box::new(|| None)),
             env: env.clone(),
             // No test reaches a push service: what would be sent is recorded.
             push: crate::push::Push::with_sender(

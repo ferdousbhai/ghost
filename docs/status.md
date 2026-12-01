@@ -39,9 +39,9 @@ Git history.
 ## Not done
 
 - Coding agents in the background. What is built is a foreground one-shot
-  command inside the turn (`claude -p`, `codex exec` or `agy -p`, whichever is
-  Omarchy's default agent): the turn waits for it, and its steps show as the
-  command running.
+  command inside the turn, of whichever agent `omarchy default agent` names
+  (the prompt names none, since 2026-12-01): the turn waits for it, and what
+  it prints shows as the command running.
 - Speed. Inkling 2 Mini answered on the owner's M1 Max at about 8 tokens a
   second, a minute for a one-command answer, and made the machine unusable
   while it ran: the owner dropped Ghost's own `llama-server` on 2026-12-01.

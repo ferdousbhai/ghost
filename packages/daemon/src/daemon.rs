@@ -220,7 +220,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         hooks: hooks.clone(),
         app_url: Some(Box::new(move || links.machine_url())),
         answerer,
-        coding_agent: None,
         env: env.clone(),
         push: crate::push::Push::new(crate::push::Push::default_path(&env, home), logger.child(json!({ "part": "push" })), env.clone()),
     });

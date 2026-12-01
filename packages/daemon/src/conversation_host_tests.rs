@@ -75,7 +75,6 @@ impl Scratch {
             hooks: Arc::new(HookRunner::from_config(&self.root.join("hooks.json"), Logger::silent(), self.env()).unwrap()),
             app_url: None,
             answerer: answerer.map(|fake| fake as Arc<dyn Answerer>),
-            coding_agent: Some(Box::new(|| None)),
             env: self.env(),
             // No device is subscribed, so nothing is ever sent.
             push: crate::push::Push::with_sender(self.root.join("push.json"), Logger::silent(), Box::new(|_, _| crate::push::Sent::Delivered)),
@@ -423,25 +422,14 @@ fn a_turn_ends_in_an_error_that_keeps_what_was_said_before_it() {
 }
 
 #[test]
-fn the_system_prompt_names_the_coding_agent_the_owner_chose() {
+fn the_system_prompt_keeps_its_sections_in_order() {
     let home = Scratch::new();
     let fake = Fake::new(replies(&["ok"]));
-    let host = ConversationHost::new(ConversationHostOptions {
-        coding_agent: Some(Box::new(|| Some("codex".to_string()))),
-        ..home.options(Some(fake.clone()))
-    });
-    turn(&host, "hi");
-    // In the Ghost section, by its one-shot command; the sections keep their order after it.
+    turn(&home.host(&fake), "hi");
     let persona = &fake.calls()[0].persona;
     let at = |text: &str| persona.find(text).unwrap_or_else(|| panic!("{text} is not in the prompt"));
     assert!(at("\n\n## Instructions file\n") < at("\n\n## Ghost\n"));
-    assert!(at("\n\n## Ghost\n") < at("and change only the task: `codex exec \"<task>\"`.\n\n## Owner context\n"));
-
-    // Without one, the prompt names none.
-    let other = Scratch::new();
-    let fake = Fake::new(replies(&["ok"]));
-    turn(&other.host(&fake), "hi");
-    assert!(!fake.calls()[0].persona.contains("coding agent"));
+    assert!(at("\n\n## Ghost\n") < at("`omarchy default agent` names it.\n\n## Owner context\n"));
 }
 
 #[test]

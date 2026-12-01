@@ -18,7 +18,7 @@ ghost say "Continue that thought."
 ```
 
 The model acts through a shell, and asks you with answers to pick from. For work on code it runs the coding agent
-you already use (Claude Code, Codex, Antigravity) by that agent's own command.
+you already use, whichever Omarchy has as its default, by that agent's own command.
 Notes are Markdown in the owner's Documents directory, never indexed or
 injected. A ghost can maintain its own code
 ([docs/self-maintenance.md](docs/self-maintenance.md)), and the

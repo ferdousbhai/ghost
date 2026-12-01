@@ -7,7 +7,6 @@ mod changes;
 pub mod cli;
 pub mod client;
 mod clock;
-mod coding_agent;
 mod config;
 mod conversation_host;
 mod conversation_log;

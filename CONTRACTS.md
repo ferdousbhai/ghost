@@ -26,8 +26,7 @@ A model on the machine answers every turn, so the owner's data stays there,
 unless the owner chooses a cloud model for a machine that cannot run one;
 Ghost never falls back to one by itself ([What answers](#what-answers)). The
 loop over the model is pi's, the agent harness Omarchy installs, given the
-ghost's prompt and tools and none of its own. A coding agent the owner has (Claude Code, Codex,
-Antigravity) is a command the model runs from its shell, with that agent's
+ghost's prompt and tools and none of its own. A coding agent the owner has, whichever it is, is a command the model runs from its shell, with that agent's
 own sign-in, tools, and limits.
 `ghostd` owns the conversation and its state transitions; the bar and CLI are
 clients. The daemon binds `127.0.0.1` only (no setting moves it) and serves no
@@ -775,14 +774,11 @@ suggestion: when to hand off is the model's to judge.
 directory, with the conversation's environment, no sandbox and no
 confirmation. The owner's products are command lines with a skill each under
 `~/.agents/skills`, so the shell is how the model searches, reads, writes and
-acts, and how it runs a coding agent: that agent's own one-shot command,
-whose steps the owner sees as it prints them and whose answer the model
-reads. The Ghost section names one command only, the owner's
-choice among `claude -p` (streaming JSON through `jq`, since it otherwise
-prints nothing until it ends), `codex exec` and `agy -p`: Omarchy's default agent
-(`omarchy default agent`) when it is one of them and on PATH
-([`coding_agent.rs`](packages/daemon/src/coding_agent.rs)); otherwise it names none. Ghost teaches the
-model no command of its own for this.
+acts, and how it runs a coding agent, by that agent's own command. The
+Ghost section names no agent and no command: it says that
+`omarchy default agent` names the owner's, whichever of Omarchy's agents
+that is, a model on the machine among them. Ghost teaches the model no
+command for this, and keeps no list of agents.
 
 pi runs the model's commands until it answers without one. There is no
 cap on rounds, no final round without the tool, and no trimming of the
