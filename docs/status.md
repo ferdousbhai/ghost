@@ -108,6 +108,17 @@ Git history.
      The ghost's state is the owner's `Notes` folder and nothing else:
      the topic documents of 0.14.0 are gone, and a handoff's writer has
      pi's `read`, `edit` and `write` on that folder alone, with no shell.
+     A handoff is pi-durable's in shape: it starts the next context from
+     its note alone, with no tail of recent turns, and the note says that
+     `ghost show` prints the whole conversation. It still starts by
+     itself near the context limit, and when the ghost asks it is written
+     at the turn's end (owner, 2026-12-01). A conversation that no longer
+     fits is handed off inside the turn and the turn run once more, never
+     sent with its older part cut away. Seen on Claude Opus 5.5 in a
+     scratch home with scratch documents: `ghost handoff` wrote a note
+     in the Notes folder and its handoff note, the next turn answered
+     from them, and the ghost ran `ghost handoff` from its own shell.
+     The overflow path has run on the scripted model only.
      The ghost has an inbox: ghostd runs the `watch` commands named in
      `events` and hands the ghost who each new item is from and its first
      line with the owner's next message, never starting a turn for it.
