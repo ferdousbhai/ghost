@@ -1,0 +1,15 @@
+# A document the ghost changes: its name, linked, over the lines it gained, shown in the answer where it happened.
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"type","text":"Note the trip."}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"Note the trip.","visible":true}
+# The reply ends, with the document and its lines above what the ghost said of it.
+{"do":"wait","role":"label","name":"Notes/Ferry trip.md new, +4","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}
+{"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
+{"do":"shot","path":"qa-bar-document.png"}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"window","name":"Ghost","visible":false}
+{"do":"quit"}

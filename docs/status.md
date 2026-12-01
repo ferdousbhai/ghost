@@ -99,7 +99,10 @@ Git history.
      keeps the topic documents and writes the note, with what the ghost
      wants minded, and optionally without touching the documents or without
      replacing the conversation. It is told when its context passes three
-     quarters. The question was tried on Claude Opus 5.5 through a scratch
+     quarters. `character.md` is `instructions.md`, with a new seed. A
+     Markdown document a command changes is shown in the reply with its
+     lines added and removed, its name a link that opens it; seen in the
+     bar's scripted run only, the click and Enter never on a real desktop. The question was tried on Claude Opus 5.5 through a scratch
      daemon. The trim to the newest part is still there behind the handoff.
 
 ## Releases

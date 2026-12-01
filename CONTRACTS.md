@@ -148,6 +148,27 @@ folder, with a Mermaid diagram where a picture is clearer. A seeded or blank
 file marks onboarding; the ghost shows the owner a draft and waits for
 confirmation before replacing it.
 
+### Document changes
+
+When a command of the ghost's writes, creates or deletes a Markdown file under
+the owner's documents directory or among its own topic documents, the reply
+shows it where it happened ([`changes.rs`](packages/daemon/src/changes.rs)):
+the document's name, linked by its `file://` address, how many lines it gained
+and lost, and those lines in a `diff` block, 60 at most with the rest counted.
+The ghost writes with its shell, so nothing names the files a command touched:
+ghostd looks at every `.md` file under those two directories (hidden entries
+apart, 8 levels deep, 20,000 files a directory, text kept for files up to
+512 KB) before a pass and after each of its commands. What changed while no
+pass ran is not shown: it was not the ghost's doing.
+
+A change is streamed as a text block of its own and logged as a `text` part
+with `change: { path, added, removed }`, so every client shows it as text and
+none needs to know more. The bar draws the name as a link, which a click
+opens in the owner's program for Markdown, and so does Enter on an empty
+prompt; it draws the lines gained and lost in two colours, as the page does.
+On the page the name is not a link: the file is on the ghost's machine. A
+change is never handed back to the model, which knows what it wrote.
+
 ### Topic documents
 
 `topics/` holds one Markdown file per topic the conversation has dealt with,

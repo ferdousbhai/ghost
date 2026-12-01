@@ -3,6 +3,7 @@
 //! two binaries, the bar and the tests beside this crate use.
 pub mod abort;
 mod attachments;
+mod changes;
 pub mod cli;
 pub mod client;
 mod clock;

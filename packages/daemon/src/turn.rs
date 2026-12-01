@@ -348,7 +348,7 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
                             }
                             calls.push((id, name, arguments, output.as_deref()));
                         }
-                        AssistantPart::Thinking { .. } | AssistantPart::Handoff { .. } => {}
+                        AssistantPart::Thinking { .. } | AssistantPart::Handoff { .. } | AssistantPart::Change { .. } => {}
                     }
                 }
                 flush(&mut messages, &mut text, &mut calls);

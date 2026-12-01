@@ -22,6 +22,9 @@ const ANSWERS: [&str; 3] = ["The north pier", "The south pier", "Neither"];
 
 /// The command its one tool call runs: a shell builtin, so it needs nothing of the scratch home.
 const COMMAND: &str = "echo 'The boat leaves at nine from the north pier.'";
+/// What the owner says to have it write a note, and the command that writes it: a document changed, for the bar to show.
+const NOTE_FOR: &str = "Note the trip.";
+const NOTE: &str = "mkdir -p \"$HOME/Documents/Notes\" && printf '# Ferry trip\\n\\nLeaves at nine.\\nBring the tickets.\\n' > \"$HOME/Documents/Notes/Ferry trip.md\"";
 
 /// How a reply ends, as a real server ends one: pi takes a stream with no finish reason for a broken one.
 fn ended(reason: &str) -> String {
@@ -47,8 +50,10 @@ fn model(args: &[String]) {
                 return;
             }
             if !answering {
+                let noting = body["messages"].as_array().and_then(|messages| messages.last()).is_some_and(|last| last["content"].to_string().contains(NOTE_FOR));
+                let command = if noting { NOTE } else { COMMAND };
                 let call =
-                    json!([{ "index": 0, "id": "call-1", "function": { "name": "bash", "arguments": json!({ "command": COMMAND }).to_string() } }]);
+                    json!([{ "index": 0, "id": "call-1", "function": { "name": "bash", "arguments": json!({ "command": command }).to_string() } }]);
                 for delta in [
                     json!({ "reasoning_content": "The ferry note should say. " }),
                     json!({ "reasoning_content": "I will read it." }),

@@ -73,7 +73,8 @@ Owners' instructions are in [docs/mobile.md](../../docs/mobile.md).
 - **What a chat does:** the turn wire; photos
   uploaded on send; the follow-up queue (while a turn runs the send button
   queues, and stops when the composer is empty); stop, which hands queued
-  text back to the composer; the ghost's open question, its answers as
+  text back to the composer; the ghost's open question, a document the ghost changed, as its name over the lines it gained and
+  lost in two colours; its answers as
   buttons above the composer, each with what it means under its label, the
   first marked,
   while the last bubble says the question without the numbered answers the

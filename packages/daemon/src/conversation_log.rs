@@ -47,6 +47,15 @@ pub enum AssistantPart {
         covers: usize,
         topics: Option<String>,
     },
+    /// A document the ghost changed with a command (`changes.rs`): `text` is how the reply shows it, in
+    /// Markdown, and to a client it is text like any other. It is never handed back to the model, which knows
+    /// what it wrote.
+    Change {
+        text: String,
+        path: String,
+        added: usize,
+        removed: usize,
+    },
 }
 
 impl AssistantPart {
@@ -59,6 +68,9 @@ impl AssistantPart {
         match self {
             Self::Text { text } => json!({ "type": "text", "text": text }),
             Self::Thinking { text } => json!({ "type": "thinking", "text": text }),
+            Self::Change { text, path, added, removed } => {
+                json!({ "type": "text", "text": text, "change": { "path": path, "added": added, "removed": removed } })
+            }
             Self::Handoff { text, covers, topics } => {
                 let mut part = json!({ "type": "handoff", "text": text, "covers": covers });
                 if let Some(topics) = topics {
@@ -83,7 +95,15 @@ impl AssistantPart {
     fn from_json(value: &Value) -> Option<Self> {
         let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
         match value.get("type").and_then(Value::as_str) {
-            Some("text") => text("text").map(|text| Self::Text { text }),
+            Some("text") => match (text("text"), value.get("change")) {
+                (Some(shown), Some(change)) => Some(Self::Change {
+                    text: shown,
+                    path: change["path"].as_str().unwrap_or_default().to_string(),
+                    added: change["added"].as_u64().unwrap_or(0) as usize,
+                    removed: change["removed"].as_u64().unwrap_or(0) as usize,
+                }),
+                (shown, _) => shown.map(|text| Self::Text { text }),
+            },
             Some("thinking") => text("text").map(|text| Self::Thinking { text }),
             Some("handoff") => match (text("text"), value.get("covers").and_then(Value::as_u64)) {
                 (Some(note), Some(covers)) => Some(Self::Handoff { text: note, covers: covers as usize, topics: text("topics") }),

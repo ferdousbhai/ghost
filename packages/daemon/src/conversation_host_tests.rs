@@ -1173,6 +1173,46 @@ fn a_handoff_the_ghost_asks_for_is_written_when_the_turn_ends_as_it_was_asked() 
     );
 }
 
+// A document a command changed is shown in the reply where it happened, and never handed back to the model.
+#[test]
+fn a_document_the_ghost_changes_is_shown_in_the_reply_with_its_lines_and_a_link() {
+    let home = Scratch::new();
+    let notes = home.owner_home().join("Documents").join("Notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("trip.md"), "# Trip\n\nLeaves at nine.\n").unwrap();
+    let gate = Gate::default();
+    let writing = FakeTurn {
+        gate: Some(gate.clone()),
+        events: vec![
+            PassEvent::ToolStart { id: "c1".into(), name: "bash".into(), args: json!({ "command": "sed -i s/nine/ten/ trip.md" }) },
+            PassEvent::ToolEnd { id: "c1".into(), is_error: false, output: String::new() },
+            PassEvent::Text { block: "a".into(), delta: "Moved to ten.".into() },
+        ],
+        ..FakeTurn::default()
+    };
+    let fake = Fake::new([vec![writing], replies(&["Yes."])].concat());
+    let host = home.host(&fake);
+    // An edit of the owner's own before the turn is not the ghost's, and is not shown.
+    std::fs::write(notes.join("mine.md"), "The owner's own.\n").unwrap();
+    let (events, running) = start(&host, "move the boat to ten");
+    fake.wait_for_calls(1);
+    // The command writes while the pass runs.
+    std::fs::write(notes.join("trip.md"), "# Trip\n\nLeaves at ten.\n").unwrap();
+    gate.release();
+    running.join().unwrap();
+    let shown = format!("[Notes/trip.md](file://{}) +1 −1\n```diff\n-Leaves at nine.\n+Leaves at ten.\n```", notes.join("trip.md").display());
+    assert_eq!(text(&events.all()), format!("{shown}Moved to ten."));
+    // The transcript carries it as text any client shows, marked as a change.
+    let transcript = host.read_transcript(None, None).unwrap();
+    let parts = transcript["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(parts[1], json!({ "type": "text", "text": shown, "change": { "path": notes.join("trip.md"), "added": 1, "removed": 1 } }));
+    assert_eq!(parts[2]["text"], "Moved to ten.");
+    // The model wrote it and is not told again.
+    turn(&host, "done?");
+    let history = json!(fake.calls()[1].history).to_string();
+    assert!(history.contains("Moved to ten.") && !history.contains("```diff"), "{history}");
+}
+
 #[test]
 fn repeated_identical_owner_requests_have_distinct_hook_identities() {
     let home = Scratch::new();

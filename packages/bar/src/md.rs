@@ -3,6 +3,10 @@
 use gtk::{glib, prelude::*};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+/// The colours of a line a document gained and one it lost.
+const ADDED: &str = "#3fb950";
+const REMOVED: &str = "#f85149";
+
 /// One block of the answer: its Pango markup and how it is shown.
 #[derive(Debug, PartialEq)]
 enum Block {
@@ -14,7 +18,18 @@ enum Block {
 
 /// Whether a label can show this markup.
 fn valid_markup(m: &str) -> bool {
-    gtk::pango::parse_markup(m, '\0').is_ok()
+    // A link is the label's own to read, not Pango's: it is checked as the span it stands for.
+    let plain = m.replace("</a>", "</span>");
+    let mut checked = String::with_capacity(plain.len());
+    let mut rest = plain.as_str();
+    while let Some(at) = rest.find("<a href=\"") {
+        let Some(end) = rest[at..].find("\">") else { return false };
+        checked.push_str(&rest[..at]);
+        checked.push_str("<span>");
+        rest = &rest[at + end + 2..];
+    }
+    checked.push_str(rest);
+    gtk::pango::parse_markup(&checked, '\0').is_ok()
 }
 
 fn blocks(md: &str) -> Vec<Block> {
@@ -25,6 +40,8 @@ fn blocks(md: &str) -> Vec<Block> {
     let mut item_marker = String::new();
     let mut heading = false;
     let mut code: Option<String> = None;
+    // The fence said `diff`: the lines a document gained and lost.
+    let mut diff = false;
     let flush = |cur: &mut String, out: &mut Vec<Block>, heading: bool, in_item: bool, lists: &Vec<Option<u64>>, marker: &str| {
         let markup = cur.trim().to_owned();
         cur.clear();
@@ -72,15 +89,35 @@ fn blocks(md: &str) -> Vec<Block> {
             }
             Event::End(TagEnd::Item) => flush(&mut cur, &mut out, heading, in_item, &lists, &item_marker),
             Event::End(TagEnd::Paragraph) => flush(&mut cur, &mut out, heading, in_item, &lists, &item_marker),
-            Event::Start(Tag::CodeBlock(_)) => {
+            Event::Start(Tag::CodeBlock(kind)) => {
                 flush(&mut cur, &mut out, heading, in_item, &lists, &item_marker);
                 code = Some(String::new());
+                diff = matches!(&kind, pulldown_cmark::CodeBlockKind::Fenced(language) if language.as_ref() == "diff");
             }
             Event::End(TagEnd::CodeBlock) => {
                 if let Some(c) = code.take() {
-                    out.push(Block::Code(glib::markup_escape_text(c.trim_end()).to_string()));
+                    let escaped = |line: &str| glib::markup_escape_text(line).to_string();
+                    let markup = if diff {
+                        // An added line and a removed one are told apart at a glance, on a dark theme or a light one.
+                        let lines: Vec<String> = c
+                            .trim_end()
+                            .lines()
+                            .map(|line| match line.chars().next() {
+                                Some('+') => format!("<span foreground=\"{ADDED}\">{}</span>", escaped(line)),
+                                Some('-') => format!("<span foreground=\"{REMOVED}\">{}</span>", escaped(line)),
+                                _ => escaped(line),
+                            })
+                            .collect();
+                        lines.join("\n")
+                    } else {
+                        escaped(c.trim_end())
+                    };
+                    out.push(Block::Code(markup));
                 }
             }
+            // A link is the label's own: a click opens it with the owner's program for it.
+            Event::Start(Tag::Link { dest_url, .. }) => cur.push_str(&format!("<a href=\"{}\">", glib::markup_escape_text(&dest_url))),
+            Event::End(TagEnd::Link) => cur.push_str("</a>"),
             Event::Start(Tag::Strong) => cur.push_str("<b>"),
             Event::End(TagEnd::Strong) => cur.push_str("</b>"),
             Event::Start(Tag::Emphasis) => cur.push_str("<i>"),
@@ -99,6 +136,17 @@ fn blocks(md: &str) -> Vec<Block> {
     }
     flush(&mut cur, &mut out, heading, in_item, &lists, &item_marker);
     out
+}
+
+/// The last document the answer links to: a `file://` address, as a change to a document is shown (the daemon's
+/// `changes.rs`). It is what Enter on an empty prompt opens.
+pub fn last_document(md: &str) -> Option<String> {
+    Parser::new(md)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Link { dest_url, .. }) if dest_url.starts_with("file://") => Some(dest_url.to_string()),
+            _ => None,
+        })
+        .last()
 }
 
 /// The answer as widgets in `into` (emptied first).
@@ -140,6 +188,28 @@ pub fn render(into: &gtk::Box, md: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_document_is_a_link_over_its_lines_in_two_colours() {
+        let shown = "[Notes/Ferry trip.md](file:///home/o/Documents/Notes/Ferry%20trip.md) +1 −1\n```diff\n-Leaves at <nine>.\n+Leaves at ten.\n⋯\n```\n\nMoved, see [the site](https://example.com).";
+        let b = blocks(shown);
+        assert_eq!(b[0], Block::Para("<a href=\"file:///home/o/Documents/Notes/Ferry%20trip.md\">Notes/Ferry trip.md</a> +1 −1".into()));
+        assert_eq!(
+            b[1],
+            Block::Code(
+                "<span foreground=\"#f85149\">-Leaves at &lt;nine&gt;.</span>\n<span foreground=\"#3fb950\">+Leaves at ten.</span>\n⋯".into()
+            )
+        );
+        for block in &b {
+            let (Block::Para(m) | Block::Code(m) | Block::Heading(m)) = block else { panic!("{block:?}") };
+            assert!(valid_markup(m), "{m}");
+        }
+        // Enter opens the document, not a web page the answer names.
+        assert_eq!(last_document(shown).as_deref(), Some("file:///home/o/Documents/Notes/Ferry%20trip.md"));
+        assert_eq!(last_document("Nothing changed, see [the site](https://example.com)."), None);
+        // Any other code block is as it was written.
+        assert_eq!(blocks("```\n+not a diff\n```")[0], Block::Code("+not a diff".into()));
+    }
 
     #[test]
     fn emphasis_and_unclosed_markup() {

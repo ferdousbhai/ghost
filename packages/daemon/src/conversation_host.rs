@@ -108,6 +108,8 @@ struct Inner {
     read_mark: Mutex<()>,
     /// Signalled when a handoff note stops being written.
     handoff_done: std::sync::Condvar,
+    /// The owner's documents and the ghost's topic documents, as last seen (`changes.rs`): made at the first pass.
+    watch: Mutex<Option<crate::changes::Watch>>,
 }
 
 #[derive(Clone)]
@@ -215,6 +217,7 @@ impl ConversationHost {
                 state: Mutex::new(State::default()),
                 read_mark: Mutex::new(()),
                 handoff_done: std::sync::Condvar::new(),
+                watch: Mutex::new(None),
             }),
         }
     }
@@ -715,6 +718,23 @@ impl ConversationHost {
                     *logged = Some(output);
                 }
                 emit(event);
+                // What the command did to the owner's documents and the ghost's own is shown where it happened: the
+                // lines added and removed, under the document's name, which opens it.
+                let changes = self.inner.watch.lock().unwrap().as_mut().map(crate::changes::Watch::changed).unwrap_or_default();
+                for change in changes {
+                    close_block(&mut open, &mut content, emit);
+                    let index = *blocks;
+                    *blocks += 1;
+                    emit(json!({ "type": "text_start", "contentIndex": index }));
+                    emit(json!({ "type": "text_delta", "contentIndex": index, "delta": change.text }));
+                    emit(json!({ "type": "text_end", "contentIndex": index, "content": change.text }));
+                    content.push(AssistantPart::Change {
+                        text: change.text,
+                        path: change.path.to_string_lossy().into_owned(),
+                        added: change.added,
+                        removed: change.removed,
+                    });
+                }
             }
             PassEvent::Context { tokens, characters } => {
                 self.inner.state.lock().unwrap().context = Some((tokens, characters));
@@ -723,6 +743,17 @@ impl ConversationHost {
             PassEvent::Handoff(request) => self.inner.state.lock().unwrap().asked_handoff = Some(request),
         };
 
+        // The documents as they stand before the pass: what changed while none ran was not the ghost's doing.
+        {
+            let mut watch = self.inner.watch.lock().unwrap();
+            match watch.as_mut() {
+                Some(watch) => watch.settle(),
+                None => {
+                    let documents = crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home);
+                    *watch = Some(crate::changes::Watch::new(vec![(documents, String::new()), (self.topics_dir(), "topics".to_string())]));
+                }
+            }
+        }
         let env = self.inner.env.clone();
         let input = PassInput { prompt, history, persona, cwd: dir.clone(), env, abort: abort.clone(), ask, handoff: may_hand_off };
         let outcome = answerer.turn(&input, &mut on_event);

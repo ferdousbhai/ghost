@@ -21,6 +21,11 @@ export function renderMarkdown(source, doc = document) {
       else if (m[3]) parts.push(el("strong", ...inline(m[3])));
       else if (m[4] !== undefined || m[8]) {
         const href = m[5] ?? m[8] ?? "";
+        // A document on the ghost's machine cannot be opened from here: its name is said, and no more.
+        if (/^file:/i.test(href) && m[4] !== undefined) {
+          parts.push(el("strong", ...inline(m[4])));
+          continue;
+        }
         if (!/^(https?:|mailto:)/i.test(href)) {
           parts.push(m[0]);
           continue;
@@ -52,6 +57,20 @@ export function renderMarkdown(source, doc = document) {
       const body = [];
       for (i++; i < lines.length && !at(i).trimStart().startsWith(fence[1] ?? ""); i++) body.push(at(i));
       i++;
+      // The lines a document gained and lost, each marked as which.
+      if (/^\s*`+diff\s*$/.test(line)) {
+        const code = el("code");
+        body.forEach((text, at) => {
+          const span = el("span", text + (at < body.length - 1 ? "\n" : ""));
+          if (text.startsWith("+")) span.className = "added";
+          else if (text.startsWith("-")) span.className = "removed";
+          code.append(span);
+        });
+        const pre = el("pre", code);
+        pre.className = "diff";
+        out.append(pre);
+        continue;
+      }
       out.append(el("pre", el("code", body.join("\n"))));
       continue;
     }

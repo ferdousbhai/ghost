@@ -72,6 +72,8 @@ pub struct Bar {
     asked: gtk::Label,
     scroll: gtk::ScrolledWindow,
     said: gtk::Box,
+    /// The last document the answer on screen changed, as a `file://` address: Enter on an empty prompt opens it.
+    document: RefCell<Option<String>>,
     status: gtk::Label,
     options: gtk::Box,
     entry: gtk::Entry,
@@ -264,6 +266,7 @@ impl Bar {
             asked,
             scroll,
             said,
+            document: RefCell::new(None),
             status,
             options,
             entry,
@@ -414,6 +417,7 @@ impl Bar {
     /// All the ghost has said, drawn, with its end in view.
     fn say(&self, markdown: &str) {
         md::render(&self.said, markdown);
+        *self.document.borrow_mut() = md::last_document(markdown);
         // A surface does not grow to what its content would like, only to what it must have: the answer's own
         // height is asked for, up to where it scrolls.
         let (_, natural, _, _) = self.said.measure(gtk::Orientation::Vertical, width(&self.window) - PANEL_INSET);
@@ -621,6 +625,11 @@ impl Bar {
             prompt = self.offered.borrow().get(self.choice.get()).cloned().unwrap_or_default();
         }
         if prompt.is_empty() {
+            // Nothing to send: Enter opens the document the answer on screen changed, in the owner's program for it,
+            // as a click on its name does. A ghost on another machine changed a file that is not here.
+            if let Some(document) = self.document.borrow().as_deref().filter(|_| api::machine().is_none()) {
+                let _ = gtk::gio::AppInfo::launch_default_for_uri(document, gtk::gio::AppLaunchContext::NONE);
+            }
             return;
         }
         if self.live.borrow().is_some() {
