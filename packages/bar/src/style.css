@@ -11,6 +11,9 @@
 }
 .bar-asked { color: @om_dim_text; }
 .bar-said { font-size: 1.08em; }
+/* The keys that do something now, under the prompt and quieter than anything in it.
+   It has the prompt's own ground: the bar floats over whatever is on screen, where bare text cannot be read. */
+.bar-hints { color: alpha(@om_text, 0.72); background: alpha(@om_bg, 0.94); border: 1px solid alpha(@om_border, 0.6); border-radius: 8px; font-size: 0.82em; padding: 4px 12px; margin-top: 6px; }
 .bar-status { color: @om_dim_text; font-family: monospace; font-size: 0.92em; }
 .bar-entry {
   background: alpha(@om_bg, 0.94);

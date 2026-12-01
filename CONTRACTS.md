@@ -620,7 +620,11 @@ icons. Removing it preserves owner data.
   surface. It is Rust and GTK 4, a layer-shell surface (`gtk4-layer-shell`; a
   plain undecorated window where the display has none) that is the whole
   screen, clear but for the bar, and has the keyboard while it is on screen:
-  Escape or a click off the bar puts it away. Once the ghost has a message
+  Escape or a click off the bar puts it away. Under the prompt it says the
+  keys that do something as it stands: the arrows go back and on through the
+  conversation's turns (over a question's answers while one is open, when
+  Page Up and Page Down go through the turns), Enter sends, Ctrl+C stops a
+  running turn. Once the ghost has a message
   the bar fades off the screen by itself and leaves it to the owner while
   the ghost works; the widget says it is working, and lights when it has
   answered or asks. Summoned then, by a click on the widget or the key, the
@@ -886,7 +890,8 @@ longer; each try is said as a notice, `Retrying, 2 of 3: 529 overloaded`,
 which the widget's tooltip, the bar's status line and the page show. A
 failure that cannot pass by waiting (no credit, a usage limit, a bad
 request, no sign in) is not asked again: the turn ends with the provider's
-own words. On a model on this machine ghostd turns pi's retries off, since
+own words, and after them the way out, which is pi's: `/model` in `pi` for
+another model, `pi auth login <provider>` to sign in. On a model on this machine ghostd turns pi's retries off, since
 a request its own server failed is not worth asking again.
 
 pi runs the model's commands until it answers without one. There is no

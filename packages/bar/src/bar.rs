@@ -79,6 +79,8 @@ pub struct Bar {
     entry: gtk::Entry,
     /// The caps of the key that starts dictation, beside the prompt's microphone.
     caps: gtk::Box,
+    /// The keys that do something now, under the prompt.
+    hints: gtk::Label,
     /// The rows under what is on screen, and the one the arrow keys are on, which Enter gives: the answers the
     /// ghost's open question offers, or the machines whose ghost this one can use.
     offered: RefCell<Vec<String>>,
@@ -261,8 +263,12 @@ impl Bar {
             prompt.append(&microphone);
             prompt.append(&caps);
         }
+        let hints = line("bar-hints");
+        // As wide as its words, at the prompt's right end.
+        hints.set_halign(gtk::Align::End);
         root.append(&panel);
         root.append(&prompt);
+        root.append(&hints);
         window.set_child(Some(&root));
 
         let bar = Rc::new(Self {
@@ -276,6 +282,7 @@ impl Bar {
             options,
             entry,
             caps,
+            hints,
             offered: RefCell::new(Vec::new()),
             choice: Cell::new(0),
             machines: RefCell::new(Vec::new()),
@@ -297,6 +304,8 @@ impl Bar {
             if !entry.text().is_empty() {
                 this.choose(isize::MAX);
             }
+            // What the arrows and Enter do changes with the first character typed.
+            this.hints.set_text(&this.keys());
         });
         // Escape puts the bar away and stops nothing. Ctrl+C is a terminal's: it stops the turn that is running; with
         // none it empties the prompt; with nothing to empty it puts the bar away. Up and Down go through the
@@ -447,8 +456,36 @@ impl Bar {
         self.shape();
     }
 
+    /// The keys that do something as the bar now stands, so that none has to be known: the arrows go through the
+    /// conversation's turns, or over a question's answers while one is open and nothing is typed.
+    fn keys(&self) -> String {
+        let mut keys: Vec<&str> = Vec::new();
+        let turns = self.exchanges.borrow().len();
+        if self.live.borrow().is_some() {
+            keys.push("Ctrl+C stop");
+        } else if self.choosing() {
+            keys.extend(["↑ ↓ choose", "Enter answer"]);
+            if turns > 0 {
+                keys.push("PgUp PgDn earlier turns");
+            }
+        } else {
+            match self.at.get() {
+                Some(_) => keys.push("↑ earlier turn · ↓ later turn"),
+                None if turns > 0 => keys.push("↑ earlier turns"),
+                None => {}
+            }
+            if self.entry.get_visible() {
+                keys.push("Enter send");
+            }
+        }
+        keys.push("Esc put away");
+        keys.join("  ·  ")
+    }
+
     /// The panel is there while anything is in it.
     fn shape(&self) {
+        self.hints.set_text(&self.keys());
+        self.hints.set_visible(true);
         let any = [self.asked.upcast_ref::<gtk::Widget>(), self.scroll.upcast_ref(), self.status.upcast_ref(), self.options.upcast_ref()]
             .iter()
             .any(|widget| widget.get_visible());
@@ -557,6 +594,8 @@ impl Bar {
             && self.text.borrow().trim().is_empty()
             && let Some(exchange) = self.exchanges.borrow().last()
         {
+            // It says what went wrong itself: the line a failed turn left under it would say it twice.
+            self.note("", false);
             self.show(&self.asked, &exchange.asked);
             self.say(&exchange.said);
         }
@@ -702,6 +741,7 @@ impl Bar {
         let abort = Abort::new();
         let events = api::stream("/api/messages", json!({ "prompt": prompt }), abort.clone());
         *self.live.borrow_mut() = Some(abort);
+        self.hints.set_text(&self.keys());
 
         // Tokens arrive faster than a redraw is worth: what has come is read, and the answer drawn, every 60 ms.
         let this = self.clone();

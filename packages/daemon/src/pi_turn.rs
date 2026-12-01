@@ -155,6 +155,14 @@ fn failure(message: &str) -> String {
     }
 }
 
+/// What a cloud model's failure is followed by: the model and the sign in are pi's, so the way out is pi's commands.
+/// A conversation that is too long is not helped by either, and a model on this machine is Omarchy's to set up.
+pub(crate) const WAY_OUT: &str = "To use another model, run `pi` and type `/model`. To sign in to a provider, run `pi auth login <provider>`.";
+
+fn with_way_out(failed: String, cloud: bool) -> String {
+    if cloud && !failed.starts_with(crate::turn::NO_FIT) { format!("{failed}\n\n{WAY_OUT}") } else { failed }
+}
+
 /// pi's word that it is asking again (`auto_retry_start`), as a turn says it: "Retrying, 2 of 3: 529 overloaded".
 fn retrying(event: &Value) -> String {
     let count = match (event["attempt"].as_u64(), event["maxAttempts"].as_u64()) {
@@ -535,7 +543,8 @@ impl Answerer for PiAnswerer {
             return Ok(());
         }
         ran?;
-        reading.error.map_or(Ok(()), |error| Err(failure(&error)))
+        let cloud = self.cloud.load(Ordering::SeqCst);
+        reading.error.map_or(Ok(()), |error| Err(with_way_out(failure(&error), cloud)))
     }
 
     fn complete(&self, prompt: &str, abort: &Abort) -> Result<String, String> {
