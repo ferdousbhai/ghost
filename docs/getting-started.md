@@ -107,9 +107,11 @@ To replace it, delete the file and `systemctl --user restart ghostd`.
 ## 4. Your ghost
 
 Each machine has one ghost, at home in `~/.local/share/ghost/`. The first time
-ghostd starts it makes that directory with a seeded `character.md`;
-`ghost status` prints the ghost's name, which is its persona's title (`ghost`
-until the persona is written). To rename it, change the title.
+ghostd starts it makes that directory with a seeded `instructions.md`;
+`ghost status` prints the ghost's name, which is that file's title (`ghost`
+until you change it). The file is the ghost's instructions: how it writes,
+how it shows things, and what you told it to do always; `ghost instructions`
+prints it.
 
 The conversation is one, and outlasts the model's context: when it nears
 that, the ghost writes what it knows of each topic into a Markdown document
@@ -119,9 +121,9 @@ ordinary files, yours to read, correct or delete; `ghost status` says where
 they are and how many. `ghost new --yes` starts the conversation over and
 leaves them.
 
-While `character.md` is still the seed, the ghost knows it has not met you: it
+While `instructions.md` is still the seed, the ghost knows it has not met you: it
 helps with what you asked first, learns about you in the gaps, and offers a
-character draft for your approval before writing itself. Nothing is blocked
+draft of its instructions for your approval before writing them. Nothing is blocked
 waiting for that.
 
 ## 5. The model
@@ -229,7 +231,7 @@ codes.
 
 | Path | What |
 |---|---|
-| `~/.local/share/ghost/` | the ghost home: `character.md`; `conversation/`, the one conversation (its log, attachments, and the directory the ghost's commands run in); and `topics/`, the ghost's topic documents |
+| `~/.local/share/ghost/` | the ghost home: `instructions.md`; `conversation/`, the one conversation (its log, attachments, and the directory the ghost's commands run in); and `topics/`, the ghost's topic documents |
 | `~/.config/ghost/config.json` | daemon config (port, ghost home, remote owner and apps, and `model`, your choice of a cloud model), and `ghost`, the address of a ghost on another machine, which `ghost use` writes — optional; a missing file is fine, a malformed one or an unknown key is an error |
 | `~/.config/ghost/hooks.json` | hook configuration, also edited with `ghost hooks` |
 | `~/.local/state/ghost/api-token` | the daemon bearer token |

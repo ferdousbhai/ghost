@@ -313,7 +313,7 @@ fn show_renders_tool_calls_hook_messages_and_an_empty_conversation() {
 #[test]
 fn q_keeps_a_read_verbs_primary_output() {
     let daemon = fake(|request, responder| match request.path.as_str() {
-        "/api/character" => responder.json(200, &json!({ "body": "# Casper\nFriendly.\n" })),
+        "/api/instructions" => responder.json(200, &json!({ "body": "# Casper\nFriendly.\n" })),
         "/api/conversation/transcript" => {
             let offset: i64 = request.query.split('&').find_map(|pair| pair.strip_prefix("offset=")).map_or(0, |value| value.parse().unwrap());
             let message = json!({ "role": "user", "entryId": format!("e{offset}"), "content": [{ "type": "text", "text": format!("message {}", offset + 1) }] });
@@ -323,8 +323,8 @@ fn q_keeps_a_read_verbs_primary_output() {
     });
     let show = daemon.run(&["show", "-q", "--limit", "1"]);
     assert_eq!((show.code, show.stdout.as_str()), (0, "**you:**\n\nmessage 3\n"));
-    let character = daemon.run(&["character", "show", "-q"]);
-    assert_eq!((character.code, character.stdout.as_str()), (0, "# Casper\nFriendly.\n"));
+    let instructions = daemon.run(&["instructions", "show", "-q"]);
+    assert_eq!((instructions.code, instructions.stdout.as_str()), (0, "# Casper\nFriendly.\n"));
 }
 
 #[test]
@@ -473,7 +473,7 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "show", "new", "hooks", "character", "status", "use", "model", "help"]);
+    assert_eq!(verbs, ["say", "stop", "show", "new", "hooks", "instructions", "status", "use", "model", "help"]);
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -486,10 +486,10 @@ fn refuses_a_malformed_verb_before_asking_the_daemon_anything() {
     let cases: [&[&str]; 12] = [
         &["show", "--limit", "many"],
         &["show", "--offset=-1"],
-        &["character", "edit"],
-        &["character", "set"],
+        &["instructions", "edit"],
+        &["instructions", "set"],
         &["hooks", "show", "extra"],
-        &["character", "show", "extra"],
+        &["instructions", "show", "extra"],
         &["say", "hello", "-m", "world"],
         &["say", "--follow-up"],
         &["say"],
@@ -516,7 +516,7 @@ fn refuses_another_verbs_flag_on_a_verb_whose_usage_does_not_list_it() {
         (&["stop", "--yes"], "--yes"),
         (&["status", "--follow-up"], "--follow-up"),
         (&["say", "hi", "--limit", "5"], "--limit"),
-        (&["character", "--offset=2"], "--offset"),
+        (&["instructions", "--offset=2"], "--offset"),
         (&["show", "--yes"], "--yes"),
     ];
     for (args, flag) in cases {
@@ -535,8 +535,8 @@ fn refuses_a_missing_or_malformed_input_file_before_asking_the_daemon_anything()
     std::fs::write(&malformed, "{ not json").unwrap();
     let hooks = daemon.run(&["hooks", "set", &malformed]);
     assert_eq!((hooks.code, hooks.stderr), (2, format!("ghost: {malformed} is not valid JSON\n")));
-    let character = daemon.run(&["character", "set", &missing]);
-    assert_eq!((character.code, character.stderr), (2, format!("ghost: Cannot read {missing}: No such file or directory (os error 2)\n")));
+    let instructions = daemon.run(&["instructions", "set", &missing]);
+    assert_eq!((instructions.code, instructions.stderr), (2, format!("ghost: Cannot read {missing}: No such file or directory (os error 2)\n")));
     assert!(daemon.seen().is_empty());
 }
 
@@ -964,17 +964,17 @@ fn say_fails_a_stream_that_ends_without_a_terminal_event_or_is_refused() {
 
 // ── The daemon's verbs, its token, and a daemon that is gone ────────────
 
-/// A daemon holding a character, which checks the bearer token like ghostd.
+/// A daemon holding instructions, which checks the bearer token like ghostd.
 fn guarded_daemon() -> Fake {
-    let character = Mutex::new("# Casper\n".to_string());
+    let instructions = Mutex::new("# Casper\n".to_string());
     let daemon = fake(move |request, responder| {
         if request.authorization.as_deref() != Some(&format!("Bearer {}", "a".repeat(64))) {
             return responder.json(401, &json!({ "error": { "code": "unauthorized", "message": "Unauthorized." } }));
         }
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/api/character") => responder.json(200, &json!({ "body": *character.lock().unwrap() })),
-            ("PUT", "/api/character") => {
-                *character.lock().unwrap() = request.body.as_ref().unwrap()["body"].as_str().unwrap().to_string();
+            ("GET", "/api/instructions") => responder.json(200, &json!({ "body": *instructions.lock().unwrap() })),
+            ("PUT", "/api/instructions") => {
+                *instructions.lock().unwrap() = request.body.as_ref().unwrap()["body"].as_str().unwrap().to_string();
                 responder.json(200, &json!({ "ok": true }));
             }
             _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })),
@@ -985,14 +985,14 @@ fn guarded_daemon() -> Fake {
 }
 
 #[test]
-fn prints_and_replaces_the_character_through_its_verb() {
+fn prints_and_replaces_the_instructions_through_its_verb() {
     let daemon = guarded_daemon();
-    assert_eq!(daemon.run(&["character"]).stdout, "# Casper\n");
-    let file = daemon.dir.join("character.md").display().to_string();
+    assert_eq!(daemon.run(&["instructions"]).stdout, "# Casper\n");
+    let file = daemon.dir.join("instructions.md").display().to_string();
     std::fs::write(&file, "# Casper\n\nA quiet ghost.\n").unwrap();
-    assert_eq!(daemon.run(&["character", "set", &file, "--json"]).stdout, "{\"ok\":true}\n");
-    assert_eq!(daemon.run(&["character", "set", &file]).stdout, "Character replaced.\n");
-    assert_eq!(daemon.run(&["character"]).stdout, "# Casper\n\nA quiet ghost.\n");
+    assert_eq!(daemon.run(&["instructions", "set", &file, "--json"]).stdout, "{\"ok\":true}\n");
+    assert_eq!(daemon.run(&["instructions", "set", &file]).stdout, "Instructions replaced.\n");
+    assert_eq!(daemon.run(&["instructions"]).stdout, "# Casper\n\nA quiet ghost.\n");
 
     let refused = daemon.run(&["hooks"]);
     assert_eq!((refused.code, refused.stderr.as_str()), (5, "ghost: Not found.\n"));
@@ -1002,11 +1002,11 @@ fn prints_and_replaces_the_character_through_its_verb() {
 fn maps_a_wrong_token_to_exit_4_with_the_owner_hint() {
     let daemon = guarded_daemon();
     write_token(&daemon.token_file(), 'b');
-    let result = daemon.run(&["character"]);
+    let result = daemon.run(&["instructions"]);
     let hint = format!("ghost: unauthorized; run `ghostd api-token` as the machine owner (token file: {})\n", daemon.token_file().display());
     assert_eq!((result.code, result.stderr), (4, hint));
     // Asked once, then once more with the token read again.
-    assert_eq!(daemon.lines(), ["GET /api/character", "GET /api/character"]);
+    assert_eq!(daemon.lines(), ["GET /api/instructions", "GET /api/instructions"]);
 }
 
 #[test]
@@ -1022,9 +1022,9 @@ fn re_reads_a_rotated_token_once_after_a_401() {
         write_token(&rotate, 'a');
         responder.json(401, &json!({ "error": { "code": "unauthorized", "message": "Unauthorized." } }));
     });
-    let result = daemon.run_env(&["character", "-q"], &[("GHOSTD_API_TOKEN_FILE", token_file.to_str().unwrap())]);
+    let result = daemon.run_env(&["instructions", "-q"], &[("GHOSTD_API_TOKEN_FILE", token_file.to_str().unwrap())]);
     assert_eq!((result.code, result.stdout.as_str(), result.stderr.as_str()), (0, "# Casper\n", ""));
-    assert_eq!(daemon.lines(), ["GET /api/character"; 2]);
+    assert_eq!(daemon.lines(), ["GET /api/instructions"; 2]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

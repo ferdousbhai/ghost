@@ -1,6 +1,6 @@
 # ghost
 
-**Work resumed on 2026-11-24, with a narrower aim: one persona per machine, answered by a model on the machine or, since 2026-12-01, a cloud model its owner chose, that works with the owner's data through the apps that hold it. Ghost shows none of that data itself. No release, and no publish of the page, without the owner's go. Read `docs/status.md` before starting anything.**
+**Work resumed on 2026-11-24, with a narrower aim: one ghost per machine, answered by a model on the machine or, since 2026-12-01, a cloud model its owner chose, that works with the owner's data through the apps that hold it. Ghost shows none of that data itself. No release, and no publish of the page, without the owner's go. Read `docs/status.md` before starting anything.**
 
 Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at the bottom of the screen, a page for reaching it from a phone, and Bash browser automation.
 
@@ -13,7 +13,7 @@ Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at t
 ## Glossary
 
 - **owner** — the one person this machine and its ghost belong to. There is no other user role.
-- **ghost** — a machine's one persona, reached from elsewhere over Tailscale; **ghost home** — its directory, `~/.local/share/ghost/` (layout in `CONTRACTS.md`); **character** — `character.md` there, the whole of who the ghost is.
+- **ghost** — a machine's one assistant, reached from elsewhere over Tailscale; **ghost home** — its directory, `~/.local/share/ghost/` (layout in `CONTRACTS.md`); **instructions** — `instructions.md` there: how the ghost writes and shows things, and its owner's standing instructions; its title is the ghost's name.
 - **local model** — a text model Omarchy's engine set up on the machine (ghostd runs none of its own); a turn runs on it, or on a **cloud model** where the owner chose one with `ghost model cloud` (never by itself), through **pi**, the agent harness Omarchy installs, which is given the ghost's prompt and tools and none of its own. **coding agent** — an agent CLI the owner already has (claude, codex, agy), which the model runs from its shell.
 - **daemon** (`ghostd`) — the HTTP API that owns the conversation; **bar** (`ghost-bar`) — the prompt near the bottom of the screen with the answer above it, a client of it. Ghost has no window. **page** — summonghost.com (`packages/web`), the client on a phone.
 - **conversation** — the one continuous exchange between the owner and the ghost; there are no threads.

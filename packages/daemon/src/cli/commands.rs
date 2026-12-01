@@ -117,22 +117,22 @@ fn action_and_file(ctx: &Context, default: &str) -> (String, Option<String>) {
     (action, ctx.parsed.positionals.get(1).filter(|file| !file.is_empty()).cloned())
 }
 
-/// `ghost character [set <file>]`: print or replace `character.md` through the daemon's validating writer.
-pub fn character_command(ctx: &mut Context) -> Result<i32, CliError> {
+/// `ghost instructions [set <file>]`: print or replace `instructions.md` through the daemon's validating writer.
+pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
     match action_and_file(ctx, "show") {
-        (action, Some(_)) if action == "show" => Err(CliError::usage("ghost character show takes no further arguments")),
+        (action, Some(_)) if action == "show" => Err(CliError::usage("ghost instructions show takes no further arguments")),
         (action, None) if action == "show" => {
-            let body = ctx.request("GET", "/api/character", None)?;
+            let body = ctx.request("GET", "/api/instructions", None)?;
             ctx.emit(&body, || primary(body.get("body").and_then(Value::as_str).unwrap_or("").to_string()));
             Ok(EXIT_SUCCESS)
         }
         (action, Some(file)) if action == "set" => {
             let text = read_argument_file(&file)?;
-            let body = ctx.request("PUT", "/api/character", Some(&json!({ "body": text })))?;
-            ctx.emit(&body, || Rendered::Secondary("Character replaced.\n".to_string()));
+            let body = ctx.request("PUT", "/api/instructions", Some(&json!({ "body": text })))?;
+            ctx.emit(&body, || Rendered::Secondary("Instructions replaced.\n".to_string()));
             Ok(EXIT_SUCCESS)
         }
-        _ => Err(CliError::usage("ghost character takes `show` or `set <file>`")),
+        _ => Err(CliError::usage("ghost instructions takes `show` or `set <file>`")),
     }
 }
 
@@ -322,7 +322,7 @@ pub fn use_command(ctx: &mut Context) -> Result<i32, CliError> {
 // ── What answers ────────────────────────────────────────────────────────
 
 /// What the owner is told, once, before a cloud model is chosen.
-pub const CLOUD_COST: &str = "A cloud model answers on its provider's machines. Each turn sends them the ghost's whole prompt (its character, and what it is told of you), the conversation, and everything its commands print: mail, notes, files. It is the model pi is set to, under your sign-in for it.";
+pub const CLOUD_COST: &str = "A cloud model answers on its provider's machines. Each turn sends them the ghost's whole prompt (its instructions, and what it is told of you), the conversation, and everything its commands print: mail, notes, files. It is the model pi is set to, under your sign-in for it.";
 
 /// What answers the ghost's turns, in one sentence, from `model` as `GET /api/ghost` gives it.
 pub fn answers(model: &Value, machine: Option<&str>) -> String {

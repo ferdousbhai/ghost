@@ -1,5 +1,5 @@
 //! The stable policy sections the ghost's system prompt carries, beside the
-//! character's own. Each holds only what a ghost must follow before it would
+//! instructions's own. Each holds only what a ghost must follow before it would
 //! think to look anything up; the `ghost` CLI documents itself: `ghost help
 //! <topic>` prints each recipe the Ghost section indexes.
 use crate::persona::{FIRST_MEETING_SECTION, quoted_path};
@@ -32,7 +32,7 @@ fn render_owner_context_policy(documents_dir: &Path) -> String {
     )
 }
 
-/// The policy sections the ghost carries after its character, in prompt
+/// The policy sections the ghost carries after its instructions, in prompt
 /// order; the budget test below measures exactly this list.
 pub fn stable_policy_sections(documents: &Path, first_meeting: bool, coding_agent: Option<&str>) -> Vec<String> {
     let mut sections = vec![ghost_policy(coding_agent), render_owner_context_policy(documents)];
@@ -109,7 +109,7 @@ mod tests {
     // Each ceiling is the exact rendered size in characters, so any change of
     // size fails here. The way to raise one is to lower another or to justify
     // it in the commit message that raises it. Only the stable text is
-    // budgeted: the character body is the ghost's own and is out of scope.
+    // budgeted: the instructions body is the ghost's own and is out of scope.
 
     /// Fixed inputs: every ceiling is only meaningful against the same rendering.
     const GHOST_NAME: &str = "casper";
@@ -117,15 +117,16 @@ mod tests {
     const DOCUMENTS: &str = "/home/owner/Documents";
 
     /// The exact rendered size of each when its ceiling was last set.
-    const CEILINGS: [(&str, usize); 5] = [("Character file", 369), ("Ghost", 1222), ("Owner context", 575), ("First meeting", 321), ("Tools", 603)];
+    const CEILINGS: [(&str, usize); 5] =
+        [("Instructions file", 349), ("Ghost", 1222), ("Owner context", 575), ("First meeting", 333), ("Tools", 603)];
 
-    /// The character-file section is internal to the prompt builder, so it is
+    /// The instructions-file section is internal to the prompt builder, so it is
     /// measured where it is shipped: in a prompt built with an unwritten
-    /// character, split back into its `## `-headed sections.
+    /// instructions, split back into its `## `-headed sections.
     fn prompt_section(heading: &str) -> String {
         let prompt = build_ghost_system_prompt(&GhostSystemPromptInput {
             ghost_name: GHOST_NAME,
-            character: None,
+            instructions: None,
             home_dir: Path::new(HOME_DIR),
             extra_sections: &[],
         });
@@ -163,7 +164,7 @@ mod tests {
     /// with the longest command), and the tools' descriptions together.
     fn measure() -> Vec<(String, usize)> {
         let longest = CODING_AGENT_COMMANDS.iter().map(|(_, command)| *command).max_by_key(|command| text::len(command));
-        let mut sections = vec![prompt_section("## Character file")];
+        let mut sections = vec![prompt_section("## Instructions file")];
         sections.extend(stable_policy_sections(Path::new(DOCUMENTS), true, longest));
         let mut sizes: Vec<(String, usize)> = sections
             .iter()
@@ -187,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_meeting_is_carried_only_while_the_character_is_unwritten() {
+    fn the_first_meeting_is_carried_only_while_the_instructions_is_unwritten() {
         assert_eq!(stable_policy_sections(Path::new(DOCUMENTS), false, None).len(), 2);
         assert_eq!(stable_policy_sections(Path::new(DOCUMENTS), true, None).last().map(String::as_str), Some(FIRST_MEETING_SECTION));
     }

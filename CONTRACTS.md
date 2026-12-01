@@ -48,7 +48,7 @@ and has no shell plugin, widget in Omarchy's bar, or tray helper.
 
 Durable state has three scopes:
 
-- **Ghost-private:** the character, the conversation and the ghost's topic
+- **Ghost-private:** the instructions, the conversation and the ghost's topic
   documents live in one ghost home.
 - **Owner-shared:** notes, knowledge, decisions, and plans live in the `Notes`
   folder of the owner's XDG Documents directory, and the owner's to-do list
@@ -112,16 +112,16 @@ A machine has one ghost, and its home is one fixed directory,
 
 ```text
 ~/.local/share/ghost/
-  character.md
+  instructions.md
   conversation/        (the one conversation)
   topics/              (one Markdown document per topic, kept by the ghost)
 ```
 
-A daemon start that finds no `character.md` there makes one, seeded
+A daemon start that finds no `instructions.md` there makes one, seeded
 ([`home.rs`](packages/daemon/src/home.rs)). Ghost never moves or removes a
 home. The ghost's name is its
-persona's title, the leading `# ` heading of `character.md`, read when it is
-needed, else `ghost`; to rename the ghost, retitle its persona. No route,
+instructions' title, the leading `# ` heading of `instructions.md`, read when it is
+needed, else `ghost`; to rename the ghost, retitle its instructions. No route,
 command or URL carries the name; `GET /api/ghost` reports it, with whether
 it has a model and where the topic documents are and how many. Another
 machine's ghost is reached at that machine, over Tailscale
@@ -133,13 +133,20 @@ The checkout a ghost may edit is the clone the daemon was built from
 (`GET /api/status` `source.root`). A packaged install has no checkout. No setting
 names one; the checkout's own rules, MCP, and skills never enter a turn.
 
-### Character
+### Instructions
 
-`character.md` is plain Markdown with no frontmatter; by convention it opens
-with a heading naming the persona. Its complete body, bounded by
-`MAX_CHARACTER_BODY_LENGTH` in [`home.rs`](packages/daemon/src/home.rs),
-is the persona. A seeded or blank character marks onboarding; the ghost shows
-the owner a draft and waits for confirmation before replacing it.
+`instructions.md` is plain Markdown with no frontmatter; by convention it opens
+with a heading that is the ghost's name. Its complete body, bounded by
+`MAX_INSTRUCTIONS_BODY_LENGTH` in [`home.rs`](packages/daemon/src/home.rs),
+opens every turn's system prompt: how the ghost writes, how it shows things,
+and what its owner told it to do always. A machine has one ghost, so the file
+is instructions and not a persona to choose among. The seed
+([`home.rs`](packages/daemon/src/home.rs)) asks for short, plain sentences
+close to Simplified Technical English, and for anything longer than a few
+lines, or with structure, to be a Markdown document in the owner's Notes
+folder, with a Mermaid diagram where a picture is clearer. A seeded or blank
+file marks onboarding; the ghost shows the owner a draft and waits for
+confirmation before replacing it.
 
 ### Topic documents
 
@@ -219,7 +226,7 @@ are undo, not retention: nothing here is a backup.
 
 ## Runtime contract
 
-Every turn's system prompt is the ghost's character and the stable policy
+Every turn's system prompt is the ghost's instructions and the stable policy
 sections. The one budget test in
 [`prompt_policy.rs`](packages/daemon/src/prompt_policy.rs) holds their list
 and exact sizes, the tool descriptions included. They hold only what a ghost
@@ -234,8 +241,8 @@ documentation; and names the owner's coding-agent command
 ([Local model](#local-model)). The owner-context section names the Documents
 directory as where finished work and notes live. Owner documents are read
 only when relevant, from the model's shell, never injected automatically. The
-prompt is rendered before every turn, so a character the ghost rewrote is who
-it is on the next one.
+prompt is rendered before every turn, so instructions the ghost rewrote are
+what it follows on the next one.
 
 Ghost has no skills of its own and connects no MCP servers: the `ghost` CLI
 is a ghost's documentation, and the model reads the owner's skills under
@@ -330,7 +337,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
 | `GET /api/ghost` | `{ name, model, topics: { path, count } }`, the machine's one ghost, [what answers](#what-answers) its turns, and its [topic documents](#topic-documents). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
 | `PUT /api/ghost/model` | `{ model: "local" \| "cloud" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
-| `GET\|PUT /api/character` | Read or atomically replace the character file; the write refuses an oversize body, the read serves one so it can be shortened. |
+| `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/events` | Conversation invalidation SSE, each event `{ type: "conversation-updated", updatedAt }`; a client that stops reading is dropped. Clients reconnect and refetch state to cover missed invalidations. |
@@ -440,7 +447,7 @@ owner, and the ghost's machine must have Serve on. Nothing answering is exit
 3, naming the address; this machine's daemon is never asked instead.
 
 The ghost acts on its own machine: its commands, an owner `!command`, hooks,
-Trash and files are all there. A file a verb is given (`character set`,
+Trash and files are all there. A file a verb is given (`instructions set`,
 `hooks set`) is read on this machine and sent. `ghost status` leads with
 `ghost at <address>`, has no token file, marks each line about the other
 machine `(on <machine>)` (`machine` under `--json`), and a change that lands
@@ -457,13 +464,13 @@ this machine's clients find one, in this machine's config
 ([A ghost on another machine](#a-ghost-on-another-machine)). Its command catalog is defined in
 [`cli/mod.rs`](packages/daemon/src/cli/mod.rs). `ghost model` says or
 chooses [what answers](#what-answers). What a ghost needs to drive
-and verify itself is a named verb there (character, the conversation's say,
+and verify itself is a named verb there (instructions, the conversation's say,
 show, stop and starting over, hooks, and status, which also says what answers, where the
 topic documents are, how many there are, and what the conversation is doing),
 so it needs no raw HTTP. Attaching a photo, push subscriptions, the machine
 list, and marking the conversation read are the page's alone. `-q` keeps only
 a verb's primary output: what a read prints (a transcript without its paging
-note, a character, names, `ok` for status), and nothing for a change.
+note, the instructions, names, `ok` for status), and nothing for a change.
 A change acknowledges in one capitalised sentence ending in a full stop; an
 empty list prints a sentence saying so (`No hooks configured.`), and nothing under `-q`.
 `ghost help <topic>` prints the recipes the Ghost section indexes, every one

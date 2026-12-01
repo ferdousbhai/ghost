@@ -11,7 +11,7 @@ use crate::coding_agent::{choose_coding_agent, coding_agent_command};
 use crate::conversation_log::{AssistantPart, LogEntry, Origin, append_log, log_path, log_state, new_conversation_entry, read_log, transcript_page};
 use crate::env::Env;
 use crate::error::{GhostError, Result};
-use crate::home::{Home, is_seeded_character};
+use crate::home::{Home, is_seeded_instructions};
 use crate::hooks::{HookEvent, HookRunner, SESSION_STOP};
 use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
@@ -254,20 +254,20 @@ impl ConversationHost {
 
     // ── Persona ───────────────────────────────────────────────────────
 
-    /// The ghost's whole system prompt: its character and the stable policy sections.
-    /// Rendered before every pass, so a character the ghost (or the owner)
+    /// The ghost's whole system prompt: its instructions and the stable policy sections.
+    /// Rendered before every pass, so instructions the ghost (or the owner)
     /// rewrote is who it is on the next one; the same bytes while nothing
     /// changed, so the model's server reads none of it twice.
     fn render_persona(&self) -> Result<String> {
         let ghost = &self.inner.ghost;
-        let character = ghost.read_character(true)?;
+        let instructions = ghost.read_instructions(true)?;
         let documents = crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home);
-        let first_meeting = is_seeded_character(character.as_deref());
+        let first_meeting = is_seeded_instructions(instructions.as_deref());
         let coding_agent = (self.inner.coding_agent)().and_then(|agent| coding_agent_command(&agent));
         let sections = stable_policy_sections(&documents, first_meeting, coding_agent);
         Ok(build_ghost_system_prompt(&GhostSystemPromptInput {
             ghost_name: &ghost.name(),
-            character: character.as_deref(),
+            instructions: instructions.as_deref(),
             home_dir: ghost.dir(),
             extra_sections: &sections,
         }))

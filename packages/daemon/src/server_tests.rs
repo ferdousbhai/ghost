@@ -188,7 +188,7 @@ impl Daemon {
         let owner_home = root.join(".owner");
         std::fs::create_dir_all(&ghost_dir).unwrap();
         std::fs::create_dir_all(&owner_home).unwrap();
-        std::fs::write(ghost_dir.join("character.md"), "# casper\n\nYou are casper, a letterpress printer.\n").unwrap();
+        std::fs::write(ghost_dir.join("instructions.md"), "# casper\n\nYou are casper, a letterpress printer.\n").unwrap();
         let scratch = |name: &str| root.join(name).to_string_lossy().into_owned();
         let env = Env::from([
             ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
@@ -364,7 +364,7 @@ fn nothing_said() -> Value {
     json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "question": null })
 }
 
-// ── GET /api/ghost, hooks, character ────────────────────────────────────
+// ── GET /api/ghost, hooks, instructions ────────────────────────────────────
 
 #[test]
 fn names_the_machines_one_ghost() {
@@ -446,10 +446,10 @@ fn hooks_config_reads_and_replaces_the_whole_document_through_the_runner() {
 }
 
 #[test]
-fn character_round_trips_the_persona_file_and_refuses_an_oversize_write() {
+fn instructions_round_trips_the_persona_file_and_refuses_an_oversize_write() {
     let daemon = Daemon::start();
-    let file = daemon.ghost_dir.join("character.md");
-    let route = "/api/character";
+    let file = daemon.ghost_dir.join("instructions.md");
+    let route = "/api/instructions";
 
     let written = daemon.put(route, &json!({ "body": "# Casper\n\nDry wit, direct answers.\n" }));
     assert_eq!(written.status, 200);
@@ -470,10 +470,10 @@ fn character_round_trips_the_persona_file_and_refuses_an_oversize_write() {
 }
 
 #[test]
-fn character_still_serves_an_oversize_hand_edited_file_so_the_owner_can_shorten_it() {
+fn instructions_still_serves_an_oversize_hand_edited_file_so_the_owner_can_shorten_it() {
     let daemon = Daemon::start();
-    std::fs::write(daemon.ghost_dir.join("character.md"), "y".repeat(20_400)).unwrap();
-    let read = daemon.get("/api/character");
+    std::fs::write(daemon.ghost_dir.join("instructions.md"), "y".repeat(20_400)).unwrap();
+    let read = daemon.get("/api/instructions");
     assert_eq!(read.status, 200);
     let body = read.json();
     assert_eq!(body["body"].as_str().map(str::len), Some(20_400));
@@ -507,7 +507,7 @@ fn refuses_a_second_turn_while_one_is_answering_before_the_stream_and_admits_it_
 fn streams_one_well_formed_turn() {
     let daemon = Daemon::answering(vec![FakeTurn {
         events: vec![
-            PassEvent::ToolStart { id: "t1".to_string(), name: "Read".to_string(), args: json!({ "path": "character.md" }) },
+            PassEvent::ToolStart { id: "t1".to_string(), name: "Read".to_string(), args: json!({ "path": "instructions.md" }) },
             PassEvent::ToolEnd { id: "t1".to_string(), is_error: false, output: "# casper".to_string() },
             said("a", "I set type for a living."),
         ],
@@ -931,7 +931,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/push/subscription", &["PUT", "DELETE"]),
     ("/api/push/test", &["POST"]),
     ("/api/ghost", &["GET"]),
-    ("/api/character", &["GET", "PUT"]),
+    ("/api/instructions", &["GET", "PUT"]),
     ("/api/ghost/model", &["PUT"]),
     ("/api/complete", &["POST"]),
     ("/api/messages", &["POST"]),
@@ -1043,16 +1043,16 @@ fn refuses_a_body_over_a_megabyte() {
     let daemon = Daemon::start();
     // Refused by the length it declares, before any of it is read.
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", daemon.listening.address.port())).unwrap();
-    let head = format!("PUT /api/character HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
+    let head = format!("PUT /api/instructions HTTP/1.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n", MAX_BODY_BYTES + 1);
     std::io::Write::write_all(&mut stream, head.as_bytes()).unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "{answer}");
     let body: Value = serde_json::from_str(answer.split_once("\r\n\r\n").expect("a head and a body").1).unwrap();
     assert_eq!(body, json!({ "error": { "message": "Request body is too large.", "code": "payload_too_large" } }));
-    // At the bound it is read, and refused for what it says: no character is that long.
+    // At the bound it is read, and refused for what it says: no instructions is that long.
     let padding = MAX_BODY_BYTES - json!({ "body": "" }).to_string().len();
-    let read = daemon.put("/api/character", &json!({ "body": "x".repeat(padding) }));
+    let read = daemon.put("/api/instructions", &json!({ "body": "x".repeat(padding) }));
     assert_eq!((read.status, read.code().as_str()), (400, "limit_exceeded"));
 }
 
@@ -1110,15 +1110,15 @@ fn a_completion_stops_when_its_caller_goes_away() {
 fn an_unexpected_failure_is_a_500_that_says_nothing_of_its_cause_and_is_logged() {
     let (logger, records) = Logger::recording();
     let daemon = Daemon::with(replies(&["hello there"]), |options| options.logger = logger);
-    // A character "file" that cannot be read as one.
-    std::fs::remove_file(daemon.ghost_dir.join("character.md")).unwrap();
-    std::fs::create_dir(daemon.ghost_dir.join("character.md")).unwrap();
-    let response = daemon.get("/api/character");
+    // Instructions "file" that cannot be read as one.
+    std::fs::remove_file(daemon.ghost_dir.join("instructions.md")).unwrap();
+    std::fs::create_dir(daemon.ghost_dir.join("instructions.md")).unwrap();
+    let response = daemon.get("/api/instructions");
     assert_eq!(response.status, 500);
     assert_eq!(response.json(), json!({ "error": { "message": "The daemon failed to handle the request.", "code": "internal_error" } }));
     let records = records.lock().unwrap();
     let failure = records.iter().find(|record| record.message == "request failed").expect("a logged failure");
-    assert_eq!(failure.fields["path"], "/api/character");
+    assert_eq!(failure.fields["path"], "/api/instructions");
     assert!(failure.fields["error"].is_string());
     // And the daemon goes on answering.
     assert_eq!(daemon.get("/api/ghost").status, 200);
@@ -1301,7 +1301,7 @@ fn refuses_the_other_simple_request_types_and_a_post_with_no_content_type() {
     }
     let bare = daemon.call("POST", "/api/messages", &[("authorization", &authorization)], Some(b"{}"));
     assert_eq!((bare.status, bare.code().as_str()), (415, "unsupported_media_type"));
-    let put = daemon.call("PUT", "/api/character", &[("authorization", &authorization), ("content-type", "text/plain")], Some(b"{}"));
+    let put = daemon.call("PUT", "/api/instructions", &[("authorization", &authorization), ("content-type", "text/plain")], Some(b"{}"));
     assert_eq!(put.status, 415);
 }
 
@@ -1311,7 +1311,7 @@ fn accepts_application_json_with_parameters() {
     let authorization = bearer(&token());
     let body = json!({ "body": "# Casper\n" }).to_string();
     for kind in ["application/json; charset=utf-8", "Application/JSON", " application/json ;x=y"] {
-        let response = daemon.call("PUT", "/api/character", &[("authorization", &authorization), ("content-type", kind)], Some(body.as_bytes()));
+        let response = daemon.call("PUT", "/api/instructions", &[("authorization", &authorization), ("content-type", kind)], Some(body.as_bytes()));
         assert_eq!(response.status, 200, "{kind}");
     }
 }
@@ -1350,18 +1350,18 @@ fn admits_the_owner_and_no_one_else_on_the_tailnet() {
     for (method, path) in [("GET", "/api/remote/whoami"), ("GET", "/api/ghost"), ("GET", "/api/conversation"), ("DELETE", "/api/conversation")] {
         assert_eq!(daemon.call(method, path, &[OTHER], None).status, 401, "{method} {path}");
     }
-    let write = daemon.call("PUT", "/api/character", &[OTHER, JSON], Some(json!({ "body": "# Intruder\n" }).to_string().as_bytes()));
+    let write = daemon.call("PUT", "/api/instructions", &[OTHER, JSON], Some(json!({ "body": "# Intruder\n" }).to_string().as_bytes()));
     assert_eq!(write.status, 401);
 
     assert_eq!(daemon.get_as("/api/remote/whoami", &[OWNER]).json(), json!({ "role": "owner" }));
     let owner_write = daemon.call(
         "PUT",
-        "/api/character",
+        "/api/instructions",
         &[("tailscale-user-login", "OWNER@example.com"), JSON],
         Some(json!({ "body": "# Casper\n" }).to_string().as_bytes()),
     );
     assert_eq!(owner_write.status, 200);
-    assert_eq!(std::fs::read_to_string(daemon.ghost_dir.join("character.md")).unwrap(), "# Casper\n");
+    assert_eq!(std::fs::read_to_string(daemon.ghost_dir.join("instructions.md")).unwrap(), "# Casper\n");
     assert_eq!(daemon.get_as("/api/ghost", &[OWNER, ("origin", "https://evil.example")]).status, 403);
 
     assert_eq!(daemon.get_as("/api/remote/whoami", &[("authorization", &bearer(&token()))]).json(), json!({ "role": "owner" }));

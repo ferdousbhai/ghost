@@ -236,14 +236,14 @@ fn commands() -> Vec<Command> {
             commands::hooks_command,
         ),
         command(
-            "character",
-            "character [show|set <file>] [--json] [-q]",
+            "instructions",
+            "instructions [show|set <file>] [--json] [-q]",
             "Print or replace the persona file.",
-            "ghost character set ./casper.md",
+            "ghost instructions set ./casper.md",
             (0, 2),
             none,
             none,
-            commands::character_command,
+            commands::instructions_command,
         ),
         command(
             "status",

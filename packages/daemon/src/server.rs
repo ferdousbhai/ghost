@@ -5,7 +5,7 @@ use crate::attachments::MAX_ATTACHMENT_BYTES;
 use crate::conversation_host::{ConversationHost, Emit, TurnAdmission};
 use crate::env::Env;
 use crate::error::{GhostError, Result};
-use crate::home::{Home, MAX_CHARACTER_BODY_LENGTH};
+use crate::home::{Home, MAX_INSTRUCTIONS_BODY_LENGTH};
 use crate::hooks::HookRunner;
 use crate::http::{Request, Responder, Server, percent_decode};
 use crate::log::Logger;
@@ -100,8 +100,8 @@ enum Route {
     Status,
     Ghost,
     ModelPut,
-    CharacterGet,
-    CharacterPut,
+    InstructionsGet,
+    InstructionsPut,
     Complete,
     Messages,
     Events,
@@ -131,8 +131,8 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("POST", "api/push/test", Route::PushTest),
     ("GET", "api/ghost", Route::Ghost),
     ("PUT", "api/ghost/model", Route::ModelPut),
-    ("GET", "api/character", Route::CharacterGet),
-    ("PUT", "api/character", Route::CharacterPut),
+    ("GET", "api/instructions", Route::InstructionsGet),
+    ("PUT", "api/instructions", Route::InstructionsPut),
     ("POST", "api/complete", Route::Complete),
     ("POST", "api/messages", Route::Messages),
     ("GET", "api/events", Route::Events),
@@ -414,14 +414,14 @@ impl Shared {
                 options.host.choose_cloud(cloud);
                 ok(json!({ "model": answering(&options.host) }))
             }
-            Route::CharacterGet => {
-                let character = options.ghost.read_character(false)?;
-                ok(json!({ "body": character.unwrap_or_default(), "limit": MAX_CHARACTER_BODY_LENGTH }))
+            Route::InstructionsGet => {
+                let instructions = options.ghost.read_instructions(false)?;
+                ok(json!({ "body": instructions.unwrap_or_default(), "limit": MAX_INSTRUCTIONS_BODY_LENGTH }))
             }
-            Route::CharacterPut => {
+            Route::InstructionsPut => {
                 let body = context.body()?;
-                options.ghost.write_character(string_field(&body, "body")?)?;
-                ok(json!({ "ok": true, "limit": MAX_CHARACTER_BODY_LENGTH }))
+                options.ghost.write_instructions(string_field(&body, "body")?)?;
+                ok(json!({ "ok": true, "limit": MAX_INSTRUCTIONS_BODY_LENGTH }))
             }
             Route::Complete => {
                 let body = context.body()?;

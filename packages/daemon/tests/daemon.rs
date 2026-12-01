@@ -155,7 +155,7 @@ fn starts_serves_the_ghost_and_stops_cleanly_on_sigterm() {
             &json!(ghostd::VERSION)
         )
     );
-    assert!(Path::new(&scratch.path("ghost/character.md")).is_file());
+    assert!(Path::new(&scratch.path("ghost/instructions.md")).is_file());
     // Outside systemd, a line carries its own time and level.
     let line = daemon.seen.last().unwrap();
     let (time, rest) = line.split_once(' ').unwrap();
@@ -185,7 +185,7 @@ fn stops_on_sigint_too_and_serves_the_ghost_home_it_is_pointed_at() {
     let scratch = Scratch::new();
     let home = scratch.0.join("elsewhere");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("character.md"), "# Casper\n\nYou are Casper, a letterpress printer.\n").unwrap();
+    std::fs::write(home.join("instructions.md"), "# Casper\n\nYou are Casper, a letterpress printer.\n").unwrap();
     let home = scratch.path("elsewhere");
     // Flags beat the environment the daemon was started in, and reach what it starts in turn.
     let mut daemon = Daemon::spawn(scratch.ghostd(&["--home", &home, "-p", "0", "--log-level", "info"]));

@@ -20,15 +20,15 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Self {
-        Self::with_character("# Casper\n\nYou are Casper, a letterpress printer.\n")
+        Self::with_instructions("# Casper\n\nYou are Casper, a letterpress printer.\n")
     }
 
-    fn with_character(character: &str) -> Self {
+    fn with_instructions(instructions: &str) -> Self {
         let root = std::env::temp_dir().join(format!("ghostd-conversation-host-{}", crate::random::uuid()));
         let home = Self { root };
         std::fs::create_dir_all(home.ghost().dir()).unwrap();
         std::fs::create_dir_all(home.owner_home()).unwrap();
-        std::fs::write(home.ghost().character_file(), character).unwrap();
+        std::fs::write(home.ghost().instructions_file(), instructions).unwrap();
         home
     }
 
@@ -245,7 +245,7 @@ fn a_turn_runs_in_the_conversation_directory_with_the_ghosts_persona() {
     assert_eq!(call.cwd, home.conversation_dir());
     assert_eq!(call.env, home.env());
     assert!(call.persona.contains("You are Casper, a letterpress printer."));
-    assert!(call.persona.contains("## Character file"));
+    assert!(call.persona.contains("## Instructions file"));
 }
 
 #[test]
@@ -266,12 +266,12 @@ fn a_turn_streams_its_text_as_one_block_between_a_start_and_an_end() {
 }
 
 #[test]
-fn the_persona_is_rendered_again_every_turn_so_a_rewritten_character_is_who_the_ghost_is_next() {
+fn the_persona_is_rendered_again_every_turn_so_a_rewritten_instructions_is_who_the_ghost_is_next() {
     let home = Scratch::new();
     let fake = Fake::new(replies(&["one", "two"]));
     let host = home.host(&fake);
     turn(&host, "first");
-    std::fs::write(home.ghost().character_file(), "# Casper\n\nYou are Casper, now a bookbinder.\n").unwrap();
+    std::fs::write(home.ghost().instructions_file(), "# Casper\n\nYou are Casper, now a bookbinder.\n").unwrap();
     turn(&host, "second");
     assert!(fake.calls()[1].persona.contains("now a bookbinder"));
 }
@@ -431,7 +431,7 @@ fn the_system_prompt_names_the_coding_agent_the_owner_chose() {
     // In the Ghost section, by its one-shot command; the sections keep their order after it.
     let persona = &fake.calls()[0].persona;
     let at = |text: &str| persona.find(text).unwrap_or_else(|| panic!("{text} is not in the prompt"));
-    assert!(at("\n\n## Character file\n") < at("\n\n## Ghost\n"));
+    assert!(at("\n\n## Instructions file\n") < at("\n\n## Ghost\n"));
     assert!(at("\n\n## Ghost\n") < at("read its answer: `codex exec \"<task>\"`.\n\n## Owner context\n"));
 
     // Without one, the prompt names none.
@@ -802,14 +802,14 @@ fn no_session_stop_hook_runs_while_the_ghosts_question_waits_on_the_owner() {
     let home = Scratch::new();
     let (stop, hooks) = StopHook::new(&home, false);
     let gate = Gate::default();
-    let asking = FakeTurn { gate: Some(gate.clone()), ..says("Write this as my character file?") };
+    let asking = FakeTurn { gate: Some(gate.clone()), ..says("Write this as my instructions file?") };
     let fake = Fake::new([vec![asking], replies(&["written"])].concat());
     let host = home.host_with_hooks(&fake, hooks);
-    let (events, running) = start(&host, "draft your character");
+    let (events, running) = start(&host, "draft your instructions");
     fake.wait_for_calls(1);
     // The ghost asks during its pass.
     let options: [QuestionOption; 2] = ["Write it".into(), "Change something first".into()];
-    let asked = host.set_question("Write this as my character file?", &options).unwrap();
+    let asked = host.set_question("Write this as my instructions file?", &options).unwrap();
     gate.release();
     running.join().unwrap();
     let events = events.all();
@@ -821,7 +821,7 @@ fn no_session_stop_hook_runs_while_the_ghosts_question_waits_on_the_owner() {
     assert_eq!(conversation(&host)["question"], asked);
     assert_carries(
         &asked,
-        json!({ "text": "Write this as my character file?", "options": [{ "label": "Write it" }, { "label": "Change something first" }] }),
+        json!({ "text": "Write this as my instructions file?", "options": [{ "label": "Write it" }, { "label": "Change something first" }] }),
     );
     turn(&host, "Write it");
     assert_eq!(conversation(&host)["question"], Value::Null);
