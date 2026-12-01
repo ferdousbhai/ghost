@@ -97,8 +97,14 @@ mod tests {
         assert!(text.contains("/install.sh`, then `echo \""));
         assert!(text.lines().filter(|line| line.starts_with("| ")).all(|row| row.ends_with(" |")));
         // One row as the table renders it: a skill named apart from its CLI, an install command and a note.
-        assert!(text.contains(
-            "| Apple Notes, Reminders, Photos and Find My as native apps and iCloud Drive as a synced folder, on one iCloud sign in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud-session`, skill `icloud`) | `curl -fsSLO https://github.com/ferdousbhai/icloud-for-omarchy/releases/download/v0.15.0/install-everything.sh`, then `echo \"b871c1bf21904cd410670a4ae68a7c6230293de4ca90a87141e91e25fd9ea8c5  install-everything.sh\" \\| sha256sum -c && sudo bash install-everything.sh`; it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes) |\n"
+        // The release and the SHA-256 its installer must have are the catalog's to say, and change with each copy of it.
+        let row = text.lines().find(|line| line.contains("[iCloud for Omarchy]")).expect("the iCloud row");
+        assert!(row.starts_with(
+            "| Apple Notes, Reminders, Photos and Find My as native apps and iCloud Drive as a synced folder, on one iCloud sign in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud-session`, skill `icloud`) | `curl -fsSLO https://github.com/ferdousbhai/icloud-for-omarchy/releases/download/v"
+        ));
+        assert!(row.contains("/install-everything.sh`, then `echo \""));
+        assert!(row.ends_with(
+            "  install-everything.sh\" \\| sha256sum -c && sudo bash install-everything.sh`; it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes) |"
         ));
         assert!(text.contains(
             "| AirDrop with nearby Apple devices | [Omdrop](https://github.com/brentkearney/omdrop-plugin) (`omdrop`) | see Omdrop below |\n"
