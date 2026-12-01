@@ -113,8 +113,19 @@ machines with an older one. Since 0.14.3 the client's TLS is the system's
 libcurl, named the same on every ring, and the package step refuses a binary
 linked to anything whose name is not (`packaging/release/check-links.sh`).
 0.14.3's client crashed on reaching another machine's ghost (HTTP/2 agreed
-on in the handshake); 0.14.4 is the fix. Whether Omarchy's build of it
-passes is still to be seen.
+on in the handshake); 0.14.4 is the fix. Omarchy built it and merged it on
+2026-11-30 (#4129).
+
+Before the next release, Omarchy's recipe has to change, and its sync only
+rewrites the version and checksums: the recipe there (read 2026-12-01) does
+not depend on `pi-coding-agent`, which every turn now needs, and still
+replaces `ghost-runtime`. Without a pull request to omacom/omarchy-pkgs that
+brings `pkgbuilds/ghost/PKGBUILD` up to this tree's, the release installs
+with no pi where a machine has none (the beelink has none), and nothing
+answers there. The same pull request can call `packaging/check.sh` in
+`check()`, after which `packaging/arch/test-check-dependencies.sh` can go.
+The page has to be published with that release too: it reads a question's
+options as `{ label, description? }`, which 0.14.4's daemon does not send.
 A release's `install.sh`, downloaded and checked against its SHA-256 before
 it runs ([getting-started.md](getting-started.md#1-install-the-package)),
 installs a release ahead of Omarchy's sync. The page is published by
