@@ -110,7 +110,7 @@ Git history.
      fed by a state file ghostd writes; its icon was rendered with
      `omarchy agent look plugin`, its card never seen on screen. The question was tried on Claude Opus 5.5 through a scratch
      daemon. Since then the prompt also says to find facts itself and to ask one
-     question at a time, and the tool to put its recommendation first: not tried on a model. The trim to the newest part is still there behind the handoff.
+     question at a time, and the tool to put its recommendation first. Every text a ghost reads (the seed, the prompt's sections, the `self`, `background` and `memory` recipes, the handoff's prompt) was then rewritten in Simplified Technical English, with what a ghost need not be told cut, and the seed no longer asks for Mermaid, which Apple Notes does not draw. None of that wording is tried on a model. The trim to the newest part is still there behind the handoff.
 
 ## Releases
 
