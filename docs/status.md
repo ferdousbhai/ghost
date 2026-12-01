@@ -137,7 +137,7 @@ Git history.
 
 ## Releases
 
-The last release is 0.14.4 (2026-11-30). Omarchy's package repository follows each
+The last release is 0.15.0 (2026-12-01), on the owner's go; the one before was 0.14.4 (2026-11-30). Omarchy's package repository follows each
 release by itself: a bot opens the version's pull request there within six
 hours and merges it once the package builds and loads on every ring. Its
 recipe is this repository's (omacom/omarchy-pkgs #3712, merged 2026-11-28).
@@ -150,16 +150,19 @@ linked to anything whose name is not (`packaging/release/check-links.sh`).
 on in the handshake); 0.14.4 is the fix. Omarchy built it and merged it on
 2026-11-30 (#4129).
 
-Before the next release, Omarchy's recipe has to change, and its sync only
-rewrites the version and checksums: the recipe there (read 2026-12-01) does
-not depend on `pi-coding-agent`, which every turn now needs, and still
-replaces `ghost-runtime`. Without a pull request to omacom/omarchy-pkgs that
-brings `pkgbuilds/ghost/PKGBUILD` up to this tree's, the release installs
-with no pi where a machine has none (the beelink has none), and nothing
-answers there. The same pull request can call `packaging/check.sh` in
-`check()`, after which `packaging/arch/test-check-dependencies.sh` can go.
-The page has to be published with that release too: it reads a question's
-options as `{ label, description? }`, which 0.14.4's daemon does not send.
+0.15.0 needs Omarchy's recipe changed, which its sync does not do (it
+rewrites only the version and checksums): every turn now needs
+`pi-coding-agent`, and the recipe there did not depend on it.
+omacom/omarchy-pkgs #4252, opened 2026-12-01 with the owner's go, adds the
+dependency and drops the `ghost-runtime` replacement; it was open when
+0.15.0 was published. Until it merges, a machine with no pi (the beelink)
+that takes 0.15.0 from Omarchy has a ghost nothing answers. The same
+recipe can later call `packaging/check.sh` in `check()`, after which
+`packaging/arch/test-check-dependencies.sh` can go.
+The page was published with 0.15.0 (2026-12-01, on the owner's go), since
+it reads a question's options as `{ label, description? }`. Its checks
+passed and the live files were compared with the release's; the walk on
+loopback in `packages/web/README.md` was not repeated for it.
 A release's `install.sh`, downloaded and checked against its SHA-256 before
 it runs ([getting-started.md](getting-started.md#1-install-the-package)),
 installs a release ahead of Omarchy's sync. The page is published by
