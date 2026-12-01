@@ -99,7 +99,11 @@ fn item(source: &str, line: &Value, now_ms: i64) -> Option<Item> {
     // A sender is a name, or an object with one (mail's `{ name, address }`).
     let from = match field(line, &["from"]) {
         Some(Value::String(name)) => name.trim().to_string(),
-        Some(sender) => ["name", "address"].iter().find_map(|key| sender[key].as_str()).unwrap_or_default().trim().to_string(),
+        Some(sender) => ["name", "address", "email"]
+            .iter()
+            .find_map(|key| sender[key].as_str().map(str::trim).filter(|said| !said.is_empty()))
+            .unwrap_or_default()
+            .to_string(),
         None => String::new(),
     };
     // A chat's name says more than its sender alone where the two differ.
@@ -303,6 +307,10 @@ mod tests {
         );
         let chat = item("whatsapp", &serde_json::from_str(CHAT).unwrap(), now).unwrap();
         assert_eq!((chat.from.as_str(), chat.id.as_str()), ("Sara (Book club)", "3EB0"));
+        // A sender with no name is their address, by either name the apps give it (`cloudmail watch` says `email`).
+        for from in [json!({ "name": "", "email": "dana@example.com" }), json!({ "address": "dana@example.com" })] {
+            assert_eq!(item("mail", &json!({ "id": "1", "from": from, "subject": "Hi" }), now).unwrap().from, "dana@example.com");
+        }
         // Nothing to keep: an error, the owner's own message, a line with no words, a line that is no object.
         for nothing in [
             json!({ "event": "error", "code": "x", "message": "the worker is down" }),

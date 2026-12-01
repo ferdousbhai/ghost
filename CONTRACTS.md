@@ -170,7 +170,7 @@ apps already use, at the top of the object or one object down.
 
 | Kept | From the line's |
 |---|---|
-| who it is from | `from`, a name or `{ name, address }`, with `chat` where that differs |
+| who it is from | `from`, a name or `{ name, address | email }`, with `chat` where that differs |
 | its first line, 160 characters at most | `subject`, else `text`, `snippet`, `title` |
 | its time | `at`, else `last_at`; else when it was read |
 | its id | `id`; an item with an id seen before is not kept twice |

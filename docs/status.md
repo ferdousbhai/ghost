@@ -111,8 +111,10 @@ Git history.
      The ghost has an inbox: ghostd runs the `watch` commands named in
      `events` and hands the ghost who each new item is from and its first
      line with the owner's next message, never starting a turn for it.
-     Proven on scripted watchers and a scripted model only: no real
-     `cloudmail watch` or `wacli watch` has been run under it. Cloud
+     Proven on scripted watchers and a scripted model, and on four real
+     lines of `cloudmail watch` fed to a scratch ghost (which found that
+     Cloudmail names a sender's address `email`); no real watcher has run
+     under ghostd for any length of time, and no messenger's at all. Cloud
      Calendar (`cloud-calendar watch`, an event reaching a lead time) and
      Reminders (`icloud-reminders watch`, a reminder falling due) have one
      on their main branches, in no release yet. Omacloud has none: what
