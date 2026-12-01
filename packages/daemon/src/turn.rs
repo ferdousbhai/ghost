@@ -220,23 +220,23 @@ fn tool_message(id: &str, name: &str, args: &Value, output: Option<&str>) -> Val
 /// `listing` is the notes there are, which the writer has no way to list.
 pub fn handoff_prompt(notes_dir: &Path, listing: Option<&str>, request: &HandoffRequest) -> String {
     let mut asked = if request.compact {
-        "This conversation is being handed off: your notes and the handoff note you write now replace it.".to_string()
+        "This conversation is being handed off. Your notes and the handoff note that you write now replace it.".to_string()
     } else {
-        "Write a handoff note for this conversation, which stays as it is.".to_string()
+        "Write a handoff note for this conversation. The conversation stays as it is.".to_string()
     };
     if request.update_notes {
-        let have = listing.map_or_else(String::new, |listing| format!("; those there are:\n{listing}\n"));
-        let then = if have.is_empty() { ". Then reply" } else { "Then reply" };
+        let have = listing.map_or_else(String::new, |listing| format!(" The notes are:\n{listing}\n"));
+        let then = if have.is_empty() { " Then reply" } else { "Then reply" };
         asked.push_str(&format!(
-            " First bring your notes up to date, with read, edit and write, which work on the files of {} alone. They are your memory once this conversation is gone, and the owner reads them too, so miss nothing that matters: what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Read a note before changing it, update the one that covers a subject rather than write a second, and write a file empty to delete it when it no longer holds{have}{then}",
+            " First, update your notes. Use read, edit and write: they work only on the files of {}. The notes are your memory after this conversation is gone, and the owner reads them too. Record everything that matters: what the owner asked for and decided; what you did and found, with the important commands and their results; what is still open; and anything you were told to remember. Give exact names, paths, numbers and dates. Read a note before you change it. Update the note that covers a subject; do not write a second. To delete a note that is no longer true, write its file empty.{have}{then}",
             crate::persona::quoted_path(notes_dir)
         ));
     } else {
         asked.push_str(" Leave your notes as they are. Reply");
     }
-    asked.push_str(" with only a short handoff note of where things stand now: what you were in the middle of, and what the owner is waiting for.");
+    asked.push_str(" with only a short handoff note. Say where things stand now: what you were doing, and what the owner waits for.");
     if let Some(instructions) = request.instructions.as_deref().map(str::trim).filter(|instructions| !instructions.is_empty()) {
-        asked.push_str(&format!("\n\nYou asked this of the handoff when you called for it: {instructions}"));
+        asked.push_str(&format!("\n\nWhen you called for the handoff, you asked for this: {instructions}"));
     }
     asked
 }

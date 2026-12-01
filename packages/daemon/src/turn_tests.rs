@@ -349,21 +349,18 @@ fn the_handoff_asks_for_the_notes_first_and_then_a_short_note() {
     let asked = handoff_prompt(dir, None, &HandoffRequest::automatic());
     assert_eq!(
         asked,
-        "This conversation is being handed off: your notes and the handoff note you write now replace it. First bring your notes up to date, with read, edit and write, which work on the files of \"/home/owner/Documents/Notes\" alone. They are your memory once this conversation is gone, and the owner reads them too, so miss nothing that matters: what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Read a note before changing it, update the one that covers a subject rather than write a second, and write a file empty to delete it when it no longer holds. Then reply with only a short handoff note of where things stand now: what you were in the middle of, and what the owner is waiting for."
+        "This conversation is being handed off. Your notes and the handoff note that you write now replace it. First, update your notes. Use read, edit and write: they work only on the files of \"/home/owner/Documents/Notes\". The notes are your memory after this conversation is gone, and the owner reads them too. Record everything that matters: what the owner asked for and decided; what you did and found, with the important commands and their results; what is still open; and anything you were told to remember. Give exact names, paths, numbers and dates. Read a note before you change it. Update the note that covers a subject; do not write a second. To delete a note that is no longer true, write its file empty. Then reply with only a short handoff note. Say where things stand now: what you were doing, and what the owner waits for."
     );
-    assert_eq!(crate::text::len(&asked), 850);
+    assert_eq!(crate::text::len(&asked), 830);
     // As the ghost asked for it: the documents left alone, the conversation kept, and what it wanted minded.
     let own = HandoffRequest { instructions: Some(" Mind the taxi. ".into()), update_notes: false, compact: false };
     assert_eq!(
         handoff_prompt(dir, Some("- boat.md"), &own),
-        "Write a handoff note for this conversation, which stays as it is. Leave your notes as they are. Reply with only a short handoff note of where things stand now: what you were in the middle of, and what the owner is waiting for.\n\nYou asked this of the handoff when you called for it: Mind the taxi."
+        "Write a handoff note for this conversation. The conversation stays as it is. Leave your notes as they are. Reply with only a short handoff note. Say where things stand now: what you were doing, and what the owner waits for.\n\nWhen you called for the handoff, you asked for this: Mind the taxi."
     );
     // The notes there are, which its writer has no way to list.
     let again = handoff_prompt(dir, Some("- boat.md\n- taxes.md"), &HandoffRequest::automatic());
-    assert!(
-        again.contains(" when it no longer holds; those there are:\n- boat.md\n- taxes.md\nThen reply with only a short handoff note "),
-        "{again}"
-    );
+    assert!(again.contains(" write its file empty. The notes are:\n- boat.md\n- taxes.md\nThen reply with only a short handoff note."), "{again}");
 }
 
 #[test]

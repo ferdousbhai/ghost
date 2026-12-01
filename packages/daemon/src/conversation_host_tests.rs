@@ -1138,7 +1138,7 @@ fn a_handoff_the_ghost_asks_for_is_written_when_the_turn_ends_as_it_was_asked() 
     let calls = fake.calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].prompt, crate::turn::handoff_prompt(&home.notes_dir(), None, &said_only));
-    assert!(calls[1].prompt.contains("Leave your notes as they are.") && calls[1].prompt.ends_with("when you called for it: Mind the taxi."));
+    assert!(calls[1].prompt.contains("Leave your notes as they are.") && calls[1].prompt.ends_with("you asked for this: Mind the taxi."));
     // A note that replaces nothing is kept beside the conversation: the next turn is handed all of it.
     turn(&host, "and the taxi");
     assert_eq!(fake.calls()[2].history.len(), 2);
