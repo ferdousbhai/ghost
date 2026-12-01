@@ -115,8 +115,7 @@ export default function (pi: any) {
       if (!question) {
         throw new Error('The arguments were not {"question": "…", "options": [{"label": "…"}]}; nothing was asked.');
       }
-      const labelled = (option: any) => (typeof option === "string" ? option : option?.label);
-      const options = (Array.isArray(params.options) ? params.options : []).filter((option: any) => typeof labelled(option) === "string" && labelled(option).trim());
+      const options = (Array.isArray(params.options) ? params.options : []).filter((option: any) => typeof option?.label === "string" && option.label.trim());
       if (options.length === 0) {
         throw new Error("Error: No options provided");
       }

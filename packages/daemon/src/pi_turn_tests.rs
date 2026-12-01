@@ -277,7 +277,7 @@ fn a_pi_that_cannot_start_is_the_turns_error() {
 fn writes_the_conversation_as_a_pi_session() {
     let history = vec![
         json!({ "role": "user", "content": "Hello" }),
-        json!({ "role": "assistant", "content": "Looking.", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "ask", "arguments": "{\"question\":\"Q\"}" } }] }),
+        json!({ "role": "assistant", "content": "Looking.", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "question", "arguments": "{\"question\":\"Q\"}" } }] }),
         json!({ "role": "tool", "tool_call_id": "c1", "content": "Asked." }),
     ];
     let lines: Vec<Value> = session(&history, Path::new("/somewhere")).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
@@ -287,9 +287,9 @@ fn writes_the_conversation_as_a_pi_session() {
     assert_eq!((lines[1]["parentId"].clone(), lines[2]["parentId"].clone()), (Value::Null, lines[1]["id"].clone()));
     assert_eq!(lines[3]["parentId"], lines[2]["id"]);
     assert_eq!(lines[1]["message"]["content"], json!([{ "type": "text", "text": "Hello" }]));
-    assert_eq!(lines[2]["message"]["content"][1], json!({ "type": "toolCall", "id": "c1", "name": "ask", "arguments": { "question": "Q" } }));
+    assert_eq!(lines[2]["message"]["content"][1], json!({ "type": "toolCall", "id": "c1", "name": "question", "arguments": { "question": "Q" } }));
     assert_eq!(lines[2]["message"]["stopReason"], "toolUse");
-    assert_eq!(lines[3]["message"]["toolName"], "ask");
+    assert_eq!(lines[3]["message"]["toolName"], "question");
 }
 
 #[test]

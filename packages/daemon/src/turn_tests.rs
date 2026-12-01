@@ -217,16 +217,16 @@ fn replays_a_question_once_and_what_ghostd_said_of_a_call_as_it_was_first_sent()
         failed,
         output: Some(output.into()),
     };
-    let question = json!({ "question": "Which pier?", "options": ["North", "South"] });
+    let question = json!({ "question": "Which pier?", "options": [{ "label": "North" }, { "label": "South" }] });
     let entries = [
         said_by_owner("book the boat"),
         pass(vec![
-            called("c1", "search", json!({ "query": "boat" }), true, "There is no tool named search; the tools are bash and ask."),
+            called("c1", "search", json!({ "query": "boat" }), true, "There is no tool named search; the tools are bash and question."),
             // Arguments that were no object are logged as none.
             called("c2", "bash", json!({}), true, "The arguments were not {\"command\": \"…\"}; nothing was run."),
-            called("c3", "ask", json!({ "question": "Which pier?" }), true, "Nothing was asked: offer 2 to 4 ways forward in options."),
+            called("c3", "question", json!({ "question": "Which pier?" }), true, "Error: No options provided"),
             AssistantPart::text("Two piers."),
-            called("c4", "ask", question.clone(), false, "Asked."),
+            called("c4", "question", question.clone(), false, "Asked."),
             // The question as the owner was shown it: the call above already says it.
             AssistantPart::text("Which pier?\n\n1. North\n2. South"),
         ]),
@@ -240,12 +240,12 @@ fn replays_a_question_once_and_what_ghostd_said_of_a_call_as_it_was_first_sent()
             json!({ "role": "assistant", "content": "", "tool_calls": [
                 call("c1", "search", &json!({ "query": "boat" })),
                 call("c2", "bash", &json!({})),
-                call("c3", "ask", &json!({ "question": "Which pier?" })),
+                call("c3", "question", &json!({ "question": "Which pier?" })),
             ] }),
-            json!({ "role": "tool", "tool_call_id": "c1", "content": "There is no tool named search; the tools are bash and ask." }),
+            json!({ "role": "tool", "tool_call_id": "c1", "content": "There is no tool named search; the tools are bash and question." }),
             json!({ "role": "tool", "tool_call_id": "c2", "content": "The arguments were not {\"command\": \"…\"}; nothing was run." }),
-            json!({ "role": "tool", "tool_call_id": "c3", "content": "Nothing was asked: offer 2 to 4 ways forward in options." }),
-            json!({ "role": "assistant", "content": "Two piers.", "tool_calls": [call("c4", "ask", &question)] }),
+            json!({ "role": "tool", "tool_call_id": "c3", "content": "Error: No options provided" }),
+            json!({ "role": "assistant", "content": "Two piers.", "tool_calls": [call("c4", "question", &question)] }),
             // The owner's next message is the question's answer: that call's result, in the words of pi's own tool.
             json!({ "role": "tool", "tool_call_id": "c4", "content": "User selected: 2. South" }),
         ]

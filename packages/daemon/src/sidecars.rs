@@ -25,14 +25,10 @@ pub struct QuestionOption {
 }
 
 impl QuestionOption {
-    /// An option as the model or a stored question gives it: `{ label, description? }`, or bare text for a label.
+    /// An option as the model or a stored question gives it: `{ label, description? }`.
     pub fn from_json(value: &Value) -> Option<Self> {
         let text = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string);
-        match value {
-            Value::String(_) => Some(Self { label: text(value)?, description: None }),
-            Value::Object(_) => Some(Self { label: text(&value["label"])?, description: text(&value["description"]) }),
-            _ => None,
-        }
+        Some(Self { label: text(value.get("label")?)?, description: text(&value["description"]) })
     }
 
     pub fn to_json(&self) -> Value {
@@ -187,11 +183,12 @@ mod tests {
             assert_eq!(read_question(&root.0), None, "{body:?}");
         }
         // No answers, or one that is no option: no question either.
-        for options in [r#""yes""#, "[]", r#"["yes","",3,"no"]"#, r#"[{"description":"no label"}]"#] {
+        for options in [r#""yes""#, "[]", r#"["yes","no"]"#, r#"[{"label":"yes"},3]"#, r#"[{"description":"no label"}]"#] {
             std::fs::write(question_path(&root.0), format!(r#"{{"text":"Tea?","options":{options},"askedAt":"2026-08-25T10:11:12Z"}}"#)).unwrap();
             assert_eq!(read_question(&root.0), None, "{options}");
         }
-        std::fs::write(question_path(&root.0), r#"{"text":"Tea?","options":["yes","no"],"askedAt":"2026-08-25T10:11:12Z"}"#).unwrap();
+        std::fs::write(question_path(&root.0), r#"{"text":"Tea?","options":[{"label":"yes"},{"label":"no"}],"askedAt":"2026-08-25T10:11:12Z"}"#)
+            .unwrap();
         let tea = OwnerQuestion { text: "Tea?".into(), options: vec!["yes".into(), "no".into()], asked_at: "2026-08-25T10:11:12.000Z".into() };
         assert_eq!(read_question(&root.0), Some(tea.clone()));
         // Any number of answers, each with what it means or without.

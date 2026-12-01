@@ -132,7 +132,7 @@ try {
     { role: "assistant", entryId: "a1", content: [text(`Which day?\n\n${listed}`)] },
     { role: "user", entryId: "a2", content: [text("The north pier")] },
     { role: "assistant", entryId: "a3", content: [
-      text("Two piers."), { type: "toolCall", id: "q", name: "ask", arguments: { question: "Which pier?", options: piers }, output: "Asked." },
+      text("Two piers."), { type: "toolCall", id: "q", name: "question", arguments: { question: "Which pier?", options: piers }, output: "Asked." },
       text(`Which pier?\n\n${listed}`),
     ] },
   ]);

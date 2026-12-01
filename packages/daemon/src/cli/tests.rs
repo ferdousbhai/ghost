@@ -297,7 +297,7 @@ fn show_prints_a_long_conversations_newest_page_and_says_which_messages_it_is() 
 #[test]
 fn show_renders_tool_calls_hook_messages_and_an_empty_conversation() {
     let daemon = answering(json!({ "total": 2, "truncated": false, "readThrough": null, "messages": [
-        { "role": "assistant", "content": [{ "type": "text", "text": "On it." }, { "type": "thinking", "text": "List it.\nThen say." }, { "type": "toolCall", "name": "bash", "arguments": { "command": "ls" }, "output": "a.txt\n" }, { "type": "text", "text": "" }, { "type": "toolCall", "name": "ask", "arguments": { "question": "Which?", "options": ["A", "B"] } }, { "type": "text", "text": "Which?\n\n1. A\n2. B" }] },
+        { "role": "assistant", "content": [{ "type": "text", "text": "On it." }, { "type": "thinking", "text": "List it.\nThen say." }, { "type": "toolCall", "name": "bash", "arguments": { "command": "ls" }, "output": "a.txt\n" }, { "type": "text", "text": "" }, { "type": "toolCall", "name": "question", "arguments": { "question": "Which?", "options": [{ "label": "A" }, { "label": "B" }] } }, { "type": "text", "text": "Which?\n\n1. A\n2. B" }] },
         { "role": "hook", "content": [{ "type": "text", "text": "Not done." }] },
     ] }));
     let shown = daemon.run(&["show"]);

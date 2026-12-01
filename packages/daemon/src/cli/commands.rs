@@ -33,7 +33,7 @@ fn transcript_markdown(body: &Value) -> String {
                     format!("> Handoff note\n>\n{}", text.trim().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"))
                 }
                 // The question and its answers are the text that follows.
-                (Some("toolCall"), Some("question" | "ask"), _) => "> ⚙ question".to_string(),
+                (Some("toolCall"), Some("question"), _) => "> ⚙ question".to_string(),
                 (Some("toolCall"), Some("bash"), Some(command)) => {
                     let output = part.get("output").and_then(Value::as_str).map_or_else(String::new, |output| format!("\n{}", output.trim_end()));
                     let failed = if part["failed"] == true { " ✗" } else { "" };

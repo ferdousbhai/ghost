@@ -286,7 +286,7 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
                             text.push_str(said);
                         }
                         AssistantPart::ToolCall { id, name, arguments, output, failed } => {
-                            asked = is_question(name) && !failed && output.is_some();
+                            asked = name == "question" && !failed && output.is_some();
                             open = None;
                             if asked {
                                 // The question was shown as it was written; the call already says it.
@@ -309,11 +309,6 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
         }
     }
     messages
-}
-
-/// Whether a call put a question to the owner: `question`, or `ask` as the tool was named before.
-fn is_question(name: &str) -> bool {
-    name == "question" || name == "ask"
 }
 
 /// What a `question` call returns once the owner has answered, in the words pi's own tool uses.
