@@ -141,7 +141,7 @@ Git history.
 
 ## Releases
 
-The last release is 0.15.0 (2026-12-01), on the owner's go; the one before was 0.14.4 (2026-11-30). Omarchy's package repository follows each
+The last release is 0.15.1 (2026-12-01, on the owner's go): the bar fades away while the ghost works, the widget is yellow then and red when it waits on the owner, a question can carry a preview, and an answer read in the bar is read. 0.15.0 was the same day, 0.14.4 the day before. Omarchy's package repository follows each
 release by itself: a bot opens the version's pull request there within six
 hours and merges it once the package builds and loads on every ring. Its
 recipe is this repository's (omacom/omarchy-pkgs #3712, merged 2026-11-28).
