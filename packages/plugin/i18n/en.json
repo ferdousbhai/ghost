@@ -20,10 +20,9 @@
   "card.signin": "To add a provider: ghost model login <provider>",
   "card.reach": "Reach",
   "card.stop": "Stop",
-  "card.ask": "Ask your ghost",
   "card.type": "Type an answer",
-  "card.copy": "Copy your phone's link",
-  "reach.on": "Your phone can reach it, at %1",
+  "reach.on": "Your phone can reach it, at %1. Click to copy its link.",
+  "reach.copied": "Copied your phone's link",
   "reach.off": "Only this computer can reach it",
   "reach.checking": "Looking"
 }

@@ -282,7 +282,7 @@ Column {
     }
   }
 
-  // Whether a phone can reach it.
+  // Whether a phone can reach it. Where one can, a click on the line copies the phone's link.
   Column {
     visible: card.widget.state_ !== "away"
     width: parent.width
@@ -295,32 +295,39 @@ Column {
       text: card.words.t("card.reach")
       foreground: card.ink
     }
-    Plain {
-      width: parent.width
-      text: !card.widget.reach ? card.words.t("reach.checking")
-        : card.widget.reach.on ? card.words.t("reach.on").arg(card.widget.reach.host)
-        : card.words.t("reach.off")
-      opacity: card.widget.reach && card.widget.reach.on ? 1 : card.faint
-      wrapMode: Text.WordWrap
-      maximumLineCount: 2
-    }
-    Flow {
-      width: parent.width
-      spacing: Style.space(6)
+    Rectangle {
+      id: reachRow
+      readonly property bool copies: !!card.widget.reach && card.widget.reach.on && card.widget.reach.link !== ""
+      property bool copied: false
 
-      Button {
-        text: card.words.t("card.ask")
-        bordered: true
-        foreground: card.ink
-        onClicked: card.widget.summon()
+      width: parent.width
+      height: reachLine.implicitHeight + Style.space(10)
+      radius: Style.cornerRadius
+      color: reachRow.copies && reachMouse.containsMouse ? Style.hoverFill : "transparent"
+
+      Plain {
+        id: reachLine
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: !card.widget.reach ? card.words.t("reach.checking")
+          : reachRow.copied ? card.words.t("reach.copied")
+          : card.widget.reach.on ? card.words.t("reach.on").arg(card.widget.reach.host)
+          : card.words.t("reach.off")
+        opacity: card.widget.reach && card.widget.reach.on ? 1 : card.faint
+        wrapMode: Text.WordWrap
+        maximumLineCount: 2
       }
-      Button {
-        visible: !!card.widget.reach && card.widget.reach.on && card.widget.reach.link !== ""
-        text: card.words.t("card.copy")
-        bordered: true
-        foreground: card.ink
-        onClicked: card.widget.copyLink()
+      MouseArea {
+        id: reachMouse
+        anchors.fill: parent
+        enabled: reachRow.copies
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: { card.widget.copyLink(); reachRow.copied = true; copiedFor.restart() }
       }
+      // It says that it copied, for a moment.
+      Timer { id: copiedFor; interval: 1600; onTriggered: reachRow.copied = false }
     }
   }
 }
