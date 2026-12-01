@@ -271,7 +271,7 @@ impl HookRunner {
         if event.abort.is_aborted() {
             return None;
         }
-        let logger = self.logger.child(json!({ "ghost": event.payload["ghost_name"] }));
+        let logger = self.logger.clone();
         let handlers = self.state.lock().unwrap().commands.clone();
         for hook in handlers {
             if let Some(observe) = observer {

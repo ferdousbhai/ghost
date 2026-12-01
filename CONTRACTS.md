@@ -119,11 +119,12 @@ A machine has one ghost, and its home is one fixed directory,
 
 A daemon start that finds no `instructions.md` there makes one, seeded
 ([`home.rs`](packages/daemon/src/home.rs)). Ghost never moves or removes a
-home. The ghost's name is its
-instructions' title, the leading `# ` heading of `instructions.md`, read when it is
-needed, else `ghost`; to rename the ghost, retitle its instructions. No route,
-command or URL carries the name; `GET /api/ghost` reports it, with whether
-it has a model and where its notes are. Another
+home. The ghost has no name: a machine has one ghost for the one person it
+belongs to, so it is the ghost of that person on that machine, "the ghost of
+dous on alarm" ([`identity.rs`](packages/daemon/src/identity.rs): the
+owner's login and the machine's name, as the daemon's environment gives
+them). `GET /api/ghost` reports both, with whether it has a model and where
+its notes are; an alert on a phone is headed `Ghost on alarm`. Another
 machine's ghost is reached at that machine, over Tailscale
 ([Daemon HTTP API](#daemon-http-api)). The directory is the whole ghost: to remove
 it, `gio trash` it.
@@ -154,8 +155,7 @@ The ghost has an icon in Omarchy's bar (`packages/plugin`, id
 `ferdousbhai.ghost`): the ghost at rest, in outline while a turn runs, in the
 bar's active colour when it has a question or an answer not yet looked at, and
 struck through when no daemon runs. A click summons the bar's prompt
-(`ghost-bar`). A right click drops a card: the ghost's name and what answers
-it; an open question with its answers to pick from; the command a running
+(`ghost-bar`). A right click drops a card: what answers it; an open question with its answers to pick from; the command a running
 turn is on, with Stop; and whether a phone can reach it, with its link to
 copy. The card shows no word of the conversation but an open question, and it
 has no settings: which model answers is chosen in a terminal, where what that
@@ -166,7 +166,7 @@ ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
 file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
-`{ at, name, model, running, doing, question, unread }`: `at` in seconds,
+`{ at, model, running, doing, question, unread }`: `at` in seconds,
 `model` as in `GET /api/ghost`, `doing` the first line of the command a turn
 is on, `question` as in `GET /api/conversation`. A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the
@@ -375,7 +375,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 |---|---|
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ name, model, notes: { path } }`, the machine's one ghost, [what answers](#what-answers) its turns, and its [topic documents](#topic-documents). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
+| `GET /api/ghost` | `{ owner, machine, model, notes: { path } }`, the machine's one ghost, whose it is and where, [what answers](#what-answers) its turns, and its [notes](#notes-and-reminders). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
 | `PUT /api/ghost/model` | `{ model: "local" \| "cloud" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |

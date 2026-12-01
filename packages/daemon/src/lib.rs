@@ -21,6 +21,7 @@ mod help_topics;
 mod home;
 mod hooks;
 pub mod http;
+mod identity;
 mod log;
 mod notes;
 mod omarchy_engine;

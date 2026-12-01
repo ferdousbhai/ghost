@@ -1,9 +1,9 @@
 {
   "state.away": "Ghost is not running",
-  "state.idle": "%1 is at rest",
-  "state.working": "%1 is working",
-  "state.asking": "%1 has a question for you",
-  "state.unread": "%1 has answered",
+  "state.idle": "Your ghost is at rest",
+  "state.working": "Your ghost is working",
+  "state.asking": "Your ghost has a question for you",
+  "state.unread": "Your ghost has answered",
   "tooltip.hint": "%1. Click to ask, right click for more.",
   "model.none": "No model answers",
   "model.local": "%1, on this computer",

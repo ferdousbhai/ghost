@@ -48,7 +48,6 @@ fn base(kind: &str, cwd: &Path) -> Value {
         "type": kind,
         "turn_id": "turn-1",
         "transcript_path": here().join(".conversation.jsonl").to_string_lossy(),
-        "ghost_name": "casper",
         "ghost_home": here().to_string_lossy(),
         "cwd": cwd.to_string_lossy(),
     })
@@ -359,10 +358,7 @@ fn loads_claude_style_command_groups_and_passes_the_ghost_hook_payload() {
     // The handler reads the whole event, as it was built, on its stdin; and runs where the event says.
     let seen: Value = serde_json::from_str(&std::fs::read_to_string(&observed).unwrap()).unwrap();
     assert_eq!(seen, event.payload);
-    assert_eq!(
-        (&seen["type"], &seen["ghost_name"], &seen["owner_prompt"], &seen["stop_hook_active"]),
-        (&json!("session_stop"), &json!("casper"), &json!("Continue"), &json!(true))
-    );
+    assert_eq!((&seen["type"], &seen["owner_prompt"], &seen["stop_hook_active"]), (&json!("session_stop"), &json!("Continue"), &json!(true)));
     assert_eq!(std::fs::read_to_string(&ran_in).unwrap().trim_end(), std::fs::canonicalize(&scratch.0).unwrap().to_string_lossy());
 }
 
@@ -424,7 +420,7 @@ fn logs_categorical_command_failures_without_stdout_or_stderr_detail() {
     let logged: Vec<(Level, &str, Value)> =
         records.iter().map(|record| (record.level, record.message.as_str(), Value::Object(record.fields.clone()))).collect();
     let bound = |fields: Value| {
-        let mut all = json!({ "ghost": "casper" });
+        let mut all = json!({});
         all.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         all
     };

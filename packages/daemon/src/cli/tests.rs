@@ -651,7 +651,7 @@ const SERVE_COMMAND: &str = "tailscale serve --bg --https=443 http://127.0.0.1:7
 /// `GET /api/ghost`: the ghost's name, what answers it, and its topic documents.
 fn casper() -> Value {
     let model = json!({ "where": "local", "name": "Inkling 2 Mini" });
-    json!({ "name": "casper", "model": model, "notes": { "path": "/home/owner/Documents/Notes" } })
+    json!({ "owner": "dous", "machine": "casper", "model": model, "notes": { "path": "/home/owner/Documents/Notes" } })
 }
 
 /// A daemon answering `ghost status`'s four reads, `/api/status` with `daemon`, while Tailscale is stopped.
@@ -701,7 +701,7 @@ fn reports_the_running_daemons_version_commit_source_root_and_remote_access() {
     assert_eq!(
         response.stdout,
         format!(
-            "daemon         {url}\ntoken file     {token}\nghost          casper\nmodel          Inkling 2 Mini answers, on this machine.\n\
+            "daemon         {url}\ntoken file     {token}\nghost          of dous on casper\nmodel          Inkling 2 Mini answers, on this machine.\n\
              notes          /home/owner/Documents/Notes\nversion        {version}\ndaemon version 1.4.0\n\
              daemon commit  0123456789abcdef0123456789abcdef01234567\ndaemon source  /home/owner/src/ghost\n\
              daemon started 2026-10-28T12:40:53.000Z\nremote         unavailable (Tailscale is not running.)\nconversation   empty\n"
@@ -730,7 +730,7 @@ fn reports_the_running_daemons_version_commit_source_root_and_remote_access() {
     );
     assert_eq!(
         (&json["daemon"], &json["tokenFile"], &json["ghost"], &json["notes"], &json["version"]),
-        (&json!(url), &json!(token), &json!("casper"), &casper()["notes"], &json!(version))
+        (&json!(url), &json!(token), &json!({ "owner": "dous", "machine": "casper" }), &casper()["notes"], &json!(version))
     );
     assert_eq!((&json["daemonVersion"], &json["source"], &json["restartNeeded"]), (&json!("1.4.0"), &source, &json!(false)));
     assert_eq!(json["remote"]["state"], "unavailable");
@@ -1086,7 +1086,7 @@ fn a_ghost_on_another_machine_answers_every_verb_and_status_says_where_it_is() {
         (
             0,
             format!(
-                "ghost at       {address}\nghost          casper\nmodel          Inkling 2 Mini answers, on 127.0.0.1.\n\
+                "ghost at       {address}\nghost          of dous on casper\nmodel          Inkling 2 Mini answers, on 127.0.0.1.\n\
                  notes          /home/owner/Documents/Notes (on 127.0.0.1)\nversion        {version} (this machine)\n\
                  daemon version 1.4.0 (on 127.0.0.1)\ndaemon commit  unknown (on 127.0.0.1)\ndaemon source  packaged install (on 127.0.0.1)\n\
                  daemon started 2026-10-28T12:40:53.000Z (on 127.0.0.1)\n\
@@ -1207,7 +1207,7 @@ fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_termin
     let cloud = json!({ "where": "cloud", "name": "Cloud Nine" });
     let (here, afar) = (local.clone(), cloud.clone());
     let daemon = fake(move |request, responder| match request.line().as_str() {
-        "GET /api/ghost" => responder.json(200, &json!({ "name": "casper", "model": here })),
+        "GET /api/ghost" => responder.json(200, &json!({ "owner": "dous", "machine": "casper", "model": here })),
         "PUT /api/ghost/model" => {
             let chosen = request.body.as_ref().is_some_and(|body| body["model"] == "cloud");
             responder.json(200, &json!({ "model": if chosen { &afar } else { &here } }))
@@ -1301,7 +1301,7 @@ fn use_saves_the_ghost_on_a_named_machine_once_it_has_answered_and_local_takes_i
 #[test]
 fn use_writes_nothing_and_says_which_thing_failed() {
     use crate::ghosts::tests::{machine, status};
-    let (mut there, nobody) = another_machine(json!({ "name": "casper", "model": false }));
+    let (mut there, nobody) = another_machine(json!({ "owner": "dous", "machine": "casper", "model": false }));
     let stranger = fake(|_, responder| responder.json(401, &json!({ "error": { "code": "unauthorized", "message": "Unauthorized." } })));
     let (no_model, gone, refusing) = (
         format!("http://127.0.0.1:{}", there.server.address.port()),

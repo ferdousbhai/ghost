@@ -35,7 +35,7 @@ BarWidget {
   readonly property int questionLength: 600
   readonly property int optionsShown: 8
 
-  // What ghostd last said: { at, name, model: false | { where, name },
+  // What ghostd last said: { at, model: false | { where, name },
   // running, doing, question: null | { text, options: [{ label,
   // description? }] }, unread }.
   property var said: ({})
@@ -44,7 +44,6 @@ BarWidget {
   function clipped(value, length) {
     return typeof value === "string" ? value.slice(0, length) : ""
   }
-  readonly property string name: fresh && clipped(said.name, nameLength) !== "" ? clipped(said.name, nameLength) : "Ghost"
   readonly property bool running: fresh && said.running === true
   readonly property string doing: fresh ? clipped(said.doing, lineLength) : ""
   readonly property bool unread: fresh && said.unread === true
@@ -107,12 +106,9 @@ BarWidget {
   // it changes (i18n/en.json and its translations).
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  // The bar's tooltip may read its text as markup, and the ghost's name is
-  // its owner's to write: angle brackets are shown as look-alikes.
-  function plain(text) {
-    return String(text).replace(/</g, "‹").replace(/>/g, "›")
-  }
-  readonly property string standing: state_ === "away" ? strings.t("state.away") : strings.t("state." + state_).arg(plain(name))
+  // How it stands, in the widget's own words: nothing a file wrote reaches
+  // the bar's tooltip, which may read its text as markup.
+  readonly property string standing: strings.t("state." + state_)
   // What answers, in a line.
   readonly property string answers: {
     if (!fresh) return ""

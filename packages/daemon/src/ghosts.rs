@@ -116,13 +116,13 @@ enum Probe {
     Unreachable(String),
 }
 
-/// Ask for the ghost (`GET /api/ghost`): it is one when it names itself, and
+/// Ask for the ghost (`GET /api/ghost`): it is one when it says whose it is and where, and
 /// it admits the caller by answering at all. One that says it has no model
 /// answers no turn.
 fn probe(client: &mut Client, timeout: Duration) -> Probe {
     match client.request("GET", "/api/ghost", None, Some(timeout)) {
-        Ok(ghost) if ghost["name"].is_string() && ghost["model"] == false => Probe::NoModel,
-        Ok(ghost) if ghost["name"].is_string() => Probe::Answers,
+        Ok(ghost) if ghost["machine"].is_string() && ghost["model"] == false => Probe::NoModel,
+        Ok(ghost) if ghost["machine"].is_string() => Probe::Answers,
         Err(ClientError::Refused { .. } | ClientError::Unauthorized { .. }) => Probe::Refused,
         Err(ClientError::UnreachableAt { why, .. } | ClientError::Unreachable(why)) => Probe::Unreachable(why),
         Ok(_) | Err(_) => Probe::NotAGhost,

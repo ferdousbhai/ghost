@@ -7,7 +7,6 @@ use std::path::Path;
 pub const FIRST_MEETING_SECTION: &str = "## First meeting\n\nIn quiet moments learn about the owner, one question at a time, and let them shape how you work. When ready, draft your instructions (`instructions.md`). Drop the subject if they are uninterested.";
 
 pub struct GhostSystemPromptInput<'a> {
-    pub ghost_name: &'a str,
     pub instructions: Option<&'a str>,
     /// The ghost home; the prompt names its instructions file by absolute path.
     pub home_dir: &'a Path,
@@ -15,10 +14,10 @@ pub struct GhostSystemPromptInput<'a> {
 }
 
 /// The instructions alone, or its unwritten stand-in.
-fn instructions_section(ghost_name: &str, instructions: Option<&str>) -> String {
+fn instructions_section(instructions: Option<&str>) -> String {
     match instructions {
         Some(instructions) if !instructions.trim().is_empty() => instructions.to_string(),
-        _ => format!("You are {ghost_name}.\n\nYour instructions are unwritten."),
+        _ => "You are the owner's ghost on this computer.\n\nYour instructions are unwritten.".to_string(),
     }
 }
 
@@ -32,7 +31,7 @@ fn instructions_policy_section(home_dir: &Path) -> String {
     [
         "## Instructions file".to_string(),
         format!(
-            "{instructions_path} holds your instructions, re-read every turn: how you write, how you show things, and what the owner told you to do always, under a Markdown title that is your name, at most 20,000 characters. Show the owner a draft and get their yes before writing it; rewrite it for no one else."
+            "{instructions_path} holds your instructions, re-read every turn: how you write, how you show things, and what the owner told you to do always, at most 20,000 characters. Show the owner a draft and get their yes before writing it; rewrite it for no one else."
         ),
     ]
     .join("\n")
@@ -40,7 +39,7 @@ fn instructions_policy_section(home_dir: &Path) -> String {
 
 /// The whole system prompt: sections separated by a blank line, ending in one newline.
 pub fn build_ghost_system_prompt(input: &GhostSystemPromptInput<'_>) -> String {
-    let mut sections = vec![instructions_section(input.ghost_name, input.instructions), instructions_policy_section(input.home_dir)];
+    let mut sections = vec![instructions_section(input.instructions), instructions_policy_section(input.home_dir)];
     sections.extend(input.extra_sections.iter().cloned());
     format!("{}\n", sections.join("\n\n"))
 }
@@ -58,12 +57,12 @@ mod tests {
 
     #[test]
     fn an_unwritten_instructions_has_a_stand_in_and_a_written_one_is_served_whole() {
-        assert_eq!(instructions_section("casper", None), "You are casper.\n\nYour instructions are unwritten.");
-        assert_eq!(instructions_section("casper", Some(" \n")), "You are casper.\n\nYour instructions are unwritten.");
+        let unwritten = "You are the owner's ghost on this computer.\n\nYour instructions are unwritten.";
+        assert_eq!(instructions_section(None), unwritten);
+        assert_eq!(instructions_section(Some(" \n")), unwritten);
         let written = "# Casper\n\nI print.\n";
-        assert_eq!(instructions_section("casper", Some(written)), written);
+        assert_eq!(instructions_section(Some(written)), written);
         let prompt = build_ghost_system_prompt(&GhostSystemPromptInput {
-            ghost_name: "casper",
             instructions: Some(written),
             home_dir: Path::new("/home/owner/.local/share/ghost"),
             extra_sections: &["## Extra\nmore".to_string()],

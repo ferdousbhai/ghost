@@ -4,8 +4,7 @@
 // Everything it shows it is handed by the widget (Widget.qml), which also
 // runs what its buttons ask for.
 //
-// The question is the model's words and the ghost's name its owner's. Every
-// text here is Plain, which never reads its words as markup.
+// The question is the model's words. Every text here is Plain, which never reads its words as markup.
 pragma ComponentBehavior: Bound
 import QtQuick
 import qs.Commons
@@ -35,7 +34,7 @@ Column {
 
   PanelHero {
     width: parent.width
-    title: card.widget.state_ === "away" ? "Ghost" : card.widget.name
+    title: "Ghost"
     meta: card.widget.state_ === "away" ? card.words.t("card.away") : card.widget.answers
     foreground: card.ink
     iconOpacity: card.widget.state_ === "away" ? 0.5 : 1

@@ -91,7 +91,6 @@ contains the same message directly:
   },
   "transcript_path": "/home/me/.local/share/ghost/conversation/.conversation.jsonl",
   "stop_hook_active": false,
-  "ghost_name": "casper",
   "ghost_home": "/home/me/.local/share/ghost",
   "cwd": "/home/me/.local/share/ghost/conversation"
 }

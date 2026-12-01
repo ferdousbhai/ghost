@@ -59,6 +59,9 @@ impl Scratch {
         Env::from([
             ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
             ("HOME".to_string(), self.owner_home().display().to_string()),
+            // Whose ghost it is and where, said rather than read from the machine the tests run on.
+            ("USER".to_string(), "dous".to_string()),
+            ("HOSTNAME".to_string(), "testbox".to_string()),
             ("XDG_DATA_HOME".to_string(), self.root.join(".data").display().to_string()),
         ])
     }
@@ -785,7 +788,6 @@ fn the_turn_continues_while_a_session_stop_hook_asks_it_to() {
     assert_carries(
         first,
         json!({
-            "ghost_name": "Casper",
             "ghost_home": home.ghost().dir().to_string_lossy(),
             "cwd": home.conversation_dir().to_string_lossy(),
             "transcript_path": log_path(&home.conversation_dir()).to_string_lossy(),
@@ -1214,7 +1216,7 @@ fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
     let (_, running) = start(&host, "book the boat");
     fake.wait_for_calls(1);
     // While the turn runs.
-    assert_carries(&said(), json!({ "name": "Casper", "running": true, "doing": null, "question": null }));
+    assert_carries(&said(), json!({ "running": true, "doing": null, "question": null }));
     assert_eq!(said()["model"], json!({ "where": "local", "name": null }));
     gate.release();
     running.join().unwrap();
@@ -1546,7 +1548,7 @@ fn a_turn_that_ends_alerts_the_owners_devices_once_with_the_ghosts_name_a_bounde
     assert_eq!(sent.len(), 1);
     let body = sent[0]["body"].as_str().unwrap();
     // The whole alert: nothing in it names a conversation.
-    assert_eq!(sent[0], json!({ "title": "Casper", "body": body, "url": "https://summonghost.com/#/ghost.example.ts.net" }));
+    assert_eq!(sent[0], json!({ "title": "Ghost on testbox", "body": body, "url": "https://summonghost.com/#/ghost.example.ts.net" }));
     assert_eq!(text::len(body), 280);
     assert!(body.starts_with("Finished. aaaa"), "{body}");
     assert_eq!(events.last().unwrap()["type"], "done");
@@ -1571,7 +1573,7 @@ fn a_failed_turn_alerts_with_what_failed() {
     let (host, alerts) = alerting(&home, &failing, false, None);
     let events = turn(&host, "Try it");
     let sent = alerts.wait("the alert", |seen| !seen.is_empty());
-    assert_eq!(sent[0], json!({ "title": "Casper", "body": "Failed: service unavailable", "url": null }));
+    assert_eq!(sent[0], json!({ "title": "Ghost on testbox", "body": "Failed: service unavailable", "url": null }));
     assert_carries(events.last().unwrap(), json!({ "type": "error" }));
 }
 

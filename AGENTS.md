@@ -13,7 +13,7 @@ Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at t
 ## Glossary
 
 - **owner** — the one person this machine and its ghost belong to. There is no other user role.
-- **ghost** — a machine's one assistant, reached from elsewhere over Tailscale; **ghost home** — its directory, `~/.local/share/ghost/` (layout in `CONTRACTS.md`); **instructions** — `instructions.md` there: how the ghost writes and shows things, and its owner's standing instructions; its title is the ghost's name.
+- **ghost** — a machine's one assistant, its owner's, with no name of its own ("the ghost of dous on alarm"), reached from elsewhere over Tailscale; **ghost home** — its directory, `~/.local/share/ghost/` (layout in `CONTRACTS.md`); **instructions** — `instructions.md` there: how the ghost writes and shows things, and its owner's standing instructions.
 - **local model** — a text model Omarchy's engine set up on the machine (ghostd runs none of its own); a turn runs on it, or on a **cloud model** where the owner chose one with `ghost model cloud` (never by itself), through **pi**, the agent harness Omarchy installs, which is given the ghost's prompt and tools and none of its own. **coding agent** — an agent CLI the owner already has (claude, codex, agy), which the model runs from its shell.
 - **daemon** (`ghostd`) — the HTTP API that owns the conversation; **bar** (`ghost-bar`) — the prompt near the bottom of the screen with the answer above it, a client of it. Ghost has no window. **page** — summonghost.com (`packages/web`), the client on a phone.
 - **conversation** — the one continuous exchange between the owner and the ghost; there are no threads.

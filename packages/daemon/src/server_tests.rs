@@ -193,6 +193,8 @@ impl Daemon {
         let env = Env::from([
             ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
             ("HOME".to_string(), scratch(".owner")),
+            ("USER".to_string(), "dous".to_string()),
+            ("HOSTNAME".to_string(), "testbox".to_string()),
             ("XDG_DATA_HOME".to_string(), scratch(".data")),
             ("XDG_CACHE_HOME".to_string(), scratch(".cache")),
             ("XDG_STATE_HOME".to_string(), scratch(".state")),
@@ -375,7 +377,7 @@ fn names_the_machines_one_ghost() {
     // delete, and how many there are.
     let notes = daemon.ghost_dir.parent().unwrap().join(".owner").join("Documents").join("Notes");
     let model = json!({ "where": "local", "name": null });
-    assert_eq!(response.json(), json!({ "name": "casper", "model": model, "notes": { "path": notes.to_string_lossy() } }));
+    assert_eq!(response.json(), json!({ "owner": "dous", "machine": "testbox", "model": model, "notes": { "path": notes.to_string_lossy() } }));
     assert_eq!(response.header("content-type"), Some("application/json; charset=utf-8"));
     assert_eq!(response.header("cache-control"), Some("no-store"));
     assert_eq!(response.header("connection"), Some("close"));
@@ -959,7 +961,7 @@ fn it_404s_anything_outside_the_contract_and_405s_the_wrong_method() {
     assert_eq!(posted.json(), json!({ "error": { "message": "POST is not allowed here.", "code": "method_not_allowed" } }));
     assert_eq!(daemon.get("/api/messages").status, 405);
     // A trailing slash and a query name the same route.
-    assert_eq!(daemon.get("/api/ghost/?x=1").json()["name"], "casper");
+    assert_eq!(daemon.get("/api/ghost/?x=1").json()["machine"], "testbox");
 }
 
 #[test]
@@ -1225,7 +1227,7 @@ fn lets_the_real_token_through() {
     let daemon = guarded();
     let response = daemon.get_as("/api/ghost", &[("authorization", &bearer(&token()))]);
     assert_eq!(response.status, 200);
-    assert_eq!(response.json()["name"], "casper");
+    assert_eq!(response.json()["machine"], "testbox");
     assert_eq!(response.header("www-authenticate"), None);
 }
 
@@ -1615,11 +1617,11 @@ fn a_subscribed_device_is_alerted_when_a_turn_ends_and_forgotten_when_it_unsubsc
     let (endpoint, alert) = &pushed[0];
     assert_eq!(endpoint, "https://fcm.googleapis.com/fcm/send/phone");
     // The ghost's name, the reply, and the app's link to this machine; nothing names a conversation.
-    assert_eq!(alert, &json!({ "title": "casper", "body": "The report is done.", "url": link }));
+    assert_eq!(alert, &json!({ "title": "Ghost on testbox", "body": "The report is done.", "url": link }));
 
     let tested = daemon.post("/api/push/test", &json!({ "endpoint": "https://fcm.googleapis.com/fcm/send/phone" }));
     assert_eq!((tested.status, tested.json()), (200, json!({ "ok": true, "delivered": true })));
-    let test_alert = json!({ "title": "casper", "body": "Alerts from this machine reach this device.", "url": null });
+    let test_alert = json!({ "title": "Ghost on testbox", "body": "Alerts from this machine reach this device.", "url": null });
     assert_eq!(daemon.pushed.lock().unwrap().last().unwrap().1, test_alert);
     // The dropped device is no longer known.
     assert_eq!(daemon.post("/api/push/test", &json!({ "endpoint": "https://fcm.googleapis.com/fcm/send/gone" })).status, 400);

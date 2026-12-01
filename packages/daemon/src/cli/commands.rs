@@ -143,7 +143,12 @@ pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
 /// about that machine says so.
 pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
     let about = ctx.request("GET", "/api/ghost", None)?;
-    let (ghost, notes, model) = (about.get("name").cloned(), about.get("notes").cloned(), about.get("model").cloned());
+    // Whose ghost it is and where: it has no name of its own.
+    let ghost = match (about["owner"].as_str(), about["machine"].as_str()) {
+        (Some(owner), Some(machine)) => Some(json!({ "owner": owner, "machine": machine })),
+        _ => None,
+    };
+    let (notes, model) = (about.get("notes").cloned(), about.get("model").cloned());
     let remote = ctx.request("GET", "/api/remote", None)?;
     let daemon = ctx.request("GET", "/api/status", None)?;
     let conversation = ctx.request("GET", "/api/conversation", None)?;
@@ -184,7 +189,10 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
             None => vec![format!("ghost at       {base_url}")],
         };
         lines.extend([
-            format!("ghost          {}", ghost.as_ref().map_or_else(|| "—".to_string(), text)),
+            format!(
+                "ghost          {}",
+                ghost.as_ref().map_or_else(|| "—".to_string(), |ghost| format!("of {} on {}", text(&ghost["owner"]), text(&ghost["machine"])))
+            ),
             // What answers its turns, and whether they leave the machine for it.
             format!("model          {}", model.as_ref().map_or_else(|| "—".to_string(), |model| answers(model, machine.as_deref()))),
             // The ghost's notes: plain files, the owner's to read, edit and delete.

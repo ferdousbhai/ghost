@@ -146,9 +146,8 @@ fn starts_serves_the_ghost_and_stops_cleanly_on_sigterm() {
     assert!(port != 0 && port != 7717);
     // A first start makes the ghost home, and the summary says what was resolved, the environment's paths included.
     assert_eq!(
-        (&listening["ghost"], &listening["home"], &listening["config"], &listening["hooks"], &listening["version"]),
+        (&listening["home"], &listening["config"], &listening["hooks"], &listening["version"]),
         (
-            &json!("ghost"),
             &json!(scratch.path("ghost")),
             &json!(scratch.path("config/config.json")),
             &json!(scratch.path("config/hooks.json")),
@@ -165,7 +164,7 @@ fn starts_serves_the_ghost_and_stops_cleanly_on_sigterm() {
     let token = ghostd::token::read_api_token(Path::new(&scratch.path("state/api-token"))).unwrap().expect("a minted token");
     let (status, about) = get(port, "/api/ghost", Some(&token));
     // Nothing set up and no cloud model chosen: it says it has no model to answer on.
-    assert_eq!((status, &about["name"], &about["model"], &about["notes"]["path"].is_string()), (200, &json!("ghost"), &json!(false), &true));
+    assert_eq!((status, about["machine"].is_string(), &about["model"], about["notes"]["path"].is_string()), (200, true, &json!(false), true));
     let (status, refusal) = get(port, "/api/ghost", None);
     assert_eq!((status, refusal["error"]["code"].is_string()), (401, true));
     assert_eq!(get(port, "/api/ghost", Some(&"0".repeat(64))).0, 401);
@@ -190,7 +189,7 @@ fn stops_on_sigint_too_and_serves_the_ghost_home_it_is_pointed_at() {
     // Flags beat the environment the daemon was started in, and reach what it starts in turn.
     let mut daemon = Daemon::spawn(scratch.ghostd(&["--home", &home, "-p", "0", "--log-level", "info"]));
     let listening = daemon.wait_for("listening");
-    assert_eq!((&listening["ghost"], &listening["home"]), (&json!("Casper"), &json!(home)));
+    assert_eq!(&listening["home"], &json!(home));
     assert!(!Path::new(&scratch.path("ghost")).exists());
     daemon.signal(libc::SIGINT);
     assert_eq!(daemon.exit_code(), Some(0), "{}", daemon.seen.join("\n"));

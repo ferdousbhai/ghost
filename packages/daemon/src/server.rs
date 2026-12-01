@@ -397,8 +397,10 @@ impl Shared {
             Route::Ghost => {
                 // The ghost's notes are the owner's to read, edit and delete: where they are.
                 let notes = options.host.notes_path();
+                let identity = options.host.identity();
                 ok(json!({
-                    "name": options.ghost.name(),
+                    "owner": identity.owner,
+                    "machine": identity.machine,
                     "model": answering(&options.host),
                     "notes": { "path": notes.to_string_lossy() },
                 }))
@@ -462,7 +464,7 @@ impl Shared {
                     }
                     // One alert to one device, now, so the owner sees that alerts reach it.
                     _ => {
-                        let sent = push.test(string_field(&body, "endpoint")?, &options.ghost.name()).map_err(GhostError::invalid)?;
+                        let sent = push.test(string_field(&body, "endpoint")?, &options.host.alert_title()).map_err(GhostError::invalid)?;
                         ok(match sent {
                             crate::push::Sent::Delivered => json!({ "ok": true, "delivered": true }),
                             crate::push::Sent::Gone => json!({ "ok": true, "delivered": false, "reason": "The device is no longer subscribed." }),

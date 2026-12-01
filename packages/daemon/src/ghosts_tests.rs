@@ -82,7 +82,7 @@ impl There {
 
     /// A ghost that answers its owner and has a model.
     fn ghost() -> Self {
-        Self::new(200, json!({ "name": "casper", "model": true, "notes": { "path": "/n" } }))
+        Self::new(200, json!({ "owner": "dous", "machine": "casper", "model": true, "notes": { "path": "/n" } }))
     }
 
     /// Its address, by number or as `localhost`.
@@ -220,7 +220,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
             )))
         );
     }
-    let empty = There::new(200, json!({ "name": "casper", "model": false, "notes": { "path": "/n" } }));
+    let empty = There::new(200, json!({ "owner": "dous", "machine": "casper", "model": false, "notes": { "path": "/n" } }));
     assert_eq!(
         use_it(&empty),
         Err(Refusal::Failed(
@@ -267,7 +267,7 @@ fn finds_the_ghosts_that_answer_on_the_owners_own_machines() {
     let mut scratch = Scratch::new();
     let (alarm, beelink) = (There::ghost(), There::ghost());
     let refuses = There::new(401, json!({ "error": { "code": "unauthorized", "message": "Unauthorized." } }));
-    let no_model = There::new(200, json!({ "name": "casper", "model": false }));
+    let no_model = There::new(200, json!({ "owner": "dous", "machine": "casper", "model": false }));
     let not_a_ghost = There::new(200, json!({ "ok": true }));
     // Never asked: a phone, a machine that is off, a partner's, and a tagged server.
     let skipped = There::ghost();

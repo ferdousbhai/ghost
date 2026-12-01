@@ -112,24 +112,18 @@ mod tests {
     // budgeted: the instructions body is the ghost's own and is out of scope.
 
     /// Fixed inputs: every ceiling is only meaningful against the same rendering.
-    const GHOST_NAME: &str = "casper";
     const HOME_DIR: &str = "/home/owner/.local/share/ghost";
     const DOCUMENTS: &str = "/home/owner/Documents";
 
     /// The exact rendered size of each when its ceiling was last set.
     const CEILINGS: [(&str, usize); 5] =
-        [("Instructions file", 349), ("Ghost", 1124), ("Owner context", 564), ("First meeting", 214), ("Tools", 651)];
+        [("Instructions file", 307), ("Ghost", 1124), ("Owner context", 564), ("First meeting", 214), ("Tools", 651)];
 
     /// The instructions-file section is internal to the prompt builder, so it is
     /// measured where it is shipped: in a prompt built with an unwritten
     /// instructions, split back into its `## `-headed sections.
     fn prompt_section(heading: &str) -> String {
-        let prompt = build_ghost_system_prompt(&GhostSystemPromptInput {
-            ghost_name: GHOST_NAME,
-            instructions: None,
-            home_dir: Path::new(HOME_DIR),
-            extra_sections: &[],
-        });
+        let prompt = build_ghost_system_prompt(&GhostSystemPromptInput { instructions: None, home_dir: Path::new(HOME_DIR), extra_sections: &[] });
         let mut sections = Vec::new();
         for part in prompt.trim_end().split("\n\n") {
             if part.starts_with("## ") || sections.is_empty() {

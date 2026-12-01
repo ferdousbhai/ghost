@@ -9,12 +9,8 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const INSTRUCTIONS_FILENAME: &str = "instructions.md";
 pub(crate) const MAX_INSTRUCTIONS_BODY_LENGTH: usize = 20_000;
-/// The name of a ghost whose instructions have no title.
-const UNTITLED: &str = "ghost";
-const MAX_NAME_CHARS: usize = 64;
-
 /// The instructions a new ghost home starts with.
-const SEEDED_INSTRUCTIONS: &str = "# ghost
+const SEEDED_INSTRUCTIONS: &str = "# Instructions
 
 You are the owner's ghost on this computer.
 
@@ -79,14 +75,6 @@ impl Home {
         self.dir.join(INSTRUCTIONS_FILENAME)
     }
 
-    /// The ghost's name: the title of its instructions, the leading `# ` heading of
-    /// `instructions.md`, read now, so rewritten instructions rename it; else `ghost`.
-    pub(crate) fn name(&self) -> String {
-        let instructions = std::fs::read_to_string(self.instructions_file()).unwrap_or_default();
-        let title = instructions.lines().find(|line| !line.trim().is_empty()).and_then(|line| line.strip_prefix("# ")).map(str::trim).unwrap_or("");
-        if title.is_empty() { UNTITLED.to_string() } else { title.chars().take(MAX_NAME_CHARS).collect() }
-    }
-
     /// The instructions, or None when the home has none. `enforce_limit: false`
     /// is for the owner's editor: an oversize hand-edited file must still load
     /// so it can be shortened, while every prompt-bound reader passes `true`
@@ -148,34 +136,26 @@ mod tests {
     }
 
     #[test]
-    fn is_named_by_its_characters_title() {
+    fn keeps_the_conversation_in_its_own_directory() {
         let fixture = Fixture::new();
         let home = Home::open(fixture.home.dir.clone()).unwrap();
-        assert_eq!((home.dir(), home.name().as_str()), (fixture.root.join("casper").as_path(), "Casper"));
+        assert_eq!(home.dir(), fixture.root.join("casper").as_path());
         assert_eq!(home.conversation_dir(), home.dir.join("conversation"));
-        // Rewritten instructions rename it; one without a title is `ghost`.
-        fixture.write("\n# Wraith \n\nYou are Wraith.\n");
-        assert_eq!(home.name(), "Wraith");
-        fixture.write("You are nobody in particular.\n");
-        assert_eq!(home.name(), "ghost");
-        fixture.write(&format!("# {}\n", "n".repeat(100)));
-        assert_eq!(home.name().len(), 64);
     }
 
     #[test]
     fn is_made_with_the_seeded_instructions_where_there_is_none() {
         let fixture = Fixture::new();
         let home = Home::open(fixture.root.join("fresh")).unwrap();
-        assert_eq!(home.name(), "ghost");
         assert_eq!(home.read_instructions(true).unwrap().as_deref(), Some(SEEDED_INSTRUCTIONS));
         // Opening it again leaves what is there.
-        std::fs::write(home.instructions_file(), "# Mina\n").unwrap();
-        assert_eq!(Home::open(home.dir.clone()).unwrap().name(), "Mina");
+        std::fs::write(home.instructions_file(), "# Mine\n").unwrap();
+        assert_eq!(Home::open(home.dir.clone()).unwrap().read_instructions(true).unwrap().as_deref(), Some("# Mine\n"));
     }
 
     #[test]
     fn knows_its_own_seed_and_nothing_else() {
-        assert!(SEEDED_INSTRUCTIONS.starts_with("# ghost\n\nYou are the owner's ghost on this computer.\n\n## How you write\n"));
+        assert!(SEEDED_INSTRUCTIONS.starts_with("# Instructions\n\nYou are the owner's ghost on this computer.\n\n## How you write\n"));
         assert!(!is_seeded_instructions(Some(&SEEDED_INSTRUCTIONS.replace("You are the owner's ghost", "You are Mina, the owner's ghost"))));
         assert!(is_seeded_instructions(None));
         assert!(is_seeded_instructions(Some(" \n")));

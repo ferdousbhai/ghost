@@ -229,6 +229,16 @@ impl ConversationHost {
         self.inner.ghost.conversation_dir()
     }
 
+    /// Whose ghost this is and where (`identity.rs`).
+    pub fn identity(&self) -> crate::identity::Identity {
+        crate::identity::Identity::of(&self.inner.env, &self.inner.owner_home)
+    }
+
+    /// What an alert is headed: a phone may hold the ghosts of several machines.
+    pub fn alert_title(&self) -> String {
+        format!("Ghost on {}", self.identity().machine)
+    }
+
     /// Where the ghost's notes are, for `GET /api/ghost`.
     pub fn notes_path(&self) -> PathBuf {
         self.notes_dir()
@@ -285,7 +295,6 @@ impl ConversationHost {
         let doing = self.inner.state.lock().unwrap().doing.clone();
         let said = json!({
             "at": clock::now_ms() / 1000,
-            "name": self.inner.ghost.name(),
             "model": model,
             "running": conversation["running"] == true,
             "doing": doing,
@@ -338,7 +347,6 @@ impl ConversationHost {
         let coding_agent = (self.inner.coding_agent)().and_then(|agent| coding_agent_command(&agent));
         let sections = stable_policy_sections(&documents, first_meeting, coding_agent);
         Ok(build_ghost_system_prompt(&GhostSystemPromptInput {
-            ghost_name: &ghost.name(),
             instructions: instructions.as_deref(),
             home_dir: ghost.dir(),
             extra_sections: &sections,
@@ -381,7 +389,7 @@ impl ConversationHost {
         let outcome = self.run_passes(prompt, emit, abort, &mut turn_id);
         self.inner.state.lock().unwrap().live = None;
         let terminal = outcome.unwrap_or_else(|error| {
-            self.inner.logger.error("turn failed", json!({ "ghost": self.inner.ghost.name(), "error": error.message }));
+            self.inner.logger.error("turn failed", json!({ "error": error.message }));
             error_event(if abort.is_aborted() { "aborted" } else { "error" }, &error.message)
         });
         Ok(terminal)
@@ -891,7 +899,7 @@ impl ConversationHost {
         let excerpt = text.split_whitespace().collect::<Vec<_>>().join(" ");
         // What the app's service worker shows.
         let body = if failed { format!("Failed: {}", text::prefix(&excerpt, 280)) } else { text::prefix(&excerpt, 280).to_string() };
-        push.notify(json!({ "title": self.inner.ghost.name(), "body": body, "url": url }));
+        push.notify(json!({ "title": self.alert_title(), "body": body, "url": url }));
     }
 
     fn session_stop(&self, owner_prompt: &str, turn_id: &str, active: bool, abort: &Abort, emit: &Emit) -> Result<Option<String>> {
@@ -912,7 +920,6 @@ impl ConversationHost {
             "turn_id": turn_id,
             "last_assistant_message": message,
             "transcript_path": log_path(&cwd).to_string_lossy(),
-            "ghost_name": ghost.name(),
             "ghost_home": ghost.dir().to_string_lossy(),
             "cwd": cwd.to_string_lossy(),
             "stop_hook_active": active,
@@ -1130,7 +1137,7 @@ impl ConversationHost {
                 state.context = None;
                 state.outgrown = false;
             }
-            self.inner.logger.info("trashed the conversation", json!({ "ghost": self.inner.ghost.name() }));
+            self.inner.logger.info("trashed the conversation", json!({}));
             self.announce();
             Ok(())
         })();

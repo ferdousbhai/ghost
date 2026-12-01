@@ -229,7 +229,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let summary = json!({
         "url": format!("http://127.0.0.1:{}", config.port),
         "home": config.home.to_string_lossy(),
-        "ghost": ghost.name(),
         "version": running_source.version,
         "commit": running_source.commit,
         "source": running_source.root.as_ref().map(|root| root.to_string_lossy()),

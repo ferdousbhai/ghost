@@ -108,8 +108,8 @@ To replace it, delete the file and `systemctl --user restart ghostd`.
 
 Each machine has one ghost, at home in `~/.local/share/ghost/`. The first time
 ghostd starts it makes that directory with a seeded `instructions.md`;
-`ghost status` prints the ghost's name, which is that file's title (`ghost`
-until you change it). The file is the ghost's instructions: how it writes,
+The ghost has no name: it is your ghost on this machine, and `ghost status`
+says so. The file is its instructions: how it writes,
 how it shows things, and what you told it to do always; `ghost instructions`
 prints it.
 

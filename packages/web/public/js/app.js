@@ -77,7 +77,8 @@ function refreshMachine(m) {
       const who = await api(m.host, "/remote/whoami");
       m.role = who.role;
       const about = await api(m.host, "/ghost");
-      m.ghost = about.name;
+      // A machine has one ghost, its owner's: it has no name beside the machine's.
+      m.ghost = typeof about.machine === "string" ? "ghost" : null;
       // A cloud model answers there: what is typed then leaves that machine, and the composer says so.
       m.cloud = about.model?.where === "cloud";
       m.seen = Date.now();
@@ -180,9 +181,9 @@ function machineRow(m) {
   const avatar = el("span", "avatar");
   avatar.append(svg("ghost", "glyph"), el("span", "dot " + (m.status === "unknown" ? "" : m.status)));
   const top = el("span", "row-top"), bottom = el("span", "row-bottom");
-  const machine = el("span", "row-machine", m.ghost ? label(m.host) : "");
+  const machine = el("span", "row-machine", "");
   machine.title = m.host;
-  top.append(el("span", "row-name", m.ghost || label(m.host)), machine, el("span", "row-time", when(c?.updatedAt)));
+  top.append(el("span", "row-name", label(m.host)), machine, el("span", "row-time", when(c?.updatedAt)));
   const state = {
     online: "",
     checking: c ? "" : "checking…",
@@ -353,7 +354,8 @@ let pending = [];
 const owner = () => machineOf(route)?.role === "owner";
 const conv = () => machineOf(route)?.conv;
 /** The open machine's ghost, by name. */
-const ghostName = () => machineOf(route)?.ghost || "ghost";
+// The ghost has no name: it is the ghost on the machine the conversation is with.
+const machineName = () => { const machine = machineOf(route); return machine ? label(machine.host) : "Ghost"; };
 const turnHere = () => !!turn && turn.host === route;
 /** This page's turn is here and its bubbles are on screen. */
 const liveHere = () => turnHere() && turn.shown;
@@ -542,7 +544,7 @@ function fillOwner(node, item) {
 
 function fillHook(node, item) {
   const note = el("details", "work");
-  note.append(el("summary", "", "A stop hook had " + ghostName() + " go on"), el("div", "thinking", item.text));
+  note.append(el("summary", "", "A stop hook had the ghost go on"), el("div", "thinking", item.text));
   node.replaceChildren(note);
 }
 
@@ -570,7 +572,7 @@ function fillGhost(node, item) {
     node.work.append(el("summary"), node.steps);
     node.said = el("div", "said");
     node.failed = el("div", "failed");
-    node.append(who(ghostName()), node.work, node.said, node.failed);
+    node.append(who("Ghost"), node.work, node.said, node.failed);
   }
   node.classList.toggle("bare", !item.text && !item.error);
   node.work.hidden = !item.steps.length;
@@ -631,7 +633,7 @@ function draw() {
   log.querySelector(".empty")?.remove();
   if (!items.length && page.loaded) {
     const empty = $("empty-log").content.firstElementChild.cloneNode(true);
-    empty.querySelector("span").textContent = owner() ? "Say something to " + ghostName() + "." : "Nothing here yet.";
+    empty.querySelector("span").textContent = owner() ? "Say something to your ghost." : "Nothing here yet.";
     typing.before(empty);
   }
   drawTyping();
@@ -647,7 +649,7 @@ function drawTyping() {
   if (typing.hidden) return;
   const text = mine?.now?.text || "", what = $("typing-what");
   // Said once per change: a status that is rewritten is announced again.
-  if (what.textContent !== (text || ghostName() + " is working")) what.textContent = text || ghostName() + " is working";
+  if (what.textContent !== (text || "Working")) what.textContent = text || "Working";
   what.classList.toggle("sr", !text);
   const tick = () => {
     const s = mine?.now ? Math.floor((Date.now() - mine.now.since) / 1000) : 0;
@@ -662,9 +664,9 @@ function drawMeta() {
   const m = machineOf(route);
   if (!m) return;
   const c = m.conv;
-  $("chat-title").textContent = ghostName();
+  $("chat-title").textContent = machineName();
   $("chat-sub").textContent = label(route) + (m.status === "offline" ? " · offline" : "");
-  document.title = ghostName() + " · SummonGhost";
+  document.title = machineName() + " · SummonGhost";
   $("chat-tools").hidden = !owner() || !c?.messageCount;
   const question = openQuestion();
   $("question").hidden = !question;
@@ -732,7 +734,7 @@ document.addEventListener("keydown", (event) => {
 const restart = $("restart");
 $("chat-restart").onclick = () => {
   $("chat-tools").open = false;
-  $("restart-title").textContent = "Start over with " + ghostName() + "?";
+  $("restart-title").textContent = "Start over with your ghost?";
   $("restart-text").textContent = `This conversation moves to the Trash on ${label(route)}, where it can be restored. Your next message starts a new one.`;
   restart.showModal();
 };
