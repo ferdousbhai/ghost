@@ -209,6 +209,31 @@ fn replays_each_side_and_each_call_with_its_output_in_the_shapes_they_were_sent_
     assert_eq!(conversation_messages(&[]), Vec::<Value>::new());
 }
 
+// A question's preview was shown above it as both were written; the call says both, so neither is replayed as words.
+#[test]
+fn replays_a_questions_preview_once_in_its_call() {
+    let question = json!({ "preview": "Dear Dana,\n\nNoon works.", "question": "Send this?", "options": [{ "label": "Send it" }] });
+    let entries = [
+        said_by_owner("reply to Dana"),
+        pass(vec![
+            AssistantPart::text("Here is a draft."),
+            AssistantPart::text("Dear Dana,\n\nNoon works.\n\nSend this?"),
+            AssistantPart::ToolCall {
+                id: "c1".into(),
+                name: "question".into(),
+                arguments: question.clone(),
+                failed: false,
+                output: Some("Asked.".into()),
+            },
+            AssistantPart::text("1. Send it"),
+        ]),
+    ];
+    let messages = conversation_messages(&entries);
+    assert_eq!(messages[1]["content"], "Here is a draft.");
+    assert_eq!(messages[1]["tool_calls"][0]["function"]["arguments"], question.to_string());
+    assert_eq!(messages.iter().filter(|message| message.to_string().contains("Noon works")).count(), 1);
+}
+
 #[test]
 fn replays_a_question_once_and_what_ghostd_said_of_a_call_as_it_was_first_sent() {
     let called = |id: &str, name: &str, arguments: Value, failed: bool, output: &str| AssistantPart::ToolCall {

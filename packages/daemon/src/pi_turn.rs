@@ -178,11 +178,49 @@ struct Reading<'a> {
     shown: Option<(String, String)>,
 }
 
+/// What a `question` call shows the owner, as far as its arguments have been written: what they must read to
+/// decide, where the call has any, and under it the question.
+///
+/// Nothing is shown before it is known what comes first. A preview is shown above its question, so a question
+/// written first waits for the call to end: a preview may still follow it.
+fn asked_so_far(arguments: &str) -> String {
+    match (key(arguments, "preview"), key(arguments, "question")) {
+        (Some(preview), question) if question.is_none_or(|question| preview < question) => {
+            asked(&written_so_far(arguments, "preview"), &written_so_far(arguments, "question"))
+        }
+        _ => String::new(),
+    }
+}
+
+/// Where an argument's value starts, after its key and colon: the key, and not the same word inside another value.
+fn key(arguments: &str, name: &str) -> Option<usize> {
+    let quoted = format!("\"{name}\"");
+    arguments.match_indices(&quoted).find_map(|(at, _)| {
+        let after = &arguments[at + quoted.len()..];
+        let value = after.trim_start().strip_prefix(':')?;
+        Some(arguments.len() - value.len())
+    })
+}
+
+/// A question under its preview, as the reply shows them.
+fn asked(preview: &str, question: &str) -> String {
+    match (preview.trim().is_empty(), question.is_empty()) {
+        (true, _) => question.to_string(),
+        // Space at its end is held back until what follows it is known.
+        (false, true) => preview.trim_end().to_string(),
+        (false, false) => format!("{}\n\n{question}", preview.trim_end()),
+    }
+}
+
 /// The question in a `question` call's arguments as far as they have been written: JSON that may stop anywhere.
+#[cfg(test)]
 fn question_so_far(arguments: &str) -> String {
-    let Some(key) = arguments.find("\"question\"") else { return String::new() };
-    let after = arguments[key + "\"question\"".len()..].trim_start();
-    let Some(value) = after.strip_prefix(':').map(str::trim_start).and_then(|rest| rest.strip_prefix('"')) else { return String::new() };
+    written_so_far(arguments, "question")
+}
+
+/// A string argument of a call as far as it has been written: JSON that may stop anywhere.
+fn written_so_far(arguments: &str, name: &str) -> String {
+    let Some(value) = key(arguments, name).and_then(|at| arguments[at..].trim_start().strip_prefix('"')) else { return String::new() };
     // Up to the quote that ends it, or to where the writing has got.
     let mut end = value.len();
     let mut escaped = false;
@@ -232,7 +270,7 @@ impl Reading<'_> {
             "message_start" if event["message"]["role"] == "assistant" => self.round += 1,
             "message_update" => {
                 let update = &event["assistantMessageEvent"];
-                // A question is shown as it is written, like anything else the ghost says.
+                // A question's preview is shown as it is written, like anything else the ghost says, and the question under it.
                 if update["type"] == "toolcall_start" {
                     self.writing = (update["toolName"] == "question").then(String::new).map(|written| (written, String::new()));
                     if self.writing.is_some() {
@@ -243,10 +281,10 @@ impl Reading<'_> {
                 if update["type"] == "toolcall_delta" {
                     if let (Some((written, _)), Some((block, shown))) = (&mut self.writing, &mut self.shown) {
                         written.push_str(delta);
-                        let question = question_so_far(written);
-                        if let Some(more) = question.strip_prefix(shown.as_str()).filter(|more| !more.is_empty()) {
+                        let asked = asked_so_far(written);
+                        if let Some(more) = asked.strip_prefix(shown.as_str()).filter(|more| !more.is_empty()) {
                             on_event(PassEvent::Text { block: block.clone(), delta: more.to_string() });
-                            *shown = question;
+                            *shown = asked;
                         }
                     }
                     return;
@@ -300,7 +338,9 @@ impl Reading<'_> {
                         Ok(()) => {
                             // Whatever of the question was not shown as it was written, then its answers, numbered.
                             let (block, shown) = self.shown.take().unwrap_or_else(|| (format!("q-{}", id()), String::new()));
-                            let rest = question.strip_prefix(shown.trim_start()).unwrap_or(if shown.is_empty() { &question } else { "" });
+                            let preview = args["preview"].as_str().unwrap_or_default().trim();
+                            let whole = asked(preview, &question);
+                            let rest = whole.strip_prefix(shown.trim_start()).unwrap_or(if shown.is_empty() { &whole } else { "" });
                             let offered: Vec<String> = options.iter().enumerate().map(|(index, option)| option.line(index)).collect();
                             // The list is a paragraph of its own under the question, which a call between them has already ended.
                             let between = if rest.is_empty() { "" } else { "\n\n" };

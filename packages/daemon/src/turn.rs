@@ -119,6 +119,7 @@ pub(crate) fn local_tools() -> Value {
             "parameters": {
                 "type": "object",
                 "properties": {
+                    "preview": { "type": "string", "description": "The exact text or change to approve" },
                     "question": { "type": "string" },
                     "options": {
                         "type": "array",
@@ -298,10 +299,12 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
                             asked = name == "question" && !failed && output.is_some();
                             open = None;
                             if asked {
-                                // The question was shown as it was written; the call already says it.
-                                let question = arguments["question"].as_str().unwrap_or_default().trim();
-                                if let Some(before) = text.trim_end().strip_suffix(question).filter(|_| !question.is_empty()) {
-                                    text = before.trim_end().to_string();
+                                // The question was shown as it was written, under its preview; the call already says both.
+                                for said in ["question", "preview"] {
+                                    let said = arguments[said].as_str().unwrap_or_default().trim();
+                                    if let Some(before) = text.trim_end().strip_suffix(said).filter(|_| !said.is_empty()) {
+                                        text = before.trim_end().to_string();
+                                    }
                                 }
                                 open = Some((id.as_str(), arguments));
                             }

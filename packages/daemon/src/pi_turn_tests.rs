@@ -162,11 +162,13 @@ fn a_question_through_pi_is_put_to_the_owner_and_ends_the_turn() {
     let declared = &requests[0]["tools"][1]["function"];
     assert_eq!(declared["name"], "question");
     assert_eq!(declared["parameters"]["properties"]["options"]["description"], "Your recommendation first");
+    // Ghost's one addition to that shape: what the owner must read to decide, shown above the question.
+    assert_eq!(declared["parameters"]["properties"]["preview"]["description"], "The exact text or change to approve");
     assert_eq!(declared["parameters"]["properties"]["options"]["items"]["required"], json!(["label"]));
     let labels = ["The pier", "The quay", "The road", "The ferry", "The bridge"].map(String::from).to_vec();
     assert_eq!(*home.asked.lock().unwrap(), vec![("Which way?".to_string(), labels)]);
-    // The question the model was refused was shown as it wrote it, and stays; then the one that was asked.
-    assert_eq!(text(&events), "Which way?Which way?1. The pier: It is nearer\n2. The quay\n3. The road\n4. The ferry\n5. The bridge");
+    // The question the model was refused was never shown: only the one that was asked, once its call was whole.
+    assert_eq!(text(&events), "Which way?\n\n1. The pier: It is nearer\n2. The quay\n3. The road\n4. The ferry\n5. The bridge");
     let ends: Vec<(bool, &str)> = events
         .iter()
         .filter_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.as_str())) } else { None })
@@ -175,7 +177,7 @@ fn a_question_through_pi_is_put_to_the_owner_and_ends_the_turn() {
 }
 
 #[test]
-fn a_question_is_shown_as_the_model_writes_it() {
+fn a_question_with_no_preview_is_shown_when_its_call_is_whole() {
     let Some(pi) = pi() else { return };
     // The call arrives in pieces, cut inside the question and inside an escape.
     let piece = |arguments: &str| json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": arguments } }] } }] });
@@ -192,14 +194,55 @@ fn a_question_is_shown_as_the_model_writes_it() {
     assert_eq!(result, Ok(()));
     let said: Vec<&str> =
         events.iter().filter_map(|event| if let PassEvent::Text { delta, .. } = event { Some(delta.as_str()) } else { None }).collect();
-    // Each piece of the question as it came, before the call was whole; then the answers, numbered.
-    assert_eq!(said, ["Which ", "pier,", "\n north or ", "south?", "1. North\n2. South"]);
+    // With no preview before it the question waits for the call to be whole, since one may follow and is shown
+    // above it; then the question and the answers, numbered.
+    assert_eq!(said, ["Which pier,\n north or south?\n\n1. North\n2. South"]);
     let blocks: std::collections::BTreeSet<&str> =
         events.iter().filter_map(|event| if let PassEvent::Text { block, .. } = event { Some(block.as_str()) } else { None }).collect();
     assert_eq!(blocks.len(), 1);
-    let first_text = events.iter().position(|event| matches!(event, PassEvent::Text { .. })).unwrap();
-    let call = events.iter().position(|event| matches!(event, PassEvent::ToolStart { .. })).unwrap();
-    assert!(first_text < call);
+}
+
+// What the owner must read to decide (the words to send, a change) is shown above the question, as it is written.
+#[test]
+fn a_questions_preview_is_shown_above_it_as_the_model_writes_it() {
+    let Some(pi) = pi() else { return };
+    let piece = |arguments: &str| json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": arguments } }] } }] });
+    let start =
+        json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call-1", "function": { "name": "question", "arguments": "" } }] } }] });
+    let end = json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] });
+    let said = |frames: Vec<Value>| {
+        let server = FakeServer::start(vec![Reply::Frames([vec![start.clone()], frames, vec![end.clone()]].concat())]);
+        let home = Home::new();
+        let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Reply to Dana."));
+        assert_eq!(result, Ok(()));
+        events
+            .iter()
+            .filter_map(|event| if let PassEvent::Text { delta, .. } = event { Some(delta.clone()) } else { None })
+            .collect::<Vec<String>>()
+            .concat()
+    };
+    // The answers follow the call, which ends the paragraph the question is in.
+    let whole = "Dear Dana,\n\nNoon works.\n\nSend this to Dana?1. Send it\n2. Don't send";
+    // Preview first, as the schema lists it: each piece as it came, the space at the preview's end held back.
+    assert_eq!(
+        said(vec![
+            piece("{\"preview\": \"Dear Dana,\\n\\nNoon "),
+            piece("works.\\n\\n\\n\", \"question\": \"Send this "),
+            piece("to Dana?\", \"options\": [{\"label\": \"Send it\"}, {\"label\": \"Don't send\"}]}"),
+        ]),
+        whole
+    );
+    // Question first: nothing is shown until the call is whole, and then the preview is above it all the same.
+    assert_eq!(
+        said(vec![
+            piece("{\"question\": \"Send this to Dana?\", "),
+            piece("\"preview\": \"Dear Dana,\\n\\nNoon works.\", \"options\": [{\"label\": \"Send it\"}, {\"label\": \"Don't send\"}]}"),
+        ]),
+        "Dear Dana,\n\nNoon works.\n\nSend this to Dana?\n\n1. Send it\n2. Don't send"
+    );
+    // A word of a value that is also a key's name is not that key.
+    assert_eq!(written_so_far("{\"preview\": \"the \\\"question\\\": none\", \"question\": \"Which?\"", "question"), "Which?");
+    assert_eq!(asked_so_far("{\"options\": [{\"label\": \"preview\"}], \"question\": \"Wh"), "");
 }
 
 #[test]

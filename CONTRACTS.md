@@ -781,8 +781,9 @@ its older part cut away and nothing in its place.
 It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `bash` with no
 description, which its name and one parameter make unnecessary, and
 `question`, in the name and shape of pi's own `question` tool, because
-models have met pi's tools and need not be taught Ghost's. Its one
-description is on its options: `Your recommendation first`.
+models have met pi's tools and need not be taught Ghost's. Its two
+descriptions are on its options, `Your recommendation first`, and on
+`preview`, `The exact text or change to approve`.
 Every declared word is sent with every request, so a tool or a parameter
 whose name says what it is has no description. pi's own `bash`, `read`,
 `edit` and `write` were tried on 2026-12-01 and dropped: declaring them cost
@@ -794,10 +795,17 @@ for a decision that is theirs, one question at a time, first the one the
 others depend on. The one addition to pi's words is in the options'
 description: the model's recommendation comes first, which is where the
 bar's arrows start.
-`question(question, options)` puts a question to the owner with any number of
+`question(question, options, preview?)` puts a question to the owner with any number of
 options, each `{ label, description? }` (none is refused, said to the model in
-pi's words). The question is shown as the model writes it, as anything else it
-says is. The call records the conversation's open question (`question` in
+pi's words). The question is shown once its call is whole. `preview` is Ghost's addition to pi's shape, after the `preview`
+of Claude Code's own question tool: what the owner must read to decide, the
+exact words of a mail or the change to a file, which a question's one line
+has no room for. It is shown above the question, in the reply, so the bar, the page and the
+transcript show it with no code of their own. Written before the question
+it is shown as it is written, and the question after it; a question written
+first waits for its call to be whole, since a preview may follow and goes
+above it. It is not part
+of the open question that `GET /api/conversation` and the widget carry. The call records the conversation's open question (`question` in
 `GET /api/conversation`), lists the answers under it in the reply, numbered
 and each with what it means, so the transcript keeps them, and ends the turn.
 The bar and the page also show the answers as buttons, the first marked, each
