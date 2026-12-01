@@ -1101,37 +1101,41 @@ fn the_owners_answer_is_handed_on_as_the_questions_result_and_the_pass_goes_on_f
     assert_eq!((later.prompt.as_str(), &later.history[2]["content"]), ("thanks", &json!("User selected: 2. South pier")));
 }
 
-// The model's `handoff` tool: a handoff is written in the background once the turn ends, as the model asked for it.
+// `ghost handoff`: a handoff is written in the background as it was asked for, when the running turn ends or at once.
 #[test]
-fn a_handoff_the_ghost_asks_for_is_written_when_the_turn_ends_as_it_was_asked() {
+fn a_handoff_asked_for_is_written_when_the_running_turn_ends_or_at_once() {
     let home = Scratch::new();
-    let asking = |request: HandoffRequest| FakeTurn {
-        events: vec![PassEvent::Text { block: "a".into(), delta: "Done.".into() }, PassEvent::Handoff(request)],
-        ..FakeTurn::default()
-    };
+    let gate = Gate::default();
     let said_only = HandoffRequest { instructions: Some("Mind the taxi.".into()), update_notes: false, compact: false };
     let fake = Fake::new(
         [
-            vec![asking(said_only.clone())],
-            replies(&["The boat is booked; the taxi is not."]),
-            vec![asking(HandoffRequest::automatic())],
-            replies(&["Boat booked.", "Yes."]),
+            vec![FakeTurn { gate: Some(gate.clone()), ..says("Done.") }],
+            replies(&["The boat is booked; the taxi is not.", "Yes.", "Boat booked.", "All set."]),
         ]
         .concat(),
     );
     let host = home.host(&fake);
-    turn(&host, "book the boat");
+    // With no conversation there is nothing to hand off.
+    assert_eq!(host.request_handoff(HandoffRequest::automatic()).unwrap_err().status, 404);
+    // Asked from inside a turn, as the ghost does from its shell: written when that turn ends.
+    let (_events, running) = start(&host, "book the boat");
+    fake.wait_for_calls(1);
+    assert_eq!(host.request_handoff(said_only.clone()).unwrap(), json!({ "handoff": "after_turn" }));
+    gate.release();
+    running.join().unwrap();
     fake.wait_for_calls(2);
-    // The conversation is nowhere near its context: the handoff was written because the ghost asked.
+    // The conversation is nowhere near its context: the handoff was written because it was asked for.
     let calls = fake.calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[1].prompt, crate::turn::handoff_prompt(&home.notes_dir(), None, &said_only));
-    assert!(calls[1].prompt.contains("Leave your notes as they are.") && calls[1].prompt.ends_with("you asked for this: Mind the taxi."));
+    assert!(calls[1].prompt.contains("Leave your notes as they are.") && calls[1].prompt.ends_with("Asked of this handoff: Mind the taxi."));
     // A note that replaces nothing is kept beside the conversation: the next turn is handed all of it.
     turn(&host, "and the taxi");
     assert_eq!(fake.calls()[2].history.len(), 2);
+    // Asked with no turn running, as the owner does from a terminal: written at once. By default the note replaces
+    // what it was written from.
+    assert_eq!(host.request_handoff(HandoffRequest::automatic()).unwrap(), json!({ "handoff": "started" }));
     fake.wait_for_calls(4);
-    // By default the note replaces what it was written from.
     assert_eq!(fake.calls()[3].prompt, handoff_prompt(&home));
     turn(&host, "all set?");
     // The note stands for everything before it: it and the owner's words are all the pass is handed.

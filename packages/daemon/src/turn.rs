@@ -41,18 +41,16 @@ pub enum PassEvent {
         tokens: u64,
         characters: usize,
     },
-    /// The model asked for a handoff (its `handoff` tool): one is written in the background once the turn ends.
-    Handoff(HandoffRequest),
 }
 
-/// A handoff as it is asked for: by the ghost's `handoff` tool, or by ghostd as the context fills (`automatic`).
+/// A handoff as it is asked for: by `ghost handoff`, or by ghostd as the context fills (`automatic`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HandoffRequest {
-    /// What the ghost wants the handoff's writer to attend to: `/compact [instructions]`, in pi's word for it.
+    /// What the handoff's writer is to attend to.
     pub instructions: Option<String>,
     /// Whether the notes are brought up to date first.
     pub update_notes: bool,
-    /// Whether the note replaces the conversation before it in later turns: compaction, in pi's word for it.
+    /// Whether the note replaces the conversation before it in later turns.
     pub compact: bool,
 }
 
@@ -79,10 +77,10 @@ pub struct PassInput {
     pub tools: PassTools,
 }
 
-/// The tools a pass has: a handoff's own has no shell, no question and no handoff.
+/// The tools a pass has: a handoff's own has no shell and no question.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PassTools {
-    /// A turn's: the shell, the question and the handoff.
+    /// A turn's: the shell and the question.
     Turn,
     /// A handoff's that keeps the notes: `read`, `edit` and `write`, on the files of this directory alone.
     Notes(PathBuf),
@@ -157,20 +155,6 @@ pub(crate) fn local_tools() -> Value {
                 "required": ["question", "options"],
             },
         },
-    }, {
-        "type": "function",
-        "function": {
-            "name": "handoff",
-            "description": "After this turn, a copy of you updates your notes and writes the note that replaces this conversation. Use it when a piece of work is complete.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "instructions": { "type": "string", "description": "What the copy must attend to" },
-                    "updateNotes": { "type": "boolean", "description": "Default true" },
-                    "compact": { "type": "boolean", "description": "Default true. False keeps the conversation" },
-                },
-            },
-        },
     }])
 }
 
@@ -235,7 +219,7 @@ pub fn handoff_prompt(notes_dir: &Path, listing: Option<&str>, request: &Handoff
     }
     asked.push_str(" with only a short handoff note: what you were doing, and what the owner waits for.");
     if let Some(instructions) = request.instructions.as_deref().map(str::trim).filter(|instructions| !instructions.is_empty()) {
-        asked.push_str(&format!("\n\nWhen you called for the handoff, you asked for this: {instructions}"));
+        asked.push_str(&format!("\n\nAsked of this handoff: {instructions}"));
     }
     asked
 }

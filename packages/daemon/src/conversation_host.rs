@@ -85,7 +85,7 @@ struct State {
     /// The handoff note being written in the background, with its own stop.
     handoff: Option<(u64, Abort)>,
     next_handoff: u64,
-    /// The ghost asked for a handoff in the turn now running (its `handoff` tool): written when the turn ends.
+    /// A handoff was asked for (`ghost handoff`) while a turn ran: written when the turn ends.
     asked_handoff: Option<HandoffRequest>,
     /// What the running turn is doing now, for the desktop's widget: the command it runs, or that it is asking.
     doing: Option<String>,
@@ -830,8 +830,6 @@ impl ConversationHost {
             PassEvent::Context { tokens, characters } => {
                 self.inner.state.lock().unwrap().context = Some((tokens, characters));
             }
-            // Written once the turn is over (`start_handoff_if_due`); the newest asking stands.
-            PassEvent::Handoff(request) => self.inner.state.lock().unwrap().asked_handoff = Some(request),
         };
 
         // The documents as they stand before the pass: what changed while none ran was not the ghost's doing.
@@ -990,6 +988,25 @@ impl ConversationHost {
         let state = self.inner.state.lock().unwrap();
         let turn = state.live.as_ref();
         json!({ "streaming": turn.is_some(), "followUp": turn.map(|turn| turn.follow_ups.clone()).unwrap_or_default() })
+    }
+
+    /// Hand the conversation off as asked (`ghost handoff`): at once in the
+    /// background when no turn is running, else when the running one ends,
+    /// since the ghost asks from inside its own turn. The newest asking stands.
+    pub fn request_handoff(&self, request: HandoffRequest) -> Result<Value> {
+        self.require_conversation()?;
+        let running = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.handoff.is_some() {
+                return Err(GhostError::new("conversation_busy", "A handoff is already being written.", 409));
+            }
+            state.asked_handoff = Some(request);
+            state.admission.is_some()
+        };
+        if !running {
+            self.start_handoff_if_due();
+        }
+        Ok(json!({ "handoff": if running { "after_turn" } else { "started" } }))
     }
 
     /// Abort the running turn or owner command (its stream ends `aborted`), and a handoff under way.

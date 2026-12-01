@@ -631,6 +631,26 @@ fn a_stopped_turn_ends_its_stream_aborted() {
     assert_eq!(events.last().unwrap()["reason"], "aborted");
 }
 
+#[test]
+fn a_handoff_is_asked_for_over_the_api_and_written_when_the_running_turn_ends() {
+    let (turns, gate) = held(&["Waiting on the pier."]);
+    let daemon = Daemon::answering(turns);
+    // Nothing to hand off before anything was said.
+    assert_eq!(daemon.post("/api/conversation/handoff", &json!({})).status, 404);
+    let response = daemon.open_turn(&turn_body("hold"));
+    daemon.fake.wait_for_calls(1);
+    let wrong = daemon.post("/api/conversation/handoff", &json!({ "compact": "no" }));
+    assert_eq!((wrong.status, wrong.json()["error"]["message"].as_str()), (400, Some("\"compact\" must be true or false.")));
+    let asked = daemon.post("/api/conversation/handoff", &json!({ "instructions": " Mind the taxi. ", "updateNotes": false }));
+    assert_eq!((asked.status, asked.json()), (200, json!({ "handoff": "after_turn" })));
+    gate.release();
+    finish(response);
+    // The handoff's own pass, asked as the request said: the notes left alone, and what to attend to.
+    daemon.fake.wait_for_calls(2);
+    let prompt = &daemon.fake.calls()[1].prompt;
+    assert!(prompt.contains("Leave your notes as they are.") && prompt.ends_with("Asked of this handoff: Mind the taxi."), "{prompt}");
+}
+
 // ── GET /api/events ─────────────────────────────────────────────────────
 
 #[test]
@@ -940,6 +960,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/conversation/attachments/:file", &["GET"]),
     ("/api/conversation/transcript", &["GET"]),
     ("/api/conversation/stop", &["POST"]),
+    ("/api/conversation/handoff", &["POST"]),
     ("/api/conversation/queue", &["GET", "POST"]),
 ];
 

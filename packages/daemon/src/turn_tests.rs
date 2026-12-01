@@ -356,7 +356,7 @@ fn the_handoff_asks_for_the_notes_first_and_then_a_short_note() {
     let own = HandoffRequest { instructions: Some(" Mind the taxi. ".into()), update_notes: false, compact: false };
     assert_eq!(
         handoff_prompt(dir, Some("- boat.md"), &own),
-        "Write a handoff note for this conversation. The conversation stays as it is. Leave your notes as they are. Reply with only a short handoff note: what you were doing, and what the owner waits for.\n\nWhen you called for the handoff, you asked for this: Mind the taxi."
+        "Write a handoff note for this conversation. The conversation stays as it is. Leave your notes as they are. Reply with only a short handoff note: what you were doing, and what the owner waits for.\n\nAsked of this handoff: Mind the taxi."
     );
     // The notes there are, which its writer has no way to list.
     let again = handoff_prompt(dir, Some("- boat.md\n- taxes.md"), &HandoffRequest::automatic());

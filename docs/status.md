@@ -96,11 +96,13 @@ Git history.
      (`packages/daemon/dev/tool-eval`).
   6. Done (2026-12-01), not released: the ghost asks with pi's `question`
      tool, the owner's answer coming back as that call's result, and asks
-     for a handoff itself with a `handoff` tool: the background pass that
-     keeps the notes and writes the handoff note, with what the ghost
-     wants minded, and optionally without touching the documents or without
-     replacing the conversation. It is told when its context passes three
-     quarters. `character.md` is `instructions.md`, with a new seed. A
+     for a handoff itself with `ghost handoff`, from its shell (a tool until
+     the same day, dropped so that nothing is declared for it on every
+     request): the background pass that keeps the notes and writes the
+     handoff note, with what the ghost wants minded, and optionally without
+     touching the notes or without replacing the conversation. It is told
+     of the command when its context passes three quarters, and nowhere
+     else. `character.md` is `instructions.md`, with a new seed. A
      Markdown document a command changes is shown in the reply with its
      lines added and removed, its name a link that opens it; seen in the
      bar's scripted run only, the click and Enter never on a real desktop.

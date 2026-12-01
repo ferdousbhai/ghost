@@ -47,7 +47,7 @@ fn pi_is_sent_the_ghosts_prompt_and_its_tools_and_nothing_of_its_own() {
         assert_eq!(request["messages"][0], json!({ "role": "system", "content": input.persona.trim_end() }));
         let declared: Vec<Value> = request["tools"].as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
         let ghosts: Vec<Value> = local_tools().as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
-        assert_eq!(declared.len(), 3);
+        assert_eq!(declared.len(), 2);
         for (declared, ghosts) in declared.iter().zip(&ghosts) {
             assert_eq!(declared["name"], ghosts["name"]);
             assert_eq!(declared["parameters"], ghosts["parameters"]);
@@ -450,33 +450,16 @@ fn takes_printed_output_back_out_of_its_label() {
 }
 
 #[test]
-fn the_model_asks_for_a_handoff_and_the_pass_goes_on() {
+fn a_turn_declares_the_shell_and_the_question_and_no_handoff() {
     let Some(pi) = pi() else { return };
-    let server = FakeServer::start(vec![
-        Reply::Call("handoff", json!({})),
-        Reply::Call("handoff", json!({ "instructions": " Mind the taxi. ", "updateNotes": false, "compact": false })),
-        Reply::Text("Done."),
-    ]);
+    let server = FakeServer::start(vec![Reply::Text("Done.")]);
     let home = Home::new();
-    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Book the boat and the taxi."));
+    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Book the boat."));
     assert_eq!((result, text(&events).as_str()), (Ok(()), "Done."));
+    // A handoff is asked for with `ghost handoff`, through the shell: no tool is declared for it on every request.
     let requests = server.requests();
-    assert_eq!(requests.len(), 3);
-    let names = |request: &Value| {
-        request["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
-    };
-    assert_eq!(names(&requests[0]), ["bash", "question", "handoff"]);
-    // Its options are named as pi names them: `/compact [instructions]`, and compaction for what replaces a conversation.
-    let options = requests[0]["tools"][2]["function"]["parameters"]["properties"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
-    assert_eq!(options, ["instructions", "updateNotes", "compact"]);
-    assert_eq!(requests[1]["messages"].as_array().unwrap().last().unwrap()["content"], "A handoff will be written when this turn ends.");
-    // Each asking reaches ghostd as it was made: with nothing said, the notes are kept and the note replaces.
-    let asked: Vec<&HandoffRequest> =
-        events.iter().filter_map(|event| if let PassEvent::Handoff(request) = event { Some(request) } else { None }).collect();
-    assert_eq!(
-        asked,
-        [&HandoffRequest::automatic(), &HandoffRequest { instructions: Some("Mind the taxi.".into()), update_notes: false, compact: false }]
-    );
+    let names: Vec<&str> = requests[0]["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["bash", "question"]);
 }
 
 #[test]
@@ -546,5 +529,9 @@ fn a_model_whose_context_is_nearly_full_is_told_to_hand_off() {
     let requests = server.requests();
     let last = |request: &Value| request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
     assert!(!last(&requests[0]).contains("Consider a handoff"), "{}", last(&requests[0]));
-    assert!(last(&requests[1]).contains("and now?") && last(&requests[1]).contains("% full. Consider a handoff."), "{}", last(&requests[1]));
+    assert!(
+        last(&requests[1]).contains("and now?") && last(&requests[1]).contains("% full. Consider a handoff: `ghost handoff`."),
+        "{}",
+        last(&requests[1])
+    );
 }

@@ -18,7 +18,7 @@ export default function (pi: any) {
   const seen = take("GHOST_PI_SEEN");
   const probe = take("GHOST_PI_PROBE");
   const resume = take("GHOST_PI_RESUME");
-  const handoff = take("GHOST_PI_HANDOFF");
+  const hint = take("GHOST_PI_HINT");
   const notes = take("GHOST_PI_NOTES");
   const prompt = readFileSync(take("GHOST_PI_PROMPT")!, "utf8");
   const tools = JSON.parse(readFileSync(take("GHOST_PI_TOOLS")!, "utf8"));
@@ -65,13 +65,13 @@ export default function (pi: any) {
         message.role === "assistant" ? { ...message, content: message.content.filter((part: any) => part.type !== "thinking") } : message,
       );
     }
-    // A model cannot see how full its context is: past three quarters it is told, after everything else, so
-    // nothing it has already read changes.
+    // A model cannot see how full its context is: past three quarters a turn's pass is told, after everything
+    // else, so nothing it has already read changes, and with the command that hands off (`ghost handoff`).
     const usage = ctx?.getContextUsage?.();
     const room = ctx?.model?.contextWindow;
-    const full = handoff && usage?.tokens && room && usage.tokens >= (room * 3) / 4;
+    const full = hint && usage?.tokens && room && usage.tokens >= (room * 3) / 4;
     if (full) {
-      const told = { type: "text", text: `Your context is ${Math.round((usage.tokens / room) * 100)}% full. Consider a handoff.` };
+      const told = { type: "text", text: `Your context is ${Math.round((usage.tokens / room) * 100)}% full. Consider a handoff: \`ghost handoff\`.` };
       const end = messages[messages.length - 1];
       messages =
         end?.role === "user" && Array.isArray(end.content)
@@ -96,7 +96,7 @@ export default function (pi: any) {
 
   // A handoff's own pass keeps the ghost's notes and does nothing else: pi's read, edit and write, on the files of
   // the notes' directory alone, declared with no description (their names and parameters say what they are, and
-  // every declared word is sent with every request). It has no shell, no question and no handoff.
+  // every declared word is sent with every request). It has no shell and no question.
   if (notes) {
     const inside = (path: unknown) => {
       if (typeof path !== "string" || !path.trim()) throw new Error("The path names no file.");
@@ -177,18 +177,4 @@ export default function (pi: any) {
       return { content: text("Asked."), details: undefined, terminate: true };
     },
   });
-
-  // The model asks for a handoff itself. ghostd has one written in the background once the turn ends: a pass of
-  // its own that keeps the topic documents and writes the note. That pass has no such tool.
-  if (handoff) {
-    pi.registerTool({
-      name: "handoff",
-      label: "handoff",
-      description: declared("handoff").description,
-      parameters: declared("handoff").parameters,
-      async execute() {
-        return { content: text("A handoff will be written when this turn ends."), details: undefined };
-      },
-    });
-  }
 }

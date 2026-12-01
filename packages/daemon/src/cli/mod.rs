@@ -226,6 +226,16 @@ fn commands() -> Vec<Command> {
             commands::new_command,
         ),
         command(
+            "handoff",
+            "handoff [text] [--keep-notes] [--keep-conversation] [--json] [-q]",
+            "Hand the conversation off in the background: bring the notes up to date, then replace it with a short note.",
+            "ghost handoff \"Mind the taxi.\"",
+            (0, usize::MAX),
+            &["keep-notes", "keep-conversation"],
+            none,
+            commands::handoff_command,
+        ),
+        command(
             "hooks",
             "hooks [status|show|set <hooks.json>] [--json] [-q]",
             "Show or replace the owner's hooks.json.",

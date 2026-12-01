@@ -387,6 +387,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `GET /api/conversation/transcript` | Paged renderable history projected from the conversation log, `{ messages, total, truncated, readThrough }`: `?limit=` messages (default 1000, at most 2000) from `?offset=` (counted from the oldest, default 0), both whole numbers of zero or more, else `400`, out of `total` (0, not a 404, with no log yet), `truncated` when the page is not all of them. Each message is `{ role, content, entryId }`: `role` is `user`, `assistant`, or `hook`, `content` a part list, and `entryId` unique per message (`e<n>` for log entry n, counting every entry from 0; `e<n>o` for a `!command`'s output). An owner or hook message's optional `contentTruncated: true` marks text cut to the log bound, an assistant message's `errorMessage` a failed turn. An owner `!command` reads as the owner's `!command` followed by its output. |
 | `POST /api/conversation/attachments` | An image body (PNG, JPEG, GIF, or WebP by its bytes, at most 20 MiB) → `201 { path }`, `attachments/<file>` relative to the conversation directory, which need not hold a turn yet. A message names it on its own line as `![image](attachments/<file>)`; the model opens it from its shell and clients show it as a picture. |
 | `GET /api/conversation/attachments/:file` | The stored image. |
+| `POST /api/conversation/handoff` | Ask for a [handoff](#local-model) with `{ instructions?, updateNotes?, compact? }` (both flags default true): `{ handoff: "started" }` when no turn is running and it is written at once in the background, `{ handoff: "after_turn" }` when one is and it is written as that turn ends. `404` with no conversation, `409 conversation_busy` while a handoff is being written. |
 | `POST /api/conversation/stop` | Abort the running turn or `!command`; its stream ends `aborted`. A handoff under way is stopped too, with the turn waiting for it or on its own. With none of them running, `409 conversation_not_streaming`. |
 | `GET\|POST /api/conversation/queue` | Inspect (`{ streaming, followUp }`) or enqueue `{ text }` into a live turn; it runs as the next pass of the same stream, even after a pass that failed. A stop ends the turn without running it. With none running, `409 conversation_not_streaming`; `ghost say --follow-up` then posts the text as a new turn instead. A running `!command` answers `409 conversation_busy`, which `ghost say --follow-up` waits out (for up to ten minutes) before it sends. |
 | `DELETE /api/conversation` | Start over: move the conversation directory to Trash. A running turn refuses it with `409 conversation_busy`; `404` when there is no conversation. |
@@ -504,7 +505,7 @@ this machine's clients find one, in this machine's config
 [`cli/mod.rs`](packages/daemon/src/cli/mod.rs). `ghost model` says or
 chooses [what answers](#what-answers). What a ghost needs to drive
 and verify itself is a named verb there (instructions, the conversation's say,
-show, stop and starting over, hooks, and status, which also says what answers, where the
+show, stop, handoff and starting over, hooks, and status, which also says what answers, where the
 notes are, and what the conversation is doing),
 so it needs no raw HTTP. Attaching a photo, push subscriptions, the machine
 list, and marking the conversation read are the page's alone. `-q` keeps only
@@ -678,7 +679,7 @@ handoff note of where things stand: what it was in the middle of and what the
 owner is waiting for.
 
 That pass is not a turn's. Its tools are pi's `read`, `edit` and `write` and
-no others: no shell, no `question`, no `handoff`. They are declared with no
+no others: no shell and no `question`. They are declared with no
 description and no described parameter, since their names say what they are
 and every declared word is sent with every request, and they work on the
 files of the notes folder alone (a path outside it is refused, said to the
@@ -709,8 +710,7 @@ A request the server refuses for length is retried once with the newest of
 the conversation that fits, and the handoff that follows is written from
 that same newest part.
 
-It offers three tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `handoff`
-(below), `bash` with no
+It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `bash` with no
 description, which its name and one parameter make unnecessary, and
 `question`, in the name and shape of pi's own `question` tool, because
 models have met pi's tools and need not be taught Ghost's. Its one
@@ -747,27 +747,30 @@ follows goes on from that result with no message of its own beside it. pi
 starts a pass only on a prompt, so that pass is started on one the extension
 keeps from the model. A stop hook's words answer nothing. The log keeps the
 owner's message as theirs, which is what every client shows.
-`handoff({ instructions?, updateNotes?, compact? })` is the ghost asking for a
-handoff itself: when its context is nearly full, or a piece of work is done.
-The call returns at once and the turn goes on; the handoff is written in the
-background once the turn ends, by the same pass that ghostd starts on its own
-when a turn ends past three quarters of the context (below). Its options are
-named as pi names the same things:
+A handoff has no tool: a tool is declared on every request, and a handoff is
+rare. The ghost asks for one from its shell, with
+`ghost handoff [text] [--keep-notes] [--keep-conversation]`
+(`POST /api/conversation/handoff`), and so can the owner from a terminal. The
+command returns at once. Asked from inside a turn, the handoff is written in
+the background once that turn ends; with no turn running, at once. It is the
+same pass that ghostd starts on its own when a turn ends past three quarters
+of the context (above):
 
-- `instructions`, as in pi's `/compact [instructions]`: what the handoff
-  should attend to. It is put after the pass's own instruction.
-- `updateNotes` (default true): bring the notes up to date first, so that
-  nothing that matters is only in the conversation. With `false` the pass has
-  no tool at all and only writes its note.
-- `compact` (default true), pi's word for replacing a conversation with what
-  stands for it: the handoff note replaces the conversation it was written
-  from in every later turn, which is also how a conversation is kept within
-  the model's context. With `false` the conversation stays as it is and the
-  note is logged beside it, covering nothing.
+- the words after the verb are what the handoff should attend to. They are
+  put after the pass's own instruction.
+- `--keep-notes` (`updateNotes: false`) leaves the notes as they are: the
+  pass has no tool at all and only writes its note. Without it the notes are
+  brought up to date first, so that nothing that matters is only in the
+  conversation.
+- `--keep-conversation` (`compact: false`) keeps the conversation as it is,
+  with the note logged beside it, covering nothing. Without it the handoff
+  note replaces the conversation it was written from in every later turn,
+  which is also how a conversation is kept within the model's context.
 
-A model cannot see how full its context is, so past three quarters the
-extension tells it, as the last thing in each request and nowhere in what it
-has already read: `Your context is 78% full. Consider a handoff.` It is a
+A model cannot see how full its context is, and is told of `ghost handoff`
+nowhere else, so past three quarters the extension tells it both, as the
+last thing in each request and nowhere in what it has already read:
+``Your context is 78% full. Consider a handoff: `ghost handoff`.`` It is a
 suggestion: when to hand off is the model's to judge.
 
 `bash(command)` is a command line run as the owner in the conversation's

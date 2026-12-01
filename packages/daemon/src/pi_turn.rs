@@ -9,7 +9,7 @@ use crate::abort::Abort;
 use crate::omarchy_engine::Engine;
 use crate::process::{ProcessOptions, run_process};
 use crate::sidecars::QuestionOption;
-use crate::turn::{Answerer, Answering, HandoffRequest, NO_MODEL, PassEvent, PassInput, PassTools, characters, local_tools, tail_chars};
+use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, PassTools, characters, local_tools, tail_chars};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt;
@@ -312,14 +312,6 @@ impl Reading<'_> {
                     self.stop.abort();
                 }
                 on_event(PassEvent::ToolEnd { id: id(), is_error, output });
-                // ghostd has the handoff written once the turn is over.
-                if name == "handoff" && !is_error {
-                    on_event(PassEvent::Handoff(HandoffRequest {
-                        instructions: args["instructions"].as_str().map(str::trim).filter(|said| !said.is_empty()).map(str::to_string),
-                        update_notes: args["updateNotes"].as_bool().unwrap_or(true),
-                        compact: args["compact"].as_bool().unwrap_or(true),
-                    }));
-                }
             }
             _ => {}
         }
@@ -466,7 +458,7 @@ impl Answerer for PiAnswerer {
             env.insert("GHOST_PI_RESUME".to_string(), RESUME.to_string());
         }
         match &input.tools {
-            PassTools::Turn => drop(env.insert("GHOST_PI_HANDOFF".to_string(), "1".to_string())),
+            PassTools::Turn => drop(env.insert("GHOST_PI_HINT".to_string(), "1".to_string())),
             PassTools::Notes(dir) => drop(env.insert("GHOST_PI_NOTES".to_string(), dir.to_string_lossy().into_owned())),
             PassTools::None => {}
         }

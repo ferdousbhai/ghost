@@ -19,7 +19,7 @@ Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at t
 - **conversation** — the one continuous exchange between the owner and the ghost; there are no threads.
 - **turn** — one owner message and all the ghost does in answer to it; **pass** — one run of pi inside a turn (a hook's continuation or a follow-up starts another).
 - **follow-up** — text sent while a turn runs, which becomes that turn's next pass.
-- **handoff** — the background pass that brings the notes up to date and writes the handoff note later turns are handed in place of the conversation before it. The ghost asks for one with its `handoff` tool; ghostd starts one itself when a turn ends near the model's context limit.
+- **handoff** — the background pass that brings the notes up to date and writes the handoff note later turns are handed in place of the conversation before it. The ghost asks for one with `ghost handoff`, from its shell; ghostd starts one itself when a turn ends near the model's context limit.
 - **notes** — the `Notes` folder of the owner's Documents, Markdown the owner and the ghost both read and write: the ghost's lasting state, and the only one. Everything else it can reach is a source.
 
 ## Taste
