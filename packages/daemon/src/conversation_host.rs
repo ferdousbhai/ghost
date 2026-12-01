@@ -51,6 +51,8 @@ pub struct ConversationHostOptions {
     pub env: Env,
     /// The owner's devices that get an alert when a turn ends.
     pub push: Arc<crate::push::Push>,
+    /// The desktop's notifier (`omarchy-notification-send`), where there is one: a turn that failed is said with it.
+    pub notifier: Option<PathBuf>,
 }
 
 struct LiveTurn {
@@ -97,6 +99,7 @@ struct Inner {
     logger: Logger,
     hooks: Arc<HookRunner>,
     app_url: Option<AppUrl>,
+    notifier: Option<PathBuf>,
     answerer: Option<Arc<dyn Answerer>>,
     env: Env,
     push: Arc<crate::push::Push>,
@@ -131,6 +134,9 @@ struct OwnerCommand {
 }
 
 /// One pass: what it said and did, and how it ended.
+/// The id a failed turn's notification is sent under, so that the next one takes its place.
+const FAILURE_NOTICE: &str = "771700";
+
 /// The least time between two tellings of what the ghost is thinking or writing.
 const DOING_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
 
@@ -213,6 +219,7 @@ impl ConversationHost {
                 logger: options.logger,
                 hooks: options.hooks,
                 app_url: options.app_url,
+                notifier: options.notifier,
                 answerer: options.answerer,
                 env,
                 push: options.push,
@@ -328,6 +335,33 @@ impl ConversationHost {
     fn doing(&self, what: Option<String>) {
         self.inner.state.lock().unwrap().doing = what;
         self.publish();
+    }
+
+    /// A turn that failed is something the owner has to act on (no credit, no network, no model), and a red icon
+    /// alone does not say what: the desktop's own notification says it, stays until it is dismissed, replaces the
+    /// one before it, and summons the bar on a click. Nothing is said of a turn that worked, which the widget and
+    /// the ring of light say, nor where the machine has no notifier.
+    fn notify_failure(&self, reason: &str) {
+        let Some(notifier) = self.inner.notifier.clone() else { return };
+        // The notifier may read markup, and takes a word that starts with a dash for an option.
+        let said = reason.split_whitespace().collect::<Vec<_>>().join(" ").replace('<', "\u{2039}").replace('>', "\u{203a}");
+        let said = if said.starts_with('-') { format!("\u{2060}{said}") } else { said };
+        let (env, logger) = (self.inner.env.clone(), self.inner.logger.clone());
+        std::thread::spawn(move || {
+            let sent = std::process::Command::new(&notifier)
+                .args(["--app-name", "Ghost", "-g", "\u{f02a0}", "-u", "critical", "--sticky", "-r", FAILURE_NOTICE])
+                .args(["Your ghost could not answer", text::prefix(&said, 400)])
+                .args(["--exec", "ghost-bar"])
+                .env_clear()
+                .envs(env.iter())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if !sent.is_ok_and(|status| status.success()) {
+                logger.warn("a failed turn was not notified on the desktop", json!({ "notifier": notifier.display().to_string() }));
+            }
+        });
     }
 
     /// What the ghost is thinking or writing, for the widget: the last line of it so far, said at most about once
@@ -939,7 +973,13 @@ impl ConversationHost {
     fn alert(&self, terminal: &Value, abort: &Abort) {
         let failed = terminal["type"] == "error";
         let push = &self.inner.push;
-        if push.count() == 0 || abort.is_aborted() || (failed && terminal["reason"] == "aborted") {
+        if abort.is_aborted() || (failed && terminal["reason"] == "aborted") {
+            return;
+        }
+        if failed {
+            self.notify_failure(terminal["errorMessage"].as_str().unwrap_or_default());
+        }
+        if push.count() == 0 {
             return;
         }
         let Ok(entries) = read_log(&self.dir()).map(Option::unwrap_or_default) else { return };

@@ -230,6 +230,7 @@ impl Daemon {
                     }
                 }),
             ),
+            notifier: None,
         });
         let (sender, updates) = mpsc::channel();
         let sender = Mutex::new(sender);

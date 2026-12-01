@@ -78,6 +78,8 @@ impl Scratch {
             env: self.env(),
             // No device is subscribed, so nothing is ever sent.
             push: crate::push::Push::with_sender(self.root.join("push.json"), Logger::silent(), Box::new(|_, _| crate::push::Sent::Delivered)),
+            // No desktop is told anything by a test.
+            notifier: None,
         }
     }
 
@@ -1232,6 +1234,43 @@ fn a_document_the_ghost_changes_is_shown_in_the_reply_with_its_lines_and_a_link(
     turn(&host, "done?");
     let history = json!(fake.calls()[1].history).to_string();
     assert!(history.contains("Moved to ten.") && !history.contains("```diff"), "{history}");
+}
+
+// A turn that failed is something to act on: the desktop is told what went wrong, in a notice that stays.
+#[test]
+fn a_failed_turn_is_said_in_a_desktop_notification_and_a_turn_that_worked_is_not() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Scratch::new();
+    let (notifier, log) = (home.root.join("notify"), home.root.join("notified"));
+    std::fs::write(
+        &notifier,
+        format!("#!/bin/sh\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done >> '{}'\necho --- >> '{}'\n", log.display(), log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&notifier, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let failing = FakeTurn { fail: Some("-Your credit <b>balance</b> is too low.".to_string()), ..Default::default() };
+    let fake = Fake::new([replies(&["Fine."]), vec![failing]].concat());
+    let mut env = home.env();
+    env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    let host = ConversationHost::new(ConversationHostOptions { notifier: Some(notifier), env, ..home.options(Some(fake.clone())) });
+    turn(&host, "hello");
+    turn(&host, "and now?");
+    let mut said = String::new();
+    for _ in 0..100 {
+        said = std::fs::read_to_string(&log).unwrap_or_default();
+        if said.ends_with("---\n") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // One notice, for the turn that failed: it stays, takes the place of the one before, and a click summons the bar.
+    assert_eq!(said.matches("---").count(), 1, "{said}");
+    let words: Vec<&str> = said.lines().collect();
+    assert_eq!(&words[..9], ["--app-name", "Ghost", "-g", "\u{f02a0}", "-u", "critical", "--sticky", "-r", "771700"]);
+    assert_eq!(words[9], "Your ghost could not answer");
+    // What went wrong, with nothing in it the notifier would read as an option or as markup.
+    assert_eq!(words[10], "\u{2060}-Your credit \u{2039}b\u{203a}balance\u{2039}/b\u{203a} is too low.");
+    assert_eq!(&words[11..13], ["--exec", "ghost-bar"]);
 }
 
 // The widget's tooltip says what the ghost is doing: the last line it is thinking or writing, about once a second.

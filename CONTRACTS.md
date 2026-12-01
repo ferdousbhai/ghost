@@ -627,7 +627,12 @@ icons. Removing it preserves owner data.
   so far. A turn that fails is found as an answer is: the widget lights,
   and the bar shows what went wrong when it is summoned. The bar never
   comes back by itself, since its surface is the whole screen and takes
-  the keyboard. It has
+  the keyboard. A failed turn is also said by the desktop's own notifier
+  where the machine has one (`omarchy-notification-send`): "Your ghost
+  could not answer" and what went wrong, in a notice that stays until it
+  is dismissed, takes the place of the one before it, and summons the bar
+  on a click. ghostd sends it, so it is said whichever client sent the
+  message; a turn that worked is said by the widget and the ring alone. It has
   [omui](https://github.com/ferdousbhai/omui)'s look. It is a client of the
   API and keeps no data; putting it away stops nothing. It finds the daemon
   with the CLI's own client (`ghostd::client`), afresh for each request; a

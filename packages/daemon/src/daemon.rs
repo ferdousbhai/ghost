@@ -222,6 +222,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         answerer,
         env: env.clone(),
         push: crate::push::Push::new(crate::push::Push::default_path(&env, home), logger.child(json!({ "part": "push" })), env.clone()),
+        notifier: crate::env::which("omarchy-notification-send", &env),
     });
     // The widget in the desktop's bar reads how the ghost stands from a file of its own.
     host.keep_saying();
