@@ -1232,6 +1232,8 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     std::fs::write(bin.join("pi"), pi).unwrap();
     std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
     daemon.env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
+    // No test asks the public catalog for release dates: the names order the list.
+    daemon.env.insert("GHOST_MODEL_DATES".to_string(), "off".to_string());
     let words = || std::fs::read_to_string(&asked).unwrap_or_default();
 
     let listed = daemon.run(&["model", "list", "opus"]);
