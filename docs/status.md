@@ -51,8 +51,8 @@ Git history.
   cloud model. A local model stays the preference; a cloud model is for a
   machine that cannot run one, chosen by its owner and never fallen back to
   silently, and what is answering is to be named in `ghost status`, the bar
-  and the page. pi is given the ghost's prompt, its own shell and file tools (`read`,
-  `edit`, `write`) and the ghost's question, and nothing else of its own (`pi_turn.rs`, `pi_extension.ts`). In order:
+  and the page. pi is given the ghost's prompt and its two tools and nothing
+  of its own (`pi_turn.rs`, `pi_extension.ts`). In order:
   1. Done: pi can answer a turn, first behind a trial switch.
   2. Done on this machine, one run each on Inkling 2 Mini: five turns took
      27, 22, 8, 8 and 4 s on ghostd's loop and 31, 26, 4, 4 and 5 s through pi,
@@ -89,8 +89,10 @@ Git history.
      ("it's currently too slow and makes my computer unusable"). A model on
      the machine is one Omarchy's engine set up; until that engine supports
      the owner's machines, or they change, every machine answers on a cloud
-     model, each by `ghost model cloud`. The model has pi's own `bash`,
-     `read`, `edit` and `write` as pi declares them, beside Ghost's `ask`.
+     model, each by `ghost model cloud`. pi's own `bash`, `read`, `edit` and `write` were tried
+     the same day and dropped for Ghost's bare `bash` and `ask`: about 1,050
+     fewer tokens a request, and no less reliable on Claude Opus 5.5
+     (`packages/daemon/dev/tool-eval`).
 
 ## Releases
 

@@ -3,8 +3,11 @@
 Ghost runs it (Ghost's prompt and extension, nothing else of pi's), on two tool
 sets:
 
-  bash    one shell tool with no description, as Ghost declared it before
-  tools   pi's bash, read, edit and write as pi declares them
+  bash    Ghost as it ships: one shell tool with no description
+  tools   that shell, and pi's read, edit and write as pi declares them
+          (the first run, on 2026-12-01, also had pi's own bash and its
+          description: 30/30 against 29/30 on Claude Opus 5.5, and about
+          1,050 more tokens a request, which is why Ghost ships `bash`)
 
 Each task starts from a fresh scratch directory, is checked by a function that
 reads the files or the answer, and reports what the model's provider counted.
@@ -19,23 +22,26 @@ import argparse, concurrent.futures, json, os, pathlib, re, shutil, subprocess, 
 HERE = pathlib.Path(__file__).resolve().parent
 SOURCE = HERE.parent.parent / "src"
 BARE = ["--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates", "--no-mcp", "--no-themes", "--offline", "--no-session"]
+BASH_SENTENCE = "everything else is done through bash"
 FILE_SENTENCE = ", and a file read or changed with read, edit and write"
 
 
 def policy():
-    """The Ghost section as it ships, and as it read before the file tools."""
+    """The Ghost section as it ships, and as it would read with the file tools."""
     source = (SOURCE / "prompt_policy.rs").read_text()
     literal = re.search(r'const GHOST_POLICY: &str = ("(?:[^"\\]|\\.)*");', source).group(1)
-    with_tools = json.loads(literal)
-    assert FILE_SENTENCE in with_tools, "the Ghost section no longer says how a file is changed"
-    return {"tools": with_tools, "bash": with_tools.replace(FILE_SENTENCE, "")}
+    shipped = json.loads(literal)
+    assert BASH_SENTENCE in shipped, "the Ghost section no longer says what bash is for"
+    return {"bash": shipped, "tools": shipped.replace(BASH_SENTENCE, BASH_SENTENCE + FILE_SENTENCE)}
 
 
 def ask_tool():
-    """Ghost's `ask`, as turn.rs declares it."""
+    """Ghost's two tools, as turn.rs declares them."""
     source = (SOURCE / "turn.rs").read_text()
     description = re.search(r'"name": "ask",\s*"description": ("(?:[^"\\]|\\.)*")', source).group(1)
-    return [{"type": "function", "function": {"name": "ask", "description": json.loads(description), "parameters": {
+    bash = {"type": "function", "function": {"name": "bash", "parameters": {
+        "type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}}
+    return [bash, {"type": "function", "function": {"name": "ask", "description": json.loads(description), "parameters": {
         "type": "object",
         "properties": {"question": {"type": "string"}, "options": {"type": "array", "items": {"type": "string"}}},
         "required": ["question", "options"]}}}]
@@ -179,7 +185,7 @@ def run_once(pi, model, variant, task, prompts, tools_file):
     (directory / "prompt").write_text("# Casper\n\nYou are Casper, the owner's ghost: brief and exact.\n\n" + prompts[variant] + "\n")
     env = dict(os.environ, GHOST_PI_PROMPT=str(directory / "prompt"), GHOST_PI_TOOLS=str(tools_file), GHOST_PI_SEEN=str(directory / "seen.json"))
     argv = [pi, "--print", "--mode", "json", "--model", model, "--extension", str(SOURCE / "pi_extension.ts"), *BARE]
-    argv += ["--extension", str(HERE / "bash_only.ts"), "--no-builtin-tools"] if variant == "bash" else ["--tools", "bash,read,edit,write,ask"]
+    argv += ["--no-builtin-tools"] if variant == "bash" else ["--tools", "bash,read,edit,write,ask"]
     started = time.time()
     ran = subprocess.run(argv, cwd=work, env=env, input=prompt, capture_output=True, text=True, timeout=600)
     result = {"task": name, "variant": variant, "seconds": round(time.time() - started, 1), "calls": [], "errors": 0,
