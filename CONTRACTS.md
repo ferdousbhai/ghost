@@ -157,7 +157,8 @@ owner's next message and at no other time. Nothing here starts a turn.
 
 An app says what arrives with a `watch` command that prints one JSON object a
 line and starts again from a time with `--since <unix ms>`; `cloudmail`,
-`wacli`, `tgcli` and `sigcli` have one. `events` in
+`wacli`, `tgcli` and `sigcli` have one, and `cloud-calendar` and
+`icloud-reminders` from their next releases. `events` in
 `~/.config/ghost/config.json` names the ones this ghost runs, a source's name
 (lowercase letters, digits and hyphens) to its command:
 `{ "mail": ["cloudmail", "watch"], "whatsapp": ["wacli", "watch"] }`. None is

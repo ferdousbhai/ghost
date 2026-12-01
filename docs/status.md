@@ -112,9 +112,11 @@ Git history.
      `events` and hands the ghost who each new item is from and its first
      line with the owner's next message, never starting a turn for it.
      Proven on scripted watchers and a scripted model only: no real
-     `cloudmail watch` or `wacli watch` has been run under it. Calendar,
-     Reminders and Omacloud have no `watch` yet, which is work in their
-     repositories.
+     `cloudmail watch` or `wacli watch` has been run under it. Cloud
+     Calendar (`cloud-calendar watch`, an event reaching a lead time) and
+     Reminders (`icloud-reminders watch`, a reminder falling due) have one
+     on their main branches, in no release yet. Omacloud has none: what
+     would count as arriving there is the owner's to say.
      The ghost has a widget in Omarchy's bar again (`packages/plugin`),
      fed by a state file ghostd writes; its icon was rendered with
      `omarchy agent look plugin`, its card never seen on screen. The question was tried on Claude Opus 5.5 through a scratch
