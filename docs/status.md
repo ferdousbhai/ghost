@@ -141,7 +141,7 @@ Git history.
 
 ## Releases
 
-The last release is 0.15.1 (2026-12-01, on the owner's go): the bar fades away while the ghost works, the widget is yellow then and red when it waits on the owner, a question can carry a preview, and an answer read in the bar is read. 0.15.0 was the same day, 0.14.4 the day before. Omarchy's package repository follows each
+The last release is 0.15.3 (2026-12-01, on the owner's go, as 0.15.1 and 0.15.2 were that day). Since 0.15.0: the bar fades away while the ghost works and never comes back by itself; the widget breathes yellow then, with a tooltip of what the ghost is doing, and is red when it waits on the owner; a ring of light round the screen's edges says the ghost is ready; a question can carry a preview; an answer read in the bar is read; a failed turn is said in a desktop notification in the provider's own words, and pi's retries are said as they happen. The page was published again with 0.15.3. On the owner's desktop the fade, the colours and the tooltip's place were seen by the owner; the ring, the notification and the retry notice have not yet been seen there. A running shell has to be restarted (`omarchy restart shell`) to load an updated widget. 0.15.0 was the same day, 0.14.4 the day before. Omarchy's package repository follows each
 release by itself: a bot opens the version's pull request there within six
 hours and merges it once the package builds and loads on every ring. Its
 recipe is this repository's (omacom/omarchy-pkgs #3712, merged 2026-11-28).
