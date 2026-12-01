@@ -1,0 +1,194 @@
+// What drops from the bar on a right click on Ghost: who it is and what
+// answers, then only what there is to say: its question with the answers to
+// pick from, what it is doing with Stop, and whether a phone can reach it.
+// Everything it shows it is handed by the widget (Widget.qml), which also
+// runs what its buttons ask for.
+//
+// The question is the model's words and the ghost's name its owner's. Every
+// text here is Plain, which never reads its words as markup.
+pragma ComponentBehavior: Bound
+import QtQuick
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+Column {
+  id: card
+
+  // The widget: how the ghost stands, and summon, answer, stop, copyLink.
+  required property var widget
+  required property var words
+
+  readonly property color ink: Commons.Color.popups.text
+  readonly property real faint: 0.6
+
+  spacing: Style.space(12)
+
+  component Plain: Text {
+    textFormat: Text.PlainText
+    color: card.ink
+    font.family: Style.font.family
+    font.pixelSize: Style.font.body
+    elide: Text.ElideRight
+    maximumLineCount: 1
+  }
+
+  PanelHero {
+    width: parent.width
+    title: card.widget.state_ === "away" ? "Ghost" : card.widget.name
+    meta: card.widget.state_ === "away" ? card.words.t("card.away") : card.widget.answers
+    foreground: card.ink
+    iconOpacity: card.widget.state_ === "away" ? 0.5 : 1
+    iconComponent: Component {
+      Plain {
+        text: card.widget.state_ === "away" ? "󰧵" : card.widget.state_ === "working" ? "󱙝" : "󰊠"
+        font.pixelSize: Style.font.display
+        // The bar's own sign that something wants a look.
+        color: card.widget.state_ === "asking" ? Commons.Color.urgent : card.ink
+      }
+    }
+  }
+
+  // Its question, and the answers it offers: a click gives one.
+  Column {
+    visible: card.widget.questionText !== ""
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSeparator { foreground: card.ink }
+    Item { width: 1; height: Style.space(2) }
+    PanelSectionHeader {
+      width: parent.width
+      text: card.words.t("card.question")
+      foreground: card.ink
+    }
+    Plain {
+      width: parent.width
+      text: card.widget.questionText
+      wrapMode: Text.WordWrap
+      maximumLineCount: 8
+    }
+    Repeater {
+      model: card.widget.options
+
+      delegate: Rectangle {
+        id: option
+        required property var modelData
+        required property int index
+
+        width: card.width
+        height: label.implicitHeight + (meaning.visible ? meaning.implicitHeight : 0) + Style.space(10)
+        radius: Style.cornerRadius
+        color: optionMouse.containsMouse ? Style.hoverFill : "transparent"
+        border.width: 1
+        border.color: Qt.alpha(card.ink, 0.18)
+
+        Column {
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.leftMargin: Style.spacing.controlPaddingX
+          anchors.rightMargin: Style.spacing.controlPaddingX
+          anchors.verticalCenter: parent.verticalCenter
+
+          Plain {
+            id: label
+            width: parent.width
+            text: option.modelData.label
+            // The ghost lists the answer it recommends first.
+            font.bold: option.index === 0
+          }
+          Plain {
+            id: meaning
+            visible: option.modelData.description !== ""
+            width: parent.width
+            text: option.modelData.description
+            font.pixelSize: Style.font.bodySmall
+            opacity: card.faint
+          }
+        }
+        MouseArea {
+          id: optionMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: card.widget.answer(option.modelData.label)
+        }
+      }
+    }
+    Button {
+      text: card.words.t("card.type")
+      bordered: true
+      foreground: card.ink
+      onClicked: card.widget.summon()
+    }
+  }
+
+  // The turn that is running: the command it is on, and Stop.
+  Column {
+    visible: card.widget.running
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSeparator { foreground: card.ink }
+    Item { width: 1; height: Style.space(2) }
+    PanelSectionHeader {
+      width: parent.width
+      text: card.words.t("card.working")
+      foreground: card.ink
+    }
+    Plain {
+      width: parent.width
+      text: card.widget.doing !== "" ? card.widget.doing : card.words.t("doing.thinking")
+      font.family: card.widget.doing !== "" ? Style.font.monoFamily || Style.font.family : Style.font.family
+      opacity: card.widget.doing !== "" ? 1 : card.faint
+    }
+    Button {
+      text: card.words.t("card.stop")
+      bordered: true
+      foreground: card.ink
+      onClicked: card.widget.stop()
+    }
+  }
+
+  // Whether a phone can reach it.
+  Column {
+    visible: card.widget.state_ !== "away"
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSeparator { foreground: card.ink }
+    Item { width: 1; height: Style.space(2) }
+    PanelSectionHeader {
+      width: parent.width
+      text: card.words.t("card.reach")
+      foreground: card.ink
+    }
+    Plain {
+      width: parent.width
+      text: !card.widget.reach ? card.words.t("reach.checking")
+        : card.widget.reach.on ? card.words.t("reach.on").arg(card.widget.reach.host)
+        : card.words.t("reach.off")
+      opacity: card.widget.reach && card.widget.reach.on ? 1 : card.faint
+      wrapMode: Text.WordWrap
+      maximumLineCount: 2
+    }
+    Flow {
+      width: parent.width
+      spacing: Style.space(6)
+
+      Button {
+        text: card.words.t("card.ask")
+        bordered: true
+        foreground: card.ink
+        onClicked: card.widget.summon()
+      }
+      Button {
+        visible: !!card.widget.reach && card.widget.reach.on && card.widget.reach.link !== ""
+        text: card.words.t("card.copy")
+        bordered: true
+        foreground: card.ink
+        onClicked: card.widget.copyLink()
+      }
+    }
+  }
+}

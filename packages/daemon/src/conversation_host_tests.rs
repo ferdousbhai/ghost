@@ -1213,6 +1213,47 @@ fn a_document_the_ghost_changes_is_shown_in_the_reply_with_its_lines_and_a_link(
     assert!(history.contains("Moved to ten.") && !history.contains("```diff"), "{history}");
 }
 
+// The widget in the desktop's bar reads this file: how the ghost stands, and nothing that was said but a question.
+#[test]
+fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
+    let home = Scratch::new();
+    let runtime = home.root.join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let gate = Gate::default();
+    let working = FakeTurn {
+        gate: Some(gate.clone()),
+        ask: Some(("Which pier?".to_string(), vec!["North".to_string(), "South".to_string()])),
+        events: vec![PassEvent::ToolStart { id: "c1".into(), name: "bash".into(), args: json!({ "command": "cat trip.md\nrm it" }) }],
+        ..FakeTurn::default()
+    };
+    let fake = Fake::new(vec![working]);
+    let mut env = home.env();
+    env.insert("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string());
+    let host = ConversationHost::new(ConversationHostOptions { env, ..home.options(Some(fake.clone())) });
+    let file = runtime.join("ghost").join("state.json");
+    let said = || stored(&file).unwrap_or(Value::Null);
+    let (_, running) = start(&host, "book the boat");
+    fake.wait_for_calls(1);
+    // While the turn runs.
+    assert_carries(&said(), json!({ "name": "Casper", "running": true, "doing": null, "question": null }));
+    assert_eq!(said()["model"], json!({ "where": "local", "name": null }));
+    gate.release();
+    running.join().unwrap();
+    // The turn over, it is doing nothing; the question waits.
+    let after = said();
+    assert_carries(&after, json!({ "running": false, "doing": null, "unread": true }));
+    assert_carries(&after["question"], json!({ "text": "Which pier?", "options": [{ "label": "North" }, { "label": "South" }] }));
+    assert!(clock::now_ms() / 1000 - after["at"].as_i64().unwrap() < 60, "{after}");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(file.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    // A ghost that is stopping says nothing more: the file goes with it.
+    host.shut_down();
+    assert!(!file.exists());
+}
+
 #[test]
 fn repeated_identical_owner_requests_have_distinct_hook_identities() {
     let home = Scratch::new();

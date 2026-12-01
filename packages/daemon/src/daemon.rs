@@ -224,6 +224,8 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         env: env.clone(),
         push: crate::push::Push::new(crate::push::Push::default_path(&env, home), logger.child(json!({ "part": "push" })), env.clone()),
     });
+    // The widget in the desktop's bar reads how the ghost stands from a file of its own.
+    host.keep_saying();
     let summary = json!({
         "url": format!("http://127.0.0.1:{}", config.port),
         "home": config.home.to_string_lossy(),

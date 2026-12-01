@@ -22,7 +22,7 @@ use crate::text;
 use crate::turn::{Answerer, Answering, HandoffRequest, NO_MODEL, PassEvent, PassInput, conversation_messages};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,8 @@ struct State {
     next_handoff: u64,
     /// The ghost asked for a handoff in the turn now running (its `handoff` tool): written when the turn ends.
     asked_handoff: Option<HandoffRequest>,
+    /// What the running turn is doing now, for the desktop's widget: the command it runs, or that it is asking.
+    doing: Option<String>,
 }
 
 struct Inner {
@@ -248,11 +250,73 @@ impl ConversationHost {
     }
 
     fn announce(&self) {
+        self.publish();
         let event = json!({ "type": "conversation-updated", "updatedAt": clock::now_iso() });
         let listeners: Vec<_> = self.inner.state.lock().unwrap().listeners.iter().map(|listener| listener.listen.clone()).collect();
         for listen in listeners {
             listen(&event);
         }
+    }
+
+    /// Where the ghost says how it stands, for the widget in the desktop's bar (CONTRACTS.md "The widget"):
+    /// `ghost/state.json` in the session's runtime directory. None where the daemon was given no such directory.
+    fn state_path(&self) -> Option<PathBuf> {
+        let runtime = self.inner.env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
+        Some(Path::new(runtime).join("ghost").join("state.json"))
+    }
+
+    /// Say how the ghost stands now: written whenever that changes, and again every half minute (`keep_saying`),
+    /// so a file gone old tells of a daemon that is gone. Nothing of what was said is in it but an open question.
+    fn publish(&self) {
+        let Some(path) = self.state_path() else { return };
+        if self.inner.state.lock().unwrap().shutting_down {
+            return;
+        }
+        let conversation = self.conversation().unwrap_or(Value::Null);
+        let model = match self.answering() {
+            Some(answering) => json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name }),
+            None => json!(false),
+        };
+        let doing = self.inner.state.lock().unwrap().doing.clone();
+        let said = json!({
+            "at": clock::now_ms() / 1000,
+            "name": self.inner.ghost.name(),
+            "model": model,
+            "running": conversation["running"] == true,
+            "doing": doing,
+            "question": conversation["question"],
+            "unread": conversation["unread"] == true,
+        });
+        use std::os::unix::fs::DirBuilderExt;
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+        }
+        let _ = crate::private_file::write_json_atomic(&path, &said);
+    }
+
+    /// What the running turn is doing, said at once.
+    fn doing(&self, what: Option<String>) {
+        self.inner.state.lock().unwrap().doing = what;
+        self.publish();
+    }
+
+    /// Say how the ghost stands every half minute until the host shuts down, on a thread of its own.
+    pub fn keep_saying(&self) {
+        if self.state_path().is_none() {
+            return;
+        }
+        let host = self.clone();
+        std::thread::spawn(move || {
+            loop {
+                host.publish();
+                for _ in 0..60 {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if host.inner.state.lock().unwrap().shutting_down {
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     // ── Persona ───────────────────────────────────────────────────────
@@ -697,6 +761,11 @@ impl ConversationHost {
                 close_block(&mut open, &mut content, emit);
                 thinking = None;
                 tools.insert(tool.clone(), (name.clone(), content.len()));
+                // The widget in the desktop's bar says what the ghost is doing: the command's first line, or that it asks.
+                self.doing(Some(match args["command"].as_str().and_then(|command| command.trim().lines().next()) {
+                    Some(command) => format!("$ {}", text::prefix(command, 200)),
+                    None => name.clone(),
+                }));
                 content.push(AssistantPart::ToolCall { id: tool.clone(), name: name.clone(), arguments: args.clone(), failed: false, output: None });
                 emit(json!({ "type": "tool_execution_start", "id": tool, "toolName": name, "arguments": args, "cwd": cwd }));
             }
@@ -707,6 +776,7 @@ impl ConversationHost {
             }
             PassEvent::ToolEnd { id: tool, is_error, output } => {
                 let Some((name, part)) = tools.get(&tool).cloned() else { return };
+                self.doing(None);
                 let mut event = json!({ "type": "tool_execution_end", "id": tool, "toolName": name, "isError": is_error });
                 if let Some(summary) = tail(&output) {
                     event["summary"] = json!(summary);
@@ -1057,6 +1127,10 @@ impl ConversationHost {
             let writing = state.handoff.take().map(|(_, abort)| abort);
             (state.admission.iter().cloned().chain(writing).collect::<Vec<_>>(), closers)
         };
+        // The ghost says nothing more of how it stands: its file goes with it.
+        if let Some(path) = self.state_path() {
+            let _ = std::fs::remove_file(path);
+        }
         for abort in aborts {
             abort.abort();
         }
@@ -1076,7 +1150,11 @@ impl TurnAdmission {
         // A turn that failed outside its passes (its log could not be written) is still a turn that ended.
         let terminal = outcome.unwrap_or_else(|error| error_event(if abort.is_aborted() { "aborted" } else { "error" }, &error.message));
         emit(terminal.clone());
-        host.inner.state.lock().unwrap().admission = None;
+        {
+            let mut state = host.inner.state.lock().unwrap();
+            state.admission = None;
+            state.doing = None;
+        }
         host.announce();
         host.start_handoff_if_due();
         // An alert observes a settled turn; a slow push service never holds the conversation busy.

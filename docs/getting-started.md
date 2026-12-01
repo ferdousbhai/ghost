@@ -121,6 +121,11 @@ ordinary files, yours to read, correct or delete; `ghost status` says where
 they are and how many. `ghost new --yes` starts the conversation over and
 leaves them.
 
+The ghost's icon in Omarchy's bar shows whether it is at rest, working, or
+waiting on you. A click on it summons the prompt; a right click shows what
+answers, its open question, a running turn's command with Stop, and whether
+your phone can reach it.
+
 While `instructions.md` is still the seed, the ghost knows it has not met you: it
 helps with what you asked first, learns about you in the gaps, and offers a
 draft of its instructions for your approval before writing them. Nothing is blocked

@@ -13,8 +13,17 @@ echo "Starting Ghost for this login..."
 systemctl --user daemon-reload
 systemctl --user enable --now ghostd.service
 
+# Its widget in Omarchy's bar: linked from the package, so an update of the
+# package updates it, and put on the bar unless it is there already.
+plugin=/usr/share/ghost/omarchy-plugin
+if [[ -f $plugin/manifest.json ]]; then
+  mkdir -p "$HOME/.config/omarchy/plugins"
+  ln -sfn "$plugin" "$HOME/.config/omarchy/plugins/ferdousbhai.ghost"
+  omarchy bar put ferdousbhai.ghost --section right >/dev/null 2>&1 || true
+fi
+
 echo ""
-echo "Ghost is installed. Ghost in your app launcher, or a key bound to ghost-bar, summons it at the bottom of the screen."
+echo "Ghost is installed. The ghost in your bar, Ghost in your app launcher, or a key bound to ghost-bar, summons it at the bottom of the screen."
 echo ""
 echo "Or talk to your ghost from a terminal:  ghost say \"hello\"   (what answers: ghost model)"
 echo "Is your ghost on another of your machines? Summon the bar, or run:  ghost use"

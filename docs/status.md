@@ -102,7 +102,10 @@ Git history.
      quarters. `character.md` is `instructions.md`, with a new seed. A
      Markdown document a command changes is shown in the reply with its
      lines added and removed, its name a link that opens it; seen in the
-     bar's scripted run only, the click and Enter never on a real desktop. The question was tried on Claude Opus 5.5 through a scratch
+     bar's scripted run only, the click and Enter never on a real desktop.
+     The ghost has a widget in Omarchy's bar again (`packages/plugin`),
+     fed by a state file ghostd writes; its icon was rendered with
+     `omarchy agent look plugin`, its card never seen on screen. The question was tried on Claude Opus 5.5 through a scratch
      daemon. The trim to the newest part is still there behind the handoff.
 
 ## Releases

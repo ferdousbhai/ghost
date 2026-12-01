@@ -37,6 +37,12 @@ for size in 48 128 256; do
     "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/ghost.png"
 done
 
+# The widget for Omarchy's bar: plain files the shell reads once the owner's
+# plugins folder links here (omarchy-install-ai-ghost).
+for file in manifest.json Widget.qml Card.qml i18n/en.json; do
+  install -Dm644 "$source_root/packages/plugin/$file" "$pkgdir/usr/share/ghost/omarchy-plugin/$file"
+done
+
 install -Dm644 "$source_root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 install -Dm644 "$source_root/THIRD_PARTY_NOTICES.md" \
   "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"

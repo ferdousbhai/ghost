@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "ferdousbhai.ghost",
+  "name": "Ghost",
+  "version": "1.0.0",
+  "author": "Ferdous Bhai",
+  "license": "MIT",
+  "description": "Your ghost in the bar: at rest, working, or lit when it has a question for you. A click summons it to ask something; a right click drops a card with what answers, what it is doing, its question with the answers to pick from, and whether your phone can reach it. It shows no word of the conversation but an open question. Needs the ghost package.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {"barWidget": "Widget.qml"},
+  "barWidget": {
+    "displayName": "Ghost",
+    "description": "Shows whether your ghost is working or waiting on you, summons it on a click, and says how it stands in a card.",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

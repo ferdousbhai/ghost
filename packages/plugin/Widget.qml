@@ -1,0 +1,221 @@
+// Ghost in the bar: at rest, working, or lit when it has a question for
+// you. ghostd says how it stands in one small file in the session's runtime
+// directory, whenever that changes and every half minute, and this watches
+// the file: nothing here asks the daemon, and nothing here polls. A file
+// gone old means the daemon is gone.
+//
+// A click summons the bar's prompt (ghost-bar), since asking is the one
+// thing done with a ghost. A right click drops a card (Card.qml): what
+// answers, what it is doing with Stop, its question with the answers to
+// pick from, and whether a phone can reach it. It shows no word of the
+// conversation but an open question, and it has no settings: which model
+// answers is chosen in a terminal, where what that costs is said.
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+BarWidget {
+  id: root
+  moduleName: "ferdousbhai.ghost"
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  // ghostd says the same again every 30 seconds; a file this old, in
+  // seconds, was left by one that was killed.
+  readonly property int oldAfter: 120
+  // Where the file is; a preview of the widget points it elsewhere.
+  property string folder: Quickshell.env("XDG_RUNTIME_DIR") + "/ghost"
+  // The file is only a file, and a question is the model's words: neither
+  // is trusted to be short.
+  readonly property int nameLength: 64
+  readonly property int lineLength: 200
+  readonly property int questionLength: 600
+  readonly property int optionsShown: 8
+
+  // What ghostd last said: { at, name, model: false | { where, name },
+  // running, doing, question: null | { text, options: [{ label,
+  // description? }] }, unread }.
+  property var said: ({})
+  property bool fresh: false
+
+  function clipped(value, length) {
+    return typeof value === "string" ? value.slice(0, length) : ""
+  }
+  readonly property string name: fresh && clipped(said.name, nameLength) !== "" ? clipped(said.name, nameLength) : "Ghost"
+  readonly property bool running: fresh && said.running === true
+  readonly property string doing: fresh ? clipped(said.doing, lineLength) : ""
+  readonly property bool unread: fresh && said.unread === true
+  readonly property var question: fresh && said.question && typeof said.question === "object" ? said.question : null
+  readonly property string questionText: question ? clipped(question.text, questionLength) : ""
+  // The answers offered: { label, description }.
+  readonly property var options: {
+    var out = []
+    var offered = question && Array.isArray(question.options) ? question.options : []
+    for (let i = 0; i < offered.length && out.length < optionsShown; i++) {
+      const label = offered[i] ? clipped(offered[i].label, lineLength) : ""
+      if (label !== "") out.push({ label: label, description: clipped(offered[i].description, lineLength) })
+    }
+    return out
+  }
+  // away: no daemon. asking: it waits on you. working: a turn runs.
+  // unread: it answered and you have not looked. idle: at rest.
+  readonly property string state_: !fresh ? "away" : questionText !== "" ? "asking" : running ? "working" : unread ? "unread" : "idle"
+
+  function read(text) {
+    try { root.said = JSON.parse(text) } catch (e) { root.said = {} }
+    if (!root.said || typeof root.said !== "object") root.said = {}
+    var left = Number(root.said.at) > 0 ? Number(root.said.at) + root.oldAfter - Date.now() / 1000 : 0
+    root.fresh = left > 0
+    // Nothing tells of a daemon that was killed, so the file's own age has
+    // to: one timer, set for the moment it goes old, which a living
+    // daemon's next word sets again long before it runs out.
+    if (root.fresh) {
+      old.interval = Math.ceil(left * 1000)
+      old.restart()
+    } else {
+      old.stop()
+    }
+  }
+  FileView {
+    id: view
+    path: root.folder + "/state.json"
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.read(view.text())
+    onLoadFailed: root.read("")
+    onFileChanged: reload()
+  }
+  // Runs out only when no word came in time. It reads the file once more
+  // before believing that, should the watch itself have been lost.
+  Timer {
+    id: old
+    onTriggered: view.reload()
+  }
+  // A watch tells of the file arriving only in a folder that is there as
+  // the watch is set, and ghostd may start after the bar: so the folder is
+  // made here first, once, and the file read again.
+  Process {
+    running: true
+    command: ["mkdir", "-p", "-m", "700", root.folder]
+    onExited: view.reload()
+  }
+
+  // The widget's words, in the language picked in Omarchy and followed as
+  // it changes (i18n/en.json and its translations).
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  // The bar's tooltip may read its text as markup, and the ghost's name is
+  // its owner's to write: angle brackets are shown as look-alikes.
+  function plain(text) {
+    return String(text).replace(/</g, "‹").replace(/>/g, "›")
+  }
+  readonly property string standing: state_ === "away" ? strings.t("state.away") : strings.t("state." + state_).arg(plain(name))
+  // What answers, in a line.
+  readonly property string answers: {
+    if (!fresh) return ""
+    var model = said.model
+    if (!model || typeof model !== "object") return strings.t("model.none")
+    var named = clipped(model.name, nameLength) !== "" ? clipped(model.name, nameLength) : strings.t("model.unnamed")
+    return strings.t(model.where === "cloud" ? "model.cloud" : "model.local").arg(named)
+  }
+
+  // The card, open or not; the shell closes it by close() on a click
+  // anywhere else.
+  property bool popupOpen: false
+  function close() { popupOpen = false }
+  // Whether a phone can reach the ghost is asked of it when the card opens,
+  // never on a timer: it means asking Tailscale.
+  property var reach: null
+  onPopupOpenChanged: if (popupOpen) { reach = null; reaching.running = true }
+  Process {
+    id: reaching
+    command: ["ghost", "status", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          var status = JSON.parse(String(text))
+          var remote = status && typeof status.remote === "object" && status.remote ? status.remote : {}
+          var app = remote.app && typeof remote.app === "object" ? remote.app : {}
+          root.reach = {
+            on: remote.state === "on",
+            host: root.clipped(remote.hostname, 253),
+            link: /^https:\/\//.test(String(app.url || "")) ? root.clipped(app.url, 400) : ""
+          }
+        } catch (e) {
+          root.reach = { on: false, host: "", link: "" }
+        }
+      }
+    }
+  }
+
+  // What the card's buttons run. Nothing the model or a file wrote is ever
+  // part of a shell's line: each is its own argument, handed over whole.
+  function summon() {
+    popupOpen = false
+    if (root.bar) root.bar.run("ghost-bar")
+  }
+  Process { id: saying }
+  function answer(label) {
+    popupOpen = false
+    saying.command = ["ghost", "say", "-q", String(label)]
+    saying.running = true
+  }
+  Process { id: stopping; command: ["ghost", "stop", "-q"] }
+  function stop() { stopping.running = true }
+  Process { id: copying }
+  function copyLink() {
+    if (!reach || reach.link === "") return
+    copying.command = ["wl-copy", reach.link]
+    copying.running = true
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    // The ghost; in outline while it works; struck through when there is none.
+    text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
+    // The bar's own active colour, as the Agents widget turns: it waits on you.
+    active: root.state_ === "asking" || root.state_ === "unread"
+    dimmed: root.state_ === "away"
+    tooltipText: strings.t("tooltip.hint").arg(root.standing)
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
+      else if (mouseButton === Qt.LeftButton) root.summon()
+    }
+  }
+
+  // The card's content, for whoever looks at it without the popup around it.
+  property alias panel: card
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentHeight: popup.fittedContentHeight(card.implicitHeight)
+
+    // On a screen too short for everything, the card scrolls.
+    Flickable {
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: card.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
+      interactive: contentHeight > height
+
+      Card {
+        id: card
+        width: parent.width
+        widget: root
+        words: strings
+      }
+    }
+  }
+}

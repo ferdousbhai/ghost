@@ -43,8 +43,9 @@ leaving the owner's own machines the only remote clients. The page's code is
 
 The rest belongs to the machine. Omarchy owns package updates, the theme the
 bar follows, and dictation; git, journald, systemd, and Trash provide code
-history, diagnostics, restart, and recovery. Ghost duplicates none of them,
-and has no shell plugin, widget in Omarchy's bar, or tray helper.
+history, diagnostics, restart, and recovery. Ghost duplicates none of them.
+Its one piece in Omarchy's shell is a widget in the bar
+([The widget](#the-widget)).
 
 Durable state has three scopes:
 
@@ -147,6 +148,32 @@ lines, or with structure, to be a Markdown document in the owner's Notes
 folder, with a Mermaid diagram where a picture is clearer. A seeded or blank
 file marks onboarding; the ghost shows the owner a draft and waits for
 confirmation before replacing it.
+
+### The widget
+
+The ghost has an icon in Omarchy's bar (`packages/plugin`, id
+`ferdousbhai.ghost`): the ghost at rest, in outline while a turn runs, in the
+bar's active colour when it has a question or an answer not yet looked at, and
+struck through when no daemon runs. A click summons the bar's prompt
+(`ghost-bar`). A right click drops a card: the ghost's name and what answers
+it; an open question with its answers to pick from; the command a running
+turn is on, with Stop; and whether a phone can reach it, with its link to
+copy. The card shows no word of the conversation but an open question, and it
+has no settings: which model answers is chosen in a terminal, where what that
+costs is said.
+
+The widget asks the daemon nothing and polls nothing. ghostd says how the
+ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
+file 0600, replaced whole), whenever that changes and every half minute, and
+removes it as it stops; the widget watches the file, and one older than two
+minutes means the daemon is gone. It holds
+`{ at, name, model, running, doing, question, unread }`: `at` in seconds,
+`model` as in `GET /api/ghost`, `doing` the first line of the command a turn
+is on, `question` as in `GET /api/conversation`. A daemon given no runtime
+directory writes none. What the card's buttons do, they do through the
+`ghost` command line (`say`, `stop`, and `status --json` for reach, asked
+only when the card opens), each word of the model's or a file's its own
+argument and never part of a shell's line.
 
 ### Document changes
 
@@ -552,6 +579,9 @@ model and no ghost set it offers the ghosts on the owner's other machines. One
   which the package build's `check()` skips, and no release build has the
   `qa` feature. How it behaves on screen, key by key, is in
   [its README](packages/bar/README.md).
+- `packages/plugin` is the widget in Omarchy's bar ([The widget](#the-widget)):
+  QML the shell runs, installed under `/usr/share/ghost/omarchy-plugin` and
+  linked into the owner's plugins folder by the Install menu's step.
 - [`packages/web`](packages/web/README.md) is the summonghost.com page, the
   client on a phone: static files with no build step, a client of the API that
   keeps only its machine list, in the browser. It is in no package; the
