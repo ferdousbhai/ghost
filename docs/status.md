@@ -124,8 +124,12 @@ Git history.
      line with the owner's next message, never starting a turn for it.
      Proven on scripted watchers and a scripted model, and on four real
      lines of `cloudmail watch` fed to a scratch ghost (which found that
-     Cloudmail names a sender's address `email`); no real watcher has run
-     under ghostd for any length of time, and no messenger's at all. Cloud
+     Cloudmail names a sender's address `email`); then (2026-12-01, on the
+     owner's go) the real `cloudmail watch` ran under a scratch ghostd on
+     Claude Opus 5.5: four items were taken in and handed over with the
+     next message, and the model counted them and their senders right.
+     No watcher has run under ghostd for longer than a minute, and no
+     messenger's at all. Cloud
      Calendar (`cloud-calendar watch`, an event reaching a lead time) and
      Reminders (`icloud-reminders watch`, a reminder falling due) have one
      on their main branches, in no release yet. Omacloud has none and needs none (owner, 2026-12-01).
