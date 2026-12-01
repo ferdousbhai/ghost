@@ -213,7 +213,9 @@ a question or an answer not yet looked at; and struck through when no daemon
 runs. A click summons the bar's prompt
 (`ghost-bar`). A right click drops a card: what answers it; an open question with its answers to pick from; the command a running
 turn is on, with Stop; and whether a phone can reach it, with its link to
-copy. The card shows no word of the conversation but an open question, and it
+copy. While a turn runs, the icon's tooltip says what the ghost is doing: the
+command it runs, or the line it is thinking or writing, with no angle
+bracket of it, since the bar's tooltip may read markup. The card shows no word of the conversation but an open question, and it
 has no settings: which model answers is chosen in a terminal, where what that
 costs is said.
 
@@ -230,8 +232,9 @@ file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
 `{ at, model, running, doing, question, unread, inbox }`: `at` in seconds,
-`model` as in `GET /api/ghost`, `doing` the first line of the command a turn
-is on, `question` as in `GET /api/conversation`, `inbox` how many things
+`model` as in `GET /api/ghost`, `doing` what a turn is on (`$` and the first line of the
+command it runs, or `Thinking: ` or `Writing: ` and the last line of that
+so far, 200 characters at most, told about once a second), `question` as in `GET /api/conversation`, `inbox` how many things
 wait in the [inbox](#inbox). A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the
 `ghost` command line (`say`, `stop`, and `status --json` for reach, asked
@@ -621,7 +624,10 @@ icons. Removing it preserves owner data.
   answered or asks. Summoned then, by a click on the widget or the key, the
   bar shows what the ghost said, a question with its answers as an answer is
   shown, and marks the conversation read. Summoned sooner it shows the turn
-  so far, and a turn that fails brings the bar back to say so. It has
+  so far. A turn that fails is found as an answer is: the widget lights,
+  and the bar shows what went wrong when it is summoned. The bar never
+  comes back by itself, since its surface is the whole screen and takes
+  the keyboard. It has
   [omui](https://github.com/ferdousbhai/omui)'s look. It is a client of the
   API and keeps no data; putting it away stops nothing. It finds the daemon
   with the CLI's own client (`ghostd::client`), afresh for each request; a

@@ -430,15 +430,6 @@ impl Bar {
         });
     }
 
-    /// On the screen again as it was, a fade under way or done: there is something the owner has to see.
-    fn back(&self) {
-        self.shown.set(self.shown.get() + 1);
-        if let Some(root) = self.window.child() {
-            root.set_opacity(1.0);
-        }
-        self.window.set_visible(true);
-    }
-
     fn clear(&self) {
         self.at.set(None);
         self.text.borrow_mut().clear();
@@ -727,10 +718,6 @@ impl Bar {
                         }
                         taken = true;
                         closed |= matches!(event["type"].as_str(), Some("done" | "error"));
-                        // A turn that failed is said where the owner sent it from, not left for them to find.
-                        if event["type"] == "error" {
-                            this.back();
-                        }
                         this.on_event(&event);
                     }
                     Ok(Err(error)) => {

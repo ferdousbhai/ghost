@@ -131,6 +131,9 @@ struct OwnerCommand {
 }
 
 /// One pass: what it said and did, and how it ended.
+/// The least time between two tellings of what the ghost is thinking or writing.
+const DOING_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
+
 /// What a turn fails with when the conversation no longer fits and could not be handed off.
 const NO_NOTE: &str = "The conversation no longer fits the model's context, and no handoff note could be written. Try again, or start over.";
 
@@ -325,6 +328,17 @@ impl ConversationHost {
     fn doing(&self, what: Option<String>) {
         self.inner.state.lock().unwrap().doing = what;
         self.publish();
+    }
+
+    /// What the ghost is thinking or writing, for the widget: the last line of it so far, said at most about once
+    /// a second, since the words arrive many times that often and each telling writes the state file.
+    fn doing_words(&self, what: &str, so_far: &str, told: &mut Option<std::time::Instant>) {
+        if told.is_some_and(|at| at.elapsed() < DOING_EVERY) {
+            return;
+        }
+        let Some(line) = so_far.lines().rev().map(str::trim).find(|line| !line.is_empty()) else { return };
+        *told = Some(std::time::Instant::now());
+        self.doing(Some(format!("{what}: {}", text::suffix(line, 200))));
     }
 
     /// Say how the ghost stands every half minute until the host shuts down, on a thread of its own.
@@ -782,6 +796,8 @@ impl ConversationHost {
         let mut thought_block: Option<String> = None;
         // The reasoning part being written, while nothing has followed it.
         let mut thinking: Option<usize> = None;
+        // When the widget was last told what the ghost is thinking or writing: words arrive faster than they are worth saying.
+        let mut told: Option<std::time::Instant> = None;
         fn close_block(open: &mut Option<Open>, content: &mut [AssistantPart], emit: &Emit) {
             if let Some(block) = open.take() {
                 emit(json!({ "type": "text_end", "contentIndex": block.index, "content": block.text }));
@@ -807,6 +823,9 @@ impl ConversationHost {
                         }
                     }
                 }
+                if let Some(AssistantPart::Thinking { text }) = thinking.and_then(|part| content.get(part)) {
+                    self.doing_words("Thinking", text, &mut told);
+                }
                 emit(json!({ "type": "thinking", "delta": delta }));
                 thought_block = Some(block);
             }
@@ -825,6 +844,7 @@ impl ConversationHost {
                 }
                 let current = open.as_mut().expect("just opened");
                 current.text.push_str(&delta);
+                self.doing_words("Writing", &current.text, &mut told);
                 emit(json!({ "type": "text_delta", "contentIndex": current.index, "delta": delta }));
             }
             PassEvent::ToolStart { id: tool, name, args } => {

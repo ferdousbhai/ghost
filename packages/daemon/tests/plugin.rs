@@ -55,4 +55,9 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     let widget = read("Widget.qml");
     assert!(widget.contains(r#"saying.command = ["ghost", "say", "-q", String(label)]"#));
     assert!(!widget.contains("sh\", \"-c"));
+    // What the ghost is doing reaches the bar's own tooltip, which the widget cannot make plain: no angle bracket
+    // of it does, so nothing in it is a tag.
+    assert!(widget.contains(r#"return String(text).replace(/</g, "\u2039").replace(/>/g, "\u203a")"#));
+    assert!(widget.contains("root.unmarked(root.doing)"));
+    assert_eq!(widget.matches("tooltipText:").count(), 1);
 }

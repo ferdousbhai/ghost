@@ -44,6 +44,11 @@ BarWidget {
   function clipped(value, length) {
     return typeof value === "string" ? value.slice(0, length) : ""
   }
+  // Words a model or a command wrote, for the bar's tooltip, which may read its text as markup: with no
+  // angle bracket there is no tag to read.
+  function unmarked(text) {
+    return String(text).replace(/</g, "\u2039").replace(/>/g, "\u203a")
+  }
   readonly property bool running: fresh && said.running === true
   readonly property string doing: fresh ? clipped(said.doing, lineLength) : ""
   readonly property bool unread: fresh && said.unread === true
@@ -196,7 +201,8 @@ BarWidget {
       ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
       : (root.bar ? root.bar.urgent : Commons.Color.urgent)
     dimmed: root.state_ === "away"
-    tooltipText: strings.t("tooltip.hint").arg(root.standing)
+    // While it works, what it is doing: the command it runs, or the line it is thinking or writing.
+    tooltipText: root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing) : strings.t("tooltip.hint").arg(root.standing)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
       else if (mouseButton === Qt.LeftButton) root.summon()

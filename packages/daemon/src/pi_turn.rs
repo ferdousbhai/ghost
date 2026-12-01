@@ -146,7 +146,12 @@ fn failure(message: &str) -> String {
     if lower.contains("context") && ["exceed", "too long", "too large", "n_ctx", "overflow"].iter().any(|sign| lower.contains(sign)) {
         format!("{} ({message}).", crate::turn::NO_FIT)
     } else {
-        message.to_string()
+        // A provider's refusal comes as its status and a JSON body: what it says is in the body's `message`.
+        let said = message.find('{').and_then(|at| serde_json::from_str::<Value>(&message[at..]).ok()).and_then(|body| {
+            let text = body["error"]["message"].as_str().or_else(|| body["message"].as_str())?.trim().to_string();
+            (!text.is_empty()).then_some(text)
+        });
+        said.unwrap_or_else(|| message.to_string())
     }
 }
 

@@ -340,6 +340,11 @@ fn counts_a_request_the_model_refused_for_its_length() {
     let refusal = r#"400: {"code":400,"message":"request (9404 tokens) exceeds the available context size (6144 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":9404,"n_ctx":6144}"#;
     assert_eq!(asked_tokens(refusal), Some(9404));
     assert!(failure(refusal).starts_with(crate::turn::NO_FIT));
+    // A provider's refusal is said in its own words, without the status and the JSON round them.
+    let refused = r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the API."},"request_id":"req_1"}"#;
+    assert_eq!(failure(refused), "Your credit balance is too low to access the API.");
+    assert_eq!(failure("Connection error."), "Connection error.");
+    assert_eq!(failure("500 {not json"), "500 {not json");
     assert_eq!(asked_tokens("529 overloaded"), None);
     assert_eq!(failure("529 overloaded"), "529 overloaded");
 }

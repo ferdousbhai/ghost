@@ -1234,6 +1234,33 @@ fn a_document_the_ghost_changes_is_shown_in_the_reply_with_its_lines_and_a_link(
     assert!(history.contains("Moved to ten.") && !history.contains("```diff"), "{history}");
 }
 
+// The widget's tooltip says what the ghost is doing: the last line it is thinking or writing, about once a second.
+#[test]
+fn what_the_ghost_is_thinking_or_writing_is_said_a_line_at_a_time_and_not_at_every_word() {
+    let home = Scratch::new();
+    let runtime = home.root.join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let mut env = home.env();
+    env.insert("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string());
+    let host = ConversationHost::new(ConversationHostOptions { env, ..home.options(Some(Fake::new(Vec::new()))) });
+    let doing = || stored(&runtime.join("ghost").join("state.json")).unwrap_or(Value::Null)["doing"].clone();
+    let mut told = None;
+    host.doing_words("Thinking", "The owner wants a boat.\n\nI will check the timetable\n", &mut told);
+    assert_eq!(doing(), "Thinking: I will check the timetable");
+    // More words at once change nothing: the file is not written for each.
+    host.doing_words("Thinking", "I will check the timetable for Friday", &mut told);
+    assert_eq!(doing(), "Thinking: I will check the timetable");
+    // Later they do, and a long line is its end.
+    told = Some(std::time::Instant::now() - DOING_EVERY);
+    host.doing_words("Writing", &format!("{} leaves at nine.", "x".repeat(400)), &mut told);
+    let said = doing().as_str().unwrap().to_string();
+    assert!(said.starts_with("Writing: ") && said.ends_with("leaves at nine.") && said.chars().count() <= 220, "{said}");
+    // Nothing but space says nothing.
+    told = None;
+    host.doing_words("Thinking", " \n ", &mut told);
+    assert!(told.is_none());
+}
+
 // The widget in the desktop's bar reads this file: how the ghost stands, and nothing that was said but a question.
 #[test]
 fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
