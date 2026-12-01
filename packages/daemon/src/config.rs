@@ -4,6 +4,7 @@
 use crate::env::{Env, var};
 use crate::xdg::{Base, base_dir, expand_home, resolve};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// The web apps admitted to call this daemon with a tailnet identity (CONTRACTS.md "Daemon HTTP API").
@@ -88,6 +89,8 @@ pub struct DaemonConfig {
     /// this machine's: `$GHOST_AT`, else the file's `ghost`. ghostd reads
     /// neither.
     pub ghost: Option<GhostAddress>,
+    /// The apps whose `watch` commands fill the ghost's inbox, by the name of each source.
+    pub events: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -150,6 +153,30 @@ struct ConfigFile {
     apps: Option<Vec<String>>,
     cloud: bool,
     ghost: Option<GhostAddress>,
+    events: BTreeMap<String, Vec<String>>,
+}
+
+/// `events`: `{ <source>: [<command>, <argument>…] }`, each an app's `watch` command (CONTRACTS.md "Inbox"). A
+/// source is a short name the ghost is told an item came from.
+fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let wrong = || {
+        format!(
+            "{path}: \"events\" must map a source's name (lowercase letters, digits and hyphens) to its watch command, a list of words like [\"wacli\", \"watch\"]."
+        )
+    };
+    let sources = raw.as_object().ok_or_else(wrong)?;
+    let mut events = BTreeMap::new();
+    for (source, command) in sources {
+        let named =
+            !source.is_empty() && source.len() <= 32 && source.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        let words: Option<Vec<String>> =
+            command.as_array().and_then(|words| words.iter().map(|word| word.as_str().filter(|word| !word.is_empty()).map(str::to_string)).collect());
+        match words.filter(|words| named && !words.is_empty()) {
+            Some(words) => drop(events.insert(source.clone(), words)),
+            None => return Err(wrong()),
+        }
+    }
+    Ok(events)
 }
 
 fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
@@ -159,7 +186,7 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
     };
     let parsed: Value = serde_json::from_str(&text).map_err(|error| format!("{shown} is not valid JSON: {error}"))?;
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    only_keys(file, &["port", "home", "remote", "model", "ghost"], "", &shown)?;
+    only_keys(file, &["port", "home", "remote", "model", "ghost", "events"], "", &shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -187,6 +214,9 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
             Some("local") => false,
             _ => return Err(format!("{shown}: \"model\" must be \"local\" or \"cloud\".")),
         };
+    }
+    if let Some(events) = file.get("events") {
+        config.events = parse_events(events, &shown)?;
     }
     if let Some(ghost) = file.get("ghost") {
         let address = ghost.as_str().and_then(GhostAddress::parse);
@@ -275,6 +305,7 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         config_path,
         cloud: file.cloud,
         ghost,
+        events: file.events,
     })
 }
 
@@ -550,6 +581,30 @@ mod tests {
     }
 
     #[test]
+    fn reads_each_events_source_and_its_watch_command() {
+        let (dir, env) =
+            scratch(Some(json!({ "events": { "mail": ["cloudmail", "watch"], "whats-app2": ["wacli", "watch", "--account", "Personal"] } })));
+        let events = load(&dir, &env).unwrap().events;
+        assert_eq!(events.get("mail"), Some(&vec!["cloudmail".to_string(), "watch".to_string()]));
+        assert_eq!(events["whats-app2"].len(), 4);
+        // None by default: a ghost watches only what its owner named.
+        rewrite(&dir, json!({}));
+        assert!(load(&dir, &env).unwrap().events.is_empty());
+        for wrong in [
+            json!(["cloudmail", "watch"]),
+            json!({ "Mail": ["cloudmail"] }),
+            json!({ "mail": "cloudmail watch" }),
+            json!({ "mail": [] }),
+            json!({ "mail": ["cloudmail", 3] }),
+            json!({ "": ["x"] }),
+        ] {
+            rewrite(&dir, json!({ "events": wrong }));
+            assert!(load(&dir, &env).unwrap_err().contains("\"events\" must map a source's name"), "{wrong}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn refuses_a_file_that_is_not_an_object_of_the_keys_it_reads() {
         let (dir, env) = scratch(None);
         let path = dir.join(".config/ghost/config.json");
@@ -560,7 +615,7 @@ mod tests {
         // A key ghostd does not read is named, with the ones it does, wherever it is.
         assert_eq!(
             refused(json!({ "host": "0.0.0.0", "prot": 1 })),
-            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"ghost\"."
+            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"ghost\", \"events\"."
         );
         assert_eq!(refused(json!({ "remote": { "port": 443 } })), "unknown \"remote.port\"; the keys are \"remote.owner\", \"remote.apps\".");
         assert_eq!(refused(json!({ "home": 7 })), "\"home\" must be a string.");

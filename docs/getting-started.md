@@ -121,6 +121,14 @@ ordinary files, yours to read, correct or delete; `ghost status` says where
 they are. `ghost new --yes` starts the conversation over and
 leaves them.
 
+The ghost can be told what arrived while you were away. Name each app's
+watch command under `events` in `~/.config/ghost/config.json`, for example
+`{ "events": { "mail": ["cloudmail", "watch"], "whatsapp": ["wacli", "watch"] } }`,
+and restart ghostd. The ghost is then handed who each new item is from and
+its first line with your next message, and `ghost inbox` lists what waits.
+Nothing is watched until you name it, and the ghost never starts a turn for
+what arrives.
+
 The ghost's icon in Omarchy's bar shows whether it is at rest, working, or
 waiting on you. A click on it summons the prompt; a right click shows what
 answers, its open question, a running turn's command with Stop, and whether
@@ -237,7 +245,7 @@ codes.
 | Path | What |
 |---|---|
 | `~/.local/share/ghost/` | the ghost home: `instructions.md`; `conversation/`, the one conversation (its log, attachments, and the directory the ghost's commands run in) |
-| `~/.config/ghost/config.json` | daemon config (port, ghost home, remote owner and apps, and `model`, your choice of a cloud model), and `ghost`, the address of a ghost on another machine, which `ghost use` writes — optional; a missing file is fine, a malformed one or an unknown key is an error |
+| `~/.config/ghost/config.json` | daemon config (port, ghost home, remote owner and apps, `model`, your choice of a cloud model, and `events`, the apps whose new mail and messages the ghost is told of), and `ghost`, the address of a ghost on another machine, which `ghost use` writes — optional; a missing file is fine, a malformed one or an unknown key is an error |
 | `~/.config/ghost/hooks.json` | hook configuration, also edited with `ghost hooks` |
 | `~/.local/state/ghost/api-token` | the daemon bearer token |
 | `~/.local/state/ghost/push.json` | the devices that get alerts, with their keys |

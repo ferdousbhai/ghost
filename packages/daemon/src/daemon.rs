@@ -225,6 +225,14 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     });
     // The widget in the desktop's bar reads how the ghost stands from a file of its own.
     host.keep_saying();
+    // The owner's apps say what arrives; the ghost is handed it with the owner's next message (`inbox.rs`).
+    let watching = crate::abort::Abort::new();
+    if !config.events.is_empty() {
+        let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
+        host.set_inbox(inbox.clone());
+        let told = host.clone();
+        crate::inbox::watch(inbox, config.events.clone(), env.clone(), home.to_path_buf(), watching.clone(), Arc::new(move || told.arrived()));
+    }
     let summary = json!({
         "url": format!("http://127.0.0.1:{}", config.port),
         "home": config.home.to_string_lossy(),
@@ -264,6 +272,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     // `TimeoutStopSec` (contrib/ghostd.service) is longer than the whole stop can take.
     let signal = shutdown.wait();
     logger.info("shutting down", json!({ "signal": signal }));
+    watching.abort();
     host.shut_down();
     listening.close();
     logger.info("stopped", serde_json::Value::Null);

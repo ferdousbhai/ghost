@@ -101,13 +101,14 @@ try {
       { type: "toolCall", id: "q", name: "question", arguments: { question: "Book it?", options: [{ label: "Yes" }, { label: "No" }] }, output: "Asked." },
     ] },
     { role: "hook", entryId: "e3", content: [text("Run the tests.")] },
+    { role: "inbox", entryId: "e3i", content: [text("These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>")] },
     { role: "user", entryId: "e4", content: [text("!ls")] },
     { role: "assistant", entryId: "e4o", content: [text("a.txt")] },
     { role: "assistant", entryId: "e5", content: [bash("sleep 9", "")], errorMessage: "The model stopped." },
     { role: "assistant", entryId: "e6", content: [] },
   ]);
   same(items.map((item) => `${item.kind} ${item.key}`),
-    ["owner e1", "ghost e2.0", "ghost e2.1", "ghost e2.2", "hook e3.hook", "owner e4", "ghost e4o.0", "ghost e5.0"], "the thread's bubbles");
+    ["owner e1", "ghost e2.0", "ghost e2.1", "ghost e2.2", "hook e3.hook", "inbox e3i.inbox", "owner e4", "ghost e4o.0", "ghost e5.0"], "the thread's bubbles");
   same(items[0], { kind: "owner", key: "e1", text: "When is the ferry?", pics: ["attachments/p.jpg"] }, "the owner's bubble");
   equal(items[1].text, "At nine.\n\nFrom the north pier.", "words between two commands are one bubble");
   same(items[1].steps, [
@@ -117,7 +118,8 @@ try {
   equal(worked(items[1].steps), "Wrote a handoff note, thought, ran 1 command", "a fold's line");
   equal(worked(items[2].steps), "Ran 2 commands, 1 failed", "a fold's line with a failed command");
   same([items[3].text, worked(items[3].steps)], ["", "Asked you"], "working with no words after it");
-  same([items[7].error, items[7].text], ["The model stopped.", ""], "a failed turn");
+  same([items[8].error, items[8].text], ["The model stopped.", ""], "a failed turn");
+  same(items[5], { kind: "inbox", key: "e3i.inbox", text: "These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>" }, "what arrived while the owner was away");
   equal(new Set(items.map((item) => item.key)).size, items.length, "bubble keys repeat");
 
   // An open question's answers are buttons: the last bubble says the question without them numbered under it.

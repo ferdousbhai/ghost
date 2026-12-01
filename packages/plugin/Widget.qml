@@ -35,7 +35,7 @@ BarWidget {
   readonly property int questionLength: 600
   readonly property int optionsShown: 8
 
-  // What ghostd last said: { at, model: false | { where, name },
+  // What ghostd last said: { at, inbox, model: false | { where, name },
   // running, doing, question: null | { text, options: [{ label,
   // description? }] }, unread }.
   property var said: ({})
@@ -47,6 +47,8 @@ BarWidget {
   readonly property bool running: fresh && said.running === true
   readonly property string doing: fresh ? clipped(said.doing, lineLength) : ""
   readonly property bool unread: fresh && said.unread === true
+  // How many things arrived and wait for the owner's next message to the ghost.
+  readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
   readonly property var question: fresh && said.question && typeof said.question === "object" ? said.question : null
   readonly property string questionText: question ? clipped(question.text, questionLength) : ""
   // The answers offered: { label, description }.

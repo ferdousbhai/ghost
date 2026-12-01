@@ -129,6 +129,8 @@ impl AssistantPart {
 pub enum Origin {
     FollowUp,
     Hook,
+    /// What arrived for the owner while they were away (`inbox.rs`), handed to the ghost with their next message.
+    Inbox,
 }
 
 impl Origin {
@@ -136,6 +138,7 @@ impl Origin {
         match self {
             Self::FollowUp => "follow_up",
             Self::Hook => "hook",
+            Self::Inbox => "inbox",
         }
     }
 }
@@ -219,6 +222,7 @@ impl LogEntry {
                     None => None,
                     Some(Value::String(origin)) if origin == "follow_up" => Some(Origin::FollowUp),
                     Some(Value::String(origin)) if origin == "hook" => Some(Origin::Hook),
+                    Some(Value::String(origin)) if origin == "inbox" => Some(Origin::Inbox),
                     Some(_) => return None,
                 };
                 Self::User { at: at(), text: text("text"), origin }
@@ -352,6 +356,7 @@ enum Role {
     User,
     Assistant,
     Hook,
+    Inbox,
 }
 
 impl Role {
@@ -360,6 +365,7 @@ impl Role {
             Self::User => "user",
             Self::Assistant => "assistant",
             Self::Hook => "hook",
+            Self::Inbox => "inbox",
         }
     }
 }
@@ -412,7 +418,11 @@ fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) ->
         LogEntry::User { text, origin, .. } => vec![TranscriptMessage {
             content_truncated: text.len() >= MAX_LOG_TEXT && text::len(text) >= MAX_LOG_TEXT,
             ..message(
-                if *origin == Some(Origin::Hook) { Role::Hook } else { Role::User },
+                match origin {
+                    Some(Origin::Hook) => Role::Hook,
+                    Some(Origin::Inbox) => Role::Inbox,
+                    _ => Role::User,
+                },
                 vec![AssistantPart::text(text.as_str())],
                 entry_id.to_string(),
             )

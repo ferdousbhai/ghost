@@ -107,6 +107,8 @@ struct Inner {
     handoff_done: std::sync::Condvar,
     /// The owner's documents, the ghost's notes among them, as last seen (`changes.rs`): made at the first pass.
     watch: Mutex<Option<crate::changes::Watch>>,
+    /// What arrived for the owner while they were away (`inbox.rs`); None, this ghost watches nothing.
+    inbox: Mutex<Option<Arc<crate::inbox::Inbox>>>,
 }
 
 #[derive(Clone)]
@@ -212,6 +214,7 @@ impl ConversationHost {
                 read_mark: Mutex::new(()),
                 handoff_done: std::sync::Condvar::new(),
                 watch: Mutex::new(None),
+                inbox: Mutex::new(None),
             }),
         }
     }
@@ -219,6 +222,20 @@ impl ConversationHost {
     /// The conversation directory: where the model's commands run, holding the log and the sidecars.
     fn dir(&self) -> PathBuf {
         self.inner.ghost.conversation_dir()
+    }
+
+    /// The inbox this ghost is handed from, set once as the daemon starts its watchers.
+    pub fn set_inbox(&self, inbox: Arc<crate::inbox::Inbox>) {
+        *self.inner.inbox.lock().unwrap() = Some(inbox);
+    }
+
+    pub fn inbox(&self) -> Option<Arc<crate::inbox::Inbox>> {
+        self.inner.inbox.lock().unwrap().clone()
+    }
+
+    /// Say how the ghost stands again: something arrived (`inbox.rs`).
+    pub fn arrived(&self) {
+        self.publish();
     }
 
     /// Whose ghost this is and where (`identity.rs`).
@@ -292,6 +309,7 @@ impl ConversationHost {
             "doing": doing,
             "question": conversation["question"],
             "unread": conversation["unread"] == true,
+            "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
         });
         use std::os::unix::fs::DirBuilderExt;
         if let Some(dir) = path.parent() {
@@ -405,6 +423,12 @@ impl ConversationHost {
             if matches!(origin, Some(Origin::FollowUp)) {
                 *turn_id = crate::random::uuid();
                 owner_prompt = text.clone();
+            }
+            // With the owner's own message the ghost is handed what arrived while they were away, before their words.
+            if origin.is_none()
+                && let Some(arrived) = self.inbox().and_then(|inbox| inbox.hand_over())
+            {
+                append_log(&dir, &[LogEntry::user(arrived, Some(Origin::Inbox))])?;
             }
             append_log(&dir, &[LogEntry::user(text.clone(), origin)])?;
             // The owner's message answers what the ghost was waiting on.

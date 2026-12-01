@@ -149,6 +149,16 @@ Column {
     }
   }
 
+  // What arrived and waits: the ghost is handed it with your next message.
+  Plain {
+    visible: card.widget.waiting > 0
+    width: parent.width
+    text: card.words.tn("card.waiting", card.widget.waiting).arg(card.widget.waiting)
+    opacity: card.faint
+    wrapMode: Text.WordWrap
+    maximumLineCount: 2
+  }
+
   // Whether a phone can reach it.
   Column {
     visible: card.widget.state_ !== "away"

@@ -491,7 +491,7 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "show", "new", "handoff", "hooks", "instructions", "status", "use", "model", "help"]);
+    assert_eq!(verbs, ["say", "stop", "show", "new", "handoff", "inbox", "hooks", "instructions", "status", "use", "model", "help"]);
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -1531,4 +1531,34 @@ fn hook_complete_says_so_clearly_when_its_daemon_is_not_running() {
     assert_eq!(result.code, 1);
     assert!(result.stderr.starts_with("cannot reach ghostd: "), "{}", result.stderr);
     assert!(result.stderr.ends_with(&format!(" at http://127.0.0.1:{free}; is it running? (systemctl --user status ghostd)\n")), "{}", result.stderr);
+}
+
+#[test]
+fn inbox_lists_what_waits_and_says_when_nothing_is_watched_or_waiting() {
+    let waiting = json!({ "watching": true, "dropped": 2, "items": [
+        { "source": "mail", "id": "t_1", "at": 1_761_280_773_000i64, "from": "Dana Putri", "line": "Lunch tomorrow?" },
+        { "source": "whatsapp", "id": "3EB0", "at": 1_761_280_800_000i64, "from": "", "line": "Running late" },
+    ] });
+    for (said, printed) in [
+        (
+            waiting,
+            "mail · 2025-10-24T04:39:33.000Z · Dana Putri: Lunch tomorrow?\nwhatsapp · 2025-10-24T04:40:00.000Z · Running late\nand 2 older, not kept\n",
+        ),
+        (json!({ "watching": true, "items": [], "dropped": 0 }), "Nothing is waiting.\n"),
+        (
+            json!({ "watching": false, "items": [], "dropped": 0 }),
+            "Nothing is watched: `events` in ~/.config/ghost/config.json names each app's watch command.\n",
+        ),
+    ] {
+        let answer = said.clone();
+        let daemon = fake(move |request, responder| match request.line().as_str() {
+            "GET /api/inbox" => responder.json(200, &answer),
+            _ => unexpected(responder),
+        });
+        let listed = daemon.run(&["inbox"]);
+        assert_eq!((listed.code, listed.stdout.as_str()), (0, printed));
+        // It is what was asked for: -q keeps it, and --json gives it as the daemon did.
+        assert_eq!(daemon.run(&["inbox", "-q"]).stdout, printed);
+        assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["inbox", "--json"]).stdout).unwrap(), said);
+    }
 }

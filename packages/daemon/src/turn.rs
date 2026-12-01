@@ -240,6 +240,11 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
         match entry {
             // The owner's next message answers the question the ghost ended on: it is that call's result, as the
             // model expects of the tool, and not a message beside it.
+            // What arrived while the owner was away answers nothing: the question still waits for their own words.
+            LogEntry::User { text, origin: Some(Origin::Inbox), .. } => {
+                awaiting = waiting;
+                say(&mut messages, "user", text.clone());
+            }
             LogEntry::User { text, origin, .. } if waiting.is_some() && *origin != Some(Origin::Hook) => {
                 let (at, arguments) = waiting.expect("a question waits");
                 messages[at]["content"] = json!(answered(arguments, text));

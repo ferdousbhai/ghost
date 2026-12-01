@@ -236,6 +236,16 @@ fn commands() -> Vec<Command> {
             commands::handoff_command,
         ),
         command(
+            "inbox",
+            "inbox [--json] [-q]",
+            "List what arrived for you and waits for your next message to the ghost.",
+            "ghost inbox",
+            (0, 0),
+            none,
+            none,
+            commands::inbox_command,
+        ),
+        command(
             "hooks",
             "hooks [status|show|set <hooks.json>] [--json] [-q]",
             "Show or replace the owner's hooks.json.",

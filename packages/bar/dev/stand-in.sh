@@ -65,7 +65,8 @@ stand_in_ghostd() {
   [[ $port != 7717 ]] || { echo "stand-in: refusing port 7717" >&2; exit 1; }
   export GHOSTD_PORT=$port
   mkdir -p "$XDG_CONFIG_HOME/ghost"
-  printf '{"remote":{"owner":"%s"}}\n' "$stand_in_owner" > "$XDG_CONFIG_HOME/ghost/config.json"
+  # `stand_in_events`, when the caller sets it, is the config's `events`: the watch commands this ghostd runs.
+  printf '{"remote":{"owner":"%s"},"events":%s}\n' "$stand_in_owner" "${stand_in_events:-{\}}" > "$XDG_CONFIG_HOME/ghost/config.json"
   # No session bus: nothing ghostd might announce reaches the desktop this runs from.
   PATH=$root/bin:$tools DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
     "$stand_in_ghostd_binary" > "$root/ghostd.log" 2>&1 &

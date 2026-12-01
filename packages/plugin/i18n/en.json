@@ -10,6 +10,7 @@
   "model.cloud": "%1, a cloud model: every turn leaves this computer",
   "model.unnamed": "A model",
   "doing.thinking": "Thinking",
+  "card.waiting": { "one": "%1 thing arrived; your ghost is told with your next message", "other": "%1 things arrived; your ghost is told with your next message" },
   "card.away": "ghostd is not running: systemctl --user start ghostd",
   "card.question": "It asks",
   "card.working": "Now",

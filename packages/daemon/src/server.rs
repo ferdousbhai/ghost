@@ -105,6 +105,7 @@ enum Route {
     Complete,
     Messages,
     Events,
+    Inbox,
     Conversation,
     ConversationDelete,
     PushPut,
@@ -137,6 +138,7 @@ const ROUTES: &[(&str, &str, Route)] = &[
     ("POST", "api/complete", Route::Complete),
     ("POST", "api/messages", Route::Messages),
     ("GET", "api/events", Route::Events),
+    ("GET", "api/inbox", Route::Inbox),
     ("GET", "api/conversation", Route::Conversation),
     ("DELETE", "api/conversation", Route::ConversationDelete),
     ("PUT", "api/conversation/read", Route::Read),
@@ -440,6 +442,13 @@ impl Shared {
                 let prompt = body.get("prompt").and_then(Value::as_str).map(str::trim).filter(|prompt| !prompt.is_empty());
                 let prompt = prompt.ok_or_else(|| GhostError::invalid("\"prompt\" must be non-empty text."))?;
                 Ok(Reply::Stream(Box::new(Self::start_turn(host.admit_turn(prompt)?))))
+            }
+            // What arrived and waits for the owner's next message: read only, since only a turn takes from it.
+            Route::Inbox => {
+                let (waiting, dropped) = options.host.inbox().map(|inbox| inbox.waiting()).unwrap_or_default();
+                ok(
+                    json!({ "watching": options.host.inbox().is_some(), "items": waiting.iter().map(crate::inbox::Item::to_json).collect::<Vec<_>>(), "dropped": dropped }),
+                )
             }
             Route::Events => {
                 let shared = self.clone();

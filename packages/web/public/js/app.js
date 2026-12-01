@@ -136,6 +136,7 @@ function lastWords(item) {
   if (!item) return "";
   if (item.kind === "owner") return "You: " + (item.text.split("\n")[0] || "Photo");
   if (item.kind === "hook") return item.text.split("\n")[0];
+  if (item.kind === "inbox") return "Arrived while you were away";
   const said = renderMarkdown(item.text, document).firstChild?.textContent.trim() || "";
   return (said.split("\n")[0] || (item.error ? "Failed: " + item.error : worked(item.steps))).slice(0, 200);
 }
@@ -590,7 +591,15 @@ function fillGhost(node, item) {
   node.failed.textContent = item.error ? "Failed: " + item.error.slice(0, 600) : "";
 }
 
-const fill = { owner: fillOwner, hook: fillHook, ghost: fillGhost };
+/** What arrived while the owner was away, folded: other people's words, as the ghost was handed them. */
+function fillInbox(node, item) {
+  const note = el("details", "work");
+  const lines = item.text.split("\n").filter((line) => line && !line.startsWith("<") && !line.startsWith("These arrived"));
+  note.append(el("summary", "", lines.length === 1 ? "1 thing arrived while you were away" : lines.length + " things arrived while you were away"), el("div", "thinking", lines.join("\n")));
+  node.replaceChildren(note);
+}
+
+const fill = { owner: fillOwner, hook: fillHook, inbox: fillInbox, ghost: fillGhost };
 
 /**
  * Draws the thread: the transcript read so far, then this page's running

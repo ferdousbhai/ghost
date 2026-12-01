@@ -108,6 +108,13 @@ Git history.
      The ghost's state is the owner's `Notes` folder and nothing else:
      the topic documents of 0.14.0 are gone, and a handoff's writer has
      pi's `read`, `edit` and `write` on that folder alone, with no shell.
+     The ghost has an inbox: ghostd runs the `watch` commands named in
+     `events` and hands the ghost who each new item is from and its first
+     line with the owner's next message, never starting a turn for it.
+     Proven on scripted watchers and a scripted model only: no real
+     `cloudmail watch` or `wacli watch` has been run under it. Calendar,
+     Reminders and Omacloud have no `watch` yet, which is work in their
+     repositories.
      The ghost has a widget in Omarchy's bar again (`packages/plugin`),
      fed by a state file ghostd writes; its icon was rendered with
      `omarchy agent look plugin`, its card never seen on screen. The question was tried on Claude Opus 5.5 through a scratch

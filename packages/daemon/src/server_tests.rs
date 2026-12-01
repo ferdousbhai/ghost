@@ -939,6 +939,7 @@ const METHODS: [&str; 4] = ["GET", "POST", "PUT", "DELETE"];
 /// The route table of CONTRACTS.md "Daemon HTTP API": every path the daemon
 /// answers, and the methods it answers there.
 const ROUTE_TABLE: &[(&str, &[&str])] = &[
+    ("/api/inbox", &["GET"]),
     ("/api/remote/whoami", &["GET"]),
     ("/api/remote/machines", &["GET"]),
     ("/api/remote", &["GET"]),
