@@ -108,11 +108,13 @@ pub(crate) struct Fake {
     stops: Arc<Seen<()>>,
     /// The owner chose a cloud model.
     cloud: std::sync::atomic::AtomicBool,
+    /// The cloud model they named.
+    named: Mutex<Option<String>>,
 }
 
 impl Fake {
     pub(crate) fn new(turns: Vec<FakeTurn>) -> Arc<Self> {
-        Arc::new(Self { script: Mutex::new(turns), calls: Seen::new(), stops: Seen::new(), cloud: Default::default() })
+        Arc::new(Self { script: Mutex::new(turns), calls: Seen::new(), stops: Seen::new(), cloud: Default::default(), named: Mutex::new(None) })
     }
 
     /// Add a turn to the end of the script.
@@ -187,11 +189,17 @@ impl Answerer for Fake {
 
     fn answering(&self) -> Option<crate::turn::Answering> {
         let cloud = self.cloud.load(std::sync::atomic::Ordering::SeqCst);
-        Some(crate::turn::Answering { cloud, name: cloud.then(|| "Cloud Nine".to_string()), context: None })
+        Some(crate::turn::Answering {
+            cloud,
+            name: cloud.then(|| "Cloud Nine".to_string()),
+            context: None,
+            chosen: self.named.lock().unwrap().clone(),
+        })
     }
 
-    fn choose_cloud(&self, cloud: bool, _named: Option<String>) {
+    fn choose_cloud(&self, cloud: bool, named: Option<String>) {
         self.cloud.store(cloud, std::sync::atomic::Ordering::SeqCst);
+        *self.named.lock().unwrap() = named.filter(|_| cloud);
     }
 }
 

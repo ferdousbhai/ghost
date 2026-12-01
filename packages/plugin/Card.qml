@@ -20,6 +20,10 @@ Column {
 
   readonly property color ink: Commons.Color.popups.text
   readonly property real faint: 0.6
+  // The models of the provider picked, how many are shown before "more", and whether all are.
+  readonly property var listed: widget.modelsOf(widget.showing)
+  readonly property int few: 6
+  property bool all: false
 
   spacing: Style.space(12)
 
@@ -157,6 +161,88 @@ Column {
     opacity: card.faint
     wrapMode: Text.WordWrap
     maximumLineCount: 2
+  }
+
+  // What answers: the providers pi is signed in to, and the models of the one picked. A click chooses a model.
+  Column {
+    visible: card.widget.state_ !== "away" && card.widget.providers.length > 0
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSeparator { foreground: card.ink }
+    Item { width: 1; height: Style.space(2) }
+    PanelSectionHeader {
+      width: parent.width
+      text: card.words.t("card.model")
+      foreground: card.ink
+    }
+    Flow {
+      width: parent.width
+      spacing: Style.space(6)
+
+      Repeater {
+        model: card.widget.providers
+
+        delegate: Button {
+          required property string modelData
+          text: modelData
+          bordered: true
+          foreground: card.ink
+          opacity: modelData === card.widget.showing ? 1 : card.faint
+          onClicked: { card.widget.provider = modelData; card.all = false }
+        }
+      }
+    }
+    Repeater {
+      // A provider has dozens: its newest few, and the rest on asking.
+      model: card.all ? card.listed : card.listed.slice(0, card.few)
+
+      delegate: Rectangle {
+        id: row
+        required property string modelData
+        readonly property bool current: card.widget.chosen === card.widget.showing + "/" + modelData
+
+        width: card.width
+        height: name.implicitHeight + Style.space(10)
+        radius: Style.cornerRadius
+        color: rowMouse.containsMouse ? Style.hoverFill : "transparent"
+        border.width: 1
+        border.color: Qt.alpha(card.ink, row.current ? 0.6 : 0.18)
+
+        Plain {
+          id: name
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.leftMargin: Style.spacing.controlPaddingX
+          anchors.rightMargin: Style.spacing.controlPaddingX
+          anchors.verticalCenter: parent.verticalCenter
+          text: row.modelData
+          font.bold: row.current
+        }
+        MouseArea {
+          id: rowMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: card.widget.choose(card.widget.showing, row.modelData)
+        }
+      }
+    }
+    Button {
+      visible: !card.all && card.listed.length > card.few
+      text: card.words.tn("card.more", card.listed.length - card.few).arg(card.listed.length - card.few)
+      bordered: true
+      foreground: card.ink
+      onClicked: card.all = true
+    }
+    Plain {
+      width: parent.width
+      text: card.words.t("card.signin")
+      font.pixelSize: Style.font.bodySmall
+      opacity: card.faint
+      wrapMode: Text.WordWrap
+      maximumLineCount: 2
+    }
   }
 
   // Whether a phone can reach it.

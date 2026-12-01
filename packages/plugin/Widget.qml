@@ -132,7 +132,51 @@ BarWidget {
   // Whether a phone can reach the ghost is asked of it when the card opens,
   // never on a timer: it means asking Tailscale.
   property var reach: null
-  onPopupOpenChanged: if (popupOpen) { reach = null; reaching.running = true }
+  onPopupOpenChanged: if (popupOpen) { reach = null; reaching.running = true; listing.running = true }
+
+  // The models the owner can choose from, asked of pi (through `ghost model list`) when the card opens: those of
+  // the providers pi is signed in to, each `{ provider, model }`, a provider's newest names first. A name is
+  // letters, digits and a few signs, or it is not kept: it becomes an argument of `ghost model`.
+  property var models: []
+  // The model the owner named, as `<provider>/<model>`; "" where pi's own is used or a model here answers.
+  readonly property string chosen: fresh && said.model && typeof said.model === "object" ? clipped(said.model.chosen, 200) : ""
+  // The providers, in pi's order, and the one whose models the card shows.
+  readonly property var providers: {
+    var seen = []
+    for (var i = 0; i < models.length; i++) if (seen.indexOf(models[i].provider) === -1) seen.push(models[i].provider)
+    return seen
+  }
+  property string provider: ""
+  readonly property string showing: provider !== "" && providers.indexOf(provider) !== -1 ? provider
+    : chosen.indexOf("/") > 0 && providers.indexOf(chosen.slice(0, chosen.indexOf("/"))) !== -1 ? chosen.slice(0, chosen.indexOf("/"))
+    : providers.length > 0 ? providers[0] : ""
+  function modelsOf(name) {
+    var out = []
+    for (var i = models.length - 1; i >= 0; i--) if (models[i].provider === name) out.push(models[i].model)
+    return out
+  }
+  Process {
+    id: listing
+    command: ["ghost", "model", "list", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var kept = []
+        try {
+          var listed = JSON.parse(String(text)).models
+          for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 400; i++) {
+            var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
+            if (/^[A-Za-z0-9._:@-]{1,64}$/.test(provider) && /^[A-Za-z0-9._:@\/-]{1,120}$/.test(model)) kept.push({ provider: provider, model: model })
+          }
+        } catch (e) { kept = [] }
+        root.models = kept
+      }
+    }
+  }
+  Process { id: choosing }
+  function choose(provider, model) {
+    choosing.command = ["ghost", "model", "-q", String(provider) + "/" + String(model)]
+    choosing.running = true
+  }
   Process {
     id: reaching
     command: ["ghost", "status", "--json"]

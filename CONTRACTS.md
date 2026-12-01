@@ -215,9 +215,12 @@ runs. A click summons the bar's prompt
 turn is on, with Stop; and whether a phone can reach it, with its link to
 copy. While a turn runs, the icon's tooltip says what the ghost is doing: the
 command it runs, or the line it is thinking or writing, with no angle
-bracket of it, since the bar's tooltip may read markup. The card shows no word of the conversation but an open question, and it
-has no settings: which model answers is chosen in a terminal, where what that
-costs is said.
+bracket of it, since the bar's tooltip may read markup. The card shows no word of the conversation but an open question. It has one
+setting, the model: the providers pi is signed in to, read with `ghost
+model list --json` when the card opens, the models of the one picked (its
+six newest names, and the rest on asking), the one in use marked, and a
+click that chooses one with `ghost model <provider>/<model>`. Signing in
+to a provider is a terminal's: the card says the command.
 
 The same plugin is a service too (`Glow.qml`): when a turn ends with
 something for the owner, an answer not yet looked at or a question, a ring
@@ -444,7 +447,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 |---|---|
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, notes: { path } }`, the machine's one ghost, whose it is and where, [what answers](#what-answers) its turns, and its [notes](#notes-and-reminders). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
+| `GET /api/ghost` | `{ owner, machine, model, notes: { path } }` (`model` is `false`, or `{ where, name, chosen }`, `chosen` the cloud model the owner named or null), the machine's one ghost, whose it is and where, [what answers](#what-answers) its turns, and its [notes](#notes-and-reminders). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
 | `PUT /api/ghost/model` | `{ model: "local" \| "cloud" \| "<provider>/<model>" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
@@ -720,13 +723,14 @@ answers on another that is; naming the model says which.
 The choice is the owner's, made with `ghost model cloud` (the model pi is set to) or
 `ghost model <provider>/<model>` (that one), and undone with
 `ghost model local` (`PUT /api/ghost/model`, which saves the key and takes
-effect from the next pass); `ghost model` says what answers. `ghost model
-cloud` needs a terminal on both sides: it says once what a cloud model costs
-(each turn sends its provider the ghost's whole prompt, the conversation, and
-everything the ghost's commands print) and changes nothing unless `yes` is
-typed. Nothing else asks: no flag stands for the yes, and neither the bar nor
-the page offers the choice. The ghost acts as its owner and could make the
-same request from its shell; nothing but its instructions stops that.
+effect from the next pass); `ghost model` says what answers, and says of a
+cloud model that every turn leaves the machine: each one sends its provider
+the ghost's whole prompt, the conversation, and everything the ghost's
+commands print. The choice is taken at the owner's word, with no question
+asked of them (owner, 2026-12-01: they know what a cloud model is; until
+then `ghost model cloud` needed a terminal and a typed `yes`). The widget's
+card offers it too. The ghost acts as its owner and could make the same
+request from its shell; nothing but its instructions stops that.
 
 What answers is named wherever the ghost is: `model` in `GET /api/ghost`,
 the `model` line of `ghost status`, and, for a cloud model only, the bar and

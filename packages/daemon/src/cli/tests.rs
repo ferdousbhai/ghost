@@ -1226,7 +1226,7 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     std::fs::create_dir_all(&bin).unwrap();
     let asked = daemon.dir.join("asked");
     let pi = format!(
-        "#!/bin/sh\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{}'\n[ \"$1\" = --list-models ] && echo 'provider   model'\nexit 0\n",
+        "#!/bin/sh\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{}'\n[ \"$1\" = --list-models ] && printf 'provider   model\\nanthropic  claude-opus-5-5  1M\\nopenai     gpt-6  400K\\n'\nexit 0\n",
         asked.display()
     );
     std::fs::write(bin.join("pi"), pi).unwrap();
@@ -1235,7 +1235,19 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     let words = || std::fs::read_to_string(&asked).unwrap_or_default();
 
     let listed = daemon.run(&["model", "list", "opus"]);
-    assert_eq!((listed.code, listed.stdout.as_str()), (0, "provider   model\n"), "{}", listed.stderr);
+    assert_eq!(
+        (listed.code, listed.stdout.as_str()),
+        (0, "provider   model\nanthropic  claude-opus-5-5  1M\nopenai     gpt-6  400K\n"),
+        "{}",
+        listed.stderr
+    );
+    // For the desktop's widget: each line of it, by provider and model.
+    let json_listed = daemon.run(&["model", "list", "--json"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&json_listed.stdout).unwrap(),
+        json!({ "models": [{ "provider": "anthropic", "model": "claude-opus-5-5" }, { "provider": "openai", "model": "gpt-6" }] })
+    );
+    daemon.run(&["model", "list", "opus"]);
     assert_eq!(words(), "--list-models\nopus\n");
     assert_eq!(daemon.run(&["model", "list"]).code, 0);
     assert_eq!(words(), "--list-models\n");
@@ -1277,35 +1289,27 @@ fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_termin
     assert_eq!(daemon.run(&["model", "-q"]).stdout, "local\n");
     assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["model", "--json"]).stdout).unwrap(), json!({ "model": local }));
 
-    // With nobody at a terminal to say yes, nothing is asked of the daemon.
-    let piped = daemon.run(&["model", "cloud"]);
+    // A cloud model is the owner's to choose, and is taken at their word: no terminal is needed and nothing is asked.
+    let chosen = daemon.run(&["model", "cloud"]);
     assert_eq!(
-        (piped.code, piped.stdout.as_str(), piped.stderr.as_str()),
-        (2, "", "ghost: A cloud model is chosen by its owner at a terminal: run `ghost model cloud` in one.\n")
+        (chosen.code, chosen.stdout.as_str()),
+        (0, "Cloud Nine answers, a cloud model: every turn leaves this machine.\n"),
+        "{}",
+        chosen.stderr
     );
-    // At one, what it costs is said first, and anything but yes changes nothing.
-    let asked = format!("{}\nType yes to choose it (anything else changes nothing): ", commands::CLOUD_COST);
-    for typed in ["\n", "y\n", "no\n"] {
-        let kept = run_at_a_terminal(&daemon, &["model", "cloud"], typed);
-        assert_eq!((kept.code, kept.stdout), (0, format!("{asked}Nothing was changed.\n")), "{typed:?}");
-    }
-    assert!(daemon.requests().iter().all(|(line, _)| line == "GET /api/ghost"));
-    let chosen = run_at_a_terminal(&daemon, &["model", "cloud"], "yes\n");
-    assert_eq!((chosen.code, chosen.stdout), (0, format!("{asked}Cloud Nine answers, a cloud model: every turn leaves this machine.\n")));
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "cloud" })))));
-    assert!(commands::CLOUD_COST.contains("leave") || commands::CLOUD_COST.contains("sends"));
 
-    // A cloud model named by pi's own name for it: the same question, and that name is what the daemon is told.
-    let named = run_at_a_terminal(&daemon, &["model", "anthropic/claude-opus-5-5"], "yes\n");
+    // A cloud model by pi's own name for it: that name is what the daemon is told.
+    let named = daemon.run(&["model", "anthropic/claude-opus-5-5"]);
     assert_eq!(named.code, 0, "{}", named.stderr);
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "anthropic/claude-opus-5-5" })))));
     let asked_of = daemon.requests().len();
     // A word that is no model's name, and a second word where none belongs, ask nothing.
     for wrong in [&["model", "opus"][..], &["model", "cloud", "anthropic/claude-opus-5-5"][..]] {
-        let unknown = run_at_a_terminal(&daemon, wrong, "yes\n");
+        let unknown = daemon.run(wrong);
         assert_eq!((unknown.code, unknown.stdout.as_str()), (2, ""), "{wrong:?}");
     }
-    assert!(run_at_a_terminal(&daemon, &["model", "opus"], "").stderr.contains("`ghost model list`"));
+    assert!(daemon.run(&["model", "opus"]).stderr.contains("`ghost model list`"));
     assert_eq!(daemon.requests().len(), asked_of);
 
     // Back to a model on the machine: no question.

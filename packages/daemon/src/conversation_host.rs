@@ -311,7 +311,9 @@ impl ConversationHost {
         }
         let conversation = self.conversation().unwrap_or(Value::Null);
         let model = match self.answering() {
-            Some(answering) => json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name }),
+            Some(answering) => {
+                json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name, "chosen": answering.chosen })
+            }
             None => json!(false),
         };
         let doing = self.inner.state.lock().unwrap().doing.clone();

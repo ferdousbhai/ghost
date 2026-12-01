@@ -1323,7 +1323,7 @@ fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
     fake.wait_for_calls(1);
     // While the turn runs.
     assert_carries(&said(), json!({ "running": true, "doing": null, "question": null }));
-    assert_eq!(said()["model"], json!({ "where": "local", "name": null }));
+    assert_eq!(said()["model"], json!({ "where": "local", "name": null, "chosen": null }));
     gate.release();
     running.join().unwrap();
     // The turn over, it is doing nothing; the question waits.

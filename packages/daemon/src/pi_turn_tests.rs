@@ -461,7 +461,7 @@ fn with_no_model_here_nothing_answers_until_the_owner_chooses_a_cloud_model_and_
 
     answerer.choose_cloud(true, None);
     // What answers is named by pi, asked once and with no request made.
-    let cloud = Some(Answering { cloud: true, name: Some("Cloud Nine".into()), context: Some(200_000) });
+    let cloud = Some(Answering { cloud: true, name: Some("Cloud Nine".into()), context: Some(200_000), chosen: None });
     assert_eq!((answerer.answering(), answerer.answering()), (cloud.clone(), cloud));
     assert_eq!(kept(&home, "runs"), "run\n");
     let (result, events) = turn(&answerer, &home.input("hi"));
@@ -496,7 +496,7 @@ fn a_model_omarchys_engine_has_set_up_is_started_and_held_for_the_pass() {
     let engine_home = EngineHome::new(Some(json!({ "models": { "inkling": model("inkling", "inactive", 11436) }, "last": "inkling" })));
     let mut answerer = PiAnswerer::new(&stand_in_pi(&home), home.scratch.0.join("pi"), home.input("").env);
     answerer.engine = Some(engine_home.engine(0));
-    assert_eq!(answerer.answering(), Some(Answering { cloud: false, name: Some("INKLING".into()), context: Some(65536) }));
+    assert_eq!(answerer.answering(), Some(Answering { cloud: false, name: Some("INKLING".into()), context: Some(65536), chosen: None }));
     let (result, events) = turn(&answerer, &home.input("hi"));
     assert_eq!((result, text(&events).as_str()), (Ok(()), "From afar."));
     // Said before the wait for a model that had to start.

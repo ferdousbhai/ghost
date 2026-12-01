@@ -369,9 +369,6 @@ pub fn use_command(ctx: &mut Context) -> Result<i32, CliError> {
 
 // ── What answers ────────────────────────────────────────────────────────
 
-/// What the owner is told, once, before a cloud model is chosen.
-pub const CLOUD_COST: &str = "A cloud model answers on its provider's machines. Each turn sends them the ghost's whole prompt (its instructions, and what it is told of you), the conversation, and everything its commands print: mail, notes, files. It is the model pi is set to, under your sign-in for it.";
-
 /// What answers the ghost's turns, in one sentence, from `model` as `GET /api/ghost` gives it.
 pub fn answers(model: &Value, machine: Option<&str>) -> String {
     let place = machine.unwrap_or("this machine");
@@ -387,29 +384,55 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
 /// `ghost model [local|cloud]`: say what answers the ghost's turns, or choose
 /// between a model on its machine and a cloud one. A cloud model is chosen
 /// only by the owner's own yes at a terminal, after what it costs is said.
-/// One of pi's own commands, run for the owner with what they typed after the verb: Ghost keeps no list of models
-/// and no sign in of its own. It is pi on this machine, so it is refused for a ghost on another. A sign in needs
-/// the terminal (pi opens the browser, or asks for a key) and is given it; a listing is printed as pi printed it.
-fn pi_for_owner(ctx: &mut Context, command: &[&str], from: usize, terminal: bool) -> Result<i32, CliError> {
+/// pi, to run one of its own commands for the owner with what they typed: Ghost keeps no list of models and no
+/// sign in of its own. It is pi on this machine, so it is refused for a ghost on another.
+fn pi_for_owner(ctx: &mut Context, command: &[&str], words: &[String]) -> Result<std::process::Command, CliError> {
     if let Some(machine) = ctx.client()?.machine() {
         return Err(CliError::usage(format!("The models and the sign in are pi's on {machine}: run this there.")));
     }
     let pi = crate::env::which("pi", ctx.runtime.env).ok_or_else(|| CliError::failure("pi is not installed: `omarchy pkg add pi-coding-agent`."))?;
     let mut run = std::process::Command::new(pi);
-    run.args(command).args(&ctx.parsed.positionals[from..]).env_clear().envs(ctx.runtime.env.iter());
-    if terminal {
-        if !(ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty) {
-            return Err(CliError::usage("A sign in is done by its owner at a terminal: run `ghost model login <provider>` in one."));
-        }
-        let status = run.status().map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
-        return Ok(if status.success() { EXIT_SUCCESS } else { 1 });
-    }
-    let ran = run.stdin(std::process::Stdio::null()).output().map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+    run.args(command).args(words).env_clear().envs(ctx.runtime.env.iter());
+    Ok(run)
+}
+
+/// `ghost model list [search]`: pi's own list, as pi prints it; with `--json`, each line of it as
+/// `{ provider, model }`, for the desktop's widget. pi lists the models of the providers it is signed in to.
+fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
+    let search = ctx.parsed.positionals[1..].to_vec();
+    let ran = pi_for_owner(ctx, &["--list-models"], &search)?
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
     if !ran.status.success() {
         return Err(CliError::failure(format!("pi could not list its models: {}", String::from_utf8_lossy(&ran.stderr).trim())));
     }
-    ctx.out(&String::from_utf8_lossy(&ran.stdout));
+    let table = String::from_utf8_lossy(&ran.stdout).into_owned();
+    let models: Vec<Value> = table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let (provider, model) = (words.next()?, words.next()?);
+            crate::config::model_choice(&format!("{provider}/{model}")).map(|_| json!({ "provider": provider, "model": model }))
+        })
+        .collect();
+    ctx.emit(&json!({ "models": models }), || Rendered::Both { human: table.clone(), quiet: table.clone() });
     Ok(EXIT_SUCCESS)
+}
+
+/// `ghost model login <provider>`: pi's own sign in, which opens the browser or asks for a key, so it is given the terminal.
+fn sign_in(ctx: &mut Context) -> Result<i32, CliError> {
+    if ctx.parsed.positionals.len() != 2 {
+        return Err(CliError::usage("ghost model login <provider>: the provider to sign in to, as `ghost model list` names it."));
+    }
+    if !(ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty) {
+        return Err(CliError::usage("A sign in is done by its owner at a terminal: run `ghost model login <provider>` in one."));
+    }
+    let provider = ctx.parsed.positionals[1..].to_vec();
+    let status =
+        pi_for_owner(ctx, &["auth", "login"], &provider)?.status().map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+    Ok(if status.success() { EXIT_SUCCESS } else { 1 })
 }
 
 pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
@@ -421,28 +444,13 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
         None => json!({ "model": ctx.request("GET", "/api/ghost", None)?.get("model").cloned().unwrap_or(Value::Bool(false)) }),
         Some("local") => ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "local" })))?,
         // A cloud model: `cloud` is the model pi is set to, and a name with a slash in it is that model, by pi's own
-        // name for it. Either is the owner's to choose, at a terminal, told once what it costs.
+        // name for it. The choice is the owner's and is taken at their word: `ghost model` says what it means.
         Some(said) if said == "cloud" || crate::config::model_choice(said).is_some_and(|(_, named)| named.is_some()) => {
-            if !(ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty) {
-                return Err(CliError::usage("A cloud model is chosen by its owner at a terminal: run `ghost model cloud` in one."));
-            }
-            // Which model it is: pi's own, or the one named.
-            let cost = if said == "cloud" { CLOUD_COST.to_string() } else { CLOUD_COST.replace("the model pi is set to", said) };
-            ctx.out(&format!("{cost}\nType yes to choose it (anything else changes nothing): "));
-            if typed_line(&mut ctx.runtime.stdin.reader) != "yes" {
-                ctx.out("Nothing was changed.\n");
-                return Ok(EXIT_SUCCESS);
-            }
             ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": said })))?
         }
         // The models and the sign in are pi's: these two are pi's own commands, run for the owner.
-        Some("list") => return pi_for_owner(ctx, &["--list-models"], 1, false),
-        Some("login") => {
-            if ctx.parsed.positionals.len() != 2 {
-                return Err(CliError::usage("ghost model login <provider>: the provider to sign in to, as `ghost model list` names it."));
-            }
-            return pi_for_owner(ctx, &["auth", "login"], 1, true);
-        }
+        Some("list") => return listed_models(ctx),
+        Some("login") => return sign_in(ctx),
         Some(other) => {
             return Err(CliError::usage(format!(
                 "ghost model does not know \"{other}\"; use local, cloud, a model as `ghost model list` names it (<provider>/<model>), list or login."

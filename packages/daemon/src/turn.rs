@@ -81,6 +81,8 @@ pub struct Answering {
     pub name: Option<String>,
     /// Its context in tokens, where that is known.
     pub context: Option<u64>,
+    /// The cloud model the owner named, by pi's own name for it (`<provider>/<model>`); None, the model pi is set to.
+    pub chosen: Option<String>,
 }
 
 /// What a turn ends in where nothing can answer it.

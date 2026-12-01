@@ -564,10 +564,10 @@ impl Answerer for PiAnswerer {
     fn answering(&self) -> Option<Answering> {
         if self.cloud.load(Ordering::SeqCst) {
             let (name, context) = self.cloud_model().unzip();
-            return Some(Answering { cloud: true, name, context });
+            return Some(Answering { cloud: true, name, context, chosen: self.named.lock().unwrap().clone() });
         }
         if let Some(model) = self.engine.as_ref().and_then(Engine::model) {
-            return Some(Answering { cloud: false, name: Some(model.name), context: Some(model.context) });
+            return Some(Answering { cloud: false, name: Some(model.name), context: Some(model.context), chosen: None });
         }
         None
     }

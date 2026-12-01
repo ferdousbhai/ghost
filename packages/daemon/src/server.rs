@@ -84,7 +84,10 @@ enum Reply {
 
 /// What answers the ghost's turns, as `GET /api/ghost` says it: `false` with nothing to answer one.
 fn answering(host: &ConversationHost) -> Value {
-    host.answering().map_or(json!(false), |answering| json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name }))
+    host.answering().map_or(
+        json!(false),
+        |answering| json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name, "chosen": answering.chosen }),
+    )
 }
 
 fn ok(body: Value) -> Result<Reply> {

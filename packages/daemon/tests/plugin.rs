@@ -60,4 +60,8 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"return String(text).replace(/</g, "\u2039").replace(/>/g, "\u203a")"#));
     assert!(widget.contains("root.unmarked(root.doing)"));
     assert_eq!(widget.matches("tooltipText:").count(), 1);
+    // A model's name is pi's, read from a command's output: only letters, digits and a few signs are kept, and the
+    // one chosen is one argument of `ghost model`.
+    assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", String(provider) + "/" + String(model)]"#));
+    assert!(widget.contains(r#"/^[A-Za-z0-9._:@-]{1,64}$/.test(provider)"#));
 }
