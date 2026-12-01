@@ -1,8 +1,7 @@
 // What makes pi answer as the ghost (`pi_turn.rs`): the ghost's prompt and
 // none of pi's, the ghost's two tools and none of pi's, and no compaction.
 import { createBashTool } from "@earendil-works/pi-coding-agent";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
 
 export default function (pi: any) {
   // Read once and then gone: what the ghost runs in its shell inherits pi's environment.
@@ -18,7 +17,7 @@ export default function (pi: any) {
   const seen = take("GHOST_PI_SEEN");
   const probe = take("GHOST_PI_PROBE");
   const resume = take("GHOST_PI_RESUME");
-  const topics = take("GHOST_PI_TOPICS");
+  const handoff = take("GHOST_PI_HANDOFF");
   const prompt = readFileSync(take("GHOST_PI_PROMPT")!, "utf8");
   const tools = JSON.parse(readFileSync(take("GHOST_PI_TOOLS")!, "utf8"));
 
@@ -68,7 +67,7 @@ export default function (pi: any) {
     // nothing it has already read changes.
     const usage = ctx?.getContextUsage?.();
     const room = ctx?.model?.contextWindow;
-    const full = topics && usage?.tokens && room && usage.tokens >= (room * 3) / 4;
+    const full = handoff && usage?.tokens && room && usage.tokens >= (room * 3) / 4;
     if (full) {
       const told = { type: "text", text: `Your context is ${Math.round((usage.tokens / room) * 100)}% full. Hand off now with the handoff tool.` };
       const end = messages[messages.length - 1];
@@ -138,34 +137,16 @@ export default function (pi: any) {
     },
   });
 
-  // The model hands the conversation off itself. A note is a topic document, saved here; a prompt ends this pass,
-  // and ghostd starts a fresh one on it in place of the conversation. A handoff's own pass has no such tool.
-  if (topics) {
+  // The model asks for a handoff itself. ghostd has one written in the background once the turn ends: a pass of
+  // its own that keeps the topic documents and writes the note. That pass has no such tool.
+  if (handoff) {
     pi.registerTool({
       name: "handoff",
       label: "handoff",
       description: declared("handoff").description,
       parameters: declared("handoff").parameters,
-      async execute(_id: string, params: any) {
-        const prompt = typeof params?.prompt === "string" ? params.prompt.trim() : "";
-        const note = params?.note;
-        if (!prompt && !note) {
-          throw new Error("Nothing was handed off: give a prompt, a note, or both.");
-        }
-        let saved = "";
-        if (note) {
-          const name = (typeof note.name === "string" ? note.name.trim() : "").replace(/\.md$/i, "");
-          if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,79}$/u.test(name)) {
-            throw new Error("Nothing was handed off: the note's name is a topic, as a file name with no path.");
-          }
-          if (typeof note.content !== "string" || !note.content.trim()) {
-            throw new Error("Nothing was handed off: the note has no content.");
-          }
-          mkdirSync(topics, { recursive: true, mode: 0o700 });
-          writeFileSync(join(topics, `${name}.md`), note.content.endsWith("\n") ? note.content : `${note.content}\n`, { mode: 0o600 });
-          saved = `Saved ${name}.md. `;
-        }
-        return prompt ? { content: text(`${saved}Handed off.`), details: undefined, terminate: true } : { content: text(saved.trim()), details: undefined };
+      async execute() {
+        return { content: text("A handoff will be written when this turn ends."), details: undefined };
       },
     });
   }

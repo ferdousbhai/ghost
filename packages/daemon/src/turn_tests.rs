@@ -143,7 +143,7 @@ impl Home {
                     Ok(())
                 })
             },
-            topics: Some(self.scratch.0.join("ghost").join("topics")),
+            handoff: true,
         }
     }
 }
@@ -354,17 +354,22 @@ fn the_conversation_opens_with_the_topic_documents_as_recorded_and_a_handoffs_ow
 #[test]
 fn the_handoff_asks_for_the_topic_documents_first_and_then_a_short_note() {
     let dir = Path::new("/home/owner/.local/share/ghost/topics");
-    let asked = handoff_prompt(dir, None);
+    let asked = handoff_prompt(dir, None, &HandoffRequest::automatic());
     assert_eq!(
         asked,
-        "This conversation is about to outgrow your context; your topic documents and the note you write now replace it. First, with bash, bring the topic documents in \"/home/owner/.local/share/ghost/topics\" up to date: one Markdown file for each topic this conversation dealt with, named for the topic, its first line a one-line summary, then what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Update a topic's file rather than write a second for it. Then reply with only a short note of where things stand now: what you were in the middle of, and what the owner is waiting for."
+        "This conversation is being handed off: your topic documents and the note you write now replace it. First, with bash, bring the topic documents in \"/home/owner/.local/share/ghost/topics\" up to date. They are your memory once this conversation is gone, so miss nothing that matters: one Markdown file for each topic this conversation dealt with, named for the topic, its first line a one-line summary, then what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Update a topic's file rather than write a second for it, and delete what no longer holds. Then reply with only a short note of where things stand now: what you were in the middle of, and what the owner is waiting for."
     );
-    assert_eq!(crate::text::len(&asked), 740);
+    assert_eq!(crate::text::len(&asked), 843);
+    // As the ghost asked for it: the documents left alone, the conversation kept, and what it wanted minded.
+    let own = HandoffRequest { prompt: Some(" Mind the taxi. ".into()), notes: false, replace: false };
+    assert_eq!(
+        handoff_prompt(dir, Some("- boat.md: Heron"), &own),
+        "Write a handoff note for this conversation, which stays as it is. Leave the topic documents as they are. Reply with only a short note of where things stand now: what you were in the middle of, and what the owner is waiting for.\n\nYou asked this of the handoff when you called for it: Mind the taxi."
+    );
     // The documents there are, so none is written twice.
-    let again = handoff_prompt(dir, Some("- boat.md: Heron\n- taxes.md: Filed"));
+    let again = handoff_prompt(dir, Some("- boat.md: Heron\n- taxes.md: Filed"), &HandoffRequest::automatic());
     assert!(
-        again
-            .contains(" rather than write a second for it; those you have:\n- boat.md: Heron\n- taxes.md: Filed\nThen reply with only a short note "),
+        again.contains(" and delete what no longer holds; those you have:\n- boat.md: Heron\n- taxes.md: Filed\nThen reply with only a short note "),
         "{again}"
     );
 }

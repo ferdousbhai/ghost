@@ -450,52 +450,32 @@ fn takes_printed_output_back_out_of_its_label() {
 }
 
 #[test]
-fn the_model_hands_off_with_a_note_saved_and_a_prompt_that_ends_the_pass() {
+fn the_model_asks_for_a_handoff_and_the_pass_goes_on() {
     let Some(pi) = pi() else { return };
-    let prompt = "## Context\nThe boat is booked for nine.\n\n## Task\nBook the taxi.";
     let server = FakeServer::start(vec![
-        // A note alone is saved, and the pass goes on.
-        Reply::Call("handoff", json!({ "note": { "name": "Boat trip.md", "content": "The Heron, north pier at nine" } })),
-        // Neither is refused, and so is a note that names a path.
         Reply::Call("handoff", json!({})),
-        Reply::Call("handoff", json!({ "note": { "name": "../escape", "content": "x" } })),
-        Reply::Call("handoff", json!({ "prompt": prompt, "note": { "name": "taxi", "content": "# Taxi\nNot booked yet.\n" } })),
-        Reply::Text("never said"),
+        Reply::Call("handoff", json!({ "prompt": " Mind the taxi. ", "notes": false, "replace": false })),
+        Reply::Text("Done."),
     ]);
     let home = Home::new();
-    let input = home.input("Book the boat and the taxi.");
-    let (result, events) = turn(&answerer(&server, &home, &pi), &input);
-    assert_eq!(result, Ok(()));
+    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Book the boat and the taxi."));
+    assert_eq!((result, text(&events).as_str()), (Ok(()), "Done."));
     let requests = server.requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 3);
     assert_eq!(
         requests[0]["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>(),
         ["bash", "question", "handoff"]
     );
-    let ends: Vec<(bool, &str)> = events
-        .iter()
-        .filter_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.as_str())) } else { None })
-        .collect();
-    assert_eq!(
-        ends,
-        vec![
-            (false, "Saved Boat trip.md."),
-            (true, "Nothing was handed off: give a prompt, a note, or both."),
-            (true, "Nothing was handed off: the note's name is a topic, as a file name with no path."),
-            (false, "Saved taxi.md. Handed off."),
-        ]
-    );
-    // The fresh context is to start from the prompt the model wrote, and this pass says no more.
-    assert_eq!(events.last(), Some(&PassEvent::Handoff { prompt: prompt.to_string() }));
-    let topics = input.topics.clone().unwrap();
-    assert_eq!(std::fs::read_to_string(topics.join("Boat trip.md")).unwrap(), "The Heron, north pier at nine\n");
-    assert_eq!(std::fs::read_to_string(topics.join("taxi.md")).unwrap(), "# Taxi\nNot booked yet.\n");
-    assert!(!home.scratch.0.join("ghost").join("escape.md").exists());
+    assert_eq!(requests[1]["messages"].as_array().unwrap().last().unwrap()["content"], "A handoff will be written when this turn ends.");
+    // Each asking reaches ghostd as it was made: with nothing said, the documents are kept and the note replaces.
+    let asked: Vec<&HandoffRequest> =
+        events.iter().filter_map(|event| if let PassEvent::Handoff(request) = event { Some(request) } else { None }).collect();
+    assert_eq!(asked, [&HandoffRequest::automatic(), &HandoffRequest { prompt: Some("Mind the taxi.".into()), notes: false, replace: false }]);
 
     // A handoff's own pass has no such tool.
     let server = FakeServer::start(vec![Reply::Text("noted")]);
     let mut background = home.input("Write the note.");
-    background.topics = None;
+    background.handoff = false;
     assert_eq!(turn(&answerer(&server, &home, &pi), &background).0, Ok(()));
     assert_eq!(server.requests()[0]["tools"].as_array().unwrap().len(), 2);
 }

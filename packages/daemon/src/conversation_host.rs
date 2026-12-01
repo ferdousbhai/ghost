@@ -19,7 +19,7 @@ use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::stable_policy_sections;
 use crate::sidecars::{OwnerQuestion, QuestionOption, read_question, read_read_at, remove_question, write_question, write_read_at};
 use crate::text;
-use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, conversation_messages};
+use crate::turn::{Answerer, Answering, HandoffRequest, NO_MODEL, PassEvent, PassInput, conversation_messages};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -29,8 +29,6 @@ use std::time::{Duration, Instant};
 /// The live tail of a tool's output shown on its card.
 const TOOL_SUMMARY_MAX: usize = 800;
 const MAX_QUESTION_LENGTH: usize = 2_000;
-/// How often one turn may hand itself off: past this a pass has no `handoff` tool, so a model that only hands off ends.
-const MAX_HANDOFFS_A_TURN: usize = 8;
 const MAX_QUESTION_OPTION_LENGTH: usize = 120;
 const MAX_QUESTION_DESCRIPTION_LENGTH: usize = 300;
 const DEFAULT_TRANSCRIPT_LIMIT: usize = 1_000;
@@ -91,6 +89,8 @@ struct State {
     /// The handoff note being written in the background, with its own stop.
     handoff: Option<(u64, Abort)>,
     next_handoff: u64,
+    /// The ghost asked for a handoff in the turn now running (its `handoff` tool): written when the turn ends.
+    asked_handoff: Option<HandoffRequest>,
 }
 
 struct Inner {
@@ -134,8 +134,6 @@ struct PassResult {
     content: Vec<AssistantPart>,
     error: Option<String>,
     aborted: bool,
-    /// The model handed the conversation off (its `handoff` tool): the prompt the turn goes on from.
-    handed: Option<String>,
 }
 
 fn tail(text: &str) -> Option<String> {
@@ -422,17 +420,20 @@ impl ConversationHost {
         let Ok(Some(entries)) = read_log(&self.dir()) else { return };
         let mut history = conversation_messages(&entries);
         let used = self.context_used(&history);
-        let (abort, generation, outgrown) = {
+        let (abort, generation, outgrown, request) = {
             let mut state = self.inner.state.lock().unwrap();
             let outgrown = state.outgrown;
-            let due = !history.is_empty() && (outgrown || used >= self.context_size() * 3 / 4);
+            // The ghost asked for one, or the conversation is past three quarters of the context.
+            let asked = state.asked_handoff.take();
+            let due = !history.is_empty() && (asked.is_some() || outgrown || used >= self.context_size() * 3 / 4);
             if !due || state.shutting_down || state.reserved || state.handoff.is_some() {
                 return;
             }
+            let request = asked.unwrap_or_else(HandoffRequest::automatic);
             state.next_handoff += 1;
             let (generation, abort) = (state.next_handoff, Abort::new());
             state.handoff = Some((generation, abort.clone()));
-            (abort, generation, outgrown)
+            (abort, generation, outgrown, request)
         };
         // Already too long for the note's own request to fit: the note is written from the newest of it that does.
         if outgrown || used >= self.context_size() * 9 / 10 {
@@ -440,7 +441,7 @@ impl ConversationHost {
         }
         let (host, covers) = (self.clone(), entries.len());
         std::thread::spawn(move || {
-            host.write_handoff(history, covers, &abort);
+            host.write_handoff(history, covers, &abort, &request);
             let mut state = host.inner.state.lock().unwrap();
             if state.handoff.as_ref().is_some_and(|(running, _)| *running == generation) {
                 state.handoff = None;
@@ -449,7 +450,7 @@ impl ConversationHost {
         });
     }
 
-    fn write_handoff(&self, history: Vec<Value>, covers: usize, abort: &Abort) {
+    fn write_handoff(&self, history: Vec<Value>, covers: usize, abort: &Abort, request: &HandoffRequest) {
         let counted = self.inner.state.lock().unwrap().context;
         let topics = self.topics_dir();
         // Made for the ghost, private as the conversation is, so its first document needs no `mkdir`.
@@ -460,7 +461,7 @@ impl ConversationHost {
                 return;
             }
         }
-        let prompt = crate::turn::handoff_prompt(&topics, crate::topics::index(&topics).as_deref());
+        let prompt = crate::turn::handoff_prompt(&topics, crate::topics::index(&topics).as_deref(), request);
         // Nobody is watching a handoff, and the owner is not there to be asked.
         let quiet: Emit = Arc::new(|_| {});
         let ask: crate::turn::Ask = Arc::new(|_, _| Err("a handoff asks the owner nothing.".to_string()));
@@ -489,12 +490,14 @@ impl ConversationHost {
             return;
         }
         // The log keeps what the handoff did to the documents; later turns are handed only the note and the index (`conversation_messages`).
+        // A note that replaces nothing covers nothing (`conversation_messages`): it is kept beside the conversation.
+        let covers = if request.replace { covers } else { 0 };
         content.push(AssistantPart::Handoff { text: note, covers, topics: crate::topics::opening(&topics) });
         let logged = LogEntry::Assistant { at: clock::now_iso(), content, error: None };
         if self.require_conversation().is_err() || append_log(&self.dir(), &[logged]).is_err() {
             return;
         }
-        {
+        if request.replace {
             let mut state = self.inner.state.lock().unwrap();
             state.context = None;
             state.outgrown = false;
@@ -549,11 +552,9 @@ impl ConversationHost {
         let dir = self.dir();
         // Every pass's prompt is already the log's last entry: the owner's message, a follow-up, or a hook's feedback.
         let entries = read_log(&dir)?.unwrap_or_default();
-        let mut whole = conversation_messages(&entries);
-        let mut covered = entries.len();
+        let whole = conversation_messages(&entries);
         emit(json!({ "type": "pass" }));
         let mut attempt = 0;
-        let mut handoffs = 0;
         let result = loop {
             // No note could be written and the context is full, or the server has just
             // said so: the newest of it that fits is sent, rather than the turn failing.
@@ -577,21 +578,7 @@ impl ConversationHost {
             let host = self.clone();
             let ask: crate::turn::Ask =
                 Arc::new(move |question, options| host.set_question(question, options).map(|_| ()).map_err(|error| error.to_string()));
-            let mut result = self.run_pass(pass_prompt, history, emit, blocks, abort, ask, handoffs < MAX_HANDOFFS_A_TURN)?;
-            // The model handed the conversation off: its prompt stands for everything before it, in the log as in
-            // every later turn, and this turn goes on from it in a fresh context.
-            if let Some(note) = result.handed.take().filter(|_| result.error.is_none()) {
-                result.content.push(AssistantPart::Handoff { text: note, covers: covered, topics: crate::topics::opening(&self.topics_dir()) });
-                append_log(&dir, &[LogEntry::Assistant { at: clock::now_iso(), content: result.content, error: None }])?;
-                {
-                    let mut state = self.inner.state.lock().unwrap();
-                    state.context = None;
-                    state.outgrown = false;
-                }
-                let entries = read_log(&dir)?.unwrap_or_default();
-                (whole, covered, attempt, handoffs) = (conversation_messages(&entries), entries.len(), 0, handoffs + 1);
-                continue;
-            }
+            let result = self.run_pass(pass_prompt, history, emit, blocks, abort, ask, true)?;
             // Refused for length before anything was said or done: once more, with what fits.
             let refused = result.content.is_empty() && result.error.as_deref().is_some_and(|error| error.starts_with(crate::turn::NO_FIT));
             if !refused || attempt > 0 {
@@ -652,7 +639,6 @@ impl ConversationHost {
         }
         let mut open: Option<Open> = None;
         let mut error: Option<String> = None;
-        let mut handed: Option<String> = None;
         let mut thought_block: Option<String> = None;
         // The reasoning part being written, while nothing has followed it.
         let mut thinking: Option<usize> = None;
@@ -733,12 +719,12 @@ impl ConversationHost {
             PassEvent::Context { tokens, characters } => {
                 self.inner.state.lock().unwrap().context = Some((tokens, characters));
             }
-            PassEvent::Handoff { prompt } => handed = Some(prompt),
+            // Written once the turn is over (`start_handoff_if_due`); the newest asking stands.
+            PassEvent::Handoff(request) => self.inner.state.lock().unwrap().asked_handoff = Some(request),
         };
 
         let env = self.inner.env.clone();
-        let topics = may_hand_off.then(|| self.topics_dir());
-        let input = PassInput { prompt, history, persona, cwd: dir.clone(), env, abort: abort.clone(), ask, topics };
+        let input = PassInput { prompt, history, persona, cwd: dir.clone(), env, abort: abort.clone(), ask, handoff: may_hand_off };
         let outcome = answerer.turn(&input, &mut on_event);
         if let Err(failure) = outcome
             && !abort.is_aborted()
@@ -747,9 +733,9 @@ impl ConversationHost {
         }
         close_block(&mut open, &mut content, emit);
         if abort.is_aborted() {
-            return Ok(PassResult { content, error: Some("Turn aborted.".to_string()), aborted: true, handed: None });
+            return Ok(PassResult { content, error: Some("Turn aborted.".to_string()), aborted: true });
         }
-        Ok(PassResult { content, error, aborted: false, handed })
+        Ok(PassResult { content, error, aborted: false })
     }
 
     /// The owner's devices that get an alert when a turn ends (CONTRACTS.md "Push alerts").

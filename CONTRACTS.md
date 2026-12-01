@@ -695,24 +695,28 @@ follows goes on from that result with no message of its own beside it. pi
 starts a pass only on a prompt, so that pass is started on one the extension
 keeps from the model. A stop hook's words answer nothing. The log keeps the
 owner's message as theirs, which is what every client shows.
-`handoff({ prompt?, note? })` is the model handing the conversation off
-itself, either part or both. pi has handoff only as a command a person
-types (`/handoff <goal>`, which has a second model call write a
-self-contained prompt for a new session); here the model that holds the
-conversation writes that prompt, in the same form: the context and decisions
-that matter, the files, then the task.
+`handoff({ prompt?, notes?, replace? })` is the ghost asking for a handoff
+itself: when its context is nearly full, or a piece of work is done. The
+call returns at once and the turn goes on; the handoff is written in the
+background once the turn ends, by the same pass that ghostd starts on its own
+when a turn ends past three quarters of the context (below). That pass is a
+copy of the ghost, handed the whole conversation, with its shell and no
+`question` or `handoff` of its own.
 
-- `note: { name, content }` creates or replaces a topic document
-  (`topics/<name>.md`; a name with a path is refused), and the pass goes on.
-- `prompt` ends the pass. ghostd logs it as the conversation's handoff note,
-  which stands for everything before it in every later turn, and the turn
-  goes on at once in a fresh pass handed the prompt alone. A turn may hand
-  itself off 8 times; past that its passes have no such tool.
+- By default it first brings the topic documents up to date: it writes,
+  updates and deletes them so that nothing that matters is only in the
+  conversation. `notes: false` leaves them as they are.
+- Then it writes the note. By default the note replaces the conversation it
+  was written from in every later turn, which is also how a conversation is
+  kept within the model's context. `replace: false` keeps the conversation
+  as it is: the note is logged beside it and covers nothing.
+- `prompt` is whatever the ghost wants that pass to know or attend to; it is
+  put after the pass's own instruction.
 
 A model cannot see how full its context is, so past three quarters the
 extension tells it, as the last thing in each request and nowhere in what it
 has already read: `Your context is 78% full. Hand off now with the handoff
-tool.` A handoff's own background pass has no `handoff` tool.
+tool.`
 
 `bash(command)` is a command line run as the owner in the conversation's
 directory, with the conversation's environment, no sandbox and no

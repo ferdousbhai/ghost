@@ -94,12 +94,13 @@ Git history.
      fewer tokens a request, and no less reliable on Claude Opus 5.5
      (`packages/daemon/dev/tool-eval`).
   6. Done (2026-12-01), not released: the ghost asks with pi's `question`
-     tool, the owner's answer coming back as that call's result, and hands
-     the conversation off itself with a `handoff` tool (a note saved as a
-     topic document, a prompt a fresh pass carries the turn on from, or
-     both), told when its context passes three quarters. Each was tried once
-     on Claude Opus 5.5 through a scratch daemon. The background handoff and
-     the trim to the newest part are still there behind it.
+     tool, the owner's answer coming back as that call's result, and asks
+     for a handoff itself with a `handoff` tool: the background pass that
+     keeps the topic documents and writes the note, with what the ghost
+     wants minded, and optionally without touching the documents or without
+     replacing the conversation. It is told when its context passes three
+     quarters. The question was tried on Claude Opus 5.5 through a scratch
+     daemon. The trim to the newest part is still there behind the handoff.
 
 ## Releases
 

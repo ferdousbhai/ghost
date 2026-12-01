@@ -41,11 +41,25 @@ pub enum PassEvent {
         tokens: u64,
         characters: usize,
     },
-    /// The model handed the conversation off (its `handoff` tool): this prompt replaces all before it, and the
-    /// turn goes on from it in a fresh context.
-    Handoff {
-        prompt: String,
-    },
+    /// The model asked for a handoff (its `handoff` tool): one is written in the background once the turn ends.
+    Handoff(HandoffRequest),
+}
+
+/// A handoff as it is asked for: by the ghost's `handoff` tool, or by ghostd as the context fills (`automatic`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HandoffRequest {
+    /// What the ghost wants the handoff's writer to know or attend to.
+    pub prompt: Option<String>,
+    /// Whether the topic documents are brought up to date first.
+    pub notes: bool,
+    /// Whether the note replaces the conversation before it in later turns.
+    pub replace: bool,
+}
+
+impl HandoffRequest {
+    pub fn automatic() -> Self {
+        Self { prompt: None, notes: true, replace: true }
+    }
 }
 
 pub struct PassInput {
@@ -61,9 +75,8 @@ pub struct PassInput {
     pub abort: Abort,
     /// Puts a question to the owner in this conversation (the `question` tool).
     pub ask: Ask,
-    /// Where the `handoff` tool saves a note: the ghost's topic documents. None, the pass has no such tool
-    /// (it is itself a handoff's).
-    pub topics: Option<PathBuf>,
+    /// Whether the pass has the `handoff` tool: a handoff's own pass has none.
+    pub handoff: bool,
 }
 
 /// The question and the answers offered; an error is said to the model.
@@ -138,19 +151,13 @@ pub(crate) fn local_tools() -> Value {
         "type": "function",
         "function": {
             "name": "handoff",
-            "description": "Hand off when your context is nearly full or the work moves on. `prompt` restarts you with only that prompt in place of this conversation: make it self-contained (context, decisions, files, then the task). `note` saves a topic document for later. Give either or both.",
+            "description": "Have this conversation handed off once the turn ends: in the background a copy of you brings your topic documents up to date from it, then writes the note that replaces it. Call it when your context is nearly full or a piece of work is done.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "prompt": { "type": "string" },
-                    "note": {
-                        "type": "object",
-                        "properties": {
-                            "name": { "type": "string", "description": "The topic, as a file name" },
-                            "content": { "type": "string", "description": "The whole document, its first line a summary" },
-                        },
-                        "required": ["name", "content"],
-                    },
+                    "prompt": { "type": "string", "description": "Anything to tell the copy that writes it" },
+                    "notes": { "type": "boolean", "description": "false leaves the topic documents as they are" },
+                    "replace": { "type": "boolean", "description": "false keeps the conversation, with the note beside it" },
                 },
             },
         },
@@ -194,19 +201,33 @@ fn tool_message(id: &str, name: &str, args: &Value, output: Option<&str>) -> Val
     json!({ "role": "tool", "tool_call_id": id, "content": content })
 }
 
-/// What the ghost is asked, in the background, once the conversation nears
-/// the model's context: to bring its topic documents (`topics.rs`) up to
-/// date with its shell, then to write the note that, with them, replaces the
-/// conversation. It is sent as the conversation's next message, so the
+/// What a handoff's writer is asked, in the background: to bring the ghost's
+/// topic documents (`topics.rs`) up to date with its shell, unless the
+/// request leaves them, then to write the note that, with them, replaces the
+/// conversation, or is kept beside it. It is sent as the conversation's next message, so the
 /// server has already read everything before it. `index` is the documents
 /// there are, so none is written twice.
-pub fn handoff_prompt(topics_dir: &Path, index: Option<&str>) -> String {
-    let have = index.map_or_else(String::new, |index| format!("; those you have:\n{index}\n"));
-    let then = if have.is_empty() { ". Then" } else { "Then" };
-    format!(
-        "This conversation is about to outgrow your context; your topic documents and the note you write now replace it. First, with bash, bring the topic documents in {} up to date: one Markdown file for each topic this conversation dealt with, named for the topic, its first line a one-line summary, then what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Update a topic's file rather than write a second for it{have}{then} reply with only a short note of where things stand now: what you were in the middle of, and what the owner is waiting for.",
-        crate::persona::quoted_path(topics_dir)
-    )
+pub fn handoff_prompt(topics_dir: &Path, index: Option<&str>, request: &HandoffRequest) -> String {
+    let mut asked = if request.replace {
+        "This conversation is being handed off: your topic documents and the note you write now replace it.".to_string()
+    } else {
+        "Write a handoff note for this conversation, which stays as it is.".to_string()
+    };
+    if request.notes {
+        let have = index.map_or_else(String::new, |index| format!("; those you have:\n{index}\n"));
+        let then = if have.is_empty() { ". Then reply" } else { "Then reply" };
+        asked.push_str(&format!(
+            " First, with bash, bring the topic documents in {} up to date. They are your memory once this conversation is gone, so miss nothing that matters: one Markdown file for each topic this conversation dealt with, named for the topic, its first line a one-line summary, then what the owner asked for and decided; what you did and found, with the commands that mattered and their results; what is still open; and anything you were told to remember. Be exact about names, paths, numbers and dates. Update a topic's file rather than write a second for it, and delete what no longer holds{have}{then}",
+            crate::persona::quoted_path(topics_dir)
+        ));
+    } else {
+        asked.push_str(" Leave the topic documents as they are. Reply");
+    }
+    asked.push_str(" with only a short note of where things stand now: what you were in the middle of, and what the owner is waiting for.");
+    if let Some(prompt) = request.prompt.as_deref().map(str::trim).filter(|prompt| !prompt.is_empty()) {
+        asked.push_str(&format!("\n\nYou asked this of the handoff when you called for it: {prompt}"));
+    }
+    asked
 }
 const HANDOFF_OPENING: &str = "The conversation before this was handed off. Its note:\n\n";
 /// The prefix Claude Code and Codex put on a Stop hook's continuation prompt.
@@ -232,7 +253,8 @@ pub fn conversation_messages(entries: &[LogEntry]) -> Vec<Value> {
     // The newest handoff note, then everything it does not cover: what was said while it was being written, and since.
     let note = entries.iter().enumerate().rev().find_map(|(index, entry)| match entry {
         LogEntry::Assistant { content, .. } => content.iter().find_map(|part| match part {
-            AssistantPart::Handoff { text, covers, topics } => Some(((*covers).min(index), text.as_str(), topics.as_deref())),
+            // One that covers nothing was kept beside the conversation, and replaces none of it.
+            AssistantPart::Handoff { text, covers, topics } if *covers > 0 => Some(((*covers).min(index), text.as_str(), topics.as_deref())),
             _ => None,
         }),
         _ => None,
