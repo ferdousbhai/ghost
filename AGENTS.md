@@ -4,7 +4,7 @@
 
 Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at the bottom of the screen, a page for reaching it from a phone, and Bash browser automation.
 
-`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md`; an in-place edit of `CLAUDE.md` turns the link into a diverging copy.
+`CLAUDE.md` holds one line, `@AGENTS.md`, which has Claude Code read this file: edit `AGENTS.md`. No symbolic link is tracked in this repository, since Omarchy's plugin tools refuse one.
 
 ## Authoritative contract
 
