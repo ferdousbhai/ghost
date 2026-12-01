@@ -30,6 +30,11 @@ if [[ -f $plugin/manifest.json ]]; then
     sleep 1
   done
   [[ -n $placed ]] || echo "The ghost was not put on the bar. To put it there: omarchy bar put ferdousbhai.ghost --section right"
+  # A shell that is running keeps the widget it loaded: it reads the files of an update and fails on them
+  # ("File name case mismatch" for a file that is new), so only a restart of the shell shows the new one.
+  if pgrep -x quickshell >/dev/null 2>&1; then
+    echo "To load this version's widget, restart Omarchy's shell: omarchy restart shell"
+  fi
 fi
 
 echo ""
