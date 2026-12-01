@@ -929,36 +929,6 @@ fn a_conversation_that_outgrew_the_context_mid_turn_is_handed_off_from_what_stil
     assert!(calls[3].prompt.ends_with("a note of what fits\n\nthird"), "{}", &calls[3].prompt[..80]);
 }
 
-// As pi keeps the newest of a session after compacting it: a handoff covers what is older, its note is
-// written from that alone, and the newest turns stay as they were said, after the note.
-#[test]
-fn a_handoff_covers_the_older_part_and_the_newest_turns_stay_as_they_were_said() {
-    let home = Scratch::new();
-    // More than the tail holds (a quarter of this context), and less than starts a handoff by itself.
-    let long = "x".repeat(30_000);
-    let fake = Fake::new(replies(&[&long, "At nine.", "Boats were explained at length.", "Yes."]));
-    let host = home.host(&fake);
-    turn(&host, "tell me about boats");
-    turn(&host, "and when does it leave?");
-    host.request_handoff().unwrap();
-    fake.wait_for_calls(3);
-    // The note is written from the older turn alone.
-    let handoff = &fake.calls()[2];
-    assert_eq!(handoff.prompt, handoff_prompt(&home));
-    assert_eq!(handoff.history, vec![json!({ "role": "user", "content": "tell me about boats" }), json!({ "role": "assistant", "content": long })]);
-    // The next turn waits for it, and is handed the note and then the newest turn, word for word.
-    turn(&host, "sure?");
-    let after = &fake.calls()[3];
-    assert_eq!(after.history.len(), 2, "{:?}", after.history);
-    assert!(
-        after.history[0]["content"].as_str().unwrap().ends_with("Boats were explained at length.\n\nand when does it leave?"),
-        "{:?}",
-        after.history[0]
-    );
-    assert_eq!(after.history[1], json!({ "role": "assistant", "content": "At nine." }));
-    assert_eq!(after.prompt, "sure?");
-}
-
 // A request the server refuses for length is not sent again with its older part cut away: the
 // conversation is handed off inside the turn, as pi compacts and retries, and the turn runs once more from the note.
 #[test]

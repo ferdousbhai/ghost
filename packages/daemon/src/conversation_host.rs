@@ -131,9 +131,6 @@ struct OwnerCommand {
 }
 
 /// One pass: what it said and did, and how it ended.
-/// How much of the newest conversation stays as it was said after a handoff, in tokens: pi's `keepRecentTokens`.
-const KEEP_RECENT_TOKENS: u64 = 20_000;
-
 /// What a turn fails with when the conversation no longer fits and could not be handed off.
 const NO_NOTE: &str = "The conversation no longer fits the model's context, and no handoff note could be written. Try again, or start over.";
 
@@ -510,35 +507,6 @@ impl ConversationHost {
         }
     }
 
-    /// Where a handoff of `entries[..upto]` stops: it covers what is before,
-    /// and the newest turns after it stay as they were said, the tail pi keeps
-    /// after a compaction (`KEEP_RECENT_TOKENS`, a quarter of a smaller
-    /// context). The tail starts at a message of the owner's, so no turn is
-    /// cut in two. Where that would leave the note nothing new to cover (the
-    /// ghost asked for a handoff of a short conversation), it covers it all.
-    fn handoff_cut(&self, entries: &[LogEntry], upto: usize) -> usize {
-        let budget = (KEEP_RECENT_TOKENS.min(self.context_size() / 4) as f64 * self.characters_per_token()) as usize;
-        let handed = |entry: &LogEntry| matches!(entry, LogEntry::Assistant { content, .. } if content.iter().any(|part| matches!(part, AssistantPart::Handoff { .. })));
-        // Everything up to the last handoff's own entry is already covered or skipped.
-        let floor = entries[..upto].iter().rposition(handed).map_or(0, |at| at + 1);
-        let (mut cut, mut kept) = (upto, 0);
-        while cut > floor {
-            kept += crate::turn::characters(&conversation_messages(&entries[cut - 1..cut]));
-            if kept > budget {
-                break;
-            }
-            cut -= 1;
-        }
-        // All of it is within the tail: nothing older is left for a note to cover.
-        if cut == floor {
-            return upto;
-        }
-        while cut < upto && !matches!(entries[cut], LogEntry::User { .. }) {
-            cut += 1;
-        }
-        cut
-    }
-
     /// The conversation grows as long as the model's context permits. Once a
     /// turn ends past three quarters of it, the ghost hands off in the
     /// background, asked as the conversation's own next message: it brings
@@ -551,9 +519,9 @@ impl ConversationHost {
             return;
         }
         let Ok(Some(entries)) = read_log(&self.dir()) else { return };
-        let used = self.context_used(&conversation_messages(&entries));
-        let covers = self.handoff_cut(&entries, entries.len());
-        let mut history = conversation_messages(&entries[..covers]);
+        let mut history = conversation_messages(&entries);
+        let used = self.context_used(&history);
+        let covers = entries.len();
         let (abort, generation, outgrown) = {
             let mut state = self.inner.state.lock().unwrap();
             let outgrown = state.outgrown;
@@ -698,7 +666,7 @@ impl ConversationHost {
     /// newest of the conversation that fits, up to the message the turn is
     /// answering, which stays after it. Whether a note was written.
     fn hand_off_within_turn(&self, entries: &[LogEntry], emit: &Emit, abort: &Abort) -> bool {
-        let covers = self.handoff_cut(entries, entries.len().saturating_sub(1));
+        let covers = entries.len().saturating_sub(1);
         let history = self.fitting(conversation_messages(&entries[..covers]));
         if history.is_empty() {
             return false;

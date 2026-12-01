@@ -753,13 +753,10 @@ with that list after it, in place of those entries and of the handoff's own
 pass. The note opens by saying that `ghost show` prints the whole
 conversation, so the ghost can look up what a note left out.
 
-A handoff covers the older part of the conversation and is written from
-that alone. The newest turns, 20,000 tokens of them at most (pi's
-`keepRecentTokens`) or a quarter of a smaller context, are not covered:
-they follow the note as they were said, starting at a message of the
-owner's so that no turn is cut in two. They are not kept twice: the next
-handoff covers them. Where the whole conversation since the last note is
-within that tail, the handoff covers all of it. The log and every client still hold the whole conversation. A handoff
+A handoff covers the whole conversation before it and keeps none of it
+word for word, as a handoff in pi-durable starts a new context from its
+note alone: a tail of recent turns is compaction's, and Ghost does not
+compact. What is said after the note follows it. The log and every client still hold the whole conversation. A handoff
 that ends without a note, or is stopped, logs nothing and is tried again
 after the next turn (from the newest part that fits, when it was the handoff
 that outgrew the context); what it had already written to the notes stays.
@@ -776,8 +773,8 @@ A turn the conversation no longer fits (the context is full, or the server
 refuses the request for length before anything is said) is handled as pi
 handles its own sessions: the conversation is handed off inside the turn,
 which waits saying so, and the turn runs once more from the note. That
-handoff covers what one after a turn would, up to the message being
-answered, and is written from the newest of it that fits. If no note is written, or the request is
+handoff covers everything before the message being answered and is written
+from the newest of it that fits. If no note is written, or the request is
 refused again, the turn fails saying so. A conversation is never sent with
 its older part cut away and nothing in its place.
 
