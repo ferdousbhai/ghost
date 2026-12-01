@@ -39,7 +39,7 @@ done
 
 # The widget for Omarchy's bar: plain files the shell reads once the owner's
 # plugins folder links here (omarchy-install-ai-ghost).
-for file in manifest.json Widget.qml Card.qml i18n/en.json; do
+for file in manifest.json Widget.qml Card.qml Glow.qml i18n/en.json; do
   install -Dm644 "$source_root/packages/plugin/$file" "$pkgdir/usr/share/ghost/omarchy-plugin/$file"
 done
 

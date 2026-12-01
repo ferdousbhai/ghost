@@ -131,7 +131,8 @@ what arrives.
 
 Once you send a message the prompt fades away and the screen is yours while
 the ghost works. The ghost's icon in Omarchy's bar is yellow while it works
-and turns red when it has answered or has a question for you. A click on it
+and turns red when it has answered or has a question for you; a ring of
+light round the screen's edges says so too, for a few seconds. A click on it
 summons the prompt, with what the ghost said above it; a right click shows what
 answers, its open question, a running turn's command with Stop, and whether
 your phone can reach it.

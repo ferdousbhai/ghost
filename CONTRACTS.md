@@ -217,6 +217,13 @@ copy. The card shows no word of the conversation but an open question, and it
 has no settings: which model answers is chosen in a terminal, where what that
 costs is said.
 
+The same plugin is a service too (`Glow.qml`): when a turn ends with
+something for the owner, an answer not yet looked at or a question, a ring
+of light runs round every screen's edges from the bottom centre, flows for
+a few seconds in the theme's colours and fades. It takes no input, plays
+at no other time, and not at all with Omarchy's animations off. An answer
+the bar had on screen, which is read by then, lights nothing.
+
 The widget asks the daemon nothing and polls nothing. ghostd says how the
 ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
 file 0600, replaced whole), whenever that changes and every half minute, and

@@ -21,7 +21,9 @@ fn asked(source: &str) -> Vec<String> {
 fn the_manifest_names_the_widget_and_every_string_it_asks_for_is_shipped() {
     let manifest: Value = serde_json::from_str(&read("manifest.json")).unwrap();
     assert_eq!(manifest["id"], "ferdousbhai.ghost");
-    assert_eq!(manifest["kinds"], serde_json::json!(["bar-widget"]));
+    assert_eq!(manifest["kinds"], serde_json::json!(["service", "bar-widget"]));
+    // The service is the ring of light that says the ghost is ready; it draws no words.
+    assert!(read(manifest["entryPoints"]["service"].as_str().unwrap()).contains("ghost-ready"));
     let widget = manifest["entryPoints"]["barWidget"].as_str().unwrap();
     let (widget, card) = (read(widget), read("Card.qml"));
     let strings: Value = serde_json::from_str(&read("i18n/en.json")).unwrap();
