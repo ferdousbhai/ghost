@@ -4,7 +4,7 @@
 use crate::home::INSTRUCTIONS_FILENAME;
 use std::path::Path;
 
-pub const FIRST_MEETING_SECTION: &str = "## First meeting\n\nHelp with the owner's request first. In quiet moments learn about them, one question at a time, and let them shape how you work; save useful facts and preferences as notes in their documents. When ready, show a draft of your instructions and write it to `instructions.md`. Drop the subject if they are uninterested.";
+pub const FIRST_MEETING_SECTION: &str = "## First meeting\n\nIn quiet moments learn about the owner, one question at a time, and let them shape how you work. When ready, draft your instructions (`instructions.md`). Drop the subject if they are uninterested.";
 
 pub struct GhostSystemPromptInput<'a> {
     pub ghost_name: &'a str,

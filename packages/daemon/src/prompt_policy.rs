@@ -27,7 +27,7 @@ fn ghost_policy(coding_agent: Option<&str>) -> String {
 /// The owner's own directory: deliverables and the ghost's notes.
 fn render_owner_context_policy(documents_dir: &Path) -> String {
     format!(
-        "## Owner context\n{} is the owner's documents directory: a file made for them goes where they asked, else here. Its `Notes` folder (Markdown, shared with the owner) is your lasting state, kept current unasked: read the note that covers a task before starting, and update it in the same turn a fact arrives or the task advances, rather than add a second. `Reminders/<List>.md` (`- [ ] text 📅 YYYY-MM-DD`) is the owner's to-do list: add what now waits on them, tick what they say is done; your own later work is a timer (background). Store no secrets there.",
+        "## Owner context\n{} is the owner's documents directory, the default place for a file made for them. Its `Notes` folder (Markdown, shared with the owner) is your lasting state, kept current unasked: read the note that covers a task before starting, and update it in the same turn a fact arrives or the task advances, rather than add a second. `Reminders/<List>.md` (`- [ ] text 📅 YYYY-MM-DD`) is the owner's to-do list: add what now waits on them, tick what they say is done; your own later work is a timer (background). Store no secrets there.",
         quoted_path(documents_dir)
     )
 }
@@ -118,7 +118,7 @@ mod tests {
 
     /// The exact rendered size of each when its ceiling was last set.
     const CEILINGS: [(&str, usize); 5] =
-        [("Instructions file", 349), ("Ghost", 1124), ("Owner context", 575), ("First meeting", 333), ("Tools", 651)];
+        [("Instructions file", 349), ("Ghost", 1124), ("Owner context", 564), ("First meeting", 214), ("Tools", 651)];
 
     /// The instructions-file section is internal to the prompt builder, so it is
     /// measured where it is shipped: in a prompt built with an unwritten
