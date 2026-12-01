@@ -161,7 +161,7 @@ fn a_question_through_pi_is_put_to_the_owner_and_ends_the_turn() {
     // The tool is pi's own `question`, in its words and shape: any number of options, each a label and what it means.
     let declared = &requests[0]["tools"][1]["function"];
     assert_eq!(declared["name"], "question");
-    assert_eq!(declared["description"], "Ask the user a question and let them pick from options. Use when you need user input to proceed.");
+    assert_eq!(declared["parameters"]["properties"]["options"]["description"], "Your recommendation first");
     assert_eq!(declared["parameters"]["properties"]["options"]["items"]["required"], json!(["label"]));
     let labels = ["The pier", "The quay", "The road", "The ferry", "The bridge"].map(String::from).to_vec();
     assert_eq!(*home.asked.lock().unwrap(), vec![("Which way?".to_string(), labels)]);
@@ -545,10 +545,6 @@ fn a_model_whose_context_is_nearly_full_is_told_to_hand_off() {
     assert_eq!(turn(&answerer, &long).0, Ok(()));
     let requests = server.requests();
     let last = |request: &Value| request["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
-    assert!(!last(&requests[0]).contains("Hand off now"), "{}", last(&requests[0]));
-    assert!(
-        last(&requests[1]).contains("and now?") && last(&requests[1]).contains("% full. Hand off now with the handoff tool."),
-        "{}",
-        last(&requests[1])
-    );
+    assert!(!last(&requests[0]).contains("Consider a handoff"), "{}", last(&requests[0]));
+    assert!(last(&requests[1]).contains("and now?") && last(&requests[1]).contains("% full. Consider a handoff."), "{}", last(&requests[1]));
 }

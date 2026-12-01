@@ -713,9 +713,11 @@ that same newest part.
 It offers three tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `handoff`
 (below), `bash` with no
 description, which its name and one parameter make unnecessary, and
-`question`, in the name, words and shape of pi's own `question` tool, because
-models have met pi's tools and need not be taught Ghost's.
-Every declared word is sent with every request. pi's own `bash`, `read`,
+`question`, in the name and shape of pi's own `question` tool, because
+models have met pi's tools and need not be taught Ghost's. Its one
+description is on its options: `Your recommendation first`.
+Every declared word is sent with every request, so a tool or a parameter
+whose name says what it is has no description. pi's own `bash`, `read`,
 `edit` and `write` were tried on 2026-12-01 and dropped: declaring them cost
 about 1,050 more tokens a request, and on Claude Opus 5.5 the bare shell did
 every file task as reliably
@@ -766,8 +768,8 @@ named as pi names the same things:
 
 A model cannot see how full its context is, so past three quarters the
 extension tells it, as the last thing in each request and nowhere in what it
-has already read: `Your context is 78% full. Hand off now with the handoff
-tool.`
+has already read: `Your context is 78% full. Consider a handoff.` It is a
+suggestion: when to hand off is the model's to judge.
 
 `bash(command)` is a command line run as the owner in the conversation's
 directory, with the conversation's environment, no sandbox and no

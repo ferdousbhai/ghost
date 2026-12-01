@@ -71,7 +71,7 @@ export default function (pi: any) {
     const room = ctx?.model?.contextWindow;
     const full = handoff && usage?.tokens && room && usage.tokens >= (room * 3) / 4;
     if (full) {
-      const told = { type: "text", text: `Your context is ${Math.round((usage.tokens / room) * 100)}% full. Hand off now with the handoff tool.` };
+      const told = { type: "text", text: `Your context is ${Math.round((usage.tokens / room) * 100)}% full. Consider a handoff.` };
       const end = messages[messages.length - 1];
       messages =
         end?.role === "user" && Array.isArray(end.content)
@@ -163,7 +163,7 @@ export default function (pi: any) {
   pi.registerTool({
     name: "question",
     label: "question",
-    description: declared("question").description,
+    description: declared("question").description ?? "",
     parameters: declared("question").parameters,
     async execute(_id: string, params: any) {
       const question = typeof params?.question === "string" ? params.question.trim() : "";

@@ -124,7 +124,7 @@ pub trait Answerer: Send + Sync {
 
 /// The tools, as the chat API is told of them: `bash` with no description,
 /// since its name and its one parameter say what it is, and `question` in the
-/// words and shape of pi's own, which models have met. Every description is
+/// name and shape of pi's own, which models have met, with one description: where the recommendation goes. Every description is
 /// sent with every request, so each is in the prompt budget (`prompt_policy.rs`).
 pub(crate) fn local_tools() -> Value {
     json!([{
@@ -137,19 +137,18 @@ pub(crate) fn local_tools() -> Value {
         "type": "function",
         "function": {
             "name": "question",
-            "description": "Ask the user a question and let them pick from options. Use when you need user input to proceed.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "question": { "type": "string", "description": "The question to ask the user" },
+                    "question": { "type": "string" },
                     "options": {
                         "type": "array",
-                        "description": "Options for the user to choose from, your recommendation first",
+                        "description": "Your recommendation first",
                         "items": {
                             "type": "object",
                             "properties": {
-                                "label": { "type": "string", "description": "Display label for the option" },
-                                "description": { "type": "string", "description": "Optional description shown below label" },
+                                "label": { "type": "string" },
+                                "description": { "type": "string" },
                             },
                             "required": ["label"],
                         },
@@ -162,13 +161,13 @@ pub(crate) fn local_tools() -> Value {
         "type": "function",
         "function": {
             "name": "handoff",
-            "description": "Hand off this conversation when the turn ends. In the background, a copy of you updates your notes from the conversation, then writes the handoff note that replaces it. Call this when your context is almost full or a piece of work is complete.",
+            "description": "After this turn, a copy of you updates your notes and writes the note that replaces this conversation. Use it when a piece of work is complete.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "instructions": { "type": "string", "description": "What the handoff should attend to" },
-                    "updateNotes": { "type": "boolean", "description": "Bring the notes up to date first (default true)" },
-                    "compact": { "type": "boolean", "description": "Replace this conversation with the handoff note (default true); false keeps both" },
+                    "instructions": { "type": "string", "description": "What the copy must attend to" },
+                    "updateNotes": { "type": "boolean", "description": "Default true" },
+                    "compact": { "type": "boolean", "description": "Default true. False keeps the conversation" },
                 },
             },
         },
@@ -228,13 +227,13 @@ pub fn handoff_prompt(notes_dir: &Path, listing: Option<&str>, request: &Handoff
         let have = listing.map_or_else(String::new, |listing| format!(" The notes are:\n{listing}\n"));
         let then = if have.is_empty() { " Then reply" } else { "Then reply" };
         asked.push_str(&format!(
-            " First, update your notes. Use read, edit and write: they work only on the files of {}. The notes are your memory after this conversation is gone, and the owner reads them too. Record everything that matters: what the owner asked for and decided; what you did and found, with the important commands and their results; what is still open; and anything you were told to remember. Give exact names, paths, numbers and dates. Read a note before you change it. Update the note that covers a subject; do not write a second. To delete a note that is no longer true, write its file empty.{have}{then}",
+            " First, update your notes with read, edit and write, which work only on the files of {}. The owner reads them too. Record what matters: what the owner asked for and decided, what you did and found, what is still open, and what you were told to remember. Give exact names, paths, numbers and dates. Update the note that covers a subject; do not write a second. To delete a note, write its file empty.{have}{then}",
             crate::persona::quoted_path(notes_dir)
         ));
     } else {
         asked.push_str(" Leave your notes as they are. Reply");
     }
-    asked.push_str(" with only a short handoff note. Say where things stand now: what you were doing, and what the owner waits for.");
+    asked.push_str(" with only a short handoff note: what you were doing, and what the owner waits for.");
     if let Some(instructions) = request.instructions.as_deref().map(str::trim).filter(|instructions| !instructions.is_empty()) {
         asked.push_str(&format!("\n\nWhen you called for the handoff, you asked for this: {instructions}"));
     }

@@ -31,7 +31,7 @@ fn instructions_policy_section(home_dir: &Path) -> String {
     [
         "## Instructions file".to_string(),
         format!(
-            "{instructions_path} holds your instructions: how you write, how you show things, and the owner's standing instructions. It can have at most 20,000 characters. Show the owner a draft and get their yes before you write it. Do not rewrite it for another person."
+            "{instructions_path} holds your instructions: how you write, how you show things, and the owner's standing instructions. It can have at most 20,000 characters. Show the owner a draft and get their yes before you write it."
         ),
     ]
     .join("\n")
@@ -70,6 +70,6 @@ mod tests {
         assert!(prompt.starts_with(
             "# Casper\n\nI print.\n\n\n## Instructions file\n\"/home/owner/.local/share/ghost/instructions.md\" holds your instructions"
         ));
-        assert!(prompt.ends_with("Do not rewrite it for another person.\n\n## Extra\nmore\n"));
+        assert!(prompt.ends_with("get their yes before you write it.\n\n## Extra\nmore\n"));
     }
 }
