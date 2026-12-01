@@ -193,7 +193,8 @@ Column {
         anchors.right: arrow.left
         anchors.leftMargin: Style.spacing.controlPaddingX
         anchors.verticalCenter: parent.verticalCenter
-        text: card.widget.chosen !== "" ? card.widget.chosen : card.words.t("card.model.own")
+        // The model in use: the one named, else pi's own by the name pi gives it.
+        text: card.widget.chosen !== "" ? card.widget.chosen : card.widget.answering !== "" ? card.widget.answering : card.words.t("card.model.own")
       }
       Plain {
         id: arrow

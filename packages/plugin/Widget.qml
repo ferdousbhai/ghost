@@ -116,6 +116,8 @@ BarWidget {
   // How it stands, in the widget's own words: nothing a file wrote reaches
   // the bar's tooltip, which may read its text as markup.
   readonly property string standing: strings.t("state." + state_)
+  // The name of what answers, as ghostd has it from pi; "" where it has none.
+  readonly property string answering: fresh && said.model && typeof said.model === "object" ? clipped(said.model.name, nameLength) : ""
   // What answers, in a line.
   readonly property string answers: {
     if (!fresh) return ""
@@ -150,13 +152,16 @@ BarWidget {
   readonly property string showing: provider !== "" && providers.indexOf(provider) !== -1 ? provider
     : chosen.indexOf("/") > 0 && providers.indexOf(chosen.slice(0, chosen.indexOf("/"))) !== -1 ? chosen.slice(0, chosen.indexOf("/"))
     : providers.length > 0 ? providers[0] : ""
-  // Every model of a provider in pi's own order, which is the order its picker and `pi --list-models` have, with
-  // the one in use before them.
+  // A provider's models, the latest version of each, in pi's own order, with the one in use before them.
   function modelsOf(name) {
     var out = []
     for (var i = 0; i < models.length; i++) if (models[i].provider === name) out.push(models[i].model)
-    var used = chosen.indexOf(name + "/") === 0 ? out.indexOf(chosen.slice(name.length + 1)) : -1
-    if (used > 0) out.unshift(out.splice(used, 1)[0])
+    // The one in use, though it be an earlier version than the list offers.
+    if (chosen.indexOf(name + "/") === 0) {
+      var used = chosen.slice(name.length + 1), at = out.indexOf(used)
+      if (at > 0) out.splice(at, 1)
+      if (at !== 0) out.unshift(used)
+    }
     return out
   }
   Process {
@@ -166,7 +171,8 @@ BarWidget {
       onStreamFinished: {
         var kept = []
         try {
-          var listed = JSON.parse(String(text)).models
+          // The latest version of each model: the card's list is short, and `ghost model list` has every one.
+          var listed = JSON.parse(String(text)).latest
           for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 400; i++) {
             var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
             if (/^[A-Za-z0-9._:@-]{1,64}$/.test(provider) && /^[A-Za-z0-9._:@\/-]{1,120}$/.test(model)) kept.push({ provider: provider, model: model })
@@ -250,7 +256,9 @@ BarWidget {
       : (root.bar ? root.bar.urgent : Commons.Color.urgent)
     dimmed: root.state_ === "away"
     // While it works, what it is doing: the command it runs, or the line it is thinking or writing.
-    tooltipText: root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing) : strings.t("tooltip.hint").arg(root.standing)
+    // At rest there is nothing to say but what a click does.
+    tooltipText: root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
+      : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing)
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
       else if (mouseButton === Qt.LeftButton) root.summon()

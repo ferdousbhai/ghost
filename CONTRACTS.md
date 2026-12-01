@@ -218,9 +218,11 @@ command it runs, or the line it is thinking or writing, with no angle
 bracket of it, since the bar's tooltip may read markup. The card shows no word of the conversation but an open question. It has one
 setting, the model, as a drop-down: a row that names the model in use and
 opens on the providers pi is signed in to (read with `ghost model list
---json` when the card opens) and every model of the one picked, in a list
-that scrolls: pi's own order, as `pi --list-models` prints it, with the one
-in use first and marked. A click on a model chooses
+--json` when the card opens) and the models of the one picked, in a list
+that scrolls: of each model its latest version only (`latest` in that
+JSON: `claude-fable-5-2` and not `-5` or `-5-1`, a dated copy counted as
+its plain model), in pi's own order, with the one in use first and marked.
+Every version is in `ghost model list`. A click on a model chooses
 it with `ghost model <provider>/<model>`. Nothing ranks the models: pi's
 list has no dates, and a ranking by the names, and then by a public
 catalog's release dates and prices, each left out a model the owner wanted

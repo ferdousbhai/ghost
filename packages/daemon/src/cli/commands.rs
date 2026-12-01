@@ -422,8 +422,50 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
             crate::config::model_choice(&format!("{provider}/{model}")).map(|_| json!({ "provider": provider, "model": model }))
         })
         .collect();
-    ctx.emit(&json!({ "models": models }), || Rendered::Secondary(String::new()));
+    // And the ones a short list offers: of each model, its latest version only.
+    let pairs: Vec<(String, String)> =
+        models.iter().filter_map(|model| Some((model["provider"].as_str()?.to_string(), model["model"].as_str()?.to_string()))).collect();
+    let latest: Vec<Value> = latest_versions(&pairs).into_iter().map(|(provider, model)| json!({ "provider": provider, "model": model })).collect();
+    ctx.emit(&json!({ "models": models, "latest": latest }), || Rendered::Secondary(String::new()));
     Ok(EXIT_SUCCESS)
+}
+
+/// A model's name as the line it belongs to and its version in that line: `claude-fable-5-2` is `claude-fable` at
+/// 5.2, `gpt-6.2-sol` is `gpt-sol` at 6.2, and a date at a name's end (`-20251001`, `-2024-08-06`) is the same
+/// version of the same line, dated.
+fn line_and_version(name: &str) -> (String, Vec<u64>) {
+    let mut words: Vec<&str> = name.split('-').collect();
+    let digits = |word: &str, count: usize| word.len() == count && word.bytes().all(|b| b.is_ascii_digit());
+    if words.len() > 1 && words.last().is_some_and(|last| digits(last, 8)) {
+        words.pop();
+    } else if words.len() > 3 && digits(words[words.len() - 3], 4) && digits(words[words.len() - 2], 2) && digits(words[words.len() - 1], 2) {
+        words.truncate(words.len() - 3);
+    }
+    let numeric = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let version = words.iter().filter(|word| numeric(word)).flat_map(|word| word.split('.')).filter_map(|part| part.parse().ok()).collect();
+    (words.iter().filter(|word| !numeric(word)).copied().collect::<Vec<_>>().join("-"), version)
+}
+
+/// Of each provider's models, the latest version of each line, in the order they were listed: the higher version,
+/// and of one version the shorter name, which is the plain one and not a dated copy of it.
+pub(crate) fn latest_versions(models: &[(String, String)]) -> Vec<(String, String)> {
+    let mut best: Vec<(String, String, usize)> = Vec::new();
+    for (at, (provider, model)) in models.iter().enumerate() {
+        let (line, version) = line_and_version(model);
+        match best.iter_mut().find(|(of, name, _)| of == provider && *name == line) {
+            Some((_, _, kept)) => {
+                let held = &models[*kept].1;
+                let (_, holds) = line_and_version(held);
+                if version > holds || (version == holds && model.len() < held.len()) {
+                    *kept = at;
+                }
+            }
+            None => best.push((provider.clone(), line, at)),
+        }
+    }
+    let mut kept: Vec<usize> = best.into_iter().map(|(_, _, at)| at).collect();
+    kept.sort_unstable();
+    kept.into_iter().map(|at| models[at].clone()).collect()
 }
 
 /// `ghost model login <provider>`: pi's own sign in, which opens the browser or asks for a key, so it is given the terminal.

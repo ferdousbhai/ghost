@@ -1217,6 +1217,61 @@ fn run_at_a_terminal(daemon: &Fake, args: &[&str], typed: &str) -> Output {
 
 // ── ghost model ─────────────────────────────────────────────────────────
 
+// A short list offers the latest version of each model and not every version there has been.
+#[test]
+fn of_each_models_versions_only_the_latest_is_offered() {
+    let listed = |provider: &str, names: &[&str]| names.iter().map(|name| (provider.to_string(), name.to_string())).collect::<Vec<_>>();
+    let names = |kept: Vec<(String, String)>| kept.into_iter().map(|(_, name)| name).collect::<Vec<_>>();
+    assert_eq!(
+        names(commands::latest_versions(&listed(
+            "anthropic",
+            &[
+                "claude-fable-5",
+                "claude-fable-5-1",
+                "claude-fable-5-2",
+                "claude-haiku-4-5",
+                "claude-haiku-4-5-20251001",
+                "claude-haiku-5-5",
+                "claude-opus-4-5",
+                "claude-opus-4-5-20251101",
+                "claude-opus-4-8",
+                "claude-opus-5",
+                "claude-opus-5-5",
+                "claude-sonnet-4-5-20250929",
+                "claude-sonnet-5-5",
+            ]
+        ))),
+        ["claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+    );
+    assert_eq!(
+        names(commands::latest_versions(&listed(
+            "openai",
+            &[
+                "chat-latest",
+                "gpt-4.1",
+                "gpt-4.1-mini",
+                "gpt-4o",
+                "gpt-4o-2024-08-06",
+                "gpt-4o-mini",
+                "gpt-5",
+                "gpt-5-mini",
+                "gpt-5.5",
+                "gpt-6-sol",
+                "gpt-6.1-sol",
+                "gpt-6.2-sol",
+                "gpt-6.2-sol-healthcare",
+                "o3",
+                "o3-pro",
+            ]
+        ))),
+        // A dated copy is its plain model; a variant (`-mini`, `-healthcare`, `-pro`) is a line of its own.
+        ["chat-latest", "gpt-4o", "gpt-4o-mini", "gpt-5-mini", "gpt-5.5", "gpt-6.2-sol", "gpt-6.2-sol-healthcare", "o3", "o3-pro"]
+    );
+    // One provider's line is not another's.
+    let two = [("a".to_string(), "m-1".to_string()), ("b".to_string(), "m-2".to_string())];
+    assert_eq!(commands::latest_versions(&two), two);
+}
+
 // The models and the sign in are pi's: `ghost model list` and `ghost model login` are pi's own commands, run for the owner.
 #[test]
 fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
@@ -1245,7 +1300,10 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     let json_listed = daemon.run(&["model", "list", "--json"]);
     assert_eq!(
         serde_json::from_str::<Value>(&json_listed.stdout).unwrap(),
-        json!({ "models": [{ "provider": "anthropic", "model": "claude-opus-5-5" }, { "provider": "openai", "model": "gpt-6" }] })
+        json!({
+            "models": [{ "provider": "anthropic", "model": "claude-opus-5-5" }, { "provider": "openai", "model": "gpt-6" }],
+            "latest": [{ "provider": "anthropic", "model": "claude-opus-5-5" }, { "provider": "openai", "model": "gpt-6" }],
+        })
     );
     daemon.run(&["model", "list", "opus"]);
     assert_eq!(words(), "--list-models\nopus\n");
