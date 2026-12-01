@@ -703,14 +703,23 @@ model pi asks. In order
    `--model`; with the owner's sign-in and settings for it, and with everything else of
    pi's still off: Ghost's prompt and two tools are all the model is sent.
 2. **A text model set up with Omarchy's engine** (`omarchy models use …`,
-   [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)): the last
-   one started, else one that is running, else the first set up, read from
-   the engine's own `~/.local/state/omarchy/agent-local/status.json`. Ghost
-   neither names nor downloads it. A pass starts it when it is not running
-   (`omarchy-local-ai start`), holds it as in use while it runs
-   (`omarchy-local-ai hold`), and points pi at its endpoint with the engine's
-   key. Built from the engine's documentation and proven on a stand-in only:
-   the engine runs on none of the owner's machines yet.
+   [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)), chosen
+   and reached as Omarchy's own `omarchy agent --local-model` does it. Which
+   one: the model the owner pinned as their default
+   (`~/.config/omarchy/defaults/local-model`), a recipe on this machine or
+   `<host>/<recipe>` on a paired one; else the last one started, else one
+   that is running, else the first set up, as the engine's `status.json`
+   records them. Ghost neither names nor downloads it, and does not wire pi
+   to it: a pass starts it when it is not running (`omarchy-local-ai
+   start`), asks the engine for pi's overlay (`omarchy-local-ai overlay pi
+   <recipe>`: an extension that registers the provider, the provider's id
+   and the model's), gives pi those three, and holds the model as in use
+   while it runs (`omarchy-local-ai hold`). No endpoint and no key pass
+   through ghostd. A paired machine's model is that machine's to start and
+   hold. Built from the engine's documentation and Omarchy's launcher, and
+   proven with pi on a stand-in for the engine only
+   (`packages/daemon/dev/stand-in-local-ai`): the engine has a model for
+   none of the owner's machines yet.
 
 With neither nothing answers, and a turn ends in an error that names
 the two ways to get one. A cloud model is never fallen back to: not when no

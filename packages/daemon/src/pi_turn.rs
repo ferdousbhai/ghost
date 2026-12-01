@@ -56,11 +56,8 @@ pub struct PiAnswerer {
 
 /// A model on this machine, as pi is pointed at it.
 struct Served {
-    /// Its OpenAI-compatible endpoint, `/v1` included.
-    url: String,
-    key: String,
-    name: String,
-    context: u64,
+    /// pi's way to it, as Omarchy's engine gives it: the extension, the provider and the model.
+    overlay: crate::omarchy_engine::Overlay,
 }
 
 /// A pass's files, gone with it.
@@ -439,12 +436,10 @@ impl PiAnswerer {
         env.insert("GHOST_PI_PROMPT".to_string(), file("prompt"));
         env.insert("GHOST_PI_TOOLS".to_string(), file("tools.json"));
         env.insert("GHOST_PI_SEEN".to_string(), file(SEEN));
-        if let Some(served) = served {
-            env.insert("GHOST_PI_ENDPOINT".to_string(), served.url.clone());
-            env.insert("GHOST_PI_KEY".to_string(), served.key.clone());
-            env.insert("GHOST_PI_MODEL".to_string(), served.name.clone());
-            env.insert("GHOST_PI_CONTEXT".to_string(), served.context.to_string());
-            argv.extend(["--provider", "ghost", "--model", &served.name, "--agent-dir", &agent]);
+        if let Some(Served { overlay }) = served {
+            // Ghost's extension is told only that the model is on the owner's own machines; the engine's wires pi to it.
+            env.insert("GHOST_PI_LOCAL".to_string(), "1".to_string());
+            argv.extend(["--extension", &overlay.extension, "--provider", &overlay.provider, "--model", &overlay.model, "--agent-dir", &agent]);
         }
         if let Some(named) = &named {
             argv.extend(["--model", named]);
@@ -477,8 +472,8 @@ impl PiAnswerer {
             return answer(None);
         }
         if let Some((engine, model)) = self.engine.as_ref().and_then(|engine| Some((engine, engine.model()?))) {
-            let (key, _held) = engine.acquire(&model, on_loading, abort)?;
-            return answer(Some(&Served { url: model.endpoint, key, name: model.recipe, context: model.context }));
+            let (overlay, _held) = engine.acquire(&model, on_loading, abort)?;
+            return answer(Some(&Served { overlay }));
         }
         Err(NO_MODEL.to_string())
     }

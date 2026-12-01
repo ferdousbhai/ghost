@@ -502,12 +502,15 @@ fn a_model_omarchys_engine_has_set_up_is_started_and_held_for_the_pass() {
     // Said before the wait for a model that had to start.
     assert_eq!(events[0], PassEvent::Thinking { block: "load".into(), delta: "Loading the local model…".into() });
     let (argv, wiring) = (kept(&home, "argv"), kept(&home, "wiring"));
-    for expected in ["GHOST_PI_ENDPOINT=http://127.0.0.1:11436/v1", "GHOST_PI_KEY=engine-key", "GHOST_PI_MODEL=inkling", "GHOST_PI_CONTEXT=65536"] {
-        assert!(wiring.lines().any(|line| line == expected), "{expected} in {wiring}");
-    }
-    assert!(argv.contains("--provider\nghost\n--model\ninkling\n--agent-dir\n") && !argv.contains("--thinking"), "{argv}");
-    // Started, held while pi ran, and let go.
-    assert_eq!(engine_home.calls(), "start inkling\nhold inkling\nreleased\n");
+    // pi is wired to the model by the engine's own overlay, and Ghost's extension is told only that it is local:
+    // no endpoint and no key pass through ghostd.
+    assert!(wiring.lines().any(|line| line == "GHOST_PI_LOCAL=1"), "{wiring}");
+    assert!(!wiring.contains("GHOST_PI_ENDPOINT") && !wiring.contains("GHOST_PI_KEY") && !wiring.contains("engine-key"), "{wiring}");
+    let overlay = engine_home.0.join(".local/state/omarchy/agent-local/overlays/inkling.ts");
+    assert!(argv.contains(&format!("--extension\n{}\n--provider\nomarchy-local\n--model\ninkling\n--agent-dir\n", overlay.display())), "{argv}");
+    assert!(!argv.contains("--thinking"), "{argv}");
+    // Started, asked for pi's way to it, held while pi ran, and let go.
+    assert_eq!(engine_home.calls(), "start inkling\noverlay pi inkling\nhold inkling\nreleased\n");
 
     // With nothing set up in the engine, nothing on this machine answers.
     answerer.engine = Some(EngineHome::new(None).engine(0));

@@ -11,10 +11,8 @@ export default function (pi: any) {
     delete process.env[name];
     return value;
   };
-  const endpoint = take("GHOST_PI_ENDPOINT");
-  const key = take("GHOST_PI_KEY");
-  const model = take("GHOST_PI_MODEL");
-  const context = Number(take("GHOST_PI_CONTEXT"));
+  // A model on the owner's own machines answers, which Omarchy's engine has wired pi to; else pi's own.
+  const local = take("GHOST_PI_LOCAL");
   const seen = take("GHOST_PI_SEEN");
   const probe = take("GHOST_PI_PROBE");
   const resume = take("GHOST_PI_RESUME");
@@ -23,28 +21,9 @@ export default function (pi: any) {
   const prompt = readFileSync(take("GHOST_PI_PROMPT")!, "utf8");
   const tools = JSON.parse(readFileSync(take("GHOST_PI_TOOLS")!, "utf8"));
 
-  // A model on this machine, where ghostd names one; else pi's own.
-  if (endpoint) {
-    pi.registerProvider("ghost", {
-      baseUrl: endpoint,
-      apiKey: key,
-      api: "openai-completions",
-      models: [
-        {
-          id: model,
-          name: model,
-          reasoning: true,
-          input: ["text"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: context,
-          maxTokens: context,
-        },
-      ],
-    });
-  }
   // A model on this machine is never handed its own reasoning back, in a turn or after it: the conversation as ghostd
   // replays it has none, and the server reads again whatever differs. A model of pi's own keeps what it needs.
-  if (endpoint) {
+  if (local) {
     // Nor is an answer given a length: pi sets one from its own guess at the room left, which near a full
     // context is next to none; the model's server knows its context and ends an answer there itself.
     pi.on("before_provider_request", (event: any) => {
@@ -60,7 +39,7 @@ export default function (pi: any) {
     const last = messages[messages.length - 1];
     const said = (message: any) => (typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part: any) => part.text ?? "").join(""));
     if (resume && last?.role === "user" && said(last).trim() === resume) messages = messages.slice(0, -1);
-    if (endpoint) {
+    if (local) {
       messages = messages.map((message: any) =>
         message.role === "assistant" ? { ...message, content: message.content.filter((part: any) => part.type !== "thinking") } : message,
       );
@@ -78,7 +57,7 @@ export default function (pi: any) {
           ? [...messages.slice(0, -1), { ...end, content: [...end.content, told] }]
           : [...messages, { role: "user", content: [told], timestamp: Date.now() }];
     }
-    return resume || endpoint || full ? { messages } : undefined;
+    return resume || local || full ? { messages } : undefined;
   });
   // Which model answers, for ghostd to name and to bound the conversation by; asked only that, pi ends here.
   pi.on("session_start", (_event: any, ctx: any) => {

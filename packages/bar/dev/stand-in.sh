@@ -42,7 +42,8 @@ stand_in_ghostd() {
   mkdir -p "$tools"
   # By link, not by their directory: /usr/bin would bring the owner's real product CLIs and accounts with it.
   # pi is what runs each pass, on the stand-in model server.
-  for tool in sh bash env cat printf date sed mkdir gio git pi; do
+  # jq and tr are the engine stand-in's, to read the model's record and name pi's overlay.
+  for tool in sh bash env cat printf date sed mkdir gio git pi jq tr; do
     path=$(command -v "$tool" 2>/dev/null) && ln -sf "$path" "$tools/$tool"
   done
 
@@ -56,8 +57,8 @@ stand_in_ghostd() {
   printf '{"models":{"stand-in":{"kind":"text","name":"Stand-in","ctx":32768,"endpoint":"http://127.0.0.1:%s/v1","unit":"active"}},"last":"stand-in"}\n' \
     "$model_port" > "$HOME/.local/state/omarchy/agent-local/status.json"
   printf 'stand-in-key\n' > "$HOME/.config/omarchy/agent-local/key"
-  printf '#!/bin/sh\n[ "$1" = hold ] && cat > /dev/null\nexit 0\n' > "$root/bin/omarchy-local-ai"
-  chmod 755 "$root/bin/omarchy-local-ai"
+  # The engine's command line, as ghostd asks it: its `overlay pi` wires pi to the stand-in model above.
+  install -m 755 "$(dirname "${BASH_SOURCE[0]}")/../../daemon/dev/stand-in-local-ai" "$root/bin/omarchy-local-ai"
 
   # A spare port for ghostd.
   local port
