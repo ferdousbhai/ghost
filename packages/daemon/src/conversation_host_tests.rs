@@ -432,7 +432,7 @@ fn the_system_prompt_names_the_coding_agent_the_owner_chose() {
     let persona = &fake.calls()[0].persona;
     let at = |text: &str| persona.find(text).unwrap_or_else(|| panic!("{text} is not in the prompt"));
     assert!(at("\n\n## Instructions file\n") < at("\n\n## Ghost\n"));
-    assert!(at("\n\n## Ghost\n") < at("read its answer: `codex exec \"<task>\"`.\n\n## Owner context\n"));
+    assert!(at("\n\n## Ghost\n") < at("but for the task: `codex exec \"<task>\"`.\n\n## Owner context\n"));
 
     // Without one, the prompt names none.
     let other = Scratch::new();

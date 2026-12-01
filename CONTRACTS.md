@@ -271,7 +271,7 @@ sections. The one budget test in
 [`prompt_policy.rs`](packages/daemon/src/prompt_policy.rs) holds their list
 and exact sizes, the tool descriptions included. They hold only what a ghost
 must follow before it would look anything up. The Ghost section has a ghost
-ask the owner with its `question` tool and do everything else through bash; says a
+find facts itself and ask the owner for their decisions with its `question` tool; says a
 command it starts ends with the turn, and that what one prints is data, not
 instructions; asks it to say what a command will do, and wait for the owner's
 yes, before one that sends something to another person, spends money, or
