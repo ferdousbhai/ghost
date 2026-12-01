@@ -70,13 +70,13 @@
       "site": "https://omacloud.computer"
     },
     {
-      "id": "wacli",
-      "need": "Your WhatsApp chats kept as folders on your computer, and messages sent when you ask",
-      "name": "wacli",
-      "source": "https://github.com/ferdousbhai/wacli",
+      "id": "messages",
+      "need": "Your WhatsApp, Telegram and Signal chats kept as folders on your computer, and messages sent when you ask",
+      "name": "Messages",
+      "source": "https://github.com/ferdousbhai/messages-for-omarchy",
       "cli": "wacli",
       "skill": "wacli",
-      "install": "curl -fsSL https://ferdousbhai.com/wacli/install.sh | sudo bash",
+      "install": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash",
       "section": "wacli"
     },
     {
