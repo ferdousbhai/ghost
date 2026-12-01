@@ -111,6 +111,11 @@ for script in "${scripts[@]}"; do
   grep -Ev '^[[:space:]]*(#|$)' "$script" | awk -v answers="$root/answers" '
     { if ((getline answer < answers) > 0) { print "> " $0; print "< " answer } else { print "> " $0 " (not run)" } }
     END { while ((getline answer < answers) > 0) print "< " answer }'
+  # An answer read in the bar is read: the conversation says so, which is what puts the desktop's widget out.
+  if (( status == 0 )) && [[ $name == bar.jsonl ]]; then
+    unread=$(curl -fsS -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" "http://127.0.0.1:$GHOSTD_PORT/api/conversation" | grep -o '"unread":[a-z]*')
+    [[ $unread == '"unread":false' ]] || { echo "qa: the conversation is still unread after its answer was on screen ($unread)"; status=1; }
+  fi
   if (( status == 0 )); then
     echo "qa: passed"
   else

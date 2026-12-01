@@ -564,8 +564,10 @@ chooses [what answers](#what-answers). What a ghost needs to drive
 and verify itself is a named verb there (instructions, the conversation's say,
 show, stop, handoff and starting over, the inbox, hooks, and status, which also says what answers, where the
 notes are, and what the conversation is doing),
-so it needs no raw HTTP. Attaching a photo, push subscriptions, the machine
-list, and marking the conversation read are the page's alone. `-q` keeps only
+so it needs no raw HTTP. Attaching a photo, push subscriptions and the machine
+list are the page's alone. The page and the bar mark the conversation read
+(the bar when an ended answer is on screen), which is what ends the
+widget's `unread`. `-q` keeps only
 a verb's primary output: what a read prints (a transcript without its paging
 note, the instructions, names, `ok` for status), and nothing for a change.
 A change acknowledges in one capitalised sentence ending in a full stop; an

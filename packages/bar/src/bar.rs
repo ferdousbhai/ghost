@@ -491,6 +491,11 @@ impl Bar {
         if self.live.borrow().is_some() {
             return;
         }
+        // What is on screen has been looked at: the conversation is read, which is what puts the desktop's widget out.
+        // An answer that ended while the bar was away waits until the bar is summoned.
+        if self.window.is_visible() && transcript.is_ok() && conversation["unread"] == true {
+            let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(json!({}))).await;
+        }
         match transcript {
             Ok(transcript) => *self.exchanges.borrow_mut() = exchanges_of(&transcript),
             Err(error) => {
