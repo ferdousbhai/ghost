@@ -93,18 +93,13 @@ mod tests {
                 assert!(text.contains(&format!("\n## {section}\n")), "{}", product.name);
             }
         }
-        // An install of two lines (download the installer, then check and run it) is still one row.
-        assert!(text.contains("/install.sh`, then `echo \""));
+        // Every install of ours is one line, the site's address for the latest installer.
+        assert!(text.contains("`curl -fsSL https://ferdousbhai.com/messages/install.sh \\| sudo bash`"));
         assert!(text.lines().filter(|line| line.starts_with("| ")).all(|row| row.ends_with(" |")));
         // One row as the table renders it: a skill named apart from its CLI, an install command and a note.
-        // The release and the SHA-256 its installer must have are the catalog's to say, and change with each copy of it.
         let row = text.lines().find(|line| line.contains("[iCloud for Omarchy]")).expect("the iCloud row");
         assert!(row.starts_with(
-            "| Apple Notes, Reminders, Photos and Find My as native apps and iCloud Drive as a synced folder, on one iCloud sign in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud-session`, skill `icloud`) | `curl -fsSLO https://github.com/ferdousbhai/icloud-for-omarchy/releases/download/v"
-        ));
-        assert!(row.contains("/install-everything.sh`, then `echo \""));
-        assert!(row.ends_with(
-            "  install-everything.sh\" \\| sha256sum -c && sudo bash install-everything.sh`; it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes) |"
+            "| Apple Notes, Reminders, Photos and Find My as native apps and iCloud Drive as a synced folder, on one iCloud sign in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud-session`, skill `icloud`) | `curl -fsSL https://ferdousbhai.com/icloud/install.sh \\| sudo bash`; it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes) |"
         ));
         assert!(text.contains(
             "| AirDrop with nearby Apple devices | [Omdrop](https://github.com/brentkearney/omdrop-plugin) (`omdrop`) | see Omdrop below |\n"

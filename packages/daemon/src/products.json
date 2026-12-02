@@ -18,7 +18,7 @@
       "source": "https://github.com/ferdousbhai/cloud-mail",
       "cli": "cloudmail",
       "skill": "cloudmail",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/cloud-mail/releases/download/v0.8.5/install.sh\necho \"25d6d7b6bdb7eff249a2ca745abb86f3b27e9ae5f4cce6a6a0541fc340da80e1  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash",
       "site": "/cloudmail",
       "replaces": "Mail",
       "icloud": "cloudmail account add icloud"
@@ -30,7 +30,7 @@
       "source": "https://github.com/ferdousbhai/cloud-calendar",
       "cli": "cloud-calendar",
       "skill": "cloud-calendar",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/cloud-calendar/releases/download/v0.4.1/install.sh\necho \"43bb2bff4b90c9864dd82669c071956b02221846888b4e93c23a2d0527151a01  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSL https://ferdousbhai.com/cloud-calendar/install.sh | sudo bash",
       "replaces": "Calendar",
       "icloud": "cloud-calendar account add icloud"
     },
@@ -41,7 +41,7 @@
       "source": "https://github.com/ferdousbhai/cloud-contacts",
       "cli": "cloud-contacts",
       "skill": "cloud-contacts",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/cloud-contacts/releases/download/v0.5.4/install.sh\necho \"81a071c5416ffa4a769e8a76045cbb3e9ec2d556c6a887384405542b1461ebdc  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSL https://ferdousbhai.com/cloud-contacts/install.sh | sudo bash",
       "replaces": "Contacts",
       "icloud": "cloud-contacts account add icloud"
     },
@@ -52,8 +52,8 @@
       "source": "https://github.com/ferdousbhai/icloud-for-omarchy",
       "cli": "icloud-session",
       "skill": "icloud",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/icloud-for-omarchy/releases/download/v0.15.1/install-everything.sh\necho \"2cf944f0320d346edde539863d86c8d4ad5f8dbe8a719f6ee3b67e47187bcf5c  install-everything.sh\" | sha256sum -c && sudo bash install-everything.sh",
-      "alone": "curl -fsSLO https://github.com/ferdousbhai/icloud-for-omarchy/releases/download/v0.15.1/install.sh\necho \"f29c8437689072603c92cce18e13ec3b89a878d24f02307e8406287b3de7bbb8  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSL https://ferdousbhai.com/icloud/install.sh | sudo bash",
+      "alone": "curl -fsSL https://ferdousbhai.com/{package}/install.sh | sudo bash",
       "site": "/icloud",
       "replaces": "Notes, Reminders, Photos, Find My and iCloud Drive",
       "note": "it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes)"
@@ -65,18 +65,19 @@
       "source": "https://github.com/ferdousbhai/omacloud",
       "cli": "omacloud",
       "skill": "omacloud",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/omacloud/releases/download/v0.0.37/install.sh\necho \"cedddcfb1a0102f33758387d4abfc610fca9814cdad4d1142625c3e246d86123  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSL https://ferdousbhai.com/omacloud/install.sh | sudo bash",
       "site": "https://omacloud.computer"
     },
     {
       "id": "messages",
-      "need": "Your WhatsApp, Telegram and Signal chats kept as folders on your computer, and messages sent when you ask",
+      "need": "WhatsApp, Telegram and Signal in one window, every chat saved as a plain folder on your computer, with a Screener for people you don't know",
       "name": "Messages",
       "source": "https://github.com/ferdousbhai/messages-for-omarchy",
       "cli": "wacli",
       "skill": "wacli",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/messages-for-omarchy/releases/download/v0.29.2/install.sh\necho \"1fa7aa34e5b87d9d32bab22eff8de9a3886568b31e8d29120c0000f354ecbea4  install.sh\" | sha256sum -c && sudo bash install.sh",
-      "section": "wacli"
+      "install": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash",
+      "alone": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash -s -- {package}",
+      "site": "/messages"
     },
     {
       "id": "recall",
@@ -85,7 +86,7 @@
       "source": "https://github.com/ferdousbhai/recall-for-omarchy",
       "cli": "recall",
       "skill": "recall",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/recall-for-omarchy/releases/download/v0.7.4/install.sh\necho \"ab3989a8c5cf39a22abf20f2d4ed3751cc0ecd8e46c18d3dd71089db28974719  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSL https://ferdousbhai.com/recall/install.sh | sudo bash",
       "section": "Recall",
       "site": "/recall"
     },
@@ -95,7 +96,7 @@
       "name": "keep-going",
       "source": "https://github.com/ferdousbhai/keep-going",
       "cli": "keep-going",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/keep-going/releases/download/v0.25.0/install.sh\necho \"78caffc1c15657ffd583fb9a3eed860d47b20fc9432303ca8869e2b6757cab10  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSL https://ferdousbhai.com/keep-going/install.sh | sudo bash",
       "section": "keep-going"
     },
     {
@@ -104,7 +105,7 @@
       "name": "Lastbook",
       "source": "https://github.com/ferdousbhai/lastbook-for-omarchy",
       "cli": "lastbook",
-      "install": "curl -fsSLO https://github.com/ferdousbhai/lastbook-for-omarchy/releases/download/v1.5.2/install.sh\necho \"72011c36b6f3fe719d550412bf0a32c1d7253831ad1ca3de33dcb9a9e4074fcc  install.sh\" | sha256sum -c && sudo bash install.sh",
+      "install": "curl -fsSL https://ferdousbhai.com/lastbook/install.sh | sudo bash",
       "site": "/lastbook"
     },
     {
