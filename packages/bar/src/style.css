@@ -52,7 +52,7 @@
   min-height: 0;
   padding: 0;
 }
-/* The microphone and the key that starts dictation: there to be found, quieter than what is typed. */
+/* The microphone: there to be found, quieter than what is typed. The key that starts it is one of the hints. */
 .bar-microphone {
   background: none;
   border: none;
@@ -63,8 +63,6 @@
   padding: 0 2px;
 }
 .bar-microphone:hover { color: @om_text; }
-/* The dictation key, as quiet as the keys beside it: one row of small print at the prompt's end. */
-.bar-entry .keycap { color: alpha(@om_text, 0.5); background: none; border: 1px solid alpha(@om_border, 0.45); border-radius: 5px; font-size: 0.55em; font-weight: 500; padding: 0 5px; }
 
 .md-p, .md-li { line-height: 1.35; }
 .md-h { font-weight: 700; font-size: 1.08em; margin-top: 6px; }

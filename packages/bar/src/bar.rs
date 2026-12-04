@@ -149,8 +149,8 @@ pub struct Bar {
     sources: gtk::Box,
     options: gtk::Box,
     entry: gtk::Entry,
-    /// The caps of the key that starts dictation, beside the prompt's microphone.
-    caps: gtk::Box,
+    /// The key that starts dictation, before the prompt's microphone, written as the other keys are.
+    dictate: gtk::Label,
     /// The keys that do something now, under the prompt.
     hints: gtk::Label,
     /// The rows under what is on screen, and the one the arrow keys are on, which Enter gives: the answers the
@@ -362,15 +362,16 @@ impl Bar {
         let model =
             gtk::Label::builder().css_classes(["bar-model"]).ellipsize(gtk::pango::EllipsizeMode::Middle).max_width_chars(26).visible(false).build();
         prompt.append(&model);
-        let caps = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+        let dictate = line("bar-hints");
+        dictate.set_valign(gtk::Align::Center);
         if dictation::installed() {
             let microphone = gtk::Button::from_icon_name(omui::icons::name::MICROPHONE);
             microphone.add_css_class("bar-microphone");
             microphone.set_focus_on_click(false);
             microphone.update_property(&[Property::Label("Dictate")]);
             microphone.connect_clicked(|_| dictation::toggle());
+            prompt.append(&dictate);
             prompt.append(&microphone);
-            prompt.append(&caps);
         }
         root.append(&panel);
         root.append(&prompt);
@@ -400,7 +401,7 @@ impl Bar {
             sources,
             options,
             entry,
-            caps,
+            dictate,
             hints,
             offered: RefCell::new(Vec::new()),
             choice: Cell::new(0),
@@ -555,19 +556,15 @@ impl Bar {
         });
     }
 
-    /// The key that starts dictation, as this machine has it bound now, a cap for each key; none where it cannot
-    /// be told, and the microphone stands alone.
+    /// The key that starts dictation, as this machine has it bound now, written as the prompt's other keys are
+    /// (`Alt+Space`); none where it cannot be told, and the microphone stands alone.
     async fn hint(&self) {
         if !dictation::installed() {
             return;
         }
-        let keys = dictation::keys().await.unwrap_or_default();
-        while let Some(cap) = self.caps.first_child() {
-            self.caps.remove(&cap);
-        }
-        for key in keys {
-            self.caps.append(&gtk::Label::builder().label(key).css_classes(["keycap"]).build());
-        }
+        let keys = dictation::keys().await.unwrap_or_default().join("+");
+        self.dictate.set_text(&keys);
+        self.dictate.set_visible(!keys.is_empty());
     }
 
     /// Off the screen. A turn that is running runs on, and is on screen again when the bar is summoned; an answer
