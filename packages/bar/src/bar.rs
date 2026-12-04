@@ -122,6 +122,13 @@ pub struct Bar {
     ghost: gtk::Label,
     /// The model that answers, at the prompt's end.
     model: gtk::Label,
+    /// What the bar shrinks to once the ghost has the message: the ghost, in the colour of what it is doing, the
+    /// words for that, and a button that sends it off the screen.
+    capsule: gtk::Box,
+    capsule_ghost: gtk::Label,
+    doing: gtk::Label,
+    /// The bar is its capsule: it has no keyboard, and only the capsule takes the pointer.
+    away: Cell<bool>,
     /// The exchange on screen ended in a failure.
     failed: Cell<bool>,
     /// What the answer on screen is, as Markdown: what Ctrl+Shift+C copies.
@@ -130,8 +137,6 @@ pub struct Bar {
 
 /// How long the bar takes to come onto the screen.
 const ARRIVE: Duration = Duration::from_millis(140);
-/// How long the bar takes to fade off the screen once the ghost has the message.
-const FADE: Duration = Duration::from_millis(160);
 
 /// The transcript (`GET /api/conversation/transcript`) as exchanges: all the ghost said, under what it answered.
 /// Its reasoning, its commands and what they printed are `ghost show`'s to list.
@@ -306,6 +311,19 @@ impl Bar {
         }
         root.append(&panel);
         root.append(&prompt);
+        let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        capsule.add_css_class("bar-capsule");
+        capsule.set_halign(gtk::Align::Center);
+        capsule.set_visible(false);
+        let capsule_ghost = gtk::Label::builder().label("\u{f02a0}").css_classes(["bar-ghost"]).build();
+        capsule_ghost.set_accessible_role(gtk::AccessibleRole::Presentation);
+        let doing = gtk::Label::builder().css_classes(["bar-doing"]).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(48).build();
+        let dismiss = gtk::Button::builder().label("\u{d7}").css_classes(["bar-dismiss"]).focus_on_click(false).build();
+        dismiss.update_property(&[Property::Label("Dismiss")]);
+        capsule.append(&capsule_ghost);
+        capsule.append(&doing);
+        capsule.append(&dismiss);
+        root.append(&capsule);
         window.set_child(Some(&root));
 
         let bar = Rc::new(Self {
@@ -332,6 +350,10 @@ impl Bar {
             shown: Cell::new(0),
             ghost,
             model,
+            capsule,
+            capsule_ghost,
+            doing,
+            away: Cell::new(false),
             failed: Cell::new(false),
             copyable: RefCell::new(String::new()),
         });
@@ -392,6 +414,17 @@ impl Bar {
             }
         });
         bar.window.add_controller(off);
+        // A click on the capsule is a summons; its button sends it off the screen, and the turn runs on.
+        let open = gtk::GestureClick::new();
+        let this = bar.clone();
+        open.connect_released(move |_, _, _, _| {
+            if this.away.get() {
+                this.summon();
+            }
+        });
+        bar.capsule.add_controller(open);
+        let this = bar.clone();
+        dismiss.connect_clicked(move |_| this.dismiss());
         // Summoned again (a second `ghost-bar`): the prompt, with the keyboard. omui's own handler shows the window.
         let this = bar.clone();
         app.connect_activate(move |_| this.summon());
@@ -424,6 +457,7 @@ impl Bar {
     /// The prompt back with the keyboard, and the conversation as it now is (the `ghost` command and the phone's
     /// page write to the same one).
     fn summon(self: &Rc<Self>) {
+        self.whole();
         // It comes as it goes: a short fade, unless it is on screen already.
         let arriving = self.shown.get() + 1;
         self.shown.set(arriving);
@@ -446,7 +480,8 @@ impl Bar {
             }
         }
         self.entry.set_visible(true);
-        // Presented, not only shown: a bar that faded away is given the keyboard again.
+        self.shape();
+        // Presented, not only shown: a bar that was sent off the screen is given the keyboard again.
         self.window.present();
         self.entry.grab_focus();
         let this = self.clone();
@@ -474,6 +509,10 @@ impl Bar {
     /// Off the screen. A turn that is running runs on, and is on screen again when the bar is summoned; an answer
     /// that had ended is not, though Up brings it back.
     fn put_away(&self) {
+        // A turn this bar is reading keeps its capsule.
+        if self.live.borrow().is_some() && self.shrinks() {
+            return self.shrink();
+        }
         self.shown.set(self.shown.get() + 1);
         self.window.set_visible(false);
         if self.seen.get() {
@@ -481,28 +520,88 @@ impl Bar {
         }
     }
 
-    /// The ghost has the message and is working: the bar fades off the screen and leaves it to the owner. The
-    /// widget in the desktop's bar says the ghost is working, and lights when it has answered or asks; summoned
-    /// then, the bar shows what it said. Summoned sooner, it shows the turn so far.
-    fn fade_away(self: &Rc<Self>) {
-        let Some(root) = self.window.child() else { return self.put_away() };
-        let fading = self.shown.get() + 1;
-        self.shown.set(fading);
-        let (this, started) = (self.clone(), std::time::Instant::now());
-        glib::timeout_add_local(Duration::from_millis(16), move || {
-            // Summoned or put away meanwhile: that stands.
-            if this.shown.get() != fading {
-                return glib::ControlFlow::Break;
-            }
-            let left = 1.0 - started.elapsed().as_secs_f64() / FADE.as_secs_f64();
-            if left > 0.0 {
-                root.set_opacity(left);
-                return glib::ControlFlow::Continue;
-            }
-            this.window.set_visible(false);
+    /// Whether the bar shrinks to its capsule. Not under GHOST_BAR_STAYS, which the scripted run sets where it goes
+    /// on to press keys.
+    fn shrinks(&self) -> bool {
+        std::env::var_os("GHOST_BAR_STAYS").is_none()
+    }
+
+    /// The ghost has the message and is working: the bar shrinks to its capsule and leaves the screen to the owner.
+    /// The capsule takes no keyboard, and the pointer only on itself. It says what the ghost is doing, and when the
+    /// ghost has answered or asks; summoned (a click on it, or the key), the bar is whole again and shows the turn.
+    fn shrink(&self) {
+        self.shown.set(self.shown.get() + 1);
+        self.away.set(true);
+        self.entry.set_visible(false);
+        self.capsule.set_visible(true);
+        if self.window.is_layer_window() {
+            self.window.set_keyboard_mode(KeyboardMode::None);
+        }
+        if let Some(root) = self.window.child() {
             root.set_opacity(1.0);
-            glib::ControlFlow::Break
-        });
+        }
+        self.tell();
+        self.shape();
+    }
+
+    /// The capsule off the screen too: the turn runs on, and the desktop's widget says the rest.
+    fn dismiss(&self) {
+        self.whole();
+        self.shown.set(self.shown.get() + 1);
+        self.window.set_visible(false);
+    }
+
+    /// The bar is no capsule: the surface has the keyboard and the pointer everywhere again.
+    fn whole(&self) {
+        self.away.set(false);
+        self.capsule.set_visible(false);
+        if self.window.is_layer_window() {
+            self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+        }
+        self.reach();
+    }
+
+    /// Where the pointer reaches the surface: the capsule alone while the bar is one, so that everything else on
+    /// screen is the owner's to click; all of it otherwise. Asked again once the capsule has been laid out.
+    fn reach(&self) {
+        let (window, capsule, away) = (self.window.clone(), self.capsule.clone(), self.away.get());
+        let set = move || {
+            let Some(surface) = window.surface() else { return };
+            // No region is the whole surface.
+            let place = capsule.compute_bounds(&window).filter(|_| away && capsule.is_visible()).map(|at| {
+                let place = gtk::cairo::RectangleInt::new(at.x() as i32, at.y() as i32, at.width().ceil() as i32, at.height().ceil() as i32);
+                gtk::cairo::Region::create_rectangle(&place)
+            });
+            surface.set_input_region(place.as_ref());
+        };
+        set();
+        if away {
+            glib::timeout_add_local_once(Duration::from_millis(80), set);
+        }
+    }
+
+    /// What the capsule says: what the ghost is doing while the turn runs, in the widget's yellow, and how the turn
+    /// ended, in its red.
+    fn tell(&self) {
+        if !self.away.get() {
+            return;
+        }
+        let working = self.live.borrow().is_some();
+        let said = self.status.text();
+        let words = if working {
+            if said.is_empty() { "Writing…".to_string() } else { said.to_string() }
+        } else if self.failed.get() || self.status.has_css_class("error") {
+            "Failed".to_string()
+        } else if self.options.get_visible() {
+            "Asking you".to_string()
+        } else {
+            "Answered".to_string()
+        };
+        self.doing.set_text(&words);
+        for (class, on) in [("working", working), ("asking", !working)] {
+            if on { self.capsule_ghost.add_css_class(class) } else { self.capsule_ghost.remove_css_class(class) }
+        }
+        self.reach();
     }
 
     fn clear(&self) {
@@ -585,7 +684,8 @@ impl Bar {
         let any = [self.asked.upcast_ref::<gtk::Widget>(), self.scroll.upcast_ref(), self.status.upcast_ref(), self.options.upcast_ref()]
             .iter()
             .any(|widget| widget.get_visible());
-        self.panel.set_visible(any);
+        // The capsule stands for all of it.
+        self.panel.set_visible(any && !self.away.get());
     }
 
     /// All the ghost has said, drawn, with its end in view.
@@ -613,6 +713,7 @@ impl Bar {
             self.status.remove_css_class("error");
         }
         self.show(&self.status, text);
+        self.tell();
     }
 
     /// Back (`-1`) or on (`1`) one exchange. Past the last is the conversation's end again: nothing but the prompt.
@@ -669,7 +770,7 @@ impl Bar {
         }
         // What is on screen has been looked at: the conversation is read, which is what puts the desktop's widget out.
         // An answer that ended while the bar was away waits until the bar is summoned.
-        let unread = self.window.is_visible() && transcript.is_ok() && conversation["unread"] == true;
+        let unread = self.window.is_visible() && !self.away.get() && transcript.is_ok() && conversation["unread"] == true;
         if unread {
             let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(json!({}))).await;
         }
@@ -703,12 +804,15 @@ impl Bar {
             && let Some(exchange) = self.exchanges.borrow().last()
         {
             self.present(exchange, without_answers(&exchange.said, &offered));
-            self.entry.set_visible(true);
-            self.entry.grab_focus();
+            if !self.away.get() {
+                self.entry.set_visible(true);
+                self.entry.grab_focus();
+            }
         }
         let ask = asking(api::machine().as_deref());
         self.entry.set_placeholder_text(Some(if offered.is_empty() { &ask } else { ANSWER }));
         self.shape();
+        self.tell();
     }
 
     /// The rows under what is on screen, each a button: a question's answers, or, with `machines`, the machines
@@ -856,9 +960,8 @@ impl Bar {
                 match events.try_recv() {
                     Ok(Ok(event)) => {
                         // The daemon has the message: the screen is the owner's again while the ghost works.
-                        // (Not under GHOST_BAR_STAYS, which the scripted run sets where it goes on to press keys.)
-                        if !taken && std::env::var_os("GHOST_BAR_STAYS").is_none() {
-                            this.fade_away();
+                        if !taken && this.shrinks() {
+                            this.shrink();
                         }
                         taken = true;
                         closed |= matches!(event["type"].as_str(), Some("done" | "error"));
@@ -922,7 +1025,7 @@ impl Bar {
             self.note("", false);
         }
         // An answer that ended off screen is still to be seen.
-        self.seen.set(self.window.is_visible());
+        self.seen.set(self.window.is_visible() && !self.away.get());
         let this = self.clone();
         glib::spawn_future_local(async move { this.settle().await });
     }

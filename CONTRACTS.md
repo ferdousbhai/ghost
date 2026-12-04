@@ -642,15 +642,19 @@ icons. Removing it preserves owner data.
   and breathing while a turn runs, red while a question waits. A turn that
   failed is a card edged in red, and a provider's reply kept whole in the
   log is shown as its message. Once the ghost has a message
-  the bar fades off the screen by itself and leaves it to the owner while
-  the ghost works; the widget says it is working, and lights when it has
-  answered or asks. Summoned then, by a click on the widget or the key, the
+  the bar shrinks by itself to a capsule where the prompt was and leaves
+  the screen to the owner while the ghost works: the ghost in the widget's
+  yellow and what it is doing now, then in its red with "Answered",
+  "Asking you" or "Failed". The capsule takes no keyboard, and the pointer
+  only on itself; its button sends it off the screen too, and the turn
+  runs on. The widget says the same, and lights when the ghost has
+  answered or asks. Summoned then, by a click on the capsule or the widget, or the key, the
   bar shows what the ghost said, a question with its answers as an answer is
   shown, and marks the conversation read. Summoned sooner it shows the turn
   so far. A turn that fails is found as an answer is: the widget lights,
   and the bar shows what went wrong when it is summoned. The bar never
-  comes back by itself, since its surface is the whole screen and takes
-  the keyboard. A failed turn is also said by the desktop's own notifier
+  comes back whole by itself, since whole its surface is the whole screen
+  and takes the keyboard. A failed turn is also said by the desktop's own notifier
   where the machine has one (`omarchy-notification-send`): "Your ghost
   could not answer" and what went wrong, in a notice that stays until it
   is dismissed, takes the place of the one before it, and summons the bar

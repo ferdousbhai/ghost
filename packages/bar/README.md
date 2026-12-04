@@ -32,6 +32,7 @@ a click on the microphone does the same as the key.
 | `Escape`, or a click off the bar | Puts the bar away. It stops nothing: a running turn runs on and is on screen when the bar is summoned again; an answer that had ended while on screen is not. While it is on screen the bar has the keyboard. |
 | `Ctrl+C` | As in a terminal: stops the running turn; with none, empties the prompt; with nothing to empty, puts the bar away. |
 | `Up`, `Down` (`Page Up`, `Page Down`) | Back and forth through the conversation's newest messages, an exchange at a time. With a question open and nothing typed, the arrows (`Left` and `Right` too) are on its answers, and the page keys still go through the conversation. |
+| A click on the capsule | The bar is a capsule while the ghost works, with no keyboard: a click on it, or the key that summons the bar, makes it whole again. Its × sends it off the screen. |
 | `1` to `9` | With a question open and nothing typed, gives the answer of that number. |
 | `Ctrl+Shift+C` | Copies the answer on screen, as the ghost wrote it. |
 | `Ctrl+Q` | Ends the bar. |
