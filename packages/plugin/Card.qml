@@ -154,14 +154,58 @@ Column {
     }
   }
 
-  // What arrived and waits: the ghost is handed it with your next message.
-  Plain {
+  // What arrived and waits: the ghost is handed it with your next message. A click on the line shows who each is
+  // from and its first line, and another hides them.
+  Column {
     visible: card.widget.waiting > 0
     width: parent.width
-    text: card.words.tn("card.waiting", card.widget.waiting).arg(card.widget.waiting)
-    opacity: card.faint
-    wrapMode: Text.WordWrap
-    maximumLineCount: 2
+    spacing: Style.space(4)
+
+    Rectangle {
+      width: parent.width
+      height: waitingLine.implicitHeight + Style.space(10)
+      radius: Style.cornerRadius
+      color: waitingMouse.containsMouse ? Style.hoverFill : "transparent"
+
+      Plain {
+        id: waitingLine
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.tn("card.waiting", card.widget.waiting).arg(card.widget.waiting)
+        opacity: card.faint
+        wrapMode: Text.WordWrap
+        maximumLineCount: 2
+      }
+      MouseArea {
+        id: waitingMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: card.widget.toggleArrived()
+      }
+    }
+    Repeater {
+      model: card.widget.arrivedOpen ? card.widget.arrived : []
+
+      // Other people's words: Plain, as every text here is.
+      delegate: Plain {
+        required property var modelData
+        width: card.width
+        text: modelData.source + " · " + (modelData.from !== "" ? modelData.from + ": " : "") + modelData.line
+        font.pixelSize: Style.font.bodySmall
+        opacity: card.faint
+        wrapMode: Text.WordWrap
+        maximumLineCount: 2
+      }
+    }
+    Plain {
+      visible: card.widget.arrivedOpen && card.widget.arrivedMore > 0
+      width: parent.width
+      text: card.words.tn("card.waiting.more", card.widget.arrivedMore).arg(card.widget.arrivedMore)
+      font.pixelSize: Style.font.bodySmall
+      opacity: card.faint
+    }
   }
 
   // What answers, and the choice of it: a row that names the model in use and opens, as a drop-down does, on the

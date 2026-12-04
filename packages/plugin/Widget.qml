@@ -182,6 +182,35 @@ BarWidget {
       }
     }
   }
+  // What arrived and waits, asked of ghostd (through `ghost inbox`) when the card's line of it is clicked, never
+  // on a timer: who each is from and its first line, other people's words, eight of them at most.
+  property var arrived: []
+  property int arrivedMore: 0
+  property bool arrivedOpen: false
+  function toggleArrived() {
+    arrivedOpen = !arrivedOpen
+    if (arrivedOpen) asking.running = true
+  }
+  onWaitingChanged: if (waiting === 0) { arrivedOpen = false; arrived = [] }
+  Process {
+    id: asking
+    command: ["ghost", "inbox", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var kept = [], all = 0
+        try {
+          var items = JSON.parse(String(text)).items
+          all = Array.isArray(items) ? items.length : 0
+          for (var i = Math.max(0, all - 8); i < all; i++) {
+            var item = items[i] && typeof items[i] === "object" ? items[i] : {}
+            kept.push({ source: root.clipped(item.source, 32), from: root.clipped(item.from, 80), line: root.clipped(item.line, 160) })
+          }
+        } catch (e) { kept = []; all = 0 }
+        root.arrived = kept
+        root.arrivedMore = Math.max(0, all - kept.length)
+      }
+    }
+  }
   Process { id: choosing }
   function choose(provider, model) {
     choosing.command = ["ghost", "model", "-q", String(provider) + "/" + String(model)]

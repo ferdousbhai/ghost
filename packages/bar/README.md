@@ -32,6 +32,8 @@ a click on the microphone does the same as the key.
 | `Escape`, or a click off the bar | Puts the bar away. It stops nothing: a running turn runs on and is on screen when the bar is summoned again; an answer that had ended while on screen is not. While it is on screen the bar has the keyboard. |
 | `Ctrl+C` | As in a terminal: stops the running turn; with none, empties the prompt; with nothing to empty, puts the bar away. |
 | `Up`, `Down` (`Page Up`, `Page Down`) | Back and forth through the conversation's newest messages, an exchange at a time. With a question open and nothing typed, the arrows (`Left` and `Right` too) are on its answers, and the page keys still go through the conversation. |
+| `1` to `9` | With a question open and nothing typed, gives the answer of that number. |
+| `Ctrl+Shift+C` | Copies the answer on screen, as the ghost wrote it. |
 | `Ctrl+Q` | Ends the bar. |
 
 Summoning the bar (`ghost-bar` again, which is what a key binding runs) shows
@@ -45,8 +47,8 @@ afresh for each request, which gives up after 5 s. A port, config or token
 file it cannot use is an error line in the bar. Where the owner's ghost is on
 another machine, the empty prompt says which ("Ask your ghost on beelink"),
 and a ghost there that cannot be reached or refuses this machine is that
-error line. Where a cloud model answers the ghost, the empty prompt says that
-too ("Ask your ghost (cloud)"): what is typed then leaves the machine.
+error line. The model that answers is named at the prompt's end, a cloud
+before one that is not on the machine: what is typed then leaves it.
 
 On a machine with no model of its own, no cloud model chosen and no ghost set, the bar has nothing
 to ask, so when it is summoned it looks for the owner's ghost on their other

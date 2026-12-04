@@ -19,13 +19,13 @@
 # and only then do Up and Down go through it.
 {"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
 
-# Up names the exchange on screen; Down from the last is the conversation's end, nothing on screen; Up brings it back.
+# Up names the exchange on screen (in the prompt's small print, which this run's bar keeps off screen with the prompt); Down from the last is the conversation's end, nothing on screen; Up brings it back.
 {"do":"key","keys":"Up"}
-{"do":"wait","role":"label","name":"1 of 1","visible":true}
+{"do":"wait","role":"label","name":"↑↓ turns · 1 of 1 · Ctrl+Shift+C copy · Esc close","visible":false}
 {"do":"key","keys":"Down"}
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":false}
 {"do":"key","keys":"Up"}
-{"do":"wait","role":"label","name":"1 of 1","visible":true}
+{"do":"wait","role":"label","name":"↑↓ turns · 1 of 1 · Ctrl+Shift+C copy · Esc close","visible":false}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true}
 
 # Escape puts the bar away.

@@ -55,6 +55,9 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     let widget = read("Widget.qml");
     assert!(widget.contains(r#"saying.command = ["ghost", "say", "-q", String(label)]"#));
     assert!(!widget.contains("sh\", \"-c"));
+    // What arrived is read with one fixed command, and no word of an item is ever part of one.
+    assert!(widget.contains(r#"command: ["ghost", "inbox", "--json"]"#));
+    assert!(!widget.contains("item.line]") && !widget.contains("item.from]") && !widget.contains("arrived["));
     // What the ghost is doing reaches the bar's own tooltip, which the widget cannot make plain: no angle bracket
     // of it does, so nothing in it is a tag.
     assert!(widget.contains(r#"return String(text).replace(/</g, "\u2039").replace(/>/g, "\u203a")"#));

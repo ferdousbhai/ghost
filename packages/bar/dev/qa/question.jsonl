@@ -16,9 +16,9 @@
 # The answers are not also written out under the question.
 {"do":"wait","role":"label","name":"1. The north pier","visible":false}
 {"do":"shot","path":"qa-bar-question.png"}
-# Down to the second answer, and Enter gives it: it is what was asked next, and the stand-in answers that.
-{"do":"key","keys":"Down"}
-{"do":"key","keys":"Return"}
+# The answers' keys are said, and 2 gives the second: it is what was asked next, and the stand-in answers that.
+{"do":"wait","role":"label","name":"1–3 or ↑↓ choose · Esc close","visible":true}
+{"do":"key","keys":"2"}
 {"do":"wait","role":"label","name":"The south pier","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"button","name":"The north pier","visible":false}

@@ -12,6 +12,7 @@
   "model.unnamed": "A model",
   "doing.thinking": "Thinking",
   "card.waiting": { "one": "%1 new since you last asked", "other": "%1 new since you last asked" },
+  "card.waiting.more": { "one": "and %1 more: ghost inbox", "other": "and %1 more: ghost inbox" },
   "card.away": "ghostd is not running: systemctl --user start ghostd",
   "card.question": "It asks",
   "card.working": "Now",

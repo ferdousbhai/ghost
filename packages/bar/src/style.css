@@ -13,6 +13,9 @@
   padding: 18px 24px;
   box-shadow: 0 14px 40px alpha(black, 0.42);
 }
+/* A turn that failed: the card says so before it is read. */
+.bar-panel.failed { border-color: alpha(@om_danger, 0.6); background: mix(alpha(@om_bg, 0.95), @om_danger, 0.07); }
+.bar-panel.failed .bar-said { color: mix(@om_text, @om_danger, 0.35); }
 .bar-asked { color: @om_dim_text; }
 .bar-said { font-size: 1.08em; }
 /* The keys that do something now, at the prompt's end: quiet beside what is typed, and gone once anything is. */
@@ -33,7 +36,13 @@
   box-shadow: 0 0 0 1px alpha(@om_accent, 0.22), 0 0 34px alpha(@om_accent, 0.38), 0 14px 40px alpha(black, 0.42);
 }
 /* The ghost, at the prompt's head: whose prompt this is. */
-.bar-ghost { color: @om_accent; font-size: 1.1em; margin-right: 4px; }
+.bar-ghost { color: @om_accent; font-size: 1.1em; margin-right: 4px; transition: color 200ms ease-out; }
+/* As the desktop's widget shows it: yellow and breathing while it works, red while its question waits. */
+.bar-ghost.working { color: @om_warning; animation: bar-breath 1100ms ease-in-out infinite alternate; }
+.bar-ghost.asking { color: @om_danger; }
+@keyframes bar-breath { from { opacity: 1; } to { opacity: 0.35; } }
+/* The model that answers, at the prompt's end: small print, as the keys are. */
+.bar-model { color: alpha(@om_text, 0.42); font-size: 0.6em; margin: 0 4px; }
 /* The field is the prompt's own box: it draws none of its own. */
 .bar-entry > entry {
   background: none;
@@ -69,4 +78,5 @@
 
 /* The answers the ghost's question offers: a row each, the one the arrows are on marked as omui marks a chosen chip. */
 .bar-options > button.chip { padding: 8px 14px; border-radius: 12px; }
+.bar-option-key { color: alpha(@om_text, 0.5); border: 1px solid alpha(@om_border, 0.45); border-radius: 5px; font-size: 0.8em; padding: 0 6px; }
 .bar-option-meaning { color: @om_dim_text; font-size: 0.92em; }

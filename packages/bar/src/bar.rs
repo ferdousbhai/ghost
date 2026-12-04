@@ -43,11 +43,24 @@ fn offering(found: &Result<Vec<Ghost>, Tailnet>) -> String {
     }
 }
 
-/// `ASK`, naming the machine when the ghost is on another: its commands run there, not here. And saying so when a
-/// cloud model answers it: what is typed then leaves the machine.
-fn asking(machine: Option<&str>, cloud: bool) -> String {
-    let ask = machine.map_or_else(|| ASK.to_string(), |machine| format!("{ASK} on {machine}"));
-    if cloud { format!("{ask} (cloud)") } else { ask }
+/// `ASK`, naming the machine when the ghost is on another: its commands run there, not here.
+fn asking(machine: Option<&str>) -> String {
+    machine.map_or_else(|| ASK.to_string(), |machine| format!("{ASK} on {machine}"))
+}
+/// The model that answers (`GET /api/ghost`), as the prompt's end names it: its name without its provider, and a
+/// cloud before one that is not on the machine, since what is typed then leaves it.
+fn model_named(ghost: &Value) -> String {
+    let name = ghost["model"]["name"].as_str().unwrap_or_default();
+    let name = name.rsplit('/').next().unwrap_or_default();
+    if !name.is_empty() && ghost["model"]["where"] == "cloud" { format!("{CLOUD} {name}") } else { name.to_string() }
+}
+/// Omarchy's glyph for a cloud.
+const CLOUD: &str = "\u{f0163}";
+/// A failure as its sentence. A provider's reply kept whole (`400 {"error":{"message":"…"}}`), as earlier turns
+/// kept it, is its message.
+fn plain(error: &str) -> String {
+    let reply = error.find('{').and_then(|at| serde_json::from_str::<Value>(&error[at..]).ok()).unwrap_or(Value::Null);
+    reply["error"]["message"].as_str().or(reply["message"].as_str()).map_or_else(|| error.to_string(), str::to_string)
 }
 /// The panel's border and padding on both sides (`.bar-panel` in style.css), which the answer's width is less by.
 const PANEL_INSET: i32 = 2 * (1 + 18);
@@ -56,6 +69,8 @@ const PANEL_INSET: i32 = 2 * (1 + 18);
 const RAISED: f64 = 0.16;
 /// As much of the screen's height as an answer takes before it scrolls.
 const TALLEST: f64 = 0.55;
+/// As many of a question's answers as have a number key.
+const NUMBERED: usize = 9;
 /// The most messages the daemon hands over in one page of the transcript.
 const PAGE: u64 = 2000;
 
@@ -64,6 +79,8 @@ const PAGE: u64 = 2000;
 struct Exchange {
     asked: String,
     said: String,
+    /// The turn ended in a failure, which is the last of what it said.
+    failed: bool,
 }
 
 pub struct Bar {
@@ -101,8 +118,14 @@ pub struct Bar {
     seen: Cell<bool>,
     /// Counts each time the bar is shown or sent away, so a fade that was overtaken leaves the bar alone.
     shown: Cell<u64>,
-    /// A cloud model answers the ghost, as it last said.
-    cloud: Cell<bool>,
+    /// The ghost at the prompt's head, which takes the colour of what it is doing.
+    ghost: gtk::Label,
+    /// The model that answers, at the prompt's end.
+    model: gtk::Label,
+    /// The exchange on screen ended in a failure.
+    failed: Cell<bool>,
+    /// What the answer on screen is, as Markdown: what Ctrl+Shift+C copies.
+    copyable: RefCell<String>,
 }
 
 /// How long the bar takes to come onto the screen.
@@ -119,19 +142,23 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
         match message["role"].as_str() {
             Some("user") => {
                 let asked = parts.filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join(" ").trim().to_string();
-                exchanges.push(Exchange { asked, said: String::new() });
+                exchanges.push(Exchange { asked, said: String::new(), failed: false });
             }
             // A handoff is the ghost's own housekeeping, said to no one.
             Some("assistant") if message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "handoff")) => {}
             Some("assistant") => {
                 let mut said: Vec<&str> =
                     parts.filter(|part| part["type"] == "text").filter_map(|part| part["text"].as_str()).map(str::trim).collect();
-                said.extend(message["errorMessage"].as_str());
+                let failure = message["errorMessage"].as_str().map(plain);
+                said.extend(failure.as_deref());
                 said.retain(|text| !text.is_empty());
                 match exchanges.last_mut() {
                     Some(exchange) if exchange.said.is_empty() => exchange.said = said.join("\n\n"),
                     Some(exchange) => exchange.said = format!("{}\n\n{}", exchange.said, said.join("\n\n")),
-                    None => exchanges.push(Exchange { asked: String::new(), said: said.join("\n\n") }),
+                    None => exchanges.push(Exchange { asked: String::new(), said: said.join("\n\n"), failed: false }),
+                }
+                if let Some(exchange) = exchanges.last_mut() {
+                    exchange.failed = failure.is_some();
                 }
             }
             _ => {}
@@ -251,7 +278,7 @@ impl Bar {
         panel.append(&status);
         panel.append(&options);
         // The prompt: the field, and where the machine has dictation, a microphone with the key that starts it.
-        let entry = gtk::Entry::builder().placeholder_text(asking(api::machine().as_deref(), false)).hexpand(true).build();
+        let entry = gtk::Entry::builder().placeholder_text(asking(api::machine().as_deref())).hexpand(true).build();
         let prompt = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         prompt.add_css_class("bar-entry");
         // The ghost at the prompt's head: Omarchy's own glyph for it, as the desktop's widget draws it.
@@ -264,6 +291,9 @@ impl Bar {
         let hints = line("bar-hints");
         hints.set_valign(gtk::Align::Center);
         prompt.append(&hints);
+        let model =
+            gtk::Label::builder().css_classes(["bar-model"]).ellipsize(gtk::pango::EllipsizeMode::Middle).max_width_chars(26).visible(false).build();
+        prompt.append(&model);
         let caps = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         if dictation::installed() {
             let microphone = gtk::Button::from_icon_name(omui::icons::name::MICROPHONE);
@@ -300,7 +330,10 @@ impl Bar {
             live: RefCell::new(None),
             seen: Cell::new(false),
             shown: Cell::new(0),
-            cloud: Cell::new(false),
+            ghost,
+            model,
+            failed: Cell::new(false),
+            copyable: RefCell::new(String::new()),
         });
 
         let this = bar.clone();
@@ -323,8 +356,16 @@ impl Bar {
         let this = bar.clone();
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+            // A question's answers are numbered: with nothing typed, its number gives one.
+            let numbered = key.to_unicode().and_then(|key| key.to_digit(10)).and_then(|digit| (digit as usize).checked_sub(1));
+            if let Some(index) = numbered.filter(|index| !control && this.choosing() && *index < this.offered.borrow().len().min(NUMBERED)) {
+                this.pick(index);
+                return glib::Propagation::Stop;
+            }
             match key {
                 gdk::Key::Escape => this.put_away(),
+                // Ctrl+Shift+C, as a terminal has it: the answer on screen, as the ghost wrote it.
+                gdk::Key::C if control => this.copy(),
                 gdk::Key::c if control && this.live.borrow().is_some() => this.stop(),
                 gdk::Key::c if control && !this.entry.text().is_empty() && this.entry.get_visible() => this.entry.set_text(""),
                 gdk::Key::c if control => this.put_away(),
@@ -466,13 +507,29 @@ impl Bar {
 
     fn clear(&self) {
         self.at.set(None);
+        self.failed.set(false);
         self.text.borrow_mut().clear();
         self.show(&self.asked, "");
         self.say("");
         self.note("", false);
         self.options.set_visible(false);
-        self.entry.set_placeholder_text(Some(&asking(api::machine().as_deref(), self.cloud.get())));
+        self.entry.set_placeholder_text(Some(&asking(api::machine().as_deref())));
         self.shape();
+    }
+
+    /// An exchange of the conversation on screen: what was asked and what the ghost said, a failure marked as one.
+    fn present(&self, exchange: &Exchange, said: &str) {
+        self.failed.set(exchange.failed);
+        self.show(&self.asked, &exchange.asked);
+        self.say(said);
+    }
+
+    fn copy(&self) {
+        let answer = self.copyable.borrow().trim().to_string();
+        if !answer.is_empty() {
+            self.window.clipboard().set_text(&answer);
+            self.note("Copied.", false);
+        }
     }
 
     fn show(&self, label: &gtk::Label, text: &str) {
@@ -484,23 +541,29 @@ impl Bar {
     /// The keys that do something as the bar now stands, so that none has to be known: the arrows go through the
     /// conversation's turns, or over a question's answers while one is open and nothing is typed.
     fn keys(&self) -> String {
-        let mut keys: Vec<&str> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
         let turns = self.exchanges.borrow().len();
-        if self.live.borrow().is_some() {
-            keys.push("Ctrl+C stop");
+        let live = self.live.borrow().is_some();
+        if live {
+            keys.push("Ctrl+C stop".into());
         } else if self.choosing() {
-            keys.push("↑↓ choose");
-            if turns > 0 {
-                keys.push("PgUp earlier");
-            }
+            keys.push(match self.offered.borrow().len().min(NUMBERED) {
+                0 => "↑↓ choose".into(),
+                1 => "1 or ↑↓ choose".into(),
+                answers => format!("1–{answers} or ↑↓ choose"),
+            });
         } else {
             match self.at.get() {
-                Some(_) => keys.push("↑↓ turns"),
-                None if turns > 0 => keys.push("↑ earlier"),
+                Some(at) => keys.push(format!("↑↓ turns · {} of {turns}", at + 1)),
+                None if turns > 0 => keys.push("↑ earlier".into()),
                 None => {}
             }
         }
-        keys.push("Esc close");
+        // A question keeps the room for its own keys (Page Up still goes back).
+        if !live && !self.choosing() && !self.copyable.borrow().trim().is_empty() {
+            keys.push("Ctrl+Shift+C copy".into());
+        }
+        keys.push("Esc close".into());
         keys.join(" · ")
     }
 
@@ -508,6 +571,17 @@ impl Bar {
     fn shape(&self) {
         self.hints.set_text(&self.keys());
         self.hints.set_visible(self.entry.text().is_empty());
+        // The ghost is the widget's colours: yellow and breathing while it works, red while its question waits.
+        let asking = self.options.get_visible() && self.machines.borrow().is_empty();
+        for (class, on) in [("working", self.live.borrow().is_some()), ("asking", asking && self.live.borrow().is_none())] {
+            if on { self.ghost.add_css_class(class) } else { self.ghost.remove_css_class(class) }
+        }
+        // A failure looks like one: what went wrong, on screen now or as the turn left it.
+        if self.failed.get() || self.status.has_css_class("error") {
+            self.panel.add_css_class("failed");
+        } else {
+            self.panel.remove_css_class("failed");
+        }
         let any = [self.asked.upcast_ref::<gtk::Widget>(), self.scroll.upcast_ref(), self.status.upcast_ref(), self.options.upcast_ref()]
             .iter()
             .any(|widget| widget.get_visible());
@@ -518,6 +592,7 @@ impl Bar {
     fn say(&self, markdown: &str) {
         md::render(&self.said, markdown);
         *self.document.borrow_mut() = md::last_document(markdown);
+        *self.copyable.borrow_mut() = markdown.to_string();
         // A surface does not grow to what its content would like, only to what it must have: the answer's own
         // height is asked for, up to where it scrolls.
         let (_, natural, _, _) = self.said.measure(gtk::Orientation::Vertical, width(&self.window) - PANEL_INSET);
@@ -558,9 +633,8 @@ impl Bar {
                 self.at.set(Some(to));
                 self.seen.set(true);
                 self.options.set_visible(false);
-                self.show(&self.asked, &exchange.asked);
-                self.say(&exchange.said);
-                self.note(&format!("{} of {count}", to + 1), false);
+                self.note("", false);
+                self.present(&exchange, &exchange.said);
             }
             None if by > 0 && self.at.get().is_some() => self.clear(),
             None => {}
@@ -585,9 +659,11 @@ impl Bar {
         }
         let transcript = newest_page().await;
         let conversation = api::call("GET", "/api/conversation".to_string(), None).await.unwrap_or(Value::Null);
-        // Whether a cloud model answers: the prompt then says so.
+        // The model that answers, named at the prompt's end.
         let ghost = api::call("GET", "/api/ghost".to_string(), None).await.unwrap_or(Value::Null);
-        self.cloud.set(ghost["model"]["where"] == "cloud");
+        let model = model_named(&ghost);
+        self.model.set_text(&model);
+        self.model.set_visible(!model.is_empty());
         if self.live.borrow().is_some() {
             return;
         }
@@ -618,8 +694,7 @@ impl Bar {
         {
             // It says what went wrong itself: the line a failed turn left under it would say it twice.
             self.note("", false);
-            self.show(&self.asked, &exchange.asked);
-            self.say(&exchange.said);
+            self.present(exchange, &exchange.said);
         }
         // A question waits on screen for its answer: what the ghost said, without the answers it numbered there (they
         // are the buttons), and the prompt, for an answer of the owner's own.
@@ -627,12 +702,11 @@ impl Bar {
             && self.at.get().is_none()
             && let Some(exchange) = self.exchanges.borrow().last()
         {
-            self.show(&self.asked, &exchange.asked);
-            self.say(without_answers(&exchange.said, &offered));
+            self.present(exchange, without_answers(&exchange.said, &offered));
             self.entry.set_visible(true);
             self.entry.grab_focus();
         }
-        let ask = asking(api::machine().as_deref(), self.cloud.get());
+        let ask = asking(api::machine().as_deref());
         self.entry.set_placeholder_text(Some(if offered.is_empty() { &ask } else { ANSWER }));
         self.shape();
     }
@@ -644,14 +718,22 @@ impl Bar {
         let labels: Vec<String> = offered.iter().map(|(label, _)| label.clone()).collect();
         for (index, (text, description)) in offered.iter().enumerate() {
             let line = |text: &str| gtk::Label::builder().label(text).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build();
-            let row = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            row.append(&line(text));
+            let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            words.append(&line(text));
             // What choosing it means, under its label and quieter.
             if let Some(description) = description {
                 let meaning = line(description);
                 meaning.add_css_class("bar-option-meaning");
-                row.append(&meaning);
+                words.append(&meaning);
             }
+            // The key that gives it, before it: a question's answers only, and as many as there are number keys.
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            if machines.is_empty() && index < NUMBERED {
+                let number = gtk::Label::builder().label((index + 1).to_string()).valign(gtk::Align::Start).css_classes(["bar-option-key"]).build();
+                number.set_accessible_role(gtk::AccessibleRole::Presentation);
+                row.append(&number);
+            }
+            row.append(&words);
             let button = gtk::Button::builder().child(&row).css_classes(["chip"]).focus_on_click(false).build();
             button.update_property(&[Property::Label(text)]);
             let this = self.clone();
@@ -763,7 +845,7 @@ impl Bar {
         let abort = Abort::new();
         let events = api::stream("/api/messages", json!({ "prompt": prompt }), abort.clone());
         *self.live.borrow_mut() = Some(abort);
-        self.hints.set_text(&self.keys());
+        self.shape();
 
         // Tokens arrive faster than a redraw is worth: what has come is read, and the answer drawn, every 60 ms.
         let this = self.clone();
@@ -882,7 +964,7 @@ impl Bar {
                 self.dirty.set(true);
                 self.note("", false);
             }
-            "error" => self.note(event["errorMessage"].as_str().unwrap_or("The turn failed."), true),
+            "error" => self.note(&event["errorMessage"].as_str().map_or_else(|| "The turn failed.".to_string(), plain), true),
             _ => {}
         }
     }
@@ -907,12 +989,24 @@ mod tests {
 
     #[test]
     fn the_prompt_names_the_machine_only_when_the_ghost_is_on_another() {
-        assert_eq!((asking(None, false), asking(Some("beelink"), false)), ("Ask your ghost".to_string(), "Ask your ghost on beelink".to_string()));
-        // A cloud model is said too: what is typed then leaves the machine.
+        assert_eq!((asking(None), asking(Some("beelink"))), ("Ask your ghost".to_string(), "Ask your ghost on beelink".to_string()));
+    }
+
+    #[test]
+    fn the_model_is_named_without_its_provider_and_a_cloud_one_is_marked() {
+        assert_eq!(model_named(&json!({ "model": { "where": "cloud", "name": "anthropic/claude-opus-5-5" } })), format!("{CLOUD} claude-opus-5-5"));
+        assert_eq!(model_named(&json!({ "model": { "where": "local", "name": "qwen3" } })), "qwen3");
+        assert_eq!(model_named(&json!({ "model": false })), "");
+    }
+
+    #[test]
+    fn a_failure_kept_as_a_providers_reply_is_shown_as_its_message() {
         assert_eq!(
-            (asking(None, true), asking(Some("beelink"), true)),
-            ("Ask your ghost (cloud)".to_string(), "Ask your ghost on beelink (cloud)".to_string())
+            plain(r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low."}}"#),
+            "Your credit balance is too low."
         );
+        assert_eq!(plain("The model stopped."), "The model stopped.");
+        assert_eq!(plain("Use {braces} freely."), "Use {braces} freely.");
     }
 
     #[test]
@@ -958,8 +1052,11 @@ mod tests {
             { "role": "assistant", "content": [], "errorMessage": "The model stopped." },
             { "role": "user", "content": [{ "type": "text", "text": "Unanswered" }] },
         ] });
-        let exchange = |asked: &str, said: &str| Exchange { asked: asked.into(), said: said.into() };
-        assert_eq!(exchanges_of(&transcript), [exchange("When?", "I will look.\n\nAt **nine**."), exchange("And then?", "The model stopped.")]);
+        let exchange = |asked: &str, said: &str, failed: bool| Exchange { asked: asked.into(), said: said.into(), failed };
+        assert_eq!(
+            exchanges_of(&transcript),
+            [exchange("When?", "I will look.\n\nAt **nine**.", false), exchange("And then?", "The model stopped.", true)]
+        );
     }
 
     #[test]

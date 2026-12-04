@@ -15,6 +15,6 @@
 {"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"text-box","name":"Ask your ghost","visible":true}
 # At the prompt's end, the keys that do something now: the arrows go back through the conversation's turns.
-{"do":"wait","role":"label","name":"↑ earlier · Esc close","visible":true}
+{"do":"wait","role":"label","name":"↑ earlier · Ctrl+Shift+C copy · Esc close","visible":true}
 {"do":"shot","path":"qa-bar-fade.png"}
 {"do":"quit"}
