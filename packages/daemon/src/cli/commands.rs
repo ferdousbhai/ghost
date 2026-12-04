@@ -34,6 +34,15 @@ fn transcript_markdown(body: &Value) -> String {
                 (Some("handoff"), _, _) => {
                     format!("> Handoff note\n>\n{}", text.trim().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"))
                 }
+                // What the answer has cards for: each item's title, and who it is from or where it is.
+                (Some("sources"), _, _) => {
+                    let named = |source: &Value| match (source["title"].as_str(), source["from"].as_str()) {
+                        (Some(title), Some(from)) => Some(format!("{title} ({from})")),
+                        (title, _) => title.map(str::to_string),
+                    };
+                    let cited: Vec<String> = items(part, "cited").iter().filter_map(named).collect();
+                    if cited.is_empty() { String::new() } else { format!("> Sources: {}", cited.join("; ")) }
+                }
                 // The question and its answers are the text that follows.
                 (Some("toolCall"), Some("question"), _) => "> ⚙ question".to_string(),
                 (Some("toolCall"), Some("bash"), Some(command)) => {

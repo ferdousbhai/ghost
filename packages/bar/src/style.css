@@ -101,3 +101,12 @@
   padding: 0 7px;
 }
 .bar-dismiss:hover { color: @om_text; background: alpha(@om_text, 0.08); }
+
+/* What the ghost looked at for the answer: a row an item, quieter than the answer over it. */
+.bar-sources { margin-top: 6px; }
+.bar-source { background: alpha(@om_text, 0.04); border: 1px solid alpha(@om_border, 0.45); border-radius: 12px; padding: 7px 12px; box-shadow: none; min-height: 0; }
+button.bar-source:hover { background: alpha(@om_accent, 0.12); border-color: alpha(@om_accent, 0.5); }
+.bar-source-kind { color: @om_accent; font-size: 1.05em; }
+.bar-source-title { font-weight: 650; }
+.bar-source-about, .bar-source-text, .bar-source-also { color: @om_dim_text; font-size: 0.9em; }
+.bar-source-also { margin-left: 4px; }

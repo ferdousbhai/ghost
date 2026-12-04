@@ -22,6 +22,9 @@ to reuse. Ask the owner before breaking these rules.
 Ghost owns persona and history. The owner's data stays in the products that
 hold it, each with its own app; the ghost reaches it from its shell, through
 each product's command line and skill, and Ghost keeps no second view of it.
+What an answer does show is what the ghost looked at for it, as cards under
+it ([Sources](#sources)): the owner asked for that on 2026-12-04, taking back
+"Ghost shows none of that data itself".
 A model on the machine answers every turn, so the owner's data stays there,
 unless the owner chooses a cloud model for a machine that cannot run one;
 Ghost never falls back to one by itself ([What answers](#what-answers)). The
@@ -255,6 +258,53 @@ directory writes none. What the card's buttons do, they do through the
 only when the card opens), each word of the model's or a file's its own
 argument and never part of a shell's line.
 
+### Sources
+
+Under an answer a client shows what the ghost looked at for it: a card an
+item, with the app that holds it, its title, who it is from or where it is,
+when it is of, and its first words. The model is told nothing of this and
+asked for nothing: what it searches and reads stays its own to decide, and
+no word of the prompt is spent ([`sources.rs`](packages/daemon/src/sources.rs)).
+
+A turn's commands run with `GHOST_SOURCES` naming a file in the
+conversation's directory, emptied before each pass. An app of the owner's
+whose command shows an item adds a line to it, where the variable is set
+and nowhere else, one JSON object an item:
+
+```json
+{"app":"cloudmail","id":"<the item's id>","how":"read","title":"Ferry tickets","from":"Sara","at":1760000000000,"text":"Two for the 9:10."}
+```
+
+`app` is the command's own name (letters, digits and `-`), `id` what tells
+the item from the app's others, and `how` is `read` for an item shown in
+full and `listed` for one shown among a search's or a list's results.
+`title` is required; `from` (a sender, a chat, a calendar, a list), `at`
+(Unix milliseconds) and `text` (its first words) are said where the item
+has them. A line is at most 8,000 bytes and the first 400 are read; one
+that is not such an object is left out. The line is appended, never the
+file rewritten, and a command that cannot write it shows its item all the
+same.
+
+A file of the owner's documents that a command names is an item too, said
+by ghostd itself as app `files`, read, with its path as its id, its name
+as its title, its folder and when it was last changed. Not a hidden one,
+and not one the pass changed, which the answer shows as a
+[change](#document-changes) already. No line may say a `files` item.
+
+After the pass, each item counts once, read if it ever was. The cards are
+what was read, then what was only listed but the answer names, by its
+title or by who it is from; six at most. The rest, twelve at most, is what
+else it looked at. Both are the answer's last part in the log,
+`{ type: "sources", cited, also }`, each item as its line with `read` in
+place of `how`, and an event of the same shape in the turn's stream, before
+its terminal. They are never handed back to the model. The bar draws the
+cards and counts the rest; `ghost show` names the cards' items in a line.
+
+A card of a file opens it in the owner's program for it. A card of an
+app's item opens nothing yet: that waits for each app to have a command
+that shows one item in its window, which a client would run by the app's
+name and the item's id, and by nothing else a line says.
+
 ### Document changes
 
 When a command of the ghost's writes, creates or deletes a Markdown file under
@@ -484,7 +534,7 @@ The event union is the contract; clients must ignore unknown future event
 types. See [`conversation_host.rs`](packages/daemon/src/conversation_host.rs), which builds the events, and [`server.rs`](packages/daemon/src/server.rs), which encodes them. A turn
 emits `start`, then ordered `pass` (the model starting on a prompt), `text_*`, `thinking` (the model's reasoning, as
 far as it shows it), `tool_execution_*` (`start`, `end`, and between them `update` with the latest of what a running owner `!command` or model command has printed), `queue` (the follow-ups still
-waiting, on every change), `owner_message` (a queued follow-up starting its pass), `hook_start`/`hook_end` (a `session_stop` command hook
+waiting, on every change), `owner_message` (a queued follow-up starting its pass), `sources` (what a pass looked at, [once it has ended](#sources)), `hook_start`/`hook_end` (a `session_stop` command hook
 running, by its `name` and `event`; clients show it as a settled turn), and `session_stop_continued` events, and exactly one
 terminal `done` or `error`. Tool events carry the call id; a start names the
 tool and the directory it runs in, an update carries a bounded output

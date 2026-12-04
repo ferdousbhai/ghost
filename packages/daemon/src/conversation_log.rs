@@ -56,6 +56,12 @@ pub enum AssistantPart {
         added: usize,
         removed: usize,
     },
+    /// What the ghost looked at for this answer (`sources.rs`): the items a client draws as cards under it, and
+    /// the rest it looked at. Never handed back to the model.
+    Sources {
+        cited: Vec<crate::sources::Source>,
+        also: Vec<crate::sources::Source>,
+    },
 }
 
 impl AssistantPart {
@@ -70,6 +76,10 @@ impl AssistantPart {
             Self::Thinking { text } => json!({ "type": "thinking", "text": text }),
             Self::Change { text, path, added, removed } => {
                 json!({ "type": "text", "text": text, "change": { "path": path, "added": added, "removed": removed } })
+            }
+            Self::Sources { cited, also } => {
+                let list = |sources: &[crate::sources::Source]| sources.iter().map(crate::sources::Source::to_json).collect::<Vec<_>>();
+                json!({ "type": "sources", "cited": list(cited), "also": list(also) })
             }
             Self::Handoff { text, covers, notes } => {
                 let mut part = json!({ "type": "handoff", "text": text, "covers": covers });
@@ -105,6 +115,10 @@ impl AssistantPart {
                 (shown, _) => shown.map(|text| Self::Text { text }),
             },
             Some("thinking") => text("text").map(|text| Self::Thinking { text }),
+            Some("sources") => {
+                let list = |key: &str| value[key].as_array().into_iter().flatten().filter_map(crate::sources::Source::from_json).collect();
+                Some(Self::Sources { cited: list("cited"), also: list("also") })
+            }
             Some("handoff") => match (text("text"), value.get("covers").and_then(Value::as_u64)) {
                 (Some(note), Some(covers)) => Some(Self::Handoff { text: note, covers: covers as usize, notes: text("notes") }),
                 _ => None,

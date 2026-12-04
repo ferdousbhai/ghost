@@ -86,6 +86,8 @@ pub(crate) struct FakeTurn {
     pub(crate) gate: Option<Gate>,
     /// Put this question and its answers to the owner, as the `question` tool does.
     pub(crate) ask: Option<(String, Vec<String>)>,
+    /// What a command of the turn says it showed, as an app does: a line of the file `GHOST_SOURCES` names.
+    pub(crate) shows: Option<String>,
 }
 
 /// What a pass was given; a completion has only its prompt.
@@ -171,6 +173,9 @@ impl Answerer for Fake {
         if let Some((question, options)) = &turn.ask {
             let options: Vec<crate::sidecars::QuestionOption> = options.iter().map(|option| option.as_str().into()).collect();
             (input.ask)(question, &options)?;
+        }
+        if let (Some(line), Some(file)) = (&turn.shows, input.env.get(crate::sources::VARIABLE)) {
+            std::fs::write(file, line).map_err(|error| error.to_string())?;
         }
         for event in turn.events {
             on_event(event);

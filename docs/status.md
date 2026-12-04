@@ -5,6 +5,9 @@ dropped showing their data: "stopped making ghost the interface to all my
 data: which is fine, as each of those apps already provide their own
 interface and can be easily found by the user". The ghost answers from that
 data and works with it through each app's command line; the apps show it.
+(Changed on 2026-12-04: an answer shows cards of the items the ghost looked
+at for it, as the original Lastbook's assistant does; see "Sources" in
+`CONTRACTS.md`. The apps still hold and show the data.)
 What they said it must be:
 
 - A local model answers, always. Its tools stay minimal: a shell, and a

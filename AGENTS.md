@@ -1,6 +1,6 @@
 # ghost
 
-**Work resumed on 2026-11-24, with a narrower aim: one ghost per machine, answered by a model on the machine or, since 2026-12-01, a cloud model its owner chose, that works with the owner's data through the apps that hold it. Ghost shows none of that data itself. No release, and no publish of the page, without the owner's go. Read `docs/status.md` before starting anything.**
+**Work resumed on 2026-11-24, with a narrower aim: one ghost per machine, answered by a model on the machine or, since 2026-12-01, a cloud model its owner chose, that works with the owner's data through the apps that hold it. Ghost keeps no view of that data, but since 2026-12-04 an answer shows cards of the items the ghost looked at for it. No release, and no publish of the page, without the owner's go. Read `docs/status.md` before starting anything.**
 
 Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at the bottom of the screen, a page for reaching it from a phone, and Bash browser automation.
 

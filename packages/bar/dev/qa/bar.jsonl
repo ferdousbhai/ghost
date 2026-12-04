@@ -14,6 +14,10 @@
 {"do":"wait","role":"label","name":"The boat leaves at nine, from the north pier (Documents/Notes/Ferry trip.md).","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"label","name":"Sara is meeting you there.","visible":true,"timeout_ms":30000}
+# Under the answer, what the ghost looked at for it: the note its command read, a button that opens it, and the
+# message an app said it showed.
+{"do":"wait","role":"button","name":"Timetable","visible":true}
+{"do":"wait","role":"label","name":"Your ferry tickets","visible":true}
 {"do":"shot","path":"qa-bar-answer.png"}
 # The turn has ended and the conversation is read again: the answer area is named "Answer" ("Answering" until then),
 # and only then do Up and Down go through it.

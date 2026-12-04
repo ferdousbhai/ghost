@@ -33,6 +33,9 @@ stand_in_home() {
   export HOME=$root/home
   export XDG_CONFIG_HOME=$root/config XDG_STATE_HOME=$root/state XDG_DATA_HOME=$root/data XDG_CACHE_HOME=$root/cache
   export GHOST_HOME=$root/ghost
+  # A note of the owner's, which the stand-in's command reads: what the ghost looked at, for the bar's cards.
+  mkdir -p "$HOME/Documents/Notes"
+  printf '# Timetable\n\nThe ferry leaves the north pier at nine.\n' > "$HOME/Documents/Notes/Timetable.md"
   unset GHOSTD_CONFIG GHOSTD_HOOKS GHOSTD_API_TOKEN_FILE GHOSTD_PORT XDG_DOCUMENTS_DIR
 }
 

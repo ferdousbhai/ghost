@@ -247,7 +247,10 @@ fn a_turn_runs_in_the_conversation_directory_with_the_ghosts_persona() {
     let call = &fake.calls()[0];
     assert_eq!(call.prompt, "What do you do?");
     assert_eq!(call.cwd, home.conversation_dir());
-    assert_eq!(call.env, home.env());
+    // The owner's environment, and where the turn's commands say what they showed.
+    let mut env = home.env();
+    env.insert("GHOST_SOURCES".to_string(), home.conversation_dir().join(".sources.jsonl").to_string_lossy().into_owned());
+    assert_eq!(call.env, env);
     assert!(call.persona.contains("You are Casper, a letterpress printer."));
     assert!(call.persona.contains("## Instructions file"));
 }
@@ -1934,4 +1937,37 @@ fn the_requests_to_the_model_and_their_tokens_are_added_up() {
     turn(&host, "hello");
     turn(&host, "again");
     assert_eq!(host.spent(), json!({ "requests": 2, "input": 120, "cacheRead": 110, "cacheWrite": 20, "output": 10, "cost": 0.5 }));
+}
+
+// What the ghost looked at is the answer's last part and an event of its own: what an app said its command
+// showed, and a file of the documents a command named. The model is handed none of it back.
+#[test]
+fn what_a_turns_commands_showed_is_logged_with_the_answer_as_its_sources() {
+    let home = Scratch::new();
+    std::fs::create_dir_all(home.notes_dir()).unwrap();
+    let note = home.notes_dir().join("Ferry trip.md");
+    std::fs::write(&note, "It leaves at nine.").unwrap();
+    let call = PassEvent::ToolStart { id: "c1".into(), name: "bash".into(), args: json!({ "command": format!("cat '{}'", note.display()) }) };
+    let ended = PassEvent::ToolEnd { id: "c1".into(), is_error: false, output: "It leaves at nine.".into() };
+    // An app's command, run by the ghost's shell, says what it showed.
+    let line = json!({ "app": "cloudmail", "id": "m1", "how": "listed", "title": "Ferry tickets", "from": "Sara" });
+    let looked = FakeTurn {
+        events: vec![call, ended, said("a", "Sara sent the tickets; it leaves at nine.")],
+        shows: Some(line.to_string()),
+        ..Default::default()
+    };
+    let fake = Fake::new([vec![looked], replies(&["Yes."])].concat());
+    let host = home.host(&fake);
+    let events = turn(&host, "When does the ferry leave?");
+    let sources = of_type(&events, &["sources"]);
+    assert_eq!(sources.len(), 1, "{events:?}");
+    let cited: Vec<(&str, &str)> =
+        sources[0]["cited"].as_array().unwrap().iter().map(|s| (s["app"].as_str().unwrap(), s["title"].as_str().unwrap())).collect();
+    // The file was read; the mail was only listed, and the answer names who sent it.
+    assert_eq!(cited, [("files", "Ferry trip"), ("cloudmail", "Ferry tickets")]);
+    assert_eq!(messages(&host)[1]["content"].as_array().unwrap().last().unwrap()["type"], "sources");
+    // A turn that looked at nothing has none, and the earlier turn's are not handed to the model.
+    let events = turn(&host, "Sure?");
+    assert!(of_type(&events, &["sources"]).is_empty());
+    assert!(!serde_json::to_string(&fake.calls()[1].history).unwrap().contains("Ferry tickets"));
 }

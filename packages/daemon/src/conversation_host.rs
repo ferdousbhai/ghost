@@ -549,6 +549,33 @@ impl ConversationHost {
         Ok(terminal)
     }
 
+    /// What the pass looked at, as the answer's last part and an event of its own: the items its commands showed
+    /// (`sources.rs`), sorted into those the answer has cards for and the rest.
+    fn add_sources(&self, content: &mut Vec<AssistantPart>, emit: &Emit) {
+        let (mut commands, mut changed, mut answer) = (Vec::new(), Vec::new(), String::new());
+        for part in content.iter() {
+            match part {
+                AssistantPart::ToolCall { arguments, .. } => commands.extend(arguments["command"].as_str()),
+                AssistantPart::Change { path, .. } => changed.push(path.as_str()),
+                AssistantPart::Text { text } => {
+                    answer.push_str(text);
+                    answer.push('\n');
+                }
+                _ => {}
+            }
+        }
+        let documents = crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home);
+        let mut all = crate::sources::said(&self.dir());
+        all.extend(crate::sources::named(&commands, &documents, &self.inner.owner_home, &changed));
+        let (cited, also) = crate::sources::chosen(all, &answer);
+        if cited.is_empty() && also.is_empty() {
+            return;
+        }
+        let part = AssistantPart::Sources { cited, also };
+        emit(part.to_json());
+        content.push(part);
+    }
+
     /// The context of the model that answers, in tokens: what the conversation may grow to.
     fn context_size(&self) -> u64 {
         self.answering().and_then(|answering| answering.context).unwrap_or(crate::config::DEFAULT_CONTEXT)
@@ -820,7 +847,8 @@ impl ConversationHost {
             let host = self.clone();
             let ask: crate::turn::Ask =
                 Arc::new(move |question, options| host.set_question(question, options).map(|_| ()).map_err(|error| error.to_string()));
-            let result = self.run_pass(pass_prompt, history, emit, blocks, abort, ask, PassTools::Turn)?;
+            let mut result = self.run_pass(pass_prompt, history, emit, blocks, abort, ask, PassTools::Turn)?;
+            self.add_sources(&mut result.content, emit);
             // Refused for length before anything was said or done.
             let refused = result.content.is_empty() && result.error.as_deref().is_some_and(|error| error.starts_with(crate::turn::NO_FIT));
             if !refused || handed_off {
@@ -1023,7 +1051,12 @@ impl ConversationHost {
                 }
             }
         }
-        let env = self.inner.env.clone();
+        let mut env = self.inner.env.clone();
+        // A turn's commands are told where to say what they showed (`sources.rs`); a handoff has no command.
+        if pass_tools == PassTools::Turn {
+            crate::sources::start(&dir);
+            env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(&dir).to_string_lossy().into_owned());
+        }
         let input = PassInput { prompt, history, persona, cwd: dir.clone(), env, abort: abort.clone(), ask, tools: pass_tools };
         let outcome = answerer.turn(&input, &mut on_event);
         if let Err(failure) = outcome

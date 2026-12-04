@@ -36,6 +36,7 @@ mod remote;
 mod running_source;
 mod server;
 mod sidecars;
+mod sources;
 mod text;
 pub mod token;
 mod trash;

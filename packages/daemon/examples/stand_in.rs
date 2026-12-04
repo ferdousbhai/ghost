@@ -21,7 +21,14 @@ const QUESTION: &str = "There are two piers. Which do you mean?";
 const ANSWERS: [&str; 3] = ["The north pier", "The south pier", "Neither"];
 
 /// The command its one tool call runs: a shell builtin, so it needs nothing of the scratch home.
-const COMMAND: &str = "echo 'The boat leaves at nine from the north pier.'";
+/// It reads a note where the scratch home has one, and says, as one of the owner's apps does, that it showed a
+/// message: what the ghost looked at, for the bar's cards.
+const COMMAND: &str = concat!(
+    "cat \"$HOME/Documents/Notes/Timetable.md\" 2>/dev/null; echo 'The boat leaves at nine from the north pier.'; ",
+    "[ -z \"$GHOST_SOURCES\" ] || printf '%s\\n' ",
+    r#"'{"app":"cloudmail","id":"m1","how":"read","title":"Your ferry tickets","from":"Sara","at":1764800000000,"text":"Two tickets for the 9:10, attached."}'"#,
+    " >> \"$GHOST_SOURCES\""
+);
 /// What the owner says to have it write a note, and the command that writes it: a document changed, for the bar to show.
 const NOTE_FOR: &str = "Note the trip.";
 const NOTE: &str = "mkdir -p \"$HOME/Documents/Notes\" && printf '# Ferry trip\\n\\nLeaves at nine.\\nBring the tickets.\\n' > \"$HOME/Documents/Notes/Ferry trip.md\"";
