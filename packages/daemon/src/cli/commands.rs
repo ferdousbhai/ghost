@@ -188,7 +188,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         (Some(owner), Some(machine)) => Some(json!({ "owner": owner, "machine": machine })),
         _ => None,
     };
-    let (notes, model) = (about.get("notes").cloned(), about.get("model").cloned());
+    let (notes, model, usage) = (about.get("notes").cloned(), about.get("model").cloned(), about.get("usage").cloned());
     let remote = ctx.request("GET", "/api/remote", None)?;
     let daemon = ctx.request("GET", "/api/status", None)?;
     let conversation = ctx.request("GET", "/api/conversation", None)?;
@@ -205,6 +205,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ("ghost", ghost.clone()),
         ("model", model.clone()),
         ("notes", notes.clone()),
+        ("usage", usage.clone()),
         ("version", Some(json!(version))),
         ("daemonVersion", daemon.get("version").cloned()),
         ("source", daemon.get("source").cloned()),
@@ -237,6 +238,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
             format!("model          {}", model.as_ref().map_or_else(|| "—".to_string(), |model| answers(model, machine.as_deref()))),
             // The ghost's notes: plain files, the owner's to read, edit and delete.
             format!("notes          {}{there}", notes.unwrap_or_else(|| "—".to_string())),
+            format!("usage          {}{there}", usage.as_ref().map_or_else(|| "—".to_string(), spent)),
             format!("version        {version}{}", if machine.is_some() { " (this machine)" } else { "" }),
             format!("daemon version {}{there}", text(&daemon["version"])),
             format!("daemon commit  {}{there}", daemon["source"]["commit"].as_str().unwrap_or("unknown")),
@@ -368,6 +370,43 @@ pub fn use_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 // ── What answers ────────────────────────────────────────────────────────
+
+/// A count with its thousands apart: "1,234,567".
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// What the model was asked since ghostd started, in one line, from `usage` as `GET /api/ghost` gives it: the
+/// requests, the tokens it read (and how many of them the provider had cached, which cost a fraction), the tokens
+/// it wrote, and the cost where pi knows the model's prices.
+pub fn spent(usage: &Value) -> String {
+    let count = |field: &str| usage[field].as_u64().unwrap_or(0);
+    let requests = count("requests");
+    if requests == 0 {
+        return "nothing asked of the model since ghostd started".to_string();
+    }
+    let read = count("input") + count("cacheRead") + count("cacheWrite");
+    let mut line = format!(
+        "{} {} since ghostd started: {} tokens in ({} from cache), {} out",
+        grouped(requests),
+        if requests == 1 { "request" } else { "requests" },
+        grouped(read),
+        grouped(count("cacheRead")),
+        grouped(count("output"))
+    );
+    if let Some(cost) = usage["cost"].as_f64().filter(|cost| *cost > 0.0) {
+        line.push_str(&format!(", ${cost:.2}"));
+    }
+    line
+}
 
 /// What answers the ghost's turns, in one sentence, from `model` as `GET /api/ghost` gives it.
 pub fn answers(model: &Value, machine: Option<&str>) -> String {

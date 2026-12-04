@@ -377,7 +377,10 @@ fn names_the_machines_one_ghost() {
     // delete, and how many there are.
     let notes = daemon.ghost_dir.parent().unwrap().join(".owner").join("Documents").join("Notes");
     let model = json!({ "where": "local", "name": null, "chosen": null });
-    assert_eq!(response.json(), json!({ "owner": "dous", "machine": "testbox", "model": model, "notes": { "path": notes.to_string_lossy() } }));
+    // And what the model was asked since ghostd started: nothing yet.
+    let usage = json!({ "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 });
+    let body = json!({ "owner": "dous", "machine": "testbox", "model": model, "notes": { "path": notes.to_string_lossy() }, "usage": usage });
+    assert_eq!(response.json(), body);
     assert_eq!(response.header("content-type"), Some("application/json; charset=utf-8"));
     assert_eq!(response.header("cache-control"), Some("no-store"));
     assert_eq!(response.header("connection"), Some("close"));

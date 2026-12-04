@@ -335,6 +335,14 @@ impl Reading<'_> {
                 }
                 if let Some(tokens) = message["usage"]["totalTokens"].as_u64().filter(|tokens| *tokens > 0) {
                     on_event(PassEvent::Context { tokens, characters: self.characters });
+                    let count = |field: &str| message["usage"][field].as_u64().unwrap_or(0);
+                    on_event(PassEvent::Usage(crate::turn::Usage {
+                        input: count("input"),
+                        cache_read: count("cacheRead"),
+                        cache_write: count("cacheWrite"),
+                        output: count("output"),
+                        cost: message["usage"]["cost"]["total"].as_f64().unwrap_or(0.0),
+                    }));
                 }
             }
             "tool_execution_start" => {

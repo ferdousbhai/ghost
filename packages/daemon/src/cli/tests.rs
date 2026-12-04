@@ -720,7 +720,7 @@ fn reports_the_running_daemons_version_commit_source_root_and_remote_access() {
         response.stdout,
         format!(
             "daemon         {url}\ntoken file     {token}\nghost          of dous on casper\nmodel          Inkling 2 Mini answers, on this machine.\n\
-             notes          /home/owner/Documents/Notes\nversion        {version}\ndaemon version 1.4.0\n\
+             notes          /home/owner/Documents/Notes\nusage          —\nversion        {version}\ndaemon version 1.4.0\n\
              daemon commit  0123456789abcdef0123456789abcdef01234567\ndaemon source  /home/owner/src/ghost\n\
              daemon started 2026-10-28T12:40:53.000Z\nremote         unavailable (Tailscale is not running.)\nconversation   empty\n"
         )
@@ -1105,7 +1105,7 @@ fn a_ghost_on_another_machine_answers_every_verb_and_status_says_where_it_is() {
             0,
             format!(
                 "ghost at       {address}\nghost          of dous on casper\nmodel          Inkling 2 Mini answers, on 127.0.0.1.\n\
-                 notes          /home/owner/Documents/Notes (on 127.0.0.1)\nversion        {version} (this machine)\n\
+                 notes          /home/owner/Documents/Notes (on 127.0.0.1)\nusage          — (on 127.0.0.1)\nversion        {version} (this machine)\n\
                  daemon version 1.4.0 (on 127.0.0.1)\ndaemon commit  unknown (on 127.0.0.1)\ndaemon source  packaged install (on 127.0.0.1)\n\
                  daemon started 2026-10-28T12:40:53.000Z (on 127.0.0.1)\n\
                  restart needed code on disk is newer than this daemon (ghost help self) (on 127.0.0.1)\n\
@@ -1682,4 +1682,15 @@ fn inbox_lists_what_waits_and_says_when_nothing_is_watched_or_waiting() {
         assert_eq!(daemon.run(&["inbox", "-q"]).stdout, printed);
         assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["inbox", "--json"]).stdout).unwrap(), said);
     }
+}
+
+#[test]
+fn what_the_model_was_asked_is_one_line_with_the_cached_share_and_the_cost() {
+    use super::commands::spent;
+    assert_eq!(spent(&json!({ "requests": 0 })), "nothing asked of the model since ghostd started");
+    assert_eq!(
+        spent(&json!({ "requests": 12, "input": 20_000, "cacheRead": 1_290_000, "cacheWrite": 412, "output": 4_200, "cost": 0.414 })),
+        "12 requests since ghostd started: 1,310,412 tokens in (1,290,000 from cache), 4,200 out, $0.41"
+    );
+    assert_eq!(spent(&json!({ "requests": 1, "input": 900, "output": 30 })), "1 request since ghostd started: 900 tokens in (0 from cache), 30 out");
 }

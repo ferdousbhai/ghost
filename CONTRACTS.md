@@ -456,7 +456,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 |---|---|
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, notes: { path } }` (`model` is `false`, or `{ where, name, chosen }`, `chosen` the cloud model the owner named or null), the machine's one ghost, whose it is and where, [what answers](#what-answers) its turns, and its [notes](#notes-and-reminders). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
+| `GET /api/ghost` | `{ owner, machine, model, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what the model was asked since ghostd started, in tokens and dollars; `model` is `false`, or `{ where, name, chosen }`, `chosen` the cloud model the owner named or null), the machine's one ghost, whose it is and where, [what answers](#what-answers) its turns, and its [notes](#notes-and-reminders). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
 | `PUT /api/ghost/model` | `{ model: "local" \| "cloud" \| "<provider>/<model>" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
@@ -810,6 +810,25 @@ conversation's own next message (`handoff_prompt`), first to bring the
 [notes](#notes-and-reminders) up to date, and then to reply with only a short
 handoff note of where things stand: what it was in the middle of and what the
 owner is waiting for.
+
+A conversation that a cloud model answers is also handed off once it has sat
+idle. A provider keeps what it has read of a conversation cached for a few
+minutes (five on Claude, from the last request's start), and a turn that
+comes later pays for all of it again. So three minutes after a turn's end,
+if no turn has come and the conversation is 20,000 tokens or more, the same
+handoff starts, while reading the conversation for the note is still
+cheap, and the turn that comes later starts from the note. A turn that
+comes while that note is being written stops it and runs on the
+conversation as it was: an idle handoff is never waited for. A shorter
+conversation is left whole, since sending it costs little, and so is one a
+model on the machine answers, where nothing is paid by the token.
+
+ghostd adds up what the model was asked since it started, a handoff's
+requests among them: the requests, the tokens read new, read from the
+provider's cache and written to it, the tokens the model wrote, and their
+cost in dollars where pi knows the model's prices. `GET /api/ghost` gives
+the sums as `usage`, `ghost status` says them in one line, and each request
+is a line of ghostd's log. Nothing of it is kept across a restart.
 
 That pass is not a turn's. Its tools are pi's `read`, `edit` and `write` and
 no others: no shell and no `question`. They are declared with no

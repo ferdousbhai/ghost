@@ -410,6 +410,7 @@ impl Shared {
                     "machine": identity.machine,
                     "model": answering(&options.host),
                     "notes": { "path": notes.to_string_lossy() },
+                    "usage": options.host.spent(),
                 }))
             }
             Route::ModelPut => {

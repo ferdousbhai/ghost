@@ -86,6 +86,14 @@ struct State {
     outgrown: bool,
     /// The handoff note being written in the background, with its own stop.
     handoff: Option<(u64, Abort)>,
+    /// That handoff was started because the conversation sat idle: a turn that arrives stops it and does not wait.
+    handoff_idle: bool,
+    /// Counts the turns, so that a wait for the conversation to sit idle knows another has come.
+    turns: u64,
+    /// How long the conversation sits idle before it is handed off; None, `IDLE_HANDOFF_AFTER`.
+    idle_after: Option<std::time::Duration>,
+    /// The requests to the model since ghostd started, and their tokens added up.
+    spent: (u64, crate::turn::Usage),
     next_handoff: u64,
     /// A handoff was asked for (`ghost handoff`) while a turn ran: written when the turn ends.
     asked_handoff: bool,
@@ -139,6 +147,11 @@ const FAILURE_NOTICE: &str = "771700";
 
 /// The least time between two tellings of what the ghost is thinking or writing.
 const DOING_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
+/// How long after a turn's end a conversation that a cloud model answers is handed off, if no turn has come. A
+/// provider's cache of it lasts five minutes from the last request's start, and the note is written while it lasts.
+const IDLE_HANDOFF_AFTER: std::time::Duration = std::time::Duration::from_secs(180);
+/// The size, in tokens, from which an idle conversation is handed off: a shorter one costs little to send whole.
+const IDLE_HANDOFF_FROM: u64 = 20_000;
 
 /// What a turn fails with when the conversation no longer fits and could not be handed off.
 const NO_NOTE: &str = "The conversation no longer fits the model's context, and no handoff note could be written. Try again, or start over.";
@@ -259,6 +272,12 @@ impl ConversationHost {
     /// What an alert is headed: a phone may hold the ghosts of several machines.
     pub fn alert_title(&self) -> String {
         format!("Ghost on {}", self.identity().machine)
+    }
+
+    /// The requests to the model since ghostd started and their tokens, for `GET /api/ghost`.
+    pub fn spent(&self) -> Value {
+        let (passes, spent) = self.inner.state.lock().unwrap().spent;
+        json!({ "requests": passes, "input": spent.input, "cacheRead": spent.cache_read, "cacheWrite": spent.cache_write, "output": spent.output, "cost": spent.cost })
     }
 
     /// Where the ghost's notes are, for `GET /api/ghost`.
@@ -564,10 +583,36 @@ impl ConversationHost {
     /// one request at a time, so a turn that arrives meanwhile waits for it
     /// (`wait_for_handoff`) and then runs from the note. A note replaces, for
     /// later turns, the entries it was written from. The log keeps all of it.
+    ///
+    /// A provider keeps a conversation's start cached for a few minutes, and after that a turn pays for all of
+    /// it again. So a conversation of some size that a cloud model answers is also handed off once it has sat
+    /// idle (`idle`), while reading it for the note is still cheap: the turn that comes later starts from the
+    /// note. One that comes while that note is being written stops it, and runs on the conversation as it was.
     fn start_handoff_if_due(&self) {
-        if self.answering().is_none() {
-            return;
-        }
+        self.start_handoff(false);
+    }
+
+    /// Hand the conversation off once it has sat idle since this turn ended.
+    fn hand_off_when_idle(&self) {
+        let (after, turn) = {
+            let state = self.inner.state.lock().unwrap();
+            (state.idle_after.unwrap_or(IDLE_HANDOFF_AFTER), state.turns)
+        };
+        let host = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(after);
+            let idle = {
+                let state = host.inner.state.lock().unwrap();
+                state.turns == turn && state.admission.is_none() && !state.shutting_down
+            };
+            if idle {
+                host.start_handoff(true);
+            }
+        });
+    }
+
+    fn start_handoff(&self, idle: bool) {
+        let Some(answering) = self.answering() else { return };
         let Ok(Some(entries)) = read_log(&self.dir()) else { return };
         let mut history = conversation_messages(&entries);
         let used = self.context_used(&history);
@@ -577,15 +622,19 @@ impl ConversationHost {
             let outgrown = state.outgrown;
             // The ghost asked for one, or the conversation is past three quarters of the context.
             let asked = std::mem::take(&mut state.asked_handoff);
-            let due = !history.is_empty() && (asked || outgrown || used >= self.context_size() * 3 / 4);
-            if !due || state.shutting_down || state.reserved || state.handoff.is_some() {
+            let due = asked || outgrown || used >= self.context_size() * 3 / 4 || (idle && answering.cloud && used >= IDLE_HANDOFF_FROM);
+            if history.is_empty() || !due || state.shutting_down || state.reserved || state.handoff.is_some() || (idle && state.admission.is_some()) {
                 return;
             }
             state.next_handoff += 1;
             let (generation, abort) = (state.next_handoff, Abort::new());
             state.handoff = Some((generation, abort.clone()));
+            state.handoff_idle = idle;
             (abort, generation, outgrown)
         };
+        if idle {
+            self.inner.logger.info("handing off an idle conversation", json!({ "tokens": used }));
+        }
         // Already too long for the note's own request to fit: the note is written from the newest of it that does.
         if outgrown || used >= self.context_size() * 9 / 10 {
             history = self.fitting(history);
@@ -596,6 +645,7 @@ impl ConversationHost {
             let mut state = host.inner.state.lock().unwrap();
             if state.handoff.as_ref().is_some_and(|(running, _)| *running == generation) {
                 state.handoff = None;
+                state.handoff_idle = false;
             }
             host.inner.handoff_done.notify_all();
         });
@@ -676,7 +726,11 @@ impl ConversationHost {
     /// Stop a handoff still under way, and the command it is running: the
     /// owner stopped it, or the conversation is going away. Whether one was.
     fn cancel_handoff(&self) -> bool {
-        let writing = self.inner.state.lock().unwrap().handoff.take();
+        let writing = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.handoff_idle = false;
+            state.handoff.take()
+        };
         if let Some((_, abort)) = &writing {
             abort.abort();
         }
@@ -940,6 +994,21 @@ impl ConversationHost {
             }
             PassEvent::Context { tokens, characters } => {
                 self.inner.state.lock().unwrap().context = Some((tokens, characters));
+            }
+            PassEvent::Usage(usage) => {
+                let mut state = self.inner.state.lock().unwrap();
+                let (passes, spent) = &mut state.spent;
+                *passes += 1;
+                spent.input += usage.input;
+                spent.cache_read += usage.cache_read;
+                spent.cache_write += usage.cache_write;
+                spent.output += usage.output;
+                spent.cost += usage.cost;
+                drop(state);
+                self.inner.logger.info(
+                    "a request to the model",
+                    json!({ "input": usage.input, "cacheRead": usage.cache_read, "cacheWrite": usage.cache_write, "output": usage.output, "cost": usage.cost }),
+                );
             }
         };
 
@@ -1299,6 +1368,15 @@ impl TurnAdmission {
     /// then exactly one terminal `done` or `error`.
     pub fn run(self, emit: Emit) {
         let TurnAdmission { host, prompt, command, abort } = self;
+        // A note being written because the conversation sat idle is not waited for: the owner is back.
+        let idle = {
+            let mut state = host.inner.state.lock().unwrap();
+            state.turns += 1;
+            state.handoff_idle
+        };
+        if idle {
+            host.cancel_handoff();
+        }
         host.wait_for_handoff(&emit, &abort);
         let outcome = host.run_admitted(&prompt, command.as_ref(), &emit, &abort);
         // A turn that failed outside its passes (its log could not be written) is still a turn that ended.
@@ -1311,6 +1389,7 @@ impl TurnAdmission {
         }
         host.announce();
         host.start_handoff_if_due();
+        host.hand_off_when_idle();
         // An alert observes a settled turn; a slow push service never holds the conversation busy.
         std::thread::spawn(move || host.alert(&terminal, &abort));
     }

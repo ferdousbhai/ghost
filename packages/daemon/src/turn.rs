@@ -41,6 +41,19 @@ pub enum PassEvent {
         tokens: u64,
         characters: usize,
     },
+    /// What a request to the model cost, as its server counted it.
+    Usage(Usage),
+}
+
+/// The tokens of one request to the model, or of several added up: read new, read from the provider's cache,
+/// written to it, and written by the model; and what they cost in dollars, where pi knows the model's prices.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub output: u64,
+    pub cost: f64,
 }
 
 pub struct PassInput {

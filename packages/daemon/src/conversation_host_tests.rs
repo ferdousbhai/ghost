@@ -1849,3 +1849,89 @@ fn complete_runs_on_the_model_on_this_machine_with_no_persona_or_tools() {
         ]
     );
 }
+
+fn counted(tokens: u64, text: &str) -> FakeTurn {
+    FakeTurn { events: vec![PassEvent::Context { tokens, characters: 90_000 }, said("a", text)], ..Default::default() }
+}
+
+fn idle_after(host: &ConversationHost, milliseconds: u64) {
+    host.inner.state.lock().unwrap().idle_after = Some(std::time::Duration::from_millis(milliseconds));
+}
+
+// (22,000 tokens: past where an idle conversation is handed off, short of three quarters of the context, where
+// any is.)
+// A provider's cache of the conversation lasts minutes, and a turn that comes after it pays for all of it again.
+// So once a conversation of some size has sat idle, it is handed off, and the next turn starts from the note.
+#[test]
+fn a_long_conversation_a_cloud_model_answers_is_handed_off_once_it_sits_idle() {
+    let home = Scratch::new();
+    let fake = Fake::new([vec![counted(22_000, "long")], replies(&["a note", "after"])].concat());
+    let host = home.host(&fake);
+    host.choose_cloud(true, None);
+    idle_after(&host, 20);
+    turn(&host, "hello");
+    fake.wait_for_calls(2);
+    assert_eq!(fake.calls()[1].prompt, handoff_prompt(&home));
+    turn(&host, "again");
+    assert!(fake.calls()[2].prompt.ends_with("a note\n\nagain"));
+    // Short again: it sits idle and nothing more is asked of the model.
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    assert_eq!(fake.calls().len(), 3);
+}
+
+#[test]
+fn a_short_conversation_and_one_on_this_machine_are_left_whole_when_idle() {
+    let home = Scratch::new();
+    // Short, on a cloud model: sending it whole costs little.
+    let fake = Fake::new(vec![counted(5_000, "short")]);
+    let host = home.host(&fake);
+    host.choose_cloud(true, None);
+    idle_after(&host, 20);
+    turn(&host, "hello");
+    // Long, on a model on this machine: nothing is paid for by the token.
+    let other = Scratch::new();
+    let local = Fake::new(vec![counted(22_000, "long")]);
+    let here = other.host(&local);
+    idle_after(&here, 20);
+    turn(&here, "hello");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!((fake.calls().len(), local.calls().len()), (1, 1));
+}
+
+// The owner is back while the idle note is being written: it is stopped, not waited for, and the turn runs on
+// the conversation as it was.
+#[test]
+fn a_turn_that_comes_while_an_idle_handoff_is_written_stops_it_and_runs_on_the_whole_conversation() {
+    let home = Scratch::new();
+    let gate = Gate::default();
+    let note = FakeTurn { gate: Some(gate.clone()), ..says("a note") };
+    let fake = Fake::new([vec![counted(22_000, "long"), note], replies(&["back"])].concat());
+    let host = home.host(&fake);
+    host.choose_cloud(true, None);
+    idle_after(&host, 20);
+    turn(&host, "hello");
+    fake.wait_for_calls(2);
+    // A long wait for the next idle check, so only this turn is looked at.
+    idle_after(&host, 60_000);
+    let events = turn(&host, "again");
+    assert!(of_type(&events, &["thinking"]).is_empty(), "{events:?}");
+    let calls = fake.calls();
+    assert_eq!(calls[2].prompt, "again");
+    assert_eq!(calls[2].history.len(), 2);
+    assert!(!messages(&host).iter().any(|message| message["content"][0]["type"] == "handoff"));
+}
+
+#[test]
+fn the_requests_to_the_model_and_their_tokens_are_added_up() {
+    let home = Scratch::new();
+    let usage = |input, cache_read| PassEvent::Usage(crate::turn::Usage { input, cache_read, cache_write: 10, output: 5, cost: 0.25 });
+    let fake = Fake::new(vec![
+        FakeTurn { events: vec![usage(100, 0), said("a", "one")], ..Default::default() },
+        FakeTurn { events: vec![usage(20, 110), said("a", "two")], ..Default::default() },
+    ]);
+    let host = home.host(&fake);
+    assert_eq!(host.spent()["requests"], 0);
+    turn(&host, "hello");
+    turn(&host, "again");
+    assert_eq!(host.spent(), json!({ "requests": 2, "input": 120, "cacheRead": 110, "cacheWrite": 20, "output": 10, "cost": 0.5 }));
+}

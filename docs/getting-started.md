@@ -115,7 +115,10 @@ prints it.
 
 The conversation is one, and outlasts the model's context: when it nears
 that, a copy of the ghost brings the notes in your `Notes` folder up to date
-and the conversation carries on from a short handoff note. The notes are
+and the conversation carries on from a short handoff note. With a cloud
+model the same happens once a long conversation has sat idle for three
+minutes, so that your next message does not pay for all of it again;
+`ghost status` says what the model was asked since ghostd started. The notes are
 what the ghost knows: they are
 ordinary files, yours to read, correct or delete; `ghost status` says where
 they are. `ghost new --yes` starts the conversation over and
