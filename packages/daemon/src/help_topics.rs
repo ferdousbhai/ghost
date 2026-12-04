@@ -1,13 +1,13 @@
 //! The long recipes a ghost needs only when it does one particular thing:
 //! editing or restarting itself, work that outlives a turn, its notes, a
-//! website, the owner's products. The prompt's Ghost section
+//! website, the owner's products, the owner's own style. The prompt's Ghost section
 //! indexes them by name and `ghost help <topic>` prints them, so their cost
 //! lands on the turn that needs them and not on every turn. The
 //! text is still contract text the ghost acts on: keep it exact, and keep the
 //! index in step (prompt_policy's tests check).
 use crate::help_guides::{BROWSER_LINES, products_lines};
 
-pub const HELP_TOPICS: [&str; 5] = ["self", "background", "memory", "browser", "products"];
+pub const HELP_TOPICS: [&str; 6] = ["self", "background", "memory", "browser", "products", "style"];
 
 /// One topic's text, as `ghost help <topic>` prints it; None for a name that is not a topic.
 pub fn render_help_topic(topic: &str) -> Option<String> {
@@ -17,6 +17,7 @@ pub fn render_help_topic(topic: &str) -> Option<String> {
         "memory" => MEMORY_LINES.join("\n"),
         "browser" => BROWSER_LINES.join("\n"),
         "products" => products_lines().join("\n"),
+        "style" => STYLE_LINES.join("\n"),
         _ => return None,
     };
     Some(format!("{lines}\n"))
@@ -70,6 +71,20 @@ const MEMORY_LINES: &[&str] = &[
     r"A workflow that you finished and will repeat is a note too: save its steps, commands, and pitfalls as a how-to.",
 ];
 
+const STYLE_LINES: &[&str] = &[
+    r"# Style",
+    r"Learn how the owner writes and thinks from text that they wrote themselves. Then put it in your instructions, so that you reason as they do and write in their voice when you write in their name. Do this at the first meeting, and again when the owner asks or says that you do not sound like them.",
+    r"Privacy: `ghost status` names the model. If it is a cloud model, the samples that you read leave this machine: tell the owner and wait for their yes before you start.",
+    r"1. Find the sources that are on this machine. Use each through its skill, and skip one that is missing: do not install an app for this. Saved chats (skills `tgcli`, `wacli`, `sigcli`), sent mail (skill `cloudmail`), and the notes that the owner wrote.",
+    r"2. Keep only the owner's own words. In a chat, take the messages of the owner's sender and drop forwards. In mail, take the sent folder and drop quoted replies and signatures. Drop text that the owner pasted or that a model wrote (long, formatted, unlike the rest), and notes that you wrote.",
+    r"3. Measure with a script; do not read everything. Write the owner's messages to one file under `$XDG_RUNTIME_DIR` and delete it when you finish. Count, for each year: messages, words in a message (median, and the share under 20), first letter capital or not, what ends a message, messages with an emoji, and messages that follow the owner's last one inside a minute. List the most frequent whole messages, first words, three-word phrases, emoji and shorthand. The style of the last two years decides where it differs from earlier years.",
+    r"4. Read samples from the last two years to see how they think: about 100 messages of 8 to 45 words, the 20 longest, and 10 exchanges with the other person's lines around them. Note how they open, give a reason, hedge, disagree, admit an error and joke, and what they accept as evidence.",
+    r"5. Keep the registers apart: friends, family and practical matters, work and formal mail.",
+    r"6. Write their voice as one note in `Notes` (see `ghost help memory`), with a part for each register: it is for a draft in their name. Each line says a habit that a count or a short quote of theirs supports. A quote must name no person and hold no amount, address or secret. Leave out typos and habits that they dropped.",
+    r"7. Draft the instructions. Keep the sections that are there: `## How you write` still says how you write to the owner. Add to it one line that names the voice note for a draft in their name. Add `## How you think`, at most 8 short lines. Set no limit on length or form that makes you less useful. Every turn reads this file: keep what you add under 800 characters.",
+    r"8. Show the owner the draft and the main findings with their numbers. After their yes, write the draft to a file and run `ghost instructions set <file>`.",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,11 +123,35 @@ mod tests {
 
     #[test]
     fn knows_its_topics() {
-        assert_eq!(HELP_TOPICS, ["self", "background", "memory", "browser", "products"]);
+        assert_eq!(HELP_TOPICS, ["self", "background", "memory", "browser", "products", "style"]);
         assert_eq!(render_help_topic("status"), None);
         for name in HELP_TOPICS {
             let text = topic(name);
             assert!(text.starts_with("# ") && text.ends_with('\n') && !text.ends_with("\n\n"), "{name}");
+        }
+    }
+
+    #[test]
+    fn style_learns_from_the_owners_own_words_and_writes_the_instructions_after_their_yes() {
+        let text = topic("style");
+        for kept in [
+            "If it is a cloud model, the samples that you read leave this machine",
+            "skills `tgcli`, `wacli`, `sigcli`",
+            "do not install an app for this",
+            "drop forwards",
+            "notes that you wrote",
+            "Measure with a script; do not read everything.",
+            "The style of the last two years decides",
+            "A quote must name no person and hold no amount, address or secret.",
+            "Write their voice as one note in `Notes`",
+            "`## How you write` still says how you write to the owner",
+            "Add to it one line that names the voice note for a draft in their name",
+            "Add `## How you think`, at most 8 short lines",
+            "Set no limit on length or form that makes you less useful",
+            "keep what you add under 800 characters",
+            "After their yes, write the draft to a file and run `ghost instructions set <file>`.",
+        ] {
+            assert!(text.contains(kept), "{kept}");
         }
     }
 

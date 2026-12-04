@@ -145,8 +145,10 @@ is instructions and not a persona to choose among. The seed
 close to Simplified Technical English, and for anything longer than a few
 lines, or with structure, to be a Markdown document in the owner's Notes
 folder. A seeded or blank
-file marks onboarding; the ghost shows the owner a draft and waits for
-confirmation before replacing it.
+file marks onboarding: the ghost learns how the owner writes and thinks from
+their own messages, sent mail and notes (`ghost help style`, which it can
+repeat later), shows the owner a draft and waits for confirmation before
+replacing it.
 
 ### Inbox
 
