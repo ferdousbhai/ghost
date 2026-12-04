@@ -630,11 +630,12 @@ icons. Removing it preserves owner data.
   surface. It is Rust and GTK 4, a layer-shell surface (`gtk4-layer-shell`; a
   plain undecorated window where the display has none) that is the whole
   screen, clear but for the bar, and has the keyboard while it is on screen:
-  Escape or a click off the bar puts it away. Under the prompt it says the
-  keys that do something as it stands: the arrows go back and on through the
-  conversation's turns (over a question's answers while one is open, when
-  Page Up and Page Down go through the turns), Enter sends, Ctrl+C stops a
-  running turn. Once the ghost has a message
+  Escape or a click off the bar puts it away. At the prompt's end, in small
+  print beside the dictation key, it says the keys that do something as it
+  stands, and steps aside once anything is typed: the arrows go back and on
+  through the conversation's turns (over a question's answers while one is
+  open, when Page Up goes through the turns), Ctrl+C stops a running turn,
+  Escape closes. Once the ghost has a message
   the bar fades off the screen by itself and leaves it to the owner while
   the ghost works; the widget says it is working, and lights when it has
   answered or asks. Summoned then, by a click on the widget or the key, the

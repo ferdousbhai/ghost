@@ -260,6 +260,10 @@ impl Bar {
         prompt.append(&ghost);
         prompt.append(&entry);
         entry.bind_property("visible", &prompt, "visible").sync_create().build();
+        // The keys that do something now, quiet, at the prompt's end: one piece with it, not a line of their own.
+        let hints = line("bar-hints");
+        hints.set_valign(gtk::Align::Center);
+        prompt.append(&hints);
         let caps = gtk::Box::new(gtk::Orientation::Horizontal, 3);
         if dictation::installed() {
             let microphone = gtk::Button::from_icon_name(omui::icons::name::MICROPHONE);
@@ -270,12 +274,8 @@ impl Bar {
             prompt.append(&microphone);
             prompt.append(&caps);
         }
-        let hints = line("bar-hints");
-        // As wide as its words, under the prompt's middle.
-        hints.set_halign(gtk::Align::Center);
         root.append(&panel);
         root.append(&prompt);
-        root.append(&hints);
         window.set_child(Some(&root));
 
         let bar = Rc::new(Self {
@@ -311,8 +311,9 @@ impl Bar {
             if !entry.text().is_empty() {
                 this.choose(isize::MAX);
             }
-            // What the arrows and Enter do changes with the first character typed.
+            // What is typed has the room: the keys step aside, and what the arrows do changes with it.
             this.hints.set_text(&this.keys());
+            this.hints.set_visible(entry.text().is_empty());
         });
         // Escape puts the bar away and stops nothing. Ctrl+C is a terminal's: it stops the turn that is running; with
         // none it empties the prompt; with nothing to empty it puts the bar away. Up and Down go through the
@@ -488,28 +489,25 @@ impl Bar {
         if self.live.borrow().is_some() {
             keys.push("Ctrl+C stop");
         } else if self.choosing() {
-            keys.extend(["↑ ↓ choose", "Enter answer"]);
+            keys.push("↑↓ choose");
             if turns > 0 {
-                keys.push("PgUp PgDn earlier turns");
+                keys.push("PgUp earlier");
             }
         } else {
             match self.at.get() {
-                Some(_) => keys.push("↑ earlier turn · ↓ later turn"),
-                None if turns > 0 => keys.push("↑ earlier turns"),
+                Some(_) => keys.push("↑↓ turns"),
+                None if turns > 0 => keys.push("↑ earlier"),
                 None => {}
             }
-            if self.entry.get_visible() {
-                keys.push("Enter send");
-            }
         }
-        keys.push("Esc put away");
-        keys.join("  ·  ")
+        keys.push("Esc close");
+        keys.join(" · ")
     }
 
     /// The panel is there while anything is in it.
     fn shape(&self) {
         self.hints.set_text(&self.keys());
-        self.hints.set_visible(true);
+        self.hints.set_visible(self.entry.text().is_empty());
         let any = [self.asked.upcast_ref::<gtk::Widget>(), self.scroll.upcast_ref(), self.status.upcast_ref(), self.options.upcast_ref()]
             .iter()
             .any(|widget| widget.get_visible());
