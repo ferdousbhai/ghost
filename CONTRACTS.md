@@ -300,10 +300,14 @@ place of `how`, and an event of the same shape in the turn's stream, before
 its terminal. They are never handed back to the model. The bar draws the
 cards and counts the rest; `ghost show` names the cards' items in a line.
 
-A card of a file opens it in the owner's program for it. A card of an
-app's item opens nothing yet: that waits for each app to have a command
-that shows one item in its window, which a client would run by the app's
-name and the item's id, and by nothing else a line says.
+A card of a file opens it in the owner's program for it, and so does a
+card of `recall`, whose id is a file's path. A card of an app's item opens
+it in the app's window where the app has a command for that, which the bar
+runs as `<app> open <id>`: the app's name and the item's id as one
+argument, never one that starts with `-`, and nothing else a line says.
+`cloud-contacts` and `lastbook` have one; a card of another app opens
+nothing until its app does. No card opens anything for a ghost on another
+machine.
 
 ### Document changes
 

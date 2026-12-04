@@ -120,6 +120,34 @@ fn cards_of(sources: &Value) -> (Vec<Card>, usize) {
     (cards, sources["also"].as_array().map_or(0, Vec::len))
 }
 
+/// What a click on a card opens.
+#[derive(Debug, PartialEq)]
+enum Open {
+    /// A file, in the owner's program for it.
+    File(String),
+    /// An app's item, by `<app> open <id>`.
+    Item(String, String),
+}
+
+/// The apps whose `open` command takes one of their items and shows it in their window.
+const OPENS: [&str; 2] = ["cloud-contacts", "lastbook"];
+
+/// What a card opens: a file of the owner's (Recall's item is a file too), or its app's item where the app has a
+/// command for that. Nothing for a ghost on another machine, whose files and windows are not here.
+fn opens(card: &Card) -> Option<Open> {
+    api::machine().is_none().then(|| here(card)).flatten()
+}
+
+/// What a card of this machine's ghost opens.
+fn here(card: &Card) -> Option<Open> {
+    match card.app.as_str() {
+        "files" | "recall" if card.id.starts_with('/') => Some(Open::File(gtk::gio::File::for_path(&card.id).uri().to_string())),
+        // An id is the command's one argument, never a flag of it.
+        app if OPENS.contains(&app) && !card.id.starts_with('-') => Some(Open::Item(card.app.clone(), card.id.clone())),
+        _ => None,
+    }
+}
+
 /// Omarchy's glyph for the kind of thing an app holds.
 fn glyph(app: &str) -> &'static str {
     match app {
@@ -710,14 +738,18 @@ impl Bar {
             kind.set_accessible_role(gtk::AccessibleRole::Presentation);
             row.append(&kind);
             row.append(&words);
-            // A file of the owner's is theirs to open, in their program for it; one on another machine is not here.
-            let file = (card.app == "files" && api::machine().is_none()).then(|| gtk::gio::File::for_path(&card.id).uri());
-            match file {
-                Some(uri) => {
+            match opens(card) {
+                Some(open) => {
                     let button = gtk::Button::builder().child(&row).css_classes(["bar-source"]).focus_on_click(false).build();
                     button.update_property(&[Property::Label(&card.title)]);
-                    button.connect_clicked(move |_| {
-                        let _ = gtk::gio::AppInfo::launch_default_for_uri(&uri, gtk::gio::AppLaunchContext::NONE);
+                    button.connect_clicked(move |_| match &open {
+                        Open::File(uri) => {
+                            let _ = gtk::gio::AppInfo::launch_default_for_uri(uri, gtk::gio::AppLaunchContext::NONE);
+                        }
+                        // The app's own command, given the item and nothing else: no shell reads either.
+                        Open::Item(app, id) => {
+                            let _ = std::process::Command::new(app).args(["open", id]).stdin(std::process::Stdio::null()).spawn();
+                        }
                     });
                     self.sources.append(&button);
                 }
@@ -1314,6 +1346,14 @@ mod tests {
             ]
         );
         assert_eq!((glyph("cloudmail"), glyph("an app not known")), ("\u{f01f0}", "\u{f0349}"));
+        // A file opens in its program, Recall's item being one; an item opens by its app's command, where the
+        // app has one, and its id is never read as a flag.
+        assert_eq!(here(&card("files", "/home/owner/Ferry trip.md", "", "", "")), Some(Open::File("file:///home/owner/Ferry%20trip.md".into())));
+        assert!(matches!(here(&card("recall", "/home/owner/scan.pdf", "", "", "")), Some(Open::File(_))));
+        assert_eq!(here(&card("lastbook", "read:burns:3", "", "", "")), Some(Open::Item("lastbook".into(), "read:burns:3".into())));
+        assert_eq!(here(&card("lastbook", "--dry-run", "", "", "")), None);
+        assert_eq!(here(&card("cloudmail", "m1", "", "", "")), None);
+        assert_eq!(here(&card("recall", "not a path", "", "", "")), None);
     }
 
     #[test]
