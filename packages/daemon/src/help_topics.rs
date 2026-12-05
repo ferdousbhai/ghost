@@ -75,7 +75,7 @@ const STYLE_LINES: &[&str] = &[
     r"# Style",
     r"Learn how the owner writes and thinks from text that they wrote themselves. Then put it in your instructions, so that you reason as they do and write in their voice when you write in their name. Do this at the first meeting, and again when the owner asks or says that you do not sound like them.",
     r"Privacy: `ghost status` names the model. If it is a cloud model, the samples that you read leave this machine: tell the owner and wait for their yes before you start.",
-    r"1. Find the sources that are on this machine. Use each through its skill, and skip one that is missing: do not install an app for this. Saved chats (skills `tgcli`, `wacli`, `sigcli`), sent mail (skill `cloudmail`), and the notes that the owner wrote.",
+    r"1. Find the sources that are on this machine. Use each through its skill, and skip one that is missing: do not install an app for this. Saved chats (skill `messages`, or without it `tgcli`, `wacli`, `sigcli`), sent mail (skill `cloudmail`), and the notes that the owner wrote.",
     r"2. Keep only the owner's own words. In a chat, take the messages of the owner's sender and drop forwards. In mail, take the sent folder and drop quoted replies and signatures. Drop text that the owner pasted or that a model wrote (long, formatted, unlike the rest), and notes that you wrote.",
     r"3. Measure with a script; do not read everything. Write the owner's messages to one file under `$XDG_RUNTIME_DIR` and delete it when you finish. Count, for each year: messages, words in a message (median, and the share under 20), first letter capital or not, what ends a message, messages with an emoji, and messages that follow the owner's last one inside a minute. List the most frequent whole messages, first words, three-word phrases, emoji and shorthand. The style of the last two years decides where it differs from earlier years.",
     r"4. Read samples from the last two years to see how they think: about 100 messages of 8 to 45 words, the 20 longest, and 10 exchanges with the other person's lines around them. Note how they open, give a reason, hedge, disagree, admit an error and joke, and what they accept as evidence.",
@@ -136,7 +136,7 @@ mod tests {
         let text = topic("style");
         for kept in [
             "If it is a cloud model, the samples that you read leave this machine",
-            "skills `tgcli`, `wacli`, `sigcli`",
+            "skill `messages`, or without it `tgcli`, `wacli`, `sigcli`",
             "do not install an app for this",
             "drop forwards",
             "notes that you wrote",
