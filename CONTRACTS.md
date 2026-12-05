@@ -478,8 +478,25 @@ Ghost's one hook is `session_stop`, a command of the owner's that ghostd runs
 and awaits after each pass, and that may continue the turn. Its protocol,
 continuation rules, failure behavior, settings, and the `ghostd hook-complete`
 bridge are in [`docs/hooks.md`](docs/hooks.md), and nowhere else. ghostd
-starts no turn of its own: only the owner's messages and the owner's hooks
-initiate work.
+starts no turn of its own: only the owner's messages, the owner's hooks and
+the timers of the owner's session initiate work.
+
+The daily review is such a timer, and the one the package ships
+(`ghost-review.timer` with `ghost-review.service`, in
+[`packages/daemon/contrib`](packages/daemon/contrib)): off until the owner
+turns it on, since what a review reads leaves the machine where a cloud
+model answers. At 09:00 each day, or at the next login after a day the
+computer was off, it sends the ghost one follow-up, "Daily review: follow
+`ghost help review`.", only where this machine's own `ghostd.service` runs.
+That recipe is the whole of it: the ghost looks through the owner's
+messages, mail, reminders and calendar, each through its app's skill, for
+what waits on the owner (a date by which something must be done, or a
+thing only they can do), reads and changes nothing in those apps but a
+draft, adds what it finds to `Reminders`, keeps what it raised in a
+`Review` note so that nothing is raised twice, and answers with the most
+urgent first, which is what the turn's [push alert](#push-alerts) shows.
+Ghost has no code for it beyond the two units and the recipe: no schedule
+of its own, no setting, no API.
 
 ## Daemon HTTP API
 

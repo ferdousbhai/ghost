@@ -1,0 +1,13 @@
+[Unit]
+Description=Ghost's daily review of what waits on the owner
+Documentation=https://github.com/ferdousbhai/ghost
+
+# Off until the owner turns it on (`ghost help review`): what a review reads
+# leaves the machine where a cloud model answers.
+[Timer]
+OnCalendar=*-*-* 09:00
+# A day the computer was off at that time is made up at the next login.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

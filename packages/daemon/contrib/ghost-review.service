@@ -1,0 +1,17 @@
+[Unit]
+Description=Ghost's daily review of what waits on the owner
+Documentation=https://github.com/ferdousbhai/ghost
+# The owner's timer starts the turn, as their message would: ghostd starts
+# none of its own. Only where this machine's ghost is running; a machine
+# that talks to a ghost elsewhere leaves the review to that machine.
+Requisite=ghostd.service
+After=ghostd.service
+
+[Service]
+Type=oneshot
+# What to do is `ghost help review`, the recipe the ghost reads then. A
+# follow-up queues behind a turn that is running and is the next turn when
+# none is.
+ExecStart=/usr/bin/ghost say --follow-up -q "Daily review: follow `ghost help review`."
+# The answer is the conversation's, not the journal's.
+StandardOutput=null

@@ -24,9 +24,9 @@ TEXT
 
 pre_remove() {
   cat <<'TEXT'
-Before removing Ghost, stop its daemon from the graphical user's session:
+Before removing Ghost, stop its daemon and its daily review from the graphical user's session:
 
-  systemctl --user disable --now ghostd.service
+  systemctl --user disable --now ghost-review.timer ghostd.service
 
 Removal preserves your ghost home, credentials, and state.
 TEXT

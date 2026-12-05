@@ -25,6 +25,12 @@ Git history.
 
 ## Unproven
 
+- The daily review (`ghost help review`, `ghost-review.timer`; 2026-12-05,
+  not released): the recipe and the units are tested as text and as a
+  payload, and no review has run on a real model against the owner's
+  messages, mail and reminders. Unknown: whether it finds what matters,
+  what a day's review costs on a cloud model, and whether its `Review` note
+  keeps it from raising a thing twice.
 - Topic documents on a real model: whether Inkling 2 Mini keeps good ones,
   and whether the quarter of the context left at a handoff is room enough to
   write them.

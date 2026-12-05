@@ -22,6 +22,9 @@ stage() {
 
 stage "$work/payload"
 [[ -x "$work/payload/usr/bin/ghost-bar" && -f "$work/payload/usr/lib/systemd/user/ghostd.service" ]]
+# The daily review's units are shipped, and nothing in the package turns the timer on.
+[[ -f "$work/payload/usr/lib/systemd/user/ghost-review.service" && -f "$work/payload/usr/lib/systemd/user/ghost-review.timer" ]]
+! grep -rn 'ghost-review' "$source_root/packaging/omarchy/pkgbuilds/ghost/ghost.install" "$source_root/packaging/omarchy/bin/omarchy-install-ai-ghost" | grep -v disable
 
 # What a build without the recipe's path remap leaves in a binary.
 for leaked in "$work/cargo/registry/src/x/lib.rs" "$work/home/src/ghost/main.rs"; do

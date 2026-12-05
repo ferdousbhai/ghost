@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-systemctl --user disable --now ghostd.service 2>/dev/null || true
+systemctl --user disable --now ghost-review.timer ghostd.service 2>/dev/null || true
 # Its widget in the bar is a link into the package: it goes with it.
 plugin=$HOME/.config/omarchy/plugins/ferdousbhai.ghost
 [[ -L $plugin ]] && rm -f -- "$plugin"
