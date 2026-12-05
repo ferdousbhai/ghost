@@ -489,7 +489,8 @@ model answers. At 09:00 each day, or at the next login after a day the
 computer was off, it sends the ghost one follow-up, "Daily review: follow
 `ghost help review`.", only where this machine's own `ghostd.service` runs.
 That recipe is the whole of it: the ghost looks through the owner's
-messages, mail, reminders and calendar, each through its app's skill, for
+messages, mail, reminders and calendar, each through its app's skill, and
+GitHub through `gh`, for
 what waits on the owner (a date by which something must be done, or a
 thing only they can do), reads and changes nothing in those apps but a
 draft, adds what it finds to `Reminders`, keeps what it raised in a
