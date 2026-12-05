@@ -44,7 +44,7 @@ for (const name of scripts) document.write(`<script type="module" src="public/js
 </script>
 <script type="module">
 import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
-import { asking, attachmentOf, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
+import { asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
 
 const same = (got, want, what) => equal(JSON.stringify(got), JSON.stringify(want), what);
 
@@ -173,6 +173,22 @@ try {
   const stopped = [];
   fold(stopped, { type: "error", reason: "aborted", errorMessage: "Aborted." });
   equal(thread(stopped).length, 0, "a stopped turn is not a failure");
+
+  // What the ghost looked at: a card an item under the answer, the rest folded; the same from the log and from the turn.
+  const looked = { type: "sources", cited: [
+    { app: "cloudmail", id: "m1", read: true, title: "Ferry tickets", from: "Sara", text: "Two for the 9:10." },
+    { app: "an-app-not-known", id: "x", title: "Thing" }, { id: "no app or title" },
+  ], also: [{ app: "wacli", id: "w1", title: "Imran" }] };
+  const answered = thread([{ role: "assistant", entryId: "s1", content: [text("At nine."), looked] }]);
+  same(answered[0].sources, {
+    cited: [{ app: "Mail", title: "Ferry tickets", about: "Sara", text: "Two for the 9:10." }, { app: "an-app-not-known", title: "Thing", about: "", text: "" }],
+    also: [{ app: "WhatsApp", title: "Imran", about: "", text: "" }],
+  }, "an answer's cards");
+  equal(card({ app: "cloudmail", title: "T", from: "Sara", at: Date.UTC(2026, 11, 4, 12) }, "en-GB").about, "Sara · 4 Dec 2026", "a card says who it is from and its day");
+  const during = [];
+  for (const ev of [{ type: "text_delta", delta: "At nine." }, { type: "sources", cited: looked.cited, also: looked.also }]) fold(during, ev);
+  same(thread(during)[0].sources, answered[0].sources, "a turn's cards against its transcript");
+  equal(thread([{ role: "assistant", entryId: "s2", content: [text("Hi."), { type: "sources", cited: [], also: looked.also }] }])[0].sources, undefined, "no cards, nothing shown");
 
   // Paging: the newest page first, then the one before it, down to the oldest message.
   equal(newestOffset(0), 0, "an empty transcript");

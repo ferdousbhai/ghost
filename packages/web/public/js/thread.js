@@ -22,6 +22,22 @@ export function attachmentOf(line) {
 
 const words = (parts) => parts.filter((p) => p.type === "text" && p.text?.trim()).map((p) => p.text).join("\n\n");
 
+/** The app a card's item is held by, in the owner's words; an app not known is its command's name. */
+const APPS = {
+  files: "File", recall: "File", cloudmail: "Mail", wacli: "WhatsApp", tgcli: "Telegram", sigcli: "Signal", "cloud-calendar": "Calendar",
+  "cloud-contacts": "Contacts", "icloud-notes": "Notes", "icloud-photos": "Photos", "icloud-reminders": "Reminders", "icloud-drive": "iCloud Drive",
+  lastbook: "Lastbook",
+};
+
+/** A card of one item the ghost looked at: `{ app, title, about, text }`; null for a value that is not one. */
+export function card(source, locale) {
+  if (typeof source?.title !== "string" || typeof source?.app !== "string") return null;
+  const day = Number.isFinite(source.at) ? new Date(source.at).toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" }) : "";
+  const about = [typeof source.from === "string" ? source.from : "", day].filter(Boolean).join(" · ");
+  return { app: APPS[source.app] || source.app, title: source.title, about, text: typeof source.text === "string" ? source.text : "" };
+}
+const cards = (list, locale) => (Array.isArray(list) ? list : []).map((source) => card(source, locale)).filter(Boolean);
+
 /** What the ghost did that is not what it said: a part of its working, or null for words. */
 function stepOf(part) {
   if (part.type === "thinking" || part.type === "handoff") return part.text?.trim() ? { type: part.type, text: part.text.trim() } : null;
@@ -37,7 +53,8 @@ function stepOf(part) {
  *
  *   { kind: "owner", key, text, pics }     the owner's words and the photos sent with them
  *   { kind: "ghost", key, steps, text }    what the ghost said, under the working that led to it
- *                                          (`error` on a failed turn)
+ *                                          (`error` on a failed turn; `sources` where it looked at
+ *                                          the owner's items for it: `{ cited, also }`, a card each)
  *   { kind: "hook", key, text }            what a stop hook told the ghost to go on with
  *   { kind: "inbox", key, text }           what arrived while the owner was away, as the ghost was handed it
  *
@@ -70,6 +87,10 @@ export function thread(messages) {
         } else if (part.type === "text" && part.text?.trim()) {
           if (!bubble) open();
           bubble.text += (bubble.text ? "\n\n" : "") + part.text;
+        } else if (part.type === "sources" && bubble) {
+          // What it looked at belongs under the answer it gave: the last words of the turn.
+          const cited = cards(part.cited), also = cards(part.also);
+          if (cited.length) bubble.sources = { cited, also };
         }
       }
       if (m.errorMessage) {
@@ -151,6 +172,8 @@ export function fold(messages, ev) {
       delete part.running;
       if (ev.isError) part.failed = true;
     }
+  } else if (ev.type === "sources") {
+    said().push({ type: "sources", cited: ev.cited, also: ev.also });
   } else if (ev.type === "error" && ev.reason !== "aborted") {
     said();
     messages.at(-1).errorMessage = ev.errorMessage || ev.reason;

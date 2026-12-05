@@ -297,17 +297,23 @@ title or by who it is from; six at most. The rest, twelve at most, is what
 else it looked at. Both are the answer's last part in the log,
 `{ type: "sources", cited, also }`, each item as its line with `read` in
 place of `how`, and an event of the same shape in the turn's stream, before
-its terminal. They are never handed back to the model. The bar draws the
-cards and counts the rest; `ghost show` names the cards' items in a line.
+its terminal. They are never handed back to the model. `ghost show` names the
+cards' items in a line.
 
 A card of a file opens it in the owner's program for it, and so does a
 card of `recall`, whose id is a file's path. A card of an app's item opens
-it in the app's window where the app has a command for that, which the bar
-runs as `<app> open <id>`: the app's name and the item's id as one
-argument, never one that starts with `-`, and nothing else a line says.
-`cloud-contacts` and `lastbook` have one; a card of another app opens
-nothing until its app does. No card opens anything for a ghost on another
-machine.
+it in the app's window, by the app's own command, which the bar runs as
+`<app> open <id>`: the app's name and the item's id as one argument, never
+one that starts with `-`, and nothing else a line says. So every id an app
+says is one its `open` takes. The apps that have the command are
+`cloud-calendar`, `cloud-contacts`, `cloudmail`, `icloud-drive`,
+`icloud-notes`, `icloud-photos`, `icloud-reminders`, `lastbook`, `sigcli`,
+`tgcli` and `wacli`; a card of another app opens nothing. No card opens
+anything for a ghost on another machine, and none on the page, whose
+reader is not at the machine: there a card only shows.
+
+The cards are drawn by the bar and by the page; what else was looked at is
+a fold under them that opens to each item.
 
 ### Document changes
 

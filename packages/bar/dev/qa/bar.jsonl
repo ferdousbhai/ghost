@@ -18,6 +18,8 @@
 # message an app said it showed.
 {"do":"wait","role":"button","name":"Timetable","visible":true}
 {"do":"wait","role":"label","name":"Your ferry tickets","visible":true}
+# What else it looked at is folded under the cards.
+{"do":"wait","role":"label","name":"and 1 more looked at","visible":true}
 {"do":"shot","path":"qa-bar-answer.png"}
 # The turn has ended and the conversation is read again: the answer area is named "Answer" ("Answering" until then),
 # and only then do Up and Down go through it.

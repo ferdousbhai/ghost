@@ -69,7 +69,10 @@ Owners' instructions are in [docs/mobile.md](../../docs/mobile.md).
   into transcript-shaped messages, `thread` turns those into bubbles), so a
   fold opened while the turn runs is still open when the transcript replaces
   it. Below the thread a typing bubble shows the command running now and for
-  how long.
+  how long. Under an answer are the cards of what the ghost looked at for
+  it (`CONTRACTS.md` "Sources"): the app, the title, who it is from and its
+  day, its first words, and the rest folded; the items are on the machine,
+  so a card opens nothing here.
 - **What a chat does:** the turn wire; photos
   uploaded on send; the follow-up queue (while a turn runs the send button
   queues, and stops when the composer is empty); stop, which hands queued

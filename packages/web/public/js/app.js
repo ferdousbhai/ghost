@@ -565,6 +565,34 @@ function fillStep(node, step) {
   output.hidden = !step.output;
 }
 
+/** One card: the app that holds the item, its title and what it is about, and its first words where shown whole. */
+function sourceCard(card, whole) {
+  const node = el("div", "source");
+  const head = el("div", "source-head");
+  head.append(el("span", "source-app", card.app), el("span", "source-title", card.title));
+  node.append(head);
+  if (card.about) node.append(el("div", "source-about", card.about));
+  if (whole && card.text) node.append(el("div", "source-text", card.text));
+  return node;
+}
+
+/** What the ghost looked at for an answer, under it: a card an item, and the rest folded. The items are on the machine, so a card opens nothing here. */
+function fillSources(node, sources) {
+  const drawn = JSON.stringify(sources || null);
+  if (node.drawn === drawn) return;
+  node.drawn = drawn;
+  node.hidden = !sources;
+  node.replaceChildren();
+  if (!sources) return;
+  for (const card of sources.cited) node.append(sourceCard(card, true));
+  if (sources.also.length) {
+    const rest = el("details", "work");
+    rest.append(el("summary", "", `And ${sources.also.length} more looked at`));
+    for (const card of sources.also) rest.append(sourceCard(card, false));
+    node.append(rest);
+  }
+}
+
 /** A ghost bubble: the working that led to its words, folded over them; nothing of a turn is left out. */
 function fillGhost(node, item) {
   if (!node.firstChild) {
@@ -573,7 +601,8 @@ function fillGhost(node, item) {
     node.work.append(el("summary"), node.steps);
     node.said = el("div", "said");
     node.failed = el("div", "failed");
-    node.append(who("Ghost"), node.work, node.said, node.failed);
+    node.sources = el("div", "sources");
+    node.append(who("Ghost"), node.work, node.said, node.sources, node.failed);
   }
   node.classList.toggle("bare", !item.text && !item.error);
   node.work.hidden = !item.steps.length;
@@ -588,6 +617,7 @@ function fillGhost(node, item) {
     node.said.replaceChildren(renderMarkdown(item.text, document));
   }
   node.said.hidden = !item.text;
+  fillSources(node.sources, item.sources);
   node.failed.textContent = item.error ? "Failed: " + item.error.slice(0, 600) : "";
 }
 

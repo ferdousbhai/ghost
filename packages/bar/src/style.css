@@ -108,3 +108,5 @@ button.bar-source:hover { background: alpha(@om_accent, 0.12); border-color: alp
 .bar-source-title { font-weight: 650; }
 .bar-source-about, .bar-source-text, .bar-source-also { color: @om_dim_text; font-size: 0.9em; }
 .bar-source-also { margin-left: 4px; }
+.bar-source-also .bar-source { font-size: 1.1em; padding: 4px 10px; }
+.bar-source-rest { margin-top: 4px; }

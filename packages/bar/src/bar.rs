@@ -83,7 +83,8 @@ struct Exchange {
     failed: bool,
     /// What the ghost looked at for it: the cards under the answer, and how many more it looked at.
     sources: Vec<Card>,
-    also: usize,
+    /// What else it looked at, folded under the cards.
+    also: Vec<Card>,
 }
 
 /// One item the ghost looked at (`sources` in the transcript and the turn's stream), as its card shows it.
@@ -98,26 +99,30 @@ struct Card {
 }
 
 /// The cards a `sources` part or event holds, and how many more items it says the ghost looked at.
-fn cards_of(sources: &Value) -> (Vec<Card>, usize) {
+fn cards_of(sources: &Value) -> (Vec<Card>, Vec<Card>) {
     let words = |source: &Value, key: &str| source[key].as_str().unwrap_or_default().to_string();
-    let cards = sources["cited"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|source| source["title"].is_string() && source["app"].is_string())
-        .map(|source| {
-            let day = source["at"].as_i64().and_then(|at| glib::DateTime::from_unix_local(at / 1000).ok()).and_then(|at| at.format("%-e %b %Y").ok());
-            let about: Vec<String> = [source["from"].as_str().map(str::to_string), day.map(|day| day.to_string())].into_iter().flatten().collect();
-            Card {
-                app: words(source, "app"),
-                id: words(source, "id"),
-                title: words(source, "title"),
-                about: about.join(" · "),
-                text: words(source, "text"),
-            }
-        })
-        .collect();
-    (cards, sources["also"].as_array().map_or(0, Vec::len))
+    let cards = |key: &str| -> Vec<Card> {
+        sources[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|source| source["title"].is_string() && source["app"].is_string())
+            .map(|source| {
+                let day =
+                    source["at"].as_i64().and_then(|at| glib::DateTime::from_unix_local(at / 1000).ok()).and_then(|at| at.format("%-e %b %Y").ok());
+                let about: Vec<String> =
+                    [source["from"].as_str().map(str::to_string), day.map(|day| day.to_string())].into_iter().flatten().collect();
+                Card {
+                    app: words(source, "app"),
+                    id: words(source, "id"),
+                    title: words(source, "title"),
+                    about: about.join(" · "),
+                    text: words(source, "text"),
+                }
+            })
+            .collect()
+    };
+    (cards("cited"), cards("also"))
 }
 
 /// What a click on a card opens.
@@ -130,7 +135,19 @@ enum Open {
 }
 
 /// The apps whose `open` command takes one of their items and shows it in their window.
-const OPENS: [&str; 2] = ["cloud-contacts", "lastbook"];
+const OPENS: [&str; 11] = [
+    "cloud-calendar",
+    "cloud-contacts",
+    "cloudmail",
+    "icloud-drive",
+    "icloud-notes",
+    "icloud-photos",
+    "icloud-reminders",
+    "lastbook",
+    "sigcli",
+    "tgcli",
+    "wacli",
+];
 
 /// What a card opens: a file of the owner's (Recall's item is a file too), or its app's item where the app has a
 /// command for that. Nothing for a ghost on another machine, whose files and windows are not here.
@@ -230,7 +247,7 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
         match message["role"].as_str() {
             Some("user") => {
                 let asked = parts.filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join(" ").trim().to_string();
-                exchanges.push(Exchange { asked, said: String::new(), failed: false, sources: Vec::new(), also: 0 });
+                exchanges.push(Exchange { asked, said: String::new(), failed: false, sources: Vec::new(), also: Vec::new() });
             }
             // A handoff is the ghost's own housekeeping, said to no one.
             Some("assistant") if message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "handoff")) => {}
@@ -243,7 +260,13 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
                 match exchanges.last_mut() {
                     Some(exchange) if exchange.said.is_empty() => exchange.said = said.join("\n\n"),
                     Some(exchange) => exchange.said = format!("{}\n\n{}", exchange.said, said.join("\n\n")),
-                    None => exchanges.push(Exchange { asked: String::new(), said: said.join("\n\n"), failed: false, sources: Vec::new(), also: 0 }),
+                    None => exchanges.push(Exchange {
+                        asked: String::new(),
+                        said: said.join("\n\n"),
+                        failed: false,
+                        sources: Vec::new(),
+                        also: Vec::new(),
+                    }),
                 }
                 if let Some(exchange) = exchanges.last_mut() {
                     exchange.failed = failure.is_some();
@@ -696,7 +719,7 @@ impl Bar {
     fn clear(&self) {
         self.at.set(None);
         self.failed.set(false);
-        self.cards(&[], 0);
+        self.cards(&[], &[]);
         self.text.borrow_mut().clear();
         self.show(&self.asked, "");
         self.say("");
@@ -711,17 +734,18 @@ impl Bar {
         self.failed.set(exchange.failed);
         self.show(&self.asked, &exchange.asked);
         self.say(said);
-        self.cards(&exchange.sources, exchange.also);
+        self.cards(&exchange.sources, &exchange.also);
     }
 
     /// The cards under the answer: a row for each item the ghost looked at for it, with its kind, its title, who
     /// it is from or where and when, and its first words; then how many more it looked at. A file's card opens it.
-    fn cards(&self, cards: &[Card], also: usize) {
+    fn cards(&self, cards: &[Card], also: &[Card]) {
         omui::clear(&self.sources);
         let line = |text: &str, class: &str| {
             gtk::Label::builder().label(text).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes([class]).build()
         };
-        for card in cards {
+        // A card: what kind of thing, its title and what it is about, and its first words where it is shown whole.
+        let card_of = |card: &Card, whole: bool| -> gtk::Widget {
             let words = gtk::Box::new(gtk::Orientation::Vertical, 1);
             words.set_hexpand(true);
             let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -730,7 +754,7 @@ impl Bar {
                 title.append(&line(&card.about, "bar-source-about"));
             }
             words.append(&title);
-            if !card.text.is_empty() {
+            if whole && !card.text.is_empty() {
                 words.append(&line(&card.text, "bar-source-text"));
             }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -751,16 +775,27 @@ impl Bar {
                             let _ = std::process::Command::new(app).args(["open", id]).stdin(std::process::Stdio::null()).spawn();
                         }
                     });
-                    self.sources.append(&button);
+                    button.upcast()
                 }
                 None => {
                     row.add_css_class("bar-source");
-                    self.sources.append(&row);
+                    row.upcast()
                 }
             }
+        };
+        for card in cards {
+            self.sources.append(&card_of(card, true));
         }
-        if also > 0 && !cards.is_empty() {
-            self.sources.append(&line(&format!("and {also} more looked at"), "bar-source-also"));
+        // The rest is folded: a line that opens to each, a row an item.
+        if !also.is_empty() && !cards.is_empty() {
+            let rest = gtk::Box::new(gtk::Orientation::Vertical, 4);
+            rest.add_css_class("bar-source-rest");
+            for card in also {
+                rest.append(&card_of(card, false));
+            }
+            let label = format!("and {} more looked at", also.len());
+            let fold = gtk::Expander::builder().label(&label).child(&rest).css_classes(["bar-source-also"]).build();
+            self.sources.append(&fold);
         }
         self.sources.set_visible(!cards.is_empty());
         self.shape();
@@ -1184,7 +1219,7 @@ impl Bar {
             "pass" => self.note("Thinking…", false),
             // A follow-up is an exchange of its own, as it is in the transcript.
             "owner_message" => {
-                self.cards(&[], 0);
+                self.cards(&[], &[]);
                 self.show(&self.asked, event["text"].as_str().unwrap_or_default());
                 self.text.borrow_mut().clear();
                 self.dirty.set(true);
@@ -1220,7 +1255,7 @@ impl Bar {
             // What the ghost looked at, once the pass has ended: the cards under what it said.
             "sources" => {
                 let (cards, also) = cards_of(event);
-                self.cards(&cards, also);
+                self.cards(&cards, &also);
             }
             "error" => self.note(&event["errorMessage"].as_str().map_or_else(|| "The turn failed.".to_string(), plain), true),
             _ => {}
@@ -1310,8 +1345,13 @@ mod tests {
             { "role": "assistant", "content": [], "errorMessage": "The model stopped." },
             { "role": "user", "content": [{ "type": "text", "text": "Unanswered" }] },
         ] });
-        let exchange =
-            |asked: &str, said: &str, failed: bool| Exchange { asked: asked.into(), said: said.into(), failed, sources: Vec::new(), also: 0 };
+        let exchange = |asked: &str, said: &str, failed: bool| Exchange {
+            asked: asked.into(),
+            said: said.into(),
+            failed,
+            sources: Vec::new(),
+            also: Vec::new(),
+        };
         assert_eq!(
             exchanges_of(&transcript),
             [exchange("When?", "I will look.\n\nAt **nine**.", false), exchange("And then?", "The model stopped.", true)]
@@ -1330,7 +1370,7 @@ mod tests {
             { "role": "assistant", "content": [{ "type": "text", "text": "At nine." }, sources] },
         ] });
         let exchanges = exchanges_of(&transcript);
-        assert_eq!((exchanges[0].said.as_str(), exchanges[0].also), ("At nine.", 1));
+        assert_eq!((exchanges[0].said.as_str(), exchanges[0].also.len(), exchanges[0].also[0].title.as_str()), ("At nine.", 1, "Newsletter"));
         let card = |app: &str, id: &str, title: &str, about: &str, text: &str| Card {
             app: app.into(),
             id: id.into(),
@@ -1352,7 +1392,7 @@ mod tests {
         assert!(matches!(here(&card("recall", "/home/owner/scan.pdf", "", "", "")), Some(Open::File(_))));
         assert_eq!(here(&card("lastbook", "read:burns:3", "", "", "")), Some(Open::Item("lastbook".into(), "read:burns:3".into())));
         assert_eq!(here(&card("lastbook", "--dry-run", "", "", "")), None);
-        assert_eq!(here(&card("cloudmail", "m1", "", "", "")), None);
+        assert_eq!(here(&card("an-app-not-known", "m1", "", "", "")), None);
         assert_eq!(here(&card("recall", "not a path", "", "", "")), None);
     }
 
