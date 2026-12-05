@@ -1875,6 +1875,13 @@ fn a_long_conversation_a_cloud_model_answers_is_handed_off_once_it_sits_idle() {
     turn(&host, "hello");
     fake.wait_for_calls(2);
     assert_eq!(fake.calls()[1].prompt, handoff_prompt(&home));
+    // The note is written before the owner is back: a turn that came sooner would stop it (the test below).
+    let written = || messages(&host).iter().any(|message| message["content"][0]["type"] == "handoff");
+    let start = std::time::Instant::now();
+    while !written() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the idle handoff was never written");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     turn(&host, "again");
     assert!(fake.calls()[2].prompt.ends_with("a note\n\nagain"));
     // Short again: it sits idle and nothing more is asked of the model.
