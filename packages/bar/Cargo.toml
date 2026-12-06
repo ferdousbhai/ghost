@@ -13,7 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 # The look and the shared widgets, pinned by commit (v0.6.1).
-omui = { git = "https://github.com/ferdousbhai/omui", rev = "0f102e15fac3d02b7649728f079ac774911c08e8" }
+omui = { git = "https://github.com/ferdousbhai/omui", rev = "54aaf9cde3ef1d77dc2e959d1c3c09acdb77fd37" }
 # The GTK 4 stack omui is built on; cargo resolves both to one gtk4.
 gtk = { package = "gtk4", version = "0.11.4" }
 # The bar's place on the screen edge; the system library is one Omarchy's own dictation app already needs.
