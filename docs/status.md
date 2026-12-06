@@ -174,6 +174,23 @@ no card of either has been seen, and no line of the real `hey watch` has
 reached an inbox. `products.json` now differs from ferdousbhai.com's
 `content/products.json`, which wants the same rows.
 
+Everything in iCloud through one command (owner, 2026-12-06). iCloud for
+Omarchy 0.17.0 (on its main, not released) replaces its programs with one,
+`icloud <app> <verb>`, which has iCloud Mail, Calendar and Contacts too; Cloud
+Calendar and Cloud Contacts are retired, and Cloudmail is mail on the owner's
+own domains alone. The guides' Routing sends everything in iCloud to `icloud`
+(and names `icloud schema`), the iCloud row's CLI is `icloud`, and the rows of
+Cloud Calendar and Cloud Contacts are gone; `setup`, `style` and `review` read
+iCloud mail and calendar through it. Every item `icloud` says is app
+`icloud` with the id `<app>:<id>`: its card has the icon and name of that app
+and opens by `icloud open <id>` ([Sources](../CONTRACTS.md#sources)); a card
+of the old names (`icloud-notes` and the rest) already logged shows with a
+plain glyph and opens nothing. The suggested watchers are `icloud mail watch`, `icloud calendar
+watch` and `icloud reminders watch` ([Inbox](../CONTRACTS.md#inbox)), taken
+from their `--help` and tried on made-up lines only: none has run under
+ghostd, and no card of `icloud` has been seen on a real turn. The bar builds
+on omui 0.6.3, whose QA answers only the display's real roundtrips.
+
 ## Releases
 
 The last release is 0.17.0 (2026-12-05, on the owner's go). 0.17.0 adds: the daily review (`ghost help review` and `ghost-review.timer`, off until its owner turns it on), and two lines of the guides (GitHub through `gh`; saved chats through the one `messages` skill). No review had run on a real model before the release. 0.16.0 (2026-12-05) added: cards under an answer of what the ghost looked at for it (each of the owner's apps says what its command showed; a card opens its item by `<app> open <id>`, what else was looked at is a fold, and the page draws the cards too, though the page was not published with it); a handoff of an idle conversation on a cloud model while its cache is warm; usage counted in `ghost status`. Not seen on the owner's desktop or on a real turn before the release: any card. 0.15.5 (2026-12-04) added: the bar as a pill that shrinks to a capsule while the ghost works (what it is doing, then how the turn ended; a click makes it whole, its button sends it off), the ghost's state in the pill, failures as a red card, number keys for a question's answers, the turn counter and the model in the prompt's small print, Ctrl+Shift+C to copy an answer; the plainer card (latest version of each model, Reach as one line, the inbox line that shows what waits on a click); `ghost help style`. Not seen on the owner's desktop before the release: the capsule passing clicks and the keyboard through, and the card's inbox line. 0.15.4 (2026-12-02; 0.15.1 to 0.15.3 were the day before) added: `ghost model list`, `login <provider>` and `<provider>/<model>`, with no typed yes; the widget card's drop-down of every model, in pi's order (the owner chose that after three rankings each left a model out); a model on the owner's machines chosen and reached as Omarchy does it, by the engine's overlay, the pinned default and a paired machine's model included, proven with pi on a stand-in only; the keys that work, said under the prompt; a cloud failure's way out. The inbox has since held real WhatsApp and Telegram items on the owner's machine. Cloud Calendar 0.4.2 (same day) makes its `watch` lose no event to a long interval. Since 0.15.0: the bar fades away while the ghost works and never comes back by itself; the widget breathes yellow then, with a tooltip of what the ghost is doing, and is red when it waits on the owner; a ring of light round the screen's edges says the ghost is ready; a question can carry a preview; an answer read in the bar is read; a failed turn is said in a desktop notification in the provider's own words, and pi's retries are said as they happen. The page was published again with 0.15.3. On the owner's desktop the fade, the colours and the tooltip's place were seen by the owner; the ring, the notification and the retry notice have not yet been seen there. A running shell has to be restarted (`omarchy restart shell`) to load an updated widget. 0.15.0 was the same day, 0.14.4 the day before. Omarchy's package repository follows each

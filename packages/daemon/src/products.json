@@ -19,44 +19,20 @@
       "cli": "cloudmail",
       "skill": "cloudmail",
       "install": "curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash",
-      "site": "/cloudmail",
-      "replaces": "Mail",
-      "icloud": "cloudmail account add icloud"
-    },
-    {
-      "id": "cloud-calendar",
-      "need": "iCloud calendars, with event notifications",
-      "name": "Cloud Calendar",
-      "source": "https://github.com/ferdousbhai/cloud-calendar",
-      "cli": "cloud-calendar",
-      "skill": "cloud-calendar",
-      "install": "curl -fsSL https://ferdousbhai.com/cloud-calendar/install.sh | sudo bash",
-      "replaces": "Calendar",
-      "icloud": "cloud-calendar account add icloud"
-    },
-    {
-      "id": "cloud-contacts",
-      "need": "iCloud contacts",
-      "name": "Cloud Contacts",
-      "source": "https://github.com/ferdousbhai/cloud-contacts",
-      "cli": "cloud-contacts",
-      "skill": "cloud-contacts",
-      "install": "curl -fsSL https://ferdousbhai.com/cloud-contacts/install.sh | sudo bash",
-      "replaces": "Contacts",
-      "icloud": "cloud-contacts account add icloud"
+      "site": "/cloudmail"
     },
     {
       "id": "icloud",
-      "need": "Apple Notes, Reminders, Photos and Find My as native apps and iCloud Drive as a synced folder, on one iCloud sign in",
+      "need": "Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, on one iCloud sign in",
       "name": "iCloud for Omarchy",
       "source": "https://github.com/ferdousbhai/icloud-for-omarchy",
-      "cli": "icloud-session",
+      "cli": "icloud",
       "skill": "icloud",
       "install": "curl -fsSL https://ferdousbhai.com/icloud/install.sh | sudo bash",
       "alone": "curl -fsSL https://ferdousbhai.com/{package}/install.sh | sudo bash",
       "site": "/icloud",
       "replaces": "Notes, Reminders, Photos, Find My and iCloud Drive",
-      "note": "it also installs Cloudmail, Cloud Calendar and Cloud Contacts, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes)"
+      "note": "it installs every app, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes): `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders` or `icloud-drive` in place of `icloud` in the address"
     },
     {
       "id": "omacloud",

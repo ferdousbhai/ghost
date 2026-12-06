@@ -134,20 +134,9 @@ enum Open {
     Item(String, String),
 }
 
-/// The apps whose `open` command takes one of their items and shows it in their window.
-const OPENS: [&str; 11] = [
-    "cloud-calendar",
-    "cloud-contacts",
-    "cloudmail",
-    "icloud-drive",
-    "icloud-notes",
-    "icloud-photos",
-    "icloud-reminders",
-    "lastbook",
-    "sigcli",
-    "tgcli",
-    "wacli",
-];
+/// The apps whose `open` command takes one of their items and shows it in their window. `icloud`'s item is
+/// `<app>:<id>`, which `icloud open` takes whole.
+const OPENS: [&str; 6] = ["cloudmail", "icloud", "lastbook", "sigcli", "tgcli", "wacli"];
 
 /// What a card opens: a file of the owner's (Recall's item is a file too), or its app's item where the app has a
 /// command for that. Nothing for a ghost on another machine, whose files and windows are not here.
@@ -165,17 +154,26 @@ fn here(card: &Card) -> Option<Open> {
     }
 }
 
-/// Omarchy's glyph for the kind of thing an app holds.
-fn glyph(app: &str) -> &'static str {
-    match app {
-        "files" | "icloud-drive" => "\u{f09ee}",
+/// Omarchy's glyph for the kind of thing a card's item is: its app's, or for `icloud` that of the app before the
+/// colon of its id, else iCloud's own.
+fn glyph(card: &Card) -> &'static str {
+    if card.app == "icloud" {
+        return match card.id.split(':').next().unwrap_or_default() {
+            "mail" => "\u{f01f0}",
+            "calendar" => "\u{f0b66}",
+            "contacts" => "\u{f0013}",
+            "notes" => "\u{f039b}",
+            "reminders" => "\u{f009c}",
+            "photos" => "\u{f0976}",
+            "drive" => "\u{f09ee}",
+            "findmy" => "\u{f034e}",
+            _ => CLOUD,
+        };
+    }
+    match card.app.as_str() {
+        "files" => "\u{f09ee}",
         "cloudmail" => "\u{f01f0}",
         "wacli" | "tgcli" | "sigcli" => "\u{f0365}",
-        "cloud-calendar" => "\u{f0b66}",
-        "icloud-notes" => "\u{f039b}",
-        "icloud-photos" => "\u{f0976}",
-        "cloud-contacts" => "\u{f0013}",
-        "icloud-reminders" => "\u{f009c}",
         "lastbook" => "\u{f14f7}",
         _ => "\u{f0349}",
     }
@@ -758,7 +756,7 @@ impl Bar {
                 words.append(&line(&card.text, "bar-source-text"));
             }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            let kind = gtk::Label::builder().label(glyph(&card.app)).valign(gtk::Align::Start).css_classes(["bar-source-kind"]).build();
+            let kind = gtk::Label::builder().label(glyph(card)).valign(gtk::Align::Start).css_classes(["bar-source-kind"]).build();
             kind.set_accessible_role(gtk::AccessibleRole::Presentation);
             row.append(&kind);
             row.append(&words);
@@ -1385,13 +1383,25 @@ mod tests {
                 card("files", "/home/owner/Documents/Notes/Ferry trip.md", "Ferry trip", "", "")
             ]
         );
-        assert_eq!((glyph("cloudmail"), glyph("an app not known")), ("\u{f01f0}", "\u{f0349}"));
+        assert_eq!((glyph(&card("cloudmail", "m1", "", "", "")), glyph(&card("an app not known", "", "", "", ""))), ("\u{f01f0}", "\u{f0349}"));
+        // An item of `icloud` has the glyph of the app before the colon of its id, else iCloud's own.
+        let icloud = |id: &str| glyph(&card("icloud", id, "", "", ""));
+        assert_eq!(
+            [icloud("notes:Notes/Groceries.md"), icloud("mail:t1"), icloud("findmy:d1"), icloud("files:x"), icloud("")],
+            ["\u{f039b}", "\u{f01f0}", "\u{f034e}", "\u{f0163}", "\u{f0163}"]
+        );
         // A file opens in its program, Recall's item being one; an item opens by its app's command, where the
         // app has one, and its id is never read as a flag.
         assert_eq!(here(&card("files", "/home/owner/Ferry trip.md", "", "", "")), Some(Open::File("file:///home/owner/Ferry%20trip.md".into())));
         assert!(matches!(here(&card("recall", "/home/owner/scan.pdf", "", "", "")), Some(Open::File(_))));
         assert_eq!(here(&card("lastbook", "read:burns:3", "", "", "")), Some(Open::Item("lastbook".into(), "read:burns:3".into())));
         assert_eq!(here(&card("lastbook", "--dry-run", "", "", "")), None);
+        // `icloud open` takes the whole `<app>:<id>` as its one argument.
+        assert_eq!(
+            here(&card("icloud", "notes:Notes/Groceries.md", "", "", "")),
+            Some(Open::Item("icloud".into(), "notes:Notes/Groceries.md".into()))
+        );
+        assert_eq!(here(&card("icloud-notes", "Notes/Groceries.md", "", "", "")), None);
         assert_eq!(here(&card("an-app-not-known", "m1", "", "", "")), None);
         assert_eq!(here(&card("recall", "not a path", "", "", "")), None);
     }

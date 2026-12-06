@@ -28,7 +28,7 @@ const COMMAND: &str = concat!(
     "[ -z \"$GHOST_SOURCES\" ] || printf '%s\\n' ",
     r#"'{"app":"cloudmail","id":"m1","how":"read","title":"Your ferry tickets","from":"Sara","at":1764800000000,"text":"Two tickets for the 9:10, attached."}'"#,
     " ",
-    r#"'{"app":"cloud-calendar","id":"icloud:home/standup","how":"listed","title":"Standup","from":"Work","at":1764800000000}'"#,
+    r#"'{"app":"icloud","id":"calendar:home/standup","how":"listed","title":"Standup","from":"Work","at":1764800000000}'"#,
     " >> \"$GHOST_SOURCES\""
 );
 /// What the owner says to have it write a note, and the command that writes it: a document changed, for the bar to show.

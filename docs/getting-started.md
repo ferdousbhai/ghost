@@ -46,8 +46,9 @@ To run from a checkout instead, follow
 ### Product skills through Bash
 
 At your first conversation the ghost offers to connect what you use, and
-only that: it asks which of Google, HEY, iCloud, mail on your own domain,
-WhatsApp, Telegram, Signal, Apple Notes and GitHub you have (it does not
+only that: it asks which of Google, HEY, iCloud (one tool, `icloud`, for
+mail, calendar, contacts, notes and reminders), mail on your own domain,
+WhatsApp, Telegram, Signal and GitHub you have (it does not
 ask about one it finds set up), and installs the tool for each after your
 yes. A password or a code you type in a terminal window that opens for it,
 which the ghost does not read. Say "set up my
@@ -140,8 +141,12 @@ and restart ghostd. The ghost is then handed who each new item is from and
 its first line with your next message, and `ghost inbox` lists what waits.
 HEY's own command is watched with
 `"hey": ["hey", "watch", "--json", "--events", "new", "--since", "{since}"]`;
-name it or a Cloudmail that has your HEY account linked, not both, or the
-same mail is told twice. Gmail has no watch command that works without a
+name it or a Cloudmail before 0.10.1 that has your HEY account linked, not
+both, or the same mail is told twice. iCloud's are
+`"mail": ["icloud", "mail", "watch"]`,
+`"calendar": ["icloud", "calendar", "watch"]` (an event 10 minutes before it
+starts) and `"reminders": ["icloud", "reminders", "watch"]` (a reminder
+falling due). Gmail has no watch command that works without a
 Google Cloud project.
 Nothing is watched until you name it, and the ghost never starts a turn for
 what arrives.

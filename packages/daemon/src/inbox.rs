@@ -350,6 +350,31 @@ mod tests {
         assert!(!long.id.is_empty());
     }
 
+    /// The lines of `icloud mail watch`, `icloud calendar watch` and `icloud reminders watch`, as their `--help` says.
+    #[test]
+    fn icloud_watchers_lines_are_items() {
+        let line = |source: &str, line: Value| {
+            let kept = item(source, &line, 5).unwrap();
+            (kept.id, kept.at, kept.from, kept.line)
+        };
+        let mail = json!({ "source": "mail", "id": "t7", "at": 1_761_280_773_000_i64, "from": "Dana Putri", "subject": "Lunch tomorrow?",
+            "text": "Are you free at noon", "unread": true });
+        assert_eq!(line("mail", mail), ("t7".into(), 1_761_280_773_000, "Dana Putri".into(), "Lunch tomorrow?".into()));
+        let event = json!({ "source": "calendar", "id": "p1/e1~1761281400000|10", "at": 1_761_280_800_000_i64, "from": "Work", "title": "Standup",
+            "text": "Standup · in 10 min · 09:00–09:15 · Work", "event": "p1/e1", "start": "2025-10-24T04:50:00Z",
+            "end": "2025-10-24T05:05:00Z", "minutes_before": 10 });
+        assert_eq!(
+            line("calendar", event),
+            ("p1/e1~1761281400000|10".into(), 1_761_280_800_000, "Work".into(), "Standup · in 10 min · 09:00–09:15 · Work".into())
+        );
+        let due = json!({ "source": "reminders", "id": "r1|1761280800000", "at": 1_761_280_800_000_i64, "from": "Home", "title": "Pay rent",
+            "text": "Pay rent · due 09:00", "all_day": false });
+        assert_eq!(line("reminders", due), ("r1|1761280800000".into(), 1_761_280_800_000, "Home".into(), "Pay rent · due 09:00".into()));
+        // Each takes the time to start again from as `--since <unix ms>`, which ghostd adds.
+        let command: Vec<String> = ["icloud", "mail", "watch"].map(str::to_string).to_vec();
+        assert_eq!(run_of(&command, Some(1_761_280_773_000)), ["icloud", "mail", "watch", "--since", "1761280773000"]);
+    }
+
     #[test]
     fn what_waits_is_handed_to_one_turn_as_data_and_kept_across_a_restart() {
         let scratch = Scratch::new();

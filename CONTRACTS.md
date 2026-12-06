@@ -150,8 +150,9 @@ lines, or with structure, to be a Markdown document in the owner's Notes
 folder. A seeded or blank
 file marks onboarding. The ghost first offers to connect the services the
 owner uses, and only those (`ghost help setup`): it finds what is installed
-and signed in, asks which of Google, HEY, iCloud, the owner's own domain,
-WhatsApp, Telegram, Signal, Apple Notes and GitHub they use, installs each
+and signed in, asks which of Google, HEY, iCloud (one tool, `icloud`, for
+mail, calendar, contacts, notes and reminders), the owner's own domain,
+WhatsApp, Telegram, Signal and GitHub they use, installs each
 one's tool with its skill after the owner's yes, has the owner type a
 password or a code in a terminal window of Omarchy's that the ghost does
 not read (`omarchy-launch-floating-terminal-with-presentation`),
@@ -171,8 +172,10 @@ owner's next message and at no other time. Nothing here starts a turn.
 
 An app says what arrives with a `watch` command that prints one JSON object a
 line and starts again from a time with `--since <unix ms>`; `cloudmail`,
-`wacli`, `tgcli` and `sigcli` have one, and `cloud-calendar` and
-`icloud-reminders` from their next releases. `events` in
+`wacli`, `tgcli` and `sigcli` have one, and so have `icloud mail` (new
+mail), `icloud calendar` (an event reaching its lead time) and `icloud
+reminders` (a reminder falling due), as `{ "calendar": ["icloud",
+"calendar", "watch"] }` and so on. `events` in
 `~/.config/ghost/config.json` names the ones this ghost runs, a source's name
 (lowercase letters, digits and hyphens) to its command:
 `{ "mail": ["cloudmail", "watch"], "whatsapp": ["wacli", "watch"] }`. None is
@@ -184,8 +187,8 @@ where it goes: ghostd puts the time there as RFC 3339 (the present, before
 anything was printed) and adds no `--since` of its own. That is how HEY's
 own command is watched, for new mail alone:
 `{ "hey": ["hey", "watch", "--json", "--events", "new", "--since", "{since}"] }`.
-One mailbox is watched by one command: a Cloudmail that still has a HEY
-account linked reports that mail too, so name one of the two. Gmail has no
+One mailbox is watched by one command: a Cloudmail before 0.10.1 with a HEY
+or iCloud account linked reports that mail too, so name one of the two. Gmail has no
 watcher: `gws gmail +watch` needs a Google Cloud project with Pub/Sub, which
 Ghost does not set up. Ghost has no code for any one app: of a line it keeps
 the fields programs already use, at the top of the object or one object down.
@@ -352,9 +355,11 @@ it in the app's window, by the app's own command, which the bar runs as
 `<app> open <id>`: the app's name and the item's id as one argument, never
 one that starts with `-`, and nothing else a line says. So every id an app
 says is one its `open` takes. The apps that have the command are
-`cloud-calendar`, `cloud-contacts`, `cloudmail`, `icloud-drive`,
-`icloud-notes`, `icloud-photos`, `icloud-reminders`, `lastbook`, `sigcli`,
-`tgcli` and `wacli`; a card of another app opens nothing. No card opens
+`cloudmail`, `icloud`, `lastbook`, `sigcli`, `tgcli` and `wacli`; a card of
+another app opens nothing. Every item of `icloud` (iCloud for Omarchy's one
+command) has the id `<app>:<id>`, which `icloud open` takes whole: its card
+has the icon and the name of the app before the colon (`notes:Notes/a.md`
+is a note, `mail:…` mail), or iCloud's where that app is not known. No card opens
 anything for a ghost on another machine, and none on the page, whose
 reader is not at the machine: there a card only shows.
 
@@ -405,8 +410,8 @@ Beside the notes is `Reminders`, the owner's
 to-do list, one Markdown checklist per list (`Reminders/<List>.md`:
 `- [ ] text 📅 YYYY-MM-DD`, indented lines its notes, `- [x]` done), to which
 the ghost adds what now waits on the owner. Both are kept whether or not
-iCloud is connected, and are the folders and formats icloud-notes and
-icloud-reminders sync, so connecting iCloud later syncs what is already
+iCloud is connected, and are the folders and formats `icloud notes` and
+`icloud reminders` sync, so connecting iCloud later syncs what is already
 there. The ghost's own later work is a systemd user timer, never a reminder.
 How the ghost keeps all of this is the Owner context section of its prompt
 and `ghost help memory`.

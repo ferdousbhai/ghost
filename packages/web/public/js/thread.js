@@ -24,17 +24,22 @@ const words = (parts) => parts.filter((p) => p.type === "text" && p.text?.trim()
 
 /** The app a card's item is held by, in the owner's words; an app not known is its command's name. */
 const APPS = {
-  files: "File", recall: "File", cloudmail: "Mail", wacli: "WhatsApp", tgcli: "Telegram", sigcli: "Signal", "cloud-calendar": "Calendar",
-  "cloud-contacts": "Contacts", "icloud-notes": "Notes", "icloud-photos": "Photos", "icloud-reminders": "Reminders", "icloud-drive": "iCloud Drive",
-  lastbook: "Lastbook",
+  files: "File", recall: "File", cloudmail: "Mail", wacli: "WhatsApp", tgcli: "Telegram", sigcli: "Signal", lastbook: "Lastbook",
 };
+/** An item of `icloud` is held by the app before the colon of its id: `notes:Notes/Groceries.md` by Notes. */
+const ICLOUD = {
+  mail: "Mail", calendar: "Calendar", contacts: "Contacts", notes: "Notes", reminders: "Reminders", photos: "Photos",
+  findmy: "Find My", drive: "iCloud Drive",
+};
+const appOf = (source) =>
+  source.app === "icloud" ? ICLOUD[String(source.id ?? "").split(":")[0]] || "iCloud" : APPS[source.app] || source.app;
 
 /** A card of one item the ghost looked at: `{ app, title, about, text }`; null for a value that is not one. */
 export function card(source, locale) {
   if (typeof source?.title !== "string" || typeof source?.app !== "string") return null;
   const day = Number.isFinite(source.at) ? new Date(source.at).toLocaleDateString(locale, { day: "numeric", month: "short", year: "numeric" }) : "";
   const about = [typeof source.from === "string" ? source.from : "", day].filter(Boolean).join(" · ");
-  return { app: APPS[source.app] || source.app, title: source.title, about, text: typeof source.text === "string" ? source.text : "" };
+  return { app: appOf(source), title: source.title, about, text: typeof source.text === "string" ? source.text : "" };
 }
 const cards = (list, locale) => (Array.isArray(list) ? list : []).map((source) => card(source, locale)).filter(Boolean);
 
