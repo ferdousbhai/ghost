@@ -1,13 +1,13 @@
 //! The long recipes a ghost needs only when it does one particular thing:
 //! editing or restarting itself, work that outlives a turn, its notes, a
-//! website, the owner's products, the owner's own style, the daily review. The prompt's Ghost section
+//! website, the owner's products, connecting the owner's services, the owner's own style, the daily review. The prompt's Ghost section
 //! indexes them by name and `ghost help <topic>` prints them, so their cost
 //! lands on the turn that needs them and not on every turn. The
 //! text is still contract text the ghost acts on: keep it exact, and keep the
 //! index in step (prompt_policy's tests check).
 use crate::help_guides::{BROWSER_LINES, products_lines};
 
-pub const HELP_TOPICS: [&str; 7] = ["self", "background", "memory", "browser", "products", "style", "review"];
+pub const HELP_TOPICS: [&str; 8] = ["self", "background", "memory", "browser", "products", "setup", "style", "review"];
 
 /// One topic's text, as `ghost help <topic>` prints it; None for a name that is not a topic.
 pub fn render_help_topic(topic: &str) -> Option<String> {
@@ -17,6 +17,7 @@ pub fn render_help_topic(topic: &str) -> Option<String> {
         "memory" => MEMORY_LINES.join("\n"),
         "browser" => BROWSER_LINES.join("\n"),
         "products" => products_lines().join("\n"),
+        "setup" => SETUP_LINES.join("\n"),
         "style" => STYLE_LINES.join("\n"),
         "review" => REVIEW_LINES.join("\n"),
         _ => return None,
@@ -72,6 +73,18 @@ const MEMORY_LINES: &[&str] = &[
     r"A workflow that you finished and will repeat is a note too: save its steps, commands, and pitfalls as a how-to.",
 ];
 
+const SETUP_LINES: &[&str] = &[
+    r"# Setup",
+    r"Connect the services that the owner uses, and only those. Each has its own tool, and the tool brings its skill. Do this at the first meeting, when the owner asks, and when a task needs a service that is not connected. `ghost help products` has each tool, its install command and the rules for an install.",
+    r"1. Read the note `Setup` in `Notes` (`ghost help memory`), if there is one: it says what is connected and what the owner does not use. Do not ask that again.",
+    r"2. Find what is here before you ask. For each tool in `ghost help products`: `command -v <cli>`. For a tool that is installed, the status or doctor command of its skill says whether it is signed in.",
+    r"3. Ask what the owner uses, one question for each group. Skip a group that steps 1 and 2 settled. Mail, calendar and contacts: Google, HEY, iCloud, their own domain. Chats: WhatsApp, Telegram, Signal. Notes and reminders: Apple Notes and Reminders, or files only. The owner can name more than one, or none. Install nothing for a service that they do not use.",
+    r"4. Connect one service at a time. Say what the install adds and wait for the owner's yes. Install the tool, then its skill. Read the skill and follow its steps to sign in. The owner completes each sign-in window, code and phone pairing: take no password and no code in chat.",
+    r"5. Prove each service with a command that only reads: list one item. Send nothing and change nothing. If a step fails, say what failed and go to the next service.",
+    r"6. For each tool that has a `watch` command, offer the inbox: after the owner's yes, add the command to `events` in `~/.config/ghost/config.json` and restart (`ghost help self`). One mailbox has one watcher.",
+    r"7. Write the note `Setup`: what is connected, what the owner does not use, and what failed and why.",
+    r"8. Tell the owner in a few lines what you can now reach.",
+];
 const STYLE_LINES: &[&str] = &[
     r"# Style",
     r"Learn how the owner writes and thinks from text that they wrote themselves. Then put it in your instructions, so that you reason as they do and write in their voice when you write in their name. Do this at the first meeting, and again when the owner asks or says that you do not sound like them.",
@@ -172,9 +185,30 @@ mod tests {
         ));
     }
 
+    /// Setup asks before it installs, connects only what the owner uses, proves each by reading, and remembers.
+    #[test]
+    fn setup_connects_only_what_the_owner_uses_and_takes_no_password() {
+        let text = topic("setup");
+        for words in [
+            "and only those",
+            "`ghost help products`",
+            "`command -v <cli>`",
+            "Google, HEY, iCloud, their own domain",
+            "WhatsApp, Telegram, Signal",
+            "Install nothing for a service that they do not use",
+            "wait for the owner's yes",
+            "take no password and no code in chat",
+            "a command that only reads",
+            "`events` in `~/.config/ghost/config.json`",
+            "Write the note `Setup`",
+        ] {
+            assert!(text.contains(words), "{words}");
+        }
+    }
+
     #[test]
     fn knows_its_topics() {
-        assert_eq!(HELP_TOPICS, ["self", "background", "memory", "browser", "products", "style", "review"]);
+        assert_eq!(HELP_TOPICS, ["self", "background", "memory", "browser", "products", "setup", "style", "review"]);
         assert_eq!(render_help_topic("status"), None);
         for name in HELP_TOPICS {
             let text = topic(name);

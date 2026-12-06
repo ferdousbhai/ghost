@@ -149,6 +149,13 @@ Git history.
 
 ## Since 0.17.0, not released
 
+Setup (owner, 2026-12-06): "Ghost onboarding flow should setup all the tools
+and messaging clients ... only the tools needed." It is a recipe, `ghost help
+setup`, which the first meeting offers before the style and the prompt's
+index names (Ghost section 933 to 971 characters, First meeting 290 to 361).
+No code of ghostd's knows a service. Not tried on any model: whether a ghost
+follows it, and each tool's install and sign-in from inside a turn.
+
 One tool for each provider (owner, 2026-12-06). The guides send all of Google
 to `gws` and HEY to `hey`; Cloudmail is the row for mail on the owner's own
 domains, and Cloud Calendar and Cloud Contacts for iCloud alone, until iCloud

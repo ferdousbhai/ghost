@@ -45,7 +45,14 @@ To run from a checkout instead, follow
 
 ### Product skills through Bash
 
-Nothing to install: a ghost reads the product index with `ghost help
+At your first conversation the ghost offers to connect what you use, and
+only that: it asks which of Google, HEY, iCloud, mail on your own domain,
+WhatsApp, Telegram, Signal and Apple Notes you have, installs the tool for
+each after your yes, and leaves every sign-in to you. Say "set up my
+accounts" at any time to do it again or add one (`ghost help setup` is its
+recipe).
+
+Nothing else to install: a ghost reads the product index with `ghost help
 products`. It lists the recommended products; the ghost installs a product
 when needed, and the product installs its own skill
 (`<cli> skill install`). Ghost uses

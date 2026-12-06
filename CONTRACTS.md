@@ -148,10 +148,17 @@ is instructions and not a persona to choose among. The seed
 close to Simplified Technical English, and for anything longer than a few
 lines, or with structure, to be a Markdown document in the owner's Notes
 folder. A seeded or blank
-file marks onboarding: the ghost learns how the owner writes and thinks from
+file marks onboarding. The ghost first offers to connect the services the
+owner uses, and only those (`ghost help setup`): it finds what is installed
+and signed in, asks which of Google, HEY, iCloud, the owner's own domain,
+WhatsApp, Telegram, Signal and Apple Notes they use, installs each one's
+tool with its skill after the owner's yes, leaves each sign-in to the owner,
+proves it with a command that only reads, and keeps what it did in the note
+`Setup`. Ghost holds no list of what is connected and no setup state of its
+own. Then the ghost learns how the owner writes and thinks from
 their own messages, sent mail and notes (`ghost help style`, which it can
-repeat later), shows the owner a draft and waits for confirmation before
-replacing it.
+repeat later, as it can the setup), shows the owner a draft and waits for
+confirmation before replacing it.
 
 ### Inbox
 
