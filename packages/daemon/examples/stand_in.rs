@@ -60,9 +60,10 @@ fn model(args: &[String]) {
             }
             if !answering {
                 let noting = body["messages"].as_array().and_then(|messages| messages.last()).is_some_and(|last| last["content"].to_string().contains(NOTE_FOR));
-                let command = if noting { NOTE } else { COMMAND };
-                let call =
-                    json!([{ "index": 0, "id": "call-1", "function": { "name": "bash", "arguments": json!({ "command": command }).to_string() } }]);
+                // As a model does, it says what the command does, which the bar and the page show the owner.
+                let (command, description) = if noting { (NOTE, "Noting the trip") } else { (COMMAND, "Reading the timetable") };
+                let arguments = json!({ "command": command, "description": description }).to_string();
+                let call = json!([{ "index": 0, "id": "call-1", "function": { "name": "bash", "arguments": arguments } }]);
                 for delta in [
                     json!({ "reasoning_content": "The ferry note should say. " }),
                     json!({ "reasoning_content": "I will read it." }),

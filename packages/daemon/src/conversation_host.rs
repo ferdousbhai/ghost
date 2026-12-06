@@ -982,11 +982,8 @@ impl ConversationHost {
                 close_block(&mut open, &mut content, emit);
                 thinking = None;
                 tools.insert(tool.clone(), (name.clone(), content.len()));
-                // The widget in the desktop's bar says what the ghost is doing: the command's first line, or that it asks.
-                self.doing(Some(match args["command"].as_str().and_then(|command| command.trim().lines().next()) {
-                    Some(command) => format!("$ {}", text::prefix(command, 200)),
-                    None => name.clone(),
-                }));
+                // The widget in the desktop's bar says what the ghost is doing: the call's description, or that it asks.
+                self.doing(Some(text::prefix(&crate::turn::call_shown(&name, &args), 200).to_string()));
                 content.push(AssistantPart::ToolCall { id: tool.clone(), name: name.clone(), arguments: args.clone(), failed: false, output: None });
                 emit(json!({ "type": "tool_execution_start", "id": tool, "toolName": name, "arguments": args, "cwd": cwd }));
             }

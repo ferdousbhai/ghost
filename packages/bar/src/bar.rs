@@ -299,6 +299,19 @@ fn without_answers<'a>(said: &'a str, offered: &[Offered]) -> &'a str {
 /// choosing it says, and what choosing it means.
 type Offered = (String, Option<String>);
 
+/// A running call as the bar shows it: its description (what the model says
+/// it does, in plain words), or else `$` and its command's first line.
+fn call_shown(event: &Value) -> String {
+    let line =
+        |key: &str| event["arguments"][key].as_str().and_then(|text| text.trim().lines().next()).map(str::trim).filter(|line| !line.is_empty());
+    match (line("description"), line("command")) {
+        (Some(description), _) => description.to_string(),
+        (None, Some(command)) => format!("$ {command}"),
+        (None, None) if event["toolName"] == "question" => "Asking you".to_string(),
+        (None, None) => "Running…".to_string(),
+    }
+}
+
 fn offered_by(conversation: &Value) -> Vec<Offered> {
     let text = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(String::from);
     conversation["question"]["options"]
@@ -1239,14 +1252,7 @@ impl Bar {
                     self.note(text.trim(), false);
                 }
             }
-            "tool_execution_start" => {
-                let shown = match event["arguments"]["command"].as_str() {
-                    Some(command) => format!("$ {}", command.trim().lines().next().unwrap_or_default()),
-                    None if event["toolName"] == "question" => "Asking you".to_string(),
-                    None => "Running…".to_string(),
-                };
-                self.note(&shown, false);
-            }
+            "tool_execution_start" => self.note(&call_shown(event), false),
             // Each thing the ghost says is a paragraph of its own under the one before.
             "text_start" => {
                 let mut text = self.text.borrow_mut();
@@ -1335,6 +1341,15 @@ mod tests {
         assert_eq!(without_answers("Which pier?", &offered), "Which pier?");
         assert_eq!(without_answers("1. The north pier\n2. The south pier\n\nWhich?", &offered), "1. The north pier\n2. The south pier\n\nWhich?");
         assert_eq!(offered_by(&json!({ "question": null })), []);
+    }
+
+    #[test]
+    fn a_running_call_is_shown_by_its_description() {
+        let start = |arguments: Value| json!({ "type": "tool_execution_start", "toolName": "bash", "arguments": arguments });
+        assert_eq!(call_shown(&start(json!({ "command": "gcalcli agenda", "description": "Reading your calendar" }))), "Reading your calendar");
+        assert_eq!(call_shown(&start(json!({ "command": "gcalcli agenda\n--tsv" }))), "$ gcalcli agenda");
+        assert_eq!(call_shown(&json!({ "toolName": "question", "arguments": { "question": "Which?" } })), "Asking you");
+        assert_eq!(call_shown(&json!({ "toolName": "bash" })), "Running…");
     }
 
     #[test]

@@ -117,7 +117,9 @@ pub trait Answerer: Send + Sync {
 }
 
 /// The tools, as the chat API is told of them: `bash` with no description,
-/// since its name and its one parameter say what it is, and `question` in the
+/// since its name and its `command` say what it is, and a `description` of the
+/// call that the bar and the page show the owner in place of the command (the
+/// command stays in `ghost show`), and `question` in the
 /// name and shape of pi's own, which models have met, with one description: where the recommendation goes. Every description is
 /// sent with every request, so each is in the prompt budget (`prompt_policy.rs`).
 pub(crate) fn local_tools() -> Value {
@@ -125,7 +127,14 @@ pub(crate) fn local_tools() -> Value {
         "type": "function",
         "function": {
             "name": "bash",
-            "parameters": { "type": "object", "properties": { "command": { "type": "string" } }, "required": ["command"] },
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string" },
+                    "description": { "type": "string", "description": "What it does, in a few plain words" },
+                },
+                "required": ["command", "description"],
+            },
         },
     }, {
         "type": "function",
@@ -153,6 +162,17 @@ pub(crate) fn local_tools() -> Value {
             },
         },
     }])
+}
+
+/// A call as the owner is shown it while it runs: a `bash` call's
+/// description, or else `$` and its command's first line; any other by name.
+pub(crate) fn call_shown(name: &str, args: &Value) -> String {
+    let line = |key: &str| args.get(key).and_then(Value::as_str).and_then(|text| text.trim().lines().next()).filter(|line| !line.trim().is_empty());
+    match (line("description"), line("command")) {
+        (Some(description), _) => description.trim().to_string(),
+        (None, Some(command)) => format!("$ {command}"),
+        (None, None) => name.to_string(),
+    }
 }
 
 /// The command a `bash` call runs, when its arguments name one.

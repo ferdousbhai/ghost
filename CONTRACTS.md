@@ -238,10 +238,10 @@ runs (the shell's `warning` colour, which is what a working agent has in
 herdr on the terminal's own palette); in the bar's active colour when it has
 a question or an answer not yet looked at; and struck through when no daemon
 runs. A click summons the bar's prompt
-(`ghost-bar`). A right click drops a card: what answers it; an open question with its answers to pick from; the command a running
-turn is on, with Stop; and whether a phone can reach it, with its link to
+(`ghost-bar`). A right click drops a card: what answers it; an open question with its answers to pick from; what a running
+turn is on (the description of its command), with Stop; and whether a phone can reach it, with its link to
 copy. While a turn runs, the icon's tooltip says what the ghost is doing: the
-command it runs, or the line it is thinking or writing, with no angle
+description of the command it runs, or the line it is thinking or writing, with no angle
 bracket of it, since the bar's tooltip may read markup. The card shows no word of the conversation but an open question. It has one
 setting, the model, as a drop-down: a row that names the model in use and
 opens on the providers pi is signed in to (read with `ghost model list
@@ -269,8 +269,8 @@ file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
 `{ at, model, running, doing, question, unread, inbox }`: `at` in seconds,
-`model` as in `GET /api/ghost`, `doing` what a turn is on (`$` and the first line of the
-command it runs, or `Thinking: ` or `Writing: ` and the last line of that
+`model` as in `GET /api/ghost`, `doing` what a turn is on (the description of the command it
+runs, or `$` and its first line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
 so far, 200 characters at most, told about once a second; or a notice
 as it stands, `Loading the local model…` or pi's `Retrying, 2 of 3: 529
 overloaded`), `question` as in `GET /api/conversation`, `inbox` how many things
@@ -1008,7 +1008,12 @@ refused again, the turn fails saying so. A conversation is never sent with
 its older part cut away and nothing in its place.
 
 It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `bash` with no
-description, which its name and one parameter make unnecessary, and
+description, which its name and `command` make unnecessary, and a required
+`description`, `What it does, in a few plain words`: what the bar, the
+widget and the page show the owner while it runs and in the page's working,
+in place of the command, which the `ghost` command line still shows whole
+(the owner on 2026-12-06: show what the ghost is doing in simple text, not
+the commands it runs); and
 `question`, in the name and shape of pi's own `question` tool, because
 models have met pi's tools and need not be taught Ghost's. Its two
 descriptions are on its options, `Your recommendation first`, and on
@@ -1066,7 +1071,7 @@ last thing in each request and nowhere in what it has already read:
 ``Your context is 78% full. Consider a handoff: `ghost handoff`.`` It is a
 suggestion: when to hand off is the model's to judge.
 
-`bash(command)` is a command line run as the owner in the conversation's
+`bash(command, description)` is a command line run as the owner in the conversation's
 directory, with the conversation's environment, no sandbox and no
 confirmation. The owner's products are command lines with a skill each under
 `~/.agents/skills`, so the shell is how the model searches, reads, writes and

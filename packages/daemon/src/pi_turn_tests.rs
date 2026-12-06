@@ -115,7 +115,7 @@ fn a_conversation_handed_to_pi_again_is_sent_as_it_was_first_sent() {
         Reply::Frames(vec![
             thought("I should look."),
             json!({ "choices": [{ "delta": { "content": "Let me look." } }] }),
-            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call-1", "function": { "name": "bash", "arguments": "{\"command\": \"echo hi; exit 3\"}" } }] } }] }),
+            json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call-1", "function": { "name": "bash", "arguments": "{\"command\": \"echo hi; exit 3\", \"description\": \"Looking\"}" } }] } }] }),
             json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
         ]),
         Reply::Frames(vec![

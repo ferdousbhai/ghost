@@ -29,7 +29,7 @@ pub(crate) enum Reply {
 }
 
 pub(crate) fn call(command: &str) -> Reply {
-    Reply::Call("bash", json!({ "command": command }))
+    Reply::Call("bash", json!({ "command": command, "description": "Looking" }))
 }
 
 /// An OpenAI-style chat server that streams the scripted replies in order and
@@ -397,4 +397,14 @@ fn with_no_note_the_newest_turns_within_the_budget_are_kept_from_where_a_turn_st
     // Within the budget nothing goes, and the newest message always stays.
     assert_eq!(newest(all.clone(), 1_000_000), all);
     assert_eq!(newest(vec![json!({ "role": "user", "content": "z".repeat(9_000) })], 5_000).len(), 1);
+}
+
+#[test]
+fn a_call_is_shown_by_its_description_and_else_by_its_command() {
+    let shown = |args: Value| call_shown("bash", &args);
+    assert_eq!(shown(json!({"command": "gcalcli agenda\n--tsv", "description": " Reading your calendar \n"})), "Reading your calendar");
+    // A model that left it out, or wrote nothing in it: the command, as before.
+    assert_eq!(shown(json!({"command": "  gcalcli agenda\n--tsv"})), "$ gcalcli agenda");
+    assert_eq!(shown(json!({"command": "ls", "description": "  "})), "$ ls");
+    assert_eq!(call_shown("question", &json!({"question": "Which?"})), "question");
 }

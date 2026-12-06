@@ -96,7 +96,7 @@ mod tests {
     const DOCUMENTS: &str = "/home/owner/Documents";
 
     /// The exact rendered size of each when its ceiling was last set.
-    const CEILINGS: [(&str, usize); 5] = [("Instructions file", 270), ("Ghost", 971), ("Owner context", 580), ("First meeting", 361), ("Tools", 60)];
+    const CEILINGS: [(&str, usize); 5] = [("Instructions file", 270), ("Ghost", 971), ("Owner context", 580), ("First meeting", 361), ("Tools", 94)];
 
     /// The instructions-file section is internal to the prompt builder, so it is
     /// measured where it is shipped: in a prompt built with an unwritten

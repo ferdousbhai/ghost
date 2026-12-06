@@ -45,6 +45,7 @@ for (const name of scripts) document.write(`<script type="module" src="public/js
 <script type="module">
 import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
 import { asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
+import { toolCall } from "./public/js/tool-call.js";
 
 const same = (got, want, what) => equal(JSON.stringify(got), JSON.stringify(want), what);
 
@@ -85,6 +86,10 @@ try {
   equal(routeHost(link("desk.tail1.ts.net:8443")), "desk.tail1.ts.net:8443", "a link read back");
   for (const hash of ["", "#", "#/", "#/%E0%A4%A"]) equal(routeHost(hash), null, `the machine list at ${JSON.stringify(hash)}`);
   equal(link(), "#/", "the machine list's link");
+
+  equal(toolCall("bash", { command: "gcalcli agenda", description: " Reading your  calendar " }), "Reading your calendar", "a command is shown by its description");
+  equal(toolCall("bash", { command: "gcalcli agenda", description: " " }), "$ gcalcli agenda", "and without one by the command");
+  equal(toolCall("question", { question: "Which?" }), "Asking you", "a question");
 
   equal(attachmentOf("![image](attachments/a.png)"), "attachments/a.png", "an attachment line");
   equal(attachmentOf("see ![image](attachments/a.png)"), null, "an attachment inside a sentence");
