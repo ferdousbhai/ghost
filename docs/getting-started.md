@@ -47,8 +47,10 @@ To run from a checkout instead, follow
 
 At your first conversation the ghost offers to connect what you use, and
 only that: it asks which of Google, HEY, iCloud, mail on your own domain,
-WhatsApp, Telegram, Signal and Apple Notes you have, installs the tool for
-each after your yes, and leaves every sign-in to you. Say "set up my
+WhatsApp, Telegram, Signal, Apple Notes and GitHub you have (it does not
+ask about one it finds set up), and installs the tool for each after your
+yes. A password or a code you type in a terminal window that opens for it,
+which the ghost does not read. Say "set up my
 accounts" at any time to do it again or add one (`ghost help setup` is its
 recipe).
 

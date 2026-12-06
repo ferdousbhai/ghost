@@ -151,8 +151,10 @@ folder. A seeded or blank
 file marks onboarding. The ghost first offers to connect the services the
 owner uses, and only those (`ghost help setup`): it finds what is installed
 and signed in, asks which of Google, HEY, iCloud, the owner's own domain,
-WhatsApp, Telegram, Signal and Apple Notes they use, installs each one's
-tool with its skill after the owner's yes, leaves each sign-in to the owner,
+WhatsApp, Telegram, Signal, Apple Notes and GitHub they use, installs each
+one's tool with its skill after the owner's yes, has the owner type a
+password or a code in a terminal window of Omarchy's that the ghost does
+not read (`omarchy-launch-floating-terminal-with-presentation`),
 proves it with a command that only reads, and keeps what it did in the note
 `Setup`. Ghost holds no list of what is connected and no setup state of its
 own. Then the ghost learns how the owner writes and thinks from
