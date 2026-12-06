@@ -188,9 +188,8 @@ anything was printed) and adds no `--since` of its own. That is how HEY's
 own command is watched, for new mail alone:
 `{ "hey": ["hey", "watch", "--json", "--events", "new", "--since", "{since}"] }`.
 One mailbox is watched by one command: a Cloudmail before 0.10.1 with a HEY
-or iCloud account linked reports that mail too, so name one of the two. Gmail has no
-watcher: `gws gmail +watch` needs a Google Cloud project with Pub/Sub, which
-Ghost does not set up. Ghost has no code for any one app: of a line it keeps
+or iCloud account linked reports that mail too, so name one of the two. Google
+has no watcher yet: `gwscli` has no `watch` command. Ghost has no code for any one app: of a line it keeps
 the fields programs already use, at the top of the object or one object down.
 
 | Kept | From the line's |
@@ -365,7 +364,7 @@ reader is not at the machine: there a card only shows.
 
 The cards are drawn by the bar and by the page; what else was looked at is
 a fold under them that opens to each item. A card of an app neither knows
-(`hey`, `gws`, any program read by what it printed) has a plain glyph in the
+(`hey`, `gwscli`, any program read by what it printed) has a plain glyph in the
 bar and its command's name on the page.
 
 ### Document changes

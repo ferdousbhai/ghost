@@ -146,8 +146,7 @@ both, or the same mail is told twice. iCloud's are
 `"mail": ["icloud", "mail", "watch"]`,
 `"calendar": ["icloud", "calendar", "watch"]` (an event 10 minutes before it
 starts) and `"reminders": ["icloud", "reminders", "watch"]` (a reminder
-falling due). Gmail has no watch command that works without a
-Google Cloud project.
+falling due). Google has no watcher yet: `gwscli` has no watch command.
 Nothing is watched until you name it, and the ghost never starts a turn for
 what arrives.
 

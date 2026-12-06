@@ -156,8 +156,8 @@ index names (Ghost section 933 to 971 characters, First meeting 290 to 361).
 No code of ghostd's knows a service. Not tried on any model: whether a ghost
 follows it, and each tool's install and sign-in from inside a turn.
 
-One tool for each provider (owner, 2026-12-06). The guides send all of Google
-to `gws` and HEY to `hey`; Cloudmail is the row for mail on the owner's own
+One tool for each provider (owner, 2026-12-06). The guides sent all of Google
+to `gws` (since replaced by `gwscli`, below) and HEY to `hey`; Cloudmail is the row for mail on the owner's own
 domains, and Cloud Calendar and Cloud Contacts for iCloud alone, until iCloud
 for Omarchy has commands of its own for them. The chats are three tools with
 three skills again: 0.17.0's line on one `messages` skill is taken back,
@@ -173,6 +173,23 @@ Contacts, and no command of `hey` or `gws` was run on the owner's data, so
 no card of either has been seen, and no line of the real `hey watch` has
 reached an inbox. `products.json` now differs from ferdousbhai.com's
 `content/products.json`, which wants the same rows.
+
+Google through `gwscli` alone (owner, 2026-12-06). `gws`
+(github.com/googleworkspace/cli) had been taken for Google's official tool by
+mistake: it is a community tool, "not an officially supported Google
+product". Google's own CLI, `gwscli`, came out on 2026-11-24, built for
+agents, and from 2027-02-01 Google wants agents to reach Workspace through it
+or its MCP servers. The owner does not want both, so `gws` is dropped:
+Routing, the catalog row (Google Workspace CLI, installed by Google's
+`install.sh`), `setup` (install, `gwscli logging off`, its skill, the OAuth
+client made on Google's console page, then `auth setup` and `auth login`
+typed by the owner), `style` and `review` name `gwscli` only. What it lacks
+was read from its `--help` (1.0.6): no Google Keep, no Gmail attachment's
+content, no delete of a Gmail filter or label, no new or edited contact
+(`people` only searches); Routing tells the ghost to say so and try no other
+tool. It has no watch command, so Google has no watcher yet. Unproven: no
+`gwscli` command was run signed in, so neither the sign-in steps nor a card
+of its JSON have been seen.
 
 Everything in iCloud through one command (owner, 2026-12-06). iCloud for
 Omarchy 0.17.0 (on its main, not released) replaces its programs with one,

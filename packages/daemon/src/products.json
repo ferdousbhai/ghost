@@ -106,14 +106,14 @@
       "third_party": true
     },
     {
-      "id": "gws",
-      "need": "Gmail, Google Calendar, Tasks, Contacts, Keep, Drive, Docs and Sheets",
-      "name": "gws",
-      "source": "https://github.com/googleworkspace/cli",
-      "cli": "gws",
-      "skill": "gws-*",
-      "install": "npm install -g @googleworkspace/cli",
-      "section": "gws",
+      "id": "gwscli",
+      "need": "Gmail, Google Calendar, Tasks, Drive, Docs, Sheets, Slides and Chat, and a search of Google Contacts",
+      "name": "Google Workspace CLI",
+      "source": "https://developers.google.com/workspace/guides/workspace-cli",
+      "cli": "gwscli",
+      "skill": "gwscli",
+      "install": "curl -fsSLO https://dl.google.com/workspace-cli/install.sh\nbash install.sh",
+      "section": "gwscli",
       "third_party": true
     }
   ]
