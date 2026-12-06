@@ -450,7 +450,7 @@ impl Shared {
             Route::Inbox => {
                 let (waiting, dropped) = options.host.inbox().map(|inbox| inbox.waiting()).unwrap_or_default();
                 ok(
-                    json!({ "watching": options.host.inbox().is_some(), "items": waiting.iter().map(crate::inbox::Item::to_json).collect::<Vec<_>>(), "dropped": dropped }),
+                    json!({ "watching": options.host.inbox().is_some_and(|inbox| inbox.watching()), "items": waiting.iter().map(crate::inbox::Item::to_json).collect::<Vec<_>>(), "dropped": dropped }),
                 )
             }
             Route::Events => {

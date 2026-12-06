@@ -228,13 +228,19 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     // The widget in the desktop's bar reads how the ghost stands from a file of its own.
     host.keep_saying();
     // The owner's apps say what arrives; the ghost is handed it with the owner's next message (`inbox.rs`).
+    // `events` in the config names them, and ghostd follows the file: a change needs no restart.
     let watching = crate::abort::Abort::new();
-    if !config.events.is_empty() {
-        let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
-        host.set_inbox(inbox.clone());
-        let told = host.clone();
-        crate::inbox::watch(inbox, config.events.clone(), env.clone(), home.to_path_buf(), watching.clone(), Arc::new(move || told.arrived()));
-    }
+    let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
+    host.set_inbox(inbox.clone());
+    let told = host.clone();
+    let watchers = crate::inbox::Watchers {
+        inbox,
+        env: env.clone(),
+        home: home.to_path_buf(),
+        changed: Arc::new(move || told.arrived()),
+        logger: logger.child(json!({ "part": "inbox" })),
+    };
+    crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
     let summary = json!({
         "url": format!("http://127.0.0.1:{}", config.port),
         "home": config.home.to_string_lossy(),

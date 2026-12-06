@@ -179,7 +179,10 @@ reminders` (a reminder falling due), as `{ "calendar": ["icloud",
 `~/.config/ghost/config.json` names the ones this ghost runs, a source's name
 (lowercase letters, digits and hyphens) to its command:
 `{ "mail": ["cloudmail", "watch"], "whatsapp": ["wacli", "watch"] }`. None is
-run by default. ghostd starts each as the owner, in their home, reads its
+run by default. ghostd follows the file: within seconds of a change, it
+stops the watchers of sources the file no longer names or names with
+another command, and starts those it newly names, with no restart; a file
+that does not read leaves them as they were. ghostd starts each as the owner, in their home, reads its
 lines, and starts it again when it ends (after 5 seconds, then longer each
 time it ends at once, 30 minutes at most), from the newest time it has
 printed. A command that takes that time in words has the word `{since}`

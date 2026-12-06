@@ -141,6 +141,9 @@ Git history.
      Calendar (`cloud-calendar watch`, an event reaching a lead time) and
      Reminders (`icloud-reminders watch`, a reminder falling due) have one
      on their main branches, in no release yet. Omacloud has none and needs none (owner, 2026-12-01).
+     Since 2026-12-06 (owner's decision) ghostd follows `events` in the config file and starts or stops only
+     the watchers that changed, with no restart, so setup adds each tool's watcher as it connects it. Proven on
+     stand-in watchers in a test; not yet on the live install.
      The ghost has a widget in Omarchy's bar again (`packages/plugin`),
      fed by a state file ghostd writes; its icon was rendered with
      `omarchy agent look plugin`, its card never seen on screen. The question was tried on Claude Opus 5.5 through a scratch

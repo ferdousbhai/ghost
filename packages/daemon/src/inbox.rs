@@ -38,6 +38,8 @@ const RESTART: [Duration; 5] = [
 const SINCE: &str = "{since}";
 /// A watcher that ran this long had started well: the next wait is the first again.
 const SETTLED: Duration = Duration::from_secs(60);
+/// How often the config file is looked at for a changed `events`.
+const RELOAD: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(2) };
 
 /// One thing that arrived: where from, when, who sent it, and its first line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +78,8 @@ struct State {
 pub struct Inbox {
     path: PathBuf,
     state: Mutex<State>,
+    /// A watcher runs: the config names one.
+    watching: std::sync::atomic::AtomicBool,
 }
 
 /// A field of an event line, where the app put it: at the top, or one object down (`thread`, `message`).
@@ -155,7 +159,16 @@ impl Inbox {
             state.since = stored["since"].as_object().into_iter().flatten().filter_map(|(source, at)| Some((source.clone(), at.as_i64()?))).collect();
             state.seen = stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         }
-        Self { path, state: Mutex::new(state) }
+        Self { path, state: Mutex::new(state), watching: Default::default() }
+    }
+
+    /// Whether a watcher runs.
+    pub fn watching(&self) -> bool {
+        self.watching.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn set_watching(&self, watching: bool) {
+        self.watching.store(watching, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn save(&self, state: &State) {
@@ -240,12 +253,61 @@ fn run_of(command: &[String], since: Option<i64>) -> Vec<String> {
     argv
 }
 
-/// Run each source's watcher until `stop`: its command, with `--since` the newest time it has printed once there
-/// is one (`run_of`), read a line at a time into the inbox, and started again when it ends. `changed` is told each time an
-/// item was kept. Each watcher is a process ghostd started, and ends with it.
-pub fn watch(inbox: Arc<Inbox>, sources: BTreeMap<String, Vec<String>>, env: Env, home: PathBuf, stop: Abort, changed: Arc<dyn Fn() + Send + Sync>) {
-    for (source, command) in sources {
-        let (inbox, env, home, stop, changed) = (inbox.clone(), env.clone(), home.clone(), stop.clone(), changed.clone());
+/// What starts a watcher: where it runs, and who is told an item was kept.
+#[derive(Clone)]
+pub struct Watchers {
+    pub inbox: Arc<Inbox>,
+    pub env: Env,
+    pub home: PathBuf,
+    pub changed: Arc<dyn Fn() + Send + Sync>,
+    pub logger: crate::log::Logger,
+}
+
+/// Run the watchers that `events` in the config file at `config` names until `stop`, and follow that file: when
+/// it changes, the watchers of the sources it no longer names, or names with another command, are stopped, and
+/// those of the sources it newly names are started; the others run on. A file that does not read leaves them as
+/// they were. The file is looked at every `RELOAD`, and read only when its time or length changed.
+pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) {
+    std::thread::spawn(move || {
+        let mut running: BTreeMap<String, (Vec<String>, Abort, crate::abort::AbortGuard)> = BTreeMap::new();
+        let mut seen = None;
+        while !stop.is_aborted() {
+            let stamp = std::fs::metadata(&config).ok().map(|meta| (meta.modified().ok(), meta.len()));
+            if seen.as_ref() != Some(&stamp) {
+                seen = Some(stamp);
+                match crate::config::read_events(&config) {
+                    Ok(sources) => {
+                        running.retain(|source, (command, one, _)| {
+                            let kept = sources.get(source) == Some(command);
+                            if !kept {
+                                one.abort();
+                            }
+                            kept
+                        });
+                        for (source, command) in sources {
+                            if let std::collections::btree_map::Entry::Vacant(free) = running.entry(source) {
+                                let (one, guard) = stop.child();
+                                run_watcher(&watchers, free.key().clone(), command.clone(), one.clone());
+                                free.insert((command, one, guard));
+                            }
+                        }
+                        watchers.inbox.set_watching(!running.is_empty());
+                        watchers.logger.info("watching", json!({ "sources": running.keys().collect::<Vec<_>>() }));
+                    }
+                    Err(error) => watchers.logger.error("events are invalid; the watchers run as they were", json!({ "error": error })),
+                }
+            }
+            wait(&stop, RELOAD);
+        }
+    });
+}
+
+/// Run one source's watcher until `stop`: its command, with `--since` the newest time it has printed once there
+/// is one (`run_of`), read a line at a time into the inbox, and started again when it ends. `changed` is told each
+/// time an item was kept. The watcher is a process ghostd started, and ends with it.
+fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: Abort) {
+    {
+        let Watchers { inbox, env, home, changed, .. } = watchers.clone();
         std::thread::spawn(move || {
             let mut quick = 0;
             while !stop.is_aborted() {
@@ -420,6 +482,61 @@ mod tests {
         assert_eq!(inbox.count(), MAX_WAITING - MAX_HANDED);
     }
 
+    fn watchers(scratch: &Scratch, inbox: &Arc<Inbox>, changed: Arc<dyn Fn() + Send + Sync>) -> Watchers {
+        let env = Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        Watchers { inbox: inbox.clone(), env, home: scratch.0.clone(), changed, logger: crate::log::Logger::silent() }
+    }
+
+    /// Wait up to eight seconds for `done`.
+    fn until(done: impl Fn() -> bool) -> bool {
+        (0..80).any(|_| done() || (std::thread::sleep(Duration::from_millis(100)), false).1)
+    }
+
+    #[test]
+    fn a_changed_config_starts_and_stops_only_the_watchers_that_changed() {
+        let scratch = Scratch::new();
+        let inbox = Arc::new(Inbox::open(path(&scratch.0)));
+        // A stand-in for an app's `watch` that runs until it is stopped, and says in a file of its source's name
+        // that it started, and how often.
+        let script = scratch.0.join("watch");
+        std::fs::write(&script, format!("#!/bin/sh\necho $$ >> '{}'/\"$1\"\nexec sleep 60\n", scratch.0.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = script.to_string_lossy().into_owned();
+        let config = scratch.0.join("config.json");
+        let write = |events: Value| std::fs::write(&config, json!({ "events": events }).to_string()).unwrap();
+        let started = |source: &str| std::fs::read_to_string(scratch.0.join(source)).unwrap_or_default().lines().count();
+        let alive = |source: &str| {
+            let pid = std::fs::read_to_string(scratch.0.join(source)).unwrap_or_default();
+            let pid = pid.lines().last().unwrap_or_default().trim().to_string();
+            !pid.is_empty() && std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+        };
+        // Nothing named, nothing watched.
+        write(json!({}));
+        let stop = Abort::new();
+        watch(watchers(&scratch, &inbox, Arc::new(|| {})), config.clone(), stop.clone());
+        std::thread::sleep(RELOAD * 3);
+        assert!(!inbox.watching());
+        // A source named while ghostd runs is watched, with no restart.
+        write(json!({ "mail": [script, "mail"], "chat": [script, "chat"] }));
+        assert!(until(|| alive("mail") && alive("chat") && inbox.watching()));
+        // One dropped and one changed: the dropped one ends, the changed one runs again with its new command, and
+        // the one left as it was runs on, not started again.
+        write(json!({ "mail": [script, "mail"], "news": [script, "news"] }));
+        assert!(until(|| alive("news") && !alive("chat")));
+        write(json!({ "mail": [script, "mail", "--more"], "news": [script, "news"] }));
+        assert!(until(|| started("mail") == 2 && alive("mail")));
+        assert_eq!((started("news"), started("chat")), (1, 1));
+        // A file that does not read leaves them as they were.
+        std::fs::write(&config, "{ not json").unwrap();
+        std::thread::sleep(RELOAD * 3);
+        assert!(alive("mail") && alive("news") && inbox.watching());
+        // None named: none runs.
+        write(json!({}));
+        assert!(until(|| !alive("mail") && !alive("news") && !inbox.watching()));
+        stop.abort();
+    }
+
     #[test]
     fn a_watcher_is_run_from_where_it_left_off_and_started_again_when_it_ends() {
         let scratch = Scratch::new();
@@ -438,18 +555,12 @@ mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (stop, kept) = (Abort::new(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let counted = kept.clone();
-        let sources = BTreeMap::from([("chat".to_string(), vec![script.to_string_lossy().into_owned(), "watch".to_string()])]);
-        let env = Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
-        watch(
-            inbox.clone(),
-            sources,
-            env,
-            scratch.0.clone(),
-            stop.clone(),
-            Arc::new(move || {
-                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            }),
-        );
+        let config = scratch.0.join("config.json");
+        std::fs::write(&config, json!({ "events": { "chat": [script.to_string_lossy(), "watch"] } }).to_string()).unwrap();
+        let changed = Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        watch(watchers(&scratch, &inbox, changed), config, stop.clone());
         // It ends at once each time, so it is started again after the first wait.
         for _ in 0..80 {
             if inbox.count() >= 2 {

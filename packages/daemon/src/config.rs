@@ -92,8 +92,6 @@ pub struct DaemonConfig {
     /// this machine's: `$GHOST_AT`, else the file's `ghost`. ghostd reads
     /// neither.
     pub ghost: Option<GhostAddress>,
-    /// The apps whose `watch` commands fill the ghost's inbox, by the name of each source.
-    pub events: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -236,6 +234,12 @@ fn config_path(env: &Env, home: &Path) -> PathBuf {
 }
 
 /// The file's own `ghost`: what `ghost use` saved, whatever `$GHOST_AT` says for one command.
+/// `events` in the config file at `path`: the apps whose `watch` commands fill the ghost's inbox, by the name of
+/// each source. None when there is no file. ghostd reads it again whenever the file changes (`inbox::watch`).
+pub fn read_events(path: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
+    Ok(read_config_file(path)?.map(|file| file.events).unwrap_or_default())
+}
+
 pub fn saved_ghost(env: &Env, home: &Path) -> Result<Option<GhostAddress>, String> {
     Ok(read_config_file(&config_path(env, home))?.and_then(|file| file.ghost))
 }
@@ -325,7 +329,6 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         cloud: file.cloud,
         cloud_model: file.cloud_model,
         ghost,
-        events: file.events,
     })
 }
 
@@ -617,12 +620,12 @@ mod tests {
     fn reads_each_events_source_and_its_watch_command() {
         let (dir, env) =
             scratch(Some(json!({ "events": { "mail": ["cloudmail", "watch"], "whats-app2": ["wacli", "watch", "--account", "Personal"] } })));
-        let events = load(&dir, &env).unwrap().events;
+        let events = read_events(&load(&dir, &env).unwrap().config_path).unwrap();
         assert_eq!(events.get("mail"), Some(&vec!["cloudmail".to_string(), "watch".to_string()]));
         assert_eq!(events["whats-app2"].len(), 4);
         // None by default: a ghost watches only what its owner named.
         rewrite(&dir, json!({}));
-        assert!(load(&dir, &env).unwrap().events.is_empty());
+        assert!(read_events(&load(&dir, &env).unwrap().config_path).unwrap().is_empty());
         for wrong in [
             json!(["cloudmail", "watch"]),
             json!({ "Mail": ["cloudmail"] }),
