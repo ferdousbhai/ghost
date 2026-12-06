@@ -357,7 +357,7 @@ says is one its `open` takes. The apps that have the command are
 `cloudmail`, `icloud`, `lastbook`, `sigcli`, `tgcli` and `wacli`; a card of
 another app opens nothing. Every item of `icloud` (iCloud for Omarchy's one
 command) has the id `<app>:<id>`, which `icloud open` takes whole: its card
-has the icon and the name of the app before the colon (`notes:Notes/a.md`
+has the icon and the name of the app before the colon (`notes:a.md`
 is a note, `mail:…` mail), or iCloud's where that app is not known. No card opens
 anything for a ghost on another machine, and none on the page, whose
 reader is not at the machine: there a card only shows.

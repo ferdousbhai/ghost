@@ -186,7 +186,7 @@ try {
   }, "an answer's cards");
   equal(card({ app: "cloudmail", title: "T", from: "Sara", at: Date.UTC(2026, 11, 4, 12) }, "en-GB").about, "Sara · 4 Dec 2026", "a card says who it is from and its day");
   // An item of `icloud` is named by the app before the colon of its id, and by iCloud where that is not known.
-  same(["notes:Notes/Groceries.md", "mail:t1", "findmy:d1", "drive:a/b.pdf", "music:x", ""].map((id) => card({ app: "icloud", id, title: "T" }).app),
+  same(["notes:Groceries.md", "mail:t1", "findmy:d1", "drive:a/b.pdf", "music:x", ""].map((id) => card({ app: "icloud", id, title: "T" }).app),
     ["Notes", "Mail", "Find My", "iCloud Drive", "iCloud", "iCloud"], "an iCloud card names its app");
   const during = [];
   for (const ev of [{ type: "text_delta", delta: "At nine." }, { type: "sources", cited: looked.cited, also: looked.also }]) fold(during, ev);

@@ -1396,7 +1396,7 @@ mod tests {
         // An item of `icloud` has the glyph of the app before the colon of its id, else iCloud's own.
         let icloud = |id: &str| glyph(&card("icloud", id, "", "", ""));
         assert_eq!(
-            [icloud("notes:Notes/Groceries.md"), icloud("mail:t1"), icloud("findmy:d1"), icloud("files:x"), icloud("")],
+            [icloud("notes:Groceries.md"), icloud("mail:t1"), icloud("findmy:d1"), icloud("files:x"), icloud("")],
             ["\u{f039b}", "\u{f01f0}", "\u{f034e}", "\u{f0163}", "\u{f0163}"]
         );
         // A file opens in its program, Recall's item being one; an item opens by its app's command, where the
@@ -1406,11 +1406,8 @@ mod tests {
         assert_eq!(here(&card("lastbook", "read:burns:3", "", "", "")), Some(Open::Item("lastbook".into(), "read:burns:3".into())));
         assert_eq!(here(&card("lastbook", "--dry-run", "", "", "")), None);
         // `icloud open` takes the whole `<app>:<id>` as its one argument.
-        assert_eq!(
-            here(&card("icloud", "notes:Notes/Groceries.md", "", "", "")),
-            Some(Open::Item("icloud".into(), "notes:Notes/Groceries.md".into()))
-        );
-        assert_eq!(here(&card("icloud-notes", "Notes/Groceries.md", "", "", "")), None);
+        assert_eq!(here(&card("icloud", "notes:Groceries.md", "", "", "")), Some(Open::Item("icloud".into(), "notes:Groceries.md".into())));
+        assert_eq!(here(&card("icloud-notes", "Groceries.md", "", "", "")), None);
         assert_eq!(here(&card("an-app-not-known", "m1", "", "", "")), None);
         assert_eq!(here(&card("recall", "not a path", "", "", "")), None);
     }

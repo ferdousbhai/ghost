@@ -26,7 +26,7 @@ const words = (parts) => parts.filter((p) => p.type === "text" && p.text?.trim()
 const APPS = {
   files: "File", recall: "File", cloudmail: "Mail", wacli: "WhatsApp", tgcli: "Telegram", sigcli: "Signal", lastbook: "Lastbook",
 };
-/** An item of `icloud` is held by the app before the colon of its id: `notes:Notes/Groceries.md` by Notes. */
+/** An item of `icloud` is held by the app before the colon of its id: `notes:Groceries.md` by Notes. */
 const ICLOUD = {
   mail: "Mail", calendar: "Calendar", contacts: "Contacts", notes: "Notes", reminders: "Reminders", photos: "Photos",
   findmy: "Find My", drive: "iCloud Drive",
