@@ -4,8 +4,6 @@
 
 Local Omarchy-native AI persona with file-backed state, a daemon API, a bar at the bottom of the screen, a page for reaching it from a phone, and Bash browser automation.
 
-`CLAUDE.md` holds one line, `@AGENTS.md`, which has Claude Code read this file: edit `AGENTS.md`. No symbolic link is tracked in this repository, since Omarchy's plugin tools refuse one.
-
 ## Authoritative contract
 
 `CONTRACTS.md` defines the ghost-home layout, daemon API, what answers and what runs a pass on it, package boundaries, and lifecycle invariants. Read and update it with every contract change; do not duplicate those contracts here or in code comments. It stays trustworthy only through use: when you find a claim the code contradicts, fixing that drift (doc or code, whichever is wrong) is part of the task at hand, not a follow-up.
