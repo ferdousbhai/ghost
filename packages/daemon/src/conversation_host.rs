@@ -552,10 +552,14 @@ impl ConversationHost {
     /// What the pass looked at, as the answer's last part and an event of its own: the items its commands showed
     /// (`sources.rs`), sorted into those the answer has cards for and the rest.
     fn add_sources(&self, content: &mut Vec<AssistantPart>, emit: &Emit) {
-        let (mut commands, mut changed, mut answer) = (Vec::new(), Vec::new(), String::new());
+        let (mut commands, mut changed, mut answer, mut printed) = (Vec::new(), Vec::new(), String::new(), Vec::new());
         for part in content.iter() {
             match part {
-                AssistantPart::ToolCall { arguments, .. } => commands.extend(arguments["command"].as_str()),
+                AssistantPart::ToolCall { arguments, output, .. } => {
+                    let Some(command) = arguments["command"].as_str() else { continue };
+                    commands.push(command);
+                    printed.extend(crate::sources::printed(command, output.as_deref().unwrap_or_default()));
+                }
                 AssistantPart::Change { path, .. } => changed.push(path.as_str()),
                 AssistantPart::Text { text } => {
                     answer.push_str(text);
@@ -566,6 +570,9 @@ impl ConversationHost {
         }
         let documents = crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home);
         let mut all = crate::sources::said(&self.dir());
+        // An app that says its items itself is not read a second time from what it printed.
+        printed.retain(|item| !all.iter().any(|said| said.app == item.app));
+        all.extend(printed);
         all.extend(crate::sources::named(&commands, &documents, &self.inner.owner_home, &changed));
         let (cited, also) = crate::sources::chosen(all, &answer);
         if cited.is_empty() && also.is_empty() {

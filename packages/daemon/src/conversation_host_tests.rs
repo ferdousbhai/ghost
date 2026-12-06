@@ -1958,8 +1958,17 @@ fn what_a_turns_commands_showed_is_logged_with_the_answer_as_its_sources() {
     let ended = PassEvent::ToolEnd { id: "c1".into(), is_error: false, output: "It leaves at nine.".into() };
     // An app's command, run by the ghost's shell, says what it showed.
     let line = json!({ "app": "cloudmail", "id": "m1", "how": "listed", "title": "Ferry tickets", "from": "Sara" });
+    // Another program printed JSON: ghostd reads its items itself. Not those of the app that said its own.
+    let printed = |id: &str, command: &str, output: Value| {
+        [
+            PassEvent::ToolStart { id: id.into(), name: "bash".into(), args: json!({ "command": command }) },
+            PassEvent::ToolEnd { id: id.into(), is_error: false, output: output.to_string() },
+        ]
+    };
+    let [list, listed] = printed("c2", "mailtool list --json", json!([{ "id": 7, "subject": "Pier times", "from": { "name": "Imran Khan" } }]));
+    let [twice, again] = printed("c3", "cloudmail list --json", json!([{ "id": "t_1", "subject": "Tickets again", "from": "Sara" }]));
     let looked = FakeTurn {
-        events: vec![call, ended, said("a", "Sara sent the tickets; it leaves at nine.")],
+        events: vec![call, ended, list, listed, twice, again, said("a", "Sara sent the tickets; it leaves at nine, says Imran Khan.")],
         shows: Some(line.to_string()),
         ..Default::default()
     };
@@ -1971,7 +1980,8 @@ fn what_a_turns_commands_showed_is_logged_with_the_answer_as_its_sources() {
     let cited: Vec<(&str, &str)> =
         sources[0]["cited"].as_array().unwrap().iter().map(|s| (s["app"].as_str().unwrap(), s["title"].as_str().unwrap())).collect();
     // The file was read; the mail was only listed, and the answer names who sent it.
-    assert_eq!(cited, [("files", "Ferry trip"), ("cloudmail", "Ferry tickets")]);
+    assert_eq!(cited, [("files", "Ferry trip"), ("cloudmail", "Ferry tickets"), ("mailtool", "Pier times")]);
+    assert_eq!(sources[0]["also"], json!([]));
     assert_eq!(messages(&host)[1]["content"].as_array().unwrap().last().unwrap()["type"], "sources");
     // A turn that looked at nothing has none, and the earlier turn's are not handed to the model.
     let events = turn(&host, "Sure?");

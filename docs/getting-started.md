@@ -129,6 +129,11 @@ watch command under `events` in `~/.config/ghost/config.json`, for example
 `{ "events": { "mail": ["cloudmail", "watch"], "whatsapp": ["wacli", "watch"] } }`,
 and restart ghostd. The ghost is then handed who each new item is from and
 its first line with your next message, and `ghost inbox` lists what waits.
+HEY's own command is watched with
+`"hey": ["hey", "watch", "--json", "--events", "new", "--since", "{since}"]`;
+name it or a Cloudmail that has your HEY account linked, not both, or the
+same mail is told twice. Gmail has no watch command that works without a
+Google Cloud project.
 Nothing is watched until you name it, and the ghost never starts a turn for
 what arrives.
 

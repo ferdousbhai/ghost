@@ -170,15 +170,23 @@ line and starts again from a time with `--since <unix ms>`; `cloudmail`,
 run by default. ghostd starts each as the owner, in their home, reads its
 lines, and starts it again when it ends (after 5 seconds, then longer each
 time it ends at once, 30 minutes at most), from the newest time it has
-printed. Ghost has no code for any one app: of a line it keeps the fields the
-apps already use, at the top of the object or one object down.
+printed. A command that takes that time in words has the word `{since}`
+where it goes: ghostd puts the time there as RFC 3339 (the present, before
+anything was printed) and adds no `--since` of its own. That is how HEY's
+own command is watched, for new mail alone:
+`{ "hey": ["hey", "watch", "--json", "--events", "new", "--since", "{since}"] }`.
+One mailbox is watched by one command: a Cloudmail that still has a HEY
+account linked reports that mail too, so name one of the two. Gmail has no
+watcher: `gws gmail +watch` needs a Google Cloud project with Pub/Sub, which
+Ghost does not set up. Ghost has no code for any one app: of a line it keeps
+the fields programs already use, at the top of the object or one object down.
 
 | Kept | From the line's |
 |---|---|
-| who it is from | `from`, a name or `{ name, address | email }`, with `chat` where that differs |
-| its first line, 160 characters at most | `subject`, else `text`, `snippet`, `title` |
-| its time | `at`, else `last_at`; else when it was read |
-| its id | `id`; an item with an id seen before is not kept twice |
+| who it is from | `from`, else `creator`: a name or `{ name, address | email | email_address }`, with `chat` where that differs |
+| its first line, 160 characters at most | `subject`, else `text`, `snippet`, `title`, `summary` |
+| its time | `at`, else `last_at`, in Unix milliseconds or as RFC 3339; else when it was read |
+| its id | `posting_id`, else `recording_id`, `id`; an item with an id seen before is not kept twice |
 
 An error line, the owner's own message (`from_me`) and a line with no words
 are not kept. That is all of an item that is stored or handed on: the rest
@@ -285,6 +293,35 @@ that is not such an object is left out. The line is appended, never the
 file rewritten, and a command that cannot write it shows its item all the
 same.
 
+A program that says no line, any program at all, is read by what it printed.
+Where a command's output is JSON, one value or one a line (after any notice
+before it), ghostd takes as items the objects in it that have an id and a
+title, by the names programs give such fields and by nothing of the program
+([`printed`](packages/daemon/src/sources.rs)):
+
+| Of an item | From the object's |
+|---|---|
+| `app` | of the command's last step (after its last `&&` or `;`), the first word that sets no variable, without its folder |
+| `id` | `id`, else `resourceName`: a string or a number |
+| `title` | `title`, else `subject`, `name`, `summary`, `displayName`, `names` |
+| `from` | `from`, else `sender`, `creator`, `organizer`, `calendar`, `chat`, `list` |
+| `at` | `at`, else `date`, `internalDate`, `start`, `starts_at`, `active_at`, `updated_at`, `created_at`, `updated`, `created`: Unix seconds or milliseconds, RFC 3339, or an object's `dateTime` or `date` |
+| `text` | `snippet`, else `text`, `preview`, `body`, `description`, `summary`, where it is not the title |
+
+A field that is an object is its `title`, `name`, `displayName`, `email`,
+`email_address`, `address` or `value`, and one that is a list is its first.
+A `headers` list of `{ name, value }` anywhere under the object gives its
+`Subject`, `From` and `Date` (as RFC 3339 only) where the fields above do
+not. An object that also has a `from`, an `at` or a `text` is an item whole,
+and nothing under it is looked at. One with an id and a title alone is an
+item only where no list under it holds items: a mailbox is not, its mail is.
+One item that is the whole of the output, in no list, was `read`; every
+other was `listed`. At most 256,000 bytes of an output are read (a longer
+one is not), 6 levels deep, for 50 items; output that is not JSON, or holds
+no such object, is nothing, and what the model is given of a command is
+never changed. An app that said a line of its own in the pass has none of
+its output read this way.
+
 A file of the owner's documents that a command names is an item too, said
 by ghostd itself as app `files`, read, with its path as its id, its name
 as its title, its folder and when it was last changed. Not a hidden one,
@@ -313,7 +350,9 @@ anything for a ghost on another machine, and none on the page, whose
 reader is not at the machine: there a card only shows.
 
 The cards are drawn by the bar and by the page; what else was looked at is
-a fold under them that opens to each item.
+a fold under them that opens to each item. A card of an app neither knows
+(`hey`, `gws`, any program read by what it printed) has a plain glyph in the
+bar and its command's name on the page.
 
 ### Document changes
 
@@ -489,7 +528,7 @@ model answers. At 09:00 each day, or at the next login after a day the
 computer was off, it sends the ghost one follow-up, "Daily review: follow
 `ghost help review`.", only where this machine's own `ghostd.service` runs.
 That recipe is the whole of it: the ghost looks through the owner's
-messages, mail, reminders and calendar, each through its app's skill, and
+messages, mail, reminders and calendar, each through its provider's own tool, and
 GitHub through `gh`, for
 what waits on the owner (a date by which something must be done, or a
 thing only they can do), reads and changes nothing in those apps but a

@@ -1,8 +1,8 @@
 //! The two longer recipes: `ghost help browser`, Ghost's conventions for
 //! agent-browser in the owner's Chromium (agent-browser's own usage is its
 //! own skills), and `ghost help products`, the owner's product catalog, whose
-//! table is rendered from products.json, a copy of ferdousbhai.com's
-//! content/products.json (byte for byte, so it holds keys Ghost does not read).
+//! table is rendered from products.json, which began as a copy of ferdousbhai.com's
+//! content/products.json (so it holds keys Ghost does not read).
 //! The text is contract text the ghost acts on: keep it exact.
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -190,12 +190,11 @@ const PRODUCTS_AFTER: &[&str] = &[
     r"",
     r"## Routing",
     r"",
-    r"Use the unified products even when another tool could reach the same service:",
-    r"Gmail through Cloudmail, Google/iCloud calendars through Cloud Calendar.",
-    r"Contacts (iCloud and Google) go through `cloud-contacts`, reminders through",
-    r"`icloud-reminders` (the `icloud` skill). Use the gws skills only for Drive,",
-    r"Docs, and Sheets. Provider CLIs (`gws`, `hey`,",
-    r"`icloud-session`) are dependencies those products manage.",
+    r"Use each provider's own tool. All of Google (Gmail, Calendar, Tasks, Contacts,",
+    r"Keep, Drive, Docs, Sheets): `gws`. HEY mail, calendar and contacts: `hey`. Mail",
+    r"on the owner's own domains: Cloudmail. iCloud calendars: Cloud Calendar. iCloud",
+    r"contacts: `cloud-contacts`. Reminders: `icloud-reminders` (the `icloud` skill).",
+    r"WhatsApp, Telegram, Signal: `wacli`, `tgcli`, `sigcli`, each with its own skill.",
     r"",
     r"GitHub has no product here: where `gh` is installed and signed in",
     r"(`gh auth status`), use it as it is. `gh api 'notifications?participating=true'`",
@@ -232,7 +231,7 @@ const PRODUCTS_AFTER: &[&str] = &[
     r"| --- | --- | --- |",
     r"| Model | one Omarchy has measured for this machine: `omarchy models use best text` | a cloud model, the owner's own choice in a terminal: `ghost model cloud` |",
     r"| Search | Recall (above), with Omarchy's ripgrep, fd and fzf always alongside | without Recall, those three alone, by keyword and file name |",
-    r"| Mail, contacts | Cloudmail, iCloud for Omarchy (above) | none: the local model then cannot see them |",
+    r"| Mail, contacts | each provider's tool (Routing above) | none: the local model then cannot see them |",
     r"| WhatsApp | wacli (above), whose folders Recall indexes | any export kept as files under Recall's root |",
     r"| Offline library | Lastbook (above) | none |",
     r"",
@@ -276,12 +275,11 @@ const PRODUCTS_AFTER: &[&str] = &[
     r"gws has no built-in skill installer; use the method its upstream documents:",
     r"",
     r"```bash",
-    r"npx skills add googleworkspace/cli -g -y -s gws-shared gws-drive gws-docs gws-sheets",
+    r"npx skills add googleworkspace/cli -g -y -s gws-shared gws-gmail gws-calendar gws-tasks gws-people gws-keep gws-drive gws-docs gws-sheets",
     r"```",
     r"",
-    r"Keep a dedicated config directory for Drive/Docs/Sheets",
-    r"(`GOOGLE_WORKSPACE_CLI_CONFIG_DIR`, set in every Bash call) and request only the",
-    r"needed scopes; never reuse or widen the other products' credentials.",
+    r"`gws auth status` says who is signed in. `gws auth login -s <services>` is the",
+    r"owner's step: name only the services that the task needs.",
     r"",
     r"## Always",
     r"",

@@ -13,7 +13,7 @@
     },
     {
       "id": "cloudmail",
-      "need": "Email on your own domains, with Gmail, iCloud Mail and HEY alongside",
+      "need": "Email on your own domains, through Cloudflare",
       "name": "Cloudmail",
       "source": "https://github.com/ferdousbhai/cloud-mail",
       "cli": "cloudmail",
@@ -25,7 +25,7 @@
     },
     {
       "id": "cloud-calendar",
-      "need": "iCloud, Google and HEY calendars together, with event notifications",
+      "need": "iCloud calendars, with event notifications",
       "name": "Cloud Calendar",
       "source": "https://github.com/ferdousbhai/cloud-calendar",
       "cli": "cloud-calendar",
@@ -36,7 +36,7 @@
     },
     {
       "id": "cloud-contacts",
-      "need": "iCloud and Google contacts together, optionally mirrored between them",
+      "need": "iCloud contacts",
       "name": "Cloud Contacts",
       "source": "https://github.com/ferdousbhai/cloud-contacts",
       "cli": "cloud-contacts",
@@ -120,8 +120,18 @@
       "replaces": "AirDrop"
     },
     {
+      "id": "hey",
+      "need": "HEY mail, calendar and contacts",
+      "name": "HEY CLI",
+      "source": "https://github.com/basecamp/hey-cli",
+      "cli": "hey",
+      "skill": "hey",
+      "install": "omarchy pkg add hey-cli",
+      "third_party": true
+    },
+    {
       "id": "gws",
-      "need": "Google Drive, Docs, Sheets",
+      "need": "Gmail, Google Calendar, Tasks, Contacts, Keep, Drive, Docs and Sheets",
       "name": "gws",
       "source": "https://github.com/googleworkspace/cli",
       "cli": "gws",

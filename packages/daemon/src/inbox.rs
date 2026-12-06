@@ -34,6 +34,8 @@ const RESTART: [Duration; 5] = [
     Duration::from_secs(600),
     Duration::from_secs(1800),
 ];
+/// The word of a watch command that stands for the time to start again from, in words.
+const SINCE: &str = "{since}";
 /// A watcher that ran this long had started well: the next wait is the first again.
 const SETTLED: Duration = Duration::from_secs(60);
 
@@ -97,9 +99,9 @@ fn item(source: &str, line: &Value, now_ms: i64) -> Option<Item> {
     }
     let words = |names: &[&str]| field(line, names).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
     // A sender is a name, or an object with one (mail's `{ name, address }`).
-    let from = match field(line, &["from"]) {
+    let from = match field(line, &["from", "creator"]) {
         Some(Value::String(name)) => name.trim().to_string(),
-        Some(sender) => ["name", "address", "email"]
+        Some(sender) => ["name", "address", "email", "email_address"]
             .iter()
             .find_map(|key| sender[key].as_str().map(str::trim).filter(|said| !said.is_empty()))
             .unwrap_or_default()
@@ -112,13 +114,15 @@ fn item(source: &str, line: &Value, now_ms: i64) -> Option<Item> {
         Some(chat) if from.is_empty() => chat.to_string(),
         _ => from,
     };
-    let said = words(&["subject", "text", "snippet", "title"])?;
-    let id = match field(line, &["id"]) {
+    let said = words(&["subject", "text", "snippet", "title", "summary"])?;
+    // The line's own id, where it names one apart from those of the objects it holds.
+    let id = match field(line, &["posting_id", "recording_id", "id"]) {
         Some(Value::String(id)) if !id.is_empty() => id.clone(),
         Some(Value::Number(id)) => id.to_string(),
         _ => crate::random::uuid(),
     };
-    let at = field(line, &["at", "last_at"]).and_then(Value::as_i64).filter(|at| *at > 0).unwrap_or(now_ms);
+    let at = field(line, &["at", "last_at"]).and_then(|at| at.as_i64().or_else(|| crate::clock::parse_rfc3339(at.as_str()?)));
+    let at = at.filter(|at| *at > 0).unwrap_or(now_ms);
     Some(Item { source: source.to_string(), id, at, from: one_line(&from, MAX_FROM), line: one_line(said, MAX_LINE) })
 }
 
@@ -223,8 +227,21 @@ impl Inbox {
     }
 }
 
+/// A watcher's words for one run: `--since` and the newest time it has printed, in Unix milliseconds, once there
+/// is one. A command that has the word `{since}` is given that time there and in words (RFC 3339), now when it
+/// has printed nothing yet.
+fn run_of(command: &[String], since: Option<i64>) -> Vec<String> {
+    if command.iter().any(|word| word == SINCE) {
+        let since = crate::clock::iso(since.unwrap_or_else(crate::clock::now_ms));
+        return command.iter().map(|word| if word == SINCE { since.clone() } else { word.clone() }).collect();
+    }
+    let mut argv = command.to_vec();
+    argv.extend(since.into_iter().flat_map(|since| ["--since".to_string(), since.to_string()]));
+    argv
+}
+
 /// Run each source's watcher until `stop`: its command, with `--since` the newest time it has printed once there
-/// is one, read a line at a time into the inbox, and started again when it ends. `changed` is told each time an
+/// is one (`run_of`), read a line at a time into the inbox, and started again when it ends. `changed` is told each time an
 /// item was kept. Each watcher is a process ghostd started, and ends with it.
 pub fn watch(inbox: Arc<Inbox>, sources: BTreeMap<String, Vec<String>>, env: Env, home: PathBuf, stop: Abort, changed: Arc<dyn Fn() + Send + Sync>) {
     for (source, command) in sources {
@@ -232,10 +249,7 @@ pub fn watch(inbox: Arc<Inbox>, sources: BTreeMap<String, Vec<String>>, env: Env
         std::thread::spawn(move || {
             let mut quick = 0;
             while !stop.is_aborted() {
-                let mut argv: Vec<String> = command.clone();
-                if let Some(since) = inbox.since(&source) {
-                    argv.extend(["--since".to_string(), since.to_string()]);
-                }
+                let argv = run_of(&command, inbox.since(&source));
                 let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
                 let started = std::time::Instant::now();
                 let mut partial = String::new();
@@ -311,6 +325,16 @@ mod tests {
         for from in [json!({ "name": "", "email": "dana@example.com" }), json!({ "address": "dana@example.com" })] {
             assert_eq!(item("mail", &json!({ "id": "1", "from": from, "subject": "Hi" }), now).unwrap().from, "dana@example.com");
         }
+        // A line that holds its item one object down beside another object (a mailbox, a calendar): the item is
+        // the line's own id, its sender is the one who wrote it, and its time may be in words.
+        let held = json!({ "change": "added", "at": "2025-10-24T04:39:33Z", "box": { "id": 1, "kind": "inbox", "name": "Inbox" }, "posting_id": 71, "new": true,
+            "posting": { "id": 71, "name": "Lunch tomorrow?", "creator": { "name": "Dana Putri", "email_address": "dana@example.com" }, "summary": "Are you free at noon" } });
+        let held = item("hey", &held, now).unwrap();
+        assert_eq!(
+            (held.id.as_str(), held.at, held.from.as_str(), held.line.as_str()),
+            ("71", 1_761_280_773_000, "Dana Putri", "Are you free at noon")
+        );
+        assert_eq!(item("hey", &json!({ "change": "ready", "at": "2025-10-24T04:39:33Z" }), now), None);
         // Nothing to keep: an error, the owner's own message, a line with no words, a line that is no object.
         for nothing in [
             json!({ "event": "error", "code": "x", "message": "the worker is down" }),
@@ -415,5 +439,9 @@ mod tests {
         let calls: Vec<&str> = calls.lines().collect();
         // First with nothing to start from; then from the newest time it had printed.
         assert_eq!((calls[0], calls[1]), ("watch", "watch --since 1761280800000"));
+        // A command that takes the time in words says where: `{since}`, which is now before it has printed.
+        let command: Vec<String> = ["hey", "watch", "--since", "{since}", "--json"].map(str::to_string).to_vec();
+        assert_eq!(run_of(&command, Some(1_761_280_800_000)), ["hey", "watch", "--since", "2025-10-24T04:40:00.000Z", "--json"]);
+        assert!(crate::clock::parse_iso(&run_of(&command, None)[3]).is_some());
     }
 }

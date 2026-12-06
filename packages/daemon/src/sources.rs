@@ -1,7 +1,8 @@
 //! What the ghost looked at in a turn (CONTRACTS.md "Sources"): the items its commands showed it, which a client
 //! draws as cards under the answer. The model is told none of this and asked for none of it. Each of the owner's
 //! apps says what its command showed, a line an item, in the file `GHOST_SOURCES` names; a file of the owner's
-//! documents that a command names is one too. Which of them the answer is about is told from the answer itself.
+//! documents that a command names is one too, and so is an item in the JSON that any other command printed.
+//! Which of them the answer is about is told from the answer itself.
 use crate::text;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -18,6 +19,18 @@ pub const CITED: usize = 6;
 pub const ALSO: usize = 12;
 /// The app a file of the owner's documents is said to be from.
 pub const FILES: &str = "files";
+/// As much of a command's output as is read for items, as deep, and as many items of one command.
+const OUTPUT: usize = 256_000;
+const DEPTH: usize = 6;
+const ITEMS: usize = 50;
+/// The names programs give an item's fields, the first that is there.
+const ID: [&str; 2] = ["id", "resourceName"];
+const TITLE: [&str; 6] = ["title", "subject", "name", "summary", "displayName", "names"];
+const FROM: [&str; 7] = ["from", "sender", "creator", "organizer", "calendar", "chat", "list"];
+const AT: [&str; 10] = ["at", "date", "internalDate", "start", "starts_at", "active_at", "updated_at", "created_at", "updated", "created"];
+const TEXT: [&str; 6] = ["snippet", "text", "preview", "body", "description", "summary"];
+/// The names of a field that is an object: a title's, a person's.
+const SAID: [&str; 7] = ["title", "name", "displayName", "email", "email_address", "address", "value"];
 
 /// One item a command showed.
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +131,149 @@ fn words(command: &str) -> Vec<String> {
         out.push(word);
     }
     out
+}
+
+/// The last of a command's steps (`cd there && tool list` is `tool list`): what is after its last `&&` or `;`
+/// outside quotes.
+fn last_step(command: &str) -> &str {
+    let (mut steps, mut start, mut quote, mut skip) = (Vec::new(), 0, None::<char>, false);
+    for (at, c) in command.char_indices() {
+        let cut = match (quote, c) {
+            _ if std::mem::take(&mut skip) => 0,
+            (Some(q), c) if c == q => (quote = None, 0).1,
+            (Some('"') | None, '\\') => (skip = true, 0).1,
+            (Some(_), _) => 0,
+            (None, '\'' | '"') => (quote = Some(c), 0).1,
+            (None, ';') => 1,
+            (None, '&') if command[at + 1..].starts_with('&') => 2,
+            _ => 0,
+        };
+        if cut > 0 {
+            steps.push(&command[start.min(at)..at]);
+            start = at + cut;
+        }
+    }
+    steps.push(&command[start.min(command.len())..]);
+    steps.into_iter().rev().find(|step| !step.trim().is_empty()).unwrap_or(command)
+}
+
+/// The program a command runs: of its last step, the first word that sets no variable, without its folder.
+fn program(command: &str) -> Option<String> {
+    let sets =
+        |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    let word = words(last_step(command)).into_iter().find(|word| !sets(word))?;
+    word.rsplit('/').next().map(str::to_string)
+}
+
+/// A field's words: a string, an object's name, or the first of a list.
+fn words_of(field: &Value) -> Option<String> {
+    match field {
+        Value::String(words) => Some(words.trim().to_string()).filter(|words| !words.is_empty()),
+        Value::Object(_) => SAID.iter().find_map(|name| field[*name].as_str().map(str::trim).filter(|words| !words.is_empty()).map(str::to_string)),
+        Value::Array(list) => words_of(list.first()?),
+        _ => None,
+    }
+}
+
+/// A field's time in Unix milliseconds: a number of seconds or milliseconds, a time in words, or an object's.
+fn when(field: &Value) -> Option<i64> {
+    let stamp = |number: i64| if number.abs() < 100_000_000_000 { number * 1_000 } else { number };
+    match field {
+        Value::Number(number) => number.as_i64().map(stamp),
+        Value::String(text) if text.len() >= 9 && text.bytes().all(|b| b.is_ascii_digit()) => text.parse().ok().map(stamp),
+        Value::String(text) => crate::clock::parse_rfc3339(text),
+        Value::Object(_) => ["dateTime", "date"].iter().find_map(|name| when(&field[*name])),
+        _ => None,
+    }
+}
+
+/// A mail's headers, wherever they are under an object: a `headers` list of `{ name, value }`.
+fn headers(value: &Value, depth: usize) -> Option<&Vec<Value>> {
+    match value {
+        _ if depth > 4 => None,
+        Value::Object(fields) => fields
+            .get("headers")
+            .and_then(Value::as_array)
+            .filter(|list| list.iter().any(|header| header["name"].is_string() && header["value"].is_string()))
+            .or_else(|| fields.values().find_map(|field| headers(field, depth + 1))),
+        Value::Array(list) => headers(list.first()?, depth + 1),
+        _ => None,
+    }
+}
+
+/// An object as an item, where it has an id and a title by the names programs use.
+fn item(object: &Value, app: &str, listed: bool) -> Option<Source> {
+    let id = match ID.iter().map(|name| &object[*name]).find(|id| !id.is_null())? {
+        Value::String(id) => id.clone(),
+        Value::Number(id) => id.to_string(),
+        _ => return None,
+    };
+    let headers = headers(object, 0);
+    let header = |name: &str| {
+        headers?
+            .iter()
+            .find(|header| header["name"].as_str().is_some_and(|said| said.eq_ignore_ascii_case(name)))
+            .and_then(|header| words_of(&header["value"]))
+    };
+    let title = TITLE.iter().find_map(|name| words_of(&object[*name])).or_else(|| header("subject"))?;
+    Source::from_json(&json!({
+        "app": app,
+        "id": id,
+        "how": if listed { "listed" } else { "read" },
+        "from": FROM.iter().find_map(|name| words_of(&object[*name])).or_else(|| header("from")),
+        "at": AT.iter().find_map(|name| when(&object[*name])).or_else(|| crate::clock::parse_rfc3339(&header("date")?)),
+        "text": TEXT.iter().filter_map(|name| words_of(&object[*name])).find(|text| *text != title),
+        "title": title,
+    }))
+}
+
+/// The items under a value. An object that says who it is from, when it is of or its first words is one, whole.
+/// One with a name alone is one where no list of it holds items: such a list is what the command showed.
+fn items(value: &Value, app: &str, listed: bool, depth: usize, found: &mut Vec<Source>) {
+    if depth > DEPTH || found.len() >= ITEMS {
+        return;
+    }
+    match value {
+        Value::Array(list) => list.iter().for_each(|each| items(each, app, true, depth + 1, found)),
+        Value::Object(fields) => {
+            let item = item(value, app, listed);
+            if item.as_ref().is_some_and(|item| item.from.is_some() || item.at.is_some() || item.text.is_some()) {
+                found.extend(item);
+                return;
+            }
+            let before = found.len();
+            for field in fields.values().filter(|field| item.is_none() || field.is_array()) {
+                items(field, app, listed, depth + 1, found);
+            }
+            if found.len() == before {
+                found.extend(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The items in what a command printed, where that is JSON, one value or a value a line: of any program, by
+/// the names programs give an item's fields and by nothing of the program. One item that is the whole of the
+/// output was read; items of a list, or more than one, were listed. Output that is not JSON, or holds no item,
+/// is nothing.
+pub fn printed(command: &str, output: &str) -> Vec<Source> {
+    let Some(app) = program(command) else { return Vec::new() };
+    // What a program says before its JSON (a notice on standard error) is passed over.
+    let starts = std::iter::once(0).chain(output.match_indices('\n').map(|(at, _)| at + 1));
+    let Some(output) = starts.map(|at| &output[at..]).find(|rest| rest.starts_with(['{', '['])).filter(|rest| rest.len() <= OUTPUT) else {
+        return Vec::new();
+    };
+    let values: Vec<Value> = serde_json::Deserializer::from_str(output).into_iter().map_while(Result::ok).take(LINES).collect();
+    let mut found = Vec::new();
+    for value in &values {
+        items(value, &app, values.len() > 1, 0, &mut found);
+    }
+    found.truncate(ITEMS);
+    if found.len() > 1 {
+        found.iter_mut().for_each(|source| source.read = false);
+    }
+    found
 }
 
 /// The files of the owner's documents that the commands name, each read: the ghost named it itself. Not one it
@@ -286,5 +442,84 @@ mod tests {
         let (cited, also) = chosen(many, "nothing named");
         assert_eq!((cited.len(), also.len()), (CITED, ALSO));
         assert_eq!(chosen(Vec::new(), "x"), (Vec::new(), Vec::new()));
+    }
+
+    #[test]
+    fn the_items_in_the_json_a_command_printed_are_found_by_their_fields_names_and_not_by_the_program() {
+        let titles = |sources: &[Source]| sources.iter().map(|source| (source.id.clone(), source.title.clone(), source.read)).collect::<Vec<_>>();
+        // A flat list of mail inside an envelope, whose holder has a name but is no item: its list is.
+        let list = json!({ "ok": true, "summary": "2 threads", "data": { "id": 1, "name": "Inbox", "postings": [
+            { "id": 71, "name": "Ferry tickets", "creator": { "id": 5, "name": "Sara Lund", "email_address": "sara@example.com" }, "summary": "Two for the 9:10.",
+              "active_at": "2026-12-04T09:10:00+01:00", "contacts": [{ "id": 5, "name": "Sara Lund" }] },
+            { "id": 72, "subject": "Invoice 12", "from": "Acme <billing@acme.example>", "snippet": "Due on Friday", "date": 1_764_800_000 },
+        ] } });
+        assert_eq!(program("cd ~/x && A=1 /usr/bin/postman box; "), Some("postman".into()));
+        assert_eq!(program("cd ~/x; postman box | jq '.a; .b && .c'"), Some("postman".into()));
+        let found = printed("BOX=in /usr/bin/postman box view inbox --json", &list.to_string());
+        assert_eq!(titles(&found), [("71".to_string(), "Ferry tickets".to_string(), false), ("72".to_string(), "Invoice 12".to_string(), false)]);
+        assert_eq!(
+            found[0],
+            Source {
+                app: "postman".into(),
+                id: "71".into(),
+                read: false,
+                title: "Ferry tickets".into(),
+                from: Some("Sara Lund".into()),
+                at: crate::clock::parse_iso("2026-12-04T08:10:00Z"),
+                text: Some("Two for the 9:10.".into()),
+            }
+        );
+        assert_eq!((found[1].from.as_deref(), found[1].at), (Some("Acme <billing@acme.example>"), Some(1_764_800_000_000)));
+        // One message, its subject and sender in its headers, after a notice the program wrote first: read.
+        let message = json!({ "id": "m9", "threadId": "t9", "snippet": "See you at the pier", "internalDate": "1764800000000",
+            "payload": { "mimeType": "text/plain", "headers": [{ "name": "From", "value": "Imran Khan <imran@example.com>" }, { "name": "subject", "value": "Saturday" }] } });
+        let found = printed("mailtool messages get m9", &format!("Using the keyring\n{message:#}\n"));
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].app.as_str(), found[0].title.as_str(), found[0].read), ("mailtool", "Saturday", true));
+        assert_eq!(
+            (found[0].from.as_deref(), found[0].at, found[0].text.as_deref()),
+            (Some("Imran Khan <imran@example.com>"), Some(1_764_800_000_000), Some("See you at the pier"))
+        );
+        // A calendar's events: the list has a title and no id, and an event's time and organizer are objects.
+        let events = json!({ "summary": "Work", "items": [{ "id": "e1", "summary": "Standup", "description": "Daily", "start": { "dateTime": "2026-12-07T09:00:00Z" },
+            "organizer": { "email": "lead@example.com", "displayName": "The lead" }, "attendees": [{ "id": "a1", "displayName": "Sara Lund" }] },
+            { "id": "e2", "summary": "Holiday", "start": { "date": "2026-12-25" } }] });
+        let found = printed("cal events list", &events.to_string());
+        assert_eq!(titles(&found), [("e1".to_string(), "Standup".to_string(), false), ("e2".to_string(), "Holiday".to_string(), false)]);
+        assert_eq!(
+            (found[0].from.as_deref(), found[0].at, found[0].text.as_deref()),
+            (Some("The lead"), crate::clock::parse_iso("2026-12-07T09:00:00Z"), Some("Daily"))
+        );
+        assert_eq!(found[1].at, crate::clock::parse_iso("2026-12-25T00:00:00Z"));
+        // A contact, by a name alone or in a list of names: one shown whole was read.
+        let found = printed("people show 7", r#"{"ok":true,"data":{"id":7,"name":"Dana Putri","phones":[{"value":"+1 555 0100"}]}}"#);
+        assert_eq!(titles(&found), [("7".to_string(), "Dana Putri".to_string(), true)]);
+        let found = printed(
+            "people list",
+            r#"{"connections":[{"resourceName":"people/c1","names":[{"displayName":"Dana Putri"}]},{"resourceName":"people/c2","names":[{"displayName":"Sara Lund"}]}]}"#,
+        );
+        assert_eq!(
+            titles(&found),
+            [("people/c1".to_string(), "Dana Putri".to_string(), false), ("people/c2".to_string(), "Sara Lund".to_string(), false)]
+        );
+        // A value a line: each is listed, even where one line is all there is to an item.
+        let found =
+            printed("chat search ferry | head", "{\"id\":\"a\",\"title\":\"Ferry\",\"text\":\"At nine\"}\n{\"id\":\"b\",\"title\":\"Pier\"}\n");
+        assert_eq!(titles(&found), [("a".to_string(), "Ferry".to_string(), false), ("b".to_string(), "Pier".to_string(), false)]);
+        // Nothing: an object that is no item, text, JSON cut short, a program whose name is no app's, too many bytes.
+        let long = json!([{ "id": 1, "title": "x", "text": "w".repeat(OUTPUT) }]).to_string();
+        for (command, output) in [
+            ("tool status --json", r#"{"ok":true,"data":{"authenticated":true,"count":3},"messages":[{"id":"m1","threadId":"t1"}]}"#),
+            ("tool list", "71  Ferry tickets  Sara\n[draft] Invoice\n"),
+            ("tool list", r#"[{"id":1,"title":"Ferry"#),
+            ("./tool.sh list", r#"{"id":1,"title":"Ferry"}"#),
+            ("tool list", long.as_str()),
+            ("", r#"{"id":1,"title":"Ferry"}"#),
+        ] {
+            assert_eq!(printed(command, output), [], "{command}: {output:.60}");
+        }
+        // No more items of one command than there is room for.
+        let many: Vec<Value> = (0..200).map(|n| json!({ "id": n, "title": "Item" })).collect();
+        assert_eq!(printed("tool list", &json!(many).to_string()).len(), ITEMS);
     }
 }

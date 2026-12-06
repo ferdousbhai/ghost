@@ -65,6 +65,57 @@ pub fn parse_iso(text: &str) -> Option<i64> {
     Some(days_from_civil(year, month as u32, day as u32) * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis)
 }
 
+/// Milliseconds of a time as other programs write one (RFC 3339): a date alone, or a date and a time with
+/// seconds, a fraction and a zone or without them. A time with no zone is read as UTC.
+pub fn parse_rfc3339(text: &str) -> Option<i64> {
+    let (text, bytes) = (text.trim(), text.trim().as_bytes());
+    let number = |from: usize, to: usize| -> Option<i64> {
+        let part = text.get(from..to)?;
+        part.bytes().all(|b| b.is_ascii_digit()).then(|| part.parse().ok())?
+    };
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut ms = days_from_civil(year, month as u32, day as u32) * 86_400_000;
+    if bytes.len() == 10 {
+        return Some(ms);
+    }
+    if !matches!(bytes[10], b'T' | b't' | b' ') || bytes.get(13) != Some(&b':') {
+        return None;
+    }
+    let (hour, minute) = (number(11, 13)?, number(14, 16)?);
+    let mut at = 16;
+    let mut second = 0;
+    if bytes.get(16) == Some(&b':') {
+        (second, at) = (number(17, 19)?, 19);
+        if bytes.get(19) == Some(&b'.') {
+            let digits = bytes[20..].iter().take_while(|b| b.is_ascii_digit()).count();
+            ms += format!("{:0<3}", &text[20..20 + digits.min(3)]).parse::<i64>().ok()?;
+            at = 20 + digits;
+        }
+    }
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    ms += hour * 3_600_000 + minute * 60_000 + second * 1_000;
+    match text.get(at..)? {
+        "" | "Z" | "z" => Some(ms),
+        zone if zone.len() == 6 && zone.as_bytes()[3] == b':' => {
+            let offset = (number(at + 1, at + 3)? * 60 + number(at + 4, at + 6)?) * 60_000;
+            match zone.as_bytes()[0] {
+                b'+' => Some(ms - offset),
+                b'-' => Some(ms + offset),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +145,21 @@ mod tests {
             ["", "soon", "2026-13-01T08:21:20Z", "2026-11-25T24:00:00Z", "2026-11-25T08:21:60Z", "2026-11-25T08:21:20.Z", "2026-11-25T08:21:2éZ"];
         for bad in others.iter().chain(&invalid) {
             assert_eq!(parse_iso(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_time_another_program_wrote_is_read_with_its_zone_or_without() {
+        let at = parse_iso("2026-11-25T08:21:20.123Z").unwrap();
+        for same in ["2026-11-25T08:21:20.123Z", "2026-11-25T15:21:20.123+07:00", "2026-11-25T03:21:20.123456-05:00", " 2026-11-25 08:21:20.123 "] {
+            assert_eq!(parse_rfc3339(same), Some(at), "{same}");
+        }
+        assert_eq!(parse_rfc3339("2026-11-25T08:21Z"), Some(at - 20_123));
+        assert_eq!(parse_rfc3339("2026-11-25"), parse_iso("2026-11-25T00:00:00Z"));
+        for wrong in
+            ["", "tomorrow", "2026-13-01", "2026-11-25T08", "2026-11-25T08:21:20+7", "2026-11-25T08:21:20 UTC", "Tue, 24 Nov 2026 15:38:40 +0700"]
+        {
+            assert_eq!(parse_rfc3339(wrong), None, "{wrong}");
         }
     }
 }
