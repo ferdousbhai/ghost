@@ -765,13 +765,14 @@ icons. Removing it preserves owner data.
   screen, clear but for the bar, and has the keyboard while it is on screen:
   Escape or a click off the bar puts it away. At the prompt's end, in small
   print beside the dictation key, it says the keys that do something as it
-  stands, and steps aside once anything is typed: the arrows go back and on
+  stands: the arrows go back and on
   through the conversation's turns (over a question's answers while one is
   open, when Page Up goes through the turns, and an answer's number gives
   it), which turn of how many is on screen, Ctrl+C stops a running turn,
   Ctrl+Shift+C copies the answer on screen, Escape closes. After them it
   names the model that answers, a cloud before one that is not on the
-  machine. The ghost at the prompt's head is the widget's colours: yellow
+  machine. The keys, the model and the dictation key step aside once
+  anything is typed; the microphone stays. The ghost at the prompt's head is the widget's colours: yellow
   and breathing while a turn runs, red while a question waits. A turn that
   failed is a card edged in red, and a provider's reply kept whole in the
   log is shown as its message. Once the ghost has a message

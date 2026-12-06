@@ -49,7 +49,8 @@ file it cannot use is an error line in the bar. Where the owner's ghost is on
 another machine, the empty prompt says which ("Ask your ghost on beelink"),
 and a ghost there that cannot be reached or refuses this machine is that
 error line. The model that answers is named at the prompt's end, a cloud
-before one that is not on the machine: what is typed then leaves it.
+before one that is not on the machine. Once anything is typed, the keys,
+the model and the dictation key step aside and leave the field to the text.
 
 On a machine with no model of its own, no cloud model chosen and no ghost set, the bar has nothing
 to ask, so when it is summoned it looks for the owner's ghost on their other

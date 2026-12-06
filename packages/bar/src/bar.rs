@@ -480,9 +480,9 @@ impl Bar {
             if !entry.text().is_empty() {
                 this.choose(isize::MAX);
             }
-            // What is typed has the room: the keys step aside, and what the arrows do changes with it.
+            // What is typed has the room: the keys and the model step aside, and what the arrows do changes with it.
             this.hints.set_text(&this.keys());
-            this.hints.set_visible(entry.text().is_empty());
+            this.make_room();
         });
         // Escape puts the bar away and stops nothing. Ctrl+C is a terminal's: it stops the turn that is running; with
         // none it empties the prompt; with nothing to empty it puts the bar away. Up and Down go through the
@@ -613,7 +613,16 @@ impl Bar {
         }
         let keys = dictation::keys().await.unwrap_or_default().join("+");
         self.dictate.set_text(&keys);
-        self.dictate.set_visible(!keys.is_empty());
+        self.make_room();
+    }
+
+    /// The quiet labels at the prompt's end (the keys, the model, dictation's key) are there only while nothing is
+    /// typed: text has the whole field. The microphone stays.
+    fn make_room(&self) {
+        let empty = self.entry.text().is_empty();
+        for label in [&self.hints, &self.model, &self.dictate] {
+            label.set_visible(empty && !label.text().is_empty());
+        }
     }
 
     /// Off the screen. A turn that is running runs on, and is on screen again when the bar is summoned; an answer
@@ -845,7 +854,7 @@ impl Bar {
     /// The panel is there while anything is in it.
     fn shape(&self) {
         self.hints.set_text(&self.keys());
-        self.hints.set_visible(self.entry.text().is_empty());
+        self.make_room();
         // The ghost is the widget's colours: yellow and breathing while it works, red while its question waits.
         let asking = self.options.get_visible() && self.machines.borrow().is_empty();
         for (class, on) in [("working", self.live.borrow().is_some()), ("asking", asking && self.live.borrow().is_none())] {
@@ -946,7 +955,7 @@ impl Bar {
         let ghost = api::call("GET", "/api/ghost".to_string(), None).await.unwrap_or(Value::Null);
         let model = model_named(&ghost);
         self.model.set_text(&model);
-        self.model.set_visible(!model.is_empty());
+        self.make_room();
         if self.live.borrow().is_some() {
             return;
         }
