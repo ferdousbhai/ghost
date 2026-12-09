@@ -3,8 +3,9 @@
 > **Resumed on 2026-11-24 with a narrower aim.** See
 > [docs/status.md](https://github.com/ferdousbhai/ghost/blob/master/docs/status.md).
 
-**Like Claude Code, but for the rest of your computer: mail, chats, calendar
-and notes, one key away in the Omarchy bar.** Ghost runs on
+**Your ghost in the shell over your own data: mail, chats, calendar, notes,
+photos etc. Local model if your hardware supports it, with your existing AI
+subscription also supported.** Ghost runs on
 [Omarchy](https://omarchy.org) and works for you, not only answers you: it
 handles your notes, reminders, mail, chats, files and photos through the apps
 that already hold them, hands long work to workers in the background, and,
