@@ -557,11 +557,15 @@ model answers. At 09:00 each day, or at the next login after a day the
 computer was off, it sends the ghost one follow-up, "Daily review: follow
 `ghost help review`.", only where this machine's own `ghostd.service` runs.
 That recipe is the whole of it: the ghost looks through the owner's
-messages, mail, reminders and calendar, each through its provider's own tool, and
-GitHub through `gh`, for
+messages, mail, reminders and calendar, each through its provider's own tool,
+GitHub through `gh` (notifications, the owner's open pull requests and
+issues, and failed runs on their repositories' default branches), and the
+owner's local checkouts, for
 what waits on the owner (a date by which something must be done, or a
-thing only they can do), reads and changes nothing in those apps but a
-draft, adds what it finds to `Reminders`, keeps what it raised in a
+thing only they can do), changes nothing others see (no read mark, reply,
+send, push, merge or payment) but writes drafts and hands each fix to a
+[worker](#background-work-and-hooks) that makes it on a new branch,
+tested and committed, never pushed, adds what it finds to `Reminders`, keeps what it raised in a
 `Review` note so that nothing is raised twice, and answers with the most
 urgent first, which is what the turn's [push alert](#push-alerts) shows.
 Ghost has no code for it beyond the two units and the recipe: no schedule
