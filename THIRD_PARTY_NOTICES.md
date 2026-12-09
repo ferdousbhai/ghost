@@ -93,12 +93,13 @@ The daemon and the `ghost` command (`ghostd`, `ghost`):
   libcurl (curl licence), which is not part of Ghost's package
 - MIT or Apache-2.0, the [RustCrypto](https://github.com/RustCrypto) crates
   that encrypt and sign push alerts: aead, aes, aes-gcm, base16ct,
-  block-buffer, cipher, const-oid, cpufeatures, crypto-bigint, crypto-common,
-  ctr, der, digest, ecdsa, elliptic-curve, ff, ghash, group, hkdf, hmac,
-  inout, opaque-debug, p256, polyval, primeorder, rand_core, rfc6979, sec1,
-  sha2, signature, typenum, universal-hash, zeroize; and cfg-if
+  block-buffer, cipher, cmov, const-oid, cpubits, cpufeatures, crypto-bigint,
+  crypto-common, ctr, ctutils, der, digest, ecdsa, elliptic-curve, ff, ghash,
+  group, hkdf, hmac, hybrid-array, inout, p256, polyval, primefield,
+  primeorder, rand_core, rfc6979, sec1, sha2, signature, typenum,
+  universal-hash, wnaf, zeroize; and cfg-if and num-traits
 - BSD-3-Clause: subtle
-- MIT: generic-array, zmij
+- MIT: zmij
 - Unlicense or MIT: memchr
 - Zlib: foldhash
 
@@ -111,6 +112,6 @@ is built from all of the above, and from:
   gobject-sys, graphene-rs, graphene-sys, gsk4, gsk4-sys, gtk4, gtk4-sys,
   pango, pango-sys
 - MIT: gdk4-wayland, gdk4-wayland-sys, gtk4-layer-shell, gtk4-layer-shell-sys, memoffset, pulldown-cmark, slab
-- MIT or Apache-2.0: field-offset, futures-channel, futures-core,
+- MIT or Apache-2.0: bitflags, field-offset, futures-channel, futures-core,
   futures-executor, futures-io, futures-task, futures-util, pin-project-lite,
   smallvec, unicase

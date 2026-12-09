@@ -15,7 +15,7 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use hkdf::Hkdf;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::{PublicKey, SecretKey};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -135,11 +135,11 @@ fn expand(prk_salt: &[u8], ikm: &[u8], info: &[u8], length: usize) -> Vec<u8> {
 fn encrypt(p256dh: &[u8], auth: &[u8], plaintext: &[u8], sender: &[u8; 32], salt: &[u8; 16]) -> Result<Vec<u8>, String> {
     let receiver = PublicKey::from_sec1_bytes(p256dh).map_err(|_| "the device's key is not a P-256 public key".to_string())?;
     let sender = SecretKey::from_slice(sender).map_err(|_| "a sender key out of range".to_string())?;
-    let sender_public = sender.public_key().to_encoded_point(false);
+    let sender_public = sender.public_key().to_sec1_point(false);
     let shared = p256::ecdh::diffie_hellman(sender.to_nonzero_scalar(), receiver.as_affine());
 
     let mut key_info = b"WebPush: info\0".to_vec();
-    key_info.extend_from_slice(receiver.to_encoded_point(false).as_bytes());
+    key_info.extend_from_slice(receiver.to_sec1_point(false).as_bytes());
     key_info.extend_from_slice(sender_public.as_bytes());
     let ikm = expand(auth, shared.raw_secret_bytes(), &key_info, 32);
     let key = expand(salt, &ikm, b"Content-Encoding: aes128gcm\0", 16);
@@ -166,7 +166,7 @@ fn vapid_authorization(origin: &str, vapid: &[u8], now_seconds: u64) -> Result<S
     let claims = json!({ "aud": origin, "exp": now_seconds + 12 * 3600, "sub": CONTACT });
     let signed = format!("{}.{}", b64url(br#"{"typ":"JWT","alg":"ES256"}"#), b64url(claims.to_string().as_bytes()));
     let signature: Signature = key.sign(signed.as_bytes());
-    let public = key.verifying_key().to_encoded_point(false);
+    let public = key.verifying_key().to_sec1_point(false);
     Ok(format!("vapid t={signed}.{}, k={}", b64url(&signature.to_bytes()), b64url(public.as_bytes())))
 }
 
