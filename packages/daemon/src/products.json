@@ -2,7 +2,7 @@
   "products": [
     {
       "id": "ghost",
-      "need": "Like Claude Code, but for the rest of your computer: mail, chats, calendar and notes, one key away in the Omarchy bar",
+      "need": "Your ghost in the shell over your own data: mail, chats, calendar, notes, photos etc. Local model if your hardware supports it, with your existing AI subscription also supported",
       "name": "Ghost",
       "source": "https://github.com/ferdousbhai/ghost",
       "site": "/ghost",
