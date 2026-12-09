@@ -106,7 +106,7 @@ Git history.
      model, each by `ghost model cloud`. pi's own `bash`, `read`, `edit` and `write` were tried
      the same day and dropped for Ghost's bare `bash` and its question tool: about 1,050
      fewer tokens a request, and no less reliable on Claude Opus 5.5
-     (`packages/daemon/dev/tool-eval`).
+     (30 of 30 against 29 of 30; the eval is in commit 29cb1526).
   6. Done (2026-12-01), not released: the ghost asks with pi's `question`
      tool, the owner's answer coming back as that call's result, and asks
      for a handoff itself with `ghost handoff`, from its shell (a tool until

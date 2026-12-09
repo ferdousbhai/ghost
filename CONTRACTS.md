@@ -1044,7 +1044,7 @@ whose name says what it is has no description. pi's own `bash`, `read`,
 `edit` and `write` were tried on 2026-12-01 and dropped: declaring them cost
 about 1,050 more tokens a request, and on Claude Opus 5.5 the bare shell did
 every file task as reliably
-([`dev/tool-eval`](packages/daemon/dev/tool-eval/run.py): 30 of 30 against 29 of 30).
+(30 of 30 against 29 of 30, by an eval added in 29cb1526 and since removed).
 The Ghost section tells the model to find facts itself and to ask the owner
 for a decision that is theirs, one question at a time, first the one the
 others depend on. The one addition to pi's words is in the options'
