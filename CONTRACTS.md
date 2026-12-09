@@ -780,9 +780,10 @@ icons. Removing it preserves owner data.
   log is shown as its message. Once the ghost has a message
   the bar shrinks by itself to a capsule where the prompt was and leaves
   the screen to the owner while the ghost works: the ghost in the widget's
-  yellow and what it is doing now, then in its red with "Answered",
-  "Asking you" or "Failed". "Answered" leaves the screen by itself after
-  a few seconds, with the widget still lit; the other two stay. The capsule takes no keyboard, and the pointer
+  yellow and what it is doing now, then in its red with "Stopped",
+  "Asking you" or "Stuck". "Stopped" (the turn ended, whether or not the
+  ghost got what it set out to do) leaves the screen by itself after a few
+  seconds, with the widget still lit; the other two stay. The capsule takes no keyboard, and the pointer
   only on itself; its button sends it off the screen too, and the turn
   runs on. The widget says the same, and lights when the ghost has
   answered or asks. Summoned then, by a click on the capsule or the widget, or the key, the
