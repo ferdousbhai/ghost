@@ -15,7 +15,9 @@ What they said it must be:
 - Coding agents run in the background, with their work visible in Ghost as a
   sub-agent's is in a coding agent.
 - One continuous conversation, not separate threads, whose handoffs keep a
-  document per topic (2026-11-27).
+  document per topic (2026-11-27). (Changed on 2026-12-01: a handoff keeps
+  the owner's `Notes` folder current instead; see item 6 under "What
+  answers".)
 - It lives in the computer, not in an app: a bar at the bottom of the screen,
   no window (2026-11-27).
 - No release, and no publish of the page, without the owner's go.
@@ -40,7 +42,7 @@ Git history.
   messages, mail and reminders. Unknown: whether it finds what matters,
   what a day's review costs on a cloud model, and whether its `Review` note
   keeps it from raising a thing twice.
-- Topic documents on a real model: whether Inkling 2 Mini keeps good ones,
+- Notes at a handoff on a real model: whether the ghost keeps good ones,
   and whether the quarter of the context left at a handoff is room enough to
   write them.
 - The bar on a real desktop: dictation into it, and turning to another
@@ -79,13 +81,13 @@ Git history.
      model takes more than five minutes to read (pi's request timeout is
      lifted for the local model, which a short delay showed works), and the
      bar and the page on a ghost answered through pi.
-  3. Done (2026-12-01), not released: ghostd's own loop and the switch are
+  3. Done (2026-12-01), released in 0.15.0: ghostd's own loop and the switch are
      gone, pi answers every turn on `local.model`, and the package depends on
      `pi-coding-agent`. A command's output now reaches the model as pi's
      shell bounds it (its last 2000 lines or 50 KB, where ghostd's loop gave
      200 000 characters), so one command outgrows the context far less
      easily. With no `local.model` nothing answers yet.
-  4. Done (2026-12-01), not released: the choice of model
+  4. Done (2026-12-01), released in 0.15.0: the choice of model
      ([CONTRACTS.md](../CONTRACTS.md#what-answers)). A model Omarchy's engine
      has set up answers first, then `local.model`; a cloud model only where
      the owner chose it with `ghost model cloud`, which says what it costs
@@ -99,7 +101,7 @@ Git history.
      documentation and proven on a stand-in only; the page's wording in a
      browser; and any of it on the ThinkPad or the beelink, which need a
      release, and on the beelink `pi-coding-agent` signed in.
-  5. Done (2026-12-01), not released: Ghost's own `llama-server` is gone
+  5. Done (2026-12-01), released in 0.15.0: Ghost's own `llama-server` is gone
      ("it's currently too slow and makes my computer unusable"). A model on
      the machine is one Omarchy's engine set up; until that engine supports
      the owner's machines, or they change, every machine answers on a cloud
@@ -107,7 +109,7 @@ Git history.
      the same day and dropped for Ghost's bare `bash` and its question tool: about 1,050
      fewer tokens a request, and no less reliable on Claude Opus 5.5
      (30 of 30 against 29 of 30; the eval is in commit 29cb1526).
-  6. Done (2026-12-01), not released: the ghost asks with pi's `question`
+  6. Done (2026-12-01), released in 0.15.0: the ghost asks with pi's `question`
      tool, the owner's answer coming back as that call's result, and asks
      for a handoff itself with `ghost handoff`, from its shell (a tool until
      the same day, dropped so that nothing is declared for it on every
@@ -259,7 +261,8 @@ log records or parts, nor its home layout. The owner decided this on
 2026-11-26. A machine upgraded across a break is set right by hand: one that
 still has `sessions/<id>/` in its ghost home carries a conversation over,
 with ghostd stopped, by `mv sessions/<id> conversation`. The one exception is
-packaging: the recipe still `replaces` and `conflicts` with `ghost-runtime`,
+packaging, and it is Omarchy's: its copy of the recipe still `replaces` and
+`conflicts` with `ghost-runtime` (this tree's dropped both in 0.15.0),
 because without it `omarchy update` would stop on a file conflict for anyone
 who installed 0.11.9 from Omarchy's repository.
 
