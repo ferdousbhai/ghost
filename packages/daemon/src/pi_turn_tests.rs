@@ -365,6 +365,20 @@ fn counts_a_request_the_model_refused_for_its_length() {
     assert_eq!(failure("529 overloaded"), "529 overloaded");
 }
 
+// A network that is down is said in plain words and what to do, not in a DNS error and a stack, and a cloud model
+// is not then offered another model or a sign in.
+#[test]
+fn a_network_that_is_down_is_said_plainly() {
+    let refresh = "OAuth refresh failed for anthropic: Anthropic token refresh request failed. url=https://platform.claude.com/v1/oauth/token; details=TypeError: getaddrinfo EAI_AGAIN platform.claude.com; code=EAI_AGAIN; errno=-3001; stack=TypeError: getaddrinfo EAI_AGAIN platform.claude.com at postJson (/$bunfs/root/pi:299262:31)";
+    assert_eq!(failure(refresh), OFFLINE);
+    assert_eq!(with_way_out(failure(refresh), true), OFFLINE);
+    assert_eq!(with_way_out(failure("Connection error."), true), OFFLINE);
+    // On this machine's own model the same words mean its engine, not the network.
+    assert_eq!(with_way_out(failure("Connection error."), false), "Connection error.");
+    // Any other failure keeps its words, without the stack.
+    assert_eq!(failure("Boom; code=X; stack=Error: Boom at f (x.js:1:1)"), "Boom; code=X");
+}
+
 #[test]
 fn a_model_that_fails_ends_the_turn_in_its_error_and_is_not_asked_again() {
     let Some(pi) = pi() else { return };

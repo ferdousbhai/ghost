@@ -1270,7 +1270,7 @@ fn a_failed_turn_is_said_in_a_desktop_notification_and_a_turn_that_worked_is_not
     assert_eq!(said.matches("---").count(), 1, "{said}");
     let words: Vec<&str> = said.lines().collect();
     assert_eq!(&words[..9], ["--app-name", "Ghost", "-g", "\u{f02a0}", "-u", "critical", "--sticky", "-r", "771700"]);
-    assert_eq!(words[9], "Your ghost could not answer");
+    assert_eq!(words[9], "Your ghost is stuck");
     // What went wrong, with nothing in it the notifier would read as an option or as markup.
     assert_eq!(words[10], "\u{2060}-Your credit \u{2039}b\u{203a}balance\u{2039}/b\u{203a} is too low.");
     assert_eq!(&words[11..13], ["--exec", "ghost-bar"]);

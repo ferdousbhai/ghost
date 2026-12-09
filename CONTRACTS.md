@@ -792,7 +792,8 @@ icons. Removing it preserves owner data.
   comes back whole by itself, since whole its surface is the whole screen
   and takes the keyboard. A failed turn is also said by the desktop's own notifier
   where the machine has one (`omarchy-notification-send`): "Your ghost
-  could not answer" and what went wrong, in a notice that stays until it
+  is stuck" and what went wrong (a network that is down as that and what
+  to do, not the network's error), in a notice that stays until it
   is dismissed, takes the place of the one before it, and summons the bar
   on a click. ghostd sends it, so it is said whichever client sent the
   message; a turn that worked is said by the widget and the ring alone. It has

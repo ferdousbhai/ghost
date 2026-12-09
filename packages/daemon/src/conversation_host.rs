@@ -358,8 +358,8 @@ impl ConversationHost {
         self.publish();
     }
 
-    /// A turn that failed is something the owner has to act on (no credit, no network, no model), and a red icon
-    /// alone does not say what: the desktop's own notification says it, stays until it is dismissed, replaces the
+    /// A turn that failed leaves the ghost stuck on something the owner has to act on (no credit, no network, no
+    /// model), and a red icon alone does not say what: the desktop's own notification says it, stays until it is dismissed, replaces the
     /// one before it, and summons the bar on a click. Nothing is said of a turn that worked, which the widget and
     /// the ring of light say, nor where the machine has no notifier.
     fn notify_failure(&self, reason: &str) {
@@ -371,7 +371,7 @@ impl ConversationHost {
         std::thread::spawn(move || {
             let sent = std::process::Command::new(&notifier)
                 .args(["--app-name", "Ghost", "-g", "\u{f02a0}", "-u", "critical", "--sticky", "-r", FAILURE_NOTICE])
-                .args(["Your ghost could not answer", text::prefix(&said, 400)])
+                .args(["Your ghost is stuck", text::prefix(&said, 400)])
                 .args(["--exec", "ghost-bar"])
                 .env_clear()
                 .envs(env.iter())
