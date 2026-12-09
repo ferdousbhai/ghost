@@ -781,7 +781,8 @@ icons. Removing it preserves owner data.
   the bar shrinks by itself to a capsule where the prompt was and leaves
   the screen to the owner while the ghost works: the ghost in the widget's
   yellow and what it is doing now, then in its red with "Answered",
-  "Asking you" or "Failed". The capsule takes no keyboard, and the pointer
+  "Asking you" or "Failed". "Answered" leaves the screen by itself after
+  a few seconds, with the widget still lit; the other two stay. The capsule takes no keyboard, and the pointer
   only on itself; its button sends it off the screen too, and the turn
   runs on. The widget says the same, and lights when the ghost has
   answered or asks. Summoned then, by a click on the capsule or the widget, or the key, the
@@ -792,8 +793,8 @@ icons. Removing it preserves owner data.
   comes back whole by itself, since whole its surface is the whole screen
   and takes the keyboard. A failed turn is also said by the desktop's own notifier
   where the machine has one (`omarchy-notification-send`): "Your ghost
-  is stuck" and what went wrong (a network that is down as that and what
-  to do, not the network's error), in a notice that stays until it
+  is stuck" and what went wrong (the provider's own explanation where it
+  gave one, else pi's words without a stack), in a notice that stays until it
   is dismissed, takes the place of the one before it, and summons the bar
   on a click. ghostd sends it, so it is said whichever client sent the
   message; a turn that worked is said by the widget and the ring alone. It has

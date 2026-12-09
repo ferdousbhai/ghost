@@ -233,6 +233,14 @@ pub struct Bar {
     copyable: RefCell<String>,
 }
 
+/// How long a capsule that says the ghost is done stays on the screen.
+const DONE_FOR: Duration = Duration::from_secs(4);
+
+/// Whether a turn that ended left the ghost done, rather than asking the owner or stuck.
+fn done(failed: bool, asking: bool) -> bool {
+    !failed && !asking
+}
+
 /// How long the bar takes to come onto the screen.
 const ARRIVE: Duration = Duration::from_millis(140);
 
@@ -1017,6 +1025,26 @@ impl Bar {
         self.entry.set_placeholder_text(Some(if offered.is_empty() { &ask } else { ANSWER }));
         self.shape();
         self.tell();
+        self.fade_when_done();
+    }
+
+    /// A capsule that says the ghost is done goes off the screen by itself after a moment: the widget keeps the
+    /// news lit until it is read. One that asks or failed stays, since it waits on the owner. A turn sent since, or
+    /// the bar summoned or sent away since, overtakes it.
+    fn fade_when_done(self: &Rc<Self>) {
+        if !self.away.get()
+            || self.live.borrow().is_some()
+            || !done(self.failed.get() || self.status.has_css_class("error"), self.options.get_visible())
+        {
+            return;
+        }
+        let (this, shown) = (Rc::downgrade(self), self.shown.get());
+        glib::timeout_add_local_once(DONE_FOR, move || {
+            let Some(this) = this.upgrade() else { return };
+            if this.shown.get() == shown && this.away.get() && this.live.borrow().is_none() {
+                this.dismiss();
+            }
+        });
     }
 
     /// The rows under what is on screen, each a button: a question's answers, or, with `machines`, the machines
@@ -1292,6 +1320,12 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_capsule_that_says_the_ghost_is_done_goes_away_by_itself() {
+        assert!(done(false, false));
+        assert!(!done(true, false) && !done(false, true));
+    }
 
     #[test]
     fn the_prompt_names_the_machine_only_when_the_ghost_is_on_another() {
