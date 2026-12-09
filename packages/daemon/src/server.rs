@@ -411,6 +411,7 @@ impl Shared {
                     "model": answering(&options.host),
                     "notes": { "path": notes.to_string_lossy() },
                     "usage": options.host.spent(),
+                    "workers": options.host.workers().iter().map(crate::workers::Worker::json).collect::<Vec<_>>(),
                 }))
             }
             Route::ModelPut => {

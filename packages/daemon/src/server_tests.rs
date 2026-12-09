@@ -380,7 +380,10 @@ fn names_the_machines_one_ghost() {
     // And what the model was asked since ghostd started: nothing yet.
     let usage = json!({ "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 });
     let body = json!({ "owner": "dous", "machine": "testbox", "model": model, "notes": { "path": notes.to_string_lossy() }, "usage": usage });
-    assert_eq!(response.json(), body);
+    // And the workers that run, which are this user's systemd's to say (`workers.rs` is tested on its list).
+    let mut said = response.json();
+    assert!(said.as_object_mut().unwrap().remove("workers").is_some_and(|workers| workers.is_array()));
+    assert_eq!(said, body);
     assert_eq!(response.header("content-type"), Some("application/json; charset=utf-8"));
     assert_eq!(response.header("cache-control"), Some("no-store"));
     assert_eq!(response.header("connection"), Some("close"));

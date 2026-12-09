@@ -1694,3 +1694,19 @@ fn what_the_model_was_asked_is_one_line_with_the_cached_share_and_the_cost() {
     );
     assert_eq!(spent(&json!({ "requests": 1, "input": 900, "output": 30 })), "1 request since ghostd started: 900 tokens in (0 from cache), 30 out");
 }
+
+#[test]
+fn each_worker_is_a_status_line_with_its_task_name_and_age() {
+    use super::commands::working;
+    let workers = json!([
+        { "name": "reply", "task": "Draft the reply to Imran", "since": 20_000 },
+        { "name": "tidy", "task": "tidy", "since": null },
+        { "name": "build", "task": "Build the page", "since": 20_000 - 3 * 3600 }
+    ]);
+    assert_eq!(
+        working(Some(&workers), 20_000 + 12 * 60, ""),
+        ["worker         Draft the reply to Imran (reply, 12 min)", "worker         tidy (tidy)", "worker         Build the page (build, 3 h)"]
+    );
+    assert_eq!(working(Some(&json!([])), 0, " (on beelink)"), ["workers        none (on beelink)"]);
+    assert_eq!(working(None, 0, ""), Vec::<String>::new());
+}

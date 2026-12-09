@@ -99,6 +99,8 @@ struct State {
     asked_handoff: bool,
     /// What the running turn is doing now, for the desktop's widget: the command it runs, or that it is asking.
     doing: Option<String>,
+    /// How many of the ghost's workers ran when systemd was last asked: at each half minute and as each turn ends.
+    workers: usize,
 }
 
 struct Inner {
@@ -335,7 +337,10 @@ impl ConversationHost {
             }
             None => json!(false),
         };
-        let doing = self.inner.state.lock().unwrap().doing.clone();
+        let (doing, workers) = {
+            let state = self.inner.state.lock().unwrap();
+            (state.doing.clone(), state.workers)
+        };
         let said = json!({
             "at": clock::now_ms() / 1000,
             "model": model,
@@ -344,12 +349,27 @@ impl ConversationHost {
             "question": conversation["question"],
             "unread": conversation["unread"] == true,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
+            "workers": workers,
         });
         use std::os::unix::fs::DirBuilderExt;
         if let Some(dir) = path.parent() {
             let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
         }
         let _ = crate::private_file::write_json_atomic(&path, &said);
+    }
+
+    /// The ghost's workers running now, asked of systemd afresh (`workers.rs`).
+    pub fn workers(&self) -> Vec<crate::workers::Worker> {
+        crate::workers::running(&self.inner.env)
+    }
+
+    /// Ask systemd how many workers run, and say it if that changed.
+    fn count_workers(&self) {
+        let count = self.workers().len();
+        let changed = std::mem::replace(&mut self.inner.state.lock().unwrap().workers, count) != count;
+        if changed {
+            self.publish();
+        }
     }
 
     /// What the running turn is doing, said at once.
@@ -404,6 +424,7 @@ impl ConversationHost {
         let host = self.clone();
         std::thread::spawn(move || {
             loop {
+                host.count_workers();
                 host.publish();
                 for _ in 0..60 {
                     std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1428,7 +1449,11 @@ impl TurnAdmission {
         host.start_handoff_if_due();
         host.hand_off_when_idle();
         // An alert observes a settled turn; a slow push service never holds the conversation busy.
-        std::thread::spawn(move || host.alert(&terminal, &abort));
+        // A worker the turn started is counted as it ends, not half a minute later.
+        std::thread::spawn(move || {
+            host.count_workers();
+            host.alert(&terminal, &abort);
+        });
     }
 }
 

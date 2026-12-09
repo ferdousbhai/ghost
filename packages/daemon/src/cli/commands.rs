@@ -198,6 +198,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         _ => None,
     };
     let (notes, model, usage) = (about.get("notes").cloned(), about.get("model").cloned(), about.get("usage").cloned());
+    let workers = about.get("workers").cloned();
     let remote = ctx.request("GET", "/api/remote", None)?;
     let daemon = ctx.request("GET", "/api/status", None)?;
     let conversation = ctx.request("GET", "/api/conversation", None)?;
@@ -215,6 +216,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ("model", model.clone()),
         ("notes", notes.clone()),
         ("usage", usage.clone()),
+        ("workers", workers.clone()),
         ("version", Some(json!(version))),
         ("daemonVersion", daemon.get("version").cloned()),
         ("source", daemon.get("source").cloned()),
@@ -292,6 +294,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ];
         said.extend(states.iter().filter(|(holds, _)| *holds).map(|(_, word)| word.to_string()));
         lines.push(format!("conversation   {}", said.join(", ")));
+        lines.extend(working(workers.as_ref(), u64::try_from(now / 1000).unwrap_or(0), &there));
         Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet: "ok\n".to_string() }
     });
     Ok(EXIT_SUCCESS)
@@ -391,6 +394,29 @@ fn grouped(count: u64) -> String {
         out.push(digit);
     }
     out
+}
+
+/// The ghost's workers (`ghost help background`), from `workers` as `GET /api/ghost` gives it: a line for each,
+/// with what it is doing, its name, and how long it has run; "none" with none, and nothing from a ghost too old to say.
+pub fn working(workers: Option<&Value>, now: u64, there: &str) -> Vec<String> {
+    let Some(Value::Array(workers)) = workers else { return Vec::new() };
+    if workers.is_empty() {
+        return vec![format!("workers        none{there}")];
+    }
+    workers
+        .iter()
+        .map(|worker| {
+            let name = worker["name"].as_str().unwrap_or("—");
+            let task = worker["task"].as_str().unwrap_or(name);
+            let age = match worker["since"].as_u64().map(|since| now.saturating_sub(since) / 60) {
+                Some(0) => ", under a minute".to_string(),
+                Some(minutes) if minutes < 120 => format!(", {minutes} min"),
+                Some(minutes) => format!(", {} h", minutes / 60),
+                None => String::new(),
+            };
+            format!("worker         {task} ({name}{age}){there}")
+        })
+        .collect()
 }
 
 /// What the model was asked since ghostd started, in one line, from `usage` as `GET /api/ghost` gives it: the

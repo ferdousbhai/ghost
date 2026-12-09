@@ -268,13 +268,15 @@ ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
 file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
-`{ at, model, running, doing, question, unread, inbox }`: `at` in seconds,
+`{ at, model, running, doing, question, unread, inbox, workers }`: `at` in seconds,
 `model` as in `GET /api/ghost`, `doing` what a turn is on (the description of the command it
 runs, or `$` and its first line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
 so far, 200 characters at most, told about once a second; or a notice
 as it stands, `Loading the local model…` or pi's `Retrying, 2 of 3: 529
 overloaded`), `question` as in `GET /api/conversation`, `inbox` how many things
-wait in the [inbox](#inbox). A daemon given no runtime
+wait in the [inbox](#inbox), `workers` how many of the ghost's
+[workers](#background-work-and-hooks) run (asked of systemd each half
+minute and as each turn ends). A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the
 `ghost` command line (`say`, `stop`, and `status --json` for reach, asked
 only when the card opens), each word of the model's or a file's its own
@@ -518,13 +520,24 @@ stores an attached image; reading one is up to the model's commands.
 
 ### Background work and hooks
 
-Background work is shell work: a ghost detaches a command into its own
-low-priority transient unit (`systemd-run --user --scope -p CPUWeight=20
-setsid -f`), so it yields to the owner's apps, outlives a daemon restart, and
-stops by unit name; it logs to a file under `$XDG_RUNTIME_DIR`, outside the
-daemon's private `/tmp`, and ends it with `ghost say --follow-up`, which
-queues after a live turn or, when none is running, starts the next
-turn. Ghost keeps no job
+Background work is shell work, and a ghost hands any task longer than a
+minute to it and ends its turn, so the owner can go on. A **worker** is a
+command the ghost detaches into its own low-priority transient unit
+(`systemd-run --user --scope -p CPUWeight=20 setsid -f`), named
+`ghost-job-<name>-<epoch>` and described by its task, so it yields to the
+owner's apps, outlives a daemon restart, and stops by unit name; it logs to
+a file under `$XDG_RUNTIME_DIR`, outside the daemon's private `/tmp`, and
+ends with `ghost say --follow-up`, which queues after a live turn or, when
+none is running, starts the next turn. Work that needs judgment runs a
+coding agent the owner has, in its unattended auto mode: `claude -p
+--permission-mode auto`, `codex exec --approve-for-me` or `agy -p --mode
+auto`, on a brief that carries the ghost's rules for sending, spending and
+deleting. Workers see each other: each, and the ghost, lists the running
+units (`systemctl --user list-units 'ghost-job-*'`) and leaves their tasks
+alone, and a worker reaches another through its agent's own messaging to
+other sessions where it has one, otherwise through the ghost. The owner
+sees them in the widget, the bar's capsule ("Stopped · 2 running") and
+`ghost status`, all from systemd's list (`workers.rs`): Ghost keeps no job
 table, no jobs API, and cannot cancel what it did not start;
 the Ghost section points at the recipe,
 `ghost help background`.
@@ -589,7 +602,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 |---|---|
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what the model was asked since ghostd started, in tokens and dollars; `model` is `false`, or `{ where, name, chosen }`, `chosen` the cloud model the owner named or null), the machine's one ghost, whose it is and where, [what answers](#what-answers) its turns, and its [notes](#notes-and-reminders). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
+| `GET /api/ghost` | `{ owner, machine, model, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost }, workers: [{ name, task, since }] }` (`workers` the ghost's [workers](#background-work-and-hooks) running now, asked of systemd afresh, oldest first, `since` in seconds or null; `usage` is what the model was asked since ghostd started, in tokens and dollars; `model` is `false`, or `{ where, name, chosen }`, `chosen` the cloud model the owner named or null), the machine's one ghost, whose it is and where, [what answers](#what-answers) its turns, and its [notes](#notes-and-reminders). `model` is `{ where, name }`, `where` being `local` or `cloud` and `name` what the model is called (null when pi names none), or `false` when nothing can answer a turn. |
 | `PUT /api/ghost/model` | `{ model: "local" \| "cloud" \| "<provider>/<model>" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. No route makes, renames, or removes it ([Ghost home](#ghost-home)). |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |

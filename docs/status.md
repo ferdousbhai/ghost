@@ -25,6 +25,16 @@ Git history.
 
 ## Unproven
 
+- Workers on a real model (built 2026-12-09, not released): the ghost
+  hands work longer than a minute to a background worker and ends its
+  turn; a worker that needs judgment runs claude, codex or agy in its auto
+  mode, and workers see each other through systemd's list of
+  `ghost-job-*` units (`ghost help background`, "Background work and
+  hooks" in `CONTRACTS.md`). The owner chose this on 2026-12-09 over
+  forking the conversation per prompt, which would end the one
+  conversation. Unproven: whether the model hands work off when it should,
+  whether the agents' auto modes run a brief through unattended, and
+  whether two Claude workers message each other.
 - The daily review (`ghost help review`, `ghost-review.timer`; 0.17.0): the recipe and the units are tested as text and as a
   payload, and no review has run on a real model against the owner's
   messages, mail and reminders. Unknown: whether it finds what matters,
@@ -46,11 +56,6 @@ Git history.
 
 ## Not done
 
-- Coding agents in the background. What is built is a foreground one-shot
-  command inside the turn, of an agent the model finds through Omarchy's
-  commands (the prompt names none and says nothing of coding agents, since
-  2026-12-01): the turn waits for it, and what it prints shows as the
-  command running.
 - Speed. Inkling 2 Mini answered on the owner's M1 Max at about 8 tokens a
   second, a minute for a one-command answer, and made the machine unusable
   while it ran: the owner dropped Ghost's own `llama-server` on 2026-12-01.

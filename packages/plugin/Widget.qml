@@ -37,7 +37,7 @@ BarWidget {
 
   // What ghostd last said: { at, inbox, model: false | { where, name },
   // running, doing, question: null | { text, options: [{ label,
-  // description? }] }, unread }.
+  // description? }] }, unread, workers }.
   property var said: ({})
   property bool fresh: false
 
@@ -54,6 +54,8 @@ BarWidget {
   readonly property bool unread: fresh && said.unread === true
   // How many things arrived and wait for the owner's next message to the ghost.
   readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
+  // How many workers the ghost started run on in the background (`ghost status` lists them).
+  readonly property int workers: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.workers) || 0))) : 0
   readonly property var question: fresh && said.question && typeof said.question === "object" ? said.question : null
   readonly property string questionText: question ? clipped(question.text, questionLength) : ""
   // The answers offered: { label, description }.
@@ -286,8 +288,10 @@ BarWidget {
     dimmed: root.state_ === "away"
     // While it works, what it is doing: the command it runs, or the line it is thinking or writing.
     // At rest there is nothing to say but what a click does.
-    tooltipText: root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
-      : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing)
+    // Workers running in the background lead it, whatever the ghost itself is doing.
+    tooltipText: (root.workers > 0 ? strings.tn("workers", root.workers).arg(root.workers) + "\n" : "")
+      + (root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
+      : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing))
     onPressed: function(mouseButton) {
       if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
       else if (mouseButton === Qt.LeftButton) root.summon()

@@ -154,6 +154,15 @@ Column {
     }
   }
 
+  // The workers the ghost started, running on in the background: `ghost status` lists each.
+  Plain {
+    visible: card.widget.workers > 0
+    width: parent.width
+    text: card.words.tn("card.workers", card.widget.workers).arg(card.widget.workers)
+    opacity: card.faint
+    wrapMode: Text.WordWrap
+  }
+
   // What arrived and waits: the ghost is handed it with your next message. A click on the line shows who each is
   // from and its first line, and another hides them.
   Column {

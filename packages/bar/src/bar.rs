@@ -229,12 +229,19 @@ pub struct Bar {
     away: Cell<bool>,
     /// The exchange on screen ended in a failure.
     failed: Cell<bool>,
+    /// How many workers the ghost started run in the background, as `GET /api/ghost` last said.
+    workers: Cell<usize>,
     /// What the answer on screen is, as Markdown: what Ctrl+Shift+C copies.
     copyable: RefCell<String>,
 }
 
 /// How long a capsule that says the ghost stopped stays on the screen.
 const DONE_FOR: Duration = Duration::from_secs(4);
+
+/// How a turn ended, and the workers it leaves running in the background: "Stopped · 2 running".
+fn with_workers(words: String, workers: usize) -> String {
+    if workers == 0 { words } else { format!("{words} · {workers} running") }
+}
 
 /// Whether a turn that ended left the ghost stopped, rather than asking the owner or stuck.
 fn done(failed: bool, asking: bool) -> bool {
@@ -490,6 +497,7 @@ impl Bar {
             doing,
             away: Cell::new(false),
             failed: Cell::new(false),
+            workers: Cell::new(0),
             copyable: RefCell::new(String::new()),
         });
 
@@ -737,6 +745,7 @@ impl Bar {
         } else {
             "Stopped".to_string()
         };
+        let words = if working { words } else { with_workers(words, self.workers.get()) };
         self.doing.set_text(&words);
         for (class, on) in [("working", working), ("asking", !working)] {
             if on { self.capsule_ghost.add_css_class(class) } else { self.capsule_ghost.remove_css_class(class) }
@@ -975,6 +984,7 @@ impl Bar {
         // The model that answers, named at the prompt's end.
         let ghost = api::call("GET", "/api/ghost".to_string(), None).await.unwrap_or(Value::Null);
         let model = model_named(&ghost);
+        self.workers.set(ghost["workers"].as_array().map_or(0, Vec::len));
         self.model.set_text(&model);
         self.make_room();
         if self.live.borrow().is_some() {
@@ -1320,6 +1330,12 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turn_that_ended_says_the_workers_it_left_running() {
+        assert_eq!(with_workers("Stopped".into(), 0), "Stopped");
+        assert_eq!(with_workers("Stopped".into(), 2), "Stopped · 2 running");
+    }
 
     #[test]
     fn only_a_capsule_that_says_the_ghost_stopped_goes_away_by_itself() {

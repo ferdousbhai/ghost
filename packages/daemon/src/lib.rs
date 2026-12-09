@@ -41,6 +41,7 @@ mod text;
 pub mod token;
 mod trash;
 mod turn;
+mod workers;
 mod xdg;
 
 /// The release version, the one in this crate's manifest.
