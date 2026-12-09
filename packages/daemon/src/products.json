@@ -2,7 +2,7 @@
   "products": [
     {
       "id": "ghost",
-      "need": "Your own assistant on Omarchy, answered by a model on your machine or a cloud model you pick",
+      "need": "Like Claude Code, but for the rest of your computer: mail, chats, calendar and notes, one key away in the Omarchy bar",
       "name": "Ghost",
       "source": "https://github.com/ferdousbhai/ghost",
       "site": "/ghost",
