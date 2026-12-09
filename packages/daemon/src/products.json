@@ -2,7 +2,7 @@
   "products": [
     {
       "id": "ghost",
-      "need": "Your own assistant on Omarchy, answered by a model on your machine or a cloud model you choose",
+      "need": "Your own assistant on Omarchy, answered by a model on your machine or a cloud model you pick",
       "name": "Ghost",
       "source": "https://github.com/ferdousbhai/ghost",
       "site": "/ghost",
@@ -23,7 +23,7 @@
     },
     {
       "id": "icloud",
-      "need": "Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, on one iCloud sign in",
+      "need": "Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one iCloud sign-in",
       "name": "iCloud for Omarchy",
       "source": "https://github.com/ferdousbhai/icloud-for-omarchy",
       "cli": "icloud",
@@ -32,7 +32,7 @@
       "alone": "curl -fsSL https://ferdousbhai.com/{package}/install.sh | sudo bash",
       "site": "/icloud",
       "replaces": "Notes, Reminders, Photos, Find My and iCloud Drive",
-      "note": "it installs every app, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes): `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders` or `icloud-drive` in place of `icloud` in the address"
+      "note": "it installs every app, with one sign-in for all; [one app alone](https://ferdousbhai.com/icloud#notes): `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders` or `icloud-drive` in place of `icloud` in the address"
     },
     {
       "id": "omacloud",
