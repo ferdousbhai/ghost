@@ -236,9 +236,9 @@ const NOT_RECORDED: &str = "(nothing was recorded)";
 /// whole, in the shapes they were first sent in, so the server recognises
 /// them and reads only what is new. It grows as long as the model's context
 /// permits; a handoff note, once written, stands for everything before it.
-/// The first message says what topic documents there are, as the log recorded
-/// them when the conversation started or the note was written: never as they
-/// are now, which would change what the server has already read.
+/// After a handoff the first message is its note and which notes it wrote, as
+/// the log recorded them when the note was written: never as they are now,
+/// which would change what the server has already read.
 /// Reasoning is not handed on, nor a question's text as the owner was shown
 /// it: the `question` call before it already says it. The owner's answer to a
 /// question is that call's result.

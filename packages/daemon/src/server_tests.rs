@@ -373,8 +373,7 @@ fn names_the_machines_one_ghost() {
     let daemon = Daemon::start();
     let response = daemon.get("/api/ghost");
     assert_eq!(response.status, 200);
-    // With whether it has a model to answer on, where its topic documents are, the owner's to read, edit and
-    // delete, and how many there are.
+    // With whether it has a model to answer on, and where its notes are, the owner's to read, edit and delete.
     let notes = daemon.ghost_dir.parent().unwrap().join(".owner").join("Documents").join("Notes");
     let model = json!({ "where": "local", "name": null, "chosen": null });
     // And what the model was asked since ghostd started: nothing yet.

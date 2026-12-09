@@ -666,7 +666,7 @@ fn hooks_set_acknowledges_in_words_json_keeps_the_api_body_and_q_prints_nothing(
 
 const SERVE_COMMAND: &str = "tailscale serve --bg --https=443 http://127.0.0.1:7717";
 
-/// `GET /api/ghost`: the ghost's name, what answers it, and its topic documents.
+/// `GET /api/ghost`: the ghost's name, what answers it, and where its notes are.
 fn casper() -> Value {
     let model = json!({ "where": "local", "name": "Inkling 2 Mini" });
     json!({ "owner": "dous", "machine": "casper", "model": model, "notes": { "path": "/home/owner/Documents/Notes" } })

@@ -12,7 +12,7 @@ name = "ghost-bar"
 path = "src/main.rs"
 
 [dependencies]
-# The look and the shared widgets, pinned by commit (v0.6.1).
+# The look and the shared widgets, pinned by commit (omui 0.6.3).
 omui = { git = "https://github.com/ferdousbhai/omui", rev = "54aaf9cde3ef1d77dc2e959d1c3c09acdb77fd37" }
 # The GTK 4 stack omui is built on; cargo resolves both to one gtk4.
 gtk = { package = "gtk4", version = "0.11.4" }

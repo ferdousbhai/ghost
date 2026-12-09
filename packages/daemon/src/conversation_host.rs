@@ -634,7 +634,7 @@ impl ConversationHost {
     /// The conversation grows as long as the model's context permits. Once a
     /// turn ends past three quarters of it, the ghost hands off in the
     /// background, asked as the conversation's own next message: it brings
-    /// its topic documents up to date, then writes a note. The model answers
+    /// its notes up to date, then writes a handoff note. The model answers
     /// one request at a time, so a turn that arrives meanwhile waits for it
     /// (`wait_for_handoff`) and then runs from the note. A note replaces, for
     /// later turns, the entries it was written from. The log keeps all of it.
