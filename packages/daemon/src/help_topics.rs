@@ -179,7 +179,7 @@ mod tests {
         // One row as the table renders it: a skill named as its CLI, an install command and a note.
         let row = text.lines().find(|line| line.contains("[iCloud for Omarchy]")).expect("the iCloud row");
         assert!(row.starts_with(
-            "| Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, on one iCloud sign in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud`) | `curl -fsSL https://ferdousbhai.com/icloud/install.sh \\| sudo bash`; it installs every app, with one sign in for all; [one app alone](https://ferdousbhai.com/icloud#notes): `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders` or `icloud-drive` in place of `icloud` in the address |"
+            "| Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one iCloud sign-in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud`) | `curl -fsSL https://ferdousbhai.com/icloud/install.sh \\| sudo bash`; it installs every app, with one sign-in for all; [one app alone](https://ferdousbhai.com/icloud#notes): `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders` or `icloud-drive` in place of `icloud` in the address |"
         ));
         // Everything in iCloud is the one `icloud` command; the products it replaced are gone.
         assert!(text.contains("Everything in iCloud (mail, calendar,\ncontacts, notes, reminders, photos, Find My, Drive): `icloud`; `icloud schema`\nlists every command."));
