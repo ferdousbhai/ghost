@@ -69,7 +69,8 @@ The look is [omui](https://github.com/ferdousbhai/omui)'s, on Omarchy's
 current theme; [`style.css`](src/style.css) holds only Ghost's own rules, on
 omui's `@om_*` colours. [`dev/qa.sh`](dev/qa.sh) walks the main flows, with
 screenshots, in a bar built with the `qa` feature, against a scratch ghostd (the
-release build) and a stand-in model on a private broadway display, once as a
-ghost on another machine behind a stand-in for Tailscale Serve, and twice as
+release build) and a stand-in model, through omui's own `dev/qa.sh` (from the
+omui `Cargo.lock` pins) on a private broadway display, once as a
+ghost on another machine behind a stand-in for Tailscale Serve, and three times as
 a machine with no model, whose `tailscale` is a stand-in first on the bar's
 `PATH`; never try a change on the owner's session.
