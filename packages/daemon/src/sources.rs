@@ -90,9 +90,14 @@ pub fn file(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
-/// Before a pass: nothing has been shown yet.
+/// Before a pass: nothing has been shown yet. The file is made empty and owner-only here, so every app appends
+/// to a private file whichever writes first: what they write is the owner's mail and messages, and an app that
+/// creates the file itself may use the default mode, which another app then rightly refuses to append to.
 pub fn start(dir: &Path) {
-    let _ = std::fs::remove_file(file(dir));
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = file(dir);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
 }
 
 /// What the apps said their commands showed, in the order they said it.
@@ -352,6 +357,20 @@ pub fn chosen(all: Vec<Source>, answer: &str) -> (Vec<Source>, Vec<Source>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_pass_starts_with_an_empty_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ghost-sources-start-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(super::file(&dir), "{\"app\":\"old\"}\n").unwrap();
+        std::fs::set_permissions(super::file(&dir), std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::start(&dir);
+        let meta = std::fs::metadata(super::file(&dir)).unwrap();
+        assert_eq!(meta.len(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     fn listed(app: &str, id: &str, title: &str, from: &str) -> Source {

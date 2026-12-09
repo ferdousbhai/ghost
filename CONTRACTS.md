@@ -291,8 +291,9 @@ asked for nothing: what it searches and reads stays its own to decide, and
 no word of the prompt is spent ([`sources.rs`](packages/daemon/src/sources.rs)).
 
 A turn's commands run with `GHOST_SOURCES` naming a file in the
-conversation's directory, emptied before each pass. An app of the owner's
-whose command shows an item adds a line to it, where the variable is set
+conversation's directory, emptied before each pass and made there empty and
+owner-only (mode 0600), so an app appends to a private file and creates none.
+An app of the owner's whose command shows an item adds a line to it, where the variable is set
 and nowhere else, one JSON object an item:
 
 ```json
