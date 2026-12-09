@@ -6,14 +6,31 @@ cd "$(dirname "$0")/../.."
 command -v arch-chroot >/dev/null || { echo 'Install arch-install-scripts first.' >&2; exit 1; }
 (( $# )) || { echo 'Usage: packaging/arch/arch-run.sh <command> [arguments...]' >&2; exit 1; }
 architecture=$(uname -m)
+# Each root is used only once its detached signature verifies against the key that signs it, kept beside this script
+# and pinned here by fingerprint, never fetched beside the file it vouches for: Arch Linux's release key (Pierre
+# Schmitz, as archlinux.org/download lists it) and the Arch Linux ARM Build System key.
 case "$architecture" in
-  x86_64) url=https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst ;;
-  aarch64) url=https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz ;;
+  x86_64)
+    url=https://geo.mirror.pkgbuild.com/iso/latest/archlinux-bootstrap-x86_64.tar.zst
+    key=packaging/arch/archlinux-release.asc fingerprint=3E80CA1A8B89F69CBA57D98A76A5EF9054449A5C ;;
+  aarch64)
+    url=https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+    key=packaging/arch/archlinuxarm.asc fingerprint=68B3537F39A313B3E574D06777193F152BDBE6A6 ;;
   *) echo "Unsupported architecture: $architecture" >&2; exit 1 ;;
 esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 curl --fail --location --retry 3 "$url" -o "$work/root.tar"
+curl --fail --location --retry 3 "$url.sig" -o "$work/root.tar.sig"
+mkdir -m 700 "$work/gnupg"
+gpg --homedir "$work/gnupg" --batch --dearmor < "$key" > "$work/keyring.gpg"
+# gpgv trusts every key in the keyring it is given, which holds this one alone; its status names the key that signed.
+status=$(gpgv --homedir "$work/gnupg" --keyring "$work/keyring.gpg" --status-fd 1 "$work/root.tar.sig" "$work/root.tar" 2>/dev/null) \
+  || { echo "The $architecture root's signature does not verify against $fingerprint; not using it." >&2; exit 1; }
+[[ $(awk '$2 == "VALIDSIG" { print $NF }' <<< "$status") == "$fingerprint" ]] \
+  || { echo "The $architecture root is not signed by $fingerprint; not using it." >&2; exit 1; }
+gpgconf --homedir "$work/gnupg" --kill all 2>/dev/null || true
+rm -rf "$work/gnupg" "$work/keyring.gpg" "$work/root.tar.sig"
 mkdir "$work/root"
 tar --extract --file "$work/root.tar" --directory "$work/root" --numeric-owner
 rm "$work/root.tar"
