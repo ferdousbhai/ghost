@@ -18,7 +18,14 @@ systemctl --user enable --now ghostd.service
 plugin=/usr/share/ghost/omarchy-plugin
 if [[ -f $plugin/manifest.json ]]; then
   mkdir -p "$HOME/.config/omarchy/plugins"
-  ln -sfn "$plugin" "$HOME/.config/omarchy/plugins/ferdousbhai.ghost"
+  # -T, because plain `ln -sfn` onto an existing directory makes the link inside
+  # it and still succeeds; a real directory there is refused with the remedy.
+  plugin_link="$HOME/.config/omarchy/plugins/ferdousbhai.ghost"
+  if ! ln -sfnT "$plugin" "$plugin_link" 2>/dev/null; then
+    echo "$plugin_link is a real directory, probably from an older install." >&2
+    echo "Set it aside with  omarchy plugin remove ferdousbhai.ghost  (it keeps a backup), then run this again." >&2
+    exit 1
+  fi
   # The shell takes a moment to find a plugin just linked, and until then
   # refuses to place it: tried for ten seconds, and said when it did not take.
   placed=""

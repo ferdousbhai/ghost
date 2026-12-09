@@ -6,9 +6,12 @@
 set -euo pipefail
 
 systemctl --user disable --now ghost-review.timer ghostd.service 2>/dev/null || true
-# Its widget in the bar is a link into the package: it goes with it.
+# Its widget in the bar is a link into the package: it goes with it. Taken out
+# of the running shell first; with no shell to answer, unlinked by hand.
 plugin=$HOME/.config/omarchy/plugins/ferdousbhai.ghost
-[[ -L $plugin ]] && rm -f -- "$plugin"
+if [[ -L $plugin ]]; then
+  omarchy-plugin-remove ferdousbhai.ghost --yes >/dev/null 2>&1 || rm -f -- "$plugin"
+fi
 omarchy-pkg-drop ghost
 
 echo ""
