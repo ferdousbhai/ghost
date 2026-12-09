@@ -3,7 +3,7 @@
 # dev/qa.sh runs it.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
-{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"type","text":"Which pier?"}
 {"do":"key","keys":"Return"}
 # The question, and each answer as a button; the prompt is back for an answer of the owner's own.

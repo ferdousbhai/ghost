@@ -1,7 +1,7 @@
 # As question.jsonl, by the mouse: a click on one of the ghost's answers gives it.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
-{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"type","text":"Which pier?"}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"button","name":"Neither","visible":true,"timeout_ms":30000}

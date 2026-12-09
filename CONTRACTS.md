@@ -804,7 +804,7 @@ icons. Removing it preserves owner data.
   with the CLI's own client (`ghostd::client`), afresh for each request; a
   port, config or token file it cannot use is an error line in the bar. Of
   [a ghost on another machine](#a-ghost-on-another-machine) its empty prompt
-  names the machine ("Ask your ghost on beelink"), and on a machine with no
+  names the machine ("Chat with your ghost on beelink"), and on a machine with no
 model and no ghost set it offers the ghosts on the owner's other machines. One
   instance: `ghost-bar` again shows the first with its prompt and gives it
   the keyboard, which is how a key binding summons it, and a launch of

@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 use crate::{api, dictation, md};
 
 const WIDTH: i32 = 760;
-/// What the empty prompt says: to ask, and, under the ghost's open question, that an answer can be typed instead of
+/// What the empty prompt says: to chat, and, under the ghost's open question, that an answer can be typed instead of
 /// chosen (the last row of Claude Code's own question).
-const ASK: &str = "Ask your ghost";
+const ASK: &str = "Chat with your ghost";
 const ANSWER: &str = "Type something";
 /// What a machine with no model of its own is told: while its owner's other machines are asked for a ghost, over
 /// the ones found, and, with none, what is missing and how to get one.
@@ -1329,7 +1329,7 @@ mod tests {
 
     #[test]
     fn the_prompt_names_the_machine_only_when_the_ghost_is_on_another() {
-        assert_eq!((asking(None), asking(Some("beelink"))), ("Ask your ghost".to_string(), "Ask your ghost on beelink".to_string()));
+        assert_eq!((asking(None), asking(Some("beelink"))), ("Chat with your ghost".to_string(), "Chat with your ghost on beelink".to_string()));
     }
 
     #[test]

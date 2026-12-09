@@ -2,7 +2,7 @@
 # Enter gives, though the arrows had been on the ghost's first.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
-{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"type","text":"Which pier?"}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"button","name":"The north pier","visible":true,"timeout_ms":30000}

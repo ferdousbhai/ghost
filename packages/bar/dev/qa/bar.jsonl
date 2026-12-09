@@ -3,7 +3,7 @@
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
 # The prompt has the keyboard from the start, and nothing is said yet.
-{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"shot","path":"qa-bar-empty.png"}
 # The empty prompt ends in the keys and the model that answers; what is typed has the field, and they step aside.
 {"do":"wait","role":"label","name":"Esc close","visible":true}
@@ -14,7 +14,7 @@
 {"do":"key","keys":"Return"}
 # The prompt goes once the question is sent; what was asked stays above the answer.
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
-{"do":"wait","role":"text-box","name":"Ask your ghost","visible":false}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":false}
 # All of the answer, as Markdown: its paragraph and each list item.
 {"do":"wait","role":"label","name":"The boat leaves at nine, from the north pier (Documents/Notes/Ferry trip.md).","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}

@@ -2,7 +2,7 @@
 # that machine's Tailscale Serve address): the prompt names the machine, and a turn is asked and answered there.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
-{"do":"wait","role":"text-box","name":"Ask your ghost on 127.0.0.1","focused":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost on 127.0.0.1","focused":true}
 {"do":"shot","path":"qa-bar-elsewhere.png"}
 {"do":"type","text":"Is the pier far?"}
 {"do":"key","keys":"Return"}

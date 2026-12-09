@@ -253,7 +253,7 @@ never offered another's ghost, so there it is this command. Either way the
 ghost is asked first, and saved only once it has answered as yours.
 
 The laptop's bar and `ghost` command are then that ghost's: the bar's prompt
-says "Ask your ghost on beelink", and `ghost status` begins with its address.
+says "Chat with your ghost on beelink", and `ghost status` begins with its address.
 The ghost still works on its own machine: the commands it runs, and the files
 it reads and writes, are the home machine's, not the laptop's.
 `ghost use local` goes back to the laptop's own ghost. No token is copied:

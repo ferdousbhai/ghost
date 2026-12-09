@@ -7,12 +7,12 @@
 # One line, and under it a row for each machine whose ghost answers; the arrows start on the first.
 {"do":"wait","role":"label","name":"No model on this machine. Use the ghost on:","visible":true,"timeout_ms":15000}
 {"do":"wait","role":"button","name":"localhost","visible":true}
-{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"shot","path":"qa-bar-offer.png"}
 # Enter with nothing typed takes the row the arrows are on: the ghost there is asked and saved, the rows and the line
 # go, and the prompt names the machine at once.
 {"do":"key","keys":"Return"}
-{"do":"wait","role":"text-box","name":"Ask your ghost on localhost","focused":true,"timeout_ms":15000}
+{"do":"wait","role":"text-box","name":"Chat with your ghost on localhost","focused":true,"timeout_ms":15000}
 {"do":"wait","role":"button","name":"localhost","visible":false}
 {"do":"wait","role":"label","name":"No model on this machine. Use the ghost on:","visible":false}
 {"do":"shot","path":"qa-bar-offer-taken.png"}

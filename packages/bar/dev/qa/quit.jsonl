@@ -2,7 +2,7 @@
 # would fail the wait after it. dev/qa.sh runs it.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
-{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"key","keys":"<Control>q"}
 {"do":"wait","role":"window","name":"Ghost","visible":false}
 {"do":"quit"}

@@ -3,11 +3,11 @@
 # again no keyboard, and they go on to press keys. dev/qa.sh runs it.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
-{"do":"wait","role":"text-box","name":"Ask your ghost","focused":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"type","text":"When does the boat leave?"}
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"button","name":"Dismiss","visible":true,"timeout_ms":15000}
-{"do":"wait","role":"text-box","name":"Ask your ghost","visible":false}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":false}
 {"do":"shot","path":"qa-bar-capsule.png"}
 {"do":"action","name":"app.summon"}
 {"do":"wait","role":"window","name":"Ghost","visible":true}
@@ -15,7 +15,7 @@
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}
 {"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
-{"do":"wait","role":"text-box","name":"Ask your ghost","visible":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":true}
 # At the prompt's end, the keys that do something now: the arrows go back through the conversation's turns.
 {"do":"wait","role":"label","name":"↑ earlier · Ctrl+Shift+C copy · Esc close","visible":true}
 {"do":"shot","path":"qa-bar-fade.png"}
