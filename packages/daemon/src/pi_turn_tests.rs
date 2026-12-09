@@ -365,18 +365,12 @@ fn counts_a_request_the_model_refused_for_its_length() {
     assert_eq!(failure("529 overloaded"), "529 overloaded");
 }
 
-// A network that is down is said in plain words and what to do, not in a DNS error and a stack, and a cloud model
-// is not then offered another model or a sign in.
+// A failure the provider did not explain (here it was never reached) is said in pi's words, without the stack.
 #[test]
-fn a_network_that_is_down_is_said_plainly() {
+fn a_failure_the_provider_did_not_explain_is_said_in_pis_words_without_its_stack() {
     let refresh = "OAuth refresh failed for anthropic: Anthropic token refresh request failed. url=https://platform.claude.com/v1/oauth/token; details=TypeError: getaddrinfo EAI_AGAIN platform.claude.com; code=EAI_AGAIN; errno=-3001; stack=TypeError: getaddrinfo EAI_AGAIN platform.claude.com at postJson (/$bunfs/root/pi:299262:31)";
-    assert_eq!(failure(refresh), OFFLINE);
-    assert_eq!(with_way_out(failure(refresh), true), OFFLINE);
-    assert_eq!(with_way_out(failure("Connection error."), true), OFFLINE);
-    // On this machine's own model the same words mean its engine, not the network.
-    assert_eq!(with_way_out(failure("Connection error."), false), "Connection error.");
-    // Any other failure keeps its words, without the stack.
-    assert_eq!(failure("Boom; code=X; stack=Error: Boom at f (x.js:1:1)"), "Boom; code=X");
+    assert_eq!(failure(refresh), refresh.split("; stack=").next().unwrap());
+    assert_eq!(failure("Connection error."), "Connection error.");
 }
 
 #[test]

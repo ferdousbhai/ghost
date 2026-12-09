@@ -137,23 +137,14 @@ pub(crate) fn session(history: &[Value], cwd: &Path) -> String {
     lines.iter().map(|line| format!("{line}\n")).collect()
 }
 
-/// What a turn that could not reach its model says: the network's own words (a failed DNS lookup and a stack) tell
-/// the owner nothing they can act on.
-pub(crate) const OFFLINE: &str = "The ghost can't reach its model: this computer seems to be offline. Message it again once you're back online.";
-
-/// The signs, in what Node says, that the network is down rather than the model or the sign in.
-const NO_NETWORK: [&str; 4] = ["EAI_AGAIN", "ENOTFOUND", "ENETUNREACH", "EHOSTUNREACH"];
-
 /// What pi said went wrong, as a turn reports it: a request that was more
 /// than the model's context starts as `turn::NO_FIT` does, so the next
-/// turn starts with a handoff; a network that is down is `OFFLINE`; and a
-/// stack trace is cut off.
+/// turn starts with a handoff. Otherwise the provider's own explanation is
+/// said where it gave one, and pi's words where it did not, without a stack.
 fn failure(message: &str) -> String {
     let lower = message.to_lowercase();
     let message = message.split("; stack=").next().unwrap_or(message).trim();
-    if NO_NETWORK.iter().any(|sign| message.contains(sign)) {
-        OFFLINE.to_string()
-    } else if lower.contains("context") && ["exceed", "too long", "too large", "n_ctx", "overflow"].iter().any(|sign| lower.contains(sign)) {
+    if lower.contains("context") && ["exceed", "too long", "too large", "n_ctx", "overflow"].iter().any(|sign| lower.contains(sign)) {
         format!("{} ({message}).", crate::turn::NO_FIT)
     } else {
         // A provider's refusal comes as its status and a JSON body: what it says is in the body's `message`.
@@ -169,16 +160,8 @@ fn failure(message: &str) -> String {
 /// A conversation that is too long is not helped by either, and a model on this machine is Omarchy's to set up.
 pub(crate) const WAY_OUT: &str = "To use another model, run `ghost model <provider>/<model>` (`ghost model list` shows them). To sign in to a provider, run `ghost model login <provider>`.";
 
-/// pi's word for a cloud model it could not connect to is the network's too: a model on this machine that does not
-/// answer is Omarchy's engine stopped, and says so in its own words.
 fn with_way_out(failed: String, cloud: bool) -> String {
-    if cloud && failed == "Connection error." {
-        OFFLINE.to_string()
-    } else if cloud && !failed.starts_with(crate::turn::NO_FIT) && failed != OFFLINE {
-        format!("{failed}\n\n{WAY_OUT}")
-    } else {
-        failed
-    }
+    if cloud && !failed.starts_with(crate::turn::NO_FIT) { format!("{failed}\n\n{WAY_OUT}") } else { failed }
 }
 
 /// pi's word that it is asking again (`auto_retry_start`), as a turn says it: "Retrying, 2 of 3: 529 overloaded".
