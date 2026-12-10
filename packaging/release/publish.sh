@@ -48,10 +48,16 @@ fi
 # docs/getting-started.md must pin a release whose install.sh matches this tree's.
 (( dry_run )) || gh auth status >/dev/null
 pinned=$(sed -n 's|^curl -fsSLO https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$source_root/docs/getting-started.md" | sort -u)
+installer_sha=$(sha256sum "$source_root/packaging/release/install.sh" | cut -d' ' -f1)
 if [[ $pinned != "$version" ]]; then
-  [[ $pinned =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && git -C "$source_root" show "v$pinned:packaging/release/install.sh" 2>/dev/null | cmp -s - "$source_root/packaging/release/install.sh" \
-    || { echo "docs/getting-started.md installs from v${pinned:-?}, whose install.sh is not this release's. Point it at v$version (and its SHA-256) first." >&2; exit 1; }
+  if [[ ! $pinned =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || ! git -C "$source_root" show "v$pinned:packaging/release/install.sh" 2>/dev/null | cmp -s - "$source_root/packaging/release/install.sh"; then
+    echo "docs/getting-started.md installs from v${pinned:-?}, whose install.sh is not this release's. Point it at v$version (and its SHA-256) first." >&2
+    exit 1
+  fi
 fi
+grep -qF "echo \"$installer_sha  install.sh\" | sha256sum -c && bash install.sh" "$source_root/docs/getting-started.md" \
+  || { echo "docs/getting-started.md does not check install.sh against this release's SHA-256 ($installer_sha)." >&2; exit 1; }
 current="$(bash "$script_root/verify-release-version.sh" "$source_root")"
 if [[ "$current" != "$version" ]]; then
   # Refused before any manifest is touched, so a typo leaves a clean tree.

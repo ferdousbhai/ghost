@@ -45,10 +45,13 @@ release carrying:
   repository, so `omarchy update` carries on from there.
   [`test-install-script.sh`](test-install-script.sh) checks its choices.
   The docs install it by a release's version with the SHA-256 it must have,
-  never piped from a download; the same test holds that pin to this tree's
-  file, and `publish.sh` refuses a release whose docs name another release's
-  installer. So when `install.sh` changes, point `docs/getting-started.md` at
-  the version that will carry it, with its new SHA-256, before releasing.
+  never piped from a download; the same test checks each pinned SHA-256 against
+  that tag's `install.sh` (or this tree's when the tag is not cut yet), so
+  edits to `install.sh` on `master` do not break the live install command ahead
+  of a release, and `publish.sh` refuses a release whose docs do not pin its
+  `install.sh` and SHA-256. So when `install.sh` changes, point
+  `docs/getting-started.md` at the version that will carry it, with its new
+  SHA-256, right before releasing.
 
 Users install the `ghost` package from Omarchy's repository.
 [`omarchy-install-ai-ghost`](../omarchy/bin/omarchy-install-ai-ghost) is the

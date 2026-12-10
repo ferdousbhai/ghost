@@ -34,7 +34,10 @@ version="${tag#v}"
 assets="https://github.com/$repository/releases/download/$tag"
 
 installed="$(pacman -Q ghost 2>/dev/null | awk '{print $2}' || true)"
-available="$(pacman -Si ghost 2>/dev/null | awk '/^Version/{print $3; exit}' || true)"
+available="$(LC_ALL=C pacman -Si ghost 2>/dev/null | awk '/^Version/{print $3; exit}' || true)"
+
+work="$(mktemp -d)"
+trap 'rm -rf -- "$work"' EXIT
 
 if [[ -n $installed ]] && (( $(vercmp "${installed%-*}" "$version") >= 0 )); then
   echo "Ghost $installed is already the latest release."
@@ -43,8 +46,6 @@ elif [[ -n $available ]] && (( $(vercmp "${available%-*}" "$version") >= 0 )); t
   sudo pacman -S --needed --noconfirm ghost
 else
   echo "Omarchy's package repository has ${available:-no} Ghost; building $version from its release..."
-  work="$(mktemp -d)"
-  trap 'rm -rf -- "$work"' EXIT
   curl -fsSL -o "$work/recipe.tar.gz" "$assets/ghost-recipe.tar.gz"
   tar -xzf "$work/recipe.tar.gz" -C "$work"
   # The recipe checks the release archive against its published SHA-256.
@@ -68,7 +69,6 @@ else
   fi
 fi
 
-menu="$(mktemp)"
+menu="$work/omarchy-install-ai-ghost"
 curl -fsSL -o "$menu" "$assets/omarchy-install-ai-ghost"
 bash "$menu"
-rm -f -- "$menu"

@@ -17,4 +17,6 @@ extracted="$work/ghost-$version"
 
 mkdir "$work/tmp"
 TMPDIR="$work/tmp" bash "$extracted/packaging/check.sh"
+# Also check docs' pinned installer SHA-256 against the tagged release in Git.
+TMPDIR="$work/tmp" bash "$script_dir/test-install-script.sh"
 printf 'Release source check passed\n'

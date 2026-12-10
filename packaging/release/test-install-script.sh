@@ -26,7 +26,14 @@ done
 case "$url" in
   */releases/latest) body='{"tag_name":"v0.10.0"}' ;;
   */download/v0.10.0/ghost-recipe.tar.gz) cp "$TEST_STATE/ghost-recipe.tar.gz" "$out"; exit 0 ;;
-  */download/v0.10.0/omarchy-install-ai-ghost) printf 'echo menu >> "%s/actions"\n' "$TEST_STATE" > "$out"; exit 0 ;;
+  */download/v0.10.0/omarchy-install-ai-ghost)
+    case "${TEST_MENU_MODE:-ok}" in
+      ok) printf 'echo menu >> "%s/actions"\n' "$TEST_STATE" > "$out" ;;
+      curl-fail) exit 22 ;;
+      run-fail) printf 'exit 1\n' > "$out" ;;
+      term) printf 'kill -TERM "$PPID"\nexit 0\n' > "$out" ;;
+    esac
+    exit 0 ;;
   *) exit 22 ;;
 esac
 if [[ -n $out ]]; then printf '%s' "$body" > "$out"; else printf '%s' "$body"; fi
@@ -43,7 +50,13 @@ case "$1" in
       [[ $pkg == ghost && -n $TEST_INSTALLED ]] && { echo "ghost $TEST_INSTALLED"; exit 0; }
     done
     exit 1 ;;
-  -Si) [[ -n $TEST_REPO ]] || exit 1; printf 'Name            : ghost\nVersion         : %s\n' "$TEST_REPO" ;;
+  -Si)
+    [[ -n $TEST_REPO ]] || exit 1
+    if [[ ${LC_ALL:-} == C ]]; then
+      printf 'Name            : ghost\nVersion         : %s\n' "$TEST_REPO"
+    else
+      printf 'Nombre          : ghost\nVersión         : %s\n' "$TEST_REPO"
+    fi ;;
   -S) echo "pacman $*" >> "$TEST_STATE/actions" ;;
 esac
 STUB
@@ -64,13 +77,24 @@ done
 
 run() {
   : > "$work/actions"
+  rm -rf "$work/tmp"
+  mkdir -p "$work/tmp"
   result=0
   # The third argument is the machine's cargo: none, pacman's, or its own.
   rm -f "$work/bin/cargo"
   [[ -z ${3:-} ]] || ln -s "$(type -P true)" "$work/bin/cargo"
-  PATH="$work/bin" HOME="$work/home" TEST_STATE="$work" TEST_INSTALLED="$1" TEST_REPO="$2" \
-    TEST_PACMAN_CARGO="$([[ ${3:-} != pacman ]] || echo 1)" \
-    bash "$installer" > "$work/output" 2>&1 || result=$?
+  {
+    LC_ALL="" TMPDIR="$work/tmp" PATH="$work/bin" HOME="$work/home" \
+      TEST_STATE="$work" TEST_INSTALLED="$1" TEST_REPO="$2" \
+      TEST_PACMAN_CARGO="$([[ ${3:-} != pacman ]] || echo 1)" \
+      TEST_MENU_MODE="${4:-ok}" \
+      bash "$installer" > "$work/output" 2>&1
+  } 2>/dev/null || result=$?
+  # Nothing temporary may be left behind, whether the run succeeded, failed, or was interrupted.
+  [[ -z "$(find "$work/tmp" -mindepth 1 -print -quit)" ]] || {
+    echo "install.sh left temporary files behind: $(find "$work/tmp" -mindepth 1)" >&2
+    exit 1
+  }
 }
 
 # Omarchy's repository has the latest: install from it, build nothing.
@@ -109,18 +133,59 @@ run "0.10.0-1" "0.8.1-1"
 ! grep -qE '^(pacman|makepkg)' "$work/actions" || exit 1
 grep -Fxq menu "$work/actions"
 
+# Errors and interrupts while fetching or running the menu script leave no
+# temporary files behind (whether or not a recipe build also ran).
+run "" "0.10.0-1" "" curl-fail
+[[ $result != 0 ]]
+
+run "" "0.10.0-1" "" run-fail
+[[ $result != 0 ]]
+
+run "0.8.1-1" "0.8.1-1" "" run-fail
+[[ $result != 0 ]]
+
+run "" "0.10.0-1" "" term
+[[ $result == 143 ]]
+
 # The install command in the docs runs the installer only after checking it: a
 # release's install.sh by its version, with the SHA-256 it must have. No page
-# pipes a download into a shell. The pinned file is this tree's install.sh
-# (publish.sh refuses a pin that is not what its version published), so a
-# change to install.sh needs the pin moved to the release that will carry it.
+# pipes a download into a shell. Each pinned version's SHA-256 must match that
+# released tag's install.sh (or this tree's when the tag has not been cut yet),
+# so edits to install.sh on master do not break the live install command ahead
+# of a release. publish.sh refuses a release whose docs do not pin its install.sh.
+pkg_version="$(bash packaging/release/verify-release-version.sh .)"
+has_git=0
+shallow=0
+if command -v git >/dev/null 2>&1 && [[ "$(git rev-parse --show-toplevel 2>/dev/null || true)" == "$PWD" ]]; then
+  has_git=1
+  [[ "$(git rev-parse --is-shallow-repository)" != true ]] || shallow=1
+fi
 pinned=0
 for page in README.md CONTRACTS.md docs/*.md packaging/release/README.md packages/*/README.md; do
   ! grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|`|$)' "$page" \
     || { echo "$page pipes into a shell: download install.sh, check its SHA-256, then run it" >&2; exit 1; }
   while read -r version; do
-    grep -qF "echo \"$(sha256sum "$installer" | cut -d' ' -f1)  install.sh\" | sha256sum -c && bash install.sh" "$page" \
-      || { echo "$page downloads v$version's install.sh without checking it against this tree's SHA-256" >&2; exit 1; }
+    expected_sha=""
+    expected_src=""
+    if (( has_git )) && git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+      expected_sha="$(git show "v$version:$installer" | sha256sum | cut -d' ' -f1)"
+      expected_src="v$version's"
+    elif (( has_git && ! shallow )); then
+      (( $(vercmp "$version" "$pkg_version") >= 0 )) \
+        || { echo "$page downloads unknown release v$version's install.sh" >&2; exit 1; }
+      expected_sha="$(sha256sum "$installer" | cut -d' ' -f1)"
+      expected_src="this tree's"
+    elif (( $(vercmp "$version" "$pkg_version") > 0 )); then
+      expected_sha="$(sha256sum "$installer" | cut -d' ' -f1)"
+      expected_src="this tree's"
+    fi
+    if [[ -n $expected_sha ]]; then
+      grep -qF "echo \"$expected_sha  install.sh\" | sha256sum -c && bash install.sh" "$page" \
+        || { echo "$page downloads v$version's install.sh without checking it against $expected_src SHA-256" >&2; exit 1; }
+    else
+      grep -Eq '^echo "[0-9a-f]{64}  install\.sh" \| sha256sum -c && bash install\.sh$' "$page" \
+        || { echo "$page downloads v$version's install.sh without checking its SHA-256" >&2; exit 1; }
+    fi
     pinned=$((pinned + 1))
   done < <(sed -n 's|^curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$page")
 done
