@@ -5,6 +5,7 @@ use crate::error::{GhostError, Result};
 use crate::private_file::write_text_atomic;
 use crate::text;
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const INSTRUCTIONS_FILENAME: &str = "instructions.md";
@@ -53,9 +54,9 @@ impl Home {
     pub(crate) fn open(dir: PathBuf) -> Result<Self> {
         let home = Self { dir };
         if !std::fs::metadata(home.instructions_file()).is_ok_and(|info| info.is_file()) {
-            std::fs::create_dir_all(&home.dir)?;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&home.dir)?;
             // Fail rather than clobber an instructions.md that appeared since the check.
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(home.instructions_file())?;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(home.instructions_file())?;
             file.write_all(SEEDED_INSTRUCTIONS.as_bytes())?;
         }
         Ok(home)
@@ -144,9 +145,11 @@ mod tests {
 
     #[test]
     fn is_made_with_the_seeded_instructions_where_there_is_none() {
+        use std::os::unix::fs::PermissionsExt;
         let fixture = Fixture::new();
         let home = Home::open(fixture.root.join("fresh")).unwrap();
         assert_eq!(home.read_instructions(true).unwrap().as_deref(), Some(SEEDED_INSTRUCTIONS));
+        assert_eq!(std::fs::metadata(home.instructions_file()).unwrap().permissions().mode() & 0o777, 0o600);
         // Opening it again leaves what is there.
         std::fs::write(home.instructions_file(), "# Mine\n").unwrap();
         assert_eq!(Home::open(home.dir.clone()).unwrap().read_instructions(true).unwrap().as_deref(), Some("# Mine\n"));

@@ -9,13 +9,13 @@ use crate::abort::Abort;
 use crate::omarchy_engine::Engine;
 use crate::process::{ProcessOptions, run_process};
 use crate::sidecars::QuestionOption;
-use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, PassTools, characters, local_tools, tail_chars};
+use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, PassTools, characters, local_tools};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const EXTENSION: &str = include_str!("pi_extension.ts");
 /// The latest output a running command shows: more than any card displays.
@@ -205,8 +205,8 @@ struct Reading<'a> {
     /// The error the last assistant message ended in.
     error: Option<String>,
     asked: bool,
-    /// A `question` call the model is still writing: its arguments so far, and how much of the question has been shown.
-    writing: Option<(String, String)>,
+    /// A `question` call the model is still writing: its arguments so far.
+    writing: Option<String>,
     /// The question's block in the reply, and what of it was shown while it was written.
     shown: Option<(String, String)>,
 }
@@ -285,11 +285,29 @@ fn written_so_far(arguments: &str, name: &str) -> String {
 impl Reading<'_> {
     fn chunk(&mut self, chunk: &str, on_event: &mut dyn FnMut(PassEvent)) {
         self.partial.push_str(chunk);
-        while let Some(end) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=end).collect();
-            if let Ok(event) = serde_json::from_str::<Value>(line.trim_end()) {
+        let buf = std::mem::take(&mut self.partial);
+        let mut pos = 0;
+        while let Some(rel) = buf[pos..].find('\n') {
+            let line = buf[pos..pos + rel].trim_end();
+            if !line.is_empty()
+                && let Ok(event) = serde_json::from_str::<Value>(line)
+            {
                 self.event(&event, on_event);
             }
+            pos += rel + 1;
+        }
+        if pos < buf.len() {
+            self.partial.push_str(&buf[pos..]);
+        }
+    }
+
+    fn finish(&mut self, on_event: &mut dyn FnMut(PassEvent)) {
+        let tail = std::mem::take(&mut self.partial);
+        let line = tail.trim();
+        if !line.is_empty()
+            && let Ok(event) = serde_json::from_str::<Value>(line)
+        {
+            self.event(&event, on_event);
         }
     }
 
@@ -308,14 +326,14 @@ impl Reading<'_> {
                 let update = &event["assistantMessageEvent"];
                 // A question's preview is shown as it is written, like anything else the ghost says, and the question under it.
                 if update["type"] == "toolcall_start" {
-                    self.writing = (update["toolName"] == "question").then(String::new).map(|written| (written, String::new()));
+                    self.writing = (update["toolName"] == "question").then(String::new);
                     if self.writing.is_some() {
                         self.shown = Some((format!("q{}-{}", self.round, update["contentIndex"]), String::new()));
                     }
                 }
                 let Some(delta) = update["delta"].as_str().filter(|delta| !delta.is_empty()) else { return };
                 if update["type"] == "toolcall_delta" {
-                    if let (Some((written, _)), Some((block, shown))) = (&mut self.writing, &mut self.shown) {
+                    if let (Some(written), Some((block, shown))) = (&mut self.writing, &mut self.shown) {
                         written.push_str(delta);
                         let asked = asked_so_far(written);
                         if let Some(more) = asked.strip_prefix(shown.as_str()).filter(|more| !more.is_empty()) {
@@ -364,7 +382,7 @@ impl Reading<'_> {
             "tool_execution_update" => {
                 let output = said(&event["partialResult"]["content"]);
                 if !output.is_empty() {
-                    on_event(PassEvent::ToolUpdate { id: id(), output: tail_chars(&output, LATEST_CHARS).to_string() });
+                    on_event(PassEvent::ToolUpdate { id: id(), output: crate::text::suffix(&output, LATEST_CHARS).to_string() });
                 }
             }
             "tool_execution_end" => {
@@ -403,8 +421,14 @@ impl Reading<'_> {
 }
 
 impl PiAnswerer {
+    /// Serialized tool declarations, computed once and shared across passes.
+    fn tools_json() -> &'static str {
+        static TOOLS: OnceLock<String> = OnceLock::new();
+        TOOLS.get_or_init(|| local_tools().to_string())
+    }
+
     /// A pass's files, in a directory only the owner reads: the extension, the prompt, the tools as declared, and the conversation so far.
-    fn files(&self, persona: &str, tools: &Value, history: &[Value], cwd: &Path) -> Result<Files, String> {
+    fn files(&self, persona: &str, history: &[Value], cwd: &Path) -> Result<Files, String> {
         let files = Files(self.scratch.join(crate::random::uuid()));
         let write = |name: &str, text: &str| std::fs::write(files.0.join(name), text);
         std::fs::DirBuilder::new()
@@ -413,7 +437,7 @@ impl PiAnswerer {
             .create(&files.0)
             .and_then(|()| write("ghost.ts", EXTENSION))
             .and_then(|()| write("prompt", persona))
-            .and_then(|()| write("tools.json", &tools.to_string()))
+            .and_then(|()| write("tools.json", Self::tools_json()))
             .and_then(|()| write("session.jsonl", &session(history, cwd)))
             .and_then(|()| std::fs::create_dir(files.0.join("agent")))
             .and_then(|()| write("agent/settings.json", LOCAL_SETTINGS))
@@ -512,24 +536,34 @@ impl PiAnswerer {
     /// The cloud model pi is set to, asked of pi once (it starts, says, and ends, with no request made) and
     /// kept until a pass says otherwise or the owner's choice changes.
     fn cloud_model(&self) -> Option<(String, u64)> {
-        let mut seen = self.seen.lock().unwrap();
-        if seen.model.is_none() {
-            let files = self.files("", &local_tools(), &[], &self.scratch).ok()?;
-            let mut env = self.env.clone();
-            env.insert("GHOST_PI_PROBE".to_string(), "1".to_string());
-            let asked = self.run(&files, false, "", &files.0, &env, None, &Abort::new(), |_| {});
-            // A pi that could not start is asked again next time.
-            if asked.is_ok() || Self::said(&files).is_some() {
-                seen.model = Some(Self::said(&files));
+        let generation = {
+            let seen = self.seen.lock().unwrap();
+            if let Some(model) = &seen.model {
+                return model.clone();
+            }
+            seen.generation
+        };
+        let files = self.files("", &[], &self.scratch).ok()?;
+        let mut env = self.env.clone();
+        env.insert("GHOST_PI_PROBE".to_string(), "1".to_string());
+        let asked = self.run(&files, false, "", &files.0, &env, None, &Abort::new(), |_| {});
+        let probed = Self::said(&files);
+        // A pi that could not start is asked again next time; ignore results superseded by `choose_cloud`.
+        if asked.is_ok() || probed.is_some() {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.generation == generation {
+                seen.model = Some(probed.clone());
+            } else {
+                return seen.model.clone().flatten();
             }
         }
-        seen.model.clone().flatten()
+        probed
     }
 }
 
 impl Answerer for PiAnswerer {
     fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
-        let files = self.files(input.persona.trim_end(), &local_tools(), &input.history, &input.cwd)?;
+        let files = self.files(input.persona.trim_end(), &input.history, &input.cwd)?;
         let (stop, _linked) = input.abort.child();
         let mut reading = Reading {
             input,
@@ -561,6 +595,7 @@ impl Answerer for PiAnswerer {
             was_cloud = served.is_none();
             let generation = self.seen.lock().unwrap().generation;
             let ran = self.run(&files, true, prompt, &input.cwd, &env, served, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()));
+            reading.finish(&mut **events.borrow_mut());
             // The owner may have set pi to another model since it was last asked;
             // keep what this pass saw only if the choice did not change while it ran.
             if served.is_none()
@@ -581,7 +616,7 @@ impl Answerer for PiAnswerer {
     }
 
     fn complete(&self, prompt: &str, abort: &Abort) -> Result<String, String> {
-        let files = self.files("", &local_tools(), &[], &self.scratch)?;
+        let files = self.files("", &[], &self.scratch)?;
         let mut answer = String::new();
         self.with_model(None, abort, |served| self.run(&files, false, prompt, &files.0, &self.env, served, abort, |chunk| answer.push_str(chunk)))?;
         Ok(answer.trim().to_string())

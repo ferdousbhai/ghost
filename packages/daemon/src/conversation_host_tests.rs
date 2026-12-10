@@ -2019,3 +2019,61 @@ fn what_a_turns_commands_showed_is_logged_with_the_answer_as_its_sources() {
     assert!(of_type(&events, &["sources"]).is_empty());
     assert!(!serde_json::to_string(&fake.calls()[1].history).unwrap().contains("Ferry tickets"));
 }
+
+#[test]
+fn a_retry_notice_after_reasoning_keeps_its_doing_status_in_state_json() {
+    struct RetryingAnswerer(Abort);
+    impl crate::turn::Answerer for RetryingAnswerer {
+        fn turn(&self, _input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> std::result::Result<(), String> {
+            on_event(PassEvent::Thinking { block: "r1".into(), delta: "Planning the check.".into() });
+            // Past DOING_EVERY so `doing_words` would overwrite `doing` if the load branch fell through.
+            std::thread::sleep(DOING_EVERY + Duration::from_millis(50));
+            on_event(PassEvent::Thinking { block: "load".into(), delta: "Retrying, 1 of 3: 529 overloaded".into() });
+            self.0.wait(Duration::from_secs(5));
+            on_event(PassEvent::Text { block: "t1".into(), delta: "Done.".into() });
+            Ok(())
+        }
+        fn complete(&self, _prompt: &str, _abort: &Abort) -> std::result::Result<String, String> {
+            Ok("ok".into())
+        }
+    }
+    let home = Scratch::new();
+    let runtime = home.root.join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let mut env = home.env();
+    env.insert("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string());
+    let release = Abort::new();
+    let host =
+        ConversationHost::new(ConversationHostOptions { env, answerer: Some(Arc::new(RetryingAnswerer(release.clone()))), ..home.options(None) });
+    let (_events, running) = start(&host, "hello");
+    let state_file = runtime.join("ghost/state.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let doing = loop {
+        if let Some(state) = stored(&state_file)
+            && state["doing"].as_str().is_some_and(|doing| doing.starts_with("Retrying"))
+        {
+            break state["doing"].as_str().unwrap().to_string();
+        }
+        assert!(std::time::Instant::now() < deadline, "state.json never showed retry notice: {:?}", stored(&state_file));
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    assert_eq!(doing, "Retrying, 1 of 3: 529 overloaded");
+    release.abort();
+    running.join().unwrap();
+}
+
+#[test]
+fn a_dropped_admission_releases_the_conversation_and_log_cache_follows_external_writes() {
+    let home = Scratch::new();
+    let fake = Fake::new(replies(&["First.", "Second."]));
+    let host = home.host(&fake);
+    // Dropping an admission without running it must not leave the conversation permanently busy.
+    let admitted = host.admit_turn("never ran").unwrap();
+    drop(admitted);
+    turn(&host, "hello");
+    assert_eq!(host.conversation().unwrap()["messageCount"], 2);
+    // An external append to the log file is visible immediately on the next read.
+    append_log(&home.ghost().conversation_dir(), &[LogEntry::user("from outside", None)]).unwrap();
+    assert_eq!(host.conversation().unwrap()["messageCount"], 3);
+    assert_eq!(messages(&host).len(), 3);
+}

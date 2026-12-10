@@ -266,21 +266,32 @@ pub fn log_path(conversation_dir: &Path) -> PathBuf {
     conversation_dir.join(LOG_FILENAME)
 }
 
-/// `text` within the stored limit. A cut that would split a character ends in
-/// U+FFFD instead, so a cut text is always exactly the limit long.
-fn bounded(text: &str) -> String {
-    text::prefix(text, MAX_LOG_TEXT).to_string()
+/// `text` cut to the stored character limit without splitting a character.
+fn bound_in_place(text: &mut String) {
+    if text.len() > MAX_LOG_TEXT {
+        let keep = text::prefix(text, MAX_LOG_TEXT).len();
+        text.truncate(keep);
+    }
 }
 
-fn bounded_entry(entry: &LogEntry) -> LogEntry {
+fn needs_bound(entry: &LogEntry) -> bool {
+    match entry {
+        LogEntry::User { text, .. } => text.len() > MAX_LOG_TEXT,
+        LogEntry::Command { output, .. } => output.len() > MAX_LOG_TEXT,
+        LogEntry::Assistant { content, .. } => content.iter().any(|part| matches!(part, AssistantPart::Text { text } if text.len() > MAX_LOG_TEXT)),
+        LogEntry::Conversation { .. } => false,
+    }
+}
+
+pub(crate) fn bounded_entry(entry: &LogEntry) -> LogEntry {
     let mut entry = entry.clone();
     match &mut entry {
-        LogEntry::User { text, .. } => *text = bounded(text),
-        LogEntry::Command { output, .. } => *output = bounded(output),
+        LogEntry::User { text, .. } => bound_in_place(text),
+        LogEntry::Command { output, .. } => bound_in_place(output),
         LogEntry::Assistant { content, .. } => {
             for part in content {
                 if let AssistantPart::Text { text } = part {
-                    *text = bounded(text);
+                    bound_in_place(text);
                 }
             }
         }
@@ -295,7 +306,12 @@ pub fn append_log(conversation_dir: &Path, entries: &[LogEntry]) -> io::Result<(
         return Ok(());
     }
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(conversation_dir)?;
-    let lines: String = entries.iter().map(|entry| format!("{}\n", bounded_entry(entry).to_json())).collect();
+    let mut lines = String::new();
+    for entry in entries {
+        let json = if needs_bound(entry) { bounded_entry(entry).to_json() } else { entry.to_json() };
+        lines.push_str(&json.to_string());
+        lines.push('\n');
+    }
     std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(log_path(conversation_dir))?.write_all(lines.as_bytes())
 }
 
@@ -343,24 +359,30 @@ fn first_line<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
     Some(if text::len(line) > PREVIEW_MAX { text::prefix(line, PREVIEW_MAX).trim_end().to_string() } else { line.to_string() })
 }
 
-pub fn log_state(entries: &[LogEntry]) -> LogState {
-    let mut state = LogState::default();
-    for entry in entries {
-        state.message_count += message_count(entry);
+impl LogState {
+    pub fn observe(&mut self, entry: &LogEntry) {
+        self.message_count += message_count(entry);
         if let Some(at) = entry.at() {
-            state.active_at = (!at.is_empty()).then(|| at.to_string());
+            self.active_at = (!at.is_empty()).then(|| at.to_string());
         }
         match entry {
-            LogEntry::User { text, origin: None, .. } if state.preview.is_none() => {
+            LogEntry::User { text, origin: None, .. } if self.preview.is_none() => {
                 // The owner's words, without the lines that only attach an image; a message of attachments alone still says what it was.
                 let words = text.split('\n').filter(|line| !is_attachment_line(line.strip_suffix('\r').unwrap_or(line)));
-                state.preview = first_line(words).or_else(|| (!text.trim().is_empty()).then(|| "Photo".to_string()));
+                self.preview = first_line(words).or_else(|| (!text.trim().is_empty()).then(|| "Photo".to_string()));
             }
-            LogEntry::Command { command, excluded: false, .. } if state.preview.is_none() => {
-                state.preview = first_line(format!("!{command}").split('\n'));
+            LogEntry::Command { command, excluded: false, .. } if self.preview.is_none() => {
+                self.preview = first_line(format!("!{command}").split('\n'));
             }
             _ => {}
         }
+    }
+}
+
+pub fn log_state(entries: &[LogEntry]) -> LogState {
+    let mut state = LogState::default();
+    for entry in entries {
+        state.observe(entry);
     }
     state
 }
@@ -478,8 +500,14 @@ fn message_count(entry: &LogEntry) -> usize {
 }
 
 fn parse_entry(bytes: &[u8]) -> Option<LogEntry> {
-    let line = String::from_utf8_lossy(bytes);
-    LogEntry::from_json(&serde_json::from_str(&line).ok()?)
+    if bytes.is_empty() {
+        return None;
+    }
+    let parsed: Value = match std::str::from_utf8(bytes) {
+        Ok(line) => serde_json::from_str(line).ok()?,
+        Err(_) => serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()?,
+    };
+    LogEntry::from_json(&parsed)
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

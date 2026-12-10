@@ -3,6 +3,7 @@
 //! relative path and the model opens it from its shell.
 use crate::error::{GhostError, Result};
 use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
@@ -39,8 +40,8 @@ pub fn save_attachment(conversation_dir: &Path, bytes: &[u8]) -> Result<String> 
     };
     let name =
         format!("{}-{}.{extension}", crate::random::base36(crate::clock::now_ms().max(0) as u64), crate::random::hex(&crate::random::bytes::<4>()));
-    std::fs::create_dir_all(conversation_dir.join(DIRNAME))?;
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(conversation_dir.join(DIRNAME).join(&name))?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(conversation_dir.join(DIRNAME))?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(conversation_dir.join(DIRNAME).join(&name))?;
     file.write_all(bytes)?;
     Ok(format!("{DIRNAME}/{name}"))
 }
@@ -69,6 +70,7 @@ mod tests {
 
     #[test]
     fn stores_an_image_under_a_name_it_serves_back_with_its_type() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("ghost-attachments-{}", crate::random::uuid()));
         let images: [(&[u8], &str, &str); 4] = [
             (b"\x89PNG\r\n\x1a\nrest", "png", "image/png"),
@@ -81,6 +83,7 @@ mod tests {
             let name = path.strip_prefix("attachments/").expect("a path under attachments/");
             assert_eq!(self::extension(name), Some(extension), "{name}");
             assert_eq!(std::fs::read(dir.join(&path)).unwrap(), bytes);
+            assert_eq!(std::fs::metadata(dir.join(&path)).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(read_attachment(&dir, name).unwrap(), Attachment { bytes: bytes.to_vec(), content_type: content_type.to_string() });
         }
         std::fs::remove_dir_all(dir).unwrap();

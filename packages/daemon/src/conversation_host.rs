@@ -7,7 +7,9 @@
 use crate::abort::Abort;
 use crate::attachments::{Attachment, read_attachment, save_attachment};
 use crate::clock;
-use crate::conversation_log::{AssistantPart, LogEntry, Origin, append_log, log_path, log_state, new_conversation_entry, read_log, transcript_page};
+use crate::conversation_log::{
+    AssistantPart, LogEntry, LogState, Origin, append_log, bounded_entry, log_path, log_state, new_conversation_entry, read_log, transcript_page,
+};
 use crate::env::Env;
 use crate::error::{GhostError, Result};
 use crate::home::{Home, is_seeded_instructions};
@@ -105,6 +107,24 @@ struct State {
     workers: usize,
 }
 
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+#[derive(Default)]
+struct LogCache {
+    stamp: Option<FileStamp>,
+    entries: Arc<Vec<LogEntry>>,
+    state: LogState,
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 struct Inner {
     ghost: Home,
     owner_home: PathBuf,
@@ -119,8 +139,12 @@ struct Inner {
     state: Mutex<State>,
     /// Held across a rewrite of the read mark, so two of them cannot interleave a read and a write.
     read_mark: Mutex<()>,
-    /// Signalled when a handoff note stops being written.
-    handoff_done: std::sync::Condvar,
+    /// Serializes writes and shutdown removal of the widget's `state.json`.
+    state_file: Mutex<()>,
+    /// Cached parsed `.conversation.jsonl` and its summary, validated against file metadata on read.
+    log_cache: Mutex<LogCache>,
+    /// Signalled when a handoff finishes, a new turn starts, or the daemon shuts down.
+    wake: std::sync::Condvar,
     /// The owner's documents, the ghost's notes among them, as last seen (`changes.rs`): made at the first pass.
     watch: Mutex<Option<crate::changes::Watch>>,
     /// What arrived for the owner while they were away (`inbox.rs`); None, this ghost watches nothing.
@@ -132,12 +156,24 @@ pub struct ConversationHost {
     inner: Arc<Inner>,
 }
 
-/// An admitted turn: the conversation is held until `run` returns.
+/// An admitted turn: the conversation is held until `run` returns (or this is dropped).
 pub struct TurnAdmission {
     host: ConversationHost,
     prompt: String,
     command: Option<OwnerCommand>,
     abort: Abort,
+    active: bool,
+}
+
+impl Drop for TurnAdmission {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.host.inner.state.lock().unwrap();
+            state.admission = None;
+            state.live = None;
+            state.doing = None;
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -244,7 +280,9 @@ impl ConversationHost {
                 push: options.push,
                 state: Mutex::new(State::default()),
                 read_mark: Mutex::new(()),
-                handoff_done: std::sync::Condvar::new(),
+                state_file: Mutex::new(()),
+                log_cache: Mutex::new(LogCache::default()),
+                wake: std::sync::Condvar::new(),
                 watch: Mutex::new(None),
                 inbox: Mutex::new(None),
             }),
@@ -254,6 +292,61 @@ impl ConversationHost {
     /// The conversation directory: where the model's commands run, holding the log and the sidecars.
     fn dir(&self) -> PathBuf {
         self.inner.ghost.conversation_dir()
+    }
+
+    /// Read the conversation log and its summary, serving from cache when the file metadata is unchanged.
+    fn cached_log(&self) -> Result<(Arc<Vec<LogEntry>>, LogState)> {
+        let dir = self.dir();
+        let stamp = file_stamp(&log_path(&dir))?;
+        let mut cache = self.inner.log_cache.lock().unwrap();
+        if stamp.is_none() {
+            if cache.stamp.is_some() {
+                *cache = LogCache::default();
+            }
+            return Ok((Arc::default(), LogState::default()));
+        }
+        if cache.stamp == stamp {
+            return Ok((cache.entries.clone(), cache.state.clone()));
+        }
+        let entries = read_log(&dir)?.unwrap_or_default();
+        let state = log_state(&entries);
+        let entries = Arc::new(entries);
+        cache.stamp = file_stamp(&log_path(&dir))?;
+        cache.entries = entries.clone();
+        cache.state = state.clone();
+        Ok((entries, state))
+    }
+
+    /// Append to the conversation log and update the in-memory cache incrementally when it was warm.
+    fn append_entries(&self, entries: &[LogEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let dir = self.dir();
+        let path = log_path(&dir);
+        let mut cache = self.inner.log_cache.lock().unwrap();
+        let before = file_stamp(&path)?;
+        let warm = cache.stamp.is_some() && cache.stamp == before;
+        let fresh_start = before.is_none() && cache.stamp.is_none();
+        append_log(&dir, entries)?;
+        let after = file_stamp(&path)?;
+        if warm || fresh_start {
+            let cache = &mut *cache;
+            let list = Arc::make_mut(&mut cache.entries);
+            if fresh_start {
+                list.clear();
+                cache.state = LogState::default();
+            }
+            for entry in entries {
+                let stored = bounded_entry(entry);
+                cache.state.observe(&stored);
+                list.push(stored);
+            }
+            cache.stamp = after;
+        } else {
+            cache.stamp = None;
+        }
+        Ok(())
     }
 
     /// The inbox this ghost is handed from, set once as the daemon starts its watchers.
@@ -357,6 +450,10 @@ impl ConversationHost {
             "workers": workers,
             "restartNeeded": restart_needed,
         });
+        let _file = self.inner.state_file.lock().unwrap();
+        if self.inner.state.lock().unwrap().shutting_down {
+            return;
+        }
         use std::os::unix::fs::DirBuilderExt;
         if let Some(dir) = path.parent() {
             let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
@@ -432,11 +529,10 @@ impl ConversationHost {
             loop {
                 host.count_workers();
                 host.publish();
-                for _ in 0..60 {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    if host.inner.state.lock().unwrap().shutting_down {
-                        return;
-                    }
+                let state = host.inner.state.lock().unwrap();
+                let (state, _) = host.inner.wake.wait_timeout_while(state, Duration::from_secs(30), |state| !state.shutting_down).unwrap();
+                if state.shutting_down {
+                    return;
                 }
             }
         });
@@ -478,13 +574,13 @@ impl ConversationHost {
             return Err(GhostError::invalid("Write a command after ! or !!."));
         }
         state.admission = Some(abort.clone());
-        Ok(TurnAdmission { host: self.clone(), prompt: prompt.to_string(), command, abort })
+        Ok(TurnAdmission { host: self.clone(), prompt: prompt.to_string(), command, abort, active: true })
     }
 
     fn run_admitted(&self, prompt: &str, command: Option<&OwnerCommand>, emit: &Emit, abort: &Abort) -> Result<Value> {
         let dir = self.dir();
         if !log_path(&dir).exists() {
-            append_log(&dir, &[new_conversation_entry(clock::now_ms())])?;
+            self.append_entries(&[new_conversation_entry(clock::now_ms())])?;
         }
         emit(json!({ "type": "start" }));
         if let Some(command) = command {
@@ -527,9 +623,9 @@ impl ConversationHost {
             if origin.is_none()
                 && let Some(arrived) = self.inbox().and_then(|inbox| inbox.hand_over())
             {
-                append_log(&dir, &[LogEntry::user(arrived, Some(Origin::Inbox))])?;
+                self.append_entries(&[LogEntry::user(arrived, Some(Origin::Inbox))])?;
             }
-            append_log(&dir, &[LogEntry::user(text.clone(), origin)])?;
+            self.append_entries(&[LogEntry::user(text.clone(), origin)])?;
             // The owner's message answers what the ghost was waiting on.
             if !from_hook {
                 remove_question(&dir)?;
@@ -661,11 +757,10 @@ impl ConversationHost {
         };
         let host = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(after);
-            let idle = {
-                let state = host.inner.state.lock().unwrap();
-                state.turns == turn && state.admission.is_none() && !state.shutting_down
-            };
+            let state = host.inner.state.lock().unwrap();
+            let (state, _) = host.inner.wake.wait_timeout_while(state, after, |state| state.turns == turn && !state.shutting_down).unwrap();
+            let idle = state.turns == turn && state.admission.is_none() && !state.shutting_down;
+            drop(state);
             if idle {
                 host.start_handoff(true);
             }
@@ -673,8 +768,24 @@ impl ConversationHost {
     }
 
     fn start_handoff(&self, idle: bool) {
-        let Some(answering) = self.answering() else { return };
-        let Ok(Some(entries)) = read_log(&self.dir()) else { return };
+        let Some(answering) = self.answering() else {
+            if !idle {
+                self.inner.state.lock().unwrap().asked_handoff = false;
+            }
+            return;
+        };
+        let Ok((entries, _)) = self.cached_log() else {
+            if !idle {
+                self.inner.state.lock().unwrap().asked_handoff = false;
+            }
+            return;
+        };
+        if entries.is_empty() {
+            if !idle {
+                self.inner.state.lock().unwrap().asked_handoff = false;
+            }
+            return;
+        }
         let mut history = conversation_messages(&entries);
         let used = self.context_used(&history);
         let covers = entries.len();
@@ -708,7 +819,7 @@ impl ConversationHost {
                 state.handoff = None;
                 state.handoff_idle = false;
             }
-            host.inner.handoff_done.notify_all();
+            host.inner.wake.notify_all();
         });
     }
 
@@ -773,7 +884,7 @@ impl ConversationHost {
             .then(|| format!("Your notes are in {}. This handoff wrote:\n{}", crate::persona::quoted_path(&notes), wrote.join("\n")));
         content.push(AssistantPart::Handoff { text: note, covers, notes: wrote });
         let logged = LogEntry::Assistant { at: clock::now_iso(), content, error: None };
-        if self.require_conversation().is_err() || append_log(&self.dir(), &[logged]).is_err() {
+        if self.require_conversation().is_err() || self.append_entries(&[logged]).is_err() {
             return;
         }
         {
@@ -795,7 +906,7 @@ impl ConversationHost {
         if let Some((_, abort)) = &writing {
             abort.abort();
         }
-        self.inner.handoff_done.notify_all();
+        self.inner.wake.notify_all();
         writing.is_some()
     }
 
@@ -809,7 +920,7 @@ impl ConversationHost {
         }
         emit(json!({ "type": "thinking", "delta": "Handing off: updating the notes and writing a handoff note…\n" }));
         while state.handoff.is_some() && !abort.is_aborted() && !state.shutting_down {
-            state = self.inner.handoff_done.wait_timeout(state, std::time::Duration::from_millis(100)).unwrap().0;
+            state = self.inner.wake.wait_timeout(state, std::time::Duration::from_millis(100)).unwrap().0;
         }
     }
 
@@ -840,7 +951,7 @@ impl ConversationHost {
         // Stopping the turn stops it: it runs on the turn's own stop.
         self.write_handoff(history, covers, abort);
         let handed = |entry: &LogEntry| matches!(entry, LogEntry::Assistant { content, .. } if content.iter().any(|part| matches!(part, AssistantPart::Handoff { .. })));
-        read_log(&self.dir()).ok().flatten().is_some_and(|after| after.len() > entries.len() && after.last().is_some_and(handed))
+        self.cached_log().is_ok_and(|(after, _)| after.len() > entries.len() && after.last().is_some_and(handed))
     }
 
     /// Run one prompt on the local model, handed the conversation so far as
@@ -849,13 +960,12 @@ impl ConversationHost {
         if self.answering().is_none() {
             return Ok(Some(error_event("error", NO_MODEL)));
         }
-        let dir = self.dir();
         emit(json!({ "type": "pass" }));
         // The conversation was handed off inside this turn, for want of room.
         let mut handed_off = false;
         let result = loop {
             // Every pass's prompt is already the log's last entry: the owner's message, a follow-up, or a hook's feedback.
-            let entries = read_log(&dir)?.unwrap_or_default();
+            let (entries, _) = self.cached_log()?;
             let mut history = conversation_messages(&entries);
             // The context is full, or the server has just said so: the conversation is handed off and the
             // turn runs once more, from the note. It is never sent with its older part missing and nothing in its place.
@@ -893,7 +1003,7 @@ impl ConversationHost {
                 break PassResult { content: Vec::new(), error: Some(NO_NOTE.to_string()), aborted: abort.is_aborted() };
             }
         };
-        append_log(&dir, &[LogEntry::Assistant { at: clock::now_iso(), content: result.content, error: result.error.clone() }])?;
+        self.append_entries(&[LogEntry::Assistant { at: clock::now_iso(), content: result.content, error: result.error.clone() }])?;
         Ok(result.error.map(|message| error_event(if result.aborted { "aborted" } else { "error" }, &message)))
     }
 
@@ -977,9 +1087,9 @@ impl ConversationHost {
                             content.push(AssistantPart::Thinking { text: delta.trim_start_matches('\n').to_string() });
                         }
                     }
-                }
-                if let Some(AssistantPart::Thinking { text }) = thinking.and_then(|part| content.get(part)) {
-                    self.doing_words("Thinking", text, &mut told);
+                    if let Some(AssistantPart::Thinking { text }) = thinking.and_then(|part| content.get(part)) {
+                        self.doing_words("Thinking", text, &mut told);
+                    }
                 }
                 emit(json!({ "type": "thinking", "delta": delta }));
                 thought_block = Some(block);
@@ -1035,7 +1145,11 @@ impl ConversationHost {
                 emit(event);
                 // What the command did to the owner's documents and the ghost's own is shown where it happened: the
                 // lines added and removed, under the document's name, which opens it.
-                let changes = self.inner.watch.lock().unwrap().as_mut().map(crate::changes::Watch::changed).unwrap_or_default();
+                let changes = if name == "question" {
+                    Vec::new()
+                } else {
+                    self.inner.watch.lock().unwrap().as_mut().map(crate::changes::Watch::changed).unwrap_or_default()
+                };
                 for change in changes {
                     close_block(&mut open, &mut content, emit);
                     let index = *blocks;
@@ -1120,7 +1234,7 @@ impl ConversationHost {
         if push.count() == 0 {
             return;
         }
-        let Ok(entries) = read_log(&self.dir()).map(Option::unwrap_or_default) else { return };
+        let Ok((entries, _)) = self.cached_log() else { return };
         let text = if failed {
             terminal["errorMessage"].as_str().unwrap_or("").to_string()
         } else {
@@ -1146,7 +1260,7 @@ impl ConversationHost {
         if !hooks.has_handlers() || abort.is_aborted() {
             return Ok(None);
         }
-        let entries = read_log(&self.dir())?.unwrap_or_default();
+        let (entries, _) = self.cached_log()?;
         let Some(LogEntry::Assistant { content, .. }) = entries.iter().rev().find(|entry| matches!(entry, LogEntry::Assistant { .. })) else {
             return Ok(None);
         };
@@ -1226,10 +1340,13 @@ impl ConversationHost {
         emit(
             json!({ "type": "tool_execution_end", "id": tool_id, "toolName": "bash", "isError": exit.code != Some(0), "summary": tail(&output).unwrap_or_else(|| format!("Exit {ended}")) }),
         );
-        append_log(
-            &self.dir(),
-            &[LogEntry::Command { at: clock::now_iso(), command: command.command.clone(), output, exit_code: exit.code, excluded: command.excluded }],
-        )?;
+        self.append_entries(&[LogEntry::Command {
+            at: clock::now_iso(),
+            command: command.command.clone(),
+            output,
+            exit_code: exit.code,
+            excluded: command.excluded,
+        }])?;
         Ok(if abort.is_aborted() { error_event("aborted", "Command aborted.") } else { json!({ "type": "done" }) })
     }
 
@@ -1303,7 +1420,7 @@ impl ConversationHost {
         let dir = self.dir();
         // An owner command logs when it ends, so a running one shows before anything is logged.
         let running = self.inner.state.lock().unwrap().admission.is_some();
-        let log = log_state(&read_log(&dir)?.unwrap_or_default());
+        let (_, log) = self.cached_log()?;
         let updated_at = log.active_at.filter(|_| log.message_count > 0);
         let unread = updated_at.as_ref().is_some_and(|updated_at| read_read_at(&dir).is_none_or(|read_at| *updated_at > read_at));
         Ok(json!({
@@ -1364,7 +1481,7 @@ impl ConversationHost {
     /// maximum) from the `offset`th.
     pub fn read_transcript(&self, limit: Option<usize>, offset: Option<usize>) -> Result<Value> {
         let limit = limit.unwrap_or(DEFAULT_TRANSCRIPT_LIMIT).clamp(1, MAX_TRANSCRIPT_LIMIT);
-        let entries = read_log(&self.dir())?.unwrap_or_default();
+        let (entries, _) = self.cached_log()?;
         let page = transcript_page(&entries, offset.unwrap_or(0), limit);
         Ok(json!({
             "messages": page.messages.iter().map(|message| message.to_json()).collect::<Vec<_>>(),
@@ -1384,23 +1501,28 @@ impl ConversationHost {
             }
             state.reserved = true;
         }
-        self.cancel_handoff();
-        let trashed = (|| -> Result<()> {
-            // The environment `gio trash` resolves the owner's Trash from.
-            let mut env = self.inner.env.clone();
-            env.insert("HOME".to_string(), self.inner.owner_home.to_string_lossy().into_owned());
-            crate::trash::trash_path(&self.dir(), &env)?;
-            {
-                let mut state = self.inner.state.lock().unwrap();
-                state.context = None;
-                state.outgrown = false;
+        struct ResetReserved<'a>(&'a Mutex<State>);
+        impl Drop for ResetReserved<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().reserved = false;
             }
-            self.inner.logger.info("trashed the conversation", json!({}));
-            self.announce();
-            Ok(())
-        })();
-        self.inner.state.lock().unwrap().reserved = false;
-        trashed
+        }
+        let _reserved = ResetReserved(&self.inner.state);
+        self.cancel_handoff();
+        // The environment `gio trash` resolves the owner's Trash from.
+        let mut env = self.inner.env.clone();
+        env.insert("HOME".to_string(), self.inner.owner_home.to_string_lossy().into_owned());
+        crate::trash::trash_path(&self.dir(), &env)?;
+        *self.inner.log_cache.lock().unwrap() = LogCache::default();
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.context = None;
+            state.outgrown = false;
+            state.asked_handoff = false;
+        }
+        self.inner.logger.info("trashed the conversation", json!({}));
+        self.announce();
+        Ok(())
     }
 
     // ── Shutdown ──────────────────────────────────────────────────────
@@ -1414,9 +1536,13 @@ impl ConversationHost {
             let writing = state.handoff.take().map(|(_, abort)| abort);
             (state.admission.iter().cloned().chain(writing).collect::<Vec<_>>(), closers)
         };
+        self.inner.wake.notify_all();
         // The ghost says nothing more of how it stands: its file goes with it.
-        if let Some(path) = self.state_path() {
-            let _ = std::fs::remove_file(path);
+        {
+            let _file = self.inner.state_file.lock().unwrap();
+            if let Some(path) = self.state_path() {
+                let _ = std::fs::remove_file(path);
+            }
         }
         for abort in aborts {
             abort.abort();
@@ -1430,27 +1556,31 @@ impl ConversationHost {
 impl TurnAdmission {
     /// Run the turn on this thread: every event but the last through `emit`,
     /// then exactly one terminal `done` or `error`.
-    pub fn run(self, emit: Emit) {
-        let TurnAdmission { host, prompt, command, abort } = self;
+    pub fn run(mut self, emit: Emit) {
         // A note being written because the conversation sat idle is not waited for: the owner is back.
         let idle = {
-            let mut state = host.inner.state.lock().unwrap();
+            let mut state = self.host.inner.state.lock().unwrap();
             state.turns += 1;
             state.handoff_idle
         };
+        self.host.inner.wake.notify_all();
         if idle {
-            host.cancel_handoff();
+            self.host.cancel_handoff();
         }
-        host.wait_for_handoff(&emit, &abort);
-        let outcome = host.run_admitted(&prompt, command.as_ref(), &emit, &abort);
+        self.host.wait_for_handoff(&emit, &self.abort);
+        let outcome = self.host.run_admitted(&self.prompt, self.command.as_ref(), &emit, &self.abort);
         // A turn that failed outside its passes (its log could not be written) is still a turn that ended.
-        let terminal = outcome.unwrap_or_else(|error| error_event(if abort.is_aborted() { "aborted" } else { "error" }, &error.message));
+        let terminal = outcome.unwrap_or_else(|error| error_event(if self.abort.is_aborted() { "aborted" } else { "error" }, &error.message));
         emit(terminal.clone());
         {
-            let mut state = host.inner.state.lock().unwrap();
+            let mut state = self.host.inner.state.lock().unwrap();
             state.admission = None;
+            state.live = None;
             state.doing = None;
+            self.active = false;
         }
+        let host = self.host.clone();
+        let abort = self.abort.clone();
         host.announce();
         host.start_handoff_if_due();
         host.hand_off_when_idle();

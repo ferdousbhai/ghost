@@ -5,6 +5,8 @@
 //! Which of them the answer is about is told from the answer itself.
 use crate::text;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 /// The variable a turn's commands are given: the file an app adds its lines to.
@@ -64,25 +66,40 @@ impl Source {
         value
     }
 
+    fn clip(raw: &str, most: usize) -> Option<String> {
+        let said = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!said.is_empty()).then(|| text::prefix(&said, most).to_string())
+    }
+
+    fn from_parts(app: &str, id: &str, read: bool, title: &str, from: Option<&str>, at: Option<i64>, text: Option<&str>) -> Option<Self> {
+        // An app is a command's name and nothing else: it is what a client runs to open the item.
+        let app = Self::clip(app, 40).filter(|app| app.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))?;
+        if id.is_empty() || id.len() > 1_000 {
+            return None;
+        }
+        Some(Self {
+            app,
+            id: id.to_string(),
+            read,
+            title: Self::clip(title, 160)?,
+            from: from.and_then(|from| Self::clip(from, 80)),
+            at,
+            text: text.and_then(|text| Self::clip(text, 240)),
+        })
+    }
+
     /// The item a line or a logged value says, its words clipped; None when it names no app, item or title. A
     /// line says `how` (`read` or `listed`); the log says `read`.
     pub fn from_json(value: &Value) -> Option<Self> {
-        let words = |key: &str, most: usize| {
-            let said = value.get(key)?.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
-            (!said.is_empty()).then(|| text::prefix(&said, most).to_string())
-        };
-        // An app is a command's name and nothing else: it is what a client runs to open the item.
-        let app = words("app", 40).filter(|app| app.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))?;
-        let id = value.get("id")?.as_str().filter(|id| !id.is_empty() && id.len() <= 1_000)?.to_string();
-        Some(Self {
-            app,
-            id,
-            read: value["how"] == "read" || value["read"] == true,
-            title: words("title", 160)?,
-            from: words("from", 80),
-            at: value.get("at").and_then(Value::as_i64),
-            text: words("text", 240),
-        })
+        Self::from_parts(
+            value.get("app")?.as_str()?,
+            value.get("id")?.as_str()?,
+            value["how"] == "read" || value["read"] == true,
+            value.get("title")?.as_str()?,
+            value.get("from").and_then(Value::as_str),
+            value.get("at").and_then(Value::as_i64),
+            value.get("text").and_then(Value::as_str),
+        )
     }
 }
 
@@ -102,15 +119,34 @@ pub fn start(dir: &Path) {
 
 /// What the apps said their commands showed, in the order they said it.
 pub fn said(dir: &Path) -> Vec<Source> {
-    let Ok(lines) = std::fs::read_to_string(file(dir)) else { return Vec::new() };
-    lines
-        .lines()
-        .filter(|line| line.len() <= LINE)
-        .take(LINES)
-        .filter_map(|line| Source::from_json(&serde_json::from_str(line).ok()?))
+    let Ok(file) = std::fs::File::open(file(dir)) else { return Vec::new() };
+    // Bound total bytes read so a runaway app cannot blow up memory.
+    let mut reader = BufReader::new(file.take((LINES * LINE * 2) as u64));
+    let mut raw = Vec::new();
+    let mut found = Vec::new();
+    let mut kept_lines = 0;
+    while kept_lines < LINES {
+        raw.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut raw) else { break };
+        if read == 0 {
+            break;
+        }
+        let line = match std::str::from_utf8(&raw) {
+            Ok(line) => line.trim_end_matches(['\r', '\n']),
+            Err(_) => continue,
+        };
+        if line.len() > LINE {
+            continue;
+        }
+        kept_lines += 1;
         // A file is the daemon's own to say (`named`): no line stands in for one.
-        .filter(|source| source.app != FILES)
-        .collect()
+        if let Ok(value) = serde_json::from_str::<Value>(line)
+            && let Some(source) = Source::from_json(&value).filter(|source| source.app != FILES)
+        {
+            found.push(source);
+        }
+    }
+    found
 }
 
 /// A command's words, as a shell would split them: quotes and backslashes kept a path with spaces in one.
@@ -221,15 +257,10 @@ fn item(object: &Value, app: &str, listed: bool) -> Option<Source> {
             .and_then(|header| words_of(&header["value"]))
     };
     let title = TITLE.iter().find_map(|name| words_of(&object[*name])).or_else(|| header("subject"))?;
-    Source::from_json(&json!({
-        "app": app,
-        "id": id,
-        "how": if listed { "listed" } else { "read" },
-        "from": FROM.iter().find_map(|name| words_of(&object[*name])).or_else(|| header("from")),
-        "at": AT.iter().find_map(|name| when(&object[*name])).or_else(|| crate::clock::parse_rfc3339(&header("date")?)),
-        "text": TEXT.iter().filter_map(|name| words_of(&object[*name])).find(|text| *text != title),
-        "title": title,
-    }))
+    let from = FROM.iter().find_map(|name| words_of(&object[*name])).or_else(|| header("from"));
+    let at = AT.iter().find_map(|name| when(&object[*name])).or_else(|| crate::clock::parse_rfc3339(&header("date")?));
+    let text = TEXT.iter().filter_map(|name| words_of(&object[*name])).find(|text| *text != title);
+    Source::from_parts(app, &id, !listed, &title, from.as_deref(), at, text.as_deref())
 }
 
 /// The items under a value. An object that says who it is from, when it is of or its first words is one, whole.
@@ -285,6 +316,7 @@ pub fn printed(command: &str, output: &str) -> Vec<Source> {
 /// changed (`changed`), which the answer shows as a change already, and no hidden one.
 pub fn named(commands: &[&str], documents: &Path, home: &Path, changed: &[&str]) -> Vec<Source> {
     let mut found: Vec<Source> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for word in commands.iter().flat_map(|command| words(command)) {
         let path = match word.strip_prefix("~/").or_else(|| word.strip_prefix("$HOME/")) {
             Some(under) => home.join(under),
@@ -293,11 +325,15 @@ pub fn named(commands: &[&str], documents: &Path, home: &Path, changed: &[&str])
         let Ok(under) = path.strip_prefix(documents) else { continue };
         let hidden = under.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
         let id = path.to_string_lossy().into_owned();
-        if hidden || changed.contains(&id.as_str()) || found.iter().any(|source| source.id == id) || !path.is_file() {
+        if hidden || changed.contains(&id.as_str()) || seen.contains(&id) {
             continue;
         }
-        let at = std::fs::metadata(&path).and_then(|info| info.modified()).ok();
-        let at = at.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|since| since.as_millis() as i64);
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        seen.insert(id.clone());
+        let at = meta.modified().ok().and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|since| since.as_millis() as i64);
         let prose = matches!(path.extension().and_then(|extension| extension.to_str()), Some("md" | "txt"));
         let title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let line = prose.then(|| first_line(&path, &title)).flatten();
@@ -334,11 +370,16 @@ fn first_line(path: &Path, title: &str) -> Option<String> {
 /// from); the rest is folded under them.
 pub fn chosen(all: Vec<Source>, answer: &str) -> (Vec<Source>, Vec<Source>) {
     let mut each: Vec<Source> = Vec::new();
+    let mut index: HashMap<(String, String), usize> = HashMap::with_capacity(all.len());
     for source in all {
-        match each.iter_mut().find(|known| known.app == source.app && known.id == source.id) {
-            Some(known) if source.read && !known.read => *known = source,
+        let key = (source.app.clone(), source.id.clone());
+        match index.get(&key).copied() {
+            Some(at) if source.read && !each[at].read => each[at] = source,
             Some(_) => {}
-            None => each.push(source),
+            None => {
+                index.insert(key, each.len());
+                each.push(source);
+            }
         }
     }
     let answer = answer.to_lowercase();

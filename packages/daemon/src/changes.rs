@@ -67,11 +67,10 @@ fn files(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn read(path: &Path) -> Option<Seen> {
-    let meta = std::fs::metadata(path).ok()?;
+fn read_with_meta(path: &Path, meta: &std::fs::Metadata) -> Option<Seen> {
     let mut text = None;
     if meta.len() <= MAX_FILE {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
         std::fs::File::open(path).ok()?.take(MAX_FILE).read_to_end(&mut bytes).ok()?;
         text = String::from_utf8(bytes).ok();
     }
@@ -86,7 +85,7 @@ fn lines(before: &str, after: &str) -> Vec<(char, String)> {
     let end = old[start..].iter().rev().zip(new[start..].iter().rev()).take_while(|(a, b)| a == b).count();
     let (old, new) = (&old[start..old.len() - end], &new[start..new.len() - end]);
     let mut out = Vec::new();
-    if old.len().saturating_mul(new.len()) > MAX_COMPARED {
+    if old.is_empty() || new.is_empty() || old.len().saturating_mul(new.len()) > MAX_COMPARED {
         out.extend(old.iter().map(|line| ('-', line.to_string())));
         out.extend(new.iter().map(|line| ('+', line.to_string())));
         return out;
@@ -167,12 +166,22 @@ impl Watch {
     /// Watch `roots`, each a directory and the name its files are shown under, as they stand now.
     pub fn new(roots: Vec<(PathBuf, String)>) -> Self {
         let mut watch = Self { roots, seen: HashMap::new() };
-        watch.changed();
+        watch.refresh(false);
         watch
     }
 
     /// What changed since this was last asked, oldest name first; the files are then as they stand now.
     pub fn changed(&mut self) -> Vec<Change> {
+        self.refresh(true)
+    }
+
+    /// Take the files as they stand, reporting nothing: what changed while no pass ran was not the ghost's doing.
+    pub fn settle(&mut self) {
+        self.refresh(false);
+    }
+
+    /// Scan `roots`, updating `seen`; only diff and format changes when `report` is true.
+    fn refresh(&mut self, report: bool) -> Vec<Change> {
         let mut changes = Vec::new();
         let mut present: HashMap<PathBuf, String> = HashMap::new();
         for (root, shown_as) in &self.roots {
@@ -182,23 +191,26 @@ impl Watch {
             }
         }
         for (path, name) in &present {
-            let meta = std::fs::metadata(path).ok();
-            let unchanged = match (self.seen.get(path), &meta) {
-                (Some(seen), Some(meta)) => seen.length == meta.len() && seen.written == meta.modified().ok(),
-                _ => false,
-            };
+            let Ok(meta) = std::fs::metadata(path) else { continue };
+            let unchanged = self.seen.get(path).is_some_and(|seen| seen.length == meta.len() && seen.written == meta.modified().ok());
             if unchanged {
                 continue;
             }
-            let Some(now) = read(path) else { continue };
-            let before = self.seen.get(path);
-            // A file too long to keep is said to have changed, with no lines to show.
-            let same = before.is_some_and(|before| before.text.is_some() && before.text == now.text);
-            if !same {
-                let was = before.map(|seen| seen.text.as_deref().unwrap_or_default());
-                changes.push(shown(path, name, was, Some(now.text.as_deref().unwrap_or_default())));
+            let Some(now) = read_with_meta(path, &meta) else { continue };
+            if report {
+                let before = self.seen.get(path);
+                // A file too long to keep is said to have changed, with no lines to show.
+                let same = before.is_some_and(|before| before.text.is_some() && before.text == now.text);
+                if !same {
+                    let was = before.map(|seen| seen.text.as_deref().unwrap_or_default());
+                    changes.push(shown(path, name, was, Some(now.text.as_deref().unwrap_or_default())));
+                }
             }
             self.seen.insert(path.clone(), now);
+        }
+        if !report {
+            self.seen.retain(|path, _| present.contains_key(path));
+            return changes;
         }
         let gone: Vec<PathBuf> = self.seen.keys().filter(|path| !present.contains_key(*path)).cloned().collect();
         for path in gone {
@@ -216,11 +228,6 @@ impl Watch {
         }
         changes.sort_by(|a, b| a.name.cmp(&b.name));
         changes
-    }
-
-    /// Take the files as they stand, reporting nothing: what changed while no pass ran was not the ghost's doing.
-    pub fn settle(&mut self) {
-        self.changed();
     }
 }
 

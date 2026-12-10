@@ -390,24 +390,15 @@ pub fn characters(messages: &[Value]) -> usize {
 /// The newest messages within `budget` characters, from where a turn
 /// starts: what is left to do when a handoff note could not be written.
 pub fn newest(mut messages: Vec<Value>, budget: usize) -> Vec<Value> {
-    let mut kept = characters(&messages);
+    let sizes: Vec<usize> = messages.iter().map(size).collect();
+    let mut kept: usize = sizes.iter().sum();
     let mut from = 0;
     while from + 1 < messages.len() && (kept > budget || messages[from]["role"] != "user") {
-        kept -= size(&messages[from]);
+        kept -= sizes[from];
         from += 1;
     }
     messages.drain(..from);
     messages
-}
-
-/// The last `max` characters of `text`.
-pub(crate) fn tail_chars(text: &str, max: usize) -> &str {
-    let count = text.chars().count();
-    if count <= max {
-        return text;
-    }
-    let start = text.char_indices().nth(count - max).map_or(0, |(index, _)| index);
-    &text[start..]
 }
 
 #[cfg(test)]
