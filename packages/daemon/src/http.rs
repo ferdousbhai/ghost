@@ -78,7 +78,11 @@ impl Write for Connection {
 fn read_line_bounded(reader: &mut BufReader<Connection>, out: &mut Vec<u8>, max: usize, label: &str) -> io::Result<usize> {
     let mut added = 0;
     loop {
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
         if available.is_empty() {
             return Ok(added);
         }
@@ -370,8 +374,15 @@ impl Responder {
             let mut byte = [0u8; 1];
             // One request per connection: after it, a read ends only when the
             // peer closes (0) or this side shuts the socket down (error or 0).
-            if matches!(stream.read(&mut byte), Ok(0) | Err(_)) {
-                signal.abort();
+            loop {
+                match stream.read(&mut byte) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Ok(0) | Err(_) => {
+                        signal.abort();
+                        break;
+                    }
+                    Ok(_) => break,
+                }
             }
         });
         Ok(abort)
