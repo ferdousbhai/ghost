@@ -4,7 +4,7 @@ The working rules, the commands and the gate are in [AGENTS.md](AGENTS.md);
 the shared guarantees, and why the product stops where it does, are in
 [CONTRACTS.md](CONTRACTS.md). What only this page says:
 
-- Owner-specific character, documents, configuration, and transcripts stay
+- Owner-specific instructions, documents, configuration, and transcripts stay
   private. An upstream fix generalises without including owner data.
 - External contributors use a fork and a topic branch, and a pull request
   that describes the resulting behavior and how it was checked.

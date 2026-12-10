@@ -82,12 +82,12 @@ is Omarchy's, not the release's. Meanwhile the release's `install.sh`, downloade
 [getting-started.md](../../docs/getting-started.md#1-install-the-package)
 says, builds it from `ghost-recipe.tar.gz`. Two things do not follow the tag on their own:
 
-- **Recipe changes.** The sync rewrites only the version and checksums. A
-  change to the recipe itself (dependencies, descriptions, install
-  messages, the feed) is a pull request to omarchy-pkgs rendered from
-  [`../omarchy/`](../omarchy/), reviewed by Omarchy's maintainers.
-- **A checkout install** is the owner's to pull, build, and restart; follow
-  [`../../docs/self-maintenance.md`](../../docs/self-maintenance.md). Ghost
+- Recipe changes (dependencies, descriptions, install messages, or the feed)
+  do not follow the tag because `sync-upstream` rewrites only the version and
+  checksums. Propose them as a pull request to omarchy-pkgs rendered from
+  [`../omarchy/`](../omarchy/).
+- Checkout installs are the owner's to pull, build, and restart
+  ([`../../docs/self-maintenance.md`](../../docs/self-maintenance.md)). Ghost
   does not poll for releases.
 
 The packaging checks are [`../check.sh`](../check.sh), which the gate and the

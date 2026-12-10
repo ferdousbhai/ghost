@@ -25,7 +25,7 @@ Only your own Tailscale login gets in. See `CONTRACTS.md` for the wire contract.
 ## The page
 
 It works as a messaging app does. The first screen lists your machines, each
-with its ghost's name, the last message and when, and a mark when there is
+with its name, the last message and when, and a mark when there is
 something you have not read. Opening a machine opens its one conversation:
 your messages on the right, the ghost's on the left, the newest at the bottom;
 scroll up for earlier ones. While the ghost works, a typing bubble shows the
@@ -52,7 +52,7 @@ allows alerts for a Home Screen app.
 Each machine sends its own alerts, straight to your browser's push service
 (Apple, Google, Mozilla or Microsoft), encrypted so that only your device can
 read them. summonghost.com is not involved and stores nothing. An alert
-carries the ghost's name and a short excerpt of the reply, and opens
+carries `Ghost on <machine>` and a short excerpt of the reply, and opens
 that machine's conversation, `https://summonghost.com/#/<hostname>`.
 Cancelled turns stay quiet. The machine must be awake and online to send one;
 a device that is offline gets it within a day. A failed delivery is logged

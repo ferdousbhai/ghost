@@ -34,12 +34,11 @@ names this file alone.
 }
 ```
 
-Ghost reads the file at startup and again whenever `PUT /api/hooks/config`
-replaces it; `ghost hooks set` edits it through that route, and no
-restart is needed for those edits. An edit made to the file by hand still
-needs a restart. Groups and handlers run in file order. A document naming an
-unknown event, or any top-level key other than `hooks`, is refused, at startup
-and by `PUT /api/hooks/config`.
+Ghost reads the file at startup and whenever `PUT /api/hooks/config`
+replaces it (`ghost hooks set` uses that route, so no restart is needed; a
+manual file edit still requires a restart). Groups and handlers run in file
+order. A document naming an unknown event, or any top-level key other than
+`hooks`, is refused both at startup and by `PUT /api/hooks/config`.
 Configured command strings must be non-empty and contain no NUL byte, and a
 command's `timeout` (seconds, default 30) must be greater than 0 and at most
 600. `name` (≤ 80 chars) and `description` (≤ 240) are optional, have defaults,
@@ -49,26 +48,18 @@ out of sight: the reply already reads as finished, and only a continuation
 shows. The first `session_stop` handler that requests a continuation wins.
 
 Ghost registers no built-in hooks, and ghostd starts no turn of its own.
+Hooks run for every turn with the daemon user's permissions, so `hooks.json`
+is trusted machine configuration rather than portable ghost data. There is no
+second hook mechanism and a ghost home carries no executable extension code.
 
-`ghost hooks show` prints `{ path, document }` and `ghost hooks set <file>` replaces the
-document with the file, which must be the document itself (`hooks` at its top level), so a
-ghost asked for a hook can write one. This file configures Ghost's machine-level
-awaited command hooks. They run for every turn,
-and commands run with the daemon user's permissions. It is therefore
-a trusted machine configuration
-surface, not portable ghost data.
-
-There is no second hook mechanism. A ghost home carries no executable
-extension code; everything a hook does is a command in `hooks.json`.
-
-Each machine command runs in an owned process group. Abort, timeout, or more than 1 MiB of stdout terminates the whole
-descendant tree (TERM, then KILL after 3 s) and drains its pipes before the
-lifecycle boundary returns; the last 8 KiB of stderr is kept for a block
-reason. A hook ends with its own process: output still arriving 2 s
-after it exits is dropped, so a descendant that left the group (`setsid job &`)
-and still holds the pipes cannot hold the daemon's hook promise open. A hook that cannot be
-started is logged and fails open; it never fails the owner turn or expose the
-command/error payload.
+Each machine command runs in an owned process group. Abort, timeout, or more
+than 1 MiB of stdout terminates the whole descendant tree (TERM, then KILL
+after 3 s) and drains its pipes before the lifecycle boundary returns; the
+last 8 KiB of stderr is kept for a block reason. A hook ends with its own
+process: output still arriving 2 s after it exits is dropped, so a descendant
+that left the group (`setsid job &`) and still holds the pipes cannot hold the
+daemon's hook promise open. A hook that cannot be started is logged and fails
+open; it never fails the owner turn or exposes the command/error payload.
 
 ## `session_stop` protocol
 
@@ -96,21 +87,18 @@ contains the same message directly:
 }
 ```
 
-`messages` exposes only that
-pass, its content Ghost's assistant parts (`thinking`, `text`, and `toolCall`
-with its `output`, and `failed: true` on a call that failed).
-`owner_prompt` is the owner's request and `turn_id` a UUID naming it; both
-stay fixed across hook continuations, and every owner request, a queued
-follow-up included, gets a fresh `turn_id`.
-A blocking result is injected the way Codex and Claude Code inject Stop feedback: a
-user-role prompt whose text is `Stop hook feedback:` plus the reason, so the
-latest instruction is the hook's reason rather than a repeat of `owner_prompt`.
+`messages` exposes only that pass, its content Ghost's assistant parts
+(`thinking`, `text`, and `toolCall` with its `output`, and `failed: true` on a
+call that failed). `owner_prompt` is the owner's request and `turn_id` a UUID
+naming it; both stay fixed across hook continuations, and every owner request,
+a queued follow-up included, gets a fresh `turn_id`.
 `transcript_path` is the conversation log on disk
 ([`conversation_log.rs`](../packages/daemon/src/conversation_log.rs)), one JSON
 object per line, so a hook can review the whole owner turn, not just the
-current pass: an owner message is `{"type":"user","text"}` with no `origin`; a
-follow-up or hook continuation carries `origin` `"follow_up"` or `"hook"`.
-Skip any record type you do not know. It is untrusted content exactly like `messages`.
+current pass: an owner message is `{"type":"user","text"}` with no `origin`;
+follow-ups, hook continuations, and inbox items carry `origin` `"follow_up"`,
+`"hook"`, or `"inbox"`. Skip any record type you do not know. It is untrusted
+content exactly like `messages`.
 
 Exit 0 with no output or `{}` accepts the pass. Either response below requests a
 continuation:
@@ -124,8 +112,8 @@ continuation:
 ```
 
 `continue`/`decision` without non-empty context is ignored. Exit 2 also blocks,
-using stderr as the reason. Other exit codes, malformed output,
-and timeouts are logged and fail open.
+using stderr as the reason (or a default message if stderr is empty). Other
+exit codes, malformed output, and timeouts are logged and fail open.
 Handlers are cancelled when the turn is stopped.
 
 The owner's queued follow-up outranks a hook: Ghost skips `session_stop` for a
@@ -136,9 +124,12 @@ turn is waiting on the owner, and a continuation is not their answer. Ghost sets
 `stop_hook_active: true` on continuation passes. The hook owns its
 continuation policy, the same way Codex Stop hooks do: Ghost will keep honoring
 a blocking result until the hook accepts, the turn is stopped, or the hook fails
-open. Use `stop_hook_active` to avoid a loop that will never resolve. The
-continuation reason is a Codex-style user-role prompt (`Stop hook feedback:`)
-and Ghost shows it in the transcript as a dim "Stop hook" row.
+open. Use `stop_hook_active` to avoid a loop that will never resolve. A
+blocking result is injected as a user-role prompt (`Stop hook feedback:\n` plus
+the reason), so the latest instruction is the hook's reason rather than a
+repeat of `owner_prompt`. In client views, `ghost show` prints it under
+`**Stop hook:**`, `ghost say` prints `Stop hook · <reason>` on stderr, and the
+page folds it under "A stop hook had the ghost go on".
 
 Trusted command hooks that need a classifier can invoke
 `ghostd hook-complete`. It reads
@@ -155,14 +146,13 @@ completion.
 
 ## Status and editing
 
-The hooks that run are exactly the handlers in the `hooks.json` the daemon
-admitted. `GET /api/hooks/config` returns `{ path, document }`:
-that file as one object and its absolute path; `ghost hooks` reads it there, showing a handler without a `name` or
-`description` with the defaults above. `PUT
-/api/hooks/config` with a whole document validates it with the same loader,
-which refuses a top-level key other than `hooks` (so a pasted `{ path,
-document }` reply cannot empty the file), writes it atomically, and swaps the
-live command hooks. A rejected document
-is a 400 naming the offending field and changes nothing. Changes apply at the
-next boundary.
+The active hooks are the handlers in the `hooks.json` the daemon admitted.
+`GET /api/hooks/config` (and `ghost hooks show`) returns `{ path, document }`;
+`ghost hooks` displays the table of handlers using the defaults for missing
+`name` or `description`. `PUT /api/hooks/config` (and `ghost hooks set <file>`, where `<file>` is the
+document itself with `hooks` at the top level) validates the document with the
+same loader (refusing stray keys so a pasted `{ path, document }` reply cannot
+empty the file), writes it atomically, and swaps the live handlers for the next
+boundary. A rejected document returns 400 naming the offending field and changes
+nothing.
 

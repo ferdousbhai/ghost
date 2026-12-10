@@ -148,16 +148,16 @@ Every canary uses its own ghost home.
 
 ## Rollback
 
-- **Code.** `git revert <sha>` in the checkout, `cargo build --release --locked`, restart. The
-  commit that broke it and the revert that fixed it are both in `git log`, and
-  the reason for each restart is in `journalctl --user -u 'ghost-restart-*'`.
-- **The conversation and the ghost home.** Starting over moves the
-  conversation to Trash, where it can be restored. Nothing in Ghost removes a
-  ghost home; to remove one yourself, `gio trash` it (`gio trash --restore`
-  puts it back), never `rm -r`.
-- **The system.** Omarchy wraps snapper: `omarchy-snapshot create` before a
-  risky change, `omarchy-snapshot restore` to go back. Both need sudo, and
-  `create` does nothing useful until snapper has a config.
+- For code, run `git revert <sha>` in the checkout, `cargo build --release --locked`,
+  and restart. Both the commit that broke it and the revert stay in `git log`,
+  and the reason for each restart is in `journalctl --user -u 'ghost-restart-*'`.
+- For the conversation or ghost home, starting over moves the conversation to
+  Trash where it can be restored. Nothing in Ghost removes a ghost home; to
+  remove one yourself, use `gio trash` (`gio trash --restore` puts it back),
+  never `rm -r`.
+- For the system, Omarchy wraps snapper: `omarchy-snapshot create` before a
+  risky change and `omarchy-snapshot restore` to go back (both need sudo, and
+  `create` requires an existing snapper config).
 
 Never `rm -rf` a checkout. `git` already holds every state worth returning to.
 

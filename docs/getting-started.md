@@ -7,13 +7,11 @@ What the pieces are, and why Ghost stops where it does, is in
 
 ## 0. What you need
 
-- **Omarchy**. Ghost depends on that desktop; there is no generic
-  Arch/Hyprland support promise.
-- **The package's dependencies** —
-  pacman installs them with the package.
-- **A model to answer.** One Omarchy's engine has set up on this machine,
-  so your notes, chats, mail and files stay on the computer, or a cloud
-  model you choose ([section 5](#5-the-model)). Without one Ghost answers nothing.
+- Omarchy. Ghost depends on that desktop; there is no generic Arch/Hyprland
+  support promise.
+- A model to answer: either a local model set up by Omarchy's engine (so your
+  notes, chats, mail, and files stay on the computer) or a cloud model you
+  choose ([section 5](#5-the-model)). Without one, Ghost answers nothing.
 
 ## 1. Install the package
 
@@ -55,21 +53,17 @@ which the ghost does not read. Say "set up my
 accounts" at any time to do it again or add one (`ghost help setup` is its
 recipe).
 
-Nothing else to install: a ghost reads the product index with `ghost help
-products`. It lists the recommended products; the ghost installs a product
-when needed, and the product installs its own skill
-(`<cli> skill install`). Ghost uses
-these product CLIs from the model's shell, reading each one's skill; no
-daemon integration is needed.
+The ghost reads the product index with `ghost help products` and installs a
+needed product and its skill (`<cli> skill install`) from the shell; no daemon
+integration is needed. Each skill explains how to detect and install its CLI
+and use existing accounts. The owner completes sign-in windows and keeps
+passwords and recovery keys out of chat. Installing a package does not
+authorize sending messages, changing mail routing, or restoring or syncing
+files.
 
-Each skill explains how to detect and install its missing CLI and use existing
-accounts. The owner completes sign-in windows and keeps passwords/recovery keys
-out of chat. Installing a package does not authorize sending messages, changing
-mail routing, or restoring/syncing files.
-
-A ghost sees the
-same skills your agents do (`~/.agents/skills`); Ghost adds none of its own. Source checkouts are
-never loaded into the conversation automatically. No daemon restart is needed.
+A ghost sees the same skills your agents do (`~/.agents/skills`); Ghost adds
+none of its own. Source checkouts are never loaded into the conversation
+automatically, and no daemon restart is needed.
 
 ## 2. Where shared notes go
 
@@ -117,7 +111,7 @@ To replace it, delete the file and `systemctl --user restart ghostd`.
 ## 4. Your ghost
 
 Each machine has one ghost, at home in `~/.local/share/ghost/`. The first time
-ghostd starts it makes that directory with a seeded `instructions.md`;
+ghostd starts it makes that directory with a seeded `instructions.md`.
 The ghost has no name: it is your ghost on this machine, and `ghost status`
 says so. The file is its instructions: how it writes,
 how it shows things, and what you told it to do always; `ghost instructions`
@@ -136,17 +130,17 @@ leaves them.
 
 The ghost can be told what arrived while you were away. Name each app's
 watch command under `events` in `~/.config/ghost/config.json`, for example
-`{ "events": { "mail": ["cloudmail", "watch"], "whatsapp": ["wacli", "watch"] } }`,
-and restart ghostd. The ghost is then handed who each new item is from and
-its first line with your next message, and `ghost inbox` lists what waits.
-HEY's own command is watched with
+`{ "events": { "mail": ["cloudmail", "watch"], "whatsapp": ["wacli", "watch"] } }`;
+ghostd picks up changes within seconds, with no restart. The ghost is then
+handed who each new item is from and its first line with your next message,
+and `ghost inbox` lists what waits. HEY's command is watched with
 `"hey": ["hey", "watch", "--json", "--events", "new", "--since", "{since}"]`;
-name it or a Cloudmail before 0.10.1 that has your HEY account linked, not
-both, or the same mail is told twice. iCloud's are
+do not watch both `hey` and a Cloudmail account covering the same HEY mailbox,
+or the same mail is reported twice. iCloud's watchers are
 `"mail": ["icloud", "mail", "watch"]`,
 `"calendar": ["icloud", "calendar", "watch"]` (an event 10 minutes before it
-starts) and `"reminders": ["icloud", "reminders", "watch"]` (a reminder
-falling due). Google has no watcher yet: `gwscli` has no watch command.
+starts), and `"reminders": ["icloud", "reminders", "watch"]` (a reminder
+falling due). Google has no watcher yet because `gwscli` has no watch command.
 Nothing is watched until you name it, and the ghost never starts a turn for
 what arrives.
 
@@ -192,13 +186,12 @@ print. It is the model `pi` is set to, under your sign-in for it; `ghost
 model local` goes back, and `ghost model` or `ghost status` says which
 answers. Ghost never chooses a cloud model by itself.
 
-The model has two tools, a shell that runs as you and a question to you
-with answers to pick from, and Ghost has no
-model picker or provider login of its own. For work on code it runs your coding
-agent (Claude Code, Codex, or Antigravity, when it is your Omarchy default
-agent) by that agent's own command, in the
+The model has two tools: a shell that runs as you, and a question tool with
+answers to pick from. The models and provider sign-ins belong to `pi`; Ghost
+keeps neither. For work on code it runs a coding agent you already have
+(Claude Code, Codex, or Antigravity) by that agent's own command, in the
 project's directory, with that agent's own sign-in. What it hands that agent
-leaves the machine; with a model on your machine, nothing else does.
+leaves the machine; with a local model, nothing else does.
 
 ## 6. First conversation
 
@@ -209,10 +202,6 @@ ghost. `Ctrl+C` stops a running turn. The rest of what the bar does is in
 [its README](https://github.com/ferdousbhai/ghost/blob/master/packages/bar/README.md).
 It is one conversation, and `ghost show` in a terminal lists all of it, the
 ghost's reasoning and commands included.
-
-Your notes, mail, photos and the rest stay in their own apps. The ghost
-reaches them through each app's command line, and installs or connects one
-when you ask it to (`ghost help products` is its guide).
 
 When the ghost needs a decision it asks instead of guessing, with the ways
 forward as answers to pick from, the one it recommends first; your next
@@ -293,25 +282,27 @@ leaves the ghost home, the conversation, tokens, and your documents untouched.
 
 ## 9. Optional, once you are talking
 
-- **Use websites.** Install agent-browser; `ghost help browser` covers signed-in Chromium
-  setup, shared-session tab locking, and cleanup.
-- **Talk instead of typing.** Omarchy's dictation types into the bar's
-  prompt as into any app; the prompt shows the key that starts it. Ghost adds no speech stack of its own.
-- **Hooks.** [hooks.md](hooks.md); a ghost can write its own with `ghost hooks`.
-- **Remote access.** Tailscale Serve is the opt-in: `tailscale serve --bg --https=443 http://127.0.0.1:7717`
-  turns it on and `tailscale serve --https=443 off` turns it off. `ghost
-  status` then prints the summonghost.com link that adds this machine to the
-  page, the phone client ([mobile](mobile.md)); your other computers reach it
-  with their own bar and `ghost` command ([From another machine](#from-another-machine)).
-  Only your own login gets in. On a
-  phone, the camera attaches photos; dictate
-  with the keyboard's own mic.
+- For websites, install `agent-browser`; `ghost help browser` covers signed-in
+  Chromium setup, shared-session tab locking, and cleanup.
+- To talk instead of typing, use Omarchy's dictation, which types into the
+  bar's prompt as into any app (the prompt shows the key that starts it); Ghost
+  adds no speech stack of its own.
+- For stop hooks, see [hooks.md](hooks.md); a ghost can write its own with
+  `ghost hooks`.
+- For remote access, Tailscale Serve is the opt-in:
+  `tailscale serve --bg --https=443 http://127.0.0.1:7717` turns it on and
+  `tailscale serve --https=443 off` turns it off. `ghost status` then prints
+  the summonghost.com link that adds this machine to the phone client
+  ([mobile](mobile.md)); your other computers reach it with their own bar and
+  `ghost` command ([From another machine](#from-another-machine)). Only your
+  own login gets in. On a phone, the camera attaches photos and the keyboard's
+  mic handles dictation.
 
 ## 10. If something is wrong
 
 | Symptom | Check |
 |---|---|
-| `cannot reach ghostd` / "ghostd is not answering" | `systemctl --user status ghostd.service`; `journalctl --user -u ghostd -e` |
+| `cannot reach ghostd` | `systemctl --user status ghostd.service`; `journalctl --user -u ghostd -e` |
 | `unauthorized` (exit 4) | `ghostd api-token` as the owner; the bar and CLI read `~/.local/state/ghost/api-token` |
 | A turn fails at once | `ghost model` says what answers, or that nothing does; `journalctl --user -u ghostd -e` has the error |
 
