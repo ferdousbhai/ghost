@@ -44,13 +44,24 @@ if (( ! dry_run )) && git rev-parse -q --verify "refs/tags/$tag" >/dev/null; the
   printf 'tag %s already exists\n' "$tag" >&2
   exit 1
 fi
-# Before anything is committed or pushed: a release ends in `gh release`.
+# Before anything is committed or pushed: a release ends in `gh release`, and
+# docs/getting-started.md must pin a release whose install.sh matches this tree's.
 (( dry_run )) || gh auth status >/dev/null
+pinned=$(sed -n 's|^curl -fsSLO https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$source_root/docs/getting-started.md" | sort -u)
+if [[ $pinned != "$version" ]]; then
+  [[ $pinned =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && git -C "$source_root" show "v$pinned:packaging/release/install.sh" 2>/dev/null | cmp -s - "$source_root/packaging/release/install.sh" \
+    || { echo "docs/getting-started.md installs from v${pinned:-?}, whose install.sh is not this release's. Point it at v$version (and its SHA-256) first." >&2; exit 1; }
+fi
 current="$(bash "$script_root/verify-release-version.sh" "$source_root")"
 if [[ "$current" != "$version" ]]; then
   # Refused before any manifest is touched, so a typo leaves a clean tree.
   bash "$script_root/verify-release-version.sh" --valid "$version"
-  sed -i "/^\[workspace.package\]$/,/^\[/ s/^version = \"$current\"$/version = \"$version\"/" "$source_root/Cargo.toml"
+  escaped_current="${current//./\\.}"
+  sed -i "/^\[workspace.package\]$/,/^\[/ s/^version = \"$escaped_current\"$/version = \"$version\"/" "$source_root/Cargo.toml"
+  [[ "$(bash "$script_root/verify-release-version.sh" "$source_root")" == "$version" ]] || {
+    printf 'failed to update version in Cargo.toml\n' >&2
+    exit 1
+  }
   # The lockfile names both crates' version too.
   cargo update --workspace --offline --quiet
   git commit -q -am "release: $version"
@@ -68,6 +79,7 @@ if (( ! dry_run )); then
 fi
 commit="$(git rev-parse 'HEAD^{commit}')"
 work="$script_root/work"
+trap 'rm -rf -- "$work"' EXIT
 rm -rf -- "$out" "$work"
 mkdir -p -- "$out"
 
@@ -98,14 +110,6 @@ rm -rf -- "$work"
 
 # The installer itself, and the Install menu's steps it ends with.
 install -m 755 -- "$source_root/packaging/release/install.sh" "$out/install.sh"
-# The docs' install command names a release and the SHA-256 its install.sh must
-# have (test-install-script.sh holds that to this tree's file). The release it
-# names is this one, or an earlier one that published this same file.
-pinned=$(sed -n 's|^curl -fsSLO https://github.com/.*/releases/download/v\([0-9.]*\)/install.sh$|\1|p' "$source_root/docs/getting-started.md" | sort -u)
-if [[ $pinned != "$version" ]]; then
-  [[ $pinned =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && git -C "$source_root" show "v$pinned:packaging/release/install.sh" 2>/dev/null | cmp -s - "$out/install.sh" \
-    || { echo "docs/getting-started.md installs from v${pinned:-?}, whose install.sh is not this release's. Point it at v$version (and its SHA-256) first." >&2; exit 1; }
-fi
 installer_sha=$(sha256sum "$out/install.sh" | cut -d' ' -f1)
 install -m 755 -- "$source_root/packaging/omarchy/bin/omarchy-install-ai-ghost" "$out/omarchy-install-ai-ghost"
 

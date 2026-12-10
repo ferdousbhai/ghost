@@ -19,9 +19,7 @@ import qs.Commons as Commons
 Item {
   id: root
 
-  property var shell: null
-
-  readonly property string folder: (Quickshell.env("XDG_RUNTIME_DIR") || "/run/user/" + Quickshell.env("UID")) + "/ghost"
+  readonly property string folder: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/ghost" : ""
   // A file older than this is a daemon that is gone, as the widget reads it.
   readonly property int oldAfter: 120
 
@@ -64,12 +62,19 @@ Item {
 
   FileView {
     id: view
-    path: root.folder + "/state.json"
-    watchChanges: true
+    path: root.folder !== "" ? root.folder + "/state.json" : ""
+    watchChanges: root.folder !== ""
     printErrors: false
     onLoaded: root.read(view.text())
     onLoadFailed: root.read("")
     onFileChanged: reload()
+  }
+
+  // Ensure the runtime directory exists before watching, even if Glow loads before ghostd or Widget.
+  Process {
+    running: root.folder !== ""
+    command: ["mkdir", "-p", "-m", "700", root.folder]
+    onExited: view.reload()
   }
 
   Timer {
@@ -174,6 +179,13 @@ Item {
           readonly property int samples: 16
           readonly property int slices: 12
           property var stops: []
+          readonly property var stopPositions: {
+            var positions = []
+            for (var i = 0; i < edgeWindow.samples; i++) {
+              positions.push(root.ringAt(edgeWindow.edge, i / (edgeWindow.samples - 1) * edgeWindow.length, edgeWindow.across, edgeWindow.down))
+            }
+            return positions
+          }
 
           Component {
             id: stop
@@ -189,10 +201,10 @@ Item {
           }
 
           function paint() {
-            if (!edgeWindow.visible || edgeWindow.stops.length === 0) return
+            if (!edgeWindow.visible || edgeWindow.stops.length === 0 || edgeWindow.perimeter <= 0) return
+            var positions = edgeWindow.stopPositions
             for (var i = 0; i < edgeWindow.stops.length; i++) {
-              var s = root.ringAt(edgeWindow.edge, i / (edgeWindow.samples - 1) * edgeWindow.length, edgeWindow.across, edgeWindow.down)
-              edgeWindow.stops[i].color = root.glowAt(s, edgeWindow.perimeter, edgeWindow.from)
+              edgeWindow.stops[i].color = root.glowAt(positions[i], edgeWindow.perimeter, edgeWindow.from)
             }
           }
 

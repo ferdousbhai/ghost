@@ -20,7 +20,9 @@ if [[ "$ref" == --worktree ]]; then
     cd "$source_root"
     git ls-files -co --exclude-standard -z \
       | while IFS= read -r -d '' path; do
-          [[ -e "$path" || -L "$path" ]] && printf '%s\0' "$path"
+          if [[ -e "$path" || -L "$path" ]]; then
+            printf '%s\0' "$path"
+          fi
         done \
       | tar --null --files-from=- --sort=name --format=gnu \
           --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \

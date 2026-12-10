@@ -22,12 +22,12 @@ install -Dm644 "$source_root/packages/daemon/contrib/ghostd.service" \
 for unit in ghost-review.service ghost-review.timer; do
   install -Dm644 "$source_root/packages/daemon/contrib/$unit" "$pkgdir/usr/lib/systemd/user/$unit"
 done
-install -Dm644 "$source_root/README.md" "$pkgdir/usr/share/doc/ghost/README.md"
-install -Dm644 "$source_root/CONTRACTS.md" "$pkgdir/usr/share/doc/ghost/CONTRACTS.md"
+install -Dm644 "$source_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+install -Dm644 "$source_root/CONTRACTS.md" "$pkgdir/usr/share/doc/$pkgname/CONTRACTS.md"
 # The installed README and CONTRACTS.md link into docs/. Ship those
 # link targets so the relative references resolve inside the package.
 for doc in "$source_root"/docs/*.md; do
-  install -Dm644 "$doc" "$pkgdir/usr/share/doc/ghost/docs/${doc##*/}"
+  install -Dm644 "$doc" "$pkgdir/usr/share/doc/$pkgname/docs/${doc##*/}"
 done
 
 # The bar is what the launcher entry summons, named by its app id so
@@ -84,8 +84,10 @@ fi
 
 # The recipe's path remap held: no binary names the builder's cargo directory
 # or home in a panic message.
-builder_paths=("${CARGO_HOME:-$HOME/.cargo}/")
-[[ "$HOME" == / ]] || builder_paths+=("$HOME/")
+builder_paths=()
+cargo_home="${CARGO_HOME:-${HOME:-}/.cargo}"
+[[ -n "$cargo_home" && "$cargo_home" != / ]] && builder_paths+=("${cargo_home%/}/")
+[[ -n "${HOME:-}" && "$HOME" != / ]] && builder_paths+=("${HOME%/}/")
 for name in ghostd ghost ghost-bar; do
   for path in "${builder_paths[@]}"; do
     ! grep -aqF -- "$path" "$pkgdir/usr/bin/$name" || refuse "$name contains the builder's path $path"

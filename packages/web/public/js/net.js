@@ -23,14 +23,15 @@ export function normalizeHost(input, tailnet = "") {
   const [rawName, port = ""] = parts;
   let name = (rawName || "").replace(/\.$/, "");
   if (!name) return null;
+  let portNum = 0;
   if (port) {
-    const num = Number(port);
-    if (!/^\d{1,5}$/.test(port) || num < 1 || num > 65535) return null;
+    portNum = Number(port);
+    if (!/^\d{1,5}$/.test(port) || portNum < 1 || portNum > 65535) return null;
   }
   if (!name.includes(".") && tailnet) name += "." + tailnet;
   if (name.length > 253 || !name.endsWith(".ts.net")) return null;
   if (name.split(".").some((part) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))) return null;
-  return port && port !== "443" ? name + ":" + port : name;
+  return portNum && portNum !== 443 ? name + ":" + portNum : name;
 }
 
 /** The machine's own name: the first label of its tailnet address. */
@@ -66,7 +67,8 @@ export async function diagnose(host) {
     );
   }
   try {
-    await fetch(base(host) + "/api/remote/whoami", { mode: "no-cors", cache: "no-store", credentials: "omit" });
+    const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(5000) : undefined;
+    await fetch(base(host) + "/api/remote/whoami", { mode: "no-cors", cache: "no-store", credentials: "omit", signal });
     return new MachineError(
       "outdated",
       `Ghost on ${name} doesn't let this app in. Update Ghost on ${name}, or check that its remote.apps setting includes https://summonghost.com.`,
@@ -102,12 +104,12 @@ function refusal(host, status, error) {
 }
 
 /** One raw request to a machine; network failures come back explained. */
-export async function request(host, path, init = {}) {
+export async function request(host, path, { diagnose: explain = true, ...init } = {}) {
   let response;
   try {
     response = await fetch(base(host) + "/api" + path, { cache: "no-store", credentials: "omit", ...init });
   } catch (error) {
-    if (init.signal?.aborted) throw error;
+    if (!explain || init.signal?.aborted) throw error;
     throw await diagnose(host);
   }
   if (!response.ok) {
@@ -118,8 +120,8 @@ export async function request(host, path, init = {}) {
 }
 
 /** A JSON request; a body object is sent as JSON. */
-export async function api(host, path, { method = "GET", body, signal } = {}) {
-  const init = { method, signal };
+export async function api(host, path, { method = "GET", body, signal, diagnose: explain = true } = {}) {
+  const init = { method, signal, diagnose: explain };
   if (body !== undefined) {
     if (body instanceof Blob) {
       init.body = body;

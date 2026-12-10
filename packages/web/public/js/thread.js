@@ -16,8 +16,8 @@ export const link = (host) => "#/" + (host ? encodeURIComponent(host) : "");
 
 /** An attachment line, `![image](attachments/<file>)`, gives its path; any other line gives null. */
 export function attachmentOf(line) {
-  const t = line.trim(), at = t.indexOf("](attachments/");
-  return t.startsWith("![") && t.endsWith(")") && at > 0 && !t.slice(at + 2, -1).includes(" ") ? t.slice(at + 2, -1) : null;
+  const m = /^!\[[^\]]*\]\((attachments\/[^\s)]+)\)$/.exec(line.trim());
+  return m ? m[1] : null;
 }
 
 const words = (parts) => parts.filter((p) => p.type === "text" && p.text?.trim()).map((p) => p.text).join("\n\n");
@@ -31,8 +31,13 @@ const ICLOUD = {
   mail: "Mail", calendar: "Calendar", contacts: "Contacts", notes: "Notes", reminders: "Reminders", photos: "Photos",
   findmy: "Find My", drive: "iCloud Drive",
 };
-const appOf = (source) =>
-  source.app === "icloud" ? ICLOUD[String(source.id ?? "").split(":")[0]] || "iCloud" : APPS[source.app] || source.app;
+const appOf = (source) => {
+  if (source.app === "icloud") {
+    const kind = String(source.id ?? "").split(":")[0];
+    return Object.hasOwn(ICLOUD, kind) ? ICLOUD[kind] : "iCloud";
+  }
+  return Object.hasOwn(APPS, source.app) ? APPS[source.app] : source.app;
+};
 
 /** A card of one item the ghost looked at: `{ app, title, about, text }`; null for a value that is not one. */
 export function card(source, locale) {
@@ -149,16 +154,27 @@ export function fold(messages, ev) {
     if (messages.at(-1)?.role !== "assistant") add("assistant", []);
     return messages.at(-1).content;
   };
-  const call = () => messages.flatMap((m) => m.content).find((p) => p.type === "toolCall" && p.id === ev.id);
+  const call = () => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const parts = messages[i].content;
+      for (let j = parts.length - 1; j >= 0; j--) {
+        if (parts[j].type === "toolCall" && parts[j].id === ev.id) return parts[j];
+      }
+    }
+    return undefined;
+  };
   if (ev.type === "pass") {
     if (messages.at(-1)?.role === "assistant" && messages.at(-1).content.length) add("assistant", []);
   } else if (ev.type === "owner_message") {
     add("user", [{ type: "text", text: ev.text }]);
+  } else if (ev.type === "session_stop_continued") {
+    if (typeof ev.reason === "string" && ev.reason.trim()) add("hook", [{ type: "text", text: ev.reason }]);
   } else if (ev.type === "thinking") {
-    const parts = said(), last = parts.at(-1);
+    if (typeof ev.delta !== "string") return null;
     // A notice is told from reasoning by its words alone, and is never part of it.
-    if (["Loading the local model", "Retrying"].some((start) => ev.delta.trimStart().startsWith(start))) return ev.delta.trim();
-    else if (last?.type === "thinking") last.text += ev.delta;
+    if (["Loading the local model", "Retrying", "Handing off"].some((start) => ev.delta.trimStart().startsWith(start))) return ev.delta.trim();
+    const parts = said(), last = parts.at(-1);
+    if (last?.type === "thinking") last.text += ev.delta;
     else parts.push({ type: "thinking", text: ev.delta.trimStart() });
   } else if (ev.type === "text_start") {
     said().push({ type: "text", text: "" });

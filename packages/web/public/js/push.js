@@ -34,8 +34,8 @@ const publicPoint = (key) => Uint8Array.from([4, ...unb64(key.x), ...unb64(key.y
 async function current() {
   if (!supported() || Notification.permission !== "granted") return null;
   const key = savedKey();
-  const registration = await navigator.serviceWorker.ready;
-  const subscription = await registration.pushManager.getSubscription();
+  const registration = await navigator.serviceWorker.getRegistration();
+  const subscription = registration ? await registration.pushManager.getSubscription() : null;
   if (!key || !subscription) return null;
   // A subscription made with a key this browser no longer has can never be signed for.
   const bound = subscription.options.applicationServerKey;
@@ -67,17 +67,22 @@ export async function sync(host) {
  * test said; throws when the browser refuses.
  */
 export async function enable(hosts) {
+  if (!hosts.length) throw new Error("No online machine to register alerts with.");
   if ((await Notification.requestPermission()) !== "granted") throw new Error("This browser is blocking alerts from summonghost.com.");
   const registration = await navigator.serviceWorker.ready;
   let key = savedKey();
-  const stale = await registration.pushManager.getSubscription();
-  if (stale && (!key || b64(stale.options.applicationServerKey || []) !== b64(publicPoint(key)))) await stale.unsubscribe();
   if (!key) {
     const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign"]);
     const { d, x, y } = await crypto.subtle.exportKey("jwk", pair.privateKey);
     key = { d, x, y };
-    localStorage.setItem(KEY, JSON.stringify(key));
+    try {
+      localStorage.setItem(KEY, JSON.stringify(key));
+    } catch {
+      throw new Error("This browser isn't allowing site storage, so alerts can't be saved here.");
+    }
   }
+  const stale = await registration.pushManager.getSubscription();
+  if (stale && b64(stale.options.applicationServerKey || []) !== b64(publicPoint(key))) await stale.unsubscribe();
   const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: publicPoint(key) });
   const mine = { subscription, key };
   const payload = body(mine);
@@ -85,8 +90,11 @@ export async function enable(hosts) {
     hosts.map((host) => api(host, "/push/subscription", { method: "PUT", body: payload }).then(() => host, () => null)),
   );
   const taken = results.filter(Boolean);
-  let test = null;
-  if (taken.length) test = await api(taken[0], "/push/test", { method: "POST", body: { endpoint: subscription.endpoint } }).catch(() => null);
+  if (!taken.length) {
+    await subscription.unsubscribe().catch(() => {});
+    return { taken, test: null };
+  }
+  const test = await api(taken[0], "/push/test", { method: "POST", body: { endpoint: subscription.endpoint } }).catch(() => null);
   return { taken, test };
 }
 

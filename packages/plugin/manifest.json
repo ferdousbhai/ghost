@@ -4,10 +4,9 @@
   "name": "Ghost",
   "version": "1.0.0",
   "author": "Ferdous Bhai",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "description": "Your ghost in the bar: at rest, yellow while it works, and lit when it has answered or has a question for you, which a ring of light round the screen's edges says too for a few seconds. A click summons it to ask something; a right click drops a card with what answers, what it is doing, its question with the answers to pick from, and whether your phone can reach it. Its tooltip says what the ghost is doing while it works; its card shows no word of the conversation but an open question. Needs the ghost package.",
   "kinds": ["service", "bar-widget"],
-  "keepLoaded": true,
   "entryPoints": {"service": "Glow.qml", "barWidget": "Widget.qml"},
   "barWidget": {
     "displayName": "Ghost",

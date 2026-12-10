@@ -17,7 +17,7 @@ self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim(
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== "GET" || url.origin !== self.location.origin) return;
-  const key = event.request.mode === "navigate" && url.pathname === "/" ? "/" : url.pathname;
+  const key = url.pathname;
   if (!SHELL.includes(key)) return;
   event.respondWith(
     fetch(event.request)
@@ -44,13 +44,22 @@ function shown(alert, origin) {
   return { title: String(alert?.title || "Ghost"), body: String(alert?.body || ""), url, tag: host ? "ghost:" + host : "ghost" };
 }
 
+function samePage(a, b) {
+  try {
+    const ua = new URL(a, self.location.origin), ub = new URL(b, self.location.origin);
+    return ua.origin === ub.origin && ua.pathname === ub.pathname && decodeURIComponent(ua.hash) === decodeURIComponent(ub.hash);
+  } catch {
+    return a === b;
+  }
+}
+
 // A ghost finished a turn. The chat the owner is looking at needs no alert.
 self.addEventListener("push", (event) => {
   let alert = {};
   try { alert = event.data.json(); } catch {}
   const { title, body, url, tag } = shown(alert, self.location.origin);
   event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((open) => {
-    if (open.some((client) => client.focused && client.url === url)) return;
+    if (open.some((client) => client.focused && samePage(client.url, url))) return;
     return self.registration.showNotification(title, { body, tag, icon: "/icons/icon-192.png", badge: "/icons/icon-192.png", data: { url } });
   }));
 });
@@ -59,7 +68,12 @@ self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const url = event.notification.data?.url || "/";
   event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((open) => {
-    const app = open.find((client) => new URL(client.url).origin === self.location.origin);
-    return app ? app.navigate(url).then((client) => (client || app).focus()) : self.clients.openWindow(url);
+    const exact = open.find((client) => samePage(client.url, url));
+    if (exact) return exact.focus();
+    const app = open.find((client) => {
+      const u = new URL(client.url);
+      return u.origin === self.location.origin && u.pathname === "/";
+    });
+    return app ? app.navigate(url).then((client) => (client || app).focus(), () => self.clients.openWindow(url)) : self.clients.openWindow(url);
   }));
 });

@@ -61,5 +61,5 @@ check() {
 
 package() {
   cd -- "$srcdir/ghost-${pkgver}"
-  bash packaging/release/install-payload.sh . target/release "$pkgdir" "$pkgname"
+  bash packaging/release/install-payload.sh . "${CARGO_TARGET_DIR:-target}/release" "$pkgdir" "$pkgname"
 }

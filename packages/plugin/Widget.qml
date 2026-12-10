@@ -26,7 +26,7 @@ BarWidget {
   // seconds, was left by one that was killed.
   readonly property int oldAfter: 120
   // Where the file is; a preview of the widget points it elsewhere.
-  property string folder: Quickshell.env("XDG_RUNTIME_DIR") + "/ghost"
+  property string folder: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/ghost" : ""
   // The file is only a file, and a question is the model's words: neither
   // is trusted to be short.
   readonly property int nameLength: 64
@@ -76,13 +76,13 @@ BarWidget {
   function read(text) {
     try { root.said = JSON.parse(text) } catch (e) { root.said = {} }
     if (!root.said || typeof root.said !== "object") root.said = {}
-    var left = Number(root.said.at) > 0 ? Number(root.said.at) + root.oldAfter - Date.now() / 1000 : 0
+    var left = Number(root.said.at) > 0 ? Math.min(root.oldAfter, Number(root.said.at) + root.oldAfter - Date.now() / 1000) : 0
     root.fresh = left > 0
     // Nothing tells of a daemon that was killed, so the file's own age has
     // to: one timer, set for the moment it goes old, which a living
     // daemon's next word sets again long before it runs out.
     if (root.fresh) {
-      old.interval = Math.ceil(left * 1000)
+      old.interval = Math.max(1000, Math.ceil(left * 1000))
       old.restart()
     } else {
       old.stop()
@@ -90,8 +90,8 @@ BarWidget {
   }
   FileView {
     id: view
-    path: root.folder + "/state.json"
-    watchChanges: true
+    path: root.folder !== "" ? root.folder + "/state.json" : ""
+    watchChanges: root.folder !== ""
     printErrors: false
     onLoaded: root.read(view.text())
     onLoadFailed: root.read("")
@@ -107,7 +107,7 @@ BarWidget {
   // the watch is set, and ghostd may start after the bar: so the folder is
   // made here first, once, and the file read again.
   Process {
-    running: true
+    running: root.folder !== ""
     command: ["mkdir", "-p", "-m", "700", root.folder]
     onExited: view.reload()
   }
@@ -139,7 +139,17 @@ BarWidget {
   // Whether a phone can reach the ghost is asked of it when the card opens,
   // never on a timer: it means asking Tailscale.
   property var reach: null
-  onPopupOpenChanged: if (popupOpen && fresh) { reach = null; reaching.running = true; listing.running = true; loadProviders() }
+  onPopupOpenChanged: {
+    if (popupOpen && fresh) {
+      reach = null
+      reaching.running = true
+    } else if (!popupOpen) {
+      arrivedOpen = false
+    }
+  }
+  function loadModels() {
+    if (fresh) listing.running = true
+  }
 
   // The models the owner can choose from, asked of pi (through `ghost model list`) when the card opens: those of
   // the providers pi is signed in to, each `{ provider, model }`. A name is
@@ -180,7 +190,7 @@ BarWidget {
           var listed = JSON.parse(String(text)).latest
           for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 400; i++) {
             var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
-            if (/^[A-Za-z0-9._:@-]{1,64}$/.test(provider) && /^[A-Za-z0-9._:@\/-]{1,120}$/.test(model)) kept.push({ provider: provider, model: model })
+            if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9][A-Za-z0-9._:@\/-]{0,119}$/.test(model)) kept.push({ provider: provider, model: model })
           }
         } catch (e) { kept = [] }
         root.models = kept
@@ -205,7 +215,7 @@ BarWidget {
           var listed = JSON.parse(String(text)).providers
           for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 200; i++) {
             var name = String(listed[i].provider || "")
-            if (/^[A-Za-z0-9._-]{1,64}$/.test(name)) kept.push({ provider: name, signedIn: listed[i].signedIn === true })
+            if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) kept.push({ provider: name, signedIn: listed[i].signedIn === true })
           }
         } catch (e) { kept = [] }
         root.allProviders = kept
@@ -222,7 +232,14 @@ BarWidget {
     arrivedOpen = !arrivedOpen
     if (arrivedOpen) asking.running = true
   }
-  onWaitingChanged: if (waiting === 0) { arrivedOpen = false; arrived = [] }
+  onWaitingChanged: {
+    if (waiting === 0) {
+      arrivedOpen = false
+      arrived = []
+    } else if (arrivedOpen) {
+      asking.running = true
+    }
+  }
   Process {
     id: asking
     command: ["ghost", "inbox", "--json"]
@@ -244,10 +261,14 @@ BarWidget {
   }
   Process { id: choosing }
   function choose(provider, model) {
-    choosing.command = ["ghost", "model", "-q", String(provider) + "/" + String(model)]
+    var cleanProvider = String(provider), cleanModel = String(model)
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(cleanProvider) || !/^[A-Za-z0-9][A-Za-z0-9._:@\/-]{0,119}$/.test(cleanModel)) return
+    choosing.running = false
+    choosing.command = ["ghost", "model", "-q", "--", cleanProvider + "/" + cleanModel]
     choosing.running = true
   }
   function chooseLocal() {
+    choosing.running = false
     choosing.command = ["ghost", "model", "-q", "local"]
     choosing.running = true
   }
@@ -261,9 +282,9 @@ BarWidget {
   }
   function loginProvider(name) {
     var clean = String(name)
-    if (!/^[A-Za-z0-9._-]{1,64}$/.test(clean)) return
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(clean) || loggingIn.running) return
     popupOpen = false
-    loggingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost", "model", "login", clean]
+    loggingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost", "model", "login", "--", clean]
     loggingIn.running = true
   }
   Process {
@@ -275,8 +296,8 @@ BarWidget {
   }
   function logoutProvider(name) {
     var clean = String(name)
-    if (!/^[A-Za-z0-9._-]{1,64}$/.test(clean)) return
-    loggingOut.command = ["ghost", "model", "logout", "-q", clean]
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(clean) || loggingOut.running) return
+    loggingOut.command = ["ghost", "model", "logout", "-q", "--", clean]
     loggingOut.running = true
   }
   Process {
@@ -308,8 +329,9 @@ BarWidget {
   }
   Process { id: saying }
   function answer(label) {
+    if (saying.running) return
     popupOpen = false
-    saying.command = ["ghost", "say", "-q", String(label)]
+    saying.command = ["ghost", "say", "-q", "--", String(label)]
     saying.running = true
   }
   Process { id: stopping; command: ["ghost", "stop", "-q"] }

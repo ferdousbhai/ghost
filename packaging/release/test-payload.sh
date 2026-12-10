@@ -24,7 +24,10 @@ stage "$work/payload"
 [[ -x "$work/payload/usr/bin/ghost-bar" && -f "$work/payload/usr/lib/systemd/user/ghostd.service" ]]
 # The daily review's units are shipped, and nothing in the package turns the timer on.
 [[ -f "$work/payload/usr/lib/systemd/user/ghost-review.service" && -f "$work/payload/usr/lib/systemd/user/ghost-review.timer" ]]
-! grep -rn 'ghost-review' "$source_root/packaging/omarchy/pkgbuilds/ghost/ghost.install" "$source_root/packaging/omarchy/bin/omarchy-install-ai-ghost" | grep -v disable
+if grep -rn 'ghost-review' "$source_root/packaging/omarchy/pkgbuilds/ghost/ghost.install" "$source_root/packaging/omarchy/bin/omarchy-install-ai-ghost" | grep -v disable; then
+  printf 'package enables or references ghost-review unexpectedly\n' >&2
+  exit 1
+fi
 
 # What a build without the recipe's path remap leaves in a binary.
 for leaked in "$work/cargo/registry/src/x/lib.rs" "$work/home/src/ghost/main.rs"; do
@@ -55,5 +58,10 @@ if bash "$links" 2.1 "$work/plain" 2> "$work/refusal"; then
   exit 1
 fi
 grep -Eq 'needs glibc [0-9.]+, above the 2\.1 ' "$work/refusal"
+if bash "$links" 2.39 "$work/does-not-exist" 2> "$work/refusal"; then
+  printf 'check-links.sh accepted a nonexistent path\n' >&2
+  exit 1
+fi
+grep -Fq 'is missing or unreadable' "$work/refusal"
 
 printf 'Package payload check passed\n'

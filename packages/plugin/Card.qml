@@ -24,9 +24,24 @@ Column {
   readonly property var listed: widget.modelsOf(widget.showing)
   property bool picking: false
   property bool addingProvider: false
-  onPickingChanged: if (!picking) addingProvider = false
+  onPickingChanged: {
+    if (picking) card.widget.loadModels()
+    else addingProvider = false
+  }
+  Connections {
+    target: card.widget
+    function onPopupOpenChanged() {
+      if (!card.widget.popupOpen) {
+        card.picking = false
+        card.addingProvider = false
+      }
+    }
+  }
   readonly property int rows: 7
   readonly property real rowHeight: Style.font.body + Style.space(18)
+  function listHeight(count, spacing) {
+    return Math.min(count, card.rows) * (card.rowHeight + spacing) - (count > 0 ? spacing : 0)
+  }
 
   spacing: Style.space(12)
 
@@ -37,6 +52,20 @@ Column {
     font.pixelSize: Style.font.body
     elide: Text.ElideRight
     maximumLineCount: 1
+  }
+
+  component SectionHeader: Column {
+    property string title: ""
+    width: parent.width
+    spacing: Style.space(6)
+    PanelSeparator { foreground: card.ink }
+    Item { width: 1; height: Style.space(2) }
+    PanelSectionHeader {
+      visible: title !== ""
+      width: parent.width
+      text: title
+      foreground: card.ink
+    }
   }
 
   PanelHero {
@@ -61,13 +90,7 @@ Column {
     width: parent.width
     spacing: Style.space(6)
 
-    PanelSeparator { foreground: card.ink }
-    Item { width: 1; height: Style.space(2) }
-    PanelSectionHeader {
-      width: parent.width
-      text: card.words.t("card.question")
-      foreground: card.ink
-    }
+    SectionHeader { title: card.words.t("card.question") }
     Plain {
       width: parent.width
       text: card.widget.questionText
@@ -135,13 +158,7 @@ Column {
     width: parent.width
     spacing: Style.space(6)
 
-    PanelSeparator { foreground: card.ink }
-    Item { width: 1; height: Style.space(2) }
-    PanelSectionHeader {
-      width: parent.width
-      text: card.words.t("card.working")
-      foreground: card.ink
-    }
+    SectionHeader { title: card.words.t("card.working") }
     Plain {
       width: parent.width
       text: card.widget.doing !== "" ? card.widget.doing : card.words.t("doing.thinking")
@@ -162,8 +179,7 @@ Column {
     width: parent.width
     spacing: Style.space(6)
 
-    PanelSeparator { foreground: card.ink }
-    Item { width: 1; height: Style.space(2) }
+    SectionHeader {}
     Plain {
       width: parent.width
       text: card.words.t(card.widget.running ? "card.restart.busy" : "card.restart")
@@ -249,13 +265,7 @@ Column {
     width: parent.width
     spacing: Style.space(6)
 
-    PanelSeparator { foreground: card.ink }
-    Item { width: 1; height: Style.space(2) }
-    PanelSectionHeader {
-      width: parent.width
-      text: card.words.t("card.model")
-      foreground: card.ink
-    }
+    SectionHeader { title: card.words.t("card.model") }
     Rectangle {
       id: current
       width: parent.width
@@ -333,7 +343,7 @@ Column {
       id: list
       visible: card.picking && !card.addingProvider && card.listed.length > 0
       width: parent.width
-      height: Math.min(count, card.rows) * (card.rowHeight + spacing) - (count > 0 ? spacing : 0)
+      height: card.listHeight(count, spacing)
       spacing: Style.space(4)
       clip: true
       boundsBehavior: Flickable.StopAtBounds
@@ -382,7 +392,7 @@ Column {
       id: providerList
       visible: card.picking && card.addingProvider && card.widget.allProviders.length > 0
       width: parent.width
-      height: Math.min(count, card.rows) * (card.rowHeight + spacing) - (count > 0 ? spacing : 0)
+      height: card.listHeight(count, spacing)
       spacing: Style.space(4)
       clip: true
       boundsBehavior: Flickable.StopAtBounds
@@ -445,13 +455,7 @@ Column {
     width: parent.width
     spacing: Style.space(6)
 
-    PanelSeparator { foreground: card.ink }
-    Item { width: 1; height: Style.space(2) }
-    PanelSectionHeader {
-      width: parent.width
-      text: card.words.t("card.reach")
-      foreground: card.ink
-    }
+    SectionHeader { title: card.words.t("card.reach") }
     Rectangle {
       id: reachRow
       readonly property bool copies: !!card.widget.reach && card.widget.reach.on && card.widget.reach.link !== ""

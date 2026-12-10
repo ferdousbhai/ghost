@@ -21,26 +21,29 @@ if [[ -f $plugin/manifest.json ]]; then
   # -T, because plain `ln -sfn` onto an existing directory makes the link inside
   # it and still succeeds; a real directory there is refused with the remedy.
   plugin_link="$HOME/.config/omarchy/plugins/ferdousbhai.ghost"
-  if ! ln -sfnT "$plugin" "$plugin_link" 2>/dev/null; then
+  if [[ -d $plugin_link && ! -L $plugin_link ]]; then
     echo "$plugin_link is a real directory, probably from an older install." >&2
     echo "Set it aside with  omarchy plugin remove ferdousbhai.ghost  (it keeps a backup), then run this again." >&2
     exit 1
   fi
+  ln -sfnT "$plugin" "$plugin_link"
   # The shell takes a moment to find a plugin just linked, and until then
-  # refuses to place it: tried for ten seconds, and said when it did not take.
+  # refuses to place it: tried for ten seconds while quickshell is running.
   placed=""
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if omarchy bar put ferdousbhai.ghost --section right >/dev/null 2>&1; then
-      placed=yes
-      break
-    fi
-    sleep 1
-  done
-  [[ -n $placed ]] || echo "The ghost was not put on the bar. To put it there: omarchy bar put ferdousbhai.ghost --section right"
-  # A shell that is running keeps the widget it loaded: it reads the files of an update and fails on them
-  # ("File name case mismatch" for a file that is new), so only a restart of the shell shows the new one.
   if pgrep -x quickshell >/dev/null 2>&1; then
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if omarchy bar put ferdousbhai.ghost --section right >/dev/null 2>&1; then
+        placed=yes
+        break
+      fi
+      sleep 1
+    done
+    [[ -n $placed ]] || echo "The ghost was not put on the bar. To put it there: omarchy bar put ferdousbhai.ghost --section right"
+    # A shell that is running keeps the widget it loaded: it reads the files of an update and fails on them
+    # ("File name case mismatch" for a file that is new), so only a restart of the shell shows the new one.
     echo "To load this version's widget, restart Omarchy's shell: omarchy restart shell"
+  else
+    echo "To put the ghost on the bar once Omarchy's shell is running: omarchy bar put ferdousbhai.ghost --section right"
   fi
 fi
 

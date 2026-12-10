@@ -11,9 +11,9 @@ set -euo pipefail
 here="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 root="$(git -C "$here" rev-parse --show-toplevel)"
 dry_run=()
-case "${1:-}" in
-  "") ;;
-  --dry-run) dry_run=(--dry-run) ;;
+case "$#:${1-}" in
+  0:) ;;
+  1:--dry-run) dry_run=(--dry-run) ;;
   *) printf 'usage: packages/web/publish.sh [--dry-run]\n' >&2; exit 2 ;;
 esac
 

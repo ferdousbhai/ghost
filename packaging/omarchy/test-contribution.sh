@@ -27,16 +27,22 @@ fi
 diff -r "$work/022" "$work/077"
 
 (
-  # shellcheck disable=SC1091,SC2154,SC2329
+  unset CARGO_TARGET_DIR
+  # shellcheck disable=SC1091
   source "$work/022/PKGBUILD"
+  # shellcheck disable=SC2154
   [[ "$pkgver" == "$version" && "${sha256sums[0]}" == "$source_sha" ]]
+  # shellcheck disable=SC2154
   [[ "${source[0]}" == "ghost-$version.tar.gz::https://github.com/ferdousbhai/ghost/releases/download/v$version/ghost-$version.tar.gz" ]]
   # package() hands install-payload.sh what it takes, in its order.
   srcdir="$work/src" pkgdir="$work/pkg"
   mkdir -p "$srcdir/ghost-$version"
+  # shellcheck disable=SC2329
   bash() { printf '%s\n' "$*" > "$work/assembly"; }
   package
   [[ "$(cat "$work/assembly")" == "packaging/release/install-payload.sh . target/release $pkgdir ghost" ]]
+  CARGO_TARGET_DIR="$work/custom-target" package
+  [[ "$(cat "$work/assembly")" == "packaging/release/install-payload.sh . $work/custom-target/release $pkgdir ghost" ]]
 )
 
 printf 'Omarchy contribution check passed\n'

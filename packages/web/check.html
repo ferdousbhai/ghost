@@ -39,10 +39,11 @@ addEventListener("load", () => {
 
 // check.sh lists public/js, which a page cannot do for itself.
 const scripts = (new URLSearchParams(location.search).get("scripts") || "").split(",").filter(Boolean);
-check(scripts.length > 1, "no scripts listed");
+check(scripts.length > 0, "no scripts listed");
 for (const name of scripts) document.write(`<script type="module" src="public/js/${name}"><\/script>`);
 </script>
 <script type="module">
+import { renderMarkdown } from "./public/js/markdown.js";
 import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
 import { asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
 import { toolCall } from "./public/js/tool-call.js";
@@ -60,6 +61,8 @@ try {
   equal(normalizeHost("alarm.tail58bdd3.ts.net"), "alarm.tail58bdd3.ts.net", "plain host");
   equal(normalizeHost(" https://Alarm.tail58bdd3.ts.net:8443/x?y "), "alarm.tail58bdd3.ts.net:8443", "a URL");
   equal(normalizeHost("alarm.tail58bdd3.ts.net.:443"), "alarm.tail58bdd3.ts.net", "trailing dot and the usual port");
+  equal(normalizeHost("alarm.tail58bdd3.ts.net:0443"), "alarm.tail58bdd3.ts.net", "leading-zero default port");
+  equal(normalizeHost("alarm.tail58bdd3.ts.net:08443"), "alarm.tail58bdd3.ts.net:8443", "leading-zero non-default port");
   equal(normalizeHost("box", "tail58bdd3.ts.net"), "box.tail58bdd3.ts.net", "bare name on a known tailnet");
   equal(normalizeHost("box"), null, "bare name with no tailnet");
   equal(normalizeHost("evil.example.com"), null, "a host off the tailnet");
@@ -99,6 +102,7 @@ try {
 
   equal(attachmentOf("![image](attachments/a.png)"), "attachments/a.png", "an attachment line");
   equal(attachmentOf("see ![image](attachments/a.png)"), null, "an attachment inside a sentence");
+  equal(attachmentOf("![a](https://example.com) and ![b](attachments/p.png)"), null, "two images on one line");
 
   // Bubbles: the owner's words and photos; the ghost's words under the working that led to them.
   const text = (value) => ({ type: "text", text: value });
@@ -162,10 +166,11 @@ try {
     { type: "thinking", delta: "Loading the local model…" },
     { type: "thinking", delta: " The note" }, { type: "thinking", delta: " says." },
     { type: "thinking", delta: "\nRetrying, 1 of 3: 529 overloaded" },
+    { type: "thinking", delta: "Handing off: updating the notes and writing a handoff note…\n" },
     { type: "tool_execution_start", id: "c1", toolName: "bash", arguments: { command: "cat note" } },
     { type: "tool_execution_update", id: "c1", summary: "ni" },
   ].map((ev) => fold(live, ev));
-  same(notices.filter(Boolean), ["Loading the local model…", "Retrying, 1 of 3: 529 overloaded"], "a notice is not reasoning, wherever it comes");
+  same(notices.filter(Boolean), ["Loading the local model…", "Retrying, 1 of 3: 529 overloaded", "Handing off: updating the notes and writing a handoff note…"], "a notice is not reasoning, wherever it comes");
   same(thread(live).at(-1).steps, [{ type: "thinking", text: "The note says." }, { type: "call", asks: false, line: "$ cat note", output: "ni", running: true }], "a command while it runs");
   for (const ev of [
     { type: "tool_execution_end", id: "c1", toolName: "bash", isError: false, summary: "nine", output: "nine\n" },
@@ -184,6 +189,23 @@ try {
   const stopped = [];
   fold(stopped, { type: "error", reason: "aborted", errorMessage: "Aborted." });
   equal(thread(stopped).length, 0, "a stopped turn is not a failure");
+  // Reused tool call id across passes updates the latest call, and session_stop_continued adds a hook bubble.
+  const reused = [];
+  for (const ev of [
+    { type: "tool_execution_start", id: "call_0", toolName: "bash", arguments: { command: "echo first" } },
+    { type: "tool_execution_end", id: "call_0", toolName: "bash", isError: false, output: "first\n" },
+    { type: "session_stop_continued", reason: "Run tests." },
+    { type: "pass" },
+    { type: "tool_execution_start", id: "call_0", toolName: "bash", arguments: { command: "echo second" } },
+    { type: "tool_execution_end", id: "call_0", toolName: "bash", isError: false, output: "second\n" },
+  ]) fold(reused, ev);
+  const reusedItems = thread(reused);
+  equal(reusedItems[0].steps[0].output, "first", "earlier pass tool output preserved on reused call id");
+  equal(reusedItems[1].kind, "hook", "session_stop_continued produces a hook bubble");
+  equal(reusedItems[2].steps[0].output, "second", "later pass tool output updated on reused call id");
+  // Prototype keys on APPS/ICLOUD never resolve to Object.prototype functions.
+  equal(card({ app: "toString", title: "T" }).app, "toString", "prototype key in APPS");
+  equal(card({ app: "icloud", id: "constructor:1", title: "T" }).app, "iCloud", "prototype key in ICLOUD");
 
   // What the ghost looked at: a card an item under the answer, the rest folded; the same from the log and from the turn.
   const looked = { type: "sources", cited: [
@@ -240,6 +262,21 @@ try {
   const broken = [];
   for await (const ev of turnEvents(cut(wire.slice(0, wire.indexOf("text_delta") + 4), 5))) broken.push(ev);
   same(broken, turn.slice(0, 2), "a turn whose stream broke");
+
+  // Markdown rendering: safe links, balanced parens, no nested <a>, CommonMark fences, mixed lists, hr/table breaks.
+  const host = document.createElement("div");
+  const md = (src) => { host.replaceChildren(renderMarkdown(src, document)); return host; };
+  md("[bad](javascript:alert(1)) [https://a.com](https://b.com) [wiki](https://en.wikipedia.org/wiki/Foo_(bar)) [doc](file:///a.md)");
+  equal(host.querySelectorAll("a").length, 2, "safe links only, no nested <a>");
+  equal(host.querySelectorAll("a")[0].getAttribute("href"), "https://b.com", "outer link preserved without nested <a>");
+  equal(host.querySelectorAll("a")[1].getAttribute("href"), "https://en.wikipedia.org/wiki/Foo_(bar)", "balanced parens in URL");
+  equal(host.querySelector("strong")?.textContent, "doc", "file: links become bold text");
+  md("````md\n```js\nconst x = 1;\n```\n````");
+  equal(host.querySelector("pre code")?.textContent, "```js\nconst x = 1;\n```", "fence only closes on matching length without info string");
+  md("- a\n1. b");
+  equal(host.children[0].tagName + "," + host.children[1].tagName, "UL,OL", "unordered and ordered lists stay separate");
+  md("hello\n---");
+  equal(host.children[0].tagName + "," + host.children[1].tagName, "P,HR", "hr ends paragraph without blank line");
 } catch (error) {
   failures.push(`thread.js: ${error.message}`);
 }

@@ -32,9 +32,9 @@ const svg = (name, cls = "icon") => {
 
 const saved = load();
 /**
- * Each: `{ host, role, ghost, seen }` as saved (`ghost` is its ghost's name),
- * plus, for this visit only, `status`, `error`, `conv` (its conversation as
- * `GET /api/conversation` gives it) and `last` (its last message's words).
+ * Each: `{ host, role, ghost, seen }` as saved, plus, for this visit only,
+ * `status`, `error`, `conv` (its conversation as `GET /api/conversation` gives
+ * it) and `last` (its last message's words).
  */
 const machines = saved.machines.map((m) => ({ ...m, status: "unknown", error: null, conv: null, last: "" }));
 const forgotten = new Set(saved.forgotten);
@@ -62,7 +62,11 @@ function forgetMachine(host) {
   if (at >= 0) machines.splice(at, 1);
   forgotten.add(host);
   persist();
-  if (route === host) location.hash = link();
+  if (route === host) {
+    location.hash = link();
+    applyRoute();
+    return;
+  }
   renderHome();
 }
 
@@ -120,7 +124,8 @@ async function discover(m) {
     const host = normalizeHost(entry?.hostname, tailnetOf(m.host));
     if (!host || machineOf(host) || forgotten.has(host) || entry.online === false) return;
     try {
-      const who = await api(host, "/remote/whoami");
+      const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(4000) : undefined;
+      const who = await api(host, "/remote/whoami", { signal, diagnose: false });
       if (who.role !== "owner") return;
     } catch {
       return; // No Ghost there, or not reachable: not a machine to list.
@@ -131,14 +136,32 @@ async function discover(m) {
 
 const refreshAll = () => Promise.all(machines.map(refreshMachine));
 
+/** Plain-text preview of a bubble's first non-empty line, without building DOM. */
+function plainPreview(markdown) {
+  for (const raw of String(markdown || "").split("\n")) {
+    const line = raw.trim();
+    if (!line || /^(`{3,}|~{3,}|([-*_])(\s*\1){2,})$/.test(line)) continue;
+    const text = line
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^>\s?/, "")
+      .replace(/^([-*+]|\d+[.)])\s+/, "")
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .replace(/\s*\|\s*/g, " ")
+      .trim();
+    if (text) return text;
+  }
+  return "";
+}
+
 /** What a ghost bubble says in one line: its words, else why it failed, else what it did. */
 function lastWords(item) {
   if (!item) return "";
   if (item.kind === "owner") return "You: " + (item.text.split("\n")[0] || "Photo");
   if (item.kind === "hook") return item.text.split("\n")[0];
   if (item.kind === "inbox") return "Arrived while you were away";
-  const said = renderMarkdown(item.text, document).firstChild?.textContent.trim() || "";
-  return (said.split("\n")[0] || (item.error ? "Failed: " + item.error : worked(item.steps))).slice(0, 200);
+  const said = plainPreview(item.text);
+  return (said || (item.error ? "Failed: " + item.error : worked(item.steps))).slice(0, 200);
 }
 
 /** A machine's row, for a chat that is not open: its conversation's summary and its last message. */
@@ -182,9 +205,9 @@ function machineRow(m) {
   const avatar = el("span", "avatar");
   avatar.append(svg("ghost", "glyph"), el("span", "dot " + (m.status === "unknown" ? "" : m.status)));
   const top = el("span", "row-top"), bottom = el("span", "row-bottom");
-  const machine = el("span", "row-machine", "");
-  machine.title = m.host;
-  top.append(el("span", "row-name", label(m.host)), machine, el("span", "row-time", when(c?.updatedAt)));
+  const name = el("span", "row-name", label(m.host));
+  name.title = m.host;
+  top.append(name, el("span", "row-time", when(c?.updatedAt)));
   const state = {
     online: "",
     checking: c ? "" : "checking…",
@@ -293,7 +316,9 @@ $("add-form").onsubmit = (event) => {
   $("add-error").textContent = "";
   $("add-host").value = "";
   if (machines.length) $("add-form").hidden = true;
-  refreshMachine(addMachine(host));
+  const added = addMachine(host);
+  refreshMachine(added);
+  applyRoute();
 };
 
 // ── Route ───────────────────────────────────────────────────────────────────
@@ -381,7 +406,14 @@ function show(error) {
   $("status").textContent = error?.message || String(error || "");
 }
 
+let routeGen = 0, readAbort = null;
+
 function openChat() {
+  routeGen++;
+  readAbort?.abort();
+  readAbort = null;
+  reading = null;
+  readAgain = false;
   cancelScheduledDraw();
   events?.close();
   events = null;
@@ -399,6 +431,7 @@ function openChat() {
   $("chat-tools").open = false;
   $("question").hidden = true;
   $("queue").hidden = true;
+  drawTyping();
   if (!route) {
     document.title = "SummonGhost";
     return;
@@ -407,7 +440,7 @@ function openChat() {
   drawMeta();
   watch();
   // A machine still being asked who we are reads its conversation when it answers.
-  if (machineOf(route).status !== "checking") loadConversation().catch(show);
+  if (machineOf(route)?.status !== "checking") loadConversation().catch(show);
 }
 
 /** Invalidations from the open machine: its one conversation changed, so it is read again. */
@@ -438,47 +471,57 @@ let reading = null, readAgain = false, unreadable = false;
  * one said, and no other message.
  */
 function loadConversation() {
+  const gen = routeGen;
   if (reading) {
     readAgain = true;
     return reading;
   }
-  reading = (async () => {
+  const controller = new AbortController();
+  readAbort = controller;
+  const run = (async () => {
     try {
       do {
         readAgain = false;
-        await readConversation();
-      } while (readAgain);
+        await readConversation(controller.signal);
+      } while (readAgain && gen === routeGen);
     } catch (error) {
+      if (gen !== routeGen || controller.signal.aborted) return;
       unreadable = true;
       throw error;
     }
-    if (unreadable) show("");
-    unreadable = false;
-  })().finally(() => { reading = null; });
-  return reading;
+    if (gen === routeGen) {
+      if (unreadable) show("");
+      unreadable = false;
+    }
+  })().finally(() => {
+    if (reading === run) reading = null;
+    if (readAbort === controller) readAbort = null;
+  });
+  reading = run;
+  return run;
 }
 
 /** The messages from `from` to the newest. Started over, or grown past one response, since `from` was chosen: the newest page. */
-async function readTranscript(host, from) {
-  const t = await api(host, "/conversation/transcript?limit=2000&offset=" + from);
+async function readTranscript(host, from, signal) {
+  const t = await api(host, "/conversation/transcript?limit=2000&offset=" + from, { signal });
   if (from + t.messages.length === t.total) return { ...t, offset: from };
   const offset = newestOffset(t.total);
-  return { ...(await api(host, "/conversation/transcript?limit=2000&offset=" + offset)), offset };
+  return { ...(await api(host, "/conversation/transcript?limit=2000&offset=" + offset, { signal })), offset };
 }
 
-async function readConversation() {
+async function readConversation(signal) {
   const host = route, m = machineOf(host);
-  if (!host) return;
-  const c = await api(host, "/conversation");
-  if (route !== host) return;
+  if (!host || !m) return;
+  const c = await api(host, "/conversation", { signal });
+  if (route !== host || !machineOf(host)) return;
   m.conv = c;
   // The stream is drawing this page's turn; the transcript is read when it ends.
   if (!liveHere()) {
-    const t = await readTranscript(host, page.loaded ? page.offset : newestOffset(c.messageCount));
-    if (route !== host || liveHere()) return;
+    const t = await readTranscript(host, page.loaded ? page.offset : newestOffset(c.messageCount), signal);
+    if (route !== host || liveHere() || !machineOf(host)) return;
     page = { loaded: true, offset: t.offset, messages: t.messages };
     readThrough = t.readThrough || null;
-    m.last = lastWords(thread(t.messages).at(-1));
+    m.last = lastWords(pageThread().at(-1));
     draw();
     markDisplayedRead().catch(show);
   }
@@ -625,8 +668,12 @@ function fillGhost(node, item) {
 /** What arrived while the owner was away, folded: other people's words, as the ghost was handed them. */
 function fillInbox(node, item) {
   const note = el("details", "work");
-  const lines = item.text.split("\n").filter((line) => line && !line.startsWith("<") && !line.startsWith("These arrived"));
-  note.append(el("summary", "", lines.length === 1 ? "1 thing arrived while you were away" : lines.length + " things arrived while you were away"), el("div", "thinking", lines.join("\n")));
+  const raw = item.text.split("\n").map((line) => line.trim()).filter(Boolean);
+  const start = raw.indexOf("<inbox>"), end = raw.lastIndexOf("</inbox>");
+  const body = start >= 0 && end > start ? raw.slice(start + 1, end) : raw.filter((line) => !line.startsWith("These arrived"));
+  const more = body.at(-1)?.startsWith("and ") && body.at(-1)?.includes("ghost inbox");
+  const count = more ? body.length - 1 : body.length;
+  note.append(el("summary", "", count === 1 ? "1 thing arrived while you were away" : count + " things arrived while you were away"), el("div", "thinking", body.join("\n")));
   node.replaceChildren(note);
 }
 
@@ -671,14 +718,19 @@ function draw() {
   const kept = new Set();
   for (const item of items) {
     let node = nodes.get(item.key);
-    const drawn = JSON.stringify(item);
     if (!node) {
       node = el("div", "msg " + item.kind);
       node.tabIndex = -1;
       nodes.set(item.key, node);
     }
-    if (node.drawn !== drawn) fill[item.kind](node, item);
-    node.drawn = drawn;
+    if (node.item !== item) {
+      const drawn = JSON.stringify(item);
+      if (node.drawn !== drawn) {
+        fill[item.kind](node, item);
+        node.drawn = drawn;
+      }
+      node.item = item;
+    }
     if (at.nextSibling !== node) at.after(node);
     at = node;
     kept.add(item.key);
@@ -688,14 +740,18 @@ function draw() {
     node.remove();
     nodes.delete(key);
   }
-  const shown = log.querySelectorAll(".msg");
-  ended.forEach((open, i) => {
-    const work = shown[shown.length - ended.length + i]?.work;
-    if (open && work) work.open = true;
-  });
+  if (ended.length) {
+    const shown = log.querySelectorAll(".msg");
+    ended.forEach((open, i) => {
+      const work = shown[shown.length - ended.length + i]?.work;
+      if (open && work) work.open = true;
+    });
+  }
   earlier.hidden = page.offset === 0;
-  log.querySelector(".empty")?.remove();
-  if (!items.length && page.loaded) {
+  const emptyNode = log.querySelector(".empty");
+  if (items.length || !page.loaded) {
+    emptyNode?.remove();
+  } else if (!emptyNode) {
     const empty = $("empty-log").content.firstElementChild.cloneNode(true);
     empty.querySelector("span").textContent = owner() ? "Say something to your ghost." : "Nothing here yet.";
     typing.before(empty);
@@ -736,7 +792,7 @@ function drawMeta() {
   if (!m) return;
   const c = m.conv;
   $("chat-title").textContent = machineName();
-  $("chat-sub").textContent = label(route) + (m.status === "offline" ? " · offline" : "");
+  $("chat-sub").textContent = m.host + (m.status === "offline" ? " · offline" : "");
   document.title = machineName() + " · SummonGhost";
   $("chat-tools").hidden = !owner() || !c?.messageCount;
   const question = openQuestion();
@@ -768,20 +824,28 @@ function drawMeta() {
 
 /** The owner's reply is read once shown while the page is visible and focused (Ghost's read contract). */
 async function markDisplayedRead() {
-  const host = route, m = machineOf(host);
-  if (!owner() || !m.conv?.unread || !readThrough || marking || document.visibilityState !== "visible" || !document.hasFocus()) return;
+  const host = route, m = machineOf(host), target = readThrough;
+  if (!owner() || !m?.conv?.unread || !target || marking || document.visibilityState !== "visible" || !document.hasFocus()) return;
   marking = true;
   try {
-    await api(host, "/conversation/read", { method: "PUT", body: { readThrough } });
-    if (m.conv) m.conv.unread = false;
-    renderHome();
+    await api(host, "/conversation/read", { method: "PUT", body: { readThrough: target } });
+    if (route === host && readThrough === target && m.conv) {
+      m.conv.unread = false;
+      renderHome();
+    }
   } finally {
     marking = false;
   }
+  if (route === host && readThrough && readThrough !== target) markDisplayedRead().catch(show);
 }
 
+let lastReturn = 0;
 function onReturn() {
   if (document.visibilityState !== "visible") return;
+  // focus and visibilitychange fire back-to-back on tab switch; skip the duplicate reload.
+  const now = Date.now();
+  if (now - lastReturn < 200) return;
+  lastReturn = now;
   if (route) loadConversation().catch(show);
   else refreshAll();
 }
@@ -834,11 +898,14 @@ async function shrink(file) {
     canvas = document.createElement("canvas");
     canvas.width = Math.round(bitmap.width * scale);
     canvas.height = Math.round(bitmap.height * scale);
-    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   } finally {
     bitmap.close();
   }
-  return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob || file), "image/jpeg", 0.85));
+  const outType = file.type === "image/jpeg" ? "image/jpeg" : "image/webp";
+  return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob || file), outType, 0.85));
 }
 
 function attach(file) {
@@ -892,7 +959,7 @@ async function compose(host) {
 
 // ── Sending, queueing, stopping ─────────────────────────────────────────────
 
-let sending = false;
+let sending = false, stopping = false;
 
 async function submit() {
   if (sending || !route || !owner()) return;
@@ -902,6 +969,13 @@ async function submit() {
     return;
   }
   sending = true;
+  let unlocked = false;
+  const unlock = () => {
+    if (unlocked) return;
+    unlocked = true;
+    sending = false;
+    refresh();
+  };
   show("");
   refresh();
   const host = route;
@@ -910,14 +984,13 @@ async function submit() {
     if (route !== host) return;
     if (runningHere() && (await queue(host, message))) return;
     try {
-      await send(host, message);
+      await send(host, message, unlock);
     } catch (error) {
       // A turn another device started: this joins it as its next pass.
       if (error.code !== "conversation_busy" || !(await queue(host, message))) throw error;
     }
   } finally {
-    sending = false;
-    refresh();
+    unlock();
   }
 }
 
@@ -929,10 +1002,12 @@ async function queue(host, message) {
     if (error.code === "conversation_not_streaming") return false;
     throw error;
   }
-  prompt.value = "";
-  grow();
-  clearTray();
-  if (!turnHere()) await readQueue();
+  if (route === host) {
+    prompt.value = "";
+    grow();
+    clearTray();
+    if (!turnHere()) await readQueue();
+  }
   return true;
 }
 
@@ -950,21 +1025,29 @@ async function readQueue() {
 
 /** Stops the running turn; what was queued and never ran comes back to the composer. */
 async function stop() {
+  if (stopping) return;
+  stopping = true;
   const host = route;
-  const left = await readQueue().catch(() => []);
   try {
-    await api(host, "/conversation/stop", { method: "POST", body: {} });
-  } catch (error) {
-    if (error.code !== "conversation_not_streaming") throw error;
+    const left = await readQueue().catch(() => []);
+    try {
+      await api(host, "/conversation/stop", { method: "POST", body: {} });
+    } catch (error) {
+      if (error.code !== "conversation_not_streaming") throw error;
+    }
+    if (route === host) {
+      if (left.length && !prompt.value.trim()) {
+        prompt.value = left.join("\n\n");
+        grow();
+      }
+      showQueue([]);
+    }
+  } finally {
+    stopping = false;
   }
-  if (left.length && !prompt.value.trim()) {
-    prompt.value = left.join("\n\n");
-    grow();
-  }
-  showQueue([]);
 }
 
-async function send(host, message) {
+async function send(host, message, unlock) {
   const mine = { host, shown: route === host, messages: [], now: null, quiet: false };
   fold(mine.messages, { type: "owner_message", text: message });
   // The turn is this page's before the machine hears of it: a transcript read crossing the request would show the message twice.
@@ -982,14 +1065,16 @@ async function send(host, message) {
       body: JSON.stringify({ prompt: message }),
     });
   } catch (error) {
-    turn = null;
+    if (turn === mine) turn = null;
     if (route === host) draw();
     throw error;
   }
-  sending = false; // The turn is under way: the composer now queues and stops.
-  prompt.value = "";
-  grow();
-  clearTray();
+  unlock(); // The turn is under way: the composer now queues and stops.
+  if (route === host) {
+    prompt.value = "";
+    grow();
+    clearTray();
+  }
   if (mine.shown) drawMeta();
   try {
     for await (const ev of turnEvents(response)) {
@@ -1006,14 +1091,17 @@ async function send(host, message) {
     }
   } finally {
     cancelScheduledDraw();
-    turn = null;
+    if (turn === mine) turn = null;
     if (route === host) {
       showQueue([]);
       refresh();
     }
   }
   if (route === host) await loadConversation();
-  else await readSummary(machineOf(host)).then(renderHome, () => {});
+  else {
+    const m = machineOf(host);
+    if (m) await readSummary(m).then(renderHome, () => {});
+  }
 }
 
 prompt.oninput = grow;
@@ -1037,19 +1125,19 @@ function takeAddLink() {
   try { typed = decodeURIComponent(typed); } catch {}
   const host = normalizeHost(typed);
   if (!host) {
+    stray = null;
     history.replaceState(null, "", "/");
     $("add-form").hidden = false;
     $("add-error").textContent = `"${typed}" isn't a Tailscale machine name.`;
-    return true;
+    return false;
   }
   addMachine(host);
-  history.replaceState(null, "", "/#/");
+  history.replaceState(null, "", "/" + link(host));
   return host;
 }
 
 takeAddLink();
-persist();
-applyRoute();
 refreshAll();
+applyRoute();
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
