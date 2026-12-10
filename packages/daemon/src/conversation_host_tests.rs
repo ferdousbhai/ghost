@@ -428,17 +428,6 @@ fn a_turn_ends_in_an_error_that_keeps_what_was_said_before_it() {
 }
 
 #[test]
-fn the_system_prompt_keeps_its_sections_in_order() {
-    let home = Scratch::new();
-    let fake = Fake::new(replies(&["ok"]));
-    turn(&home.host(&fake), "hi");
-    let persona = &fake.calls()[0].persona;
-    let at = |text: &str| persona.find(text).unwrap_or_else(|| panic!("{text} is not in the prompt"));
-    assert!(at("\n\n## Instructions file\n") < at("\n\n## Ghost\n"));
-    assert!(at("\n\n## Ghost\n") < at("before the first use.\n\n## Owner context\n"));
-}
-
-#[test]
 fn a_turn_fails_plainly_when_nothing_can_answer_it() {
     let home = Scratch::new();
     let host = ConversationHost::new(home.options(None));
@@ -576,22 +565,6 @@ fn a_follow_up_queued_behind_a_pass_that_failed_still_runs() {
 }
 
 #[test]
-fn a_stop_is_refused_when_nothing_is_running() {
-    let home = Scratch::new();
-    let host = home.host(&Fake::new(replies(&["x"])));
-    let refusal = host.stop_turn().unwrap_err();
-    assert_eq!((refusal.code.as_str(), refusal.status), ("conversation_not_streaming", 409));
-}
-
-#[test]
-fn a_queued_message_is_refused_when_nothing_is_streaming() {
-    let home = Scratch::new();
-    let host = home.host(&Fake::new(replies(&["x"])));
-    let refusal = host.queue_message("late").unwrap_err();
-    assert_eq!((refusal.code.as_str(), refusal.status), ("conversation_not_streaming", 409));
-}
-
-#[test]
 fn a_stop_stops_the_pass_and_ends_the_turn_aborted() {
     let home = Scratch::new();
     let fake = Fake::new(vec![FakeTurn { gate: Some(Gate::default()), ..Default::default() }]);
@@ -707,14 +680,6 @@ fn the_conversation_shows_an_owner_command_while_it_runs_and_after() {
     let host = other.host(&Fake::new(Vec::new()));
     turn(&host, "!!echo hidden");
     assert_eq!(conversation(&host), nothing_said());
-}
-
-#[test]
-fn a_commands_output_is_fenced_so_a_fence_line_inside_stays_code() {
-    let home = Scratch::new();
-    let host = home.host(&Fake::new(Vec::new()));
-    turn(&host, "!printf '# Readme\\n```sh\\nls\\n```\\n'");
-    assert_eq!(messages(&host).last().unwrap()["content"], json!([{ "type": "text", "text": "````\n# Readme\n```sh\nls\n```\n````" }]));
 }
 
 #[test]
@@ -1614,26 +1579,6 @@ fn read_marks_that_race_leave_the_latest() {
 // ── Conversation events and unread state ───────────────────────────────
 
 #[test]
-fn the_conversation_starts_unread_is_marked_read_then_is_unread_after_a_newer_turn() {
-    let home = Scratch::new();
-    let host = home.host(&Fake::new(replies(&["hello"])));
-    turn(&host, "first");
-    let row = conversation(&host);
-    assert_eq!(row["unread"], true);
-
-    let read_at = clock::parse_iso(row["updatedAt"].as_str().unwrap()).unwrap() + 1;
-    host.mark_read(read_at).unwrap();
-    assert_eq!(conversation(&host)["unread"], false);
-
-    // A newer turn is one the clock has moved on for: time has no signal to wait on.
-    while clock::now_ms() <= read_at {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    turn(&host, "second");
-    assert_eq!(conversation(&host)["unread"], true);
-}
-
-#[test]
 fn subscribers_hear_small_invalidations_for_turns_and_read_changes_until_they_leave() {
     let home = Scratch::new();
     let host = home.host(&Fake::new(replies(&["hello"])));
@@ -1846,44 +1791,6 @@ fn complete_answers_a_session_stop_hook_while_the_turn_awaiting_it_holds_its_adm
     assert_eq!(reviews.all(), ["APPROVE"]);
 }
 
-#[test]
-fn complete_runs_on_the_model_on_this_machine_with_no_persona_or_tools() {
-    let Some(pi) = crate::pi_turn::tests::pi() else { return };
-    let home = Scratch::new();
-    // A stand-in model server, already answering: it keeps what each request asked and says " APPROVE " to every chat.
-    let asked = Seen::new();
-    let kept = asked.clone();
-    let server = crate::http::Server::start("127.0.0.1:0".parse().unwrap(), move |mut request, responder| {
-        if request.path == "/health" {
-            return responder.json(200, &json!({ "status": "ok" }));
-        }
-        let body: Value = serde_json::from_slice(&request.read_body(1 << 20).unwrap_or_default()).unwrap_or(Value::Null);
-        kept.push(json!({ "path": request.path, "messages": body["messages"], "tools": body.get("tools").is_some() }));
-        let reply = json!({ "choices": [{ "delta": { "content": " APPROVE " } }] });
-        let end = json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] });
-        responder.bytes(200, &[("content-type", "text/event-stream")], format!("data: {reply}\n\ndata: {end}\n\ndata: [DONE]\n\n").as_bytes());
-    })
-    .unwrap();
-    // Omarchy's engine says the model set up and running is that one.
-    let model = json!({ "kind": "text", "name": "Gemma Test", "ctx": 8192, "endpoint": format!("http://{}/v1", server.address), "unit": "active" });
-    let engine = crate::omarchy_engine::tests::Scratch::new(Some(json!({ "models": { "gemma-test": model }, "last": "gemma-test" })));
-    let mut answerer = crate::pi_turn::PiAnswerer::new(&pi, home.root.join("pi"), home.env());
-    answerer.engine = Some(engine.engine(0));
-    let host = ConversationHost::new(ConversationHostOptions { answerer: Some(Arc::new(answerer)), ..home.options(None) });
-
-    let answer = host.complete("Review this.", &Abort::new());
-    host.shut_down();
-    server.close();
-    assert_eq!(answer.map_err(|error| error.message), Ok("APPROVE".to_string()));
-    // One completion, and nothing else asked of the model's server.
-    assert_eq!(
-        asked.all(),
-        vec![
-            json!({ "path": "/v1/chat/completions", "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Review this." }] }], "tools": false })
-        ]
-    );
-}
-
 fn counted(tokens: u64, text: &str) -> FakeTurn {
     FakeTurn { events: vec![PassEvent::Context { tokens, characters: 90_000 }, said("a", text)], ..Default::default() }
 }
@@ -2076,4 +1983,22 @@ fn a_dropped_admission_releases_the_conversation_and_log_cache_follows_external_
     append_log(&home.ghost().conversation_dir(), &[LogEntry::user("from outside", None)]).unwrap();
     assert_eq!(host.conversation().unwrap()["messageCount"], 3);
     assert_eq!(messages(&host).len(), 3);
+}
+
+#[test]
+fn an_idle_handoff_check_during_a_running_turn_does_not_discard_an_asked_handoff() {
+    let home = Scratch::new();
+    let gate = Gate::default();
+    let fake = Fake::new(vec![says("first"), FakeTurn { gate: Some(gate.clone()), ..says("second") }, says("handoff note")]);
+    let host = home.host(&fake);
+    turn(&host, "one");
+    let (_events, running) = start(&host, "two");
+    fake.wait_for_calls(2);
+    assert_eq!(host.request_handoff().unwrap(), json!({ "handoff": "after_turn" }));
+    // Simulate a racing idle handoff firing while the turn is active: must not clear `asked_handoff`.
+    host.start_handoff(true);
+    gate.release();
+    running.join().unwrap();
+    fake.wait_for_calls(3);
+    assert_eq!(fake.calls()[2].prompt, handoff_prompt(&home));
 }

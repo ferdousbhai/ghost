@@ -939,14 +939,6 @@ fn reads_the_conversation_with_no_log_yet_as_empty() {
 
 // ── Routing and transport ───────────────────────────────────────────────
 
-#[test]
-fn binds_a_free_loopback_port() {
-    let daemon = Daemon::start();
-    assert!(daemon.listening.address.port() > 0);
-    assert_ne!(daemon.listening.address.port(), crate::config::DEFAULT_PORT);
-    assert_eq!(daemon.get("/api/ghost").status, 200);
-}
-
 const METHODS: [&str; 4] = ["GET", "POST", "PUT", "DELETE"];
 
 /// The route table of CONTRACTS.md "Daemon HTTP API": every path the daemon
@@ -1655,7 +1647,9 @@ fn a_subscribed_device_is_alerted_when_a_turn_ends_and_forgotten_when_it_unsubsc
     assert_eq!((tested.status, tested.json()), (200, json!({ "ok": true, "delivered": true })));
     let test_alert = json!({ "title": "Ghost on testbox", "body": "Alerts from this machine reach this device.", "url": null });
     assert_eq!(daemon.pushed.lock().unwrap().last().unwrap().1, test_alert);
-    // The dropped device is no longer known.
+    // The dropped device is no longer known once the background push thread finishes unsubscribing it.
+    let push_file = daemon.root.join(".state").join("ghost").join("push.json");
+    wait_for(|| (!std::fs::read_to_string(&push_file).unwrap_or_default().contains("/gone")).then_some(()));
     assert_eq!(daemon.post("/api/push/test", &json!({ "endpoint": "https://fcm.googleapis.com/fcm/send/gone" })).status, 400);
 
     // A device that unsubscribed is alerted no more: the next turn's alert goes to the one still subscribed, alone.

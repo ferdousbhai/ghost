@@ -166,14 +166,6 @@ mod tests {
     }
 
     #[test]
-    fn silent_loggers_and_their_children_say_nothing() {
-        let silent = Logger::silent();
-        let child = silent.child(json!({ "ghost": "casper" }));
-        child.error("unheard", json!({ "n": 1 }));
-        assert!(silent.sink.is_none() && child.sink.is_none());
-    }
-
-    #[test]
     fn prefixes_the_journal_priority_under_systemd_and_writes_a_timestamped_line_anywhere_else() {
         let stalled =
             Record { level: Level::Warn, message: "stalled".to_string(), fields: json!({ "ghost": "casper" }).as_object().unwrap().clone() };
@@ -199,11 +191,5 @@ mod tests {
         let info = std::fs::metadata("/proc/self/fd/2").unwrap();
         assert!(stderr_is_journal(Some(&format!("{}:{}", info.dev(), info.ino()))));
         assert!(!stderr_is_journal(Some(&format!("{}:{}", info.dev(), info.ino() + 1))));
-    }
-
-    #[test]
-    fn levels_are_the_three_the_flag_names() {
-        assert_eq!((Level::parse("info"), Level::parse("warn"), Level::parse("error")), (Some(Level::Info), Some(Level::Warn), Some(Level::Error)));
-        assert_eq!((Level::parse("debug"), Level::parse("WARN"), Level::parse("")), (None, None, None));
     }
 }

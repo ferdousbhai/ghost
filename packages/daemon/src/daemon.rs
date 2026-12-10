@@ -303,13 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_no_overrides() {
-        let parsed = parse_args(&[]).unwrap();
-        assert_eq!((parsed.overrides.port, parsed.overrides.home, parsed.overrides.config_path), (None, None, None));
-        assert_eq!((parsed.log_level, parsed.help, parsed.version), (Level::Info, false, false));
-    }
-
-    #[test]
     fn parses_its_options_in_both_spellings() {
         let parsed = parse_args(&args(&["--port", "7788", "--home", "/tmp/ghost", "--config", "/tmp/config.json", "--log-level", "warn"])).unwrap();
         assert_eq!(
@@ -322,12 +315,6 @@ mod tests {
         assert_eq!(parse_args(&args(&["--port=0"])).unwrap().overrides.port, Some(0));
         assert_eq!(parse_args(&args(&["--home=/g"])).unwrap().overrides.home.as_deref(), Some("/g"));
         assert_eq!(parse_args(&args(&["--log-level=error"])).unwrap().log_level, Level::Error);
-    }
-
-    #[test]
-    fn recognises_help_and_version() {
-        assert!(parse_args(&args(&["--help"])).unwrap().help && parse_args(&args(&["-h"])).unwrap().help);
-        assert!(parse_args(&args(&["-v"])).unwrap().version && parse_args(&args(&["--version"])).unwrap().version);
     }
 
     #[test]

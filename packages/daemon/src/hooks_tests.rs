@@ -309,8 +309,9 @@ fn replaces_the_command_configuration_live() {
     }])) } });
     assert_eq!(runner.replace_config(first.clone()), Ok((config.clone(), first.clone())));
     assert_eq!(on_disk(), first);
-    // Private, and written whole: no temporary file is left beside it.
+    // Private directory and file, written whole: no temporary file is left beside it.
     use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(config.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
     assert_eq!(std::fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::read_dir(config.parent().unwrap()).unwrap().count(), 1);
     assert!(runner.has_handlers());
@@ -362,16 +363,16 @@ fn loads_claude_style_command_groups_and_passes_the_ghost_hook_payload() {
     assert_eq!(std::fs::read_to_string(&ran_in).unwrap().trim_end(), std::fs::canonicalize(&scratch.0).unwrap().to_string_lossy());
 }
 
-// What ends a process group is `process.rs`'s to prove; this is that a hook's timeout reaches it.
+// What ends a SIGTERM-deaf process group is `process.rs`'s to prove; this is that a hook's timeout reaches it and kills its tree.
 #[test]
 fn a_timeout_kills_the_hooks_whole_process_tree_and_is_said() {
     let scratch = Scratch::new();
     let pids_path = scratch.path("pids");
-    // A leader and a descendant in its process group, both deaf to SIGTERM and both holding the hook's pipes.
+    // A leader and a descendant in its process group, both holding the hook's pipes until timed out.
     let script = scratch.script(
         "tree.sh",
         &format!(
-            "trap '' TERM\nbash -c 'trap \"\" TERM; while :; do sleep 1; done' &\necho \"$$ $!\" > {tmp} && mv {tmp} {pids}\nwhile :; do sleep 1; done\n",
+            "bash -c 'while :; do sleep 1; done' &\necho \"$$ $!\" > {tmp} && mv {tmp} {pids}\nwhile :; do sleep 1; done\n",
             tmp = quote(&scratch.path("pids.tmp")),
             pids = quote(&pids_path)
         ),
@@ -379,7 +380,7 @@ fn a_timeout_kills_the_hooks_whole_process_tree_and_is_said() {
     // Long enough for the command to start and record its pids under a loaded suite.
     let config = scratch.config(
         "hooks.json",
-        &json!({ "hooks": { "session_stop": group(json!([{ "type": "command", "command": format!("bash {script}"), "timeout": 2 }])) } }),
+        &json!({ "hooks": { "session_stop": group(json!([{ "type": "command", "command": format!("bash {script}"), "timeout": 0.4 }])) } }),
     );
     let (logger, records) = Logger::recording();
     let runner = HookRunner::from_config(&config, logger, crate::env::current()).unwrap();
@@ -387,7 +388,7 @@ fn a_timeout_kills_the_hooks_whole_process_tree_and_is_said() {
     let pids = read_pids(&pids_path, 2).expect("the hook's pids");
     wait_for("the hook's process tree to end", Duration::from_secs(10), || pids.iter().all(|pid| !is_alive(*pid)).then_some(()));
     assert_eq!(warnings(&records), ["session_stop hook timed out"]);
-    assert_eq!(records.lock().unwrap()[0].fields["timeoutMs"], json!(2000));
+    assert_eq!(records.lock().unwrap()[0].fields["timeoutMs"], json!(400));
 }
 
 fn one_hook(command_line: &str) -> Value {

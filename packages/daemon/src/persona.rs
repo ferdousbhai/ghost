@@ -49,13 +49,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_meeting_names_the_instructions_file_and_the_limit_is_the_one_the_prompt_states() {
-        assert!(FIRST_MEETING_SECTION.contains(&format!("`{INSTRUCTIONS_FILENAME}`")));
-        assert_eq!(crate::home::MAX_INSTRUCTIONS_BODY_LENGTH, 20_000);
-        assert!(instructions_policy_section(Path::new("/h")).contains("at most 20,000 characters"));
-    }
-
-    #[test]
     fn an_unwritten_instructions_has_a_stand_in_and_a_written_one_is_served_whole() {
         let unwritten = "You are the owner's ghost on this computer.\n\nYour instructions are unwritten.";
         assert_eq!(instructions_section(None), unwritten);

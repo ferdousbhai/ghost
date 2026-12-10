@@ -46,3 +46,6 @@ mod xdg;
 
 /// The release version, the one in this crate's manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(test)]
+mod plugin_tests;

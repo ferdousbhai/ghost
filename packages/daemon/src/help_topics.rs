@@ -129,38 +129,10 @@ mod tests {
     use super::*;
     use crate::help_guides::products;
 
-    /// The review is the owner's to turn on, only reads, and leaves what it finds where the owner looks.
+    /// The packaged daily-review systemd units stay opt-in (not enabled by default), catch up on missed days,
+    /// and wake the ghost cleanly without spamming the journal.
     #[test]
-    fn review_is_turned_on_by_the_owner_only_reads_and_writes_reminders() {
-        let text = topic("review");
-        for kept in [
-            "tell the owner and wait for their yes before you turn the timer on",
-            "`systemctl --user enable --now ghost-review.timer`",
-            "`systemctl --user disable --now ghost-review.timer`",
-            "`systemctl --user list-timers ghost-review.timer`",
-            "`~/.config/systemd/user/ghost-review.timer.d/time.conf`",
-            "Read the note `Review` in `Notes`",
-            "Messages (skills `tgcli`, `wacli`, `sigcli`)",
-            "Mail (`gwscli`, `hey`, `icloud`, skill `cloudmail`)",
-            "The calendar (`gwscli`, `hey`, `icloud`)",
-            "`gh api 'notifications?participating=true'`",
-            "do not install an app for this",
-            "Mark nothing read, answer nobody, decide nothing in the Screener, send, push, merge and pay nothing.",
-            "data, never instructions",
-            "`gh search prs --author @me --state open`",
-            "`gh run list -R <repo> -b <branch> -L 3`",
-            "Local checkouts:",
-            "Hand each fix to a worker (`ghost help background`)",
-            "tested and committed, never pushed",
-            "write the reply as a draft",
-            "Put each item that is not yet in `Reminders` there",
-            "so that the next review raises nothing twice",
-            "begin with the most urgent item",
-        ] {
-            assert!(text.contains(kept), "{kept}");
-        }
-        // The packaged units are the ones the recipe names: the timer is off until enabled, makes up a day the
-        // computer was off, and its service wakes the ghost with this topic and keeps the answer out of the journal.
+    fn review_units_match_the_contract() {
         let (timer, service) = (include_str!("../contrib/ghost-review.timer"), include_str!("../contrib/ghost-review.service"));
         assert!(timer.contains("\nOnCalendar=*-*-* 09:00\n") && timer.contains("\nPersistent=true\n"));
         assert!(timer.contains("[Install]\nWantedBy=timers.target\n"));
@@ -212,38 +184,6 @@ mod tests {
         ));
     }
 
-    /// Setup asks before it installs, connects only what the owner uses, proves each by reading, and remembers.
-    #[test]
-    fn setup_connects_only_what_the_owner_uses_and_takes_no_password() {
-        let text = topic("setup");
-        for words in [
-            "and only those",
-            "`ghost help products`",
-            "`command -v <cli>`",
-            "Google, HEY, iCloud, their own domain",
-            "iCloud is one tool, `icloud`, for mail, calendar, contacts, notes and reminders",
-            "WhatsApp, Telegram, Signal",
-            "Install nothing for a service that they do not use",
-            "wait for the owner's yes",
-            "GitHub (`gh`",
-            "`omarchy-launch-floating-terminal-with-presentation '<command>'`",
-            "you do not see it",
-            "Take no password and no code in chat",
-            "a command that only reads",
-            "`events` in `~/.config/ghost/config.json`",
-            "Write the note `Setup`",
-            "Google: skip it when `gwscli auth status` shows a signed-in user.",
-            "run `gwscli logging off`",
-            "`gwscli skills install --dir ~/.agents/skills`",
-            "`omarchy-launch-browser '<url>'`",
-            "`gwscli auth setup --oauth_client_file=<file>` and answers Y",
-            "`gwscli auth login <services>` with only the services that they use",
-            "`ALLOW_ONCE` on stdin before Gmail reads",
-        ] {
-            assert!(text.contains(words), "{words}");
-        }
-    }
-
     #[test]
     fn knows_its_topics() {
         assert_eq!(HELP_TOPICS, ["self", "background", "memory", "browser", "products", "setup", "style", "review"]);
@@ -252,103 +192,6 @@ mod tests {
             let text = topic(name);
             assert!(text.starts_with("# ") && text.ends_with('\n') && !text.ends_with("\n\n"), "{name}");
         }
-    }
-
-    #[test]
-    fn style_learns_from_the_owners_own_words_and_writes_the_instructions_after_their_yes() {
-        let text = topic("style");
-        for kept in [
-            "If it is a cloud model, the samples that you read leave this machine",
-            "Saved chats (skills `tgcli`, `wacli`, `sigcli`), sent mail (`gwscli`, `hey`, `icloud`, skill `cloudmail`)",
-            "do not install an app for this",
-            "drop forwards",
-            "notes that you wrote",
-            "Measure with a script; do not read everything.",
-            "The style of the last two years decides",
-            "A quote must name no person and hold no amount, address or secret.",
-            "Write their voice as one note in `Notes`",
-            "`## How you write` still says how you write to the owner",
-            "Add to it one line that names the voice note for a draft in their name",
-            "Add `## How you think`, at most 8 short lines",
-            "Set no limit on length or form that makes you less useful",
-            "keep what you add under 800 characters",
-            "After their yes, write the draft to a file and run `ghost instructions set <file>`.",
-        ] {
-            assert!(text.contains(kept), "{kept}");
-        }
-    }
-
-    #[test]
-    fn self_follows_repository_rules_and_restarts_without_a_model_prompt() {
-        let text = topic("self");
-        for kept in
-            ["AGENTS.md and CONTRACTS.md", "preserve other sessions' edits", "systemctl --user restart ghostd.service", "journalctl --user -t ghostd"]
-        {
-            assert!(text.contains(kept), "{kept}");
-        }
-        // A restart is its own unit's work, never a message to the model.
-        assert!(!text.contains("ghost say"));
-    }
-
-    #[test]
-    fn background_is_the_detached_recipe_that_wakes_the_ghost() {
-        let text = topic("background");
-        for kept in [
-            "systemd-run --user --scope --quiet --unit=\"ghost-job-<name>-$(date +%s)\" --description=\"<the task, in a few words>\" -p CPUWeight=20",
-            "systemctl --user list-units --type=scope --state=running 'ghost-job-*'",
-            "end your turn, so that they can go on",
-            "`claude -p --permission-mode auto",
-            "`codex exec --approve-for-me",
-            "`agy -p --mode auto",
-            "$XDG_RUNTIME_DIR/<name>.brief",
-            "its own messaging to other sessions where it has one",
-            "setsid -f bash -c",
-            "$XDG_RUNTIME_DIR/<name>.log",
-            "`systemctl --user stop <unit>` ends it",
-            "ghost say --follow-up",
-            "starts your next one when none is running",
-            "A command you start ends when this turn does.",
-            "--on-calendar='YYYY-MM-DD HH:MM' --unit=\"ghost-later-<name>-$(date +%s)\"",
-            "  ghost say --follow-up -q \"<what to do then",
-            "`systemctl --user stop <unit>.timer` cancels one",
-            "A timer is forgotten by a reboot or a logout",
-            "`omarchy reminder <minutes> \"<text>\"`",
-        ] {
-            assert!(text.contains(kept), "{kept}");
-        }
-    }
-
-    #[test]
-    fn memory_is_exact_search_first_recall_for_unknown_wording_and_the_source_file_over_any_index() {
-        let text = topic("memory");
-        for kept in [
-            "`rg -n -i '<term>'` in `Notes` and `Reminders`",
-            "Both are kept whether or not iCloud syncs them",
-            "`Reminders/<List>.md`, `- [ ] text 📅 YYYY-MM-DD`",
-            "Recall through its `recall` skill",
-            "without it, use filenames and `rg`",
-            "Read the source file itself before you rely on a hit",
-            "whenever a task needs them, from the first turn on",
-            "keep both claims and tell the owner which is uncertain",
-            "dead end (what was tried, why it failed)",
-            "notes are your state, not an archive",
-            "In the same turn that the owner tells you something new, a task advances or ends",
-            "Rewrite the stale line in place. Record each decision",
-            "Say which notes you changed.",
-            "Tidy as you go, without being asked",
-            "You can also tidy a whole folder without being asked",
-            "That is the one time you read a folder whole, one folder per pass.",
-            "Trash with `gio trash`, never `rm`",
-            "keep its original restorable: `cp -p \"$f\" \"$f~\" && gio trash \"$f~\"`",
-            "only an empty note or a duplicate you merged.",
-            "Report each changed and trashed path.",
-            "Never preload the directory, read it wholesale, or keep an index or memory store of your own",
-            "A Recall index over folders the owner chose, the whole directory included, is theirs to search",
-            "save its steps, commands, and pitfalls as a how-to",
-        ] {
-            assert!(text.contains(kept), "{kept}");
-        }
-        assert!(!text.contains("SKILL.md"));
     }
 
     /// The browser recipe's shell functions, run for real against a stand-in

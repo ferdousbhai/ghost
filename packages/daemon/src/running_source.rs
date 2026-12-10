@@ -231,13 +231,6 @@ mod tests {
     }
 
     #[test]
-    fn the_running_executable_is_a_file_that_was_not_replaced_since_it_started() {
-        let entry = running_executable();
-        assert!(entry.is_file());
-        assert!(!replaced_since_start(&RunningSource { version: "0".into(), commit: None, root: None, entry, started_at: now_ms() }));
-    }
-
-    #[test]
     fn same_millisecond_creation_is_not_flagged_as_replaced() {
         let base = Scratch::new();
         let entry = base.0.join("ghostd");

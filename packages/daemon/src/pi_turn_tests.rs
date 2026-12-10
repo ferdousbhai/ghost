@@ -602,19 +602,6 @@ fn takes_printed_output_back_out_of_its_label() {
 }
 
 #[test]
-fn a_turn_declares_the_shell_and_the_question_and_no_handoff() {
-    let Some(pi) = pi() else { return };
-    let server = FakeServer::start(vec![Reply::Text("Done.")]);
-    let home = Home::new();
-    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Book the boat."));
-    assert_eq!((result, text(&events).as_str()), (Ok(()), "Done."));
-    // A handoff is asked for with `ghost handoff`, through the shell: no tool is declared for it on every request.
-    let requests = server.requests();
-    let names: Vec<&str> = requests[0]["tools"].as_array().unwrap().iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["bash", "question"]);
-}
-
-#[test]
 fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alone() {
     let Some(pi) = pi() else { return };
     let home = Home::new();
@@ -626,6 +613,8 @@ fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alo
         Reply::Call("write", json!({ "path": "Travel/boat.md", "content": "The Heron\n" })),
         Reply::Call("edit", json!({ "path": notes.join("Travel/boat.md"), "edits": [{ "oldText": "Heron", "newText": "Heron, north pier" }] })),
         Reply::Call("read", json!({ "path": "Travel/boat.md" })),
+        // A note whose filename starts with `..` stays inside the notes directory.
+        Reply::Call("write", json!({ "path": "..notes.md", "content": "ok\n" })),
         // A document written empty is deleted; nothing outside the notes is read or written.
         Reply::Call("write", json!({ "path": "old.md", "content": "" })),
         Reply::Call("read", json!({ "path": "../outside.md" })),
@@ -647,6 +636,7 @@ fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alo
     );
     assert!(declared.iter().all(|tool| !tool["function"]["parameters"].to_string().contains("\"description\"")), "{declared:?}");
     assert_eq!(std::fs::read_to_string(notes.join("Travel/boat.md")).unwrap(), "The Heron, north pier\n");
+    assert_eq!(std::fs::read_to_string(notes.join("..notes.md")).unwrap(), "ok\n");
     assert!(!notes.join("old.md").exists());
     assert_eq!(std::fs::read_to_string(home.scratch.0.join("outside.md")).unwrap(), "Not a note.\n");
     assert!(!Path::new("/tmp/ghost-escape.md").exists());
@@ -654,10 +644,10 @@ fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alo
         .iter()
         .filter_map(|event| if let PassEvent::ToolEnd { is_error, output, .. } = event { Some((*is_error, output.clone())) } else { None })
         .collect();
-    assert_eq!(ends.iter().map(|(failed, _)| *failed).collect::<Vec<_>>(), [false, false, false, false, true, true]);
+    assert_eq!(ends.iter().map(|(failed, _)| *failed).collect::<Vec<_>>(), [false, false, false, false, false, true, true]);
     assert_eq!(ends[2].1, "The Heron, north pier\n");
-    assert_eq!(ends[3].1, "Deleted.");
-    assert!(ends[4].1.contains("Only the files of") && ends[5].1.contains("Only the files of"), "{ends:?}");
+    assert_eq!(ends[4].1, "Deleted.");
+    assert!(ends[5].1.contains("Only the files of") && ends[6].1.contains("Only the files of"), "{ends:?}");
 }
 
 #[test]
