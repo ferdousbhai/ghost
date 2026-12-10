@@ -6,6 +6,7 @@
 mod args;
 mod commands;
 mod common;
+mod decide;
 mod hook_complete;
 mod output;
 mod say;
@@ -294,6 +295,16 @@ fn commands() -> Vec<Command> {
             &["api-key", "no-browser"],
             none,
             commands::model_command,
+        ),
+        command(
+            "decide",
+            "decide [model [local|<provider>/<model>|list]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
+            "Classify one item or a batch with the decision model, or say/choose which decision model runs.",
+            "ghost decide model google/gemini-decision-1",
+            (0, usize::MAX),
+            &["batch", "bool"],
+            &["spec", "question", "choice", "score", "true", "false", "state", "temperature"],
+            decide::decide_command,
         ),
         command(
             "help",

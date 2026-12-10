@@ -197,7 +197,8 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         (Some(owner), Some(machine)) => Some(json!({ "owner": owner, "machine": machine })),
         _ => None,
     };
-    let (notes, model, usage) = (about.get("notes").cloned(), about.get("model").cloned(), about.get("usage").cloned());
+    let (notes, model, decision_model, usage) =
+        (about.get("notes").cloned(), about.get("model").cloned(), about.get("decisionModel").cloned(), about.get("usage").cloned());
     let workers = about.get("workers").cloned();
     let remote = ctx.request("GET", "/api/remote", None)?;
     let daemon = ctx.request("GET", "/api/status", None)?;
@@ -214,6 +215,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ("tokenFile", token_file.as_ref().map(|file| json!(file))),
         ("ghost", ghost.clone()),
         ("model", model.clone()),
+        ("decisionModel", decision_model.clone()),
         ("notes", notes.clone()),
         ("usage", usage.clone()),
         ("workers", workers.clone()),
@@ -247,6 +249,11 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
             ),
             // What answers its turns, and whether they leave the machine for it.
             format!("model          {}", model.as_ref().map_or_else(|| "—".to_string(), |model| answers(model, machine.as_deref()))),
+        ]);
+        if let Some(decision_model) = &decision_model {
+            lines.push(format!("decision model {}", super::decide::decision_summary(decision_model, machine.as_deref())));
+        }
+        lines.extend([
             // The ghost's notes: plain files, the owner's to read, edit and delete.
             format!("notes          {}{there}", notes.unwrap_or_else(|| "—".to_string())),
             format!("usage          {}{there}", usage.as_ref().map_or_else(|| "—".to_string(), spent)),
@@ -460,7 +467,7 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
 
 /// Ghost's bundled `@earendil-works/pi-ai` provider CLI, run for the owner on this machine
 /// (refused when pointing at a ghost on another machine).
-fn provider_for_owner(ctx: &mut Context, command: &str, words: &[String]) -> Result<std::process::Command, CliError> {
+pub(crate) fn provider_for_owner(ctx: &mut Context, command: &str, words: &[String]) -> Result<std::process::Command, CliError> {
     if let Some(machine) = ctx.client()?.machine() {
         return Err(CliError::usage(format!("The models and the sign in are on {machine}: run this there.")));
     }
@@ -480,7 +487,7 @@ fn valid_provider(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn format_context(tokens: Option<u64>) -> String {
+pub(crate) fn format_context(tokens: Option<u64>) -> String {
     match tokens {
         Some(n) if n >= 1_000_000 && n.is_multiple_of(1_000_000) => format!("{}M", n / 1_000_000),
         Some(n) if n >= 1_000 => format!("{}K", n / 1_000),

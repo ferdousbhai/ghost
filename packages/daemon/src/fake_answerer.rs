@@ -110,11 +110,26 @@ pub(crate) struct Fake {
     stops: Arc<Seen<()>>,
     /// The cloud model the owner named (`<provider>/<model>`), or None for local.
     named: Mutex<Option<String>>,
+    /// The decision model the owner named (`<provider>/<model>`), or None for local.
+    decision_named: Mutex<Option<String>>,
+    /// Optional canned decision response for tests.
+    decision_reply: Mutex<Option<Result<crate::decision::DecisionResponse, String>>>,
 }
 
 impl Fake {
     pub(crate) fn new(turns: Vec<FakeTurn>) -> Arc<Self> {
-        Arc::new(Self { script: Mutex::new(turns), calls: Seen::new(), stops: Seen::new(), named: Mutex::new(None) })
+        Arc::new(Self {
+            script: Mutex::new(turns),
+            calls: Seen::new(),
+            stops: Seen::new(),
+            named: Mutex::new(None),
+            decision_named: Mutex::new(None),
+            decision_reply: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn set_decision_reply(&self, reply: Result<crate::decision::DecisionResponse, String>) {
+        *self.decision_reply.lock().unwrap() = Some(reply);
     }
 
     /// Add a turn to the end of the script.
@@ -198,6 +213,58 @@ impl Answerer for Fake {
 
     fn choose_cloud(&self, named: Option<String>) {
         *self.named.lock().unwrap() = named;
+    }
+
+    fn deciding(&self) -> Option<crate::turn::Answering> {
+        let chosen = self.decision_named.lock().unwrap().clone();
+        if let Some(spec) = chosen {
+            let cloud = !crate::decision::is_local_decision_spec(&spec);
+            return Some(crate::turn::Answering {
+                cloud,
+                name: Some(if cloud { "Gemini Decision 1".to_string() } else { spec.strip_prefix("llama.cpp/").unwrap_or(&spec).to_string() }),
+                context: Some(262_144),
+                chosen: Some(spec),
+            });
+        }
+        None
+    }
+
+    fn choose_decision(&self, named: Option<String>) {
+        *self.decision_named.lock().unwrap() = named;
+    }
+
+    fn decide(&self, request: &crate::decision::DecisionRequest, _abort: &Abort) -> Result<crate::decision::DecisionResponse, String> {
+        if let Some(reply) = self.decision_reply.lock().unwrap().clone() {
+            return reply;
+        }
+        let Some(deciding) = self.deciding() else {
+            return Err(crate::decision::NO_DECISION_MODEL.to_string());
+        };
+        let results = request
+            .items
+            .iter()
+            .map(|_| {
+                let mut answers = serde_json::Map::new();
+                for (id, q) in &request.questions {
+                    let answer = match q["type"].as_str() {
+                        Some("choice") => {
+                            let first = q["criteria"].as_object().and_then(|m| m.keys().next()).cloned().unwrap_or_default();
+                            serde_json::json!({ "type": "choice", "choice": first, "probabilities": { first: 1.0 }, "confidence": 1.0 })
+                        }
+                        Some("score") => serde_json::json!({ "type": "score", "score": 0.0, "confidence": 1.0 }),
+                        _ => serde_json::json!({ "type": "bool", "probability": 0.9 }),
+                    };
+                    answers.insert(id.clone(), answer);
+                }
+                serde_json::json!({ "ok": true, "answers": answers })
+            })
+            .collect();
+        Ok(crate::decision::DecisionResponse {
+            model: deciding.chosen.unwrap_or_else(|| "local".to_string()),
+            cloud: deciding.cloud,
+            results,
+            usage: crate::turn::Usage { input: 100 * request.items.len() as u64, output: 0, cache_read: 0, cache_write: 0, cost: 0.00001 },
+        })
     }
 }
 

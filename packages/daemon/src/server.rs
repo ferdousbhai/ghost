@@ -82,11 +82,19 @@ enum Reply {
 }
 
 /// What answers the ghost's turns, as `GET /api/ghost` says it: `false` with nothing to answer one.
-fn answering(host: &ConversationHost) -> Value {
-    host.answering().map_or(
+fn model_json(chosen: Option<crate::turn::Answering>) -> Value {
+    chosen.map_or(
         json!(false),
         |answering| json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name, "chosen": answering.chosen }),
     )
+}
+
+fn answering(host: &ConversationHost) -> Value {
+    model_json(host.answering())
+}
+
+fn deciding(host: &ConversationHost) -> Value {
+    model_json(host.deciding())
 }
 
 fn ok(body: Value) -> Result<Reply> {
@@ -102,9 +110,11 @@ enum Route {
     Status,
     Ghost,
     ModelPut,
+    DecisionModelPut,
     InstructionsGet,
     InstructionsPut,
     Complete,
+    Decide,
     Messages,
     Events,
     Inbox,
@@ -166,8 +176,10 @@ routes! {
     ["api", "push", "test"] => { "POST" => Matched::Found(Route::PushTest) },
     ["api", "ghost"] => { "GET" => Matched::Found(Route::Ghost) },
     ["api", "ghost", "model"] => { "PUT" => Matched::Found(Route::ModelPut) },
+    ["api", "ghost", "decision-model"] => { "PUT" => Matched::Found(Route::DecisionModelPut) },
     ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
     ["api", "complete"] => { "POST" => Matched::Found(Route::Complete) },
+    ["api", "decide"] => { "POST" => Matched::Found(Route::Decide) },
     ["api", "messages"] => { "POST" => Matched::Found(Route::Messages) },
     ["api", "events"] => { "GET" => Matched::Found(Route::Events) },
     ["api", "inbox"] => { "GET" => Matched::Found(Route::Inbox) },
@@ -223,13 +235,21 @@ struct Context {
 
 impl Context {
     fn json_body(&mut self) -> Result<Value> {
-        let bytes = self.request.read_body(MAX_BODY_BYTES)?;
+        self.json_body_limited(MAX_BODY_BYTES)
+    }
+
+    fn json_body_limited(&mut self, max_bytes: usize) -> Result<Value> {
+        let bytes = self.request.read_body(max_bytes)?;
         serde_json::from_slice(&bytes).map_err(|_| GhostError::invalid("Request body must be JSON."))
     }
 
     /// The request's JSON object body, read within the size bound.
     fn body(&mut self) -> Result<Map<String, Value>> {
-        match self.json_body()? {
+        self.body_limited(MAX_BODY_BYTES)
+    }
+
+    fn body_limited(&mut self, max_bytes: usize) -> Result<Map<String, Value>> {
+        match self.json_body_limited(max_bytes)? {
             Value::Object(body) => Ok(body),
             _ => Err(GhostError::invalid("Request body must be a JSON object.")),
         }
@@ -398,6 +418,7 @@ impl Shared {
                     "owner": identity.owner,
                     "machine": identity.machine,
                     "model": answering(&options.host),
+                    "decisionModel": deciding(&options.host),
                     "notes": { "path": notes.to_string_lossy() },
                     "usage": options.host.spent(),
                     "workers": options.host.workers().iter().map(crate::workers::Worker::json).collect::<Vec<_>>(),
@@ -416,6 +437,19 @@ impl Shared {
                 options.host.choose_cloud(named);
                 ok(json!({ "model": answering(&options.host) }))
             }
+            Route::DecisionModelPut => {
+                let named = context
+                    .body()?
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .and_then(crate::config::model_choice)
+                    .ok_or_else(|| GhostError::invalid("model must be \"local\" or \"<provider>/<model>\"."))?;
+                // Saved first: a choice that could not be kept is not made.
+                crate::config::save_decision_model(&options.env, &options.home, named.as_deref())
+                    .map_err(|error| GhostError::new("config_unwritable", error, 500))?;
+                options.host.choose_decision(named);
+                ok(json!({ "decisionModel": deciding(&options.host) }))
+            }
             Route::InstructionsGet => {
                 let instructions = options.ghost.read_instructions(false)?;
                 ok(json!({ "body": instructions.unwrap_or_default(), "limit": MAX_INSTRUCTIONS_BODY_LENGTH }))
@@ -430,6 +464,14 @@ impl Shared {
                 let prompt = string_field(&body, "prompt")?;
                 let abort = caller_gone(responder);
                 ok(json!({ "text": host.complete(prompt, &abort)? }))
+            }
+            Route::Decide => {
+                let body = context.body_limited(crate::decision::MAX_DECIDE_BODY_BYTES)?;
+                let request = crate::decision::parse_request(&body).map_err(GhostError::invalid)?;
+                let abort = caller_gone(responder);
+                let response = host.decide(&request, &abort)?;
+                let encoded = response.to_http_json(request.batch).map_err(|error| GhostError::new("decision_failed", error, 502))?;
+                ok(encoded)
             }
             // Fail before any byte of the stream, so the client sees a real status
             // code rather than an SSE error event it has to unwrap.

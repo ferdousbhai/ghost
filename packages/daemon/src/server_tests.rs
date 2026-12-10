@@ -379,7 +379,7 @@ fn names_the_machines_one_ghost() {
     let model = json!({ "where": "local", "name": null, "chosen": null });
     // And what the model was asked since ghostd started: nothing yet.
     let usage = json!({ "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 });
-    let body = json!({ "owner": "dous", "machine": "testbox", "model": model, "notes": { "path": notes.to_string_lossy() }, "usage": usage });
+    let body = json!({ "owner": "dous", "machine": "testbox", "model": model, "decisionModel": false, "notes": { "path": notes.to_string_lossy() }, "usage": usage });
     // And the workers that run, which are this user's systemd's to say (`workers.rs` is tested on its list).
     let mut said = response.json();
     assert!(said.as_object_mut().unwrap().remove("workers").is_some_and(|workers| workers.is_array()));
@@ -419,6 +419,73 @@ fn the_owner_chooses_a_cloud_model_or_one_on_the_machine_and_the_choice_is_saved
     let unkept = daemon.put(route, &json!({ "model": "anthropic/claude-opus-5-5" }));
     assert_eq!((unkept.status, unkept.json()["error"]["code"].clone()), (500, json!("config_unwritable")));
     assert_eq!(daemon.get("/api/ghost").json()["model"]["where"], "local");
+}
+
+#[test]
+fn decision_model_choice_and_decide_route_work_with_batch_usage_and_live_turns() {
+    let gate = Gate::default();
+    let daemon = Daemon::answering(vec![FakeTurn { gate: Some(gate.clone()), ..says("Done.") }]);
+    let config = daemon.root.join(".config/ghost/config.json");
+    let saved = || std::fs::read_to_string(&config).ok().map(|text| serde_json::from_str::<Value>(&text).unwrap());
+
+    let questions = json!({
+        "action": {
+            "type": "choice",
+            "instructions": "How to deal with this email?",
+            "criteria": { "archive": "Newsletter or FYI", "handle": "Needs reply", "spam": "Junk" }
+        },
+        "urgent": { "type": "bool", "instructions": "Urgent?" }
+    });
+
+    // Without a decision model, POST /api/decide returns 409 no_decision_model.
+    let none = daemon.post("/api/decide", &json!({ "state": { "subject": "Promo" }, "questions": questions }));
+    assert_eq!((none.status, none.json()["error"]["code"].clone()), (409, json!("no_decision_model")));
+
+    // Choose a cloud decision model: saved in config and exposed in GET /api/ghost.
+    let chosen = daemon.put("/api/ghost/decision-model", &json!({ "model": "google/gemini-decision-1" }));
+    assert_eq!(chosen.status, 200);
+    assert_eq!(chosen.json()["decisionModel"], json!({ "where": "cloud", "name": "Gemini Decision 1", "chosen": "google/gemini-decision-1" }));
+    assert_eq!(saved(), Some(json!({ "decisionModel": "google/gemini-decision-1" })));
+    assert_eq!(daemon.get("/api/ghost").json()["decisionModel"]["chosen"], "google/gemini-decision-1");
+
+    // Start a live turn (held on gate) and verify POST /api/decide still succeeds without 409 conversation_busy!
+    let turn_stream = daemon.open("POST", "/api/messages", &[JSON], Some(br#"{"prompt":"triage"}"#));
+    daemon.fake.wait_for_calls(1);
+
+    let single = daemon.post("/api/decide", &json!({ "state": { "subject": "Weekly digest" }, "questions": questions }));
+    assert_eq!(single.status, 200);
+    let single_body = single.json();
+    assert_eq!(single_body["model"], "google/gemini-decision-1");
+    assert_eq!(single_body["where"], "cloud");
+    assert_eq!(single_body["answers"]["action"]["choice"], "archive");
+    assert_eq!(single_body["answers"]["urgent"]["type"], "bool");
+
+    let batch = daemon.post("/api/decide", &json!({ "items": [{ "subject": "A" }, { "subject": "B" }], "questions": questions }));
+    assert_eq!(batch.status, 200);
+    assert_eq!(batch.json()["results"].as_array().unwrap().len(), 2);
+
+    // Usage from both decision calls (1 + 2 = 3 items) was accumulated into GET /api/ghost.
+    assert_eq!(daemon.get("/api/ghost").json()["usage"]["requests"], 3);
+    assert_eq!(daemon.get("/api/ghost").json()["usage"]["input"], 300);
+
+    gate.release();
+    let _ = turn_stream;
+
+    // Provider error on single item returns 502 decision_failed.
+    daemon.fake.set_decision_reply(Err("provider timeout".to_string()));
+    let failed = daemon.post("/api/decide", &json!({ "state": { "subject": "X" }, "questions": questions }));
+    assert_eq!((failed.status, failed.json()["error"]["code"].clone()), (502, json!("decision_failed")));
+
+    // Invalid body returns 400 invalid_request.
+    assert_eq!(daemon.post("/api/decide", &json!({ "state": {}, "questions": {} })).status, 400);
+
+    // Explicit local llama.cpp model reports where="local", and "local" removes the config key.
+    let local_pin = daemon.put("/api/ghost/decision-model", &json!({ "model": "llama.cpp/julia-1" }));
+    assert_eq!(local_pin.status, 200);
+    assert_eq!(local_pin.json()["decisionModel"]["where"], "local");
+    let reset = daemon.put("/api/ghost/decision-model", &json!({ "model": "local" }));
+    assert_eq!((reset.status, reset.json()["decisionModel"].clone()), (200, json!(false)));
+    assert_eq!(saved(), Some(json!({})));
 }
 
 #[test]
@@ -949,7 +1016,9 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/ghost", &["GET"]),
     ("/api/instructions", &["GET", "PUT"]),
     ("/api/ghost/model", &["PUT"]),
+    ("/api/ghost/decision-model", &["PUT"]),
     ("/api/complete", &["POST"]),
+    ("/api/decide", &["POST"]),
     ("/api/messages", &["POST"]),
     ("/api/events", &["GET"]),
     ("/api/conversation", &["GET", "DELETE"]),

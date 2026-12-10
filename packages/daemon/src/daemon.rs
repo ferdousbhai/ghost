@@ -212,6 +212,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     // on Omarchy's local model engine or on the cloud model `<provider>/<model>` the owner chose.
     let mut answerer = crate::provider_turn::ProviderAnswerer::discover(env.clone());
     answerer.named = std::sync::Mutex::new(config.cloud_model.clone());
+    answerer.decision_named = std::sync::Mutex::new(config.decision_model.clone());
     answerer.engine = Some(crate::omarchy_engine::Engine::new(home, env.clone()));
     let answerer = Some(Arc::new(answerer) as Arc<dyn crate::turn::Answerer>);
     let host = ConversationHost::new(ConversationHostOptions {

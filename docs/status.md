@@ -12,6 +12,12 @@ data lives. Current direction:
   bundled `@earendil-works/pi-ai` provider bridge (`packages/provider`,
   sharing `~/.pi/agent/auth.json` with `pi`), with no `pi-coding-agent`
   dependency.
+- Separate decision model (`ghost decide`, `POST /api/decide`, and a Decision
+  model picker in the widget card) for fast calibrated `choice`/`bool`/`score`
+  classification of mail, messages, and lists — supporting local `llama.cpp`
+  (`/v1/systemone` native decision models and `llama-cpp-classify`), Omarchy's
+  local engine, direct Google `google/gemini-decision-1` (`v1beta/decisions`),
+  and `@earendil-works/pi-ai`'s built-in cloud classifiers.
 - Background workers (`ghost-job-*` systemd units) handle tasks longer than a
   minute, running coding agents in auto mode when judgment is needed.
 - One continuous conversation (no threads), with handoffs updating the owner's
@@ -62,6 +68,13 @@ Git history.
   `omacom/omarchy-pkgs`'s `pkgbuilds/ghost/PKGBUILD` needs a PR swapping
   `pi-coding-agent` for `nodejs` in `depends` and adding `npm` to `makedepends`
   (matching `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in`).
+- Decision models (`ghost decide`, `ghost help decide`, direct
+  `google/gemini-decision-1`, and local `llama.cpp` `/v1/systemone` /
+  `llama-cpp-classify`): verified against local HTTP stand-in servers and
+  bundled `@earendil-works/pi-ai`, not yet run against live cloud
+  `generativelanguage.googleapis.com/v1beta/decisions` or a real local
+  `llama serve` GGUF decision model (such as `Julia-1`/`Kev`/`OpenJev`) on
+  owner mail/messages.
 - Prompt and recipe wording: the Simplified Technical English rewrite of the
   seed, policy sections, handoff prompt, and `self`/`background`/`memory`
   recipes has not been evaluated on a real model.

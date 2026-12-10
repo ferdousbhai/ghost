@@ -219,12 +219,15 @@ The ghost has an icon in Omarchy's bar (`packages/plugin`, id
 `ghost-bar`; a right click opens a card showing what answers, an open question
 with its options, running turn status with Stop, a `restartNeeded` notice with
 Restart (`systemctl --user restart ghostd.service` when idle), Tailscale reach
-with its copyable link, and a Model selector (`Local`, signed-in providers from
+with its copyable link, a Model selector (`Local`, signed-in providers from
 `ghost model list --json` showing each model's `latest` version in catalog order
 plus Sign out via `ghost model logout <provider>`, and `+ Add provider` from
 `ghost model providers --json`, launching
 `omarchy-launch-floating-terminal-with-presentation ghost model login <provider>`
-with strictly validated provider names so secrets stay out of QML and `ghostd`).
+with strictly validated provider names so secrets stay out of QML and `ghostd`),
+and a Decision model selector (`Local`, reachable `llama.cpp` models and
+signed-in classifier providers from `ghost decide model list --json`, plus
+`+ Add provider`).
 The card shows no conversation text beyond an open question; text placed in the
 bar tooltip strips angle brackets so markup cannot be injected.
 
@@ -233,8 +236,8 @@ ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
 file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
-`{ at, model, running, doing, question, unread, inbox, workers, restartNeeded }`: `at` in seconds,
-`model` as in `GET /api/ghost`, `doing` what a turn is on (the description of the command it
+`{ at, model, decisionModel, running, doing, question, unread, inbox, workers, restartNeeded }`: `at` in seconds,
+`model` and `decisionModel` as in `GET /api/ghost`, `doing` what a turn is on (the description of the command it
 runs, or `$` and its first line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
 so far, 200 characters at most, told about once a second; or a notice
 as it stands, `Loading the local model…` or `Retrying, 2 of 3: 529
@@ -244,7 +247,7 @@ wait in the [inbox](#inbox), `workers` how many of the ghost's
 minute and as each turn ends), and `restartNeeded` as in `GET /api/status`
 (checked on each write). A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the
-`ghost` command line (`say`, `stop`, `model`, and `status --json` for reach, asked
+`ghost` command line (`say`, `stop`, `model`, `decide`, and `status --json` for reach, asked
 only when the card opens), `omarchy-launch-floating-terminal-with-presentation`
 for provider sign-in, and `systemctl --user restart ghostd.service` for
 Restart, each word of the model's or a file's its own
@@ -555,10 +558,12 @@ Route parsing, validation, status codes, and reverse states are executable in
 |---|---|
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost }, workers: [{ name, task, since }] }` (`workers` the ghost's [workers](#background-work-and-hooks) running now, asked of systemd afresh, oldest first, `since` in seconds or null; `usage` is what the model was asked since ghostd started, in tokens and dollars; `model` is `false` when nothing can answer a turn, or `{ where, name, chosen }` where `where` is `local` or `cloud`, `name` is the display name when known or null, and `chosen` is the cloud `<provider>/<model>` the owner named or null for local). |
+| `GET /api/ghost` | `{ owner, machine, model, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost }, workers: [{ name, task, since }] }` (`workers` the ghost's [workers](#background-work-and-hooks) running now, asked of systemd afresh, oldest first, `since` in seconds or null; `usage` is what the models were asked since ghostd started, in tokens and dollars; `model` is `false` when nothing can answer a turn, or `{ where, name, chosen }` where `where` is `local` or `cloud`, `name` is the display name when known or null, and `chosen` is the cloud `<provider>/<model>` the owner named or null for local; `decisionModel` has the same shape for [Decision model](#decision-model), where `chosen` may also name a local `llama.cpp/<model>`). |
 | `PUT /api/ghost/model` | `{ model: "local" \| "<provider>/<model>" }` → `{ model }` as above: the owner's choice between a model on the machine and a named cloud model, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
+| `PUT /api/ghost/decision-model` | `{ model: "local" \| "<provider>/<model>" }` → `{ decisionModel }` as above: the owner's choice of [decision model](#decision-model) (local auto, `llama.cpp/<model>`, or a cloud classifier `<provider>/<model>`), saved in the config's `decisionModel` key before it takes effect. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
+| `POST /api/decide` | `{ state, images?, questions, temperature? }` or `{ items, questions, temperature? }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/inbox` | What arrived and waits for the owner's next message ([Inbox](#inbox)): `{ watching, items, dropped }`. Read only. |
 | `GET /api/events` | Conversation invalidation SSE, each event `{ type: "conversation-updated", updatedAt }`; a client that stops reading is dropped. Clients reconnect and refetch state to cover missed invalidations. |
@@ -679,7 +684,9 @@ state goes through the daemon. `ghost use` changes no ghost: it writes where
 this machine's clients find one, in this machine's config
 ([A ghost on another machine](#a-ghost-on-another-machine)). Its command catalog is defined in
 [`cli/mod.rs`](packages/daemon/src/cli/mod.rs). `ghost model` says or
-chooses [what answers](#what-answers). What a ghost needs to drive
+chooses [what answers](#what-answers), and `ghost decide` says or chooses the
+[decision model](#decision-model) (`ghost decide model ...`) or classifies one
+item or a batch against typed questions (`POST /api/decide`). What a ghost needs to drive
 and verify itself is a named verb there (instructions, the conversation's say,
 show, stop, handoff and starting over, the inbox, hooks, and status, which also says what answers, where the
 notes are, and what the conversation is doing),
@@ -723,10 +730,13 @@ icons. Removing it preserves owner data.
   CLI. It is a native Rust binary.
 - [`packages/provider`](packages/provider/src/index.mjs) is Ghost's bundled
   `@earendil-works/pi-ai` provider bridge (`provider.mjs`, installed under
-  `/usr/share/ghost/provider.mjs` and run by system `nodejs`). It handles only
-  LLM wire streaming, retries, context-overflow classification, model catalog
-  lookup, and interactive OAuth/API-key sign-in against `~/.pi/agent/auth.json`;
-  it owns no conversation state, tools, or agent loop.
+  `/usr/share/ghost/provider.mjs` and run by system `nodejs`). It handles LLM
+  wire streaming, decision-model classification (`@earendil-works/pi-ai`
+  classifiers, direct Google `gemini-decision-1`, and local `llama.cpp`
+  `/v1/systemone` and `llama-cpp-classify`), retries, context-overflow
+  classification, model catalog lookup, and interactive OAuth/API-key sign-in
+  against `~/.pi/agent/auth.json`; it owns no conversation state, tools, or
+  agent loop.
 - [`packages/bar`](packages/bar/README.md) is Ghost's bar (`ghost-bar`, app
   id `io.github.ferdousbhai.Ghost`), Ghost's only desktop surface: a native
   Rust/GTK 4 layer-shell client (`gtk4-layer-shell`, falling back to an
@@ -825,6 +835,54 @@ The conversation is bound by the context of the model that answers: the
 engine's `ctx` or the cloud model's context window, and 32768 when unknown. A
 conversation is whole across a change of model: the next pass is handed it as
 it is handed any other.
+
+### Decision model
+
+Alongside the LLM that answers turns, Ghost supports a separate **decision
+model** (classifier) that answers typed `choice`, `bool`, and `score` questions
+about structured JSON items (and optional images on models that support them)
+in a single forward pass with calibrated probabilities and zero generated
+prose. The ghost invokes it from its shell (`ghost decide`, backed by
+`POST /api/decide`) to triage mail, messages, and lists quickly during turns
+and daily reviews (`ghost help decide`, `ghost help review`) without pulling
+every item into LLM context; `ghostd` runs no background triage loop and holds
+no app-specific triage code.
+
+Which decision model runs is configured independently from `model` by the
+optional `"decisionModel"` key in `~/.config/ghost/config.json` (changed via
+`PUT /api/ghost/decision-model`, `ghost decide model …`, or the widget card).
+In order, decided anew for each request:
+
+1. **An explicit cloud decision model**: `"decisionModel": "<provider>/<model>"`
+   where `<provider>` is not `llama.cpp` (for example `google/gemini-decision-1`,
+   `openrouter/google/gemini-decision-1`, `typesafe/jev-latest`,
+   `openai/gpt-6-luna`, or `cloudflare-workers-ai/@cf/cloudflare/clef-flash`).
+   Direct `google/gemini-decision-1` posts to Google's `v1beta/decisions`
+   endpoint using the shared `google` API key in `~/.pi/agent/auth.json` (or
+   `GEMINI_API_KEY`); every other provider runs through `@earendil-works/pi-ai`'s
+   built-in classifier APIs (`typesafe-system-one`,
+   `cloudflare-workers-ai-system-one`, `openai-decisions`, `pi-decision`).
+   Data sent to `POST /api/decide` leaves the machine when a cloud decision
+   model is chosen; Ghost never falls back to cloud silently.
+2. **An explicit local `llama.cpp` model**: `"decisionModel": "llama.cpp/<model>"`
+   pins a model served by a local `llama.cpp` server/router (`LLAMA_BASE_URL`,
+   default `http://127.0.0.1:9931`, optional `LLAMA_API_KEY`). Models whose
+   `/v1/models` metadata lists `"decisions"` in `architecture.output_modalities`
+   (such as `ggml-org`'s `Julia-1`, `Laya`, `Kev`, `lev`, and `OpenJev`) answer
+   natively over `/v1/systemone` (`typesafe-system-one`); chat models on
+   `llama-server` answer via next-token label log-probabilities
+   (`llama-cpp-classify`).
+3. **Automatic local (`"decisionModel"` absent or `"local"`)**: probes the
+   local `llama.cpp` router first (preferring a native decision model over a
+   chat model), and otherwise uses the local text model set up with Omarchy's
+   engine (`omarchy_engine.rs`) via `llama-cpp-classify` while holding it in
+   use. With neither available, `GET /api/ghost` reports `decisionModel: false`
+   and `POST /api/decide` returns `409 no_decision_model`.
+
+Batch requests run up to four items concurrently against cloud decision models
+and sequentially against local `llama-server` instances so prompt caches stay
+effective. Token counts and catalog costs returned by decision models are added
+to `ghostd`'s `usage` totals alongside LLM requests.
 
 ### Local model
 

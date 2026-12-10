@@ -429,12 +429,14 @@ impl ConversationHost {
             return;
         }
         let conversation = self.conversation().unwrap_or(Value::Null);
-        let model = match self.answering() {
+        let encode = |chosen: Option<Answering>| match chosen {
             Some(answering) => {
                 json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name, "chosen": answering.chosen })
             }
             None => json!(false),
         };
+        let model = encode(self.answering());
+        let decision_model = encode(self.deciding());
         let (doing, workers) = {
             let state = self.inner.state.lock().unwrap();
             (state.doing.clone(), state.workers)
@@ -443,6 +445,7 @@ impl ConversationHost {
         let said = json!({
             "at": clock::now_ms() / 1000,
             "model": model,
+            "decisionModel": decision_model,
             "running": conversation["running"] == true,
             "doing": doing,
             "question": conversation["question"],
@@ -936,6 +939,54 @@ impl ConversationHost {
             answerer.choose_cloud(named);
         }
         self.announce();
+    }
+
+    /// What decision model would classify requests now; None, none is available.
+    pub fn deciding(&self) -> Option<Answering> {
+        self.inner.answerer.as_ref()?.deciding()
+    }
+
+    /// The owner's choice of decision model (`None` for local auto, or `Some("<provider>/<model>")`).
+    pub fn choose_decision(&self, named: Option<String>) {
+        if let Some(answerer) = &self.inner.answerer {
+            answerer.choose_decision(named);
+        }
+        self.announce();
+    }
+
+    /// Run a decision-model classification without taking conversation admission (so a running turn can call it).
+    pub fn decide(&self, request: &crate::decision::DecisionRequest, abort: &Abort) -> Result<crate::decision::DecisionResponse> {
+        let Some(answerer) = self.inner.answerer.as_ref() else {
+            return Err(GhostError::new("no_decision_model", crate::decision::NO_DECISION_MODEL, 409));
+        };
+        if answerer.deciding().is_none() {
+            return Err(GhostError::new("no_decision_model", crate::decision::NO_DECISION_MODEL, 409));
+        }
+        let response = answerer.decide(request, abort).map_err(|error| {
+            if error == crate::decision::NO_DECISION_MODEL {
+                GhostError::new("no_decision_model", error, 409)
+            } else {
+                GhostError::new("decision_failed", error, 502)
+            }
+        })?;
+        let requests = u64::try_from(response.results.len()).unwrap_or(0);
+        if requests > 0 {
+            let usage = response.usage;
+            let mut state = self.inner.state.lock().unwrap();
+            let (passes, spent) = &mut state.spent;
+            *passes += requests;
+            spent.input += usage.input;
+            spent.cache_read += usage.cache_read;
+            spent.cache_write += usage.cache_write;
+            spent.output += usage.output;
+            spent.cost += usage.cost;
+            drop(state);
+            self.inner.logger.info(
+                "a request to the decision model",
+                json!({ "model": response.model, "items": requests, "input": usage.input, "cacheRead": usage.cache_read, "output": usage.output, "cost": usage.cost }),
+            );
+        }
+        Ok(response)
     }
 
     /// The conversation no longer fits, mid-turn: hand it off now, as pi compacts

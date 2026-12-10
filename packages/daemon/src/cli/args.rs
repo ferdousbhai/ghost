@@ -26,6 +26,16 @@ impl ParsedArgs {
         let given = self.flags.iter().rev().find(|(key, _)| *key == name).and_then(|(_, value)| value.as_deref());
         given.map(|value| value.parse().map_err(|_| CliError::usage(format!("--{name} must be a whole number.")))).transpose()
     }
+
+    /// The last string value given for `name`, when it was given.
+    pub fn string(&self, name: &str) -> Option<&str> {
+        self.flags.iter().rev().find(|(key, _)| *key == name).and_then(|(_, value)| value.as_deref())
+    }
+
+    /// Every string value given for `name`, in command-line order.
+    pub fn strings(&self, name: &str) -> Vec<&str> {
+        self.flags.iter().filter(|(key, _)| *key == name).filter_map(|(_, value)| value.as_deref()).collect()
+    }
 }
 
 /// `argv` over the common flags, the `boolean` ones and the `value` ones; anything else is a usage error.

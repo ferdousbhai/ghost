@@ -85,6 +85,9 @@ pub struct DaemonConfig {
     pub hooks_path: PathBuf,
     /// The cloud model the owner named (`"model": "<provider>/<model>"`); None means a model on this machine answers.
     pub cloud_model: Option<String>,
+    /// The decision model the owner named (`"decisionModel": "<provider>/<model>"`, including `"llama.cpp/<model>"`);
+    /// None means local automatic resolution (`llama.cpp` router, else Omarchy's local engine).
+    pub decision_model: Option<String>,
     /// Where the `ghost` command and the bar find the ghost when it is not
     /// this machine's: `$GHOST_AT`, else the file's `ghost`. ghostd reads
     /// neither.
@@ -150,6 +153,7 @@ struct ConfigFile {
     owner: Option<String>,
     apps: Option<Vec<String>>,
     cloud_model: Option<String>,
+    decision_model: Option<String>,
     ghost: Option<GhostAddress>,
     events: BTreeMap<String, Vec<String>>,
 }
@@ -179,7 +183,7 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
 
 fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    only_keys(file, &["port", "home", "remote", "model", "ghost", "events"], "", shown)?;
+    only_keys(file, &["port", "home", "remote", "model", "decisionModel", "ghost", "events"], "", shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -206,6 +210,12 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
             .as_str()
             .and_then(model_choice)
             .ok_or_else(|| format!("{shown}: \"model\" must be \"local\" or a cloud model, \"<provider>/<model>\"."))?;
+    }
+    if let Some(model) = file.get("decisionModel") {
+        config.decision_model = model
+            .as_str()
+            .and_then(model_choice)
+            .ok_or_else(|| format!("{shown}: \"decisionModel\" must be \"local\" or \"<provider>/<model>\"."))?;
     }
     if let Some(events) = file.get("events") {
         config.events = parse_events(events, shown)?;
@@ -255,6 +265,11 @@ pub fn save_cloud(env: &Env, home: &Path, named: Option<&str>) -> Result<(), Str
     save_key(env, home, "model", named.map(|name| Value::String(name.to_string())))
 }
 
+/// Set the file's `decisionModel` to the named model (`<provider>/<model>`), or remove it for local auto-detection.
+pub fn save_decision_model(env: &Env, home: &Path, named: Option<&str>) -> Result<(), String> {
+    save_key(env, home, "decisionModel", named.map(|name| Value::String(name.to_string())))
+}
+
 /// The owner's choice as the file and the API say it: `local` (`Ok(None)`), or a cloud model `<provider>/<model>`
 /// (`Ok(Some(named))`). Bare `"cloud"` and anything else is refused (`None`).
 pub fn model_choice(said: &str) -> Option<Option<String>> {
@@ -263,7 +278,7 @@ pub fn model_choice(said: &str) -> Option<Option<String>> {
         named => {
             let (provider, model) = named.split_once('/')?;
             let plain =
-                |part: &str| !part.is_empty() && !part.starts_with('-') && part.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@".contains(c));
+                |part: &str| !part.is_empty() && !part.starts_with('-') && part.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@~".contains(c));
             (named.len() <= 160 && plain(provider) && !provider.contains('/') && plain(model)).then(|| Some(named.to_string()))
         }
     }
@@ -332,6 +347,7 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         hooks_path: resolve(&cwd, &hooks),
         config_path,
         cloud_model: file.cloud_model,
+        decision_model: file.decision_model,
         ghost,
     })
 }
@@ -655,7 +671,7 @@ mod tests {
         // A key ghostd does not read is named, with the ones it does, wherever it is.
         assert_eq!(
             refused(json!({ "host": "0.0.0.0", "prot": 1 })),
-            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"ghost\", \"events\"."
+            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"decisionModel\", \"ghost\", \"events\"."
         );
         assert_eq!(refused(json!({ "remote": { "port": 443 } })), "unknown \"remote.port\"; the keys are \"remote.owner\", \"remote.apps\".");
         assert_eq!(refused(json!({ "home": 7 })), "\"home\" must be a string.");
@@ -663,6 +679,27 @@ mod tests {
         assert_eq!(load(&dir, &env).unwrap_err(), format!("{} must contain a JSON object.", path.display()));
         std::fs::write(&path, "{").unwrap();
         assert!(load(&dir, &env).unwrap_err().starts_with(&format!("{} is not valid JSON: ", path.display())));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_and_saves_decision_model_including_tilde_and_local_llama() {
+        let (dir, env) = scratch(None);
+        assert_eq!(load(&dir, &env).unwrap().decision_model, None);
+        for spec in
+            ["google/gemini-decision-1", "openrouter/~typesafe/jev-latest", "cloudflare-workers-ai/@cf/cloudflare/clef-flash", "llama.cpp/julia-1"]
+        {
+            save_decision_model(&env, &dir, Some(spec)).unwrap();
+            assert_eq!(load(&dir, &env).unwrap().decision_model.as_deref(), Some(spec));
+        }
+        save_decision_model(&env, &dir, None).unwrap();
+        assert_eq!(load(&dir, &env).unwrap().decision_model, None);
+        rewrite(&dir, json!({ "decisionModel": "local" }));
+        assert_eq!(load(&dir, &env).unwrap().decision_model, None);
+        for bad in [json!("cloud"), json!("bare"), json!(7), json!("-bad/model")] {
+            rewrite(&dir, json!({ "decisionModel": bad }));
+            assert!(load(&dir, &env).unwrap_err().contains("\"decisionModel\" must be \"local\" or \"<provider>/<model>\"."), "{bad}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -35,6 +35,10 @@ const BRIDGE_STDERR_TAIL: usize = 8_192;
 /// What a cloud model's failure is followed by: another model, or a sign-in.
 /// A conversation that is too long is not helped by either, and a model on this machine is Omarchy's to set up.
 pub(crate) const WAY_OUT: &str = "To use another model, run `ghost model <provider>/<model>` (`ghost model list` shows them). To sign in to a provider, run `ghost model login <provider>`.";
+/// What a cloud decision model's failure is followed by.
+const DECISION_WAY_OUT: &str = "To use another decision model, run `ghost decide model <provider>/<model>` (`ghost decide model list` shows them). To sign in to a provider, run `ghost model login <provider>`.";
+const DEFAULT_LLAMA_BASE_URL: &str = "http://127.0.0.1:9931";
+const LOCAL_DECISION_PROBE_TTL: Duration = Duration::from_secs(5);
 
 /// Locate Ghost's bundled `provider.mjs` script.
 ///
@@ -292,7 +296,7 @@ impl Bridge {
             match rx.recv_timeout(wait) {
                 Ok(event) => {
                     let kind = event["type"].as_str().unwrap_or_default();
-                    if matches!(kind, "done" | "model_info" | "pong" | "error") {
+                    if matches!(kind, "done" | "model_info" | "classifier_info" | "local_decision_probe" | "classify_done" | "pong" | "error") {
                         return Ok(event);
                     }
                     on_event(&event);
@@ -316,14 +320,55 @@ struct SeenCloud {
     info: Option<Option<(String, u64)>>,
 }
 
+#[derive(Clone)]
+struct LocalDecisionProbe {
+    model: String,
+    name: String,
+    api: String,
+    endpoint: String,
+    context: Option<u64>,
+}
+
+struct SeenDecision {
+    chosen: Option<String>,
+    info: Option<Option<(String, Option<u64>)>>,
+    local_probed_at: Option<Instant>,
+    local_probe: Option<LocalDecisionProbe>,
+}
+
+/// Fast TCP reachability check for `LLAMA_BASE_URL` (default `http://127.0.0.1:9931`) so `GET /api/ghost`
+/// and `state.json` never spawn the Node provider bridge when no local llama.cpp server is listening.
+fn llama_port_reachable(env: &Env) -> bool {
+    let raw = crate::env::var(env, "LLAMA_BASE_URL").unwrap_or(DEFAULT_LLAMA_BASE_URL);
+    let (default_port, rest) = if let Some(rest) = raw.strip_prefix("https://") {
+        (443u16, rest)
+    } else if let Some(rest) = raw.strip_prefix("http://") {
+        (80u16, rest)
+    } else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return false;
+    }
+    let addr_text = if authority.contains(':') { authority.to_string() } else { format!("{authority}:{default_port}") };
+    let Ok(addrs) = std::net::ToSocketAddrs::to_socket_addrs(&addr_text) else {
+        return false;
+    };
+    addrs.into_iter().take(2).any(|addr| std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok())
+}
+
 /// Ghost's native answerer: runs the Rust tool loop over `@earendil-works/pi-ai` (`provider.mjs`).
 pub struct ProviderAnswerer {
     /// Selected cloud model (`"<provider>/<model>"`), or `None` to answer on Omarchy's local engine.
     pub named: Mutex<Option<String>>,
+    /// Selected decision model (`"<provider>/<model>"`, including `"llama.cpp/<model>"`), or `None` for local auto.
+    pub decision_named: Mutex<Option<String>>,
     /// Omarchy's engine: a text model set up with it answers when `named` is `None`.
     pub engine: Option<Engine>,
     bridge: Bridge,
     seen: Mutex<SeenCloud>,
+    decision_seen: Mutex<SeenDecision>,
 }
 
 enum Target {
@@ -354,9 +399,11 @@ impl ProviderAnswerer {
     pub fn new(node: Option<PathBuf>, script: Option<PathBuf>, env: Env) -> Self {
         Self {
             named: Mutex::new(None),
+            decision_named: Mutex::new(None),
             engine: None,
             bridge: Bridge::new(node, script, env),
             seen: Mutex::new(SeenCloud { chosen: None, info: None }),
+            decision_seen: Mutex::new(SeenDecision { chosen: None, info: None, local_probed_at: None, local_probe: None }),
         }
     }
 
@@ -399,6 +446,61 @@ impl ProviderAnswerer {
             seen.chosen = Some(spec.to_string());
             seen.info = Some(probed.clone());
         }
+        probed
+    }
+
+    /// Ask the provider bridge for a decision model's display name and context window, cached by `<provider>/<model>`.
+    fn classifier_info(&self, spec: &str) -> Option<(String, Option<u64>)> {
+        {
+            let seen = self.decision_seen.lock().unwrap();
+            if seen.chosen.as_deref() == Some(spec)
+                && let Some(info) = &seen.info
+            {
+                return info.clone();
+            }
+        }
+        let reply = self.bridge.call(json!({ "type": "classifier_info", "model": spec }), &Abort::new(), |_| {}).ok()?;
+        let probed = reply["found"].as_bool().filter(|found| *found).and_then(|_| {
+            let name = reply["name"].as_str().filter(|name| !name.is_empty())?.to_string();
+            Some((name, reply["context"].as_u64()))
+        });
+        let mut seen = self.decision_seen.lock().unwrap();
+        if self.decision_named.lock().unwrap().as_deref() == Some(spec) {
+            seen.chosen = Some(spec.to_string());
+            seen.info = Some(probed.clone());
+        }
+        probed
+    }
+
+    /// Probe the local llama.cpp server/router (`LLAMA_BASE_URL`, default `http://127.0.0.1:9931`) for a decision
+    /// or chat model. Skips spawning the provider bridge when nothing is listening on that port.
+    fn local_decision_probe(&self, fresh: bool) -> Option<LocalDecisionProbe> {
+        if !fresh {
+            let seen = self.decision_seen.lock().unwrap();
+            if seen.local_probed_at.is_some_and(|at| at.elapsed() < LOCAL_DECISION_PROBE_TTL) {
+                return seen.local_probe.clone();
+            }
+        }
+        let probed = if llama_port_reachable(&self.bridge.env) {
+            self.bridge
+                .call(json!({ "type": "local_decision_probe" }), &Abort::new(), |_| {})
+                .ok()
+                .filter(|reply| reply["found"] == Value::Bool(true))
+                .and_then(|reply| {
+                    Some(LocalDecisionProbe {
+                        model: reply["model"].as_str()?.to_string(),
+                        name: reply["name"].as_str().unwrap_or_default().to_string(),
+                        api: reply["api"].as_str()?.to_string(),
+                        endpoint: reply["endpoint"].as_str()?.to_string(),
+                        context: reply["context"].as_u64(),
+                    })
+                })
+        } else {
+            None
+        };
+        let mut seen = self.decision_seen.lock().unwrap();
+        seen.local_probed_at = Some(Instant::now());
+        seen.local_probe = probed.clone();
         probed
     }
 }
@@ -1224,6 +1326,151 @@ impl Answerer for ProviderAnswerer {
         *self.named.lock().unwrap() = named;
         seen.chosen = None;
         seen.info = None;
+    }
+
+    fn deciding(&self) -> Option<Answering> {
+        let chosen = self.decision_named.lock().unwrap().clone();
+        if let Some(spec) = chosen {
+            if crate::decision::is_local_decision_spec(&spec) {
+                let fallback_name = spec.strip_prefix("llama.cpp/").unwrap_or(&spec).to_string();
+                let (name, context) = if llama_port_reachable(&self.bridge.env) {
+                    self.classifier_info(&spec).unwrap_or((fallback_name, None))
+                } else {
+                    (fallback_name, None)
+                };
+                return Some(Answering { cloud: false, name: Some(name), context, chosen: Some(spec) });
+            }
+            let (name, context) = match self.classifier_info(&spec) {
+                Some((name, context)) => (Some(name), context),
+                None => (None, None),
+            };
+            return Some(Answering { cloud: true, name, context, chosen: Some(spec) });
+        }
+        if let Some(probe) = self.local_decision_probe(false) {
+            let name = if probe.name.is_empty() { probe.model } else { probe.name };
+            return Some(Answering { cloud: false, name: Some(name), context: probe.context, chosen: None });
+        }
+        if let Some(model) = self.engine.as_ref().and_then(Engine::model) {
+            return Some(Answering { cloud: false, name: Some(model.name), context: Some(model.context), chosen: None });
+        }
+        None
+    }
+
+    fn choose_decision(&self, named: Option<String>) {
+        let mut seen = self.decision_seen.lock().unwrap();
+        *self.decision_named.lock().unwrap() = named;
+        seen.chosen = None;
+        seen.info = None;
+        seen.local_probed_at = None;
+        seen.local_probe = None;
+    }
+
+    fn decide(&self, request: &crate::decision::DecisionRequest, abort: &Abort) -> Result<crate::decision::DecisionResponse, String> {
+        let chosen = self.decision_named.lock().unwrap().clone();
+        let mut _hold = None;
+        let (is_cloud, target_json) = if let Some(spec) = chosen {
+            if crate::decision::is_local_decision_spec(&spec) {
+                if !llama_port_reachable(&self.bridge.env) {
+                    return Err(format!("Local llama.cpp server is not reachable for \"{spec}\": start `llama serve` or check LLAMA_BASE_URL."));
+                }
+                let info = self.bridge.call(json!({ "type": "classifier_info", "model": spec }), abort, |_| {})?;
+                if info["found"] != Value::Bool(true) {
+                    return Err(format!(
+                        "Decision model \"{spec}\" was not found on the local llama.cpp server. Run `ghost decide model list` to see available models."
+                    ));
+                }
+                let model_id = spec.strip_prefix("llama.cpp/").unwrap_or(&spec);
+                (
+                    false,
+                    json!({
+                        "kind": "local_llama",
+                        "provider": "llama.cpp",
+                        "chosen": spec,
+                        "model": model_id,
+                        "name": info["name"],
+                        "api": info["api"],
+                        "endpoint": info["endpoint"],
+                        "context": info["context"],
+                    }),
+                )
+            } else {
+                (true, json!({ "kind": "cloud", "model": spec }))
+            }
+        } else if let Some(probe) = self.local_decision_probe(true) {
+            let chosen_label = format!("llama.cpp/{}", probe.model);
+            (
+                false,
+                json!({
+                    "kind": "local_llama",
+                    "provider": "llama.cpp",
+                    "chosen": chosen_label,
+                    "model": probe.model,
+                    "name": if probe.name.is_empty() { probe.model.clone() } else { probe.name },
+                    "api": probe.api,
+                    "endpoint": probe.endpoint,
+                    "context": probe.context,
+                }),
+            )
+        } else if let Some((engine, model)) = self.engine.as_ref().and_then(|engine| Some((engine, engine.model()?))) {
+            let (ep, held) = engine.acquire(&model, None, abort)?;
+            _hold = Some(held);
+            (
+                false,
+                json!({
+                    "kind": "local_llama",
+                    "provider": "omarchy-local",
+                    "chosen": ep.model_id,
+                    "model": ep.model_id,
+                    "name": ep.name,
+                    "api": "llama-cpp-classify",
+                    "endpoint": ep.url,
+                    "apiKey": ep.api_key,
+                    "context": ep.context,
+                }),
+            )
+        } else {
+            return Err(crate::decision::NO_DECISION_MODEL.to_string());
+        };
+
+        let items: Vec<Value> = request
+            .items
+            .iter()
+            .map(|item| if item.images.is_empty() { json!({ "state": item.state }) } else { json!({ "state": item.state, "images": item.images }) })
+            .collect();
+        let mut options = serde_json::Map::new();
+        if let Some(temperature) = request.temperature {
+            options.insert("temperature".to_string(), json!(temperature));
+        }
+        let payload = json!({
+            "type": "classify",
+            "target": target_json,
+            "items": items,
+            "questions": Value::Object(request.questions.clone()),
+            "options": Value::Object(options),
+        });
+        let reply = self.bridge.call(payload, abort, |_| {})?;
+        if abort.is_aborted() {
+            return Err("Decision request aborted.".to_string());
+        }
+        if reply["type"] == "error" {
+            let raw = reply["error"].as_str().unwrap_or("Decision failed.");
+            let formatted = failure(raw);
+            return Err(if is_cloud { format!("{formatted} {DECISION_WAY_OUT}") } else { formatted });
+        }
+        if reply["type"] != "classify_done" {
+            return Err("Provider bridge returned an unexpected decision response.".to_string());
+        }
+        let results = reply["results"].as_array().cloned().unwrap_or_default();
+        let count = |key: &str| reply["usage"][key].as_u64().unwrap_or(0);
+        let usage = crate::turn::Usage {
+            input: count("input"),
+            cache_read: count("cacheRead"),
+            cache_write: count("cacheWrite"),
+            output: count("output"),
+            cost: reply["usage"]["cost"].as_f64().unwrap_or(0.0),
+        };
+        let model = reply["model"].as_str().unwrap_or("unknown").to_string();
+        Ok(crate::decision::DecisionResponse { model, cloud: is_cloud, results, usage })
     }
 }
 

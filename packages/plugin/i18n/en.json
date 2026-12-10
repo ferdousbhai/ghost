@@ -20,6 +20,8 @@
   "card.question": "It asks",
   "card.working": "Now",
   "card.model": "Model",
+  "card.decision": "Decision model",
+  "decision.none": "No decision model",
   "card.model.local": "Local",
   "card.provider.add": "+ Add provider",
   "card.provider.signedin": "signed in",

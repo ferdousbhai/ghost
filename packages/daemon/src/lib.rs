@@ -12,6 +12,7 @@ mod conversation_host;
 mod conversation_log;
 mod curl;
 pub mod daemon;
+mod decision;
 pub mod env;
 mod error;
 pub mod ghosts;

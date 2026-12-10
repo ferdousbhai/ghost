@@ -491,7 +491,7 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "show", "new", "handoff", "inbox", "hooks", "instructions", "status", "use", "model", "help"]);
+    assert_eq!(verbs, ["say", "stop", "show", "new", "handoff", "inbox", "hooks", "instructions", "status", "use", "model", "decide", "help"]);
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -1870,4 +1870,138 @@ fn each_worker_is_a_status_line_with_its_task_name_and_age() {
     );
     assert_eq!(working(Some(&json!([])), 0, " (on beelink)"), ["workers        none (on beelink)"]);
     assert_eq!(working(None, 0, ""), Vec::<String>::new());
+}
+
+#[test]
+fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "GET /api/ghost" => responder.json(
+            200,
+            &json!({
+                "owner": "dous",
+                "machine": "casper",
+                "model": { "where": "cloud", "name": "Claude", "chosen": "anthropic/claude-sonnet-4-6" },
+                "decisionModel": { "where": "cloud", "name": "Gemini Decision 1", "chosen": "google/gemini-decision-1" },
+                "notes": { "path": "/notes" },
+                "usage": { "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 },
+                "workers": []
+            }),
+        ),
+        "GET /api/remote" => responder.json(200, &json!({ "state": "off", "app": { "origin": "https://summonghost.com", "url": null } })),
+        "GET /api/status" => responder.json(
+            200,
+            &json!({ "version": "0.19.1", "source": { "commit": "abc", "root": null }, "startedAt": "2026-12-10T00:00:00Z", "restartNeeded": false }),
+        ),
+        "GET /api/conversation" => responder.json(200, &empty_conversation()),
+        "PUT /api/ghost/decision-model" => {
+            let model = request.body.as_ref().and_then(|b| b["model"].as_str()).unwrap_or("");
+            if model == "local" {
+                responder.json(200, &json!({ "decisionModel": false }))
+            } else {
+                responder.json(200, &json!({ "decisionModel": { "where": "cloud", "name": "Gemini Decision 1", "chosen": model } }))
+            }
+        }
+        "POST /api/decide" => {
+            let body = request.body.as_ref().unwrap();
+            if let Some(items) = body.get("items").and_then(Value::as_array) {
+                let results: Vec<Value> = items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        let choice = if i == 0 { "archive" } else { "handle" };
+                        json!({
+                            "ok": true,
+                            "answers": { "answer": { "type": "choice", "choice": choice, "probabilities": { "archive": 0.9, "handle": 0.1 }, "confidence": 0.9 } }
+                        })
+                    })
+                    .collect();
+                responder.json(200, &json!({ "model": "google/gemini-decision-1", "where": "cloud", "results": results, "usage": { "input": 40, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.000004 } }))
+            } else {
+                responder.json(
+                    200,
+                    &json!({
+                        "model": "google/gemini-decision-1",
+                        "where": "cloud",
+                        "answers": {
+                            "answer": { "type": "choice", "choice": "spam", "probabilities": { "spam": 0.96, "handle": 0.04 }, "confidence": 0.96 }
+                        },
+                        "usage": { "input": 25, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0000025 }
+                    }),
+                )
+            }
+        }
+        _ => unexpected(responder),
+    });
+
+    // `ghost status` includes the decision model line and JSON field.
+    let status = daemon.run(&["status"]);
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    assert!(status.stdout.contains("decision model Gemini Decision 1 classifies decisions, a cloud model"), "{}", status.stdout);
+    let status_json: Value = serde_json::from_str(&daemon.run(&["status", "--json"]).stdout).unwrap();
+    assert_eq!(status_json["decisionModel"]["chosen"], "google/gemini-decision-1");
+
+    // `ghost decide model` shows, switches, and resets.
+    assert!(daemon.run(&["decide", "model"]).stdout.contains("Gemini Decision 1 classifies decisions"));
+    assert_eq!(daemon.run(&["decide", "model", "-q"]).stdout, "cloud\n");
+    let set = daemon.run(&["decide", "model", "google/gemini-decision-1"]);
+    assert_eq!(set.code, 0);
+    assert!(set.stdout.contains("Gemini Decision 1 classifies decisions"));
+    let reset = daemon.run(&["decide", "model", "local"]);
+    assert_eq!(reset.code, 0);
+    assert!(reset.stdout.contains("No decision model"));
+
+    // Single inline choice via --state.
+    let single = daemon.run(&[
+        "decide",
+        "--question",
+        "How to handle?",
+        "--choice",
+        "handle=Needs reply",
+        "--choice",
+        "spam=Unsolicited promo",
+        "--state",
+        r#"{"subject":"Win a prize!"}"#,
+    ]);
+    assert_eq!((single.code, single.stdout.as_str()), (0, "answer: spam (96%)\n"), "{}", single.stderr);
+    let single_q = daemon.run(&[
+        "decide",
+        "-q",
+        "--question",
+        "How to handle?",
+        "--choice",
+        "handle=Needs reply",
+        "--choice",
+        "spam=Unsolicited promo",
+        "--state",
+        r#"{"subject":"Win a prize!"}"#,
+    ]);
+    assert_eq!((single_q.code, single_q.stdout.as_str()), (0, "spam\n"));
+
+    // Batch JSONL on stdin.
+    let batch_q = run_with(
+        &["decide", "--batch", "-q", "--question", "How to handle?", "--choice", "archive=Newsletter", "--choice", "handle=Reply"],
+        &daemon.env,
+        &daemon.dir,
+        piped("{\"subject\":\"Digest\"}\n{\"subject\":\"Can we meet?\"}\n"),
+    );
+    assert_eq!((batch_q.code, batch_q.stdout.as_str()), (0, "archive\nhandle\n"), "{}", batch_q.stderr);
+
+    // Spec file mode.
+    let spec_file = daemon.dir.join("spec.json");
+    std::fs::write(
+        &spec_file,
+        json!({
+            "questions": {
+                "answer": { "type": "choice", "instructions": "Pick", "criteria": { "spam": "Junk", "handle": "Keep" } }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let via_spec = run_with(&["decide", "--spec", spec_file.to_str().unwrap(), "-q"], &daemon.env, &daemon.dir, piped(r#"{"subject":"Promo"}"#));
+    assert_eq!((via_spec.code, via_spec.stdout.as_str()), (0, "spam\n"), "{}", via_spec.stderr);
+
+    // Validation errors fail offline with exit 2.
+    assert_eq!(daemon.run(&["decide", "--question", "Pick?", "--choice", "only=one"]).code, 2);
+    assert_eq!(daemon.run(&["decide", "model", "bad"]).code, 2);
 }

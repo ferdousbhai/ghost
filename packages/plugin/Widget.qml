@@ -35,6 +35,7 @@ BarWidget {
   readonly property int optionsShown: 8
 
   // What ghostd last said: { at, inbox, model: false | { where, name },
+  // decisionModel: false | { where, name, chosen },
   // running, doing, question: null | { text, options: [{ label,
   // description? }] }, unread, workers, restartNeeded }.
   property var said: ({})
@@ -123,6 +124,10 @@ BarWidget {
   readonly property string answering: fresh && said.model && typeof said.model === "object" ? clipped(said.model.name, nameLength) : ""
   readonly property string modelWhere: fresh && said.model && typeof said.model === "object" ? clipped(said.model.where, 16) : ""
   readonly property bool isLocal: modelWhere === "local"
+  readonly property string decisionAnswering: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.name, nameLength) : ""
+  readonly property string decisionWhere: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.where, 16) : ""
+  readonly property bool decisionIsLocal: decisionWhere === "local"
+  readonly property string decisionChosen: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.chosen, 200) : ""
   // What answers, in a line.
   readonly property string answers: {
     if (!fresh) return ""
@@ -149,6 +154,9 @@ BarWidget {
   }
   function loadModels() {
     if (fresh) listing.running = true
+  }
+  function loadDecisionModels() {
+    if (fresh) listingDecisions.running = true
   }
 
   // The models the owner can choose from, asked through `ghost model list` when the card opens: those of
@@ -190,10 +198,49 @@ BarWidget {
           var listed = JSON.parse(String(text)).latest
           for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 400; i++) {
             var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
-            if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9][A-Za-z0-9._:@\/-]{0,119}$/.test(model)) kept.push({ provider: provider, model: model })
+            if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(model)) kept.push({ provider: provider, model: model })
           }
         } catch (e) { kept = [] }
         root.models = kept
+      }
+    }
+  }
+  // Available decision models (reachable local llama.cpp models + signed-in cloud classifiers), asked through
+  // `ghost decide model list --json` when the decision-model picker opens.
+  property var decisionModels: []
+  readonly property var decisionProviders: {
+    var seen = []
+    for (var i = 0; i < decisionModels.length; i++) if (seen.indexOf(decisionModels[i].provider) === -1) seen.push(decisionModels[i].provider)
+    return seen
+  }
+  property string decisionProvider: ""
+  readonly property string decisionShowing: decisionProvider !== "" && decisionProviders.indexOf(decisionProvider) !== -1 ? decisionProvider
+    : decisionChosen.indexOf("/") > 0 && decisionProviders.indexOf(decisionChosen.slice(0, decisionChosen.indexOf("/"))) !== -1 ? decisionChosen.slice(0, decisionChosen.indexOf("/"))
+    : decisionProviders.length > 0 ? decisionProviders[0] : ""
+  function decisionModelsOf(name) {
+    var out = []
+    for (var i = 0; i < decisionModels.length; i++) if (decisionModels[i].provider === name) out.push(decisionModels[i].model)
+    if (decisionChosen.indexOf(name + "/") === 0) {
+      var used = decisionChosen.slice(name.length + 1), at = out.indexOf(used)
+      if (at > 0) out.splice(at, 1)
+      if (at !== 0) out.unshift(used)
+    }
+    return out
+  }
+  Process {
+    id: listingDecisions
+    command: ["ghost", "decide", "model", "list", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var kept = []
+        try {
+          var listed = JSON.parse(String(text)).latest
+          for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 400; i++) {
+            var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
+            if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(model)) kept.push({ provider: provider, model: model })
+          }
+        } catch (e) { kept = [] }
+        root.decisionModels = kept
       }
     }
   }
@@ -262,7 +309,7 @@ BarWidget {
   Process { id: choosing }
   function choose(provider, model) {
     var cleanProvider = String(provider), cleanModel = String(model)
-    if (!/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(cleanProvider) || !/^[A-Za-z0-9][A-Za-z0-9._:@\/-]{0,119}$/.test(cleanModel)) return
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(cleanProvider) || !/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(cleanModel)) return
     choosing.running = false
     choosing.command = ["ghost", "model", "-q", "--", cleanProvider + "/" + cleanModel]
     choosing.running = true
@@ -272,11 +319,25 @@ BarWidget {
     choosing.command = ["ghost", "model", "-q", "local"]
     choosing.running = true
   }
+  Process { id: choosingDecision }
+  function chooseDecision(provider, model) {
+    var cleanProvider = String(provider), cleanModel = String(model)
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(cleanProvider) || !/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(cleanModel)) return
+    choosingDecision.running = false
+    choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]
+    choosingDecision.running = true
+  }
+  function chooseDecisionLocal() {
+    choosingDecision.running = false
+    choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]
+    choosingDecision.running = true
+  }
   // Provider sign-in runs in a floating terminal so secrets never pass through QML or ghostd.
   Process {
     id: loggingIn
     onExited: {
       listing.running = true
+      listingDecisions.running = true
       root.loadProviders()
     }
   }
@@ -291,6 +352,7 @@ BarWidget {
     id: loggingOut
     onExited: {
       listing.running = true
+      listingDecisions.running = true
       root.loadProviders()
     }
   }

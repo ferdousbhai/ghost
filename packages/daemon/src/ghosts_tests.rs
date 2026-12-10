@@ -254,7 +254,8 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     let Err(Refusal::Failed(refused)) = use_it(&there) else { panic!("the config is not rewritten") };
     assert!(
         refused.starts_with("Nothing was saved: ")
-            && refused.ends_with("unknown \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"ghost\", \"events\"."),
+            && refused
+                .ends_with("unknown \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"decisionModel\", \"ghost\", \"events\"."),
         "{refused}"
     );
     assert_eq!(scratch.config(), before);

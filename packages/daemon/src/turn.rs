@@ -113,6 +113,16 @@ pub trait Answerer: Send + Sync {
     }
     /// The owner's choice: `None` for a model on this machine, or `Some("<provider>/<model>")` for a cloud model.
     fn choose_cloud(&self, _named: Option<String>) {}
+    /// What decision model would classify requests now; None, none is available.
+    fn deciding(&self) -> Option<Answering> {
+        None
+    }
+    /// The owner's decision model choice: `None` for local auto-detection, or `Some("<provider>/<model>")`.
+    fn choose_decision(&self, _named: Option<String>) {}
+    /// Run a structured decision-model classification over one item or a batch.
+    fn decide(&self, _request: &crate::decision::DecisionRequest, _abort: &Abort) -> Result<crate::decision::DecisionResponse, String> {
+        Err(crate::decision::NO_DECISION_MODEL.to_string())
+    }
 }
 
 /// The tools, as the chat API is told of them: `bash` with no description,

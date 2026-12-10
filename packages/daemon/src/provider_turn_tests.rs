@@ -533,3 +533,238 @@ fn notes_tools_refuse_symlinks_escaping_notes_dir() {
     assert!(execute_notes_tool(&notes, "write", &json!({ "path": "dangling.md", "content": "x" })).0);
     assert!(!home.scratch.0.join("dangling.md").exists());
 }
+
+// ── Decision models ─────────────────────────────────────────────────────
+
+#[test]
+fn google_gemini_decision_1_classifies_batch_with_usage_and_cost() {
+    type RecordedRequest = (String, Option<String>, Value);
+    let Some((node, script)) = runtime() else { return };
+    let seen: Arc<Mutex<Vec<RecordedRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_req = seen.clone();
+    let server = crate::http::Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+        let path = req.path.clone();
+        let key = req.header("x-goog-api-key").map(str::to_string);
+        let body: Value = serde_json::from_slice(&req.read_body(1024 * 1024).unwrap()).unwrap();
+        let input_text = body["input"].as_str().unwrap_or_default().to_string();
+        seen_req.lock().unwrap().push((path, key, body));
+        let (choice, p_urgent, score) = if input_text.contains("Invoice") { ("handle", 0.88, 1.9) } else { ("archive", 0.04, 0.1) };
+        responder.json(
+            200,
+            &json!({
+                "answers": {
+                    "action": { "type": "choice", "choice": choice, "probabilities": { "handle": 0.9, "archive": 0.1 }, "confidence": 0.9 },
+                    "urgent": { "type": "noul", "noul": p_urgent, "confidence": 0.92 },
+                    "priority": { "type": "score", "score": score, "probabilities": { "0": 0.1, "1": 0.2, "2": 0.7 }, "legend": { "0": "low", "1": "med", "2": "high" }, "confidence": 0.7 }
+                },
+                "usage": { "total_input_tokens": 200, "total_output_tokens": 0, "total_tokens": 200 }
+            }),
+        );
+    })
+    .unwrap();
+
+    let home = Home::new();
+    let auth_dir = home.scratch.0.join("pi-agent");
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    std::fs::write(auth_dir.join("auth.json"), json!({ "google": { "type": "api_key", "key": "test-google-key" } }).to_string()).unwrap();
+
+    let mut env = home.input("").env;
+    env.insert("PI_CODING_AGENT_DIR".into(), auth_dir.to_string_lossy().into_owned());
+    env.insert("GOOGLE_DECISIONS_BASE_URL".into(), format!("http://127.0.0.1:{}/v1beta", server.address.port()));
+    env.insert("GEMINI_API_KEY".into(), String::new());
+    env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+
+    let answerer = ProviderAnswerer::new(Some(node), Some(script), env);
+    answerer.choose_decision(Some("google/gemini-decision-1".to_string()));
+    let info = answerer.deciding().expect("google decision model");
+    assert!(info.cloud);
+    assert_eq!(info.name.as_deref(), Some("Gemini Decision 1"));
+    assert_eq!(info.chosen.as_deref(), Some("google/gemini-decision-1"));
+
+    let request = crate::decision::parse_request(
+        json!({
+            "items": [
+                { "from": "billing@acme.test", "subject": "Invoice due tomorrow" },
+                { "from": "news@blog.test", "subject": "Monthly digest" }
+            ],
+            "questions": {
+                "action": { "type": "choice", "instructions": "What to do?", "criteria": { "handle": "Reply", "archive": "Skip" } },
+                "urgent": { "type": "bool", "instructions": "Urgent?", "criteria": { "true": "Today", "false": "Later" } },
+                "priority": { "type": "score", "instructions": "Priority", "criteria": ["low", "medium", "high"] }
+            }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    let response = answerer.decide(&request, &Abort::new()).unwrap();
+    server.close();
+
+    assert!(response.cloud);
+    assert_eq!(response.model, "google/gemini-decision-1");
+    assert_eq!(response.results.len(), 2);
+    assert_eq!(response.results[0]["answers"]["action"]["choice"], "handle");
+    assert_eq!(response.results[0]["answers"]["urgent"]["probability"], 0.88);
+    assert_eq!(response.results[1]["answers"]["action"]["choice"], "archive");
+    assert_eq!(response.usage.input, 400);
+    assert!((response.usage.cost - 0.00004).abs() < 1e-9, "cost={}", response.usage.cost);
+
+    let recorded = seen.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded.iter().all(|(path, key, body)| path == "/v1beta/decisions"
+            && key.as_deref() == Some("test-google-key")
+            && body["model"] == "gemini-decision-1")
+    );
+}
+
+#[test]
+fn local_llama_cpp_native_decision_model_uses_systemone_endpoint() {
+    let Some((node, script)) = runtime() else { return };
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let paths_req = seen_paths.clone();
+    let server = crate::http::Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+        let path = req.path.clone();
+        paths_req.lock().unwrap().push(path.clone());
+        match path.as_str() {
+            "/v1/models" => responder.json(
+                200,
+                &json!({
+                    "data": [
+                        { "id": "qwen-chat", "architecture": { "output_modalities": ["text"] }, "meta": { "n_ctx_train": 32768 } },
+                        { "id": "julia-1", "name": "Julia-1", "architecture": { "output_modalities": ["decisions"] }, "meta": { "n_ctx_train": 8192 } }
+                    ]
+                }),
+            ),
+            "/v1/systemone" => {
+                let body: Value = serde_json::from_slice(&req.read_body(1024 * 1024).unwrap()).unwrap();
+                assert_eq!(body["model"], "julia-1");
+                assert_eq!(body["questions"]["is_spam"]["type"], "noul");
+                responder.json(
+                    200,
+                    &json!({
+                        "answers": {
+                            "action": { "type": "choice", "choice": "spam", "probabilities": { "handle": 0.02, "spam": 0.98 }, "confidence": 0.98 },
+                            "is_spam": { "type": "noul", "noul": 0.97 }
+                        }
+                    }),
+                );
+            }
+            _ => responder.json(404, &json!({ "error": "not found" })),
+        }
+    })
+    .unwrap();
+
+    let home = Home::new();
+    let auth_dir = home.scratch.0.join("empty-pi");
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    let mut env = home.input("").env;
+    env.insert("PI_CODING_AGENT_DIR".into(), auth_dir.to_string_lossy().into_owned());
+    env.insert("LLAMA_BASE_URL".into(), format!("http://127.0.0.1:{}", server.address.port()));
+    env.insert("GEMINI_API_KEY".into(), String::new());
+
+    // Automatic local prefers the native decision model (`julia-1`) over the chat model (`qwen-chat`).
+    let answerer = ProviderAnswerer::new(Some(node.clone()), Some(script.clone()), env.clone());
+    let info = answerer.deciding().expect("local llama decision model");
+    assert!(!info.cloud);
+    assert_eq!(info.name.as_deref(), Some("Julia-1"));
+    assert_eq!(info.chosen, None);
+
+    let request = crate::decision::parse_request(
+        json!({
+            "state": { "subject": "FREE CRYPTO NOW" },
+            "questions": {
+                "action": { "type": "choice", "instructions": "Action?", "criteria": { "handle": "Reply", "spam": "Junk" } },
+                "is_spam": { "type": "bool", "instructions": "Spam?" }
+            }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    let response = answerer.decide(&request, &Abort::new()).unwrap();
+    assert!(!response.cloud);
+    assert_eq!(response.model, "llama.cpp/julia-1");
+    assert_eq!(response.results[0]["answers"]["action"]["choice"], "spam");
+    assert_eq!(response.results[0]["answers"]["is_spam"]["probability"], 0.97);
+
+    // `provider.mjs classifiers` lists the reachable local llama.cpp models and omits unauthenticated google.
+    let listed = Command::new(&node).arg(&script).arg("classifiers").env_clear().envs(env.iter()).output().unwrap();
+    assert!(listed.status.success(), "{}", String::from_utf8_lossy(&listed.stderr));
+    let parsed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let models = parsed["models"].as_array().unwrap();
+    assert_eq!(models[0]["provider"], "llama.cpp");
+    assert_eq!(models[0]["model"], "julia-1");
+    assert_eq!(models[0]["api"], "typesafe-system-one");
+    assert_eq!(models[1]["model"], "qwen-chat");
+    assert_eq!(models[1]["api"], "llama-cpp-classify");
+    assert!(!models.iter().any(|m| m["provider"] == "google"));
+
+    server.close();
+    assert!(seen_paths.lock().unwrap().iter().any(|p| p == "/v1/systemone"));
+}
+
+#[test]
+fn local_llama_cpp_chat_model_classifies_via_next_token_logprobs() {
+    let Some((node, script)) = runtime() else { return };
+    let server = crate::http::Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+        let path = req.path.clone();
+        match path.as_str() {
+            "/v1/models" => responder.json(200, &json!({ "data": [{ "id": "local-chat", "meta": { "n_ctx_train": 16384 } }] })),
+            "/tokenize" => {
+                let body: Value = serde_json::from_slice(&req.read_body(1024 * 1024).unwrap()).unwrap();
+                let content = body["content"].as_str().unwrap_or_default();
+                let tokens: Vec<u32> = match content {
+                    "\n" => vec![10],
+                    "\nA" => vec![10, 65],
+                    "\nB" => vec![10, 66],
+                    _ => vec![99],
+                };
+                responder.json(200, &json!({ "tokens": tokens }));
+            }
+            "/apply-template" => responder.json(200, &json!({ "prompt": "<|user|>classify<|assistant|>\n" })),
+            "/completion" => responder.json(
+                200,
+                &json!({
+                    "content": "B",
+                    "completion_probabilities": [{
+                        "id": 66,
+                        "token": "B",
+                        "logprob": -0.05,
+                        "top_logprobs": [
+                            { "id": 66, "token": "B", "logprob": -0.05 },
+                            { "id": 65, "token": "A", "logprob": -3.0 }
+                        ]
+                    }]
+                }),
+            ),
+            _ => responder.json(404, &json!({ "error": "not found" })),
+        }
+    })
+    .unwrap();
+
+    let home = Home::new();
+    let mut env = home.input("").env;
+    env.insert("LLAMA_BASE_URL".into(), format!("http://127.0.0.1:{}", server.address.port()));
+
+    let answerer = ProviderAnswerer::new(Some(node), Some(script), env);
+    answerer.choose_decision(Some("llama.cpp/local-chat".to_string()));
+    let request = crate::decision::parse_request(
+        json!({
+            "state": { "subject": "Order shipped" },
+            "questions": {
+                "action": { "type": "choice", "instructions": "Action?", "criteria": { "handle": "Reply", "archive": "Receipt" } }
+            }
+        })
+        .as_object()
+        .unwrap(),
+    )
+    .unwrap();
+    let response = answerer.decide(&request, &Abort::new()).unwrap();
+    server.close();
+
+    assert!(!response.cloud);
+    assert_eq!(response.model, "llama.cpp/local-chat");
+    assert_eq!(response.results[0]["answers"]["action"]["choice"], "archive");
+    assert!(response.results[0]["answers"]["action"]["confidence"].as_f64().unwrap() > 0.85);
+}

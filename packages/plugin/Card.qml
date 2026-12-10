@@ -22,11 +22,26 @@ Column {
   readonly property real faint: 0.6
   // The models of the provider picked, whether the list of them is open, and how many rows of it show at once.
   readonly property var listed: widget.modelsOf(widget.showing)
+  readonly property var listedDecisions: widget.decisionModelsOf(widget.decisionShowing)
   property bool picking: false
   property bool addingProvider: false
+  property bool pickingDecision: false
+  property bool addingDecisionProvider: false
   onPickingChanged: {
-    if (picking) card.widget.loadModels()
-    else addingProvider = false
+    if (picking) {
+      pickingDecision = false
+      card.widget.loadModels()
+    } else {
+      addingProvider = false
+    }
+  }
+  onPickingDecisionChanged: {
+    if (pickingDecision) {
+      picking = false
+      card.widget.loadDecisionModels()
+    } else {
+      addingDecisionProvider = false
+    }
   }
   Connections {
     target: card.widget
@@ -34,6 +49,8 @@ Column {
       if (!card.widget.popupOpen) {
         card.picking = false
         card.addingProvider = false
+        card.pickingDecision = false
+        card.addingDecisionProvider = false
       }
     }
   }
@@ -65,6 +82,70 @@ Column {
       width: parent.width
       text: title
       foreground: card.ink
+    }
+  }
+
+  component ProviderLoginPicker: Column {
+    property bool active: false
+    signal picked(string provider)
+    visible: active
+    width: parent.width
+    spacing: Style.space(4)
+
+    ListView {
+      id: providerLoginList
+      visible: card.widget.allProviders.length > 0
+      width: parent.width
+      height: card.listHeight(count, spacing)
+      spacing: Style.space(4)
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      model: card.widget.allProviders
+
+      delegate: Rectangle {
+        id: providerLoginRow
+        required property var modelData
+
+        width: providerLoginList.width
+        height: card.rowHeight
+        radius: Style.cornerRadius
+        color: providerLoginMouse.containsMouse ? Style.hoverFill : "transparent"
+        border.width: 1
+        border.color: Qt.alpha(card.ink, providerLoginRow.modelData.signedIn ? 0.4 : 0.18)
+
+        Plain {
+          anchors.left: parent.left
+          anchors.right: providerLoginMark.visible ? providerLoginMark.left : parent.right
+          anchors.leftMargin: Style.spacing.controlPaddingX
+          anchors.rightMargin: Style.spacing.controlPaddingX
+          anchors.verticalCenter: parent.verticalCenter
+          text: providerLoginRow.modelData.provider
+        }
+        Plain {
+          id: providerLoginMark
+          visible: providerLoginRow.modelData.signedIn
+          anchors.right: parent.right
+          anchors.rightMargin: Style.spacing.controlPaddingX
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.words.t("card.provider.signedin")
+          font.pixelSize: Style.font.bodySmall
+          opacity: card.faint
+        }
+        MouseArea {
+          id: providerLoginMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: picked(providerLoginRow.modelData.provider)
+        }
+      }
+    }
+    Plain {
+      visible: card.widget.allProviders.length === 0
+      width: parent.width
+      text: card.words.t(card.widget.loadingProviders ? "reach.checking" : "card.provider.none")
+      font.pixelSize: Style.font.bodySmall
+      opacity: card.faint
     }
   }
 
@@ -387,64 +468,149 @@ Column {
       onClicked: card.widget.logoutProvider(card.widget.showing)
     }
     // Every provider Ghost knows: clicking one opens a floating terminal to sign in.
+    ProviderLoginPicker {
+      active: card.picking && card.addingProvider
+      onPicked: function(provider) {
+        card.widget.loginProvider(provider)
+        card.picking = false
+        card.addingProvider = false
+      }
+    }
+  }
+
+  // The decision model (`ghost decide`): local (llama.cpp / Omarchy) or a cloud classifier such as
+  // google/gemini-decision-1, chosen independently from the main LLM.
+  Column {
+    visible: card.widget.state_ !== "away"
+    width: parent.width
+    spacing: Style.space(6)
+
+    SectionHeader { title: card.words.t("card.decision") }
+    Rectangle {
+      id: currentDecision
+      width: parent.width
+      height: currentDecisionName.implicitHeight + Style.space(10)
+      radius: Style.cornerRadius
+      color: currentDecisionMouse.containsMouse ? Style.hoverFill : "transparent"
+      border.width: 1
+      border.color: Qt.alpha(card.ink, card.pickingDecision ? 0.6 : 0.18)
+
+      Plain {
+        id: currentDecisionName
+        anchors.left: parent.left
+        anchors.right: decisionArrow.left
+        anchors.leftMargin: Style.spacing.controlPaddingX
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.widget.decisionChosen !== "" ? card.widget.decisionChosen
+          : card.widget.decisionAnswering !== "" ? card.widget.decisionAnswering
+          : card.words.t("decision.none")
+      }
+      Plain {
+        id: decisionArrow
+        anchors.right: parent.right
+        anchors.rightMargin: Style.spacing.controlPaddingX
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.pickingDecision ? "▴" : "▾"
+        opacity: card.faint
+      }
+      MouseArea {
+        id: currentDecisionMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: card.pickingDecision = !card.pickingDecision
+      }
+    }
+    Flow {
+      visible: card.pickingDecision
+      width: parent.width
+      spacing: Style.space(6)
+
+      Button {
+        text: card.words.t("card.model.local")
+        bordered: true
+        foreground: card.ink
+        opacity: card.widget.decisionIsLocal && card.widget.decisionChosen === "" && !card.addingDecisionProvider ? 1 : card.faint
+        onClicked: { card.widget.chooseDecisionLocal(); card.pickingDecision = false }
+      }
+      Repeater {
+        model: card.widget.decisionProviders
+
+        delegate: Button {
+          required property string modelData
+          text: modelData
+          bordered: true
+          foreground: card.ink
+          opacity: !card.addingDecisionProvider && modelData === card.widget.decisionShowing ? 1 : card.faint
+          onClicked: { card.widget.decisionProvider = modelData; card.addingDecisionProvider = false }
+        }
+      }
+      Button {
+        text: card.words.t("card.provider.add")
+        bordered: true
+        foreground: card.ink
+        opacity: card.addingDecisionProvider ? 1 : card.faint
+        onClicked: {
+          card.addingDecisionProvider = !card.addingDecisionProvider
+          if (card.addingDecisionProvider && card.widget.allProviders.length === 0) card.widget.loadProviders()
+        }
+      }
+    }
     ListView {
-      id: providerList
-      visible: card.picking && card.addingProvider && card.widget.allProviders.length > 0
+      id: decisionList
+      visible: card.pickingDecision && !card.addingDecisionProvider && card.listedDecisions.length > 0
       width: parent.width
       height: card.listHeight(count, spacing)
       spacing: Style.space(4)
       clip: true
       boundsBehavior: Flickable.StopAtBounds
-      model: card.widget.allProviders
+      model: card.listedDecisions
 
       delegate: Rectangle {
-        id: providerRow
-        required property var modelData
+        id: decisionRow
+        required property string modelData
+        readonly property bool inUse: card.widget.decisionChosen === card.widget.decisionShowing + "/" + modelData
 
-        width: providerList.width
+        width: decisionList.width
         height: card.rowHeight
         radius: Style.cornerRadius
-        color: providerRowMouse.containsMouse ? Style.hoverFill : "transparent"
+        color: decisionRowMouse.containsMouse ? Style.hoverFill : "transparent"
         border.width: 1
-        border.color: Qt.alpha(card.ink, providerRow.modelData.signedIn ? 0.4 : 0.18)
+        border.color: Qt.alpha(card.ink, decisionRow.inUse ? 0.6 : 0.18)
 
         Plain {
           anchors.left: parent.left
-          anchors.right: providerMark.visible ? providerMark.left : parent.right
+          anchors.right: parent.right
           anchors.leftMargin: Style.spacing.controlPaddingX
           anchors.rightMargin: Style.spacing.controlPaddingX
           anchors.verticalCenter: parent.verticalCenter
-          text: providerRow.modelData.provider
-        }
-        Plain {
-          id: providerMark
-          visible: providerRow.modelData.signedIn
-          anchors.right: parent.right
-          anchors.rightMargin: Style.spacing.controlPaddingX
-          anchors.verticalCenter: parent.verticalCenter
-          text: card.words.t("card.provider.signedin")
-          font.pixelSize: Style.font.bodySmall
-          opacity: card.faint
+          text: decisionRow.modelData
+          font.bold: decisionRow.inUse
         }
         MouseArea {
-          id: providerRowMouse
+          id: decisionRowMouse
           anchors.fill: parent
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
-          onClicked: {
-            card.widget.loginProvider(providerRow.modelData.provider)
-            card.picking = false
-            card.addingProvider = false
-          }
+          onClicked: { card.widget.chooseDecision(card.widget.decisionShowing, decisionRow.modelData); card.pickingDecision = false }
         }
       }
     }
-    Plain {
-      visible: card.picking && card.addingProvider && card.widget.allProviders.length === 0
-      width: parent.width
-      text: card.words.t(card.widget.loadingProviders ? "reach.checking" : "card.provider.none")
-      font.pixelSize: Style.font.bodySmall
+    Button {
+      visible: card.pickingDecision && !card.addingDecisionProvider && card.widget.decisionShowing !== "" && card.widget.decisionShowing !== "llama.cpp"
+      text: card.words.t("card.signout").arg(card.widget.decisionShowing)
+      bordered: true
+      foreground: card.ink
       opacity: card.faint
+      onClicked: card.widget.logoutProvider(card.widget.decisionShowing)
+    }
+    ProviderLoginPicker {
+      active: card.pickingDecision && card.addingDecisionProvider
+      onPicked: function(provider) {
+        card.widget.loginProvider(provider)
+        card.pickingDecision = false
+        card.addingDecisionProvider = false
+      }
     }
   }
 

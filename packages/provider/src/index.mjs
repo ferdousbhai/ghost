@@ -2,8 +2,10 @@
 //
 // Two modes:
 //   serve                          Persistent JSONL RPC over stdin/stdout for ghostd
-//                                  (stream, abort, model_info, ping).
-//   list [search...]               JSON list of signed-in cloud models.
+//                                  (stream, classify, abort, model_info, classifier_info,
+//                                  local_decision_probe, ping).
+//   list [search...]               JSON list of signed-in cloud chat models.
+//   classifiers [search...]        JSON list of available decision models (local llama.cpp + cloud).
 //   providers                      JSON list of known providers and sign-in status.
 //   login <provider> [flags]       Interactive terminal OAuth or API-key sign-in.
 //   logout <provider>              Remove stored credentials for a provider.
@@ -34,10 +36,14 @@ import {
   normalizeContext,
   retryAssistantCall,
 } from "@earendil-works/pi-ai";
+import { classify as classifyLlamaCpp } from "@earendil-works/pi-ai/api/llama-cpp-classify";
 import { streamSimple as streamOpenAICompletions } from "@earendil-works/pi-ai/api/openai-completions";
+import { classify as classifySystemOne } from "@earendil-works/pi-ai/api/typesafe-system-one";
 import { registerBunOAuthFlows } from "@earendil-works/pi-ai/bun-oauth";
 import { registerLazyBedrockProvider } from "@earendil-works/pi-ai/lazy-bedrock-provider";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
+import { formatProviderError, normalizeProviderError } from "@earendil-works/pi-ai/utils/error-body";
+import { retryProviderRequest } from "@earendil-works/pi-ai/utils/provider-retry";
 
 registerBunOAuthFlows();
 registerLazyBedrockProvider();
@@ -45,6 +51,9 @@ registerLazyBedrockProvider();
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 10_000;
 const LOCAL_TIMEOUT_MS = 2_147_483_647;
+const DEFAULT_LLAMA_BASE_URL = "http://127.0.0.1:9931";
+const LLAMA_PROBE_TIMEOUT_MS = 600;
+const CLOUD_CLASSIFY_CONCURRENCY = 4;
 
 function agentDir() {
   const configured = process.env.PI_CODING_AGENT_DIR?.trim();
@@ -273,13 +282,454 @@ function stableDeviceId() {
   return fresh;
 }
 
+function googleDecisionsModel(baseUrl) {
+  return {
+    type: "classifier",
+    id: "gemini-decision-1",
+    name: "Gemini Decision 1",
+    api: "google-decisions",
+    provider: "google",
+    baseUrl:
+      process.env.GOOGLE_DECISIONS_BASE_URL?.trim() ||
+      baseUrl ||
+      "https://generativelanguage.googleapis.com/v1beta",
+    input: ["text", "image"],
+    cost: { input: 0.1, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 262144,
+  };
+}
+
+function googleWireQuestions(questions) {
+  const out = {};
+  for (const [id, question] of Object.entries(questions)) {
+    if (question.type === "bool") {
+      const criteria = {};
+      if (typeof question.criteria?.true === "string" && question.criteria.true.trim()) {
+        criteria.true_description = question.criteria.true;
+      }
+      if (typeof question.criteria?.false === "string" && question.criteria.false.trim()) {
+        criteria.false_description = question.criteria.false;
+      }
+      out[id] = {
+        type: "noul",
+        instructions: question.instructions,
+        ...(Object.keys(criteria).length > 0 ? { criteria } : {}),
+      };
+    } else if (question.type === "choice") {
+      out[id] = {
+        type: "choice",
+        instructions: question.instructions,
+        criteria: question.criteria,
+      };
+    } else {
+      out[id] = {
+        type: "score",
+        instructions: question.instructions,
+        criteria: question.criteria,
+      };
+    }
+  }
+  return out;
+}
+
+function googleWireInput(context) {
+  const text = typeof context.state === "string" ? context.state : JSON.stringify(context.state);
+  const images = Array.isArray(context.images) ? context.images : [];
+  if (images.length === 0) return text;
+  return [
+    { type: "text", text },
+    ...images.map((image) => ({
+      type: "image",
+      data: image.data,
+      mime_type: image.mimeType,
+    })),
+  ];
+}
+
+function parseGoogleDecisionAnswers(rawAnswers, context) {
+  if (!rawAnswers || typeof rawAnswers !== "object" || Array.isArray(rawAnswers)) {
+    throw new Error("Google Decisions API returned an unexpected response.");
+  }
+  const parsed = {};
+  for (const [id, question] of Object.entries(context.questions)) {
+    const answer = rawAnswers[id];
+    if (!answer || typeof answer !== "object" || Array.isArray(answer)) {
+      throw new Error(`Google Decisions API did not return an answer for ${id}.`);
+    }
+    if (question.type === "bool") {
+      if (answer.type !== "noul" || typeof answer.noul !== "number" || !Number.isFinite(answer.noul)) {
+        throw new Error(`Google Decisions API did not return a bool answer for ${id}.`);
+      }
+      parsed[id] = { type: "bool", probability: answer.noul };
+    } else if (question.type === "choice") {
+      if (
+        answer.type !== "choice" ||
+        typeof answer.choice !== "string" ||
+        !answer.probabilities ||
+        typeof answer.probabilities !== "object" ||
+        typeof answer.confidence !== "number"
+      ) {
+        throw new Error(`Google Decisions API did not return a choice answer for ${id}.`);
+      }
+      parsed[id] = {
+        type: "choice",
+        choice: answer.choice,
+        probabilities: answer.probabilities,
+        confidence: answer.confidence,
+      };
+    } else {
+      if (answer.type !== "score" || typeof answer.score !== "number" || typeof answer.confidence !== "number") {
+        throw new Error(`Google Decisions API did not return a score answer for ${id}.`);
+      }
+      parsed[id] = {
+        type: "score",
+        score: answer.score,
+        confidence: answer.confidence,
+      };
+    }
+  }
+  return parsed;
+}
+
+function parseGoogleDecisionUsage(rawUsage, model) {
+  if (!rawUsage || typeof rawUsage !== "object") return undefined;
+  const totalInput = Number(rawUsage.total_input_tokens ?? rawUsage.totalInputTokens ?? rawUsage.input_tokens) || 0;
+  const cacheRead = Math.min(
+    Number(rawUsage.total_cached_tokens ?? rawUsage.totalCachedTokens ?? 0) || 0,
+    totalInput,
+  );
+  const output = Number(rawUsage.total_output_tokens ?? rawUsage.totalOutputTokens ?? rawUsage.output_tokens) || 0;
+  const input = Math.max(0, totalInput - cacheRead);
+  const totalTokens = Number(rawUsage.total_tokens ?? rawUsage.totalTokens) || totalInput + output;
+  const rate = Number(model.cost?.input) || 0;
+  const inputCost = (totalInput / 1_000_000) * rate;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite: 0,
+    totalTokens,
+    cost: { input: inputCost, output: 0, cacheRead: 0, cacheWrite: 0, total: inputCost },
+  };
+}
+
+/** Direct Google Gemini Decisions API (`POST <baseUrl>/decisions` with `x-goog-api-key`). */
+async function classifyGoogleDecisions(model, context, options) {
+  const output = {
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    answers: {},
+    stopReason: "stop",
+    timestamp: Date.now(),
+  };
+  try {
+    const apiKey = options?.apiKey;
+    if (!apiKey) {
+      throw new Error("No API key configured for google.");
+    }
+    const base = String(model.baseUrl || "https://generativelanguage.googleapis.com/v1beta").replace(/\/+$/u, "");
+    const url = `${base}/decisions`;
+    const payload = {
+      model: model.id,
+      input: googleWireInput(context),
+      questions: googleWireQuestions(context.questions),
+    };
+    const body = await retryProviderRequest(
+      async () => {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+            "x-goog-api-key": apiKey,
+          },
+          body: JSON.stringify(payload),
+          signal: options?.signal,
+        });
+        if (!res.ok) {
+          const err = new Error(`Google Decisions API returned ${res.status}`);
+          err.status = res.status;
+          err.headers = res.headers;
+          err.body = await res.text();
+          throw err;
+        }
+        return res.json();
+      },
+      { maxRetries: options?.maxRetries ?? 2, signal: options?.signal },
+    );
+    const usage = parseGoogleDecisionUsage(body?.usage, model);
+    if (usage) output.usage = usage;
+    output.answers = parseGoogleDecisionAnswers(body?.answers, context);
+    return output;
+  } catch (error) {
+    output.answers = {};
+    output.stopReason = options?.signal?.aborted ? "aborted" : "error";
+    output.errorMessage = formatProviderError(normalizeProviderError(error), "Google Decisions API error");
+    return output;
+  }
+}
+
+function attachGoogleDecisions(models) {
+  const google = models.getProvider("google");
+  if (!google || models.getModelOfType("classifier", "google", "gemini-decision-1")) {
+    return;
+  }
+  const decisionModel = googleDecisionsModel(google.baseUrl);
+  const originalAll = google.getAllModels ? () => google.getAllModels() : () => google.getModels();
+  const originalClassify = google.classify?.bind(google);
+  const wrapped = Object.create(google);
+  wrapped.getAllModels = () => [...originalAll(), decisionModel];
+  wrapped.classify = async (model, context, options) => {
+    if (model.api === "google-decisions") {
+      return classifyGoogleDecisions(model, context, options);
+    }
+    if (originalClassify) {
+      return originalClassify(model, context, options);
+    }
+    return {
+      api: model.api,
+      provider: model.provider,
+      model: model.id,
+      answers: {},
+      stopReason: "error",
+      errorMessage: `Unsupported Google classifier API: ${model.api}`,
+      timestamp: Date.now(),
+    };
+  };
+  models.setProvider(wrapped);
+}
+
 async function createGhostModels() {
   const dir = agentDir();
   const credentials = new FileCredentialStore(path.join(dir, "auth.json"));
   const modelsStore = new FileModelsStore(path.join(dir, "models-store.json"));
   const models = builtinModels({ credentials, modelsStore });
+  attachGoogleDecisions(models);
   await models.refresh({ allowNetwork: false });
   return models;
+}
+
+function llamaBaseUrl() {
+  const configured = process.env.LLAMA_BASE_URL?.trim();
+  const raw = configured || DEFAULT_LLAMA_BASE_URL;
+  return raw.replace(/\/+$/u, "").replace(/\/v1$/u, "");
+}
+
+function llamaApiKey() {
+  return process.env.LLAMA_API_KEY?.trim() || "";
+}
+
+/** Probe a local llama.cpp server/router (`/v1/models`) for decision and chat models. */
+async function discoverLlamaModels() {
+  const root = llamaBaseUrl();
+  const key = llamaApiKey();
+  const headers = key ? { authorization: `Bearer ${key}` } : {};
+  try {
+    const res = await fetch(`${root}/v1/models`, {
+      headers,
+      signal: AbortSignal.timeout(LLAMA_PROBE_TIMEOUT_MS),
+    });
+    if (!res.ok) return [];
+    const body = await res.json();
+    const list = Array.isArray(body?.data) ? body.data : Array.isArray(body?.models) ? body.models : [];
+    const found = [];
+    for (const entry of list) {
+      const id = typeof entry?.id === "string" ? entry.id.trim() : typeof entry?.name === "string" ? entry.name.trim() : "";
+      if (!id) continue;
+      const modalities = entry?.architecture?.output_modalities ?? entry?.meta?.output_modalities;
+      const isNativeDecision = Array.isArray(modalities) && modalities.includes("decisions");
+      const context = Number(entry?.meta?.n_ctx_train ?? entry?.contextWindow ?? entry?.n_ctx_train) || null;
+      found.push({
+        provider: "llama.cpp",
+        id,
+        name: typeof entry?.name === "string" && entry.name.trim() ? entry.name.trim() : id,
+        api: isNativeDecision ? "typesafe-system-one" : "llama-cpp-classify",
+        endpoint: `${root}/v1`,
+        context,
+        nativeDecision: isNativeDecision,
+        input: ["text"],
+      });
+    }
+    found.sort((a, b) => Number(b.nativeDecision) - Number(a.nativeDecision));
+    return found;
+  } catch {
+    return [];
+  }
+}
+
+async function resolveCloudClassifier(models, spec, allowNetwork = false) {
+  const parsed = splitModelChoice(spec);
+  if (!parsed) {
+    return { error: `Invalid decision model "${spec}".` };
+  }
+  const provider = models.getProvider(parsed.provider);
+  if (!provider) {
+    return { error: `Unknown provider "${parsed.provider}".` };
+  }
+  let model = models.getModelOfType("classifier", parsed.provider, parsed.modelId);
+  if (!model) {
+    await models.refresh({ providers: [parsed.provider], allowNetwork: false });
+    model = models.getModelOfType("classifier", parsed.provider, parsed.modelId);
+  }
+  if (!model && allowNetwork) {
+    await models.refresh({ providers: [parsed.provider], allowNetwork: true });
+    model = models.getModelOfType("classifier", parsed.provider, parsed.modelId);
+  }
+  if (!model) {
+    return { error: `Unknown decision model "${spec}". Run \`ghost decide model list\` to see available decision models.` };
+  }
+  return { model };
+}
+
+function buildLocalClassifierModel(target) {
+  const context = Number(target.context) > 0 ? Number(target.context) : 32768;
+  const api = target.api === "typesafe-system-one" ? "typesafe-system-one" : "llama-cpp-classify";
+  return {
+    type: "classifier",
+    id: String(target.model),
+    name: String(target.name || target.model),
+    api,
+    provider: target.provider || "local",
+    baseUrl: String(target.endpoint),
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: context,
+  };
+}
+
+function addUsage(total, part) {
+  total.input += part.input;
+  total.cacheRead += part.cacheRead;
+  total.cacheWrite += part.cacheWrite;
+  total.output += part.output;
+  total.totalTokens += part.totalTokens;
+  total.cost += part.cost;
+}
+
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+async function handleClassify(models, request, activeStreams) {
+  const { id, target, items, questions, options } = request;
+  const controller = new AbortController();
+  activeStreams.set(id, controller);
+  try {
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error("No items provided to classify.");
+    }
+    if (!questions || typeof questions !== "object" || Array.isArray(questions) || Object.keys(questions).length === 0) {
+      throw new Error("No questions provided to classify.");
+    }
+
+    let runOne;
+    let modelLabel;
+    let providerLabel;
+    let apiLabel;
+    let concurrency = 1;
+
+    if (target?.kind === "cloud") {
+      const resolved = await resolveCloudClassifier(models, target.model, true);
+      if (resolved.error) {
+        writeLine({ id, type: "error", error: resolved.error });
+        return;
+      }
+      const { model } = resolved;
+      modelLabel = `${model.provider}/${model.id}`;
+      providerLabel = model.provider;
+      apiLabel = model.api;
+      concurrency = CLOUD_CLASSIFY_CONCURRENCY;
+      const temperature = typeof options?.temperature === "number" ? options.temperature : undefined;
+      runOne = (item) =>
+        models.classify(
+          model,
+          {
+            state: item.state,
+            ...(Array.isArray(item.images) && item.images.length > 0 ? { images: item.images } : {}),
+            questions,
+          },
+          {
+            signal: controller.signal,
+            ...(temperature !== undefined ? { temperature } : {}),
+          },
+        );
+    } else if (target?.kind === "local_llama") {
+      const model = buildLocalClassifierModel(target);
+      modelLabel = target.chosen || `${model.provider}/${model.id}`;
+      providerLabel = model.provider;
+      apiLabel = model.api;
+      concurrency = 1;
+      const apiKey = target.apiKey || llamaApiKey() || "none";
+      const temperature = typeof options?.temperature === "number" ? options.temperature : undefined;
+      const runner = model.api === "typesafe-system-one" ? classifySystemOne : classifyLlamaCpp;
+      runOne = (item) =>
+        runner(
+          model,
+          {
+            state: item.state,
+            ...(Array.isArray(item.images) && item.images.length > 0 ? { images: item.images } : {}),
+            questions,
+          },
+          {
+            ...(apiKey ? { apiKey } : {}),
+            signal: controller.signal,
+            maxRetries: 0,
+            timeoutMs: LOCAL_TIMEOUT_MS,
+            ...(temperature !== undefined ? { temperature } : {}),
+          },
+        );
+    } else {
+      throw new Error(`Unknown classify target kind: ${target?.kind}`);
+    }
+
+    const totalUsage = normalizeUsage(null);
+    const results = await mapWithConcurrency(items, concurrency, async (item) => {
+      if (controller.signal.aborted) {
+        return { ok: false, error: "Aborted." };
+      }
+      const outcome = await runOne(item);
+      const usage = normalizeUsage(outcome?.usage);
+      addUsage(totalUsage, usage);
+      if (outcome?.stopReason === "stop") {
+        return { ok: true, answers: outcome.answers ?? {}, usage };
+      }
+      return {
+        ok: false,
+        error: outcome?.errorMessage || (outcome?.stopReason === "aborted" ? "Aborted." : "Classification failed."),
+        usage,
+      };
+    });
+
+    if (controller.signal.aborted) {
+      writeLine({ id, type: "error", error: "Decision request aborted." });
+      return;
+    }
+
+    writeLine({
+      id,
+      type: "classify_done",
+      model: modelLabel,
+      provider: providerLabel,
+      api: apiLabel,
+      results,
+      usage: totalUsage,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    writeLine({ id, type: "error", error: controller.signal.aborted ? "Decision request aborted." : message });
+  } finally {
+    activeStreams.delete(id);
+  }
 }
 
 function splitModelChoice(spec) {
@@ -578,6 +1028,90 @@ async function runServe() {
             writeLine({ id, type: "model_info", found: false, name: null, context: null });
           });
         break;
+      case "classifier_info": {
+        const spec = String(request.model ?? "");
+        const parsed = splitModelChoice(spec);
+        if (parsed?.provider === "llama.cpp") {
+          discoverLlamaModels()
+            .then((found) => {
+              const hit = found.find((entry) => entry.id === parsed.modelId);
+              if (hit) {
+                writeLine({
+                  id,
+                  type: "classifier_info",
+                  found: true,
+                  local: true,
+                  name: hit.name,
+                  context: hit.context,
+                  api: hit.api,
+                  endpoint: hit.endpoint,
+                });
+              } else {
+                writeLine({
+                  id,
+                  type: "classifier_info",
+                  found: false,
+                  local: true,
+                  name: parsed.modelId,
+                  context: null,
+                  api: null,
+                  endpoint: `${llamaBaseUrl()}/v1`,
+                });
+              }
+            })
+            .catch(() => {
+              writeLine({ id, type: "classifier_info", found: false, local: true, name: parsed.modelId, context: null, api: null, endpoint: null });
+            });
+        } else {
+          resolveCloudClassifier(models, spec, false)
+            .then((resolved) => {
+              if (resolved.model) {
+                writeLine({
+                  id,
+                  type: "classifier_info",
+                  found: true,
+                  local: false,
+                  name: resolved.model.name || resolved.model.id,
+                  context: resolved.model.contextWindow || null,
+                  api: resolved.model.api,
+                  endpoint: null,
+                });
+              } else {
+                writeLine({ id, type: "classifier_info", found: false, local: false, name: null, context: null, api: null, endpoint: null });
+              }
+            })
+            .catch(() => {
+              writeLine({ id, type: "classifier_info", found: false, local: false, name: null, context: null, api: null, endpoint: null });
+            });
+        }
+        break;
+      }
+      case "local_decision_probe":
+        discoverLlamaModels()
+          .then((found) => {
+            const picked = found[0];
+            if (picked) {
+              writeLine({
+                id,
+                type: "local_decision_probe",
+                found: true,
+                model: picked.id,
+                name: picked.name,
+                api: picked.api,
+                endpoint: picked.endpoint,
+                context: picked.context,
+              });
+            } else {
+              writeLine({ id, type: "local_decision_probe", found: false });
+            }
+          })
+          .catch(() => {
+            writeLine({ id, type: "local_decision_probe", found: false });
+          });
+        break;
+      case "classify":
+        void handleClassify(models, request, activeStreams);
+        break;
       case "stream":
         void handleStream(models, request, activeStreams);
         break;
@@ -650,6 +1184,40 @@ async function runList(searchTerms) {
       name: model.name || model.id,
       context: model.contextWindow || null,
     }));
+  writeLine({ models: listed });
+}
+
+async function runClassifiers(searchTerms) {
+  const [models, localModels] = await Promise.all([createGhostModels(), discoverLlamaModels()]);
+  const statuses = await listProvidersStatus(models);
+  const emptyDynamic = statuses
+    .filter((entry) => entry.signedIn && models.getModelsOfType("classifier", entry.provider).length === 0)
+    .map((entry) => entry.provider);
+  if (emptyDynamic.length > 0) {
+    await models.refresh({ providers: emptyDynamic, allowNetwork: true });
+  }
+  const available = await models.getAvailableOfType("classifier");
+  const combined = [
+    ...localModels.map((model) => ({
+      provider: model.provider,
+      model: model.id,
+      name: model.name,
+      context: model.context,
+      api: model.api,
+      local: true,
+      input: model.input,
+    })),
+    ...available.map((model) => ({
+      provider: model.provider,
+      model: model.id,
+      name: model.name || model.id,
+      context: model.contextWindow || null,
+      api: model.api,
+      local: false,
+      input: Array.isArray(model.input) ? model.input : ["text"],
+    })),
+  ];
+  const listed = combined.filter((entry) => matchesSearch(entry.provider, entry.model, searchTerms));
   writeLine({ models: listed });
 }
 
@@ -852,6 +1420,9 @@ async function main() {
     case "list":
       await runList(rest);
       break;
+    case "classifiers":
+      await runClassifiers(rest);
+      break;
     case "login":
       await runLogin(rest);
       break;
@@ -859,7 +1430,7 @@ async function main() {
       await runLogout(rest);
       break;
     default:
-      process.stderr.write("Usage: provider.mjs <serve|providers|list|login|logout>\n");
+      process.stderr.write("Usage: provider.mjs <serve|providers|list|classifiers|login|logout>\n");
       process.exit(2);
   }
 }
