@@ -1,15 +1,12 @@
 //! Omarchy's own model engine (`omarchy-local-ai`, `omarchy models …`), where
 //! the owner has set a text model up with it (CONTRACTS.md "What answers").
-//! Ghost neither names nor downloads that model, and does not wire pi to it:
-//! it takes the model the owner pinned as their default, else the engine's
-//! own choice, starts it when a turn needs it, asks the engine for pi's
-//! overlay (`overlay pi`, the extension, provider and model that Omarchy's own
-//! `omarchy agent --local-model` launches pi with), and holds the model as in
-//! use while a pass runs. A model on a paired machine (`<host>/<recipe>`) is
-//! that machine's to start and hold. The engine runs on none of the owner's
-//! machines yet, so this is built from its documentation
-//! (`/usr/share/doc/omarchy-local-ai/engine.md`) and from Omarchy's launcher,
-//! and proven only on a stand-in.
+//! Ghost neither names nor downloads that model: it takes the model the owner
+//! pinned as their default, else the engine's own choice, starts it when a
+//! turn needs it, reads its OpenAI-compatible endpoint and private key from
+//! the engine's files (`status.json` / `network.json` and `agent-local/key` /
+//! `remotes/<host>.{json,key}`), and holds the model as in use while a pass
+//! runs. A model on a paired machine (`<host>/<recipe>`) is that machine's to
+//! start and hold.
 use crate::abort::Abort;
 use crate::env::Env;
 use crate::process::{ProcessOptions, run_process};
@@ -44,6 +41,8 @@ pub struct Engine {
     network: PathBuf,
     /// The model the owner pinned as their default (`omarchy default agent`), a recipe or `<host>/<recipe>`.
     pinned: PathBuf,
+    /// Where the engine keeps its private API key and paired-machine keys: `~/.config/omarchy/agent-local`.
+    config_dir: PathBuf,
     /// Its command line.
     command: String,
     env: Env,
@@ -61,13 +60,14 @@ pub struct EngineModel {
     pub active: bool,
 }
 
-/// How pi reaches a model, as the engine gives it (`overlay pi`): an extension that registers the provider, the
-/// provider's id and the model's.
+/// How the provider bridge reaches a local or paired OpenAI-compatible model endpoint.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Overlay {
-    pub extension: String,
-    pub provider: String,
-    pub model: String,
+pub struct EngineEndpoint {
+    pub url: String,
+    pub api_key: String,
+    pub model_id: String,
+    pub name: String,
+    pub context: u64,
 }
 
 /// A model held as in use: the engine's `stop --unless-used` leaves it running until this is dropped.
@@ -100,6 +100,7 @@ impl Engine {
             status: home.join(".local/state/omarchy/agent-local/status.json"),
             network: home.join(".local/state/omarchy/agent-local/network.json"),
             pinned: home.join(".config/omarchy/defaults/local-model"),
+            config_dir: home.join(".config/omarchy/agent-local"),
             command: "omarchy-local-ai".to_string(),
             env,
         }
@@ -115,6 +116,13 @@ impl Engine {
         let mut text = String::new();
         std::fs::File::open(path).ok()?.take(4 << 20).read_to_string(&mut text).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    fn read_key(path: &Path) -> Option<String> {
+        let mut text = String::new();
+        std::fs::File::open(path).ok()?.take(16 * 1024).read_to_string(&mut text).ok()?;
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 
     /// The text model a turn would run on: the one the owner pinned as their default, on this machine or on a
@@ -155,9 +163,54 @@ impl Engine {
             .or_else(|| all().next())
     }
 
-    /// pi's way to the model, and the model held as in use, started first when it is not running; `on_loading` is
-    /// told before that wait. An error is the message the turn reports.
-    pub fn acquire(&self, model: &EngineModel, on_loading: Option<&dyn Fn()>, abort: &Abort) -> Result<(Overlay, Hold), String> {
+    fn endpoint(&self, model: &EngineModel) -> Result<EngineEndpoint, String> {
+        if let Some((host, recipe)) = model.recipe.split_once('/') {
+            let network = Self::record(&self.network).ok_or_else(|| format!("Omarchy's model {} has no network record.", model.name))?;
+            let entry = network["models"].get(&model.recipe).ok_or_else(|| format!("Omarchy's model {} is not in network.json.", model.name))?;
+            let url = entry["endpoint"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("Omarchy's model {} has no endpoint.", model.name))?
+                .to_string();
+            let remote_meta = Self::record(&self.config_dir.join("remotes").join(format!("{host}.json")));
+            let keyless = remote_meta.as_ref().and_then(|meta| meta["keyless"].as_bool()).unwrap_or(false);
+            let api_key = if keyless {
+                "none".to_string()
+            } else {
+                Self::read_key(&self.config_dir.join("remotes").join(format!("{host}.key")))
+                    .ok_or_else(|| format!("Omarchy's paired model {} has no key file for {host}.", model.name))?
+            };
+            return Ok(EngineEndpoint {
+                url,
+                api_key,
+                model_id: recipe.to_string(),
+                name: model.name.clone(),
+                context: entry["ctx"].as_u64().unwrap_or(model.context),
+            });
+        }
+
+        let status = Self::record(&self.status).ok_or_else(|| format!("Omarchy's model {} has no status record.", model.name))?;
+        let entry = status["models"].get(&model.recipe).ok_or_else(|| format!("Omarchy's model {} is not in status.json.", model.name))?;
+        let url = entry["endpoint"]
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("Omarchy's model {} has no endpoint.", model.name))?
+            .to_string();
+        let api_key = Self::read_key(&self.config_dir.join("key")).unwrap_or_else(|| "none".to_string());
+        Ok(EngineEndpoint {
+            url,
+            api_key,
+            model_id: model.recipe.clone(),
+            name: model.name.clone(),
+            context: entry["ctx"].as_u64().unwrap_or(model.context),
+        })
+    }
+
+    /// The model's endpoint and API key, with the model held as in use, started first when it is not running;
+    /// `on_loading` is told before that wait. An error is the message the turn reports.
+    pub fn acquire(&self, model: &EngineModel, on_loading: Option<&dyn Fn()>, abort: &Abort) -> Result<(EngineEndpoint, Hold), String> {
         let remote = model.recipe.contains('/');
         if !model.active && !remote {
             if let Some(tell) = on_loading {
@@ -188,36 +241,9 @@ impl Engine {
                 return Err(format!("Omarchy's model {} did not start: {why}", model.name));
             }
         }
-        // The engine writes pi's overlay for a model that is running, and says where it is.
-        let mut said = String::new();
-        let asked = run_process(
-            ProcessOptions {
-                argv: &[&self.command, "overlay", "pi", &model.recipe],
-                cwd: Path::new("/"),
-                env: &self.env,
-                abort,
-                timeout: None,
-                stdin: None,
-                merge_stderr: true,
-                tick: false,
-            },
-            |chunk| push_tail(&mut said, chunk),
-        );
-        if abort.is_aborted() {
-            return Err("Turn aborted.".to_string());
-        }
-        let lines: Vec<&str> = said.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
-        let overlay = match (asked.code, lines.as_slice()) {
-            (Some(0), [extension, provider, id]) => {
-                Overlay { extension: extension.to_string(), provider: provider.to_string(), model: id.to_string() }
-            }
-            _ => {
-                let why = asked.spawn_error.unwrap_or_else(|| lines.last().copied().unwrap_or("it said nothing").to_string());
-                return Err(format!("Omarchy's model {} gave pi no way to it: {why}", model.name));
-            }
-        };
+        let endpoint = self.endpoint(model)?;
         if remote {
-            return Ok((overlay, Hold(None)));
+            return Ok((endpoint, Hold(None)));
         }
         // Without a hold the pass still runs; the engine may then stop the model under it, which the turn would report.
         let held = Command::new(&self.command)
@@ -229,7 +255,7 @@ impl Engine {
             .stderr(Stdio::null())
             .spawn()
             .ok();
-        Ok((overlay, Hold(held)))
+        Ok((endpoint, Hold(held)))
     }
 }
 
@@ -244,7 +270,7 @@ pub(crate) mod tests {
         pub(crate) fn new(status: Option<Value>) -> Self {
             let dir = std::env::temp_dir().join(format!("ghost-engine-{}", crate::random::uuid()));
             std::fs::create_dir_all(dir.join(".local/state/omarchy/agent-local")).unwrap();
-            std::fs::create_dir_all(dir.join(".config/omarchy/agent-local")).unwrap();
+            std::fs::create_dir_all(dir.join(".config/omarchy/agent-local/remotes")).unwrap();
             std::fs::write(dir.join(".config/omarchy/agent-local/key"), "engine-key\n").unwrap();
             if let Some(status) = status {
                 std::fs::write(dir.join(".local/state/omarchy/agent-local/status.json"), status.to_string()).unwrap();
@@ -253,7 +279,7 @@ pub(crate) mod tests {
         }
 
         /// The stand-in for the engine's command line (`dev/stand-in-local-ai`), which records each call, whose
-        /// `start` exits as told, and whose `overlay pi` wires pi to the endpoint this home's records give.
+        /// `start` exits as told, and whose `hold` blocks until stdin closes.
         pub(crate) fn engine(&self, start_exits: i32) -> Engine {
             use std::os::unix::fs::PermissionsExt;
             let command = self.0.join("omarchy-local-ai");
@@ -325,12 +351,27 @@ pub(crate) mod tests {
                 .to_string(),
         )
         .unwrap();
+        std::fs::write(last.0.join(".config/omarchy/agent-local/remotes/spark.key"), "spark-key\n").unwrap();
         let engine = last.engine(0);
         let far = engine.model().unwrap();
         assert_eq!(far, EngineModel { recipe: "spark/big".into(), name: "Big".into(), context: 131072, active: true });
-        let (overlay, _hold) = engine.acquire(&far, None, &Abort::new()).unwrap();
-        assert_eq!((overlay.provider.as_str(), overlay.model.as_str()), ("omarchy-local-spark", "big"));
-        assert_eq!(last.calls(), "overlay pi spark/big\n");
+        let (endpoint, _hold) = engine.acquire(&far, None, &Abort::new()).unwrap();
+        assert_eq!(
+            endpoint,
+            EngineEndpoint {
+                url: "https://spark.tail.ts.net/local-ai/big/v1".into(),
+                api_key: "spark-key".into(),
+                model_id: "big".into(),
+                name: "Big".into(),
+                context: 131072,
+            }
+        );
+        assert_eq!(last.calls(), "");
+        // A keyless gateway needs no key file.
+        std::fs::remove_file(last.0.join(".config/omarchy/agent-local/remotes/spark.key")).unwrap();
+        std::fs::write(last.0.join(".config/omarchy/agent-local/remotes/spark.json"), json!({ "gateway": true, "keyless": true }).to_string())
+            .unwrap();
+        assert_eq!(engine.acquire(&far, None, &Abort::new()).unwrap().0.api_key, "none");
     }
 
     #[test]
@@ -339,17 +380,23 @@ pub(crate) mod tests {
         let engine = scratch.engine(0);
         let stopped = engine.model().unwrap();
         let told = std::cell::Cell::new(0);
-        let (overlay, hold) = engine.acquire(&stopped, Some(&|| told.set(told.get() + 1)), &Abort::new()).unwrap();
+        let (endpoint, hold) = engine.acquire(&stopped, Some(&|| told.set(told.get() + 1)), &Abort::new()).unwrap();
         assert_eq!(told.get(), 1);
-        // pi's way to it is the engine's own: its extension, its provider and its name for the model.
-        assert_eq!((overlay.provider.as_str(), overlay.model.as_str()), ("omarchy-local", "m"));
-        let extension = std::fs::read_to_string(&overlay.extension).unwrap();
-        assert!(extension.contains(r#"pi.registerProvider("omarchy-local""#) && extension.contains("http://127.0.0.1:11436/v1"), "{extension}");
+        assert_eq!(
+            endpoint,
+            EngineEndpoint {
+                url: "http://127.0.0.1:11436/v1".into(),
+                api_key: "engine-key".into(),
+                model_id: "m".into(),
+                name: "M".into(),
+                context: 65536,
+            }
+        );
         // Held until the pass is over.
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(scratch.calls(), "start m\noverlay pi m\nhold m\n");
+        assert_eq!(scratch.calls(), "start m\nhold m\n");
         drop(hold);
-        assert_eq!(scratch.calls(), "start m\noverlay pi m\nhold m\nreleased\n");
+        assert_eq!(scratch.calls(), "start m\nhold m\nreleased\n");
 
         // One already running is not started again, and nobody is told to wait.
         let running = EngineModel { active: true, ..stopped.clone() };

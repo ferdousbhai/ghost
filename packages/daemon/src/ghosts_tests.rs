@@ -224,7 +224,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     assert_eq!(
         use_it(&empty),
         Err(Refusal::Failed(
-            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model cloud` there."
+            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model <provider>/<model>` there."
                 .to_string()
         ))
     );
@@ -352,7 +352,7 @@ fn only_a_machine_with_no_model_and_no_ghost_set_is_wanting_and_is_offered_the_g
     scratch.write_config(json!({ "ghost": address }));
     assert!(!wants(&scratch.env));
     // Nor is one whose owner chose a cloud model, or set a model up with Omarchy's engine.
-    scratch.write_config(json!({ "model": "cloud" }));
+    scratch.write_config(json!({ "model": "anthropic/claude-opus-5-5" }));
     assert!(!wants(&scratch.env));
     scratch.write_config(json!({ "model": "local" }));
     assert!(wants(&scratch.env));

@@ -404,13 +404,16 @@ impl Shared {
                 }))
             }
             Route::ModelPut => {
-                let (cloud, named) = context.body()?.get("model").and_then(Value::as_str).and_then(crate::config::model_choice).ok_or_else(|| {
-                    GhostError::invalid("model must be \"local\", \"cloud\", or a cloud model as pi names it, \"<provider>/<model>\".")
-                })?;
+                let named = context
+                    .body()?
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .and_then(crate::config::model_choice)
+                    .ok_or_else(|| GhostError::invalid("model must be \"local\" or a cloud model, \"<provider>/<model>\"."))?;
                 // Saved first: a choice that could not be kept is not made.
-                crate::config::save_cloud(&options.env, &options.home, cloud, named.as_deref())
+                crate::config::save_cloud(&options.env, &options.home, named.as_deref())
                     .map_err(|error| GhostError::new("config_unwritable", error, 500))?;
-                options.host.choose_cloud(cloud, named);
+                options.host.choose_cloud(named);
                 ok(json!({ "model": answering(&options.host) }))
             }
             Route::InstructionsGet => {

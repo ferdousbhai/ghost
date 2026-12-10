@@ -173,22 +173,21 @@ Omarchy offers a model only where it has measured one for the machine's GPU;
 `omarchy models list` says which fit.
 
 A machine that cannot run a model can have a cloud model answer instead,
-by your choice alone: `ghost model cloud`. `ghost model list` shows the models
-of providers `pi` is signed in to, `ghost model providers` lists every provider
-and which are signed in, `ghost model <provider>/<model>` chooses one of them,
-`ghost model login [provider] [--api-key] [--no-browser]` signs you in (guided
-when no provider is named), and `ghost model logout <provider>` signs out; all
-of them hand to `pi`, which keeps the models and the sign in. A right click on
-the ghost's icon lists `Local`, the signed-in providers with their models and
-sign-out, and `+ Add provider` to sign in. Each turn then sends the model's provider
-the ghost's whole prompt, the conversation, and everything its commands
-print. It is the model `pi` is set to, under your sign-in for it; `ghost
-model local` goes back, and `ghost model` or `ghost status` says which
-answers. Ghost never chooses a cloud model by itself.
+by your choice alone: `ghost model <provider>/<model>`. `ghost model list`
+shows the models of signed-in providers, `ghost model providers` lists every
+provider and which are signed in, `ghost model login [provider] [--api-key]
+[--no-browser]` signs you in (guided when no provider is named), and `ghost
+model logout <provider>` signs out. Credentials are stored in the shared
+`~/.pi/agent/auth.json` file, so sign-ins from `pi` work automatically. A right
+click on the ghost's icon lists `Local`, the signed-in providers with their
+models and sign-out, and `+ Add provider` to sign in. Each turn on a cloud
+model sends its provider the ghost's whole prompt, the conversation, and
+everything its commands print. `ghost model local` goes back, and `ghost model`
+or `ghost status` says which answers. Ghost never chooses a cloud model by
+itself.
 
 The model has two tools: a shell that runs as you, and a question tool with
-answers to pick from. The models and provider sign-ins belong to `pi`; Ghost
-keeps neither. For work on code it runs a coding agent you already have
+answers to pick from. For work on code it runs a coding agent you already have
 (Claude Code, Codex, or Antigravity) by that agent's own command, in the
 project's directory, with that agent's own sign-in. What it hands that agent
 leaves the machine; with a local model, nothing else does.

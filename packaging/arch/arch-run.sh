@@ -72,12 +72,6 @@ arch-chroot "$root" bash -euc '
   fi
   pacman-key --init
   if [[ $(uname -m) == aarch64 ]]; then pacman-key --populate archlinuxarm; else pacman-key --populate archlinux; fi
-  # The recipe depends on pi-coding-agent, which only Omarchy'"'"'s repository has:
-  # it comes last, so a package both have is taken from Arch. Its key is the one
-  # kept beside this script (packaging/arch/omarchy.asc), not fetched here.
-  pacman-key --add /source/packaging/arch/omarchy.asc
-  pacman-key --lsign-key 40DFB630FF42BCFFB047046CF0134EE680CAC571
-  printf "\n[omarchy]\nServer = https://pkgs.omarchy.org/stable/\$arch\n" >> /etc/pacman.conf
   pacman -Syu --noconfirm --needed curl gnupg shadow diffutils
   useradd -m builder
   chown -R builder:builder /output /cache/cargo /cache/target

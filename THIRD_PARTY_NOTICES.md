@@ -115,3 +115,17 @@ is built from all of the above, and from:
 - MIT or Apache-2.0: bitflags, field-offset, futures-channel, futures-core,
   futures-executor, futures-io, futures-task, futures-util, pin-project-lite,
   smallvec, unicase
+
+## Provider bridge (`packages/provider`)
+
+Ghost's provider bridge (`/usr/share/ghost/provider.mjs`) bundles
+[`@earendil-works/pi-ai`](https://github.com/earendil-works/pi) and its
+runtime provider SDK dependencies (`packages/provider/package-lock.json` holds
+the exact versions), executed by the system `nodejs` runtime:
+
+- MIT: `@earendil-works/pi-ai`, `@earendil-works/pi-schema`,
+  `@earendil-works/pi-telemetry`, `@anthropic-ai/sdk`, `http-proxy-agent`,
+  `https-proxy-agent`, `partial-json`
+- Apache-2.0: `@aws-sdk/client-bedrock-runtime`,
+  `@aws-sdk/credential-provider-node`, `@google/genai`,
+  `@smithy/node-http-handler`, `openai`

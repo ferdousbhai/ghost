@@ -160,7 +160,7 @@ pub fn use_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Resu
             }
             Probe::NoModel => {
                 return Err(Refusal::Failed(format!(
-                    "The ghost on {machine} has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model cloud` there."
+                    "The ghost on {machine} has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model <provider>/<model>` there."
                 )));
             }
         }
@@ -259,7 +259,7 @@ pub fn remote_machine(env: &Env, home: &Path) -> Option<String> {
 /// and no cloud model is chosen, so nothing here could answer a turn, whether or not its daemon runs. False while the config cannot be
 /// read, which is its own error.
 pub fn wanting(env: &Env, home: &Path) -> bool {
-    load_config(&Overrides::default(), env, home).is_ok_and(|config| config.ghost.is_none() && !config.cloud)
+    load_config(&Overrides::default(), env, home).is_ok_and(|config| config.ghost.is_none() && config.cloud_model.is_none())
         && crate::omarchy_engine::Engine::new(home, env.clone()).model().is_none()
 }
 

@@ -258,8 +258,8 @@ Column {
     }
   }
 
-  // What answers, and the choice of it: always shown while ghostd runs. Opens on Local, the providers pi is
-  // signed in to (with their models and sign-out), and "+ Add provider" to sign in via a floating terminal.
+  // What answers, and the choice of it: always shown while ghostd runs. Opens on Local, signed-in providers
+  // (with their models and sign-out), and "+ Add provider" to sign in via a floating terminal.
   Column {
     visible: card.widget.state_ !== "away"
     width: parent.width
@@ -281,10 +281,9 @@ Column {
         anchors.right: arrow.left
         anchors.leftMargin: Style.spacing.controlPaddingX
         anchors.verticalCenter: parent.verticalCenter
-        // The model in use: the one named, else pi's own or local by name, else none.
+        // The model in use: the cloud model named, else the local model by name, else none.
         text: card.widget.chosen !== "" ? card.widget.chosen
           : card.widget.answering !== "" ? card.widget.answering
-          : card.widget.modelWhere === "cloud" ? card.words.t("card.model.own")
           : card.words.t("model.none")
       }
       Plain {
@@ -387,7 +386,7 @@ Column {
       opacity: card.faint
       onClicked: card.widget.logoutProvider(card.widget.showing)
     }
-    // Every provider pi knows: clicking one opens a floating terminal to sign in.
+    // Every provider Ghost knows: clicking one opens a floating terminal to sign in.
     ListView {
       id: providerList
       visible: card.picking && card.addingProvider && card.widget.allProviders.length > 0

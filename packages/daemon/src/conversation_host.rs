@@ -1,5 +1,5 @@
 //! The ghost's one conversation, as ghostd hosts it: each turn is answered
-//! through pi (`pi_turn.rs`) in the conversation directory with the ghost's
+//! through Ghost's turn loop (`provider_turn.rs`) in the conversation directory with the ghost's
 //! persona, its output streamed to the client and recorded in the conversation
 //! log. ghostd owns the persona, the log, the owner's hooks, and the ghost's
 //! lifecycle; nothing of a turn leaves the machine unless a command the model
@@ -47,7 +47,7 @@ pub struct ConversationHostOptions {
     pub hooks: Arc<HookRunner>,
     /// The app's link to this machine, for an alert's `url`.
     pub app_url: Option<AppUrl>,
-    /// What answers turns (`pi_turn.rs`; a test supplies a script); without one no turn can run.
+    /// What answers turns (`provider_turn.rs`; a test supplies a script); without one no turn can run.
     pub answerer: Option<Arc<dyn Answerer>>,
     /// The environment commands run with.
     pub env: Env,
@@ -930,10 +930,10 @@ impl ConversationHost {
         self.inner.answerer.as_ref()?.answering()
     }
 
-    /// The owner's choice between a model on this machine and a cloud one, from the next pass on.
-    pub fn choose_cloud(&self, cloud: bool, named: Option<String>) {
+    /// The owner's choice between a model on this machine and a named cloud model, from the next pass on.
+    pub fn choose_cloud(&self, named: Option<String>) {
         if let Some(answerer) = &self.inner.answerer {
-            answerer.choose_cloud(cloud, named);
+            answerer.choose_cloud(named);
         }
         self.announce();
     }

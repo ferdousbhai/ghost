@@ -15,6 +15,15 @@ source_root="$(realpath "$source_root")"
 install -Dm755 "$binaries/ghostd" "$pkgdir/usr/bin/ghostd"
 install -Dm755 "$binaries/ghost" "$pkgdir/usr/bin/ghost"
 
+# Bundled @earendil-works/pi-ai provider bridge (run by system node).
+provider_bundle="$binaries/provider.mjs"
+[[ -f "$provider_bundle" ]] || provider_bundle="$source_root/packages/provider/dist/provider.mjs"
+[[ -f "$provider_bundle" ]] || {
+  printf 'ghost package: missing provider.mjs (%s)\n' "$provider_bundle" >&2
+  exit 1
+}
+install -Dm644 "$provider_bundle" "$pkgdir/usr/share/ghost/provider.mjs"
+
 install -Dm644 "$source_root/packages/daemon/contrib/ghostd.service" \
   "$pkgdir/usr/lib/systemd/user/ghostd.service"
 # The daily review (`ghost help review`): installed, and off until its owner
@@ -60,6 +69,7 @@ refuse() {
 }
 
 desktop-file-validate "$pkgdir/usr/share/applications/io.github.ferdousbhai.Ghost.desktop"
+node --check "$pkgdir/usr/share/ghost/provider.mjs" || refuse 'provider.mjs failed node syntax check'
 
 # Without a display or a daemon: one release version from all three, and
 # printing it proves each binary loads its libraries.

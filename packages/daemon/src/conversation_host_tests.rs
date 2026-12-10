@@ -435,7 +435,7 @@ fn a_turn_fails_plainly_when_nothing_can_answer_it() {
     let last = events.last().unwrap();
     assert_eq!(last["type"], "error");
     assert_eq!(last["errorMessage"], crate::turn::NO_MODEL);
-    assert!(crate::turn::NO_MODEL.contains("`omarchy models use best text`") && crate::turn::NO_MODEL.contains("`ghost model cloud`"));
+    assert!(crate::turn::NO_MODEL.contains("`omarchy models use best text`") && crate::turn::NO_MODEL.contains("`ghost model <provider>/<model>`"));
     let refusal = host.complete("Review this.", &Abort::new()).unwrap_err();
     assert_eq!((refusal.code.as_str(), refusal.status), ("no_model", 409));
 }
@@ -1808,7 +1808,7 @@ fn a_long_conversation_a_cloud_model_answers_is_handed_off_once_it_sits_idle() {
     let home = Scratch::new();
     let fake = Fake::new([vec![counted(22_000, "long")], replies(&["a note", "after"])].concat());
     let host = home.host(&fake);
-    host.choose_cloud(true, None);
+    host.choose_cloud(Some("anthropic/claude-opus-5-5".into()));
     idle_after(&host, 20);
     turn(&host, "hello");
     fake.wait_for_calls(2);
@@ -1833,7 +1833,7 @@ fn a_short_conversation_and_one_on_this_machine_are_left_whole_when_idle() {
     // Short, on a cloud model: sending it whole costs little.
     let fake = Fake::new(vec![counted(5_000, "short")]);
     let host = home.host(&fake);
-    host.choose_cloud(true, None);
+    host.choose_cloud(Some("anthropic/claude-opus-5-5".into()));
     idle_after(&host, 20);
     turn(&host, "hello");
     // Long, on a model on this machine: nothing is paid for by the token.
@@ -1855,7 +1855,7 @@ fn a_turn_that_comes_while_an_idle_handoff_is_written_stops_it_and_runs_on_the_w
     let note = FakeTurn { gate: Some(gate.clone()), ..says("a note") };
     let fake = Fake::new([vec![counted(22_000, "long"), note], replies(&["back"])].concat());
     let host = home.host(&fake);
-    host.choose_cloud(true, None);
+    host.choose_cloud(Some("anthropic/claude-opus-5-5".into()));
     idle_after(&host, 20);
     turn(&host, "hello");
     fake.wait_for_calls(2);

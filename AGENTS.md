@@ -15,14 +15,14 @@ Local Omarchy-native AI assistant: one ghost per machine, answered by a local mo
 | `owner` | The one person this machine and its ghost belong to; there is no other user role. |
 | `ghost` | The machine's one assistant, with no name of its own ("the ghost of dous on alarm"), reached from elsewhere over Tailscale. |
 | `ghost home` | `~/.local/share/ghost/` (layout in `CONTRACTS.md`). Contains `instructions.md` (how the ghost writes and shows things, plus the owner's standing instructions) and `conversation/`. |
-| `local model` / `cloud model` | A text model Omarchy's engine set up on the machine (`ghostd` runs none of its own), or a cloud model chosen by the owner with `ghost model cloud` (never chosen automatically). Every pass runs through `pi`, Omarchy's agent harness, given Ghost's prompt and tools alone. |
+| `local model` / `cloud model` | A text model Omarchy's engine set up on the machine (`ghostd` runs none of its own), or a cloud model chosen by the owner with `ghost model <provider>/<model>` (never chosen automatically). Every pass runs in Ghost's Rust loop over a bundled `@earendil-works/pi-ai` provider bridge (`packages/provider`), sharing credentials with `pi` in `~/.pi/agent/auth.json`. |
 | `coding agent` | An agent CLI the owner already has (`claude`, `codex`, `agy`), run from the model's shell. |
 | `worker` | Background work handed off after a turn ends: a detached `ghost-job-*` systemd unit (often running a coding agent) that reports back with `ghost say --follow-up`. |
 | `daemon` (`ghostd`) | The HTTP API that owns the conversation. |
 | `bar` (`ghost-bar`) | The prompt near the bottom of the screen with the answer above it, a client of `ghostd`. Ghost has no window. |
 | `page` | summonghost.com (`packages/web`), the phone client. |
 | `conversation` | The one continuous exchange between the owner and the ghost; there are no threads. |
-| `turn` / `pass` | A turn is one owner message and all the ghost does in answer to it; a pass is one run of `pi` inside a turn (a hook continuation or a follow-up starts another). |
+| `turn` / `pass` | A turn is one owner message and all the ghost does in answer to it; a pass is one run of Ghost's turn loop inside a turn (a hook continuation or a follow-up starts another). |
 | `follow-up` | Text sent while a turn runs, queued as that turn's next pass. |
 | `handoff` | The background pass that brings the notes up to date and writes the handoff note handed to later turns in place of earlier history. Requested via `ghost handoff`, or started by `ghostd` near the context limit (and when idle on a cloud model). |
 | `notes` | The `Notes` folder in the owner's Documents directory, Markdown both owner and ghost read and write: the ghost's only lasting state. Everything else it reaches is a source. |

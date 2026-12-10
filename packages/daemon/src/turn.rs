@@ -1,7 +1,7 @@
 //! What a turn is made of, whatever answers it (CONTRACTS.md "What answers"):
 //! a pass's input and events, the ghost's two tools as they are declared, and
-//! the conversation so far as the chat messages it is handed on as. pi runs
-//! the pass (`pi_turn.rs`).
+//! the conversation so far as the chat messages it is handed on as. Ghost runs
+//! the pass over `@earendil-works/pi-ai` (`provider_turn.rs`).
 use crate::abort::Abort;
 use crate::conversation_log::{AssistantPart, LogEntry, Origin};
 use crate::env::Env;
@@ -46,7 +46,7 @@ pub enum PassEvent {
 }
 
 /// The tokens of one request to the model, or of several added up: read new, read from the provider's cache,
-/// written to it, and written by the model; and what they cost in dollars, where pi knows the model's prices.
+/// written to it, and written by the model; and what they cost in dollars, where the catalog knows the model's prices.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Usage {
     pub input: u64,
@@ -94,13 +94,12 @@ pub struct Answering {
     pub name: Option<String>,
     /// Its context in tokens, where that is known.
     pub context: Option<u64>,
-    /// The cloud model the owner named, by pi's own name for it (`<provider>/<model>`); None, the model pi is set to.
+    /// The cloud model the owner named (`<provider>/<model>`); None when a model on this machine answers.
     pub chosen: Option<String>,
 }
 
 /// What a turn ends in where nothing can answer it.
-pub const NO_MODEL: &str =
-    "No model answers on this machine: set one up with `omarchy models use best text`, or choose a cloud model with `ghost model cloud`.";
+pub const NO_MODEL: &str = "No model answers on this machine: set one up with `omarchy models use best text`, or choose a cloud model with `ghost model <provider>/<model>` (`ghost model login` to sign in).";
 
 /// What answers a ghost's turns and its hooks' completions.
 pub trait Answerer: Send + Sync {
@@ -112,8 +111,8 @@ pub trait Answerer: Send + Sync {
     fn answering(&self) -> Option<Answering> {
         Some(Answering::default())
     }
-    /// The owner's choice between a model on this machine and a cloud one, and of which cloud model where they named one.
-    fn choose_cloud(&self, _cloud: bool, _named: Option<String>) {}
+    /// The owner's choice: `None` for a model on this machine, or `Some("<provider>/<model>")` for a cloud model.
+    fn choose_cloud(&self, _named: Option<String>) {}
 }
 
 /// The tools, as the chat API is told of them: `bash` with no description,
@@ -184,7 +183,7 @@ fn bash_command<'a>(name: &str, args: &'a Value) -> Option<&'a str> {
 /// agent's reply are someone else's words, so it goes inside `<output>`,
 /// which the Ghost section says is data, and a closing tag inside it cannot
 /// end the label early.
-fn printed(text: &str) -> String {
+pub(crate) fn printed(text: &str) -> String {
     let mut inner = String::with_capacity(text.len());
     let mut from = 0;
     for (at, _) in text.match_indices("</") {

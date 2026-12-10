@@ -20,7 +20,6 @@
   "card.question": "It asks",
   "card.working": "Now",
   "card.model": "Model",
-  "card.model.own": "The model pi is set to",
   "card.model.local": "Local",
   "card.provider.add": "+ Add provider",
   "card.provider.signedin": "signed in",

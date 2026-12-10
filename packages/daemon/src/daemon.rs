@@ -208,13 +208,9 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let tailscale = tailscale_runner(env.clone());
     let remote_serve = Arc::new(RemoteServe::new(config.port, &config.remote, tailscale.clone()));
     let links = remote_serve.clone();
-    // pi answers every turn: on a model Omarchy's engine has set up, or on the cloud model pi is set to where
-    // the owner chose that.
-    let scratch = crate::xdg::base_dir(&env, crate::xdg::Base::State, home).join("ghost").join("pi");
-    // What a pass that never ended left behind.
-    let _ = std::fs::remove_dir_all(&scratch);
-    let mut answerer = crate::pi_turn::PiAnswerer::new("pi", scratch, env.clone());
-    answerer.cloud = config.cloud.into();
+    // Ghost runs every turn in Rust over its bundled `@earendil-works/pi-ai` provider bridge,
+    // on Omarchy's local model engine or on the cloud model `<provider>/<model>` the owner chose.
+    let mut answerer = crate::provider_turn::ProviderAnswerer::discover(env.clone());
     answerer.named = std::sync::Mutex::new(config.cloud_model.clone());
     answerer.engine = Some(crate::omarchy_engine::Engine::new(home, env.clone()));
     let answerer = Some(Arc::new(answerer) as Arc<dyn crate::turn::Answerer>);

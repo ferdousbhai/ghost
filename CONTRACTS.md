@@ -25,11 +25,14 @@ each product's command line and skill, and Ghost keeps no second view of it.
 What an answer does show is what the ghost looked at for it, as cards under
 it ([Sources](#sources)).
 A model on the machine answers every turn, so the owner's data stays there,
-unless the owner chooses a cloud model for a machine that cannot run one;
-Ghost never falls back to one by itself ([What answers](#what-answers)). The
-loop over the model is pi's, the agent harness Omarchy installs, given the
-ghost's prompt and tools and none of its own. A coding agent the owner has, whichever it is, is a command the model runs from its shell, with that agent's
-own sign-in, tools, and limits.
+unless the owner chooses a cloud model (`<provider>/<model>`) for a machine
+that cannot run one; Ghost never falls back to one by itself ([What
+answers](#what-answers)). Ghost runs its own Rust turn loop and tools over a
+bundled `@earendil-works/pi-ai` provider bridge (`packages/provider`, run by
+system `nodejs`), sharing cloud credentials with `pi` in
+`~/.pi/agent/auth.json`. A coding agent the owner has, whichever it is, is a
+command the model runs from its shell, with that agent's own sign-in, tools,
+and limits.
 `ghostd` owns the conversation and its state transitions; the bar and CLI are
 clients. The daemon binds `127.0.0.1` only (no setting moves it) and serves no
 web page; remote access is over an explicit Tailscale Serve address, to the
@@ -217,7 +220,7 @@ The ghost has an icon in Omarchy's bar (`packages/plugin`, id
 with its options, running turn status with Stop, a `restartNeeded` notice with
 Restart (`systemctl --user restart ghostd.service` when idle), Tailscale reach
 with its copyable link, and a Model selector (`Local`, signed-in providers from
-`ghost model list --json` showing each model's `latest` version in pi's order
+`ghost model list --json` showing each model's `latest` version in catalog order
 plus Sign out via `ghost model logout <provider>`, and `+ Add provider` from
 `ghost model providers --json`, launching
 `omarchy-launch-floating-terminal-with-presentation ghost model login <provider>`
@@ -234,7 +237,7 @@ minutes means the daemon is gone. It holds
 `model` as in `GET /api/ghost`, `doing` what a turn is on (the description of the command it
 runs, or `$` and its first line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
 so far, 200 characters at most, told about once a second; or a notice
-as it stands, `Loading the local model…` or pi's `Retrying, 2 of 3: 529
+as it stands, `Loading the local model…` or `Retrying, 2 of 3: 529
 overloaded`), `question` as in `GET /api/conversation`, `inbox` how many things
 wait in the [inbox](#inbox), `workers` how many of the ghost's
 [workers](#background-work-and-hooks) run (asked of systemd each half
@@ -552,8 +555,8 @@ Route parsing, validation, status codes, and reverse states are executable in
 |---|---|
 | `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost }, workers: [{ name, task, since }] }` (`workers` the ghost's [workers](#background-work-and-hooks) running now, asked of systemd afresh, oldest first, `since` in seconds or null; `usage` is what the model was asked since ghostd started, in tokens and dollars; `model` is `false` when nothing can answer a turn, or `{ where, name, chosen }` where `where` is `local` or `cloud`, `name` is null when pi names none, and `chosen` is the cloud model the owner named or null). |
-| `PUT /api/ghost/model` | `{ model: "local" \| "cloud" \| "<provider>/<model>" }` → `{ model }` as above: the owner's choice between a model on the machine and a cloud one, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
+| `GET /api/ghost` | `{ owner, machine, model, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost }, workers: [{ name, task, since }] }` (`workers` the ghost's [workers](#background-work-and-hooks) running now, asked of systemd afresh, oldest first, `since` in seconds or null; `usage` is what the model was asked since ghostd started, in tokens and dollars; `model` is `false` when nothing can answer a turn, or `{ where, name, chosen }` where `where` is `local` or `cloud`, `name` is the display name when known or null, and `chosen` is the cloud `<provider>/<model>` the owner named or null for local). |
+| `PUT /api/ghost/model` | `{ model: "local" \| "<provider>/<model>" }` → `{ model }` as above: the owner's choice between a model on the machine and a named cloud model, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
@@ -694,13 +697,14 @@ daemon; they are prompt-visible contract text like the policy sections.
 
 ## Limits and credentials
 
-Apart from the [local model](#local-model), Ghost has no model, provider, or
-credential of its own: a cloud model, where the owner chose one, is pi's,
-under the owner's sign-in for pi, which Ghost neither reads nor keeps. A coding agent the model runs reads its sign-in from
-its own configuration exactly as when the owner runs it by hand, and its
-environment is the daemon's own, unscrubbed. Credential values never enter
-logs or API responses. What the model hands a coding agent goes wherever that
-agent sends it. With a model on the machine nothing else of a turn leaves it but an encrypted
+Cloud provider credentials are stored in the shared `~/.pi/agent/auth.json`
+file (overridden by `PI_CODING_AGENT_DIR`), mode `0600`, serialized with a
+lockfile so Ghost and `pi` share sign-ins and OAuth token refreshes. A coding
+agent the model runs reads its sign-in from its own configuration exactly as
+when the owner runs it by hand, and its environment is the daemon's own,
+unscrubbed. Credential values never enter logs or API responses. What the model
+hands a coding agent goes wherever that agent sends it. With a model on the
+machine nothing else of a turn leaves it but an encrypted
 [push alert](#push-alerts); with a cloud model every turn does
 ([What answers](#what-answers)).
 
@@ -714,8 +718,15 @@ CLI, user unit, docs and licenses, and the bar with its launcher entry and
 icons. Removing it preserves owner data.
 
 - [`packages/daemon`](packages/daemon/src/daemon.rs) owns the ghost home and the
-  persona prompt, configuration, authentication, the conversation, the local model and the passes pi runs on it, hooks, lifecycle,
-  HTTP, and the `ghost` CLI. It is a native Rust binary.
+  persona prompt, configuration, authentication, the conversation, the Rust turn
+  loop and tools, Omarchy local-model lifecycle, hooks, HTTP, and the `ghost`
+  CLI. It is a native Rust binary.
+- [`packages/provider`](packages/provider/src/index.mjs) is Ghost's bundled
+  `@earendil-works/pi-ai` provider bridge (`provider.mjs`, installed under
+  `/usr/share/ghost/provider.mjs` and run by system `nodejs`). It handles only
+  LLM wire streaming, retries, context-overflow classification, model catalog
+  lookup, and interactive OAuth/API-key sign-in against `~/.pi/agent/auth.json`;
+  it owns no conversation state, tools, or agent loop.
 - [`packages/bar`](packages/bar/README.md) is Ghost's bar (`ghost-bar`, app
   id `io.github.ferdousbhai.Ghost`), Ghost's only desktop surface: a native
   Rust/GTK 4 layer-shell client (`gtk4-layer-shell`, falling back to an
@@ -752,91 +763,85 @@ recovery are `ghost help browser`.
 
 ### What answers
 
-Every pass is run by pi ([Local model](#local-model)); what differs is the
-model pi asks. In order
-([`pi_turn.rs`](packages/daemon/src/pi_turn.rs)), decided anew for each pass:
+Every pass is run by Ghost's Rust tool loop over its bundled
+`@earendil-works/pi-ai` provider bridge ([Local model](#local-model)); what
+differs is the model asked. In order
+([`provider_turn.rs`](packages/daemon/src/provider_turn.rs)), decided anew for
+each pass:
 
-1. **The cloud model the owner chose**: `"model": "cloud"` at the top of
-   `~/.config/ghost/config.json`, or a model by pi's own name for it,
-   `"model": "<provider>/<model>"`. pi then answers on the model it is set
-   to, or on the one named, which ghostd gives it untouched as its own
-   `--model`; with the owner's sign-in and settings for it, and with everything else of
-   pi's still off: Ghost's prompt and two tools are all the model is sent.
+1. **The cloud model the owner chose**: `"model": "<provider>/<model>"` at the
+   top of `~/.config/ghost/config.json`. The provider bridge streams through
+   `@earendil-works/pi-ai` using the owner's credentials in
+   `~/.pi/agent/auth.json` (or ambient provider environment variables); Ghost's
+   prompt and two tools are all the model is sent. Bare `"cloud"` is not
+   accepted.
 2. **A text model set up with Omarchy's engine** (`omarchy models use …`,
-   [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)), chosen
-   and reached as Omarchy's own `omarchy agent --local-model` does it. Which
-   one: the model the owner pinned as their default
-   (`~/.config/omarchy/defaults/local-model`), a recipe on this machine or
-   `<host>/<recipe>` on a paired one; else the last one started, else one
-   that is running, else the first set up, as the engine's `status.json`
-   records them. Ghost neither names nor downloads it, and does not wire pi
-   to it: a pass starts it when it is not running (`omarchy-local-ai
-   start`), asks the engine for pi's overlay (`omarchy-local-ai overlay pi
-   <recipe>`: an extension that registers the provider, the provider's id
-   and the model's), gives pi those three, and holds the model as in use
-   while it runs (`omarchy-local-ai hold`). No endpoint and no key pass
-   through ghostd. A paired machine's model is that machine's to start and
-   hold.
+   [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)): the model the
+   owner pinned as their default (`~/.config/omarchy/defaults/local-model`), a
+   recipe on this machine or `<host>/<recipe>` on a paired one; else the last
+   one started, else one that is running, else the first set up, as the
+   engine's `status.json` records them. Ghost neither names nor downloads it: a
+   pass starts it when it is not running (`omarchy-local-ai start`), reads its
+   OpenAI-compatible endpoint and private key from the engine's documented
+   files (`status.json` + `~/.config/omarchy/agent-local/key`, or
+   `network.json` + `~/.config/omarchy/agent-local/remotes/<host>.{json,key}`),
+   routes it through the same `@earendil-works/pi-ai` `openai-completions`
+   stream, and holds the model as in use while the pass runs (`omarchy-local-ai
+   hold`). A paired machine's model is that machine's to start and hold.
 
 With neither nothing answers, and a turn ends in an error that names
 the two ways to get one. A cloud model is never fallen back to: not when no
 model is set up, and not when one fails.
 
-The models and the sign in are pi's, and Ghost keeps neither: `ghost model
-list [search]` is `pi --list-models` (the models of providers pi is signed in
-to), `ghost model providers [--json]` lists pi's valid providers and which are
-signed in (`{ providers: [{ provider, signedIn }] }` under `--json`), `ghost
-model login [provider] [--api-key] [--no-browser]` is `pi auth login <provider>
-[--api-key] [--no-browser]` (with no provider at a terminal, it lists
+Provider discovery, model listing, and sign-in run Ghost's bundled
+`@earendil-works/pi-ai` CLI (`provider.mjs`) against `~/.pi/agent/auth.json`
+and `~/.pi/agent/models-store.json`: `ghost model list [search]` lists the
+models of signed-in providers, `ghost model providers [--json]` lists every
+known provider and which are signed in (`{ providers: [{ provider, signedIn }] }`
+under `--json`), `ghost model login [provider] [--api-key] [--no-browser]` runs
+interactive OAuth or API-key sign-in (with no provider at a terminal, it lists
 providers, lets the owner pick one and a sign-in method unless flags were
 given, signs in, and offers to switch to one of that provider's models), and
-`ghost model logout <provider>` is `pi auth logout <provider>`, removing pi's
-stored credentials for that provider. All four run for the owner on the machine
-the command is typed on. When pi's own model is one it is not signed in to, pi
-answers on another that is; naming the model says which.
+`ghost model logout <provider>` removes stored credentials for that provider.
+All four run for the owner on the machine the command is typed on.
 
-The choice is the owner's, made with `ghost model cloud` (the model pi is set to) or
-`ghost model <provider>/<model>` (that one), and undone with
-`ghost model local` (`PUT /api/ghost/model`, which saves the key and takes
-effect from the next pass); `ghost model` says what answers, and says of a
-cloud model that every turn leaves the machine: each one sends its provider
-the ghost's whole prompt, the conversation, and everything the ghost's
-commands print. The choice is taken at the owner's word, with no confirmation prompt. The
-widget's card offers it too. The ghost acts as its owner and could make the
-same request from its shell; nothing but its instructions stops that.
+The choice is the owner's, made with `ghost model <provider>/<model>` and
+undone with `ghost model local` (`PUT /api/ghost/model`, which saves the key
+and takes effect from the next pass); `ghost model` says what answers, and says
+of a cloud model that every turn leaves the machine: each one sends its
+provider the ghost's whole prompt, the conversation, and everything the ghost's
+commands print. The choice is taken at the owner's word, with no confirmation
+prompt. The widget's card offers it too. The ghost acts as its owner and could
+make the same request from its shell; nothing but its instructions stops that.
 
 What answers is named wherever the ghost is: `model` in `GET /api/ghost`,
 the `model` line of `ghost status`, the bar (which prefixes cloud models with
 a cloud glyph), and the page (which marks cloud models in the prompt
-placeholder). A cloud model's name and
-context are pi's own account of the model it is set to, asked of pi once
-(it starts, says, and ends, with no request made) and again at each pass.
+placeholder). A cloud model's display name and context come from
+`@earendil-works/pi-ai`'s catalog via the persistent provider bridge (cached
+per `<provider>/<model>`).
 
 The conversation is bound by the context of the model that answers: the
-engine's `ctx` or the cloud model's context window, and 32768 where pi names
-none. A conversation is whole across a change of model:
-the next pass is handed it as it is handed any other.
+engine's `ctx` or the cloud model's context window, and 32768 when unknown. A
+conversation is whole across a change of model: the next pass is handed it as
+it is handed any other.
 
 ### Local model
 
 A model on this machine is one Omarchy's engine has set up
 ([What answers](#what-answers)); ghostd runs no model server of its own.
 
-A pass is one run of pi ([`pi_turn.rs`](packages/daemon/src/pi_turn.rs)),
-the agent harness Omarchy installs (`pi-coding-agent`), pointed at the
-model that answers. Ghost keeps no loop of its own. pi is given nothing of its
-own and nothing of the owner's setup for it: no extensions, skills, context
-files, prompt templates, MCP servers, themes or built-in tools,
-no start-up fetch, no compaction, and no session it keeps. One extension of
-Ghost's ([`pi_extension.ts`](packages/daemon/src/pi_extension.ts)) puts the
-ghost's whole system prompt in place of pi's and declares the two tools
-below, so what the model is sent is Ghost's and no more. For a model on the
-machine pi is also given none of the owner's settings for it, sets no length for an answer, puts no time limit on a request (a long
-conversation is read for minutes before the first token) and does not ask
-again after a failed one. A pass's files (the extension, the prompt, and the
-conversation written as a pi session) are in a 0700 directory of its own
-under `$XDG_STATE_HOME/ghost/pi`, removed when the pass ends; what a pass
-that never ended left there goes at the daemon's next start.
+A pass runs in Ghost's own Rust loop
+([`provider_turn.rs`](packages/daemon/src/provider_turn.rs)), talking over
+JSONL stdin/stdout to one lazily-spawned, persistent `node provider.mjs serve`
+child (`packages/provider`) for LLM streaming only. Ghost sends the model its
+whole system prompt and its declared tools and nothing else. For a model on the
+machine Ghost strips `max_tokens`/`max_completion_tokens` (so the local server
+decides output length), sets no short request timeout (a long conversation can
+be read for minutes before the first token), disables retries, and strips
+prior reasoning blocks between rounds so replayed history matches byte for
+byte. On a cloud model, reasoning blocks stay intact within a pass for
+providers that require them.
 
 The model is sent the ghost's whole system prompt as the system message, the same bytes every turn; then the
 conversation so far as the messages it was (`conversation_messages` in
@@ -870,17 +875,19 @@ model on the machine answers, where nothing is paid by the token.
 ghostd adds up what the model was asked since it started, a handoff's
 requests among them: the requests, the tokens read new, read from the
 provider's cache and written to it, the tokens the model wrote, and their
-cost in dollars where pi knows the model's prices. `GET /api/ghost` gives
+cost in dollars where `@earendil-works/pi-ai`'s catalog knows the model's
+prices. `GET /api/ghost` gives
 the sums as `usage`, `ghost status` says them in one line, and each request
 is a line of ghostd's log. Nothing of it is kept across a restart.
 
-That pass is not a turn's. Its tools are pi's `read`, `edit` and `write` and
+That pass is not a turn's. Its tools are `read`, `edit` and `write` (implemented
+in Rust inside [`provider_turn.rs`](packages/daemon/src/provider_turn.rs)) and
 no others: no shell and no `question`. They are declared with no
 description and no described parameter, since their names say what they are
 and every declared word is sent with every request, and they work on the
-files of the notes folder alone (a path outside it is refused, said to the
-model). A file written empty is deleted, there being no shell to remove it
-with. It cannot list the folder either, so its instruction lists the notes
+files of the notes folder alone (a path or symlink outside it is refused, said
+to the model). A file written empty is deleted, there being no shell to remove
+it with. It cannot list the folder either, so its instruction lists the notes
 there are, by their path in the folder, 400 at most with the rest counted.
 Nobody is shown the pass, and its note is what it said after its last call.
 
@@ -908,10 +915,9 @@ nothing is cancelled or done twice, unless the owner stops it: a stop ends
 the handoff and its running command with the turn.
 
 A turn the conversation no longer fits (the context is full, or the server
-refuses the request for length before anything is said) is handled as pi
-handles its own sessions: the conversation is handed off inside the turn,
-which waits saying so, and the turn runs once more from the note. That
-handoff covers everything before the message being answered and is written
+refuses the request for length before anything is said) is handed off inside
+the turn, which waits saying so, and the turn runs once more from the note.
+That handoff covers everything before the message being answered and is written
 from the newest of it that fits. If no note is written, or the request is
 refused again, the turn fails saying so. A conversation is never sent with
 its older part cut away and nothing in its place.
@@ -921,20 +927,18 @@ description, which its name and `command` make unnecessary, and a required
 `description`, `What it does, in a few plain words`: what the bar, the
 widget and the page show the owner while it runs and in the page's working,
 in place of the command, which the `ghost` command line still shows whole; and
-`question`, in the name and shape of pi's own `question` tool, because
-models have met pi's tools and need not be taught Ghost's. Its two
-descriptions are on its options, `Your recommendation first`, and on
+`question`, in the familiar `question(question, options, preview?)` shape.
+Its two descriptions are on its options, `Your recommendation first`, and on
 `preview`, `The exact text or change to approve`.
 Every declared word is sent with every request, so a tool or a parameter
 whose name says what it is has no description.
 The Ghost section tells the model to find facts itself and to ask the owner
 for a decision that is theirs, one question at a time, first the one the
-others depend on. The one addition to pi's words is in the options'
-description: the model's recommendation comes first, which is where the
+others depend on. The model's recommendation comes first, which is where the
 bar's arrows start.
 `question(question, options, preview?)` puts a question to the owner with any number of
-options, each `{ label, description? }` (none is refused, said to the model in
-pi's words). The question is shown once its call is whole. `preview` holds
+options, each `{ label, description? }` (none is refused, said to the model).
+The question is shown once its call is whole. `preview` holds
 what the owner must read to decide, the
 exact words of a mail or the change to a file, which a question's one line
 has no room for. It is shown above the question, in the reply, so the bar, the page and the
@@ -951,15 +955,13 @@ something" row for an answer of the owner's own. While the question is open
 both show it without the numbered answers under it; the bar gives one by the
 arrow keys and Enter as by a click.
 
-pi's own tool waits inside the call for its terminal; Ghost's question may
-wait hours on a phone, so the turn ends instead. The shape the model sees is
-pi's all the same: the owner's next message is that call's result, `User
+A question may wait hours on a phone, so the turn ends when `question` is
+called. The owner's next message is replayed as that call's result, `User
 selected: 2. South pier` for an option (by its label, as a button gives it,
 or by its number) and `User wrote: …` for anything else, and the pass that
-follows goes on from that result with no message of its own beside it. pi
-starts a pass only on a prompt, so that pass is started on one the extension
-keeps from the model. A stop hook's words answer nothing. The log keeps the
-owner's message as theirs, which is what every client shows.
+follows goes on directly from that result with no synthetic prompt beside it.
+A stop hook's words answer nothing. The log keeps the owner's message as
+theirs, which is what every client shows.
 A handoff has no tool: a tool is declared on every request, and a handoff is
 rare. The ghost asks for one from its shell, with `ghost handoff`
 (`POST /api/conversation/handoff`), and so can the owner from a terminal. The
@@ -969,8 +971,8 @@ with no turn running, at once. It is the same pass that ghostd starts on its
 own when a turn ends past three quarters of the context (above).
 
 A model cannot see how full its context is, and is told of `ghost handoff`
-nowhere else, so past three quarters the extension tells it both, as the
-last thing in each request and nowhere in what it has already read:
+nowhere else, so past three quarters `provider_turn.rs` appends a hint to the
+last user message for that request alone (without mutating history):
 ``Your context is 78% full. Consider a handoff: `ghost handoff`.`` It is a
 suggestion: when to hand off is the model's to judge.
 
@@ -985,28 +987,29 @@ machine are Omarchy's to say (`omarchy default agent`, `omarchy agent`), and
 the section already sends the model to Omarchy's commands and skill. Ghost
 keeps no list of agents.
 
-A request that fails is pi's to handle, as it handles its own sessions. On
-a cloud model pi runs with the owner's own settings: a failure that may
-pass (overloaded, a rate limit, a server's error, a dropped connection) is
-asked again by pi itself, three times at most, after 2 seconds and then
-longer; each try is said as a notice, `Retrying, 2 of 3: 529 overloaded`,
-which the widget's tooltip, the bar's status line and the page show. A
-failure that cannot pass by waiting (no credit, a usage limit, a bad
-request, no sign in) is not asked again: the turn ends with the provider's
-own words, and after them the way out: `ghost model <provider>/<model>`
+Transient request failures on a cloud model (overloaded, a rate limit, a
+server error, a dropped connection) are retried via `@earendil-works/pi-ai`'s
+`retryAssistantCall`, three times at most, starting at 2 seconds with
+exponential backoff; each retry emits a notice, `Retrying, 2 of 3: 529
+overloaded`, which the widget's tooltip, the bar's status line and the page
+show. A failure that cannot pass by waiting (no credit, a usage limit, a bad
+request, no sign in) is not retried: the turn ends with the provider's own
+words, and after them the way out: `ghost model <provider>/<model>`
 (`ghost model list` shows signed-in models) for another model, and `ghost model
-login <provider>` to sign in. On a model on this machine ghostd turns pi's retries off, since
-a request its own server failed is not worth asking again.
+login <provider>` to sign in. On a model on this machine retries are disabled,
+since a request its own server failed is not worth asking again.
 
-pi runs the model's commands until it answers without one. There is no
-cap on rounds, no final round without the tool, and no trimming of the
-conversation: a turn that runs on is the owner's to stop, which ends pi, the
-running command and everything it started. A command cannot be typed into.
-The shell underneath is pi's own, so one result is bounded as pi bounds it: the last
-2000 lines or 50 KB of what was printed, whichever is less, with the whole
-of a longer output in a file under `/tmp` that the result names, and a
-status other than 0 said after it. It reaches the model inside a bare
-`<output>` block. A call to any other tool, or `bash` with no `command`, is answered with what was wrong, and nothing runs.
+Ghost's Rust loop runs the model's commands until it answers without one. There
+is no cap on rounds, no final round without the tool, and no trimming of the
+conversation: a turn that runs on is the owner's to stop, which aborts the
+in-flight model request and signals the running command's process group
+(SIGTERM then SIGKILL). A command cannot be typed into.
+One `bash` result is bounded to the last 2000 lines or 50 KB of what was
+printed, whichever is less, with the whole of a longer output in a private
+mode-0600 file under `/tmp` that the result names, and a status other than 0
+said after it. It reaches the model inside a bare `<output>` block. A call to
+any other tool, or `bash` with no `command`, is answered with what was wrong,
+and nothing runs.
 
 ## Lifecycle invariants
 

@@ -108,15 +108,13 @@ pub(crate) struct Fake {
     calls: Arc<Seen<FakeCall>>,
     /// One for each held call that ended because its caller stopped it.
     stops: Arc<Seen<()>>,
-    /// The owner chose a cloud model.
-    cloud: std::sync::atomic::AtomicBool,
-    /// The cloud model they named.
+    /// The cloud model the owner named (`<provider>/<model>`), or None for local.
     named: Mutex<Option<String>>,
 }
 
 impl Fake {
     pub(crate) fn new(turns: Vec<FakeTurn>) -> Arc<Self> {
-        Arc::new(Self { script: Mutex::new(turns), calls: Seen::new(), stops: Seen::new(), cloud: Default::default(), named: Mutex::new(None) })
+        Arc::new(Self { script: Mutex::new(turns), calls: Seen::new(), stops: Seen::new(), named: Mutex::new(None) })
     }
 
     /// Add a turn to the end of the script.
@@ -193,18 +191,13 @@ impl Answerer for Fake {
     }
 
     fn answering(&self) -> Option<crate::turn::Answering> {
-        let cloud = self.cloud.load(std::sync::atomic::Ordering::SeqCst);
-        Some(crate::turn::Answering {
-            cloud,
-            name: cloud.then(|| "Cloud Nine".to_string()),
-            context: None,
-            chosen: self.named.lock().unwrap().clone(),
-        })
+        let chosen = self.named.lock().unwrap().clone();
+        let cloud = chosen.is_some();
+        Some(crate::turn::Answering { cloud, name: cloud.then(|| "Cloud Nine".to_string()), context: None, chosen })
     }
 
-    fn choose_cloud(&self, cloud: bool, named: Option<String>) {
-        self.cloud.store(cloud, std::sync::atomic::Ordering::SeqCst);
-        *self.named.lock().unwrap() = named.filter(|_| cloud);
+    fn choose_cloud(&self, named: Option<String>) {
+        *self.named.lock().unwrap() = named;
     }
 }
 

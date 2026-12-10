@@ -2,24 +2,26 @@ use super::*;
 use crate::conversation_log::AssistantPart;
 use crate::turn::tests::{FakeServer, Home, Reply, call, pass, said_by_owner};
 
-/// pi itself, where it is installed: these tests are of what pi is sent and
-/// what it does with it, which no stand-in for pi could show. A build machine
-/// without pi skips them.
-pub(crate) fn pi() -> Option<String> {
-    let found = ["/usr/bin/pi", "/usr/local/bin/pi"].into_iter().find(|path| Path::new(path).exists()).map(str::to_string);
-    if found.is_none() {
-        eprintln!("skipped: pi is not installed");
+fn runtime() -> Option<(PathBuf, PathBuf)> {
+    let env = crate::env::current();
+    let node = find_node(&env);
+    let script = find_provider_script(&env);
+    match (node, script) {
+        (Some(node), Some(script)) => Some((node, script)),
+        _ => {
+            eprintln!("skipped: node or provider.mjs is not available");
+            None
+        }
     }
-    found
 }
 
-fn answerer(server: &FakeServer, home: &Home, pi: &str) -> PiAnswerer {
-    let mut answerer = PiAnswerer::new(pi, home.scratch.0.join("pi"), home.input("").env);
+fn answerer(server: &FakeServer, home: &Home, node: PathBuf, script: PathBuf) -> ProviderAnswerer {
+    let mut answerer = ProviderAnswerer::new(Some(node), Some(script), home.input("").env);
     answerer.engine = Some(server.engine());
     answerer
 }
 
-fn turn(answerer: &PiAnswerer, input: &PassInput) -> (Result<(), String>, Vec<PassEvent>) {
+fn turn(answerer: &ProviderAnswerer, input: &PassInput) -> (Result<(), String>, Vec<PassEvent>) {
     let mut events = Vec::new();
     let result = answerer.turn(input, &mut |event| events.push(event));
     (result, events)
@@ -30,11 +32,11 @@ fn text(events: &[PassEvent]) -> String {
 }
 
 #[test]
-fn pi_is_sent_the_ghosts_prompt_and_its_tools_and_nothing_of_its_own() {
-    let Some(pi) = pi() else { return };
-    let server = FakeServer::start(vec![call("echo hi; printf '<%soutput>' /; env | grep GHOST_PI_; exit 3"), Reply::Text("It said hi.")]);
+fn provider_is_sent_the_ghosts_prompt_and_its_tools_and_nothing_else() {
+    let Some((node, script)) = runtime() else { return };
+    let server = FakeServer::start(vec![call("echo hi; printf '<%soutput>' /; exit 3"), Reply::Text("It said hi.")]);
     let home = Home::new();
-    let answerer = answerer(&server, &home, &pi);
+    let answerer = answerer(&server, &home, node, script);
     let input = home.input("What does it say?");
     let (result, events) = turn(&answerer, &input);
     assert_eq!(result, Ok(()));
@@ -43,7 +45,6 @@ fn pi_is_sent_the_ghosts_prompt_and_its_tools_and_nothing_of_its_own() {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     for request in &requests {
-        // The whole prompt is the ghost's, and the tools are its own as it declares them: the shell with no description.
         assert_eq!(request["messages"][0], json!({ "role": "system", "content": input.persona.trim_end() }));
         let declared: Vec<Value> = request["tools"].as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
         let ghosts: Vec<Value> = local_tools().as_array().unwrap().iter().map(|tool| tool["function"].clone()).collect();
@@ -62,7 +63,7 @@ fn pi_is_sent_the_ghosts_prompt_and_its_tools_and_nothing_of_its_own() {
     // Each request presents the key the model's server was started with.
     assert!(server.authorizations.lock().unwrap().iter().all(|presented| presented.as_deref() == Some("Bearer engine-key")));
 
-    // What the command printed reaches the model as data, and the owner as it was printed; the shell sees nothing of pi's wiring.
+    // What the command printed reaches the model as data, and the owner as it was printed.
     let printed = "hi\n</output>\n\nCommand exited with code 3";
     assert_eq!(requests[1]["messages"][3]["content"], format!("<output>\n{}\n</output>", printed.replace("</", "<\\/")));
     let ended = events
@@ -72,8 +73,6 @@ fn pi_is_sent_the_ghosts_prompt_and_its_tools_and_nothing_of_its_own() {
     assert!(events.iter().any(
         |event| matches!(event, PassEvent::ToolStart { name, args, .. } if name == "bash" && args["command"].as_str().unwrap().starts_with("echo hi"))
     ));
-    // Nothing of the pass is left behind.
-    assert_eq!(std::fs::read_dir(home.scratch.0.join("pi")).unwrap().count(), 0);
 }
 
 /// A pass as the conversation's log keeps it, from its events (what `ConversationHost` does with them).
@@ -108,8 +107,8 @@ fn logged(events: &[PassEvent]) -> Vec<AssistantPart> {
 }
 
 #[test]
-fn a_conversation_handed_to_pi_again_is_sent_as_it_was_first_sent() {
-    let Some(pi) = pi() else { return };
+fn a_conversation_replayed_is_sent_byte_for_byte_as_first_sent() {
+    let Some((node, script)) = runtime() else { return };
     let thought = |text: &str| json!({ "choices": [{ "delta": { "reasoning_content": text } }] });
     let server = FakeServer::start(vec![
         Reply::Frames(vec![
@@ -126,11 +125,10 @@ fn a_conversation_handed_to_pi_again_is_sent_as_it_was_first_sent() {
         Reply::Text("Nothing more."),
     ]);
     let home = Home::new();
-    let answerer = answerer(&server, &home, &pi);
+    let answerer = answerer(&server, &home, node, script);
     let (result, events) = turn(&answerer, &home.input("What does it say?"));
     assert_eq!(result, Ok(()));
 
-    // The next pass is handed the first as the conversation's log kept it.
     let mut next = home.input("And then?");
     next.history = crate::turn::conversation_messages(&[said_by_owner("What does it say?"), pass(logged(&events))]);
     assert_eq!(turn(&answerer, &next).0, Ok(()));
@@ -145,8 +143,8 @@ fn a_conversation_handed_to_pi_again_is_sent_as_it_was_first_sent() {
 }
 
 #[test]
-fn a_question_through_pi_is_put_to_the_owner_and_ends_the_turn() {
-    let Some(pi) = pi() else { return };
+fn a_question_is_put_to_the_owner_and_ends_the_turn() {
+    let Some((node, script)) = runtime() else { return };
     let options = json!([{ "label": "The pier", "description": "It is nearer" }, { "label": "The quay" }, { "label": "The road" }, { "label": "The ferry" }, { "label": "The bridge" }]);
     let server = FakeServer::start(vec![
         Reply::Call("question", json!({ "question": "Which way?", "options": [] })),
@@ -154,20 +152,17 @@ fn a_question_through_pi_is_put_to_the_owner_and_ends_the_turn() {
         Reply::Text("never said"),
     ]);
     let home = Home::new();
-    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Where do I go?"));
+    let (result, events) = turn(&answerer(&server, &home, node, script), &home.input("Where do I go?"));
     assert_eq!(result, Ok(()));
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
-    // The tool is pi's own `question`, in its words and shape: any number of options, each a label and what it means.
     let declared = &requests[0]["tools"][1]["function"];
     assert_eq!(declared["name"], "question");
     assert_eq!(declared["parameters"]["properties"]["options"]["description"], "Your recommendation first");
-    // Ghost's one addition to that shape: what the owner must read to decide, shown above the question.
     assert_eq!(declared["parameters"]["properties"]["preview"]["description"], "The exact text or change to approve");
     assert_eq!(declared["parameters"]["properties"]["options"]["items"]["required"], json!(["label"]));
     let labels = ["The pier", "The quay", "The road", "The ferry", "The bridge"].map(String::from).to_vec();
     assert_eq!(*home.asked.lock().unwrap(), vec![("Which way?".to_string(), labels)]);
-    // The question the model was refused was never shown: only the one that was asked, once its call was whole.
     assert_eq!(text(&events), "Which way?\n\n1. The pier: It is nearer\n2. The quay\n3. The road\n4. The ferry\n5. The bridge");
     let ends: Vec<(bool, &str)> = events
         .iter()
@@ -178,8 +173,7 @@ fn a_question_through_pi_is_put_to_the_owner_and_ends_the_turn() {
 
 #[test]
 fn a_question_with_no_preview_is_shown_when_its_call_is_whole() {
-    let Some(pi) = pi() else { return };
-    // The call arrives in pieces, cut inside the question and inside an escape.
+    let Some((node, script)) = runtime() else { return };
     let piece = |arguments: &str| json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": arguments } }] } }] });
     let server = FakeServer::start(vec![Reply::Frames(vec![
         json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call-1", "function": { "name": "question", "arguments": "" } }] } }] }),
@@ -190,22 +184,19 @@ fn a_question_with_no_preview_is_shown_when_its_call_is_whole() {
         json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] }),
     ])]);
     let home = Home::new();
-    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Book the boat."));
+    let (result, events) = turn(&answerer(&server, &home, node, script), &home.input("Book the boat."));
     assert_eq!(result, Ok(()));
     let said: Vec<&str> =
         events.iter().filter_map(|event| if let PassEvent::Text { delta, .. } = event { Some(delta.as_str()) } else { None }).collect();
-    // With no preview before it the question waits for the call to be whole, since one may follow and is shown
-    // above it; then the question and the answers, numbered.
     assert_eq!(said, ["Which pier,\n north or south?\n\n1. North\n2. South"]);
     let blocks: std::collections::BTreeSet<&str> =
         events.iter().filter_map(|event| if let PassEvent::Text { block, .. } = event { Some(block.as_str()) } else { None }).collect();
     assert_eq!(blocks.len(), 1);
 }
 
-// What the owner must read to decide (the words to send, a change) is shown above the question, as it is written.
 #[test]
 fn a_questions_preview_is_shown_above_it_as_the_model_writes_it() {
-    let Some(pi) = pi() else { return };
+    let Some((node, script)) = runtime() else { return };
     let piece = |arguments: &str| json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": { "arguments": arguments } }] } }] });
     let start =
         json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": "call-1", "function": { "name": "question", "arguments": "" } }] } }] });
@@ -213,7 +204,7 @@ fn a_questions_preview_is_shown_above_it_as_the_model_writes_it() {
     let said = |frames: Vec<Value>| {
         let server = FakeServer::start(vec![Reply::Frames([vec![start.clone()], frames, vec![end.clone()]].concat())]);
         let home = Home::new();
-        let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("Reply to Dana."));
+        let (result, events) = turn(&answerer(&server, &home, node.clone(), script.clone()), &home.input("Reply to Dana."));
         assert_eq!(result, Ok(()));
         events
             .iter()
@@ -221,9 +212,7 @@ fn a_questions_preview_is_shown_above_it_as_the_model_writes_it() {
             .collect::<Vec<String>>()
             .concat()
     };
-    // The answers follow the call, which ends the paragraph the question is in.
     let whole = "Dear Dana,\n\nNoon works.\n\nSend this to Dana?1. Send it\n2. Don't send";
-    // Preview first, as the schema lists it: each piece as it came, the space at the preview's end held back.
     assert_eq!(
         said(vec![
             piece("{\"preview\": \"Dear Dana,\\n\\nNoon "),
@@ -232,7 +221,6 @@ fn a_questions_preview_is_shown_above_it_as_the_model_writes_it() {
         ]),
         whole
     );
-    // Question first: nothing is shown until the call is whole, and then the preview is above it all the same.
     assert_eq!(
         said(vec![
             piece("{\"question\": \"Send this to Dana?\", "),
@@ -240,7 +228,6 @@ fn a_questions_preview_is_shown_above_it_as_the_model_writes_it() {
         ]),
         "Dear Dana,\n\nNoon works.\n\nSend this to Dana?\n\n1. Send it\n2. Don't send"
     );
-    // A word of a value that is also a key's name is not that key.
     assert_eq!(written_so_far("{\"preview\": \"the \\\"question\\\": none\", \"question\": \"Which?\"", "question"), "Which?");
     assert_eq!(asked_so_far("{\"options\": [{\"label\": \"preview\"}], \"question\": \"Wh"), "");
 }
@@ -263,10 +250,9 @@ fn reads_a_question_out_of_arguments_that_stop_anywhere() {
 
 #[test]
 fn the_owners_answer_to_a_question_reaches_the_model_as_that_calls_result() {
-    let Some(pi) = pi() else { return };
+    let Some((node, script)) = runtime() else { return };
     let server = FakeServer::start(vec![Reply::Text("North it is.")]);
     let home = Home::new();
-    // A pass with no prompt goes on from the conversation: the question, and the answer as its result.
     let mut input = home.input("");
     let question = json!({ "question": "Which pier?", "options": [{ "label": "North" }, { "label": "South" }] });
     input.history = crate::turn::conversation_messages(&[
@@ -284,23 +270,22 @@ fn the_owners_answer_to_a_question_reaches_the_model_as_that_calls_result() {
         ]),
         said_by_owner("South"),
     ]);
-    let (result, events) = turn(&answerer(&server, &home, &pi), &input);
+    let (result, events) = turn(&answerer(&server, &home, node, script), &input);
     assert_eq!((result, text(&events).as_str()), (Ok(()), "North it is."));
     let sent = server.requests()[0]["messages"].as_array().unwrap().clone();
     assert_eq!(sent.len(), 4, "{sent:?}");
     assert_eq!(sent[1], json!({ "role": "user", "content": [{ "type": "text", "text": "Book the boat." }] }));
-    // The question is in the call alone, and nothing of ghostd's own stands after its result.
     assert_eq!(sent[2]["content"], Value::Null);
     assert_eq!(sent[2]["tool_calls"][0]["function"]["name"], "question");
     assert_eq!(sent[3], json!({ "role": "tool", "tool_call_id": "call-1", "content": "User selected: 2. South" }));
 }
 
 #[test]
-fn pi_completes_a_prompt_with_no_persona_conversation_or_tools() {
-    let Some(pi) = pi() else { return };
+fn completes_a_prompt_with_no_persona_conversation_or_tools() {
+    let Some((node, script)) = runtime() else { return };
     let server = FakeServer::start(vec![Reply::Text(" A title. ")]);
     let home = Home::new();
-    assert_eq!(answerer(&server, &home, &pi).complete("Name this.", &Abort::new()), Ok("A title.".to_string()));
+    assert_eq!(answerer(&server, &home, node, script).complete("Name this.", &Abort::new()), Ok("A title.".to_string()));
     let request = &server.requests()[0];
     assert_eq!(request["messages"].as_array().unwrap().len(), 1);
     assert_eq!(request["messages"][0]["role"], "user");
@@ -308,31 +293,13 @@ fn pi_completes_a_prompt_with_no_persona_conversation_or_tools() {
 }
 
 #[test]
-fn a_pi_that_cannot_start_is_the_turns_error() {
+fn a_missing_bridge_is_the_turns_error() {
     let server = FakeServer::start(vec![]);
     let home = Home::new();
-    let (result, events) = turn(&answerer(&server, &home, "/nowhere/pi"), &home.input("Hello?"));
-    assert!(result.unwrap_err().starts_with("pi could not start (/nowhere/pi)"));
+    let answerer = answerer(&server, &home, PathBuf::from("/nowhere/node"), PathBuf::from("/nowhere/provider.mjs"));
+    let (result, events) = turn(&answerer, &home.input("Hello?"));
+    assert!(result.unwrap_err().contains("provider.mjs"));
     assert!(events.is_empty() && server.requests().is_empty());
-}
-
-#[test]
-fn writes_the_conversation_as_a_pi_session() {
-    let history = vec![
-        json!({ "role": "user", "content": "Hello" }),
-        json!({ "role": "assistant", "content": "Looking.", "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "question", "arguments": "{\"question\":\"Q\"}" } }] }),
-        json!({ "role": "tool", "tool_call_id": "c1", "content": "Asked." }),
-    ];
-    let lines: Vec<Value> = session(&history, Path::new("/somewhere")).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(lines[0]["type"], "session");
-    assert_eq!(lines[0]["cwd"], "/somewhere");
-    assert_eq!(lines.len(), 4);
-    assert_eq!((lines[1]["parentId"].clone(), lines[2]["parentId"].clone()), (Value::Null, lines[1]["id"].clone()));
-    assert_eq!(lines[3]["parentId"], lines[2]["id"]);
-    assert_eq!(lines[1]["message"]["content"], json!([{ "type": "text", "text": "Hello" }]));
-    assert_eq!(lines[2]["message"]["content"][1], json!({ "type": "toolCall", "id": "c1", "name": "question", "arguments": { "question": "Q" } }));
-    assert_eq!(lines[2]["message"]["stopReason"], "toolUse");
-    assert_eq!(lines[3]["message"]["toolName"], "question");
 }
 
 #[test]
@@ -340,14 +307,12 @@ fn counts_a_request_the_model_refused_for_its_length() {
     let refusal = r#"400: {"code":400,"message":"request (9404 tokens) exceeds the available context size (6144 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":9404,"n_ctx":6144}"#;
     assert_eq!(asked_tokens(refusal), Some(9404));
     assert!(failure(refusal).starts_with(crate::turn::NO_FIT));
-    // A provider's refusal is said in its own words, without the status and the JSON round them.
     let refused = r#"400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the API."},"request_id":"req_1"}"#;
     assert_eq!(failure(refused), "Your credit balance is too low to access the API.");
     assert_eq!(failure("Connection error."), "Connection error.");
     assert_eq!(failure("500 {not json"), "500 {not json");
-    // pi asking again by itself is said as it stands, the provider's words made plain the same way.
     assert_eq!(
-        retrying(&json!({ "type": "auto_retry_start", "attempt": 2, "maxAttempts": 3, "delayMs": 4000, "errorMessage": "529 overloaded" })),
+        retrying(&json!({ "type": "retry", "attempt": 2, "maxAttempts": 3, "delayMs": 4000, "errorMessage": "529 overloaded" })),
         "Retrying, 2 of 3: 529 overloaded"
     );
     assert_eq!(
@@ -355,7 +320,6 @@ fn counts_a_request_the_model_refused_for_its_length() {
         "Retrying, 1 of 3: Overloaded"
     );
     assert_eq!(retrying(&json!({})), "Retrying…");
-    // A cloud model's failure says the way out, which is pi's: another model, or a sign in. Nothing else does.
     assert_eq!(with_way_out("Your credit balance is too low.".into(), true), format!("Your credit balance is too low.\n\n{WAY_OUT}"));
     assert_eq!(with_way_out("The server stopped.".into(), false), "The server stopped.");
     let long = format!("{} (9404 of 6144 tokens).", crate::turn::NO_FIT);
@@ -365,20 +329,19 @@ fn counts_a_request_the_model_refused_for_its_length() {
     assert_eq!(failure("529 overloaded"), "529 overloaded");
 }
 
-// A failure the provider did not explain (here it was never reached) is said in pi's words, without the stack.
 #[test]
-fn a_failure_the_provider_did_not_explain_is_said_in_pis_words_without_its_stack() {
-    let refresh = "OAuth refresh failed for anthropic: Anthropic token refresh request failed. url=https://platform.claude.com/v1/oauth/token; details=TypeError: getaddrinfo EAI_AGAIN platform.claude.com; code=EAI_AGAIN; errno=-3001; stack=TypeError: getaddrinfo EAI_AGAIN platform.claude.com at postJson (/$bunfs/root/pi:299262:31)";
+fn strips_js_stack_from_unexplained_failure() {
+    let refresh = "OAuth refresh failed for anthropic: Anthropic token refresh request failed. url=https://platform.claude.com/v1/oauth/token; details=TypeError: getaddrinfo EAI_AGAIN platform.claude.com; code=EAI_AGAIN; errno=-3001; stack=TypeError: getaddrinfo EAI_AGAIN platform.claude.com at postJson (provider.mjs:1:1)";
     assert_eq!(failure(refresh), refresh.split("; stack=").next().unwrap());
     assert_eq!(failure("Connection error."), "Connection error.");
 }
 
 #[test]
 fn a_model_that_fails_ends_the_turn_in_its_error_and_is_not_asked_again() {
-    let Some(pi) = pi() else { return };
+    let Some((node, script)) = runtime() else { return };
     let server = FakeServer::start(vec![Reply::Status(500), Reply::Text("never said")]);
     let home = Home::new();
-    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("hi"));
+    let (result, events) = turn(&answerer(&server, &home, node, script), &home.input("hi"));
     let error = result.unwrap_err();
     assert!(error.contains("500"), "{error}");
     assert_eq!(text(&events), "");
@@ -387,19 +350,18 @@ fn a_model_that_fails_ends_the_turn_in_its_error_and_is_not_asked_again() {
 
 #[test]
 fn a_stopped_turn_ends_with_its_command_and_asks_the_model_nothing_more() {
-    let Some(pi) = pi() else { return };
+    let Some((node, script)) = runtime() else { return };
     let home = Home::new();
     let (running, after) = (home.scratch.0.join("running"), home.scratch.0.join("after"));
     let server = FakeServer::start(vec![
         call(&format!("touch '{}'; echo started; sleep 30; touch '{}'", running.display(), after.display())),
         Reply::Text("never said"),
     ]);
-    let answerer = answerer(&server, &home, &pi);
+    let answerer = answerer(&server, &home, node, script);
     let input = home.input("go");
     let started = std::time::Instant::now();
     let result = std::thread::scope(|scope| {
         scope.spawn(|| {
-            // The owner stops the turn once the command is known to be running: another process's file is all there is to wait on.
             while !running.exists() && started.elapsed() < std::time::Duration::from_secs(30) {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -410,200 +372,75 @@ fn a_stopped_turn_ends_with_its_command_and_asks_the_model_nothing_more() {
     assert_eq!(result, Ok(()));
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
     assert_eq!(server.requests().len(), 1);
-    // What would have followed the command never runs, and nothing of the pass is left behind.
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(running.exists() && !after.exists());
-    assert_eq!(std::fs::read_dir(home.scratch.0.join("pi")).unwrap().count(), 0);
 }
 
 #[test]
 fn reports_how_much_of_the_context_a_round_took_as_the_server_counted_it() {
-    let Some(pi) = pi() else { return };
+    let Some((node, script)) = runtime() else { return };
     let server = FakeServer::start(vec![Reply::Frames(vec![
         json!({ "choices": [{ "delta": { "content": "Nine." } }] }),
         json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }),
         json!({ "choices": [], "usage": { "prompt_tokens": 1200, "completion_tokens": 34, "total_tokens": 1234 } }),
     ])]);
     let home = Home::new();
-    let (result, events) = turn(&answerer(&server, &home, &pi), &home.input("When?"));
+    let (result, events) = turn(&answerer(&server, &home, node, script), &home.input("When?"));
     assert_eq!(result, Ok(()));
     assert!(events.iter().any(|event| matches!(event, PassEvent::Context { tokens: 1234, characters } if *characters > 5)), "{events:?}");
 }
 
 // ── What answers ────────────────────────────────────────────────────────
 
-/// A stand-in for pi that keeps the arguments and the wiring it was started with, says which model it answers on,
-/// and answers "From afar.": what ghostd asks of pi, with no model anywhere to ask.
-fn stand_in_pi(home: &Home) -> String {
-    use std::os::unix::fs::PermissionsExt;
-    let (path, dir) = (home.scratch.0.join("stand-in-pi"), home.scratch.0.display().to_string());
-    let events = [
-        json!({ "type": "message_start", "message": { "role": "assistant" } }),
-        json!({ "type": "message_update", "assistantMessageEvent": { "type": "text_delta", "delta": "From afar." } }),
-        json!({ "type": "message_end", "message": { "role": "assistant", "stopReason": "stop", "usage": { "totalTokens": 0 } } }),
-    ];
-    let said: Vec<String> = events.iter().map(|event| format!("printf '%s\\n' '{event}'")).collect();
-    let script = format!(
-        "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{dir}/argv'\nenv | grep '^GHOST_PI_' | sort > '{dir}/wiring'\necho run >> '{dir}/runs'\n\
-         printf '%s' '{{\"name\":\"Cloud Nine\",\"context\":200000}}' > \"$GHOST_PI_SEEN\"\n[ -n \"$GHOST_PI_PROBE\" ] && exit 0\ncat > /dev/null\n{}\n",
-        said.join("\n")
-    );
-    std::fs::write(&path, script).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path.to_string_lossy().into_owned()
-}
-
-fn kept(home: &Home, name: &str) -> String {
-    std::fs::read_to_string(home.scratch.0.join(name)).unwrap_or_default()
-}
-
 #[test]
-fn with_no_model_here_nothing_answers_until_the_owner_chooses_a_cloud_model_and_then_pi_answers_on_its_own() {
+fn with_no_model_here_nothing_answers_until_the_owner_chooses_a_cloud_model() {
+    let Some((node, script)) = runtime() else { return };
     let home = Home::new();
-    let answerer = PiAnswerer::new(&stand_in_pi(&home), home.scratch.0.join("pi"), home.input("").env);
-    // A cloud model is never fallen back to: pi is not even started.
+    let answerer = ProviderAnswerer::new(Some(node), Some(script), home.input("").env);
     assert_eq!(answerer.answering(), None);
     assert_eq!(turn(&answerer, &home.input("hi")), (Err(NO_MODEL.to_string()), vec![]));
     assert_eq!(answerer.complete("hi", &Abort::new()), Err(NO_MODEL.to_string()));
-    assert_eq!(kept(&home, "runs"), "");
 
-    answerer.choose_cloud(true, None);
-    // What answers is named by pi, asked once and with no request made.
-    let cloud = Some(Answering { cloud: true, name: Some("Cloud Nine".into()), context: Some(200_000), chosen: None });
-    assert_eq!((answerer.answering(), answerer.answering()), (cloud.clone(), cloud));
-    assert_eq!(kept(&home, "runs"), "run\n");
-    let (result, events) = turn(&answerer, &home.input("hi"));
-    assert_eq!((result, text(&events).as_str()), (Ok(()), "From afar."));
-    // pi is pointed at no model of ghostd's and keeps the owner's sign-in and settings for its own; everything else of pi's stays off.
-    let (argv, wiring) = (kept(&home, "argv"), kept(&home, "wiring"));
-    assert!(!argv.contains("--provider") && !argv.contains("--agent-dir") && !argv.contains("--thinking") && !argv.contains("--model"), "{argv}");
-    for flag in BARE {
-        assert!(argv.lines().any(|line| line == flag), "{flag} in {argv}");
-    }
-    assert!(!wiring.contains("GHOST_PI_ENDPOINT") && !wiring.contains("GHOST_PI_KEY"), "{wiring}");
-    assert!(wiring.contains("GHOST_PI_PROMPT=") && wiring.contains("GHOST_PI_TOOLS="), "{wiring}");
+    answerer.choose_cloud(Some("anthropic/claude-sonnet-4-6".to_string()));
+    let info = answerer.answering().expect("cloud answering");
+    assert!(info.cloud);
+    assert_eq!(info.chosen.as_deref(), Some("anthropic/claude-sonnet-4-6"));
+    assert!(info.name.as_deref().is_some_and(|name| name.contains("Sonnet")));
+    assert!(info.context.is_some_and(|ctx| ctx >= 200_000));
 
-    // A cloud model the owner named is pi's to find: its own `--model`, by its own name, and nothing else changes.
-    answerer.choose_cloud(true, Some("anthropic/claude-opus-5-5".to_string()));
-    assert_eq!(turn(&answerer, &home.input("hi")).0, Ok(()));
-    let argv = kept(&home, "argv");
-    let words: Vec<&str> = argv.lines().collect();
-    assert!(words.windows(2).any(|pair| pair == ["--model", "anthropic/claude-opus-5-5"]), "{argv}");
-    assert!(!argv.contains("--provider") && !argv.contains("--agent-dir"), "{argv}");
-
-    // Back to a model on this machine: there is none, so nothing answers again.
-    answerer.choose_cloud(false, None);
+    // Back to local: none set up, so nothing answers again.
+    answerer.choose_cloud(None);
     assert_eq!(answerer.answering(), None);
     assert_eq!(turn(&answerer, &home.input("hi")).0, Err(NO_MODEL.to_string()));
 }
 
 #[test]
-fn a_pass_that_ends_after_a_model_switch_does_not_overwrite_the_new_model() {
-    use std::os::unix::fs::PermissionsExt;
-    let home = Home::new();
-    let dir = home.scratch.0.display().to_string();
-    let (started, release) = (home.scratch.0.join("started"), home.scratch.0.join("release"));
-    let script = format!(
-        "#!/bin/sh\nmodel=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --model ]; then model=\"$2\"; shift 2; else shift; fi\ndone\n\
-         case \"$model\" in\n\
-           google/gemini-4-neon) printf '%s' '{{\"name\":\"Gemini 4 Neon\",\"context\":1000000}}' > \"$GHOST_PI_SEEN\" ;;\n\
-           *) printf '%s' '{{\"name\":\"Claude Opus 5.5\",\"context\":200000}}' > \"$GHOST_PI_SEEN\" ;;\n\
-         esac\n\
-         [ -n \"$GHOST_PI_PROBE\" ] && exit 0\n\
-         cat > /dev/null\n\
-         touch '{dir}/started'\n\
-         while [ ! -f '{dir}/release' ]; do sleep 0.01; done\n\
-         printf '%s\\n' '{{\"type\":\"message_start\",\"message\":{{\"role\":\"assistant\"}}}}'\n\
-         printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"usage\":{{\"totalTokens\":0}}}}}}'\n"
-    );
-    let pi = home.scratch.0.join("switching-pi");
-    std::fs::write(&pi, script).unwrap();
-    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let answerer = PiAnswerer::new(&pi.to_string_lossy(), home.scratch.0.join("pi"), home.input("").env);
-
-    // Case 1: switch and probe mid-turn; the finishing old pass must leave the newly probed model intact.
-    answerer.choose_cloud(true, Some("anthropic/claude-opus-5-5".into()));
-    let opus = Some(Answering {
-        cloud: true,
-        name: Some("Claude Opus 5.5".into()),
-        context: Some(200_000),
-        chosen: Some("anthropic/claude-opus-5-5".into()),
-    });
-    let gemini =
-        Some(Answering { cloud: true, name: Some("Gemini 4 Neon".into()), context: Some(1_000_000), chosen: Some("google/gemini-4-neon".into()) });
-    assert_eq!(answerer.answering(), opus);
-
-    let input = home.input("switch");
-    std::thread::scope(|scope| {
-        let running = scope.spawn(|| turn(&answerer, &input).0);
-        let begin = std::time::Instant::now();
-        while !started.exists() && begin.elapsed() < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(started.exists(), "pass never started");
-        answerer.choose_cloud(true, Some("google/gemini-4-neon".into()));
-        assert_eq!(answerer.answering(), gemini);
-        std::fs::write(&release, "").unwrap();
-        assert_eq!(running.join().unwrap(), Ok(()));
-    });
-    assert_eq!(answerer.answering(), gemini);
-
-    // Case 2: switch mid-turn without probing before the old pass finishes; the next answering() probes the new model.
-    std::fs::remove_file(&started).unwrap();
-    std::fs::remove_file(&release).unwrap();
-    let input = home.input("switch back");
-    std::thread::scope(|scope| {
-        let running = scope.spawn(|| turn(&answerer, &input).0);
-        let begin = std::time::Instant::now();
-        while !started.exists() && begin.elapsed() < std::time::Duration::from_secs(10) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(started.exists(), "second pass never started");
-        answerer.choose_cloud(true, Some("anthropic/claude-opus-5-5".into()));
-        std::fs::write(&release, "").unwrap();
-        assert_eq!(running.join().unwrap(), Ok(()));
-    });
-    assert_eq!(answerer.answering(), opus);
-}
-
-#[test]
 fn a_model_omarchys_engine_has_set_up_is_started_and_held_for_the_pass() {
-    use crate::omarchy_engine::tests::{Scratch as EngineHome, model};
+    use crate::omarchy_engine::tests::Scratch as EngineHome;
+    let Some((node, script)) = runtime() else { return };
+    let server = FakeServer::start(vec![Reply::Text("From local.")]);
     let home = Home::new();
-    let engine_home = EngineHome::new(Some(json!({ "models": { "inkling": model("inkling", "inactive", 11436) }, "last": "inkling" })));
-    let mut answerer = PiAnswerer::new(&stand_in_pi(&home), home.scratch.0.join("pi"), home.input("").env);
+    // Build a stopped local model pointing at `server` so `acquire` calls `start` then `hold`.
+    let endpoint = server.engine().acquire(&server.engine().model().unwrap(), None, &Abort::new()).unwrap().0.url;
+    let engine_home = EngineHome::new(Some(json!({
+        "models": { "inkling": { "recipe": "inkling", "kind": "text", "name": "INKLING", "ctx": 65536, "endpoint": endpoint, "unit": "inactive" } },
+        "last": "inkling"
+    })));
+    let mut answerer = ProviderAnswerer::new(Some(node), Some(script), home.input("").env);
     answerer.engine = Some(engine_home.engine(0));
     assert_eq!(answerer.answering(), Some(Answering { cloud: false, name: Some("INKLING".into()), context: Some(65536), chosen: None }));
     let (result, events) = turn(&answerer, &home.input("hi"));
-    assert_eq!((result, text(&events).as_str()), (Ok(()), "From afar."));
-    // Said before the wait for a model that had to start.
+    assert_eq!((result, text(&events).as_str()), (Ok(()), "From local."));
     assert_eq!(events[0], PassEvent::Thinking { block: "load".into(), delta: "Loading the local model…".into() });
-    let (argv, wiring) = (kept(&home, "argv"), kept(&home, "wiring"));
-    // pi is wired to the model by the engine's own overlay, and Ghost's extension is told only that it is local:
-    // no endpoint and no key pass through ghostd.
-    assert!(wiring.lines().any(|line| line == "GHOST_PI_LOCAL=1"), "{wiring}");
-    assert!(!wiring.contains("GHOST_PI_ENDPOINT") && !wiring.contains("GHOST_PI_KEY") && !wiring.contains("engine-key"), "{wiring}");
-    let overlay = engine_home.0.join(".local/state/omarchy/agent-local/overlays/inkling.ts");
-    assert!(argv.contains(&format!("--extension\n{}\n--provider\nomarchy-local\n--model\ninkling\n--agent-dir\n", overlay.display())), "{argv}");
-    assert!(!argv.contains("--thinking"), "{argv}");
-    // Started, asked for pi's way to it, held while pi ran, and let go.
-    assert_eq!(engine_home.calls(), "start inkling\noverlay pi inkling\nhold inkling\nreleased\n");
+    assert_eq!(engine_home.calls(), "start inkling\nhold inkling\nreleased\n");
 
-    // With nothing set up in the engine, nothing on this machine answers.
     answerer.engine = Some(EngineHome::new(None).engine(0));
     assert_eq!(answerer.answering(), None);
 }
 
 #[test]
-fn takes_printed_output_back_out_of_its_label() {
-    assert_eq!(unprinted("<output>\nhi\n</output>"), "hi");
-    assert_eq!(unprinted("<output>\na <\\/output> b <\\/OUTPUT> c <\\/p>\n</output>"), "a </output> b </OUTPUT> c <\\/p>");
-    assert_eq!(unprinted("Asked."), "Asked.");
-}
-
-#[test]
-fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alone() {
-    let Some(pi) = pi() else { return };
+fn a_handoffs_pass_has_three_file_tools_with_no_description_on_the_notes_alone() {
+    let Some((node, script)) = runtime() else { return };
     let home = Home::new();
     let notes = home.scratch.0.join("notes");
     std::fs::create_dir_all(notes.join("Travel")).unwrap();
@@ -623,12 +460,11 @@ fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alo
     ]);
     let mut input = home.input("Write the handoff.");
     input.tools = PassTools::Notes(notes.clone());
-    let (result, events) = turn(&answerer(&server, &home, &pi), &input);
+    let (result, events) = turn(&answerer(&server, &home, node, script), &input);
     assert_eq!((result, text(&events).as_str()), (Ok(()), "The boat is the Heron."));
     let requests = server.requests();
     let declared = requests[0]["tools"].as_array().unwrap();
     assert_eq!(declared.iter().map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>(), ["read", "edit", "write"]);
-    // No word describes them: their names and parameters say what they are.
     assert!(
         !declared
             .iter()
@@ -652,11 +488,10 @@ fn a_handoffs_pass_has_pis_three_file_tools_with_no_description_on_the_notes_alo
 
 #[test]
 fn a_model_whose_context_is_nearly_full_is_told_to_hand_off() {
-    let Some(pi) = pi() else { return };
+    let Some((node, script)) = runtime() else { return };
     let server = FakeServer::start(vec![Reply::Text("ok"), Reply::Text("ok")]);
     let home = Home::new();
-    let answerer = answerer(&server, &home, &pi);
-    // The stand-in model has 16384 tokens of context: a short conversation is far from it, a long one is not.
+    let answerer = answerer(&server, &home, node, script);
     assert_eq!(turn(&answerer, &home.input("hello")).0, Ok(()));
     let mut long = home.input("and now?");
     long.history = vec![json!({ "role": "user", "content": "boat ".repeat(14_000) }), json!({ "role": "assistant", "content": "Noted." })];
@@ -669,4 +504,32 @@ fn a_model_whose_context_is_nearly_full_is_told_to_hand_off() {
         "{}",
         last(&requests[1])
     );
+}
+
+#[test]
+fn bash_output_over_limit_spills_to_temp_file_and_keeps_tail() {
+    let huge: String = (1..=2_500).map(|i| format!("line-{i}\n")).collect();
+    let bounded = bound_bash_output(&huge);
+    assert!(bounded.starts_with("[Showing last 2000 lines "));
+    assert!(bounded.contains("Full output: "));
+    assert!(bounded.ends_with("line-2500"));
+    assert!(!bounded.contains("line-1\n"));
+    let path = bounded.split("Full output: ").nth(1).unwrap().split(']').next().unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), huge);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn notes_tools_refuse_symlinks_escaping_notes_dir() {
+    let home = Home::new();
+    let notes = home.scratch.0.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let outside = home.scratch.0.join("secret.md");
+    std::fs::write(&outside, "secret\n").unwrap();
+    std::os::unix::fs::symlink(&outside, notes.join("link.md")).unwrap();
+    std::os::unix::fs::symlink(home.scratch.0.join("dangling.md"), notes.join("dangling.md")).unwrap();
+
+    assert!(execute_notes_tool(&notes, "read", &json!({ "path": "link.md" })).0);
+    assert!(execute_notes_tool(&notes, "write", &json!({ "path": "dangling.md", "content": "x" })).0);
+    assert!(!home.scratch.0.join("dangling.md").exists());
 }

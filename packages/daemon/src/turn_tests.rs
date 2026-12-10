@@ -61,7 +61,7 @@ impl FakeServer {
             presented.lock().unwrap().push(request.header("authorization").map(str::to_string));
             let frames = match script.lock().unwrap().pop_front().unwrap_or(Reply::Text("(no more replies)")) {
                 Reply::Status(status) => return responder.bytes(status, &[], b"model failed"),
-                // Each ends as a real server ends it: pi takes a stream without a finish reason for a broken one.
+                // Each ends as a real server ends it: pi-ai takes a stream without a finish reason for a broken one.
                 Reply::Text(text) => {
                     vec![json!({ "choices": [{ "delta": { "content": text } }] }), json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })]
                 }

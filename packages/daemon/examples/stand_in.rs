@@ -35,7 +35,7 @@ const COMMAND: &str = concat!(
 const NOTE_FOR: &str = "Note the trip.";
 const NOTE: &str = "mkdir -p \"$HOME/Documents/Notes\" && printf '# Ferry trip\\n\\nLeaves at nine.\\nBring the tickets.\\n' > \"$HOME/Documents/Notes/Ferry trip.md\"";
 
-/// How a reply ends, as a real server ends one: pi takes a stream with no finish reason for a broken one.
+/// How a reply ends, as a real server ends one: pi-ai takes a stream with no finish reason for a broken one.
 fn ended(reason: &str) -> String {
     format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": reason }] }))
 }

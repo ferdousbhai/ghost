@@ -14,12 +14,13 @@ depends=(
   'gtk4>=4.14'
   'gtk4-layer-shell'
   'jq'
-  'pi-coding-agent'
+  'nodejs'
   'systemd'
 )
 makedepends=(
   'cargo'
   'desktop-file-utils'
+  'npm'
 )
 optdepends=(
   'chromium: optional signed-in browser automation with agent-browser'
@@ -43,13 +44,15 @@ _cargo() {
 
 prepare() {
   cd -- "$srcdir/ghost-${pkgver}"
-  # Everything the build downloads, it downloads here, from the lockfile.
+  # Everything the build downloads, it downloads here, from the lockfiles.
   cargo fetch --locked
+  npm --prefix packages/provider ci --ignore-scripts --no-audit --no-fund
 }
 
 build() {
   cd -- "$srcdir/ghost-${pkgver}"
   _cargo build --frozen --release
+  bash packages/provider/build.sh
 }
 
 check() {

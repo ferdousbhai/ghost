@@ -399,30 +399,24 @@ fn the_owner_chooses_a_cloud_model_or_one_on_the_machine_and_the_choice_is_saved
     let saved = || std::fs::read_to_string(&config).ok().map(|text| serde_json::from_str::<Value>(&text).unwrap());
     assert_eq!(saved(), None);
 
-    let cloud = json!({ "where": "cloud", "name": "Cloud Nine", "chosen": null });
-    let chosen = daemon.put(route, &json!({ "model": "cloud" }));
+    let cloud = json!({ "where": "cloud", "name": "Cloud Nine", "chosen": "anthropic/claude-opus-5-5" });
+    let chosen = daemon.put(route, &json!({ "model": "anthropic/claude-opus-5-5" }));
     assert_eq!((chosen.status, chosen.json()), (200, json!({ "model": cloud })));
-    assert_eq!(saved(), Some(json!({ "model": "cloud" })));
+    assert_eq!(saved(), Some(json!({ "model": "anthropic/claude-opus-5-5" })));
     assert_eq!(daemon.get("/api/ghost").json()["model"], cloud);
 
     // Back to a model on the machine: the key goes, and every other key of the file stays.
-    std::fs::write(&config, json!({ "port": 7000, "model": "cloud" }).to_string()).unwrap();
+    std::fs::write(&config, json!({ "port": 7000, "model": "anthropic/claude-opus-5-5" }).to_string()).unwrap();
     let back = daemon.put(route, &json!({ "model": "local" }));
     assert_eq!((back.status, back.json()), (200, json!({ "model": { "where": "local", "name": null, "chosen": null } })));
     assert_eq!(saved(), Some(json!({ "port": 7000 })));
 
-    // A cloud model by pi's own name for it: kept under the same key, and said back as the one chosen.
-    let named = daemon.put(route, &json!({ "model": "anthropic/claude-opus-5-5" }));
-    assert_eq!((named.status, &named.json()["model"]["chosen"]), (200, &json!("anthropic/claude-opus-5-5")));
-    assert_eq!(saved(), Some(json!({ "port": 7000, "model": "anthropic/claude-opus-5-5" })));
-    assert_eq!(daemon.put(route, &json!({ "model": "local" })).status, 200);
-
-    // Anything else is no choice, and a config that cannot be kept changes nothing.
-    for refused in [json!({ "model": "fast" }), json!({ "model": true }), json!({})] {
+    // Anything else (including bare "cloud") is no choice, and a config that cannot be kept changes nothing.
+    for refused in [json!({ "model": "cloud" }), json!({ "model": "fast" }), json!({ "model": true }), json!({})] {
         assert_eq!(daemon.put(route, &refused).status, 400, "{refused}");
     }
     std::fs::write(&config, "not json").unwrap();
-    let unkept = daemon.put(route, &json!({ "model": "cloud" }));
+    let unkept = daemon.put(route, &json!({ "model": "anthropic/claude-opus-5-5" }));
     assert_eq!((unkept.status, unkept.json()["error"]["code"].clone()), (500, json!("config_unwritable")));
     assert_eq!(daemon.get("/api/ghost").json()["model"]["where"], "local");
 }

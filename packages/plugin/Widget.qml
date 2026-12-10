@@ -119,7 +119,7 @@ BarWidget {
   // How it stands, in the widget's own words: nothing a file wrote reaches
   // the bar's tooltip, which may read its text as markup.
   readonly property string standing: strings.t("state." + state_)
-  // The name of what answers, as ghostd has it from pi; "" where it has none.
+  // The name of what answers, as ghostd knows it; "" where it has none.
   readonly property string answering: fresh && said.model && typeof said.model === "object" ? clipped(said.model.name, nameLength) : ""
   readonly property string modelWhere: fresh && said.model && typeof said.model === "object" ? clipped(said.model.where, 16) : ""
   readonly property bool isLocal: modelWhere === "local"
@@ -151,13 +151,13 @@ BarWidget {
     if (fresh) listing.running = true
   }
 
-  // The models the owner can choose from, asked of pi (through `ghost model list`) when the card opens: those of
-  // the providers pi is signed in to, each `{ provider, model }`. A name is
+  // The models the owner can choose from, asked through `ghost model list` when the card opens: those of
+  // signed-in providers, each `{ provider, model }`. A name is
   // letters, digits and a few signs, or it is not kept: it becomes an argument of `ghost model`.
   property var models: []
-  // The model the owner named, as `<provider>/<model>`; "" where pi's own is used or a model here answers.
+  // The cloud model the owner named, as `<provider>/<model>`; "" when a local model answers.
   readonly property string chosen: fresh && said.model && typeof said.model === "object" ? clipped(said.model.chosen, 200) : ""
-  // The providers, in pi's order, and the one whose models the card shows.
+  // Signed-in providers in order, and the one whose models the card shows.
   readonly property var providers: {
     var seen = []
     for (var i = 0; i < models.length; i++) if (seen.indexOf(models[i].provider) === -1) seen.push(models[i].provider)
@@ -197,7 +197,7 @@ BarWidget {
       }
     }
   }
-  // Every valid provider pi knows, with whether it is signed in: asked via `ghost model providers --json`.
+  // Every valid provider, with whether it is signed in: asked via `ghost model providers --json`.
   property var allProviders: []
   property bool loadingProviders: false
   function loadProviders() {

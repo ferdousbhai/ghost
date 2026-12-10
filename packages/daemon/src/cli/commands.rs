@@ -447,161 +447,110 @@ pub fn spent(usage: &Value) -> String {
 pub fn answers(model: &Value, machine: Option<&str>) -> String {
     let place = machine.unwrap_or("this machine");
     match (model["where"].as_str(), model["name"].as_str()) {
-        (Some("cloud"), name) => format!("{} answers, a cloud model: every turn leaves {place}.", name.unwrap_or("The model pi is set to")),
+        (Some("cloud"), name) => {
+            let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("A cloud model");
+            format!("{shown} answers, a cloud model: every turn leaves {place}.")
+        }
         _ if *model == Value::Bool(false) => {
-            format!("No model answers on {place}: run `omarchy models use best text`, or `ghost model cloud`.")
+            format!("No model answers on {place}: run `omarchy models use best text`, or `ghost model <provider>/<model>`.")
         }
         (_, name) => format!("{} answers, on {place}.", name.unwrap_or("A model")),
     }
 }
 
-/// pi, to run one of its own commands for the owner with what they typed: Ghost keeps no list of models and no
-/// sign in of its own. It is pi on this machine, so it is refused for a ghost on another.
-fn pi_for_owner(ctx: &mut Context, command: &[&str], words: &[String]) -> Result<std::process::Command, CliError> {
+/// Ghost's bundled `@earendil-works/pi-ai` provider CLI, run for the owner on this machine
+/// (refused when pointing at a ghost on another machine).
+fn provider_for_owner(ctx: &mut Context, command: &str, words: &[String]) -> Result<std::process::Command, CliError> {
     if let Some(machine) = ctx.client()?.machine() {
-        return Err(CliError::usage(format!("The models and the sign in are pi's on {machine}: run this there.")));
+        return Err(CliError::usage(format!("The models and the sign in are on {machine}: run this there.")));
     }
-    let pi = crate::env::which("pi", ctx.runtime.env).ok_or_else(|| CliError::failure("pi is not installed: `omarchy pkg add pi-coding-agent`."))?;
-    let mut run = std::process::Command::new(pi);
-    run.args(command).args(words).env_clear().envs(ctx.runtime.env.iter());
+    let node = crate::provider_turn::find_node(ctx.runtime.env).ok_or_else(|| CliError::failure("node is not installed: install `nodejs`."))?;
+    let script = crate::provider_turn::find_provider_script(ctx.runtime.env)
+        .filter(|path| path.is_file())
+        .ok_or_else(|| CliError::failure("Ghost's provider bridge (`provider.mjs`) was not found."))?;
+    let mut run = std::process::Command::new(node);
+    run.arg(script).arg(command).args(words).env_clear().envs(ctx.runtime.env.iter());
     Ok(run)
 }
 
-/// A pi provider name: starts with ASCII letter or digit, followed by ASCII letters, digits, dots, underscores, or hyphens, 1..=64 bytes.
+/// A provider name: starts with ASCII letter or digit, followed by ASCII letters, digits, dots, underscores, or hyphens, 1..=64 bytes.
 fn valid_provider(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name.as_bytes()[0].is_ascii_alphanumeric()
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Parse `pi --list-models` output into `(provider, model)` pairs in pi's order.
-/// Returns empty when pi prints a notice (e.g. no models available) instead of the table.
-fn parse_model_table(table: &str) -> Vec<(String, String)> {
-    let mut lines = table.lines();
-    let Some(header) = lines.next() else { return Vec::new() };
-    let mut columns = header.split_whitespace();
-    if (columns.next(), columns.next()) != (Some("provider"), Some("model")) {
-        return Vec::new();
+fn format_context(tokens: Option<u64>) -> String {
+    match tokens {
+        Some(n) if n >= 1_000_000 && n.is_multiple_of(1_000_000) => format!("{}M", n / 1_000_000),
+        Some(n) if n >= 1_000 => format!("{}K", n / 1_000),
+        Some(n) if n > 0 => n.to_string(),
+        _ => String::new(),
     }
-    lines
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let (provider, model) = (words.next()?, words.next()?);
-            crate::config::model_choice(&format!("{provider}/{model}")).map(|_| (provider.to_string(), model.to_string()))
-        })
-        .collect()
 }
 
-/// Ask pi for its signed-in models, returning both its raw table and the parsed `(provider, model)` pairs.
-fn pi_models(ctx: &mut Context, search: &[String]) -> Result<(String, Vec<(String, String)>), CliError> {
-    let ran = pi_for_owner(ctx, &["--list-models"], search)?
+/// Ask Ghost's provider bridge for signed-in models, returning `(provider, model, context)` tuples.
+fn provider_models(ctx: &mut Context, search: &[String]) -> Result<Vec<(String, String, Option<u64>)>, CliError> {
+    let ran = provider_for_owner(ctx, "list", search)?
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
     if !ran.status.success() {
-        return Err(CliError::failure(format!("pi could not list its models: {}", String::from_utf8_lossy(&ran.stderr).trim())));
+        return Err(CliError::failure(format!("Could not list models: {}", String::from_utf8_lossy(&ran.stderr).trim())));
     }
-    let table = String::from_utf8_lossy(&ran.stdout).into_owned();
-    let pairs = parse_model_table(&table);
-    Ok((table, pairs))
-}
-
-/// Extract pi's provider names from a `Providers: a, b, c` line.
-fn parse_provider_list(output: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for line in output.lines() {
-        let Some(rest) = line.trim().strip_prefix("Providers:") else { continue };
-        for item in rest.split(',') {
-            let name = item.trim();
-            if valid_provider(name) && !found.iter().any(|seen| seen == name) {
-                found.push(name.to_string());
-            }
-        }
-    }
-    found
-}
-
-/// Parse a future `pi auth providers` output (`Providers: ...` or one provider per line).
-fn parse_providers_command(output: &str) -> Vec<String> {
-    let labeled = parse_provider_list(output);
-    if !labeled.is_empty() {
-        return labeled;
-    }
-    let mut found = Vec::new();
-    for line in output.lines() {
-        let word = line.split_whitespace().next().unwrap_or_default();
-        if !word.eq_ignore_ascii_case("provider") && valid_provider(word) && !found.iter().any(|seen| seen == word) {
-            found.push(word.to_string());
-        }
-    }
-    found
-}
-
-/// Valid providers known to pi, each paired with whether pi is currently signed in to it.
-fn discover_providers(ctx: &mut Context) -> Result<Vec<(String, bool)>, CliError> {
-    let mut list_cmd = pi_for_owner(ctx, &["--list-models"], &[])?;
-    let mut probe_cmd = pi_for_owner(ctx, &["auth", "login", "__ghost_list_providers__"], &[])?;
-    list_cmd.stdin(std::process::Stdio::null());
-    probe_cmd.stdin(std::process::Stdio::null());
-    // Run the two independent pi queries in parallel so provider discovery takes one cold start, not two.
-    let (listed_out, probed_out) = std::thread::scope(|scope| {
-        let list = scope.spawn(move || list_cmd.output());
-        let probe = scope.spawn(move || probe_cmd.output());
-        (list.join().expect("list models thread"), probe.join().expect("probe providers thread"))
-    });
-    let listed = listed_out.map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
-    if !listed.status.success() {
-        return Err(CliError::failure(format!("pi could not list its models: {}", String::from_utf8_lossy(&listed.stderr).trim())));
-    }
-    let models = parse_model_table(&String::from_utf8_lossy(&listed.stdout));
-    let mut signed_in: Vec<String> = Vec::new();
-    for (provider, _) in &models {
-        if !signed_in.iter().any(|seen| seen == provider) {
-            signed_in.push(provider.clone());
-        }
-    }
-    let probed = probed_out.map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
-    let combined = format!("{}\n{}", String::from_utf8_lossy(&probed.stdout), String::from_utf8_lossy(&probed.stderr));
-    let mut known = parse_provider_list(&combined);
-    if known.is_empty()
-        && let Ok(listed) = pi_for_owner(ctx, &["auth", "providers"], &[])?.stdin(std::process::Stdio::null()).output()
-        && listed.status.success()
-    {
-        known = parse_providers_command(&String::from_utf8_lossy(&listed.stdout));
-    }
-    let mut providers: Vec<(String, bool)> = known
-        .into_iter()
-        .map(|provider| {
-            let ready = signed_in.iter().any(|seen| seen == &provider);
-            (provider, ready)
+    let parsed: Value = serde_json::from_slice(&ran.stdout).map_err(|error| CliError::failure(format!("Could not read model list: {error}")))?;
+    let items = parsed["models"].as_array().map(Vec::as_slice).unwrap_or_default();
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let provider = item["provider"].as_str()?;
+            let model = item["model"].as_str()?;
+            crate::config::model_choice(&format!("{provider}/{model}"))?.as_ref()?;
+            Some((provider.to_string(), model.to_string(), item["context"].as_u64()))
         })
-        .collect();
-    for provider in signed_in {
-        if !providers.iter().any(|(seen, _)| seen == &provider) {
-            providers.push((provider, true));
-        }
-    }
-    Ok(providers)
+        .collect())
 }
 
-/// `ghost model list [search]`: pi's own list, as pi prints it; with `--json`, each line of it as
-/// `{ provider, model }`, for the desktop's widget. pi lists the models of the providers it is signed in to.
+/// Valid providers known to `@earendil-works/pi-ai`, each paired with whether credentials are configured.
+fn discover_providers(ctx: &mut Context) -> Result<Vec<(String, bool)>, CliError> {
+    let ran = provider_for_owner(ctx, "providers", &[])?
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
+    if !ran.status.success() {
+        return Err(CliError::failure(format!("Could not list providers: {}", String::from_utf8_lossy(&ran.stderr).trim())));
+    }
+    let parsed: Value = serde_json::from_slice(&ran.stdout).map_err(|error| CliError::failure(format!("Could not read provider list: {error}")))?;
+    let items = parsed["providers"].as_array().map(Vec::as_slice).unwrap_or_default();
+    Ok(items
+        .iter()
+        .filter_map(|item| {
+            let name = item["provider"].as_str()?;
+            valid_provider(name).then(|| (name.to_string(), item["signedIn"].as_bool().unwrap_or(false)))
+        })
+        .collect())
+}
+
+/// `ghost model list [search]`: signed-in cloud models; with `--json`, `{ models, latest }` for the desktop's widget.
 fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
     let search = ctx.parsed.positionals[1..].to_vec();
-    let (table, pairs) = pi_models(ctx, &search)?;
-    if !ctx.parsed.boolean("json") {
-        ctx.out(&table);
-        return Ok(EXIT_SUCCESS);
-    }
-    // For the widget: each line of it, by provider and model, in pi's own order.
+    let listed = provider_models(ctx, &search)?;
+    let pairs: Vec<(String, String)> = listed.iter().map(|(provider, model, _)| (provider.clone(), model.clone())).collect();
     let models: Vec<Value> = pairs.iter().map(|(provider, model)| json!({ "provider": provider, "model": model })).collect();
-    // And the ones a short list offers: of each model, its latest version only.
     let latest: Vec<Value> = latest_versions(&pairs).into_iter().map(|(provider, model)| json!({ "provider": provider, "model": model })).collect();
-    ctx.emit(&json!({ "models": models, "latest": latest }), || Rendered::Secondary(String::new()));
+    ctx.emit(&json!({ "models": models, "latest": latest }), || {
+        if listed.is_empty() {
+            return Rendered::Both { human: "No signed-in models found. Run `ghost model login` to sign in.\n".to_string(), quiet: String::new() };
+        }
+        let rows: Vec<Vec<String>> =
+            listed.iter().map(|(provider, model, context)| vec![provider.clone(), model.clone(), format_context(*context)]).collect();
+        let quiet: String = listed.iter().map(|(provider, model, _)| format!("{provider}/{model}\n")).collect();
+        Rendered::Both { human: format!("{}\n", table(&rows, Some(&["PROVIDER", "MODEL", "CONTEXT"]))), quiet }
+    });
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost model providers [--json] [-q]`: valid pi providers and which are signed in.
+/// `ghost model providers [--json] [-q]`: valid providers and which are signed in.
 fn providers_command(ctx: &mut Context) -> Result<i32, CliError> {
     let providers = discover_providers(ctx)?;
     let body = json!({
@@ -660,9 +609,9 @@ pub(crate) fn latest_versions(models: &[(String, String)]) -> Vec<(String, Strin
     kept.into_iter().map(|at| models[at].clone()).collect()
 }
 
-/// `ghost model login [provider] [--api-key] [--no-browser]`: pi's own sign in, which opens the browser or asks
-/// for a key, so it is given the terminal. Without a provider, guides the owner through choosing one, signing in,
-/// and optionally switching to one of its models.
+/// `ghost model login [provider] [--api-key] [--no-browser]`: interactive sign-in via `@earendil-works/pi-ai`,
+/// sharing credentials in `~/.pi/agent/auth.json`. Without a provider, guides the owner through choosing one,
+/// signing in, and optionally switching to one of its models.
 fn sign_in(ctx: &mut Context) -> Result<i32, CliError> {
     if !(ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty) {
         return Err(CliError::usage("A sign in is done by its owner at a terminal: run `ghost model login [provider]` in one."));
@@ -677,13 +626,14 @@ fn sign_in(ctx: &mut Context) -> Result<i32, CliError> {
                 args.push(format!("--{flag}"));
             }
         }
-        let status =
-            pi_for_owner(ctx, &["auth", "login"], &args)?.status().map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+        let status = provider_for_owner(ctx, "login", &args)?
+            .status()
+            .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
         return Ok(if status.success() { EXIT_SUCCESS } else { 1 });
     }
     let providers = discover_providers(ctx)?;
     if providers.is_empty() {
-        return Err(CliError::failure("No providers found from pi; run `ghost model login <provider>` directly."));
+        return Err(CliError::failure("No providers found; run `ghost model login <provider>` directly."));
     }
     let rows: Vec<Vec<String>> = providers
         .iter()
@@ -722,13 +672,14 @@ fn sign_in(ctx: &mut Context) -> Result<i32, CliError> {
             other => return Err(CliError::usage(format!("\"{other}\" is not 1, 2, or 3; nothing was changed."))),
         }
     }
-    let status =
-        pi_for_owner(ctx, &["auth", "login"], &args)?.status().map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+    let status = provider_for_owner(ctx, "login", &args)?
+        .status()
+        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
     if !status.success() {
         return Ok(1);
     }
     // Offer the signed-in provider's latest models so the owner can switch immediately.
-    let (_, models) = pi_models(ctx, &[])?;
+    let models: Vec<(String, String)> = provider_models(ctx, &[])?.into_iter().map(|(p, m, _)| (p, m)).collect();
     let offered: Vec<String> = latest_versions(&models).into_iter().filter(|(of, _)| of == &provider).map(|(_, model)| model).collect();
     if offered.is_empty() {
         return Ok(EXIT_SUCCESS);
@@ -754,7 +705,7 @@ fn sign_in(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost model logout <provider>`: remove pi's stored credentials for `provider`.
+/// `ghost model logout <provider>`: remove stored credentials for `provider` from `~/.pi/agent/auth.json`.
 fn sign_out(ctx: &mut Context) -> Result<i32, CliError> {
     let Some(provider) = ctx.parsed.positionals.get(1).cloned() else {
         return Err(CliError::usage("ghost model logout <provider>: name a signed-in provider to sign out of (`ghost model providers` lists them)."));
@@ -762,10 +713,10 @@ fn sign_out(ctx: &mut Context) -> Result<i32, CliError> {
     if !valid_provider(&provider) {
         return Err(CliError::usage(format!("Invalid provider name \"{provider}\"; run `ghost model providers` to list valid providers.")));
     }
-    let ran = pi_for_owner(ctx, &["auth", "logout"], std::slice::from_ref(&provider))?
+    let ran = provider_for_owner(ctx, "logout", std::slice::from_ref(&provider))?
         .stdin(std::process::Stdio::null())
         .output()
-        .map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
     if !ran.status.success() {
         let stderr = String::from_utf8_lossy(&ran.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&ran.stdout).trim().to_string();
@@ -774,7 +725,7 @@ fn sign_out(ctx: &mut Context) -> Result<i32, CliError> {
         } else if !stdout.is_empty() {
             stdout
         } else {
-            format!("pi could not sign out of {provider}.")
+            format!("Could not sign out of {provider}.")
         };
         return Err(CliError::failure(why));
     }
@@ -795,19 +746,16 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
     let body = match chosen.as_deref() {
         None => json!({ "model": ctx.request("GET", "/api/ghost", None)?.get("model").cloned().unwrap_or(Value::Bool(false)) }),
         Some("local") => ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "local" })))?,
-        // A cloud model: `cloud` is the model pi is set to, and a name with a slash in it is that model, by pi's own
-        // name for it. The choice is the owner's and is taken at their word: `ghost model` says what it means.
-        Some(said) if said == "cloud" || crate::config::model_choice(said).is_some_and(|(_, named)| named.is_some()) => {
+        Some(said) if crate::config::model_choice(said).is_some_and(|named| named.is_some()) => {
             ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": said })))?
         }
-        // The models and the sign in are pi's: these are pi's own commands, run for the owner.
         Some("list") => return listed_models(ctx),
         Some("providers") => return providers_command(ctx),
         Some("login") => return sign_in(ctx),
         Some("logout") => return sign_out(ctx),
         Some(other) => {
             return Err(CliError::usage(format!(
-                "ghost model does not know \"{other}\"; use local, cloud, a model as `ghost model list` names it (<provider>/<model>), list, providers, login, or logout."
+                "ghost model does not know \"{other}\"; use local, a cloud model as `ghost model list` names it (<provider>/<model>), list, providers, login, or logout."
             )));
         }
     };

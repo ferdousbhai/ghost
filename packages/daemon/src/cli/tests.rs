@@ -1272,39 +1272,43 @@ fn of_each_models_versions_only_the_latest_is_offered() {
     assert_eq!(commands::latest_versions(&two), two);
 }
 
-// The models and the sign in are pi's: `ghost model list` and `ghost model login` are pi's own commands, run for the owner.
+// Provider listing, sign-in, and sign-out run Ghost's bundled `@earendil-works/pi-ai` CLI (`provider.mjs`).
 #[test]
-fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
+fn model_list_providers_login_and_logout_run_the_provider_bridge() {
     use std::os::unix::fs::PermissionsExt;
     let mut daemon = fake(|_, responder| responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })));
     let bin = daemon.dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let asked = daemon.dir.join("asked");
-    let pi = format!(
-        "#!/bin/sh\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{}'\n\
-         if [ \"$1\" = --list-models ]; then\n\
-           printf 'provider   model\\nanthropic  claude-opus-5-5  1M\\nopenai     gpt-6  400K\\n'\n\
+    let fake_script = daemon.dir.join("provider.mjs");
+    std::fs::write(&fake_script, "// stand-in\n").unwrap();
+    let fake_node = format!(
+        "#!/bin/sh\nshift\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{}'\n\
+         if [ \"$1\" = list ]; then\n\
+           printf '{{\"models\":[{{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"context\":1000000}},{{\"provider\":\"openai\",\"model\":\"gpt-6\",\"context\":400000}}]}}\\n'\n\
            exit 0\n\
          fi\n\
-         if [ \"$1\" = auth ] && [ \"$2\" = login ] && [ \"$3\" = __ghost_list_providers__ ]; then\n\
-           printf 'Unknown provider \"__ghost_list_providers__\".\\nProviders: anthropic, google, openai\\n' >&2\n\
-           exit 1\n\
+         if [ \"$1\" = providers ]; then\n\
+           printf '{{\"providers\":[{{\"provider\":\"anthropic\",\"signedIn\":true}},{{\"provider\":\"google\",\"signedIn\":false}},{{\"provider\":\"openai\",\"signedIn\":true}}]}}\\n'\n\
+           exit 0\n\
          fi\n\
          exit 0\n",
         asked.display()
     );
-    std::fs::write(bin.join("pi"), pi).unwrap();
-    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(bin.join("node"), fake_node).unwrap();
+    std::fs::set_permissions(bin.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
     daemon.env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
+    daemon.env.insert("GHOST_PROVIDER".to_string(), fake_script.display().to_string());
     let words = || std::fs::read_to_string(&asked).unwrap_or_default();
 
     let listed = daemon.run(&["model", "list", "opus"]);
     assert_eq!(
         (listed.code, listed.stdout.as_str()),
-        (0, "provider   model\nanthropic  claude-opus-5-5  1M\nopenai     gpt-6  400K\n"),
+        (0, "PROVIDER   MODEL            CONTEXT\nanthropic  claude-opus-5-5  1M\nopenai     gpt-6            400K\n"),
         "{}",
         listed.stderr
     );
+    assert_eq!(daemon.run(&["model", "list", "-q"]).stdout, "anthropic/claude-opus-5-5\nopenai/gpt-6\n");
     // For the desktop's widget: each line of it, by provider and model.
     let json_listed = daemon.run(&["model", "list", "--json"]);
     assert_eq!(
@@ -1315,26 +1319,26 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
         })
     );
     daemon.run(&["model", "list", "opus"]);
-    assert_eq!(words(), "--list-models\nopus\n");
+    assert_eq!(words(), "list\nopus\n");
     assert_eq!(daemon.run(&["model", "list"]).code, 0);
-    assert_eq!(words(), "--list-models\n");
+    assert_eq!(words(), "list\n");
 
-    // A sign in is the owner's, at a terminal: pi is given it, the provider as typed, and any login flags.
+    // A sign in is the owner's, at a terminal: the provider bridge is given the provider and any login flags.
     let piped = daemon.run(&["model", "login", "anthropic"]);
     assert_eq!(piped.code, 2);
     assert!(piped.stderr.contains("at a terminal"), "{}", piped.stderr);
     let signed = run_at_a_terminal(&daemon, &["model", "login", "anthropic"], "");
     assert_eq!(signed.code, 0, "{}", signed.stderr);
-    assert_eq!(words(), "auth\nlogin\nanthropic\n");
+    assert_eq!(words(), "login\nanthropic\n");
     let api_key = run_at_a_terminal(&daemon, &["model", "login", "anthropic", "--api-key"], "");
     assert_eq!(api_key.code, 0, "{}", api_key.stderr);
-    assert_eq!(words(), "auth\nlogin\nanthropic\n--api-key\n");
+    assert_eq!(words(), "login\nanthropic\n--api-key\n");
     let no_browser = run_at_a_terminal(&daemon, &["model", "login", "openai", "--no-browser"], "");
     assert_eq!(no_browser.code, 0, "{}", no_browser.stderr);
-    assert_eq!(words(), "auth\nlogin\nopenai\n--no-browser\n");
+    assert_eq!(words(), "login\nopenai\n--no-browser\n");
     let both = run_at_a_terminal(&daemon, &["model", "login", "--api-key", "google", "--no-browser"], "");
     assert_eq!(both.code, 0, "{}", both.stderr);
-    assert_eq!(words(), "auth\nlogin\ngoogle\n--api-key\n--no-browser\n");
+    assert_eq!(words(), "login\ngoogle\n--api-key\n--no-browser\n");
     // Non-TTY `ghost model login` (even without a provider) requires a terminal.
     let missing = daemon.run(&["model", "login"]);
     assert_eq!(missing.code, 2);
@@ -1358,7 +1362,7 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     ] {
         assert_eq!(daemon.run(bad).code, 2, "{bad:?}");
     }
-    // `ghost model providers`: valid providers from pi with signed-in state.
+    // `ghost model providers`: valid providers with signed-in state.
     let providers = daemon.run(&["model", "providers"]);
     assert_eq!((providers.code, providers.stdout.as_str()), (0, "anthropic  signed in\ngoogle\nopenai     signed in\n"), "{}", providers.stderr);
     assert_eq!(daemon.run(&["model", "providers", "-q"]).stdout, "anthropic\ngoogle\nopenai\n");
@@ -1374,7 +1378,7 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     // `ghost model logout <provider>`: reverse state for login.
     let out = daemon.run(&["model", "logout", "openai"]);
     assert_eq!((out.code, out.stdout.as_str()), (0, "Signed out of openai.\n"), "{}", out.stderr);
-    assert_eq!(words(), "auth\nlogout\nopenai\n");
+    assert_eq!(words(), "logout\nopenai\n");
     assert_eq!(daemon.run(&["model", "logout", "openai", "-q"]).stdout, "");
     assert_eq!(
         serde_json::from_str::<Value>(&daemon.run(&["model", "logout", "openai", "--json"]).stdout).unwrap(),
@@ -1383,7 +1387,7 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     let missing_out = daemon.run(&["model", "logout"]);
     assert_eq!(missing_out.code, 2);
     assert!(missing_out.stderr.contains("ghost model providers"), "{}", missing_out.stderr);
-    // Leading-dash or malformed provider names are rejected before spawning pi.
+    // Leading-dash or malformed provider names are rejected before spawning node.
     let bad_login = run_at_a_terminal(&daemon, &["model", "login", "--", "-evil"], "");
     assert_eq!(bad_login.code, 2);
     assert!(bad_login.stderr.contains("Invalid provider name"), "{}", bad_login.stderr);
@@ -1392,17 +1396,17 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     assert!(bad_logout.stderr.contains("Invalid provider name"), "{}", bad_logout.stderr);
     // None of the above asked the daemon anything.
     assert!(daemon.requests().is_empty());
-    // Remote ghost refuses local pi commands cleanly.
+    // Remote ghost refuses local provider commands cleanly.
     for remote_args in [&["model", "providers"][..], &["model", "logout", "openai"], &["model", "list"]] {
         let refused = daemon.run_env(remote_args, &[("GHOST_AT", "alarm.tail.ts.net")]);
         assert_eq!(refused.code, 2, "{remote_args:?}");
         assert!(refused.stderr.contains("on alarm"), "{}", refused.stderr);
     }
-    // Without pi there is nothing to run, and it is said how to get it.
+    // Without node there is nothing to run, and it is said how to get it.
     daemon.env.insert("PATH".to_string(), "/nonexistent".to_string());
     let none = daemon.run(&["model", "list"]);
     assert_eq!(none.code, 1);
-    assert!(none.stderr.contains("pi is not installed"), "{}", none.stderr);
+    assert!(none.stderr.contains("node is not installed"), "{}", none.stderr);
 }
 
 #[test]
@@ -1419,39 +1423,43 @@ fn guided_model_login_picks_provider_method_and_switches_model() {
     std::fs::create_dir_all(&bin).unwrap();
     let logged = daemon.dir.join("logged");
     let signed_google = daemon.dir.join("signed-google");
-    let pi = format!(
-        "#!/bin/sh\n\
-         if [ \"$1\" = --list-models ]; then\n\
+    let fake_script = daemon.dir.join("provider.mjs");
+    std::fs::write(&fake_script, "// stand-in\n").unwrap();
+    let fake_node = format!(
+        "#!/bin/sh\nshift\n\
+         if [ \"$1\" = list ]; then\n\
            if [ -f '{signed}' ]; then\n\
-             printf 'provider   model\\nanthropic  claude-opus-5-5  1M\\ngoogle     gemini-4-neon  1M\\ngoogle     gemini-4-neon-20260101  1M\\n'\n\
+             printf '{{\"models\":[{{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"context\":1000000}},{{\"provider\":\"google\",\"model\":\"gemini-4-neon\",\"context\":1000000}},{{\"provider\":\"google\",\"model\":\"gemini-4-neon-20260101\",\"context\":1000000}}]}}\\n'\n\
            else\n\
-             printf 'No models available. Use /login to log into a provider.\\n  /usr/lib/pi/docs/providers.md\\n'\n\
+             printf '{{\"models\":[]}}\\n'\n\
            fi\n\
            exit 0\n\
          fi\n\
-         if [ \"$1\" = auth ] && [ \"$2\" = login ] && [ \"$3\" = __ghost_list_providers__ ]; then\n\
-           printf 'Unknown provider.\\nProviders: anthropic, google\\n' >&2\n\
-           exit 1\n\
-         fi\n\
-         if [ \"$1\" = auth ] && [ \"$2\" = login ]; then\n\
-           for word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{logged}'\n\
-           [ \"$3\" = google ] && touch '{signed}'\n\
+         if [ \"$1\" = providers ]; then\n\
+           printf '{{\"providers\":[{{\"provider\":\"anthropic\",\"signedIn\":false}},{{\"provider\":\"google\",\"signedIn\":false}}]}}\\n'\n\
            exit 0\n\
          fi\n\
-         if [ \"$1\" = auth ] && [ \"$2\" = logout ]; then\n\
-           printf 'Unknown provider \"%s\".\\n' \"$3\" >&2\n\
+         if [ \"$1\" = login ]; then\n\
+           for word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{logged}'\n\
+           [ \"$2\" = google ] && touch '{signed}'\n\
+           exit 0\n\
+         fi\n\
+         if [ \"$1\" = logout ]; then\n\
+           printf 'Unknown provider \"%s\".\\n' \"$2\" >&2\n\
            exit 1\n\
          fi\n\
          exit 1\n",
         signed = signed_google.display(),
         logged = logged.display(),
     );
-    std::fs::write(bin.join("pi"), pi).unwrap();
-    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(bin.join("node"), fake_node).unwrap();
+    std::fs::set_permissions(bin.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
     daemon.env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
+    daemon.env.insert("GHOST_PROVIDER".to_string(), fake_script.display().to_string());
 
-    // Zero signed-in providers: `list --json` returns empty (does not misparse pi's notice), `providers --json` lists both.
+    // Zero signed-in providers: `list --json` returns empty, `providers --json` lists both.
     assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["model", "list", "--json"]).stdout).unwrap(), json!({ "models": [], "latest": [] }));
+    assert!(daemon.run(&["model", "list"]).stdout.contains("ghost model login"));
     assert_eq!(
         serde_json::from_str::<Value>(&daemon.run(&["model", "providers", "--json"]).stdout).unwrap(),
         json!({ "providers": [
@@ -1463,7 +1471,7 @@ fn guided_model_login_picks_provider_method_and_switches_model() {
     // Guided login: pick provider #2 (google), method 2 (--api-key), then model #1 (gemini-4-neon).
     let guided = run_at_a_terminal(&daemon, &["model", "login"], "2\n2\n1\n");
     assert_eq!(guided.code, 0, "{}", guided.stderr);
-    assert_eq!(std::fs::read_to_string(&logged).unwrap(), "auth\nlogin\ngoogle\n--api-key\n");
+    assert_eq!(std::fs::read_to_string(&logged).unwrap(), "login\ngoogle\n--api-key\n");
     assert_eq!(daemon.requests(), [sent("PUT /api/ghost/model", json!({ "model": "google/gemini-4-neon" }))]);
     assert!(guided.stdout.contains("google/gemini-4-neon answers, a cloud model"), "{}", guided.stdout);
 
@@ -1471,29 +1479,28 @@ fn guided_model_login_picks_provider_method_and_switches_model() {
     let before = daemon.requests().len();
     let keep = run_at_a_terminal(&daemon, &["model", "login", "--no-browser"], "anthropic\n\n");
     assert_eq!(keep.code, 0, "{}", keep.stderr);
-    assert_eq!(std::fs::read_to_string(&logged).unwrap(), "auth\nlogin\nanthropic\n--no-browser\n");
+    assert_eq!(std::fs::read_to_string(&logged).unwrap(), "login\nanthropic\n--no-browser\n");
     assert_eq!(daemon.requests().len(), before);
 
     // Invalid provider or method selection fails cleanly with exit 2.
     assert_eq!(run_at_a_terminal(&daemon, &["model", "login"], "99\n").code, 2);
     assert_eq!(run_at_a_terminal(&daemon, &["model", "login"], "google\n9\n").code, 2);
-    // Failed `pi auth logout` propagates stderr as exit 1.
+    // Failed logout propagates stderr as exit 1.
     let failed_logout = daemon.run(&["model", "logout", "nope"]);
     assert_eq!(failed_logout.code, 1);
     assert!(failed_logout.stderr.contains("Unknown provider \"nope\""), "{}", failed_logout.stderr);
 }
 
-// `ghost model`: what answers, in a sentence. A cloud model is chosen only by a yes typed at a terminal, after what it
-// costs is said; going back to a model on the machine asks nothing.
+// `ghost model`: what answers, in a sentence; choosing local or an explicit `<provider>/<model>` cloud model.
 #[test]
-fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_terminal() {
+fn model_says_what_answers_and_requires_explicit_cloud_model_name() {
     let local = json!({ "where": "local", "name": "Inkling 2 Mini" });
-    let cloud = json!({ "where": "cloud", "name": "Cloud Nine" });
+    let cloud = json!({ "where": "cloud", "name": "Claude Opus 5.5", "chosen": "anthropic/claude-opus-5-5" });
     let (here, afar) = (local.clone(), cloud.clone());
     let daemon = fake(move |request, responder| match request.line().as_str() {
         "GET /api/ghost" => responder.json(200, &json!({ "owner": "dous", "machine": "casper", "model": here })),
         "PUT /api/ghost/model" => {
-            let chosen = request.body.as_ref().is_some_and(|body| body["model"] == "cloud");
+            let chosen = request.body.as_ref().is_some_and(|body| body["model"] != "local");
             responder.json(200, &json!({ "model": if chosen { &afar } else { &here } }))
         }
         _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })),
@@ -1503,30 +1510,25 @@ fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_termin
     assert_eq!(daemon.run(&["model", "-q"]).stdout, "local\n");
     assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["model", "--json"]).stdout).unwrap(), json!({ "model": local }));
 
-    // A cloud model is the owner's to choose, and is taken at their word: no terminal is needed and nothing is asked.
-    let chosen = daemon.run(&["model", "cloud"]);
-    assert_eq!(
-        (chosen.code, chosen.stdout.as_str()),
-        (0, "Cloud Nine answers, a cloud model: every turn leaves this machine.\n"),
-        "{}",
-        chosen.stderr
-    );
-    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "cloud" })))));
-
-    // A cloud model by pi's own name for it: that name is what the daemon is told.
+    // A cloud model by its `<provider>/<model>` name: that name is what the daemon is told.
     let named = daemon.run(&["model", "anthropic/claude-opus-5-5"]);
-    assert_eq!(named.code, 0, "{}", named.stderr);
+    assert_eq!(
+        (named.code, named.stdout.as_str()),
+        (0, "Claude Opus 5.5 answers, a cloud model: every turn leaves this machine.\n"),
+        "{}",
+        named.stderr
+    );
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "anthropic/claude-opus-5-5" })))));
     let asked_of = daemon.requests().len();
-    // A word that is no model's name, and a second word where none belongs, ask nothing.
-    for wrong in [&["model", "opus"][..], &["model", "cloud", "anthropic/claude-opus-5-5"][..]] {
+    // Bare "cloud", a word that is no model's name, and a second word where none belongs ask nothing.
+    for wrong in [&["model", "cloud"][..], &["model", "opus"][..], &["model", "local", "extra"][..]] {
         let unknown = daemon.run(wrong);
         assert_eq!((unknown.code, unknown.stdout.as_str()), (2, ""), "{wrong:?}");
     }
     assert!(daemon.run(&["model", "opus"]).stderr.contains("`ghost model list`"));
     assert_eq!(daemon.requests().len(), asked_of);
 
-    // Back to a model on the machine: no question.
+    // Back to a model on the machine.
     let back = daemon.run(&["model", "local"]);
     assert_eq!((back.code, back.stdout.as_str()), (0, "Inkling 2 Mini answers, on this machine.\n"));
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "local" })))));
@@ -1536,7 +1538,7 @@ fn model_says_what_answers_and_a_cloud_model_is_chosen_only_by_a_yes_at_a_termin
         (unknown.code, unknown.stderr.as_str()),
         (
             2,
-            "ghost: ghost model does not know \"fast\"; use local, cloud, a model as `ghost model list` names it (<provider>/<model>), list, providers, login, or logout.\n"
+            "ghost: ghost model does not know \"fast\"; use local, a cloud model as `ghost model list` names it (<provider>/<model>), list, providers, login, or logout.\n"
         )
     );
 }
@@ -1546,10 +1548,13 @@ fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
     let answers = commands::answers;
     assert_eq!(answers(&json!({ "where": "local", "name": "Inkling" }), Some("alarm")), "Inkling answers, on alarm.");
     assert_eq!(
-        answers(&json!({ "where": "cloud", "name": null }), Some("alarm")),
-        "The model pi is set to answers, a cloud model: every turn leaves alarm."
+        answers(&json!({ "where": "cloud", "name": null, "chosen": "anthropic/claude-opus-5-5" }), Some("alarm")),
+        "anthropic/claude-opus-5-5 answers, a cloud model: every turn leaves alarm."
     );
-    assert_eq!(answers(&json!(false), None), "No model answers on this machine: run `omarchy models use best text`, or `ghost model cloud`.");
+    assert_eq!(
+        answers(&json!(false), None),
+        "No model answers on this machine: run `omarchy models use best text`, or `ghost model <provider>/<model>`."
+    );
 }
 
 // `ghost use <machine>`: a short name is looked up in Tailscale, the ghost there is asked, and only then is it saved;
@@ -1625,7 +1630,7 @@ fn use_writes_nothing_and_says_which_thing_failed() {
         failed(&["use", &no_model]),
         (
             1,
-            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model cloud` there.\n"
+            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model <provider>/<model>` there.\n"
                 .to_string()
         )
     );

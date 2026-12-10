@@ -28,6 +28,11 @@ if [[ ${STAND_IN_SKIP_BUILD:-0} != 1 ]]; then
   (cd "$stand_in_repo" \
     && cargo build --release --locked --quiet -p ghostd --bin ghostd \
     && cargo build --locked --quiet -p ghostd --example stand_in)
+  if [[ ! -f "$stand_in_repo/packages/provider/dist/provider.mjs" \
+     || "$stand_in_repo/packages/provider/src/index.mjs" -nt "$stand_in_repo/packages/provider/dist/provider.mjs" \
+     || "$stand_in_repo/packages/provider/package-lock.json" -nt "$stand_in_repo/packages/provider/dist/provider.mjs" ]]; then
+    bash "$stand_in_repo/packages/provider/build.sh" >/dev/null
+  fi
 fi
 stand_in_ghostd_binary=$stand_in_target/release/ghostd
 stand_in_tool=$stand_in_target/debug/examples/stand_in
@@ -66,9 +71,8 @@ stand_in_ghostd() {
   local tools=$root/tools tool path
   mkdir -p "$tools"
   # By link, not by their directory: /usr/bin would bring the owner's real product CLIs and accounts with it.
-  # pi is what runs each pass, on the stand-in model server.
-  # jq and tr are the engine stand-in's, to read the model's record and name pi's overlay.
-  for tool in sh bash env cat printf date sed mkdir gio git pi jq tr; do
+  # node runs Ghost's bundled @earendil-works/pi-ai provider bridge against the stand-in model server.
+  for tool in sh bash env cat printf date sed mkdir gio git node; do
     path=$(command -v "$tool" 2>/dev/null) && ln -sf "$path" "$tools/$tool"
   done
 
@@ -81,7 +85,7 @@ stand_in_ghostd() {
   printf '{"models":{"stand-in":{"kind":"text","name":"Stand-in","ctx":32768,"endpoint":"http://127.0.0.1:%s%s/v1","unit":"active"}},"last":"stand-in"}\n' \
     "$stand_in_model_port" "${stand_in_model_prefix:-}" > "$HOME/.local/state/omarchy/agent-local/status.json"
   printf 'stand-in-key\n' > "$HOME/.config/omarchy/agent-local/key"
-  # The engine's command line, as ghostd asks it: its `overlay pi` wires pi to the stand-in model above.
+  # The engine's command line, as ghostd asks it: start and hold.
   install -m 755 "$stand_in_dir/../../daemon/dev/stand-in-local-ai" "$root/bin/omarchy-local-ai"
 
   # A spare port for ghostd.
@@ -93,7 +97,8 @@ stand_in_ghostd() {
   # `stand_in_events`, when the caller sets it, is the config's `events`: the watch commands this ghostd runs.
   printf '{"remote":{"owner":"%s"},"events":%s}\n' "$stand_in_owner" "${stand_in_events:-{\}}" > "$XDG_CONFIG_HOME/ghost/config.json"
   # No session bus: nothing ghostd might announce reaches the desktop this runs from.
-  PATH=$root/bin:$tools DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
+  PATH=$root/bin:$tools GHOST_PROVIDER=$stand_in_repo/packages/provider/dist/provider.mjs \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
     "$stand_in_ghostd_binary" > "$root/ghostd.log" 2>&1 &
   daemon_pid=$!
   local token_file=$XDG_STATE_HOME/ghost/api-token ready=0

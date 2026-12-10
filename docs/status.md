@@ -7,9 +7,11 @@ Answers show source cards for the items the ghost looked at
 data lives. Current direction:
 
 - Local model first (via Omarchy's engine), with an owner-chosen cloud model
-  (`ghost model cloud`) on machines that cannot run one; never silent fallback.
-  Every turn runs through `pi` with Ghost's prompt and two tools (shell and
-  question).
+  (`ghost model <provider>/<model>`) on machines that cannot run one; never
+  silent fallback. Every turn runs in Ghost's Rust loop and tools over a
+  bundled `@earendil-works/pi-ai` provider bridge (`packages/provider`,
+  sharing `~/.pi/agent/auth.json` with `pi`), with no `pi-coding-agent`
+  dependency.
 - Background workers (`ghost-job-*` systemd units) handle tasks longer than a
   minute, running coding agents in auto mode when judgment is needed.
 - One continuous conversation (no threads), with handoffs updating the owner's
@@ -48,9 +50,18 @@ Git history.
   stand-ins only, not the live install.
 - Local model via Omarchy's engine: Omarchy's engine does not yet run on the
   owner's machines (no Apple Silicon support; no supported GPU on the
-  ThinkPad), so every machine currently uses `ghost model cloud`. The engine
-  integration is proven on a stand-in only, and prompts taking more than five
-  minutes to read on a local model are untested.
+  ThinkPad), so every machine currently uses a named cloud model
+  (`ghost model <provider>/<model>`). The engine integration is proven on a
+  stand-in only, and prompts taking more than five minutes to read on a local
+  model are untested.
+- Bundled `@earendil-works/pi-ai` provider bridge (`packages/provider`):
+  interactive OAuth sign-in (`ghost model login`) and real cloud streaming
+  against live Anthropic/OpenAI/Google endpoints are not yet verified end to
+  end on the live install (tested against a stand-in OpenAI-compatible server
+  and local `~/.pi/agent/auth.json` discovery). Note for next release:
+  `omacom/omarchy-pkgs`'s `pkgbuilds/ghost/PKGBUILD` needs a PR swapping
+  `pi-coding-agent` for `nodejs` in `depends` and adding `npm` to `makedepends`
+  (matching `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in`).
 - Prompt and recipe wording: the Simplified Technical English rewrite of the
   seed, policy sections, handoff prompt, and `self`/`background`/`memory`
   recipes has not been evaluated on a real model.
