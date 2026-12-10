@@ -382,6 +382,7 @@ function show(error) {
 }
 
 function openChat() {
+  cancelScheduledDraw();
   events?.close();
   events = null;
   // A turn left behind runs on; back here, the transcript shows it.
@@ -631,15 +632,39 @@ function fillInbox(node, item) {
 
 const fill = { owner: fillOwner, hook: fillHook, inbox: fillInbox, ghost: fillGhost };
 
+let cachedPageMessages = null, cachedPageThread = [];
+function pageThread() {
+  if (cachedPageMessages !== page.messages) {
+    cachedPageMessages = page.messages;
+    cachedPageThread = thread(page.messages);
+  }
+  return cachedPageThread;
+}
+
+let drawFrame = 0;
+function cancelScheduledDraw() {
+  if (!drawFrame) return;
+  cancelAnimationFrame(drawFrame);
+  drawFrame = 0;
+}
+function scheduleDraw() {
+  if (drawFrame) return;
+  drawFrame = requestAnimationFrame(() => {
+    drawFrame = 0;
+    draw();
+  });
+}
+
 /**
  * Draws the thread: the transcript read so far, then this page's running
  * turn. It follows the newest message only for a reader already at the bottom.
  */
 function draw() {
+  cancelScheduledDraw();
   // Where the reader is now, not only where the last scroll event left them.
   const stick = following && atBottom();
   const live = liveHere() ? thread(turn.messages) : [];
-  const items = asking(thread(page.messages), openQuestion()).concat(live);
+  const items = asking(pageThread(), openQuestion()).concat(live);
   // A turn that just ended comes back from the transcript under its own keys: what was open in it stays open.
   const ended = live.length ? [] : [...nodes].filter(([key]) => key.startsWith("live")).map(([, node]) => !!node.work?.open);
   let at = earlier;
@@ -680,22 +705,29 @@ function draw() {
 }
 
 /** The ghost at work, as a messaging app shows someone typing: the command running now and for how long. */
-let clock = 0;
+let clock = 0, clockSince = 0;
 function drawTyping() {
-  clearInterval(clock);
   const mine = liveHere() ? turn : null;
   typing.hidden = mine ? mine.quiet : !conv()?.running;
-  if (typing.hidden) return;
+  if (typing.hidden) {
+    if (clock) { clearInterval(clock); clock = 0; clockSince = 0; }
+    return;
+  }
   const text = mine?.now?.text || "", what = $("typing-what");
   // Said once per change: a status that is rewritten is announced again.
   if (what.textContent !== (text || "Working")) what.textContent = text || "Working";
   what.classList.toggle("sr", !text);
+  const since = mine?.now?.since || 0;
   const tick = () => {
-    const s = mine?.now ? Math.floor((Date.now() - mine.now.since) / 1000) : 0;
+    const s = since ? Math.floor((Date.now() - since) / 1000) : 0;
     $("typing-for").textContent = s < 1 ? "" : s < 60 ? s + "s" : Math.floor(s / 60) + "m " + (s % 60) + "s";
   };
-  tick();
-  if (mine?.now) clock = setInterval(tick, 1000);
+  if (since !== clockSince || (since && !clock)) {
+    if (clock) { clearInterval(clock); clock = 0; }
+    clockSince = since;
+    tick();
+    if (since) clock = setInterval(tick, 1000);
+  }
 }
 
 /** The header, the ghost's open question, and what the composer offers. */
@@ -712,7 +744,7 @@ function drawMeta() {
   if (question) {
     // The ghost's reply says its question; the panel does not repeat the last bubble.
     $("question-text").textContent = question.text;
-    $("question-text").hidden = !!thread(page.messages).at(-1)?.text?.includes(question.text);
+    $("question-text").hidden = !!pageThread().at(-1)?.text?.includes(question.text);
     const options = $("question-options");
     options.replaceChildren();
     for (const option of question.options || []) {
@@ -795,12 +827,17 @@ async function shrink(file) {
   if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) return file;
   const bitmap = await createImageBitmap(file).catch(() => null);
   if (!bitmap) return file;
-  const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
-  if (scale === 1 && file.size < 2e6) return file;
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.round(bitmap.width * scale);
-  canvas.height = Math.round(bitmap.height * scale);
-  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  let canvas;
+  try {
+    const scale = Math.min(1, 2048 / Math.max(bitmap.width, bitmap.height));
+    if (scale === 1 && file.size < 2e6) return file;
+    canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  } finally {
+    bitmap.close();
+  }
   return new Promise((resolve) => canvas.toBlob((blob) => resolve(blob || file), "image/jpeg", 0.85));
 }
 
@@ -867,13 +904,16 @@ async function submit() {
   sending = true;
   show("");
   refresh();
+  const host = route;
   try {
-    if (runningHere() && (await queue())) return;
+    const message = await compose(host);
+    if (route !== host) return;
+    if (runningHere() && (await queue(host, message))) return;
     try {
-      await send();
+      await send(host, message);
     } catch (error) {
       // A turn another device started: this joins it as its next pass.
-      if (error.code !== "conversation_busy" || !(await queue())) throw error;
+      if (error.code !== "conversation_busy" || !(await queue(host, message))) throw error;
     }
   } finally {
     sending = false;
@@ -882,9 +922,7 @@ async function submit() {
 }
 
 /** Adds the composer to the running turn as its next pass; false when the turn has already ended. */
-async function queue() {
-  const host = route;
-  const message = await compose(host);
+async function queue(host, message) {
   try {
     await api(host, "/conversation/queue", { method: "POST", body: { text: message } });
   } catch (error) {
@@ -926,9 +964,7 @@ async function stop() {
   showQueue([]);
 }
 
-async function send() {
-  const host = route;
-  const message = await compose(host);
+async function send(host, message) {
   const mine = { host, shown: route === host, messages: [], now: null, quiet: false };
   fold(mine.messages, { type: "owner_message", text: message });
   // The turn is this page's before the machine hears of it: a transcript read crossing the request would show the message twice.
@@ -966,9 +1002,10 @@ async function send() {
       else if (["pass", "thinking", "tool_execution_start", "owner_message"].includes(ev.type)) mine.quiet = false;
       if (!mine.shown) continue; // Drained off screen: the transcript shows it when read again.
       if (ev.type === "queue") showQueue(ev.followUp || []);
-      else draw();
+      else scheduleDraw();
     }
   } finally {
+    cancelScheduledDraw();
     turn = null;
     if (route === host) {
       showQueue([]);

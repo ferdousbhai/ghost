@@ -248,6 +248,12 @@ pub fn find(env: &Env, home: &Path, run: &TailscaleRunner) -> Result<Found, NotF
     Ok(Found { ghosts, in_use })
 }
 
+/// The name of the remote machine whose ghost answers here (`$GHOST_AT` or `config.json`), or None for this machine's
+/// own ghost (or while the config cannot be read). Unlike `Client::discover`, this reads no token file.
+pub fn remote_machine(env: &Env, home: &Path) -> Option<String> {
+    load_config(&Overrides::default(), env, home).ok()?.ghost.map(|address| address.machine().to_string())
+}
+
 /// Whether this machine has nothing of its own to ask: no address of another's
 /// ghost is set, no model is set up with Omarchy's engine,
 /// and no cloud model is chosen, so nothing here could answer a turn, whether or not its daemon runs. False while the config cannot be

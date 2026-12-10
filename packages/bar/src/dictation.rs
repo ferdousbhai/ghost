@@ -2,6 +2,7 @@
 //! it with, and starting it for a click. The bar has no speech of its own; dictation types what it hears into the
 //! prompt as it types into any focused field.
 
+use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 
 use gtk::{gio, glib};
@@ -20,7 +21,10 @@ pub fn installed() -> bool {
 
 /// Start dictation, or end it and have what was heard typed.
 pub fn toggle() {
-    let _ = Command::new("omarchy-dictation").arg("toggle").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let _ = gio::Subprocess::newv(
+        &[OsStr::new("omarchy-dictation"), OsStr::new("toggle")],
+        gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+    );
 }
 
 /// A key as its cap reads: `SPACE` is Space, `x` is X, `Alt_R` is Right Alt.
@@ -33,7 +37,13 @@ fn cap(key: &str) -> String {
         "control" => "Ctrl".to_string(),
         "return" => "Enter".to_string(),
         lower if lower.chars().count() == 1 || (lower.starts_with('f') && lower[1..].parse::<u8>().is_ok()) => lower.to_uppercase(),
-        lower => lower[..1].to_uppercase() + &lower[1..],
+        lower => {
+            let mut chars = lower.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
     };
     if right { format!("Right {name}") } else { name }
 }
@@ -77,6 +87,7 @@ mod tests {
         assert_eq!(keys_of(&json!([bind(69, "x", TOGGLE)])), Some(vec!["Super".into(), "Ctrl".into(), "Shift".into(), "X".into()]));
         assert_eq!(keys_of(&json!([bind(0, "F9", TOGGLE)])), Some(vec!["F9".to_string()]));
         assert_eq!(keys_of(&json!([bind(0, "Alt_R", TOGGLE)])), Some(vec!["Right Alt".to_string()]));
+        assert_eq!(cap("élan"), "Élan");
     }
 
     #[test]

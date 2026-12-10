@@ -80,13 +80,11 @@ export async function enable(hosts) {
   }
   const subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: publicPoint(key) });
   const mine = { subscription, key };
-  const taken = [];
-  for (const host of hosts) {
-    try {
-      await api(host, "/push/subscription", { method: "PUT", body: body(mine) });
-      taken.push(host);
-    } catch {}
-  }
+  const payload = body(mine);
+  const results = await Promise.all(
+    hosts.map((host) => api(host, "/push/subscription", { method: "PUT", body: payload }).then(() => host, () => null)),
+  );
+  const taken = results.filter(Boolean);
   let test = null;
   if (taken.length) test = await api(taken[0], "/push/test", { method: "POST", body: { endpoint: subscription.endpoint } }).catch(() => null);
   return { taken, test };

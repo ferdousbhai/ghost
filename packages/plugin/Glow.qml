@@ -198,9 +198,8 @@ Item {
 
           Connections {
             target: root
+            // `phase` advances on every frame while `root.lit` is true, carrying `front` and `flare` with it.
             function onPhaseChanged() { edgeWindow.paint() }
-            function onFrontChanged() { edgeWindow.paint() }
-            function onFlareChanged() { edgeWindow.paint() }
           }
           onVisibleChanged: edgeWindow.paint()
 

@@ -18,11 +18,18 @@ export class MachineError extends Error {
 export function normalizeHost(input, tailnet = "") {
   let value = String(input || "").trim().toLowerCase();
   value = value.replace(/^[a-z]+:\/\//, "").replace(/[/?#].*$/, "");
-  const [rawName, port = ""] = value.split(":");
+  const parts = value.split(":");
+  if (parts.length > 2) return null;
+  const [rawName, port = ""] = parts;
   let name = (rawName || "").replace(/\.$/, "");
-  if (!name || !/^[a-z0-9.-]+$/.test(name) || (port && !/^\d{1,5}$/.test(port))) return null;
+  if (!name) return null;
+  if (port) {
+    const num = Number(port);
+    if (!/^\d{1,5}$/.test(port) || num < 1 || num > 65535) return null;
+  }
   if (!name.includes(".") && tailnet) name += "." + tailnet;
-  if (!name.endsWith(".ts.net")) return null;
+  if (name.length > 253 || !name.endsWith(".ts.net")) return null;
+  if (name.split(".").some((part) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))) return null;
   return port && port !== "443" ? name + ":" + port : name;
 }
 

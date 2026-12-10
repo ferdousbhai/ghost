@@ -23,7 +23,77 @@ fn client() -> Result<Client, ClientError> {
 /// The name of the machine the ghost is on when it is not this one; none too while the config cannot be read, which
 /// the first request says.
 pub fn machine() -> Option<String> {
-    client().ok()?.machine().map(str::to_string)
+    let env = env::current();
+    ghosts::remote_machine(&env, &env::home(&env))
+}
+
+/// The daemon's current conversation, ghost summary, and status, fetched concurrently through one discovered client.
+pub struct Settled {
+    pub transcript: Result<Value, String>,
+    pub conversation: Value,
+    pub ghost: Value,
+    pub status: Value,
+    pub machine: Option<String>,
+}
+
+/// Where the conversation's newest page starts, when `page`, read from its oldest message, is not all of it.
+pub fn newest_from(page: &Value) -> Option<u64> {
+    let count = page["messages"].as_array().map_or(0, Vec::len) as u64;
+    (page["truncated"] == true).then(|| page["total"].as_u64().unwrap_or(0).saturating_sub(count))
+}
+
+/// Fetch the newest transcript page, conversation summary, ghost summary, and daemon status in parallel.
+pub async fn settle(page_size: u64) -> Settled {
+    let fetch = move || {
+        let client = match client() {
+            Ok(client) => client,
+            Err(error) => {
+                return Settled {
+                    transcript: Err(error.to_string()),
+                    conversation: Value::Null,
+                    ghost: Value::Null,
+                    status: Value::Null,
+                    machine: None,
+                };
+            }
+        };
+        let machine = client.machine().map(str::to_string);
+        std::thread::scope(|scope| {
+            let mut c_tx = client.clone();
+            let transcript = scope.spawn(move || {
+                let first = c_tx.request("GET", &format!("/api/conversation/transcript?limit={page_size}&offset=0"), None, Some(CONTROL_TIMEOUT))?;
+                match newest_from(&first) {
+                    Some(from) => {
+                        c_tx.request("GET", &format!("/api/conversation/transcript?limit={page_size}&offset={from}"), None, Some(CONTROL_TIMEOUT))
+                    }
+                    None => Ok(first),
+                }
+            });
+            let mut c_conv = client.clone();
+            let conversation = scope.spawn(move || c_conv.request("GET", "/api/conversation", None, Some(CONTROL_TIMEOUT)).unwrap_or(Value::Null));
+            let mut c_ghost = client.clone();
+            let ghost = scope.spawn(move || c_ghost.request("GET", "/api/ghost", None, Some(CONTROL_TIMEOUT)).unwrap_or(Value::Null));
+            let mut c_status = client;
+            let status = c_status.request("GET", "/api/status", None, Some(CONTROL_TIMEOUT)).unwrap_or(Value::Null);
+            Settled {
+                transcript: transcript
+                    .join()
+                    .unwrap_or_else(|_| Err(ClientError::Protocol("The request was lost.".into())))
+                    .map_err(|error| error.to_string()),
+                conversation: conversation.join().unwrap_or(Value::Null),
+                ghost: ghost.join().unwrap_or(Value::Null),
+                status,
+                machine,
+            }
+        })
+    };
+    gio::spawn_blocking(fetch).await.unwrap_or_else(|_| Settled {
+        transcript: Err("The request was lost.".to_string()),
+        conversation: Value::Null,
+        ghost: Value::Null,
+        status: Value::Null,
+        machine: None,
+    })
 }
 
 /// Whether this machine has nothing of its own to ask: no model, and no ghost on another machine set.

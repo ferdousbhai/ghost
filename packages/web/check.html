@@ -64,6 +64,12 @@ try {
   equal(normalizeHost("box"), null, "bare name with no tailnet");
   equal(normalizeHost("evil.example.com"), null, "a host off the tailnet");
   equal(normalizeHost("a.ts.net:99999x"), null, "a bad port");
+  equal(normalizeHost("a.ts.net:0"), null, "port zero");
+  equal(normalizeHost("a.ts.net:70000"), null, "port above 65535");
+  equal(normalizeHost(".ts.net"), null, "leading dot");
+  equal(normalizeHost("a..ts.net"), null, "empty label");
+  equal(normalizeHost("-bad.tail1.ts.net"), null, "leading hyphen");
+  equal(normalizeHost("a.ts.net:1:2"), null, "extra colon");
   equal(tailnetOf("alarm.tail58bdd3.ts.net:8443"), "tail58bdd3.ts.net", "tailnetOf");
   equal(shortName("alarm.tail58bdd3.ts.net:8443"), "alarm", "shortName");
 

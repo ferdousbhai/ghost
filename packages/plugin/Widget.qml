@@ -7,9 +7,8 @@
 // A click summons the bar's prompt (ghost-bar), since asking is the one
 // thing done with a ghost. A right click drops a card (Card.qml): what
 // answers, what it is doing with Stop, its question with the answers to
-// pick from, and whether a phone can reach it. It shows no word of the
-// conversation but an open question, and it has no settings: which model
-// answers is chosen in a terminal, where what that costs is said.
+// pick from, choosing or adding a model/provider, and whether a phone can
+// reach it. It shows no word of the conversation but an open question.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -140,7 +139,7 @@ BarWidget {
   // Whether a phone can reach the ghost is asked of it when the card opens,
   // never on a timer: it means asking Tailscale.
   property var reach: null
-  onPopupOpenChanged: if (popupOpen) { reach = null; reaching.running = true; listing.running = true; loadProviders() }
+  onPopupOpenChanged: if (popupOpen && fresh) { reach = null; reaching.running = true; listing.running = true; loadProviders() }
 
   // The models the owner can choose from, asked of pi (through `ghost model list`) when the card opens: those of
   // the providers pi is signed in to, each `{ provider, model }`. A name is

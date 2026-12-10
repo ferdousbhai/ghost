@@ -381,3 +381,15 @@ fn only_a_machine_with_no_model_and_no_ghost_set_is_wanting_and_is_offered_the_g
     // Or why none can be looked for.
     assert_eq!(others(&scratch.env, &scratch.dir, &failing(CommandFailure::Missing)), Err(Tailnet::Missing));
 }
+
+#[test]
+fn remote_machine_reads_ghost_at_or_config_without_a_token() {
+    let mut scratch = Scratch::new();
+    assert_eq!(remote_machine(&scratch.env, &scratch.dir), None);
+    scratch.write_config(json!({ "ghost": "beelink.tail1234.ts.net" }));
+    assert_eq!(remote_machine(&scratch.env, &scratch.dir).as_deref(), Some("beelink"));
+    scratch.env.insert("GHOST_AT".into(), "alarm.tail1234.ts.net".into());
+    assert_eq!(remote_machine(&scratch.env, &scratch.dir).as_deref(), Some("alarm"));
+    scratch.write_config(json!({ "prot": 1 }));
+    assert_eq!(remote_machine(&scratch.env, &scratch.dir), None);
+}

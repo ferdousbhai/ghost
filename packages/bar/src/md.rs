@@ -39,9 +39,8 @@ fn blocks(md: &str) -> Vec<Block> {
     let mut in_item = false;
     let mut item_marker = String::new();
     let mut heading = false;
-    let mut code: Option<String> = None;
-    // The fence said `diff`: the lines a document gained and lost.
-    let mut diff = false;
+    // Active code block: its text and whether the fence said `diff`.
+    let mut code: Option<(String, bool)> = None;
     let flush = |cur: &mut String, out: &mut Vec<Block>, heading: bool, in_item: bool, lists: &Vec<Option<u64>>, marker: &str| {
         let markup = cur.trim().to_owned();
         cur.clear();
@@ -91,11 +90,11 @@ fn blocks(md: &str) -> Vec<Block> {
             Event::End(TagEnd::Paragraph) => flush(&mut cur, &mut out, heading, in_item, &lists, &item_marker),
             Event::Start(Tag::CodeBlock(kind)) => {
                 flush(&mut cur, &mut out, heading, in_item, &lists, &item_marker);
-                code = Some(String::new());
-                diff = matches!(&kind, pulldown_cmark::CodeBlockKind::Fenced(language) if language.as_ref() == "diff");
+                let diff = matches!(&kind, pulldown_cmark::CodeBlockKind::Fenced(language) if language.as_ref() == "diff");
+                code = Some((String::new(), diff));
             }
             Event::End(TagEnd::CodeBlock) => {
-                if let Some(c) = code.take() {
+                if let Some((c, diff)) = code.take() {
                     let escaped = |line: &str| glib::markup_escape_text(line).to_string();
                     let markup = if diff {
                         // An added line and a removed one are told apart at a glance, on a dark theme or a light one.
@@ -126,7 +125,7 @@ fn blocks(md: &str) -> Vec<Block> {
             Event::End(TagEnd::Strikethrough) => cur.push_str("</s>"),
             Event::Code(t) => cur.push_str(&format!("<tt>{}</tt>", glib::markup_escape_text(&t))),
             Event::Text(t) => match code.as_mut() {
-                Some(c) => c.push_str(&t),
+                Some((c, _)) => c.push_str(&t),
                 None => cur.push_str(&glib::markup_escape_text(&t)),
             },
             Event::SoftBreak => cur.push(' '),
