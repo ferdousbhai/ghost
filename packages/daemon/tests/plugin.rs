@@ -66,7 +66,18 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     // A model's name is pi's, read from a command's output: only letters, digits and a few signs are kept, and the
     // one chosen is one argument of `ghost model`.
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", String(provider) + "/" + String(model)]"#));
+    assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "local"]"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9._:@-]{1,64}$/.test(provider)"#));
+    // Provider sign-in and sign-out validate the provider name strictly before launching the floating terminal or CLI.
+    assert!(widget.contains(r#"command: ["ghost", "model", "providers", "--json"]"#));
+    assert!(widget.contains(r#"if (!/^[A-Za-z0-9._-]{1,64}$/.test(clean)) return"#));
+    assert!(widget.contains(r#"loggingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost", "model", "login", clean]"#));
+    assert!(widget.contains(r#"loggingOut.command = ["ghost", "model", "logout", "-q", clean]"#));
+    // The Model section is always shown while ghostd runs (including Local, + Add provider, and sign-out).
+    assert!(!card.contains("card.widget.providers.length > 0"));
+    assert!(card.contains(r#"card.words.t("card.model.local")"#));
+    assert!(card.contains(r#"card.words.t("card.provider.add")"#));
+    assert!(card.contains(r#"card.words.t("card.signout")"#));
     // Restart uses systemd's own fixed command, with no shell or dynamic arguments.
     assert!(widget.contains(r#"command: ["systemctl", "--user", "restart", "ghostd.service"]"#));
     assert!(card.contains("visible: card.widget.restartNeeded") && card.contains("visible: !card.widget.running"));

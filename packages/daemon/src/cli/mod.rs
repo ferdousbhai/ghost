@@ -287,8 +287,8 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "model",
-            "model [local|cloud|<model>|list|login <provider> [--api-key] [--no-browser]] [--json] [-q]",
-            "Say what answers the ghost's turns, or choose it; list pi's signed-in models, or sign in to a provider.",
+            "model [local|cloud|<model>|list|providers|login|logout] [--api-key] [--no-browser] [--json] [-q]",
+            "Say or choose what answers; list models or providers, login [provider], or logout <provider>.",
             "ghost model anthropic/claude-opus-5-5",
             (0, 2),
             &["api-key", "no-browser"],

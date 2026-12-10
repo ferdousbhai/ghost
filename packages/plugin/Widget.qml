@@ -122,6 +122,8 @@ BarWidget {
   readonly property string standing: strings.t("state." + state_)
   // The name of what answers, as ghostd has it from pi; "" where it has none.
   readonly property string answering: fresh && said.model && typeof said.model === "object" ? clipped(said.model.name, nameLength) : ""
+  readonly property string modelWhere: fresh && said.model && typeof said.model === "object" ? clipped(said.model.where, 16) : ""
+  readonly property bool isLocal: modelWhere === "local"
   // What answers, in a line.
   readonly property string answers: {
     if (!fresh) return ""
@@ -138,7 +140,7 @@ BarWidget {
   // Whether a phone can reach the ghost is asked of it when the card opens,
   // never on a timer: it means asking Tailscale.
   property var reach: null
-  onPopupOpenChanged: if (popupOpen) { reach = null; reaching.running = true; listing.running = true }
+  onPopupOpenChanged: if (popupOpen) { reach = null; reaching.running = true; listing.running = true; loadProviders() }
 
   // The models the owner can choose from, asked of pi (through `ghost model list`) when the card opens: those of
   // the providers pi is signed in to, each `{ provider, model }`. A name is
@@ -186,6 +188,32 @@ BarWidget {
       }
     }
   }
+  // Every valid provider pi knows, with whether it is signed in: asked via `ghost model providers --json`.
+  property var allProviders: []
+  property bool loadingProviders: false
+  function loadProviders() {
+    loadingProviders = true
+    probingProviders.running = true
+  }
+  Process {
+    id: probingProviders
+    command: ["ghost", "model", "providers", "--json"]
+    onExited: root.loadingProviders = false
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var kept = []
+        try {
+          var listed = JSON.parse(String(text)).providers
+          for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 200; i++) {
+            var name = String(listed[i].provider || "")
+            if (/^[A-Za-z0-9._-]{1,64}$/.test(name)) kept.push({ provider: name, signedIn: listed[i].signedIn === true })
+          }
+        } catch (e) { kept = [] }
+        root.allProviders = kept
+        root.loadingProviders = false
+      }
+    }
+  }
   // What arrived and waits, asked of ghostd (through `ghost inbox`) when the card's line of it is clicked, never
   // on a timer: who each is from and its first line, other people's words, eight of them at most.
   property var arrived: []
@@ -219,6 +247,38 @@ BarWidget {
   function choose(provider, model) {
     choosing.command = ["ghost", "model", "-q", String(provider) + "/" + String(model)]
     choosing.running = true
+  }
+  function chooseLocal() {
+    choosing.command = ["ghost", "model", "-q", "local"]
+    choosing.running = true
+  }
+  // Provider sign-in runs in a floating terminal so secrets never pass through QML or ghostd.
+  Process {
+    id: loggingIn
+    onExited: {
+      listing.running = true
+      root.loadProviders()
+    }
+  }
+  function loginProvider(name) {
+    var clean = String(name)
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(clean)) return
+    popupOpen = false
+    loggingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost", "model", "login", clean]
+    loggingIn.running = true
+  }
+  Process {
+    id: loggingOut
+    onExited: {
+      listing.running = true
+      root.loadProviders()
+    }
+  }
+  function logoutProvider(name) {
+    var clean = String(name)
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(clean)) return
+    loggingOut.command = ["ghost", "model", "logout", "-q", clean]
+    loggingOut.running = true
   }
   Process {
     id: reaching

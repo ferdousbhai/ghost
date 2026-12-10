@@ -246,18 +246,22 @@ copy. While a turn runs, the icon's tooltip says what the ghost is doing: the
 description of the command it runs, or the line it is thinking or writing, with no angle
 bracket of it, since the bar's tooltip may read markup; it leads with running
 workers and `Restart needed` when either holds. The card shows no word of the conversation but an open question. It has one
-setting, the model, as a drop-down: a row that names the model in use and
-opens on the providers pi is signed in to (read with `ghost model list
---json` when the card opens) and the models of the one picked, in a list
-that scrolls: of each model its latest version only (`latest` in that
-JSON: `claude-fable-5-2` and not `-5` or `-5-1`, a dated copy counted as
-its plain model), in pi's own order, with the one in use first and marked.
-Every version is in `ghost model list`. A click on a model chooses
-it with `ghost model <provider>/<model>`. Nothing ranks the models: pi's
-list has no dates, and a ranking by the names, and then by a public
+setting, the model, shown whenever `ghostd` runs, as a drop-down: a row that
+names the model in use and opens on `Local` (`ghost model local`), the
+providers pi is signed in to (read with `ghost model list --json` when the card
+opens), and `+ Add provider` (read with `ghost model providers --json`).
+Picking a signed-in provider shows its models in a list that scrolls: of each
+model its latest version only (`latest` in that JSON: `claude-fable-5-2` and
+not `-5` or `-5-1`, a dated copy counted as its plain model), in pi's own
+order, with the one in use first and marked, and a Sign out button (`ghost
+model logout <provider>`). Every version is in `ghost model list`. A click on a
+model chooses it with `ghost model <provider>/<model>`. Nothing ranks the
+models: pi's list has no dates, and a ranking by the names, and then by a public
 catalog's release dates and prices, each left out a model the owner wanted
-(2026-12-01). Signing in to a provider is a terminal's: the card says the
-command.
+(2026-12-01). Clicking a provider under `+ Add provider` launches
+`omarchy-launch-floating-terminal-with-presentation ghost model login
+<provider>` (provider names strictly validated) so secrets stay out of QML and
+`ghostd`, and refreshes the lists when it exits.
 
 The same plugin is a service too (`Glow.qml`): when a turn ends with
 something for the owner, an answer not yet looked at or a question, a ring
@@ -282,8 +286,9 @@ wait in the [inbox](#inbox), `workers` how many of the ghost's
 minute and as each turn ends), and `restartNeeded` as in `GET /api/status`
 (checked on each write). A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the
-`ghost` command line (`say`, `stop`, and `status --json` for reach, asked
-only when the card opens) and `systemctl --user restart ghostd.service` for
+`ghost` command line (`say`, `stop`, `model`, and `status --json` for reach, asked
+only when the card opens), `omarchy-launch-floating-terminal-with-presentation`
+for provider sign-in, and `systemctl --user restart ghostd.service` for
 Restart, each word of the model's or a file's its own
 argument and never part of a shell's line.
 
@@ -906,10 +911,16 @@ model is set up, and not when one fails.
 
 The models and the sign in are pi's, and Ghost keeps neither: `ghost model
 list [search]` is `pi --list-models` (the models of providers pi is signed in
-to), and `ghost model login <provider> [--api-key] [--no-browser]` is `pi auth
-login <provider> [--api-key] [--no-browser]`, each run for the owner on the
-machine the command is typed on. When pi's own model is one it is not signed in
-to, pi answers on another that is; naming the model says which.
+to), `ghost model providers [--json]` lists pi's valid providers and which are
+signed in (`{ providers: [{ provider, signedIn }] }` under `--json`), `ghost
+model login [provider] [--api-key] [--no-browser]` is `pi auth login <provider>
+[--api-key] [--no-browser]` (with no provider at a terminal, it lists
+providers, lets the owner pick one and a sign-in method unless flags were
+given, signs in, and offers to switch to one of that provider's models), and
+`ghost model logout <provider>` is `pi auth logout <provider>`, removing pi's
+stored credentials for that provider. All four run for the owner on the machine
+the command is typed on. When pi's own model is one it is not signed in to, pi
+answers on another that is; naming the model says which.
 
 The choice is the owner's, made with `ghost model cloud` (the model pi is set to) or
 `ghost model <provider>/<model>` (that one), and undone with
