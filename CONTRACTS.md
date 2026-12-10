@@ -807,9 +807,10 @@ icons. Removing it preserves owner data.
   and breathing while a turn runs, red while a question waits. A turn that
   failed is a card edged in red, and a provider's reply kept whole in the
   log is shown as its message. Once the ghost has a message
-  the bar shrinks by itself to a capsule where the prompt was and leaves
-  the screen to the owner while the ghost works: the ghost in the widget's
-  yellow and what it is doing now, then in its red with "Stopped",
+  the bar stays open so the owner can watch what it is doing and what it writes.
+  Pressing Escape or clicking off the bar while a turn runs shrinks it to a
+  capsule where the prompt was and leaves the screen to the owner: the ghost in
+  the widget's yellow and what it is doing now, then in its red with "Stopped",
   "Asking you" or "Stuck". "Stopped" (the turn ended, whether or not the
   ghost got what it set out to do) leaves the screen by itself after a few
   seconds, with the widget still lit; the other two stay. The capsule takes no keyboard, and the pointer

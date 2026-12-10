@@ -90,16 +90,12 @@ for script in "${scripts[@]}"; do
   # where Omarchy's engine has set no model up.
   machine=$root/machine-${name%.jsonl}
   no_model=(GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
-  # The bar fades away once the ghost has a message, and broadway gives a window hidden and shown again no keyboard:
-  # only the script that is about the fade lets it, and presses no key after.
-  stays=(GHOST_BAR_STAYS=1)
-  [[ $name != fade.jsonl ]] || stays=()
   case $name in
     elsewhere.jsonl) elsewhere=(GHOST_AT="http://127.0.0.1:$serve_port" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token) ;;
     offer.jsonl | offer-click.jsonl) stand_in_tailnet "$machine" "http://localhost:$serve_port"; elsewhere=("${no_model[@]}"); qa_root=$machine ;;
     offer-none.jsonl) stand_in_tailnet "$machine"; elsewhere=("${no_model[@]}"); qa_root=$machine ;;
   esac
-  (cd "$shots" && exec env "${elsewhere[@]}" "${stays[@]}" TZ=UTC OMUI_QA_ROOT="$qa_root" \
+  (cd "$shots" && exec env "${elsewhere[@]}" TZ=UTC OMUI_QA_ROOT="$qa_root" \
     "$omui_qa" "$binary" "$script") &
   qa_pid=$!
   wait "$qa_pid" || status=$?

@@ -1,13 +1,17 @@
-# Once the ghost has the message the bar shrinks to its capsule while it works, and summoned again it shows what the
-# ghost said. Every other script runs with GHOST_BAR_STAYS, since broadway gives a window that was hidden and shown
-# again no keyboard, and they go on to press keys. dev/qa.sh runs it.
+# After Enter the bar stays open so the owner can watch live; pressing Escape mid-turn shrinks it to its capsule,
+# and summoning it again shows the turn and answer. dev/qa.sh runs it.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
 {"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"type","text":"When does the boat leave?"}
 {"do":"key","keys":"Return"}
-{"do":"wait","role":"button","name":"Dismiss","visible":true,"timeout_ms":15000}
+# Stays open on Enter: what was asked is visible and the capsule's Dismiss button is not.
+{"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
 {"do":"wait","role":"text-box","name":"Chat with your ghost","visible":false}
+{"do":"wait","role":"button","name":"Dismiss","visible":false}
+# Pressing Escape while the turn runs shrinks it to the capsule.
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"button","name":"Dismiss","visible":true,"timeout_ms":15000}
 {"do":"shot","path":"qa-bar-capsule.png"}
 {"do":"action","name":"app.summon"}
 {"do":"wait","role":"window","name":"Ghost","visible":true}

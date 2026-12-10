@@ -220,7 +220,7 @@ pub struct Bar {
     ghost: gtk::Label,
     /// The model that answers, at the prompt's end.
     model: gtk::Label,
-    /// What the bar shrinks to once the ghost has the message: the ghost, in the colour of what it is doing, the
+    /// What the bar shrinks to when put away mid-turn: the ghost, in the colour of what it is doing, the
     /// words for that, and a button that sends it off the screen.
     capsule: gtk::Box,
     capsule_ghost: gtk::Label,
@@ -662,11 +662,11 @@ impl Bar {
         }
     }
 
-    /// Off the screen. A turn that is running runs on, and is on screen again when the bar is summoned; an answer
-    /// that had ended is not, though Up brings it back.
+    /// Off the screen. While a turn is running, shrinks to the capsule so the screen is the owner's while the ghost
+    /// works; an answer that had ended is hidden, though Up brings it back.
     fn put_away(&self) {
         // A turn this bar is reading keeps its capsule.
-        if self.live.borrow().is_some() && self.shrinks() {
+        if self.live.borrow().is_some() {
             return self.shrink();
         }
         self.shown.set(self.shown.get() + 1);
@@ -676,13 +676,7 @@ impl Bar {
         }
     }
 
-    /// Whether the bar shrinks to its capsule. Not under GHOST_BAR_STAYS, which the scripted run sets where it goes
-    /// on to press keys.
-    fn shrinks(&self) -> bool {
-        std::env::var_os("GHOST_BAR_STAYS").is_none()
-    }
-
-    /// The ghost has the message and is working: the bar shrinks to its capsule and leaves the screen to the owner.
+    /// Put away while the ghost works: the bar shrinks to its capsule and leaves the screen to the owner.
     /// The capsule takes no keyboard, and the pointer only on itself. It says what the ghost is doing, and when the
     /// ghost has answered or asks; summoned (a click on it, or the key), the bar is whole again and shows the turn.
     fn shrink(&self) {
@@ -1212,10 +1206,6 @@ impl Bar {
             loop {
                 match events.try_recv() {
                     Ok(Ok(event)) => {
-                        // The daemon has the message: the screen is the owner's again while the ghost works.
-                        if !taken && this.shrinks() {
-                            this.shrink();
-                        }
                         taken = true;
                         closed |= matches!(event["type"].as_str(), Some("done" | "error"));
                         this.on_event(&event);

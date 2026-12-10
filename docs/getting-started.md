@@ -150,9 +150,10 @@ falling due). Google has no watcher yet: `gwscli` has no watch command.
 Nothing is watched until you name it, and the ghost never starts a turn for
 what arrives.
 
-Once you send a message the prompt shrinks to a small capsule and the screen
-is yours while the ghost works. The capsule says what the ghost is doing; a
-click on it brings the prompt back, and its × sends it away. The ghost's icon in Omarchy's bar is yellow while it works
+Once you send a message the bar stays open while the ghost works so you can
+watch it live. Pressing `Esc` or clicking off the bar mid-turn shrinks it to a
+small capsule so the screen is yours; the capsule says what the ghost is doing,
+a click on it brings the bar back, and its × sends it away. The ghost's icon in Omarchy's bar is yellow while it works
 and turns red when it has answered or has a question for you; a ring of
 light round the screen's edges says so too, for a few seconds. A click on it
 summons the prompt, with what the ghost said above it; a right click shows what
