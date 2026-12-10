@@ -24,6 +24,8 @@ pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 /// interval for admission and that opening; after it, reads wait for ever, so
 /// this never caps working time.
 const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// Upper bound on a single JSON control/transcript response body so a broken peer cannot OOM the client.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientError {
@@ -146,7 +148,10 @@ impl Client {
 
     /// A response body: null when empty, JSON when it parses, else its text.
     fn body_of(&self, response: &mut ClientResponse) -> Result<Value, ClientError> {
-        let text = response.text(u64::MAX).map_err(|error| self.unreachable(&error))?;
+        let text = response.text(MAX_RESPONSE_BYTES + 1).map_err(|error| self.unreachable(&error))?;
+        if text.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(ClientError::Protocol("daemon response exceeded maximum size".to_string()));
+        }
         if text.is_empty() {
             return Ok(Value::Null);
         }

@@ -288,11 +288,14 @@ pub(crate) fn bounded_entry(entry: &LogEntry) -> LogEntry {
     match &mut entry {
         LogEntry::User { text, .. } => bound_in_place(text),
         LogEntry::Command { output, .. } => bound_in_place(output),
-        LogEntry::Assistant { content, .. } => {
+        LogEntry::Assistant { content, error, .. } => {
             for part in content {
                 if let AssistantPart::Text { text } = part {
                     bound_in_place(text);
                 }
+            }
+            if error.as_deref() == Some("") {
+                *error = None;
             }
         }
         LogEntry::Conversation { .. } => {}

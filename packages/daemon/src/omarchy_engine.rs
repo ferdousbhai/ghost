@@ -17,6 +17,23 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const MAX_ENGINE_OUTPUT_BYTES: usize = 64 * 1024;
+const HOLD_RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+/// Append `chunk` while keeping the buffer within `MAX_ENGINE_OUTPUT_BYTES` (retaining the tail on overflow
+/// so the final error line is always kept).
+fn push_tail(out: &mut String, chunk: &str) {
+    out.push_str(chunk);
+    if out.len() > MAX_ENGINE_OUTPUT_BYTES {
+        let mut drop_from = out.len() - MAX_ENGINE_OUTPUT_BYTES;
+        while !out.is_char_boundary(drop_from) {
+            drop_from += 1;
+        }
+        out.drain(..drop_from);
+    }
+}
 
 /// The engine, as one owner's home holds it.
 #[derive(Clone)]
@@ -58,10 +75,21 @@ pub struct Hold(Option<Child>);
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        // `hold` ends when its standard input closes.
+        // `hold` ends when its standard input closes; bound the wait so a hung child cannot block a turn thread forever.
         if let Some(mut child) = self.0.take() {
             drop(child.stdin.take());
-            let _ = child.wait();
+            let deadline = Instant::now() + HOLD_RELEASE_WAIT;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) if Instant::now() >= deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
         }
     }
 }
@@ -147,7 +175,7 @@ impl Engine {
                     merge_stderr: true,
                     tick: false,
                 },
-                |chunk| said.push_str(chunk),
+                |chunk| push_tail(&mut said, chunk),
             );
             if abort.is_aborted() {
                 return Err("Turn aborted.".to_string());
@@ -173,7 +201,7 @@ impl Engine {
                 merge_stderr: true,
                 tick: false,
             },
-            |chunk| said.push_str(chunk),
+            |chunk| push_tail(&mut said, chunk),
         );
         if abort.is_aborted() {
             return Err("Turn aborted.".to_string());
@@ -345,5 +373,13 @@ pub(crate) mod tests {
                 .unwrap()
                 .starts_with("Omarchy's model M could not be started (/nowhere/omarchy-local-ai): ")
         );
+    }
+
+    #[test]
+    fn hold_drop_terminates_a_child_that_ignores_stdin_eof() {
+        let child = Command::new("/bin/sleep").arg("60").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let started = Instant::now();
+        drop(Hold(Some(child)));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

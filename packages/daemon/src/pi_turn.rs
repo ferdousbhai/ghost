@@ -616,9 +616,25 @@ impl Answerer for PiAnswerer {
     }
 
     fn complete(&self, prompt: &str, abort: &Abort) -> Result<String, String> {
+        const MAX_COMPLETE_BYTES: usize = 2 * 1024 * 1024;
         let files = self.files("", &[], &self.scratch)?;
         let mut answer = String::new();
-        self.with_model(None, abort, |served| self.run(&files, false, prompt, &files.0, &self.env, served, abort, |chunk| answer.push_str(chunk)))?;
+        self.with_model(None, abort, |served| {
+            self.run(&files, false, prompt, &files.0, &self.env, served, abort, |chunk| {
+                if answer.len() < MAX_COMPLETE_BYTES {
+                    let take = MAX_COMPLETE_BYTES - answer.len();
+                    if chunk.len() <= take {
+                        answer.push_str(chunk);
+                    } else {
+                        let mut end = take;
+                        while end > 0 && !chunk.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        answer.push_str(&chunk[..end]);
+                    }
+                }
+            })
+        })?;
         Ok(answer.trim().to_string())
     }
 
