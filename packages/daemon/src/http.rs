@@ -629,10 +629,14 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
     match (&mut stream, request.body) {
         (Connection::Plain(socket), Some(body)) => write_both(socket, head.as_bytes(), body)?,
         (Connection::Plain(socket), None) => socket.write_all(head.as_bytes())?,
-        (Connection::Tls(tls), Some(body)) => {
+        (Connection::Tls(tls), Some(body)) if body.len() <= 16_384 => {
             let mut message = head.into_bytes();
             message.extend_from_slice(body);
             tls.write_all(&message)?;
+        }
+        (Connection::Tls(tls), Some(body)) => {
+            tls.write_all(head.as_bytes())?;
+            tls.write_all(body)?;
         }
         (Connection::Tls(tls), None) => tls.write_all(head.as_bytes())?,
     }
@@ -854,52 +858,209 @@ mod tests {
     /// A TLS server on loopback, as Tailscale Serve is to a client, with a certificate for `localhost` made for
     /// one test and trusted nowhere else: `/events` streams one event and stays open until `release` is aborted,
     /// anything else answers JSON saying what `host` it was asked as. Returns its address and that certificate.
+    ///
+    /// Tests alone link system `libssl` (guaranteed alongside `libcurl`); shipped binaries never link it.
     fn tls_server(release: Abort) -> (SocketAddr, String) {
-        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let certificate = made.cert.der().clone();
-        let trusted = made.cert.pem();
-        let key = rustls::pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate.clone()], key)
-            .unwrap();
+        use std::ffi::{CString, c_char, c_int, c_uchar, c_uint, c_void};
+        use std::os::unix::io::AsRawFd;
+
+        const SSL_FILETYPE_PEM: c_int = 1;
+        const OPENSSL_NPN_NEGOTIATED: c_int = 1;
+        const SSL_TLSEXT_ERR_OK: c_int = 0;
+        const SSL_TLSEXT_ERR_NOACK: c_int = 3;
         // As Tailscale Serve does, it offers HTTP/2 first: the client must ask for HTTP/1.1 alone.
-        let mut config = config;
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let config = Arc::new(config);
+        const ALPN_PROTOS: &[u8] = b"\x02h2\x08http/1.1";
+
+        type AlpnSelectCb = unsafe extern "C" fn(
+            ssl: *mut c_void,
+            out: *mut *const c_uchar,
+            outlen: *mut c_uchar,
+            in_: *const c_uchar,
+            inlen: c_uint,
+            arg: *mut c_void,
+        ) -> c_int;
+
+        #[link(name = "ssl")]
+        unsafe extern "C" {
+            fn TLS_server_method() -> *const c_void;
+            fn SSL_CTX_new(meth: *const c_void) -> *mut c_void;
+            fn SSL_CTX_free(ctx: *mut c_void);
+            fn SSL_CTX_use_certificate_file(ctx: *mut c_void, file: *const c_char, kind: c_int) -> c_int;
+            fn SSL_CTX_use_PrivateKey_file(ctx: *mut c_void, file: *const c_char, kind: c_int) -> c_int;
+            fn SSL_CTX_set_alpn_select_cb(ctx: *mut c_void, cb: AlpnSelectCb, arg: *mut c_void);
+            fn SSL_select_next_proto(
+                out: *mut *mut c_uchar,
+                outlen: *mut c_uchar,
+                server: *const c_uchar,
+                server_len: c_uint,
+                client: *const c_uchar,
+                client_len: c_uint,
+            ) -> c_int;
+            fn SSL_new(ctx: *mut c_void) -> *mut c_void;
+            fn SSL_free(ssl: *mut c_void);
+            fn SSL_set_fd(ssl: *mut c_void, fd: c_int) -> c_int;
+            fn SSL_accept(ssl: *mut c_void) -> c_int;
+            fn SSL_read(ssl: *mut c_void, buf: *mut c_void, num: c_int) -> c_int;
+            fn SSL_write(ssl: *mut c_void, buf: *const c_void, num: c_int) -> c_int;
+            fn SSL_get0_alpn_selected(ssl: *const c_void, data: *mut *const c_uchar, len: *mut c_uint);
+            fn SSL_shutdown(ssl: *mut c_void) -> c_int;
+        }
+
+        unsafe extern "C" fn select_alpn(
+            _ssl: *mut c_void,
+            out: *mut *const c_uchar,
+            outlen: *mut c_uchar,
+            in_: *const c_uchar,
+            inlen: c_uint,
+            _arg: *mut c_void,
+        ) -> c_int {
+            let mut chosen: *mut c_uchar = std::ptr::null_mut();
+            // SAFETY: pointers are valid OpenSSL callback arguments and ALPN_PROTOS is static.
+            let matched = unsafe { SSL_select_next_proto(&mut chosen, outlen, ALPN_PROTOS.as_ptr(), ALPN_PROTOS.len() as c_uint, in_, inlen) };
+            if matched == OPENSSL_NPN_NEGOTIATED {
+                // SAFETY: `out` is a valid non-null pointer from OpenSSL.
+                unsafe { *out = chosen };
+                SSL_TLSEXT_ERR_OK
+            } else {
+                SSL_TLSEXT_ERR_NOACK
+            }
+        }
+
+        struct SslCtx(*mut c_void);
+        // SAFETY: OpenSSL SSL_CTX is safe to share across threads for SSL_new once configured.
+        unsafe impl Send for SslCtx {}
+        unsafe impl Sync for SslCtx {}
+        impl Drop for SslCtx {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was allocated by `SSL_CTX_new`.
+                unsafe { SSL_CTX_free(self.0) };
+            }
+        }
+
+        struct SslConn {
+            ssl: *mut c_void,
+            _socket: TcpStream,
+        }
+        impl SslConn {
+            fn read_byte(&self) -> Option<u8> {
+                let mut byte = 0u8;
+                // SAFETY: `self.ssl` is valid and `byte` is 1 writable byte.
+                let n = unsafe { SSL_read(self.ssl, (&mut byte as *mut u8).cast(), 1) };
+                (n == 1).then_some(byte)
+            }
+            fn write_all(&self, mut data: &[u8]) -> bool {
+                while !data.is_empty() {
+                    // SAFETY: `self.ssl` is valid and `data` points to `data.len()` readable bytes.
+                    let n = unsafe { SSL_write(self.ssl, data.as_ptr().cast(), data.len() as c_int) };
+                    if n <= 0 {
+                        return false;
+                    }
+                    data = &data[n as usize..];
+                }
+                true
+            }
+            fn alpn(&self) -> Option<String> {
+                let (mut ptr, mut len) = (std::ptr::null(), 0u32);
+                // SAFETY: `self.ssl` is a negotiated connection; OpenSSL sets `ptr` and `len`.
+                unsafe { SSL_get0_alpn_selected(self.ssl, &mut ptr, &mut len) };
+                if ptr.is_null() || len == 0 {
+                    return None;
+                }
+                // SAFETY: OpenSSL guarantees `ptr` points to `len` valid bytes owned by `self.ssl`.
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+                Some(String::from_utf8_lossy(slice).into_owned())
+            }
+        }
+        impl Drop for SslConn {
+            fn drop(&mut self) {
+                // SAFETY: `self.ssl` is freed before `_socket` is dropped (Rust drops fields in order).
+                unsafe {
+                    SSL_shutdown(self.ssl);
+                    SSL_free(self.ssl);
+                }
+            }
+        }
+
+        let tag = format!("ghost-tls-srv-{}-{}", std::process::id(), crate::random::uuid());
+        let cert_path = std::env::temp_dir().join(format!("{tag}.crt"));
+        let key_path = std::env::temp_dir().join(format!("{tag}.key"));
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+                "-addext",
+                "subjectAltName=DNS:localhost",
+                "-keyout",
+            ])
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("openssl req");
+        assert!(status.success(), "openssl req failed: {status}");
+        let trusted = std::fs::read_to_string(&cert_path).unwrap();
+        let cert_c = CString::new(cert_path.to_str().unwrap()).unwrap();
+        let key_c = CString::new(key_path.to_str().unwrap()).unwrap();
+        // SAFETY: OpenSSL server context setup with valid PEM file paths.
+        let ctx = unsafe {
+            let raw = SSL_CTX_new(TLS_server_method());
+            assert!(!raw.is_null(), "SSL_CTX_new failed");
+            assert_eq!(SSL_CTX_use_certificate_file(raw, cert_c.as_ptr(), SSL_FILETYPE_PEM), 1);
+            assert_eq!(SSL_CTX_use_PrivateKey_file(raw, key_c.as_ptr(), SSL_FILETYPE_PEM), 1);
+            SSL_CTX_set_alpn_select_cb(raw, select_alpn, std::ptr::null_mut());
+            Arc::new(SslCtx(raw))
+        };
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_file(&key_path);
+
         let listener = TcpListener::bind(local()).unwrap();
         let address = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             for socket in listener.incoming().flatten() {
-                let (config, release) = (config.clone(), release.clone());
+                let (ctx, release) = (ctx.clone(), release.clone());
                 std::thread::spawn(move || {
-                    let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), socket);
+                    // SAFETY: `ctx.0` is live for the thread; `socket` stays open inside `SslConn`.
+                    let ssl = unsafe { SSL_new(ctx.0) };
+                    if ssl.is_null() {
+                        return;
+                    }
+                    let conn = SslConn { ssl, _socket: socket };
+                    // SAFETY: `conn.ssl` and `_socket.as_raw_fd()` are both valid and owned by `conn`.
+                    if unsafe { SSL_set_fd(conn.ssl, conn._socket.as_raw_fd()) != 1 || SSL_accept(conn.ssl) != 1 } {
+                        return;
+                    }
                     // A client that does not trust the certificate ends the handshake, and so this read.
                     let mut head = Vec::new();
-                    let mut byte = [0u8; 1];
                     while !head.ends_with(b"\r\n\r\n") {
-                        match stream.read(&mut byte) {
-                            Ok(1) => head.push(byte[0]),
-                            _ => return,
+                        match conn.read_byte() {
+                            Some(byte) => head.push(byte),
+                            None => return,
                         }
                     }
                     let head = String::from_utf8_lossy(&head).into_owned();
                     let host = head.lines().find_map(|line| line.strip_prefix("host: ")).unwrap_or("").to_string();
                     if head.starts_with("GET /events ") {
                         let event = "data: {\"n\":1}\n\n";
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n", event.len());
-                        let _ = stream.flush();
+                        let chunk = format!("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{event}\r\n", event.len());
+                        let _ = conn.write_all(chunk.as_bytes());
                         release.wait(Duration::from_secs(30));
-                        let _ = stream.write_all(b"0\r\n\r\n");
+                        let _ = conn.write_all(b"0\r\n\r\n");
                     } else {
-                        let agreed = stream.conn.alpn_protocol().map(|agreed| String::from_utf8_lossy(agreed).into_owned());
-                        let body = json!({ "host": host, "agreed": agreed }).to_string();
-                        let _ = write!(stream, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                        let body = json!({ "host": host, "agreed": conn.alpn() }).to_string();
+                        let reply = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                        let _ = conn.write_all(reply.as_bytes());
                     }
-                    stream.conn.send_close_notify();
-                    let _ = stream.flush();
                 });
             }
         });

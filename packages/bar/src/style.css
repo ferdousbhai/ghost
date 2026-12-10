@@ -68,6 +68,7 @@
 .md-h { font-weight: 700; font-size: 1.08em; margin-top: 6px; }
 .md-marker { color: @om_accent; font-weight: 650; }
 .md-code {
+  font-family: monospace;
   background: alpha(@om_text, 0.05);
   border: 1px solid alpha(@om_border, 0.5);
   border-radius: 5px;

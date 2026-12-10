@@ -3,10 +3,15 @@
 //! private (0600) through a temporary file and one rename.
 use serde_json::Value;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 const MAX_PRIVATE_FILE_BYTES: u64 = 1_048_576;
+
+/// Make `dir` and its parents with owner-only permissions (0700).
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+}
 
 /// The file's text, or None when it does not exist; past 1 MiB or invalid UTF-8 is an error naming the file.
 pub fn read_text(path: &Path) -> Result<Option<String>, String> {

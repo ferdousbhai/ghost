@@ -161,6 +161,7 @@ fn devices_are_kept_privately_replaced_by_endpoint_and_dropped_when_their_servic
     }
     assert_eq!(push.count(), 3);
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
 
     push.deliver(&push.read(), &json!({ "title": "Boat" }));
     let endpoints: Vec<String> = sent.lock().unwrap().iter().map(|(endpoint, _)| endpoint.rsplit('/').next().unwrap().to_string()).collect();

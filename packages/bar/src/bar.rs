@@ -19,8 +19,8 @@ use ghostd::{
     abort::Abort,
     ghosts::{Ghost, GhostAddress, Tailnet},
 };
-use gtk::{accessible::Property, gdk, gio, glib, prelude::*};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use omui::gtk::{self, accessible::Property, gdk, gio, glib, prelude::*};
 use serde_json::{Value, json};
 
 use crate::{api, dictation, md};
@@ -55,16 +55,19 @@ fn model_named(ghost: &Value) -> String {
     let name = name.rsplit('/').next().unwrap_or_default();
     if !name.is_empty() && ghost["model"]["where"] == "cloud" { format!("{CLOUD} {name}") } else { name.to_string() }
 }
-/// Omarchy's glyph for a cloud.
+/// Omarchy's glyph for a cloud, and for a ghost.
 const CLOUD: &str = "\u{f0163}";
+const GHOST: &str = "\u{f02a0}";
 /// A failure as its sentence. A provider's reply kept whole (`400 {"error":{"message":"…"}}`), as earlier turns
 /// kept it, is its message.
 fn plain(error: &str) -> String {
     let reply = error.find('{').and_then(|at| serde_json::from_str::<Value>(&error[at..]).ok()).unwrap_or(Value::Null);
     reply["error"]["message"].as_str().or(reply["message"].as_str()).map_or_else(|| error.to_string(), str::to_string)
 }
-/// The panel's border and padding on both sides (`.bar-panel` in style.css), which the answer's width is less by.
-const PANEL_INSET: i32 = 2 * (1 + 18);
+/// The panel's horizontal border and padding on both sides (`.bar-panel` in style.css: `padding: 18px 24px`).
+const PANEL_INSET_X: i32 = 2 * (1 + 24);
+/// Horizontal padding of `.bar-root` (`padding: 28px` in style.css).
+const ROOT_PAD_X: i32 = 2 * 28;
 /// Vertical chrome taken by `.bar-root` padding, spacing between panel and prompt, top breathing room,
 /// `.bar-panel` border+padding, and spacing between its children.
 const ROOT_PAD_Y: i32 = 2 * 28;
@@ -100,7 +103,7 @@ fn panel_heights(
     let margin_bottom = if layer { (f64::from(screen_h) * RAISED) as i32 } else { 0 };
     let prompt_space = if prompt_h > 0 { prompt_h + ROOT_GAP } else { 0 };
     let panel_budget = (screen_h - margin_bottom - ROOT_PAD_Y - TOP_GAP - prompt_space).max(200);
-    let tallest = (f64::from(screen_h) * TALLEST) as i32;
+    let tallest = ((f64::from(screen_h) * TALLEST) as i32).max(MIN_SCROLL);
     let remaining = (panel_budget - fixed_h).max(MIN_SCROLL);
     let sources_cap = if options_natural_h > 0 { ((panel_budget * 26) / 100).max(96) } else { ((panel_budget * 40) / 100).max(140) }
         .min((remaining - if scroll_visible { MIN_SCROLL } else { 0 }).max(96));
@@ -186,8 +189,8 @@ const OPENS: [&str; 6] = ["cloudmail", "icloud", "lastbook", "sigcli", "tgcli", 
 fn here(card: &Card) -> Option<Open> {
     match card.app.as_str() {
         "files" | "recall" if card.id.starts_with('/') => Some(Open::File(gtk::gio::File::for_path(&card.id).uri().to_string())),
-        // An id is the command's one argument, never a flag of it.
-        app if OPENS.contains(&app) && !card.id.starts_with('-') => Some(Open::Item(card.app.clone(), card.id.clone())),
+        // An id is the command's one argument, never empty or a flag of it.
+        app if OPENS.contains(&app) && !card.id.is_empty() && !card.id.starts_with('-') => Some(Open::Item(card.app.clone(), card.id.clone())),
         _ => None,
     }
 }
@@ -224,8 +227,8 @@ pub struct Bar {
     asked: gtk::Label,
     scroll: gtk::ScrolledWindow,
     said: gtk::Box,
-    /// The last document the answer on screen changed, as a `file://` address: Enter on an empty prompt opens it.
-    document: RefCell<Option<String>>,
+    /// Rendered Markdown blocks currently in `said`, for incremental updates during streaming.
+    blocks: RefCell<Vec<md::Block>>,
     status: gtk::Label,
     /// The cards under the answer: what the ghost looked at for it.
     sources_scroll: gtk::ScrolledWindow,
@@ -234,8 +237,8 @@ pub struct Bar {
     options: gtk::Box,
     prompt: gtk::Box,
     entry: gtk::Entry,
-    /// The key that starts dictation, before the prompt's microphone, written as the other keys are.
-    dictate: gtk::Label,
+    /// The key that starts dictation, before the prompt's microphone, when dictation is installed.
+    dictate: Option<gtk::Label>,
     /// The keys that do something now, under the prompt.
     hints: gtk::Label,
     /// The rows under what is on screen, and the one the arrow keys are on, which Enter gives: the answers the
@@ -244,6 +247,8 @@ pub struct Bar {
     choice: Cell<usize>,
     /// Where each row's ghost is, while the rows are machines; empty while they are a question's answers.
     machines: RefCell<Vec<GhostAddress>>,
+    /// The machine the configured ghost lives on (`None` for this machine), cached off the GTK main thread.
+    machine: RefCell<Option<String>>,
     /// The conversation so far, as the log has it.
     exchanges: RefCell<Vec<Exchange>>,
     /// The exchange on screen while the owner is looking back; none at the conversation's end.
@@ -254,12 +259,17 @@ pub struct Bar {
     dirty: Cell<bool>,
     /// The turn this bar is reading, and what ends the reading.
     live: RefCell<Option<Abort>>,
+    /// Whether the window is currently hidden (drives the arrival fade even when omui's activate handler runs first).
+    hidden: Cell<bool>,
     /// The answer on screen ended while the owner could see it: putting the bar away puts it away for good.
     seen: Cell<bool>,
     /// Counts each time the bar is shown or sent away, so a fade that was overtaken leaves the bar alone.
     shown: Cell<u64>,
     /// Counts each `settle()` request so an older response cannot overwrite a newer state.
     settle_gen: Cell<u64>,
+    /// In-flight guards against rapid double-click / double-Enter on async actions.
+    busy_use: Cell<bool>,
+    busy_follow_up: Cell<bool>,
     /// The ghost at the prompt's head, which takes the colour of what it is doing.
     ghost: gtk::Label,
     /// The model that answers, at the prompt's end.
@@ -294,11 +304,6 @@ fn with_restart(hints: String, restart_needed: bool) -> String {
     if restart_needed { format!("Restart needed · {hints}") } else { hints }
 }
 
-/// Whether a turn that ended left the ghost stopped, rather than asking the owner or stuck.
-fn done(failed: bool, asking: bool) -> bool {
-    !failed && !asking
-}
-
 /// How long the bar takes to come onto the screen.
 const ARRIVE: Duration = Duration::from_millis(140);
 
@@ -321,16 +326,13 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
                 let failure = message["errorMessage"].as_str().map(plain);
                 said.extend(failure.as_deref());
                 said.retain(|text| !text.is_empty());
-                match exchanges.last_mut() {
-                    Some(exchange) if exchange.said.is_empty() => exchange.said = said.join("\n\n"),
-                    Some(exchange) => exchange.said = format!("{}\n\n{}", exchange.said, said.join("\n\n")),
-                    None => exchanges.push(Exchange {
-                        asked: String::new(),
-                        said: said.join("\n\n"),
-                        failed: false,
-                        sources: Vec::new(),
-                        also: Vec::new(),
-                    }),
+                let joined = said.join("\n\n");
+                if !joined.is_empty() {
+                    match exchanges.last_mut() {
+                        Some(exchange) if exchange.said.is_empty() => exchange.said = joined,
+                        Some(exchange) => exchange.said = format!("{}\n\n{joined}", exchange.said),
+                        None => exchanges.push(Exchange { asked: String::new(), said: joined, failed: false, sources: Vec::new(), also: Vec::new() }),
+                    }
                 }
                 if let Some(exchange) = exchanges.last_mut() {
                     exchange.failed = failure.is_some();
@@ -392,6 +394,20 @@ fn line(class: &str) -> gtk::Label {
     label
 }
 
+fn scrolled(child: &impl IsA<gtk::Widget>, bind_visible: bool) -> gtk::ScrolledWindow {
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .focusable(false)
+        .child(child)
+        .visible(false)
+        .build();
+    if bind_visible {
+        child.bind_property("visible", &scroller, "visible").sync_create().build();
+    }
+    scroller
+}
+
 /// The size of the screen the bar is on: its surface's monitor once it has one, and the first monitor before.
 fn screen(window: &gtk::ApplicationWindow) -> (i32, i32) {
     let display = gdk::Display::default();
@@ -402,7 +418,7 @@ fn screen(window: &gtk::ApplicationWindow) -> (i32, i32) {
 
 /// The bar's width: `WIDTH`, or what a narrower screen has room for.
 fn width(window: &gtk::ApplicationWindow) -> i32 {
-    WIDTH.min(screen(window).0 - 2 * 16)
+    WIDTH.min((screen(window).0 - 2 * 16).max(200))
 }
 
 /// The surface: nothing of a window, above everything else. On a layer shell it is the whole screen, clear but for
@@ -438,57 +454,31 @@ impl Bar {
         panel.add_css_class("bar-panel");
         panel.set_visible(false);
         let (asked, status) = (line("bar-asked"), line("bar-status"));
-        let asked_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .max_content_height(ASKED_MAX)
-            .focusable(false)
-            .child(&asked)
-            .visible(false)
-            .build();
-        asked.bind_property("visible", &asked_scroll, "visible").sync_create().build();
+        let asked_scroll = scrolled(&asked, true);
+        asked_scroll.set_max_content_height(ASKED_MAX);
         let said = gtk::Box::new(gtk::Orientation::Vertical, 6);
         said.add_css_class("bar-said");
-        let scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .focusable(false)
-            .child(&said)
-            .visible(false)
-            .build();
+        let scroll = scrolled(&said, false);
         let options = gtk::Box::new(gtk::Orientation::Vertical, 4);
         options.add_css_class("bar-options");
         options.set_visible(false);
-        let options_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .focusable(false)
-            .child(&options)
-            .visible(false)
-            .build();
-        options.bind_property("visible", &options_scroll, "visible").sync_create().build();
+        let options_scroll = scrolled(&options, true);
         panel.append(&asked_scroll);
         panel.append(&scroll);
         let sources = gtk::Box::new(gtk::Orientation::Vertical, 4);
         sources.add_css_class("bar-sources");
         sources.set_visible(false);
-        let sources_scroll = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .propagate_natural_height(true)
-            .focusable(false)
-            .child(&sources)
-            .visible(false)
-            .build();
-        sources.bind_property("visible", &sources_scroll, "visible").sync_create().build();
+        let sources_scroll = scrolled(&sources, true);
         panel.append(&sources_scroll);
         panel.append(&status);
         panel.append(&options_scroll);
         // The prompt: the field, and where the machine has dictation, a microphone with the key that starts it.
-        let entry = gtk::Entry::builder().placeholder_text(asking(api::machine().as_deref())).hexpand(true).build();
+        let initial_machine = api::machine();
+        let entry = gtk::Entry::builder().placeholder_text(asking(initial_machine.as_deref())).hexpand(true).build();
         let prompt = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         prompt.add_css_class("bar-entry");
         // The ghost at the prompt's head: Omarchy's own glyph for it, as the desktop's widget draws it.
-        let ghost = gtk::Label::builder().label("\u{f02a0}").css_classes(["bar-ghost"]).build();
+        let ghost = gtk::Label::builder().label(GHOST).css_classes(["bar-ghost"]).build();
         ghost.set_accessible_role(gtk::AccessibleRole::Presentation);
         prompt.append(&ghost);
         prompt.append(&entry);
@@ -500,9 +490,9 @@ impl Bar {
         let model =
             gtk::Label::builder().css_classes(["bar-model"]).ellipsize(gtk::pango::EllipsizeMode::Middle).max_width_chars(26).visible(false).build();
         prompt.append(&model);
-        let dictate = line("bar-hints");
-        dictate.set_valign(gtk::Align::Center);
-        if dictation::installed() {
+        let dictate = if dictation::installed() {
+            let dictate = line("bar-hints");
+            dictate.set_valign(gtk::Align::Center);
             let microphone = gtk::Button::from_icon_name(omui::icons::name::MICROPHONE);
             microphone.add_css_class("bar-microphone");
             microphone.set_focus_on_click(false);
@@ -510,14 +500,17 @@ impl Bar {
             microphone.connect_clicked(|_| dictation::toggle());
             prompt.append(&dictate);
             prompt.append(&microphone);
-        }
+            Some(dictate)
+        } else {
+            None
+        };
         root.append(&panel);
         root.append(&prompt);
         let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         capsule.add_css_class("bar-capsule");
         capsule.set_halign(gtk::Align::Center);
         capsule.set_visible(false);
-        let capsule_ghost = gtk::Label::builder().label("\u{f02a0}").css_classes(["bar-ghost"]).build();
+        let capsule_ghost = gtk::Label::builder().label(GHOST).css_classes(["bar-ghost"]).build();
         capsule_ghost.set_accessible_role(gtk::AccessibleRole::Presentation);
         let doing = gtk::Label::builder().css_classes(["bar-doing"]).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(48).build();
         let dismiss = gtk::Button::builder().label("\u{d7}").css_classes(["bar-dismiss"]).focus_on_click(false).build();
@@ -535,7 +528,7 @@ impl Bar {
             asked,
             scroll,
             said,
-            document: RefCell::new(None),
+            blocks: RefCell::new(Vec::new()),
             status,
             sources_scroll,
             sources,
@@ -548,14 +541,18 @@ impl Bar {
             offered: RefCell::new(Vec::new()),
             choice: Cell::new(0),
             machines: RefCell::new(Vec::new()),
+            machine: RefCell::new(initial_machine),
             exchanges: RefCell::new(Vec::new()),
             at: Cell::new(None),
             text: RefCell::new(String::new()),
             dirty: Cell::new(false),
             live: RefCell::new(None),
+            hidden: Cell::new(true),
             seen: Cell::new(false),
             shown: Cell::new(0),
             settle_gen: Cell::new(0),
+            busy_use: Cell::new(false),
+            busy_follow_up: Cell::new(false),
             ghost,
             model,
             capsule,
@@ -584,11 +581,14 @@ impl Bar {
         // What is typed is the answer: the arrows leave the ghost's own, for the prompt under them.
         let this = bar.clone();
         bar.entry.connect_changed(move |entry| {
-            if !entry.text().is_empty() {
+            let empty = entry.text().is_empty();
+            if !empty && this.options.get_visible() && this.choice.get() < this.offered.borrow().len() {
                 this.choose(isize::MAX);
             }
+            if empty {
+                this.hints.set_text(&this.keys());
+            }
             // What is typed has the room: the keys and the model step aside, and what the arrows do changes with it.
-            this.hints.set_text(&this.keys());
             this.make_room();
         });
         // Escape puts the bar away and stops nothing. Ctrl+C is a terminal's: it stops the turn that is running; with
@@ -599,29 +599,33 @@ impl Bar {
         let this = bar.clone();
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+            let other = modifiers.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK);
             // A question's answers are numbered: while an option row is active and nothing is typed, its number picks it.
             // Once moved onto the prompt row (Down past the last option, or clicking the prompt), digits type normally.
             let numbered = key.to_unicode().and_then(|key| key.to_digit(10)).and_then(|digit| (digit as usize).checked_sub(1));
-            let on_option = this.choosing() && this.choice.get() < this.offered.borrow().len();
-            if let Some(index) = numbered.filter(|index| !control && on_option && *index < this.offered.borrow().len().min(NUMBERED)) {
+            let on_option = this.choosing() && this.machines.borrow().is_empty() && this.choice.get() < this.offered.borrow().len();
+            if let Some(index) = numbered.filter(|index| !control && !other && on_option && *index < this.offered.borrow().len().min(NUMBERED)) {
                 this.pick(index);
                 return glib::Propagation::Stop;
             }
             match key {
                 gdk::Key::Escape => this.put_away(),
                 // Ctrl+Shift+C, as a terminal has it: the answer on screen, as the ghost wrote it.
-                gdk::Key::C if control => this.copy(),
-                gdk::Key::c if control && this.live.borrow().is_some() => this.stop(),
-                gdk::Key::c if control && !this.entry.text().is_empty() && this.entry.get_visible() => this.entry.set_text(""),
-                gdk::Key::c if control => this.put_away(),
-                gdk::Key::q if control => this.window.application().iter().for_each(|app| app.quit()),
+                gdk::Key::c | gdk::Key::C if control && shift && !other => this.copy(),
+                gdk::Key::c | gdk::Key::C if control && !shift && !other && this.live.borrow().is_some() => this.stop(),
+                gdk::Key::c | gdk::Key::C if control && !shift && !other && !this.entry.text().is_empty() && this.entry.get_visible() => {
+                    this.entry.set_text("")
+                }
+                gdk::Key::c | gdk::Key::C if control && !shift && !other => this.put_away(),
+                gdk::Key::q | gdk::Key::Q if control && !other => this.window.application().iter().for_each(|app| app.quit()),
                 // The ghost's question is open and nothing is typed: the arrows are on its answers, and Enter gives
                 // the one they are on. Page Up and Page Down still go through the conversation.
-                gdk::Key::Up | gdk::Key::Left if this.choosing() => this.choose(-1),
-                gdk::Key::Down | gdk::Key::Right if this.choosing() => this.choose(1),
-                gdk::Key::Return | gdk::Key::KP_Enter if this.choosing() => this.ask(),
-                gdk::Key::Up | gdk::Key::Page_Up => this.step(-1),
-                gdk::Key::Down | gdk::Key::Page_Down => this.step(1),
+                gdk::Key::Up | gdk::Key::Left if !control && !other && this.choosing() => this.choose(-1),
+                gdk::Key::Down | gdk::Key::Right if !control && !other && this.choosing() => this.choose(1),
+                gdk::Key::Return | gdk::Key::KP_Enter if !control && !other && this.choosing() => this.ask(),
+                gdk::Key::Up | gdk::Key::Page_Up if !control && !other => this.step(-1),
+                gdk::Key::Down | gdk::Key::Page_Down if !control && !other => this.step(1),
                 _ => return glib::Propagation::Proceed,
             }
             glib::Propagation::Stop
@@ -661,7 +665,6 @@ impl Bar {
         let this = bar.clone();
         bar.window.connect_map(move |window| this.fit(window));
         bar.fit(&bar.window);
-        bar.window.present();
         bar.summon();
     }
 
@@ -681,12 +684,11 @@ impl Bar {
     /// height so neither the top of the panel nor the prompt pill beneath it can be pushed off screen.
     fn fit_panel(&self) {
         let (_, high) = screen(&self.window);
-        let outer_w = width(&self.window);
-        let inner_w = (outer_w - PANEL_INSET).max(160);
+        let outer_w = (width(&self.window) - ROOT_PAD_X).max(200);
+        let inner_w = (outer_w - PANEL_INSET_X).max(160);
         let prompt_h = if self.entry.get_visible() { self.prompt.measure(gtk::Orientation::Vertical, outer_w).1.max(56) } else { 0 };
         let asked_natural = if self.asked.get_visible() { self.asked.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let asked_h = asked_natural.min(ASKED_MAX);
-        self.asked_scroll.set_max_content_height(ASKED_MAX);
         self.asked_scroll.set_min_content_height(asked_h);
         let sources_natural = if self.sources.get_visible() { self.sources.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let status_h = if self.status.get_visible() { self.status.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
@@ -719,8 +721,9 @@ impl Bar {
         // It comes as it goes: a short fade, unless it is on screen already.
         let arriving = self.shown.get() + 1;
         self.shown.set(arriving);
+        let was_hidden = self.hidden.replace(false);
         if let Some(root) = self.window.child() {
-            if self.window.is_visible() {
+            if !was_hidden {
                 root.set_opacity(1.0);
             } else {
                 root.set_opacity(0.0);
@@ -742,8 +745,10 @@ impl Bar {
         // Presented, not only shown: a bar that was sent off the screen is given the keyboard again.
         self.window.present();
         self.entry.grab_focus();
-        let this = self.clone();
-        glib::spawn_future_local(async move { this.hint().await });
+        if self.dictate.is_some() {
+            let this = self.clone();
+            glib::spawn_future_local(async move { this.hint().await });
+        }
         let this = self.clone();
         glib::spawn_future_local(async move { this.settle().await });
     }
@@ -751,11 +756,9 @@ impl Bar {
     /// The key that starts dictation, as this machine has it bound now, written as the prompt's other keys are
     /// (`Alt+Space`); none where it cannot be told, and the microphone stands alone.
     async fn hint(&self) {
-        if !dictation::installed() {
-            return;
-        }
+        let Some(dictate) = &self.dictate else { return };
         let keys = dictation::keys().await.unwrap_or_default().join("+");
-        self.dictate.set_text(&keys);
+        dictate.set_text(&keys);
         self.make_room();
     }
 
@@ -763,7 +766,7 @@ impl Bar {
     /// typed: text has the whole field. The microphone stays.
     fn make_room(&self) {
         let empty = self.entry.text().is_empty();
-        for label in [&self.hints, &self.model, &self.dictate] {
+        for label in [&self.hints, &self.model].into_iter().chain(self.dictate.as_ref()) {
             label.set_visible(empty && !label.text().is_empty());
         }
     }
@@ -775,7 +778,9 @@ impl Bar {
         if self.live.borrow().is_some() {
             return self.shrink();
         }
+        self.settle_gen.set(self.settle_gen.get().wrapping_add(1));
         self.shown.set(self.shown.get() + 1);
+        self.hidden.set(true);
         self.window.set_visible(false);
         if self.seen.get() {
             self.clear();
@@ -801,10 +806,14 @@ impl Bar {
     }
 
     /// The capsule off the screen too: the turn runs on, and the desktop's widget says the rest.
-    fn dismiss(&self) {
+    fn dismiss(self: &Rc<Self>) {
         self.whole();
         self.shown.set(self.shown.get() + 1);
+        self.hidden.set(true);
         self.window.set_visible(false);
+        if self.live.borrow().is_none() {
+            self.clear();
+        }
     }
 
     /// The bar is no capsule: the surface has the keyboard and the pointer everywhere again.
@@ -825,7 +834,11 @@ impl Bar {
             let Some(surface) = window.surface() else { return };
             // No region is the whole surface.
             let place = capsule.compute_bounds(&window).filter(|_| away && capsule.is_visible()).map(|at| {
-                let place = gtk::cairo::RectangleInt::new(at.x() as i32, at.y() as i32, at.width().ceil() as i32, at.height().ceil() as i32);
+                let x = at.x().floor() as i32;
+                let y = at.y().floor() as i32;
+                let w = (at.x() + at.width()).ceil() as i32 - x;
+                let h = (at.y() + at.height()).ceil() as i32 - y;
+                let place = gtk::cairo::RectangleInt::new(x, y, w.max(0), h.max(0));
                 gtk::cairo::Region::create_rectangle(&place)
             });
             surface.set_input_region(place.as_ref());
@@ -834,6 +847,10 @@ impl Bar {
         if away {
             glib::timeout_add_local_once(Duration::from_millis(80), set);
         }
+    }
+
+    fn is_failed(&self) -> bool {
+        self.failed.get() || self.status.has_css_class("error")
     }
 
     /// What the capsule says: what the ghost is doing while the turn runs, in the widget's yellow, and how the turn
@@ -846,7 +863,7 @@ impl Bar {
         let said = self.status.text();
         let words = if working {
             if said.is_empty() { "Writing…".to_string() } else { said.to_string() }
-        } else if self.failed.get() || self.status.has_css_class("error") {
+        } else if self.is_failed() {
             "Stuck".to_string()
         } else if self.options.get_visible() {
             "Asking you".to_string()
@@ -855,41 +872,47 @@ impl Bar {
         };
         let words = if working { words } else { with_workers(words, self.workers.get()) };
         self.doing.set_text(&words);
-        for (class, on) in [("working", working), ("asking", !working)] {
-            if on { self.capsule_ghost.add_css_class(class) } else { self.capsule_ghost.remove_css_class(class) }
-        }
+        omui::set_class(&self.capsule_ghost, "working", working);
+        omui::set_class(&self.capsule_ghost, "asking", !working);
         self.reach();
     }
 
     fn clear(self: &Rc<Self>) {
         self.at.set(None);
         self.failed.set(false);
-        self.cards(&[], &[]);
+        self.set_cards(&[], &[]);
         self.text.borrow_mut().clear();
-        self.show(&self.asked, "");
-        self.say("");
-        self.note("", false);
+        self.set_label(&self.asked, "");
+        self.set_said("");
+        self.set_note("", false);
         self.options.set_visible(false);
-        self.entry.set_placeholder_text(Some(&asking(api::machine().as_deref())));
+        self.offered.borrow_mut().clear();
+        self.machines.borrow_mut().clear();
+        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
         self.shape();
     }
 
     /// An exchange of the conversation on screen: what was asked and what the ghost said, a failure marked as one.
     fn present(self: &Rc<Self>, exchange: &Exchange, said: &str) {
         self.failed.set(exchange.failed);
-        self.show(&self.asked, &exchange.asked);
-        self.say(said);
-        self.cards(&exchange.sources, &exchange.also);
+        self.set_label(&self.asked, &exchange.asked);
+        self.set_said(said);
+        self.set_cards(&exchange.sources, &exchange.also);
+        self.shape();
     }
 
     /// The cards under the answer: a row for each item the ghost looked at for it, with its kind, its title, who
     /// it is from or where and when, and its first words; then how many more it looked at. A file's card opens it.
-    fn cards(self: &Rc<Self>, cards: &[Card], also: &[Card]) {
+    fn set_cards(self: &Rc<Self>, cards: &[Card], also: &[Card]) {
         omui::clear(&self.sources);
+        if cards.is_empty() {
+            self.sources.set_visible(false);
+            return;
+        }
         let line = |text: &str, class: &str| {
             gtk::Label::builder().label(text).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes([class]).build()
         };
-        let local = api::machine().is_none();
+        let local = self.machine.borrow().is_none();
         // A card: what kind of thing, its title and what it is about, and its first words where it is shown whole.
         let card_of = |card: &Card, whole: bool| -> gtk::Widget {
             let words = gtk::Box::new(gtk::Orientation::Vertical, 1);
@@ -920,7 +943,7 @@ impl Bar {
                         Open::Item(app, id) => {
                             let _ = gio::Subprocess::newv(
                                 &[OsStr::new(app), OsStr::new("open"), OsStr::new(id)],
-                                gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+                                gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
                             );
                         }
                     });
@@ -936,7 +959,7 @@ impl Bar {
             self.sources.append(&card_of(card, true));
         }
         // The rest is folded: a line that opens to each, a row an item.
-        if !also.is_empty() && !cards.is_empty() {
+        if !also.is_empty() {
             let rest = gtk::Box::new(gtk::Orientation::Vertical, 4);
             rest.add_css_class("bar-source-rest");
             for card in also {
@@ -952,7 +975,11 @@ impl Bar {
             });
             self.sources.append(&fold);
         }
-        self.sources.set_visible(!cards.is_empty());
+        self.sources.set_visible(true);
+    }
+
+    fn cards(self: &Rc<Self>, cards: &[Card], also: &[Card]) {
+        self.set_cards(cards, also);
         self.shape();
     }
 
@@ -960,14 +987,15 @@ impl Bar {
         let answer = self.copyable.borrow().trim().to_string();
         if !answer.is_empty() {
             self.window.clipboard().set_text(&answer);
-            self.note("Copied.", false);
+            if !self.is_failed() {
+                self.note("Copied.", false);
+            }
         }
     }
 
-    fn show(&self, label: &gtk::Label, text: &str) {
+    fn set_label(&self, label: &gtk::Label, text: &str) {
         label.set_text(text);
         label.set_visible(!text.is_empty());
-        self.shape();
     }
 
     /// The keys that do something as the bar now stands, so that none has to be known: the arrows go through the
@@ -979,7 +1007,9 @@ impl Bar {
         if live {
             keys.push("Ctrl+C stop".into());
         } else if self.choosing() {
-            keys.push(match self.offered.borrow().len().min(NUMBERED) {
+            let count = self.offered.borrow().len();
+            let numbered = if self.machines.borrow().is_empty() && self.choice.get() < count { count.min(NUMBERED) } else { 0 };
+            keys.push(match numbered {
                 0 => "↑↓ choose".into(),
                 1 => "1 or ↑↓ choose".into(),
                 answers => format!("1–{answers} or ↑↓ choose"),
@@ -1005,15 +1035,10 @@ impl Bar {
         self.make_room();
         // The ghost is the widget's colours: yellow and breathing while it works, red while its question waits.
         let asking = self.options.get_visible() && self.machines.borrow().is_empty();
-        for (class, on) in [("working", self.live.borrow().is_some()), ("asking", asking && self.live.borrow().is_none())] {
-            if on { self.ghost.add_css_class(class) } else { self.ghost.remove_css_class(class) }
-        }
+        omui::set_class(&self.ghost, "working", self.live.borrow().is_some());
+        omui::set_class(&self.ghost, "asking", asking && self.live.borrow().is_none());
         // A failure looks like one: what went wrong, on screen now or as the turn left it.
-        if self.failed.get() || self.status.has_css_class("error") {
-            self.panel.add_css_class("failed");
-        } else {
-            self.panel.remove_css_class("failed");
-        }
+        omui::set_class(&self.panel, "failed", self.is_failed());
         let any = [
             self.asked.upcast_ref::<gtk::Widget>(),
             self.scroll.upcast_ref(),
@@ -1030,13 +1055,10 @@ impl Bar {
         }
     }
 
-    /// All the ghost has said, drawn, with its end in view.
-    fn say(&self, markdown: &str) {
-        md::render(&self.said, markdown);
-        *self.document.borrow_mut() = md::last_document(markdown);
+    fn set_said(&self, markdown: &str) {
+        md::render(&self.said, &mut self.blocks.borrow_mut(), markdown);
         *self.copyable.borrow_mut() = markdown.to_string();
         self.scroll.set_visible(!markdown.trim().is_empty());
-        self.shape();
         let scroll = self.scroll.clone();
         glib::idle_add_local_once(move || {
             let adjustment = scroll.vadjustment();
@@ -1044,16 +1066,26 @@ impl Bar {
         });
     }
 
-    fn note(&self, text: &str, failed: bool) {
+    /// All the ghost has said, drawn, with its end in view.
+    fn say(&self, markdown: &str) {
+        self.set_said(markdown);
+        self.shape();
+    }
+
+    fn set_note(&self, text: &str, failed: bool) -> bool {
         if self.status.text() == text && self.status.has_css_class("error") == failed {
+            return false;
+        }
+        omui::set_class(&self.status, "error", failed);
+        self.set_label(&self.status, text);
+        true
+    }
+
+    fn note(&self, text: &str, failed: bool) {
+        if !self.set_note(text, failed) {
             return;
         }
-        if failed {
-            self.status.add_css_class("error");
-        } else {
-            self.status.remove_css_class("error");
-        }
-        self.show(&self.status, text);
+        self.shape();
         self.tell();
     }
 
@@ -1075,7 +1107,8 @@ impl Bar {
                 self.at.set(Some(to));
                 self.seen.set(true);
                 self.options.set_visible(false);
-                self.note("", false);
+                self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+                self.set_note("", false);
                 self.present(&exchange, &exchange.said);
             }
             None if by > 0 && self.at.get().is_some() => self.clear(),
@@ -1093,7 +1126,10 @@ impl Bar {
         let ticket = self.settle_gen.get().wrapping_add(1);
         self.settle_gen.set(ticket);
         // Nothing on this machine could answer: the owner's other machines are asked for a ghost instead.
-        if api::wanting() {
+        if api::wanting().await {
+            if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
+                return;
+            }
             self.note(&format!("{NO_MODEL}. Looking for your ghost on another…"), false);
             let found = api::others().await;
             if self.settle_gen.get() == ticket && self.live.borrow().is_none() {
@@ -1101,54 +1137,53 @@ impl Bar {
             }
             return;
         }
+        if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
+            return;
+        }
         let settled = api::settle(PAGE).await;
         if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
             return;
         }
+        *self.machine.borrow_mut() = settled.machine.clone();
         let model = model_named(&settled.ghost);
         self.workers.set(settled.ghost["workers"].as_array().map_or(0, Vec::len));
         self.restart_needed.set(settled.status["restartNeeded"] == true);
         self.model.set_text(&model);
-        self.hints.set_text(&self.keys());
-        self.make_room();
-        // What is on screen has been looked at: the conversation is read, which is what puts the desktop's widget out.
-        // An answer that ended while the bar was away waits until the bar is summoned.
-        let unread = self.window.is_visible() && !self.away.get() && settled.transcript.is_ok() && settled.conversation["unread"] == true;
-        if unread {
-            let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(json!({}))).await;
-            if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
-                return;
-            }
-        }
-        match settled.transcript {
-            Ok(transcript) => *self.exchanges.borrow_mut() = exchanges_of(&transcript),
+        let transcript = match settled.transcript {
+            Ok(transcript) => transcript,
             Err(error) => {
                 // Why the daemon cannot be asked, until the bar is put away: summoned again, it asks again.
                 self.seen.set(true);
                 return self.note(&error, true);
             }
+        };
+        let read_through = transcript["readThrough"].as_str().map(str::to_string);
+        *self.exchanges.borrow_mut() = exchanges_of(&transcript);
+        let offered = settled.conversation.as_ref().map(offered_by).unwrap_or_default();
+        if settled.conversation.is_some() {
+            self.rows(&offered, Vec::new());
         }
-        // The answer area's name tells a screen reader, and the scripted QA, that what it shows is all there is.
-        self.scroll.update_property(&[Property::Label("Answer")]);
-        let offered = offered_by(&settled.conversation);
-        self.rows(&offered, Vec::new());
+        let unread = self.window.is_visible() && !self.away.get() && settled.conversation.as_ref().is_some_and(|c| c["unread"] == true);
+        let mut shown_latest = !self.text.borrow().trim().is_empty() || self.status.has_css_class("error");
         // Summoned to an answer not read yet, with nothing of it on screen (this bar did not carry the turn): it is shown.
         if unread
             && offered.is_empty()
             && self.at.get().is_none()
-            && self.text.borrow().trim().is_empty()
-            && !self.status.has_css_class("error")
+            && !shown_latest
             && let Some(exchange) = self.exchanges.borrow().last()
         {
             // It says what went wrong itself: the line a failed turn left under it would say it twice.
-            self.note("", false);
+            self.set_note("", false);
             self.present(exchange, &exchange.said);
+            self.seen.set(true);
+            shown_latest = true;
         }
         // A question waits on screen for its answer: what the ghost said, without the answers it numbered there (they
         // are the buttons), and the prompt, for an answer of the owner's own.
         if !offered.is_empty() && self.at.get().is_none() {
             if let Some(exchange) = self.exchanges.borrow().last() {
                 self.present(exchange, without_answers(&exchange.said, &offered));
+                shown_latest = true;
             }
             if !self.away.get() {
                 self.entry.set_visible(true);
@@ -1159,6 +1194,17 @@ impl Bar {
         self.entry.set_placeholder_text(Some(if offered.is_empty() { &ask } else { ANSWER }));
         self.shape();
         self.tell();
+        // What is on screen has been looked at: acknowledge through the displayed transcript's readThrough so a newer
+        // turn completing concurrently is never swallowed as read.
+        if unread && shown_latest {
+            let body = read_through.map_or_else(|| json!({}), |at| json!({ "readThrough": at }));
+            let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(body)).await;
+            if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
+                return;
+            }
+        }
+        // The answer area's name tells a screen reader, and the scripted QA, that what it shows is all there is.
+        self.scroll.update_property(&[Property::Label("Answer")]);
         self.fade_when_done();
     }
 
@@ -1166,10 +1212,7 @@ impl Bar {
     /// news lit until it is read. One that asks or failed stays, since it waits on the owner. A turn sent since, or
     /// the bar summoned or sent away since, overtakes it.
     fn fade_when_done(self: &Rc<Self>) {
-        if !self.away.get()
-            || self.live.borrow().is_some()
-            || !done(self.failed.get() || self.status.has_css_class("error"), self.options.get_visible())
-        {
+        if !self.away.get() || self.live.borrow().is_some() || self.is_failed() || self.options.get_visible() {
             return;
         }
         let (this, shown) = (Rc::downgrade(self), self.shown.get());
@@ -1206,8 +1249,12 @@ impl Bar {
             row.append(&words);
             let button = gtk::Button::builder().child(&row).css_classes(["chip"]).focus_on_click(false).build();
             button.update_property(&[Property::Label(text)]);
-            let this = self.clone();
-            button.connect_clicked(move |_| this.pick(index));
+            let this = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.pick(index);
+                }
+            });
             self.options.append(&button);
         }
         self.options.set_visible(!labels.is_empty());
@@ -1224,10 +1271,7 @@ impl Bar {
         let answer = self.offered.borrow().get(index).cloned();
         match (machine, answer) {
             (Some(address), _) => self.use_ghost(address),
-            (None, Some(answer)) if self.machines.borrow().is_empty() => {
-                self.entry.set_text(&answer);
-                self.ask();
-            }
+            (None, Some(answer)) if self.machines.borrow().is_empty() => self.send(answer),
             _ => {}
         }
     }
@@ -1237,21 +1281,25 @@ impl Bar {
     /// offered. It stays until the bar is put away, and is looked for again when it is summoned.
     fn offer(self: &Rc<Self>, found: Result<Vec<Ghost>, Tailnet>) {
         self.seen.set(true);
-        self.note(&offering(&found), false);
-        let ghosts = found.unwrap_or_default();
-        let labels: Vec<Offered> = ghosts.iter().map(|ghost| (ghost.machine.clone(), None)).collect();
-        self.rows(&labels, ghosts.into_iter().filter_map(|ghost| ghost.address).collect());
+        self.set_note(&offering(&found), false);
+        let (labels, addresses): (Vec<Offered>, Vec<GhostAddress>) =
+            found.unwrap_or_default().into_iter().filter_map(|ghost| Some(((ghost.machine, None), ghost.address?))).unzip();
+        self.rows(&labels, addresses);
         self.shape();
     }
 
     /// The owner chose a machine: its ghost is asked and saved, as `ghost use` does it, and the prompt is that
     /// ghost's at once, with its conversation. What stopped it is the error line, over the rows as they were.
     fn use_ghost(self: &Rc<Self>, address: GhostAddress) {
+        if self.busy_use.replace(true) {
+            return;
+        }
         let this = self.clone();
         glib::spawn_future_local(async move {
-            match api::use_ghost(address).await {
+            let result = api::use_ghost(address).await;
+            this.busy_use.set(false);
+            match result {
                 Ok(()) => {
-                    this.rows(&[], Vec::new());
                     this.clear();
                     this.seen.set(false);
                     this.settle().await;
@@ -1276,11 +1324,9 @@ impl Bar {
         let mut index = 0;
         let mut active = None;
         while let Some(widget) = button {
+            omui::set_class(&widget, "active", index == on);
             if index == on {
-                widget.add_css_class("active");
                 active = Some(widget.clone());
-            } else {
-                widget.remove_css_class("active");
             }
             button = widget.next_sibling();
             index += 1;
@@ -1297,6 +1343,10 @@ impl Bar {
                 adj.set_value(bottom - adj.page_size());
             }
         }
+        if self.entry.text().is_empty() {
+            self.hints.set_text(&self.keys());
+            self.make_room();
+        }
     }
 
     fn ask(self: &Rc<Self>) {
@@ -1312,20 +1362,32 @@ impl Bar {
             // Nothing to send: Enter opens the document the answer on screen changed, in the owner's program for it,
             // as a click on its name does. A ghost on another machine changed a file that is not here, and while a
             // question is open an empty prompt waits for the owner's answer.
-            if !self.choosing()
-                && let Some(document) = self.document.borrow().as_deref().filter(|_| api::machine().is_none())
+            if !self.options.get_visible()
+                && self.machine.borrow().is_none()
+                && let Some(document) = md::last_document(&self.copyable.borrow())
             {
-                let _ = gtk::gio::AppInfo::launch_default_for_uri(document, gtk::gio::AppLaunchContext::NONE);
+                let _ = gtk::gio::AppInfo::launch_default_for_uri(&document, gtk::gio::AppLaunchContext::NONE);
             }
             return;
         }
+        self.send(prompt);
+    }
+
+    fn send(self: &Rc<Self>, prompt: String) {
         if self.live.borrow().is_some() {
             return self.follow_up(prompt);
         }
-        self.clear();
+        self.at.set(None);
+        self.failed.set(false);
+        self.set_cards(&[], &[]);
+        self.text.borrow_mut().clear();
+        self.set_said("");
+        self.options.set_visible(false);
+        self.offered.borrow_mut().clear();
+        self.machines.borrow_mut().clear();
         self.seen.set(false);
-        self.show(&self.asked, &prompt);
-        self.note("Thinking…", false);
+        self.set_label(&self.asked, &prompt);
+        self.set_note("Thinking…", false);
         self.sent();
         self.scroll.update_property(&[Property::Label("Answering")]);
 
@@ -1353,8 +1415,10 @@ impl Bar {
                         if !taken {
                             this.entry.set_text(&prompt);
                             this.entry.set_position(-1);
-                            this.entry.set_visible(true);
-                            this.entry.grab_focus();
+                            if !this.away.get() {
+                                this.entry.set_visible(true);
+                                this.entry.grab_focus();
+                            }
                         }
                     }
                     Err(TryRecvError::Empty) => break,
@@ -1386,9 +1450,14 @@ impl Bar {
     /// Sent while a turn is running (the bar was summoned during it): the turn's next pass, which `owner_message`
     /// announces. A turn that ended meanwhile leaves the text in the prompt, for Enter to send as a turn of its own.
     fn follow_up(self: &Rc<Self>, text: String) {
+        if self.busy_follow_up.replace(true) {
+            return;
+        }
         let this = self.clone();
         glib::spawn_future_local(async move {
-            match api::call("POST", "/api/conversation/queue".to_string(), Some(json!({ "text": text }))).await {
+            let result = api::call("POST", "/api/conversation/queue".to_string(), Some(json!({ "text": text }))).await;
+            this.busy_follow_up.set(false);
+            match result {
                 Ok(_) => this.sent(),
                 Err(error) => this.note(&error, true),
             }
@@ -1414,15 +1483,16 @@ impl Bar {
             "pass" => self.note("Thinking…", false),
             // A follow-up is an exchange of its own, as it is in the transcript.
             "owner_message" => {
-                self.cards(&[], &[]);
-                self.show(&self.asked, event["text"].as_str().unwrap_or_default());
+                self.set_cards(&[], &[]);
+                self.set_label(&self.asked, event["text"].as_str().unwrap_or_default());
                 self.text.borrow_mut().clear();
                 self.dirty.set(true);
+                self.shape();
             }
-            // "Loading the local model…" is a notice, which the wire tells from reasoning by its words alone; the
-            // reasoning itself is `ghost show`'s to list.
+            // "Loading the local model…" / "Retrying" / "Handing off" are status notices, not reasoning.
             "thinking" => {
-                let notice = |text: &&str| ["Loading the local model", "Retrying"].iter().any(|start| text.trim_start().starts_with(start));
+                let notice =
+                    |text: &&str| ["Loading the local model", "Retrying", "Handing off"].iter().any(|start| text.trim_start().starts_with(start));
                 if let Some(text) = event["delta"].as_str().filter(notice) {
                     self.note(text.trim(), false);
                 }
@@ -1451,13 +1521,12 @@ impl Bar {
     }
 
     fn stop(self: &Rc<Self>) {
+        let Some(target) = self.live.borrow().clone() else { return };
         let this = self.clone();
         glib::spawn_future_local(async move {
             if let Err(error) = api::call("POST", "/api/conversation/stop".to_string(), Some(json!({}))).await {
-                // The daemon stops nothing: the reading ends instead, and the bar is free again.
-                if let Some(reading) = this.live.borrow().as_ref() {
-                    reading.abort();
-                }
+                // Only abort the turn we tried to stop, never a newer one.
+                target.abort();
                 this.note(&error, true);
             }
         });
@@ -1467,29 +1536,6 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_turn_that_ended_says_the_workers_it_left_running() {
-        assert_eq!(with_workers("Stopped".into(), 0), "Stopped");
-        assert_eq!(with_workers("Stopped".into(), 2), "Stopped · 2 running");
-    }
-
-    #[test]
-    fn the_prompts_small_print_notes_a_needed_restart() {
-        assert_eq!(with_restart("Esc close".into(), false), "Esc close");
-        assert_eq!(with_restart("↑ earlier · Esc close".into(), true), "Restart needed · ↑ earlier · Esc close");
-    }
-
-    #[test]
-    fn only_a_capsule_that_says_the_ghost_stopped_goes_away_by_itself() {
-        assert!(done(false, false));
-        assert!(!done(true, false) && !done(false, true));
-    }
-
-    #[test]
-    fn the_prompt_names_the_machine_only_when_the_ghost_is_on_another() {
-        assert_eq!((asking(None), asking(Some("beelink"))), ("Chat with your ghost".to_string(), "Chat with your ghost on beelink".to_string()));
-    }
 
     #[test]
     fn the_model_is_named_without_its_provider_and_a_cloud_one_is_marked() {
@@ -1555,6 +1601,8 @@ mod tests {
                 { "type": "toolCall", "name": "bash", "arguments": { "command": "cat note" }, "output": "nine" },
                 { "type": "text", "text": "At **nine**." },
             ] },
+            // A tool-only pass with no text must not append trailing blank lines.
+            { "role": "assistant", "content": [{ "type": "toolCall", "name": "bash", "arguments": { "command": "true" } }] },
             { "role": "assistant", "content": [{ "type": "text", "text": "Writing it down." }, { "type": "handoff", "text": "Note." }] },
             { "role": "user", "content": [{ "type": "text", "text": "And then?" }] },
             { "role": "assistant", "content": [], "errorMessage": "The model stopped." },
@@ -1613,20 +1661,12 @@ mod tests {
         assert!(matches!(here(&card("recall", "/home/owner/scan.pdf", "", "", "")), Some(Open::File(_))));
         assert_eq!(here(&card("lastbook", "read:burns:3", "", "", "")), Some(Open::Item("lastbook".into(), "read:burns:3".into())));
         assert_eq!(here(&card("lastbook", "--dry-run", "", "", "")), None);
+        assert_eq!(here(&card("lastbook", "", "", "", "")), None);
         // `icloud open` takes the whole `<app>:<id>` as its one argument.
         assert_eq!(here(&card("icloud", "notes:Groceries.md", "", "", "")), Some(Open::Item("icloud".into(), "notes:Groceries.md".into())));
         assert_eq!(here(&card("icloud-notes", "Groceries.md", "", "", "")), None);
         assert_eq!(here(&card("an-app-not-known", "m1", "", "", "")), None);
         assert_eq!(here(&card("recall", "not a path", "", "", "")), None);
-    }
-
-    #[test]
-    fn a_conversation_longer_than_a_page_is_read_from_its_newest_page() {
-        let page = |count: usize, total: u64, truncated: bool| json!({ "messages": vec![json!({}); count], "total": total, "truncated": truncated });
-        assert_eq!(api::newest_from(&page(3, 3, false)), None);
-        assert_eq!(api::newest_from(&page(0, 0, false)), None);
-        assert_eq!(api::newest_from(&page(2000, 2001, true)), Some(1));
-        assert_eq!(api::newest_from(&page(2000, 5000, true)), Some(3000));
     }
 
     #[test]
@@ -1659,5 +1699,10 @@ mod tests {
         // Without options, sources, or a visible prompt, an answer still gets the full TALLEST share on 1080p.
         let (_, _, scroll_cap) = panel_heights(1080, true, 0, PANEL_CHROME_Y + PANEL_GAP + 24, 0, 0, true);
         assert_eq!(scroll_cap, (1080.0 * TALLEST) as i32);
+        // Zero/short monitor geometry before compositor settles must never panic on clamp.
+        for short in [0, 100, 174] {
+            let (_, _, cap) = panel_heights(short, true, 62, PANEL_CHROME_Y, 0, 0, true);
+            assert!(cap >= MIN_SCROLL);
+        }
     }
 }

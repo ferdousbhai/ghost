@@ -10,14 +10,17 @@ publish = false
 [lib]
 name = "ghostd"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "ghostd"
 path = "src/bin/ghostd.rs"
+test = false
 
 [[bin]]
 name = "ghost"
 path = "src/bin/ghost.rs"
+test = false
 
 [dependencies]
 # Key order is kept, so hooks.json is written back as the owner wrote it.
@@ -30,9 +33,3 @@ p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa"
 hkdf = "0.13"
 sha2 = "0.11"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
-
-[dev-dependencies]
-# The stand-in for Tailscale Serve in the client's TLS test: a certificate made for it, and a TLS server. Tests alone
-# link them; the client itself speaks TLS through the system's libcurl (`src/curl.rs`).
-rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
-rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }

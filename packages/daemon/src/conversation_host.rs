@@ -297,8 +297,9 @@ impl ConversationHost {
     /// Read the conversation log and its summary, serving from cache when the file metadata is unchanged.
     fn cached_log(&self) -> Result<(Arc<Vec<LogEntry>>, LogState)> {
         let dir = self.dir();
-        let stamp = file_stamp(&log_path(&dir))?;
+        let path = log_path(&dir);
         let mut cache = self.inner.log_cache.lock().unwrap();
+        let stamp = file_stamp(&path)?;
         if stamp.is_none() {
             if cache.stamp.is_some() {
                 *cache = LogCache::default();
@@ -311,7 +312,7 @@ impl ConversationHost {
         let entries = read_log(&dir)?.unwrap_or_default();
         let state = log_state(&entries);
         let entries = Arc::new(entries);
-        cache.stamp = file_stamp(&log_path(&dir))?;
+        cache.stamp = file_stamp(&path)?;
         cache.entries = entries.clone();
         cache.state = state.clone();
         Ok((entries, state))
@@ -454,9 +455,8 @@ impl ConversationHost {
         if self.inner.state.lock().unwrap().shutting_down {
             return;
         }
-        use std::os::unix::fs::DirBuilderExt;
         if let Some(dir) = path.parent() {
-            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+            let _ = crate::private_file::ensure_private_dir(dir);
         }
         let _ = crate::private_file::write_json_atomic(&path, &said);
     }
@@ -527,7 +527,8 @@ impl ConversationHost {
         let host = self.clone();
         std::thread::spawn(move || {
             loop {
-                host.count_workers();
+                let count = host.workers().len();
+                host.inner.state.lock().unwrap().workers = count;
                 host.publish();
                 let state = host.inner.state.lock().unwrap();
                 let (state, _) = host.inner.wake.wait_timeout_while(state, Duration::from_secs(30), |state| !state.shutting_down).unwrap();
@@ -786,18 +787,18 @@ impl ConversationHost {
             }
             return;
         }
+        let context_size = answering.context.unwrap_or(crate::config::DEFAULT_CONTEXT);
         let mut history = conversation_messages(&entries);
         let used = self.context_used(&history);
         let covers = entries.len();
         let (abort, generation, outgrown) = {
             let mut state = self.inner.state.lock().unwrap();
             let outgrown = state.outgrown;
-            // The ghost asked for one, or the conversation is past three quarters of the context.
-            let asked = std::mem::take(&mut state.asked_handoff);
-            let due = asked || outgrown || used >= self.context_size() * 3 / 4 || (idle && answering.cloud && used >= IDLE_HANDOFF_FROM);
+            let due = state.asked_handoff || outgrown || used >= context_size * 3 / 4 || (idle && answering.cloud && used >= IDLE_HANDOFF_FROM);
             if history.is_empty() || !due || state.shutting_down || state.reserved || state.handoff.is_some() || (idle && state.admission.is_some()) {
                 return;
             }
+            state.asked_handoff = false;
             state.next_handoff += 1;
             let (generation, abort) = (state.next_handoff, Abort::new());
             state.handoff = Some((generation, abort.clone()));
@@ -808,7 +809,7 @@ impl ConversationHost {
             self.inner.logger.info("handing off an idle conversation", json!({ "tokens": used }));
         }
         // Already too long for the note's own request to fit: the note is written from the newest of it that does.
-        if outgrown || used >= self.context_size() * 9 / 10 {
+        if outgrown || used >= context_size * 9 / 10 {
             history = self.fitting(history);
         }
         let host = self.clone();
@@ -1231,28 +1232,29 @@ impl ConversationHost {
         if failed {
             self.notify_failure(terminal["errorMessage"].as_str().unwrap_or_default());
         }
-        if push.count() == 0 {
-            return;
-        }
-        let Ok((entries, _)) = self.cached_log() else { return };
-        let text = if failed {
-            terminal["errorMessage"].as_str().unwrap_or("").to_string()
-        } else {
-            match entries.iter().rev().find(|entry| matches!(entry, LogEntry::Assistant { .. } | LogEntry::Command { .. })) {
-                Some(LogEntry::Assistant { content, .. }) => {
-                    let texts: Vec<&str> =
-                        content.iter().filter_map(|part| if let AssistantPart::Text { text } = part { Some(text.as_str()) } else { None }).collect();
-                    texts.join("\n")
+        push.notify_with(|| {
+            let text = if failed {
+                terminal["errorMessage"].as_str().unwrap_or("").to_string()
+            } else {
+                let entries = self.cached_log().map(|(entries, _)| entries).unwrap_or_default();
+                match entries.iter().rev().find(|entry| matches!(entry, LogEntry::Assistant { .. } | LogEntry::Command { .. })) {
+                    Some(LogEntry::Assistant { content, .. }) => {
+                        let texts: Vec<&str> = content
+                            .iter()
+                            .filter_map(|part| if let AssistantPart::Text { text } = part { Some(text.as_str()) } else { None })
+                            .collect();
+                        texts.join("\n")
+                    }
+                    Some(LogEntry::Command { output, .. }) => output.clone(),
+                    _ => String::new(),
                 }
-                Some(LogEntry::Command { output, .. }) => output.clone(),
-                _ => String::new(),
-            }
-        };
-        let url = self.inner.app_url.as_ref().and_then(|link| link());
-        let excerpt = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        // What the app's service worker shows.
-        let body = if failed { format!("Failed: {}", text::prefix(&excerpt, 280)) } else { text::prefix(&excerpt, 280).to_string() };
-        push.notify(json!({ "title": self.alert_title(), "body": body, "url": url }));
+            };
+            let url = self.inner.app_url.as_ref().and_then(|link| link());
+            let excerpt = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            // What the app's service worker shows.
+            let body = if failed { format!("Failed: {}", text::prefix(&excerpt, 280)) } else { text::prefix(&excerpt, 280).to_string() };
+            json!({ "title": self.alert_title(), "body": body, "url": url })
+        });
     }
 
     fn session_stop(&self, owner_prompt: &str, turn_id: &str, active: bool, abort: &Abort, emit: &Emit) -> Result<Option<String>> {

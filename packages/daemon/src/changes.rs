@@ -4,8 +4,9 @@
 //! deleted, with the lines added and removed. The ghost writes with its shell,
 //! so nothing says which files a command touched: the directories are looked
 //! at before a pass and after each of its commands.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -19,9 +20,11 @@ const MAX_SHOWN: usize = 60;
 /// Two texts are compared line by line up to this many pairs of lines; past it a change is all of one and then all of the other.
 const MAX_COMPARED: usize = 4_000_000;
 
-/// A file as it was last seen: when it was written, how long it is, and its text when that is kept.
+/// A file as it was last seen: its inode, timestamps, length, and text when kept.
 struct Seen {
+    ino: u64,
     written: Option<SystemTime>,
+    changed: (i64, i64),
     length: u64,
     text: Option<String>,
 }
@@ -74,7 +77,7 @@ fn read_with_meta(path: &Path, meta: &std::fs::Metadata) -> Option<Seen> {
         std::fs::File::open(path).ok()?.take(MAX_FILE).read_to_end(&mut bytes).ok()?;
         text = String::from_utf8(bytes).ok();
     }
-    Some(Seen { written: meta.modified().ok(), length: meta.len(), text })
+    Some(Seen { ino: meta.ino(), written: meta.modified().ok(), changed: (meta.ctime(), meta.ctime_nsec()), length: meta.len(), text })
 }
 
 /// The lines of `before` that are not in `after`, and of `after` that are not in `before`, in the order they stand:
@@ -180,45 +183,48 @@ impl Watch {
         self.refresh(false);
     }
 
+    fn display_name(root: &Path, shown_as: &str, path: &Path) -> Option<String> {
+        let under = path.strip_prefix(root).ok()?.to_string_lossy();
+        Some(if shown_as.is_empty() { under.into_owned() } else { format!("{shown_as}/{under}") })
+    }
+
     /// Scan `roots`, updating `seen`; only diff and format changes when `report` is true.
     fn refresh(&mut self, report: bool) -> Vec<Change> {
         let mut changes = Vec::new();
-        let mut present: HashMap<PathBuf, String> = HashMap::new();
+        let mut present: HashSet<PathBuf> = HashSet::with_capacity(self.seen.len());
         for (root, shown_as) in &self.roots {
             for path in files(root) {
-                let under = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned();
-                present.insert(path, if shown_as.is_empty() { under } else { format!("{shown_as}/{under}") });
-            }
-        }
-        for (path, name) in &present {
-            let Ok(meta) = std::fs::metadata(path) else { continue };
-            let unchanged = self.seen.get(path).is_some_and(|seen| seen.length == meta.len() && seen.written == meta.modified().ok());
-            if unchanged {
-                continue;
-            }
-            let Some(now) = read_with_meta(path, &meta) else { continue };
-            if report {
-                let before = self.seen.get(path);
-                // A file too long to keep is said to have changed, with no lines to show.
-                let same = before.is_some_and(|before| before.text.is_some() && before.text == now.text);
-                if !same {
-                    let was = before.map(|seen| seen.text.as_deref().unwrap_or_default());
-                    changes.push(shown(path, name, was, Some(now.text.as_deref().unwrap_or_default())));
+                let Ok(meta) = std::fs::metadata(&path) else { continue };
+                let unchanged = self.seen.get(&path).is_some_and(|seen| {
+                    seen.ino == meta.ino()
+                        && seen.length == meta.len()
+                        && seen.written == meta.modified().ok()
+                        && seen.changed == (meta.ctime(), meta.ctime_nsec())
+                });
+                if !unchanged && let Some(now) = read_with_meta(&path, &meta) {
+                    if report {
+                        let before = self.seen.get(&path);
+                        // A file too long to keep is said to have changed, with no lines to show.
+                        let same = before.is_some_and(|before| before.text.is_some() && before.text == now.text);
+                        if !same {
+                            let was = before.map(|seen| seen.text.as_deref().unwrap_or_default());
+                            let name = Self::display_name(root, shown_as, &path).unwrap_or_else(|| path.to_string_lossy().into_owned());
+                            changes.push(shown(&path, &name, was, Some(now.text.as_deref().unwrap_or_default())));
+                        }
+                    }
+                    self.seen.insert(path.clone(), now);
                 }
+                present.insert(path);
             }
-            self.seen.insert(path.clone(), now);
         }
         if !report {
-            self.seen.retain(|path, _| present.contains_key(path));
+            self.seen.retain(|path, _| present.contains(path));
             return changes;
         }
-        let gone: Vec<PathBuf> = self.seen.keys().filter(|path| !present.contains_key(*path)).cloned().collect();
+        let gone: Vec<PathBuf> = self.seen.keys().filter(|path| !present.contains(*path)).cloned().collect();
         for path in gone {
             let seen = self.seen.remove(&path).expect("it was seen");
-            let name = self.roots.iter().find_map(|(root, shown_as)| {
-                let under = path.strip_prefix(root).ok()?.to_string_lossy().into_owned();
-                Some(if shown_as.is_empty() { under } else { format!("{shown_as}/{under}") })
-            });
+            let name = self.roots.iter().rev().find_map(|(root, shown_as)| Self::display_name(root, shown_as, &path));
             changes.push(shown(
                 &path,
                 &name.unwrap_or_else(|| path.to_string_lossy().into_owned()),
@@ -310,6 +316,25 @@ mod tests {
         scratch.write("topics/boat.md", "The Heron, north pier\n");
         watch.settle();
         assert_eq!(watch.changed(), []);
+    }
+
+    #[test]
+    fn detects_same_length_atomic_replacement_even_with_identical_mtime() {
+        let scratch = Scratch::new();
+        scratch.write("Documents/Notes/todo.md", "- [ ] Buy milk\n");
+        let target = scratch.0.join("Documents/Notes/todo.md");
+        let mut watch = scratch.watch();
+        // Atomic rename of an equal-length file preserving the original mtime (same tick / sed -i).
+        let orig_mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let staged = scratch.0.join("Documents/Notes/.todo.tmp");
+        std::fs::write(&staged, "- [x] Buy milk\n").unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&staged).unwrap();
+        let _ = file.set_modified(orig_mtime);
+        drop(file);
+        std::fs::rename(&staged, &target).unwrap();
+        let changes = watch.changed();
+        assert_eq!(changes.len(), 1);
+        assert_eq!((changes[0].added, changes[0].removed), (1, 1));
     }
 
     #[test]

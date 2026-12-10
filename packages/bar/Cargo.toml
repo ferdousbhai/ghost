@@ -12,10 +12,8 @@ name = "ghost-bar"
 path = "src/main.rs"
 
 [dependencies]
-# The look and the shared widgets, pinned by commit (omui 0.7.1).
+# The look and the shared widgets, pinned by commit (omui 0.7.1); re-exports gtk4.
 omui = { git = "https://github.com/ferdousbhai/omui", rev = "b9aef53c9ae26f8fe44e30f346a55b1f4aef9e84" }
-# The GTK 4 stack omui is built on; cargo resolves both to one gtk4.
-gtk = { package = "gtk4", version = "0.11.4" }
 # The bar's place on the screen edge; the system library is one Omarchy's own dictation app already needs.
 gtk4-layer-shell = "0.9"
 pulldown-cmark = { version = "0.13", default-features = false }

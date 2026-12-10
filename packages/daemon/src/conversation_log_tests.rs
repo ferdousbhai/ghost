@@ -298,6 +298,16 @@ fn a_text_holding_a_unicode_line_separator_is_one_entry() {
 }
 
 #[test]
+fn append_log_normalizes_empty_assistant_error_to_none_on_disk() {
+    let root = Scratch::new();
+    let entry = LogEntry::Assistant { at: AT.into(), content: vec![AssistantPart::text("ok")], error: Some(String::new()) };
+    append_log(&root.0, &[entry]).unwrap();
+    let raw = std::fs::read_to_string(log_path(&root.0)).unwrap();
+    assert!(!raw.contains("\"error\""), "{raw}");
+    assert_eq!(read_log(&root.0).unwrap(), Some(vec![answer(AT, "ok")]));
+}
+
+#[test]
 fn skips_records_it_does_not_write() {
     let root = Scratch::new();
     let owner = user_at("2026-10-15T00:00:00Z", "hello");

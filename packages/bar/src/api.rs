@@ -12,7 +12,7 @@ use ghostd::{
     env,
     ghosts::{self, Ghost, GhostAddress, Tailnet},
 };
-use gtk::gio;
+use omui::gtk::gio;
 use serde_json::Value;
 
 fn client() -> Result<Client, ClientError> {
@@ -30,14 +30,14 @@ pub fn machine() -> Option<String> {
 /// The daemon's current conversation, ghost summary, and status, fetched concurrently through one discovered client.
 pub struct Settled {
     pub transcript: Result<Value, String>,
-    pub conversation: Value,
+    pub conversation: Option<Value>,
     pub ghost: Value,
     pub status: Value,
     pub machine: Option<String>,
 }
 
 /// Where the conversation's newest page starts, when `page`, read from its oldest message, is not all of it.
-pub fn newest_from(page: &Value) -> Option<u64> {
+fn newest_from(page: &Value) -> Option<u64> {
     let count = page["messages"].as_array().map_or(0, Vec::len) as u64;
     (page["truncated"] == true).then(|| page["total"].as_u64().unwrap_or(0).saturating_sub(count))
 }
@@ -48,13 +48,7 @@ pub async fn settle(page_size: u64) -> Settled {
         let client = match client() {
             Ok(client) => client,
             Err(error) => {
-                return Settled {
-                    transcript: Err(error.to_string()),
-                    conversation: Value::Null,
-                    ghost: Value::Null,
-                    status: Value::Null,
-                    machine: None,
-                };
+                return Settled { transcript: Err(error.to_string()), conversation: None, ghost: Value::Null, status: Value::Null, machine: None };
             }
         };
         let machine = client.machine().map(str::to_string);
@@ -70,7 +64,7 @@ pub async fn settle(page_size: u64) -> Settled {
                 }
             });
             let mut c_conv = client.clone();
-            let conversation = scope.spawn(move || c_conv.request("GET", "/api/conversation", None, Some(CONTROL_TIMEOUT)).unwrap_or(Value::Null));
+            let conversation = scope.spawn(move || c_conv.request("GET", "/api/conversation", None, Some(CONTROL_TIMEOUT)).ok());
             let mut c_ghost = client.clone();
             let ghost = scope.spawn(move || c_ghost.request("GET", "/api/ghost", None, Some(CONTROL_TIMEOUT)).unwrap_or(Value::Null));
             let mut c_status = client;
@@ -80,7 +74,7 @@ pub async fn settle(page_size: u64) -> Settled {
                     .join()
                     .unwrap_or_else(|_| Err(ClientError::Protocol("The request was lost.".into())))
                     .map_err(|error| error.to_string()),
-                conversation: conversation.join().unwrap_or(Value::Null),
+                conversation: conversation.join().ok().flatten(),
                 ghost: ghost.join().unwrap_or(Value::Null),
                 status,
                 machine,
@@ -89,7 +83,7 @@ pub async fn settle(page_size: u64) -> Settled {
     };
     gio::spawn_blocking(fetch).await.unwrap_or_else(|_| Settled {
         transcript: Err("The request was lost.".to_string()),
-        conversation: Value::Null,
+        conversation: None,
         ghost: Value::Null,
         status: Value::Null,
         machine: None,
@@ -97,9 +91,13 @@ pub async fn settle(page_size: u64) -> Settled {
 }
 
 /// Whether this machine has nothing of its own to ask: no model, and no ghost on another machine set.
-pub fn wanting() -> bool {
-    let env = env::current();
-    ghosts::wanting(&env, &env::home(&env))
+pub async fn wanting() -> bool {
+    gio::spawn_blocking(|| {
+        let env = env::current();
+        ghosts::wanting(&env, &env::home(&env))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// The ghosts on the owner's other machines, asked for now, or why they cannot be looked for.
@@ -138,9 +136,12 @@ pub async fn call(method: &'static str, path: String, body: Option<Value>) -> Re
 pub fn stream(path: &'static str, body: Value, abort: Abort) -> mpsc::Receiver<Result<Value, String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
+        let stop = abort.clone();
         let read = client().and_then(|mut client| {
             client.stream(path, Some(&body), Some(&abort), &mut |event| {
-                let _ = tx.send(Ok(event.clone()));
+                if tx.send(Ok(event.clone())).is_err() {
+                    stop.abort();
+                }
             })
         });
         if let Err(error) = read {
@@ -148,4 +149,17 @@ pub fn stream(path: &'static str, body: Value, abort: Abort) -> mpsc::Receiver<R
         }
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_conversation_longer_than_a_page_is_read_from_its_newest_page() {
+        assert_eq!(newest_from(&json!({ "messages": [1, 2], "total": 2, "truncated": false })), None);
+        assert_eq!(newest_from(&json!({ "messages": [1, 2], "total": 5, "truncated": true })), Some(3));
+        assert_eq!(newest_from(&json!({ "messages": [], "total": 0, "truncated": false })), None);
+    }
 }

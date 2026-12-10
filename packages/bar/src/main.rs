@@ -9,7 +9,7 @@ mod bar;
 mod dictation;
 mod md;
 
-use gtk::{gio, glib, prelude::*};
+use omui::gtk::{gio, glib, prelude::*};
 
 const APP_ID: &str = "io.github.ferdousbhai.Ghost";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -22,9 +22,12 @@ fn running_version() -> Option<String> {
     let path = format!("/{}", APP_ID.replace('.', "/"));
     let name = ("version",).to_variant();
     let flags = gio::DBusCallFlags::NO_AUTO_START;
-    let described = bus.call_sync(Some(APP_ID), &path, "org.gtk.Actions", "Describe", Some(&name), None, flags, 1000, gio::Cancellable::NONE).ok()?;
+    let reply_type = glib::VariantTy::new("((bgav))").ok();
+    let described =
+        bus.call_sync(Some(APP_ID), &path, "org.gtk.Actions", "Describe", Some(&name), reply_type, flags, 1000, gio::Cancellable::NONE).ok()?;
     // `((bgav))`: enabled, its parameter's type, and its state.
-    let (_, _, state) = described.child_value(0).get::<(bool, glib::variant::Signature, Vec<glib::Variant>)>()?;
+    let (_, _, state) =
+        (described.n_children() > 0).then(|| described.child_value(0).get::<(bool, glib::variant::Signature, Vec<glib::Variant>)>()).flatten()?;
     state.first()?.str().map(str::to_string)
 }
 

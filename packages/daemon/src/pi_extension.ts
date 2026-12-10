@@ -81,7 +81,7 @@ export default function (pi: any) {
       if (typeof path !== "string" || !path.trim()) throw new Error("The path names no file.");
       const whole = resolve(notes, path);
       const under = relative(notes, whole);
-      if (!under || under.startsWith("..") || isAbsolute(under)) throw new Error(`Only the files of ${notes} can be read or written here.`);
+      if (!under || under === ".." || under.startsWith("../") || isAbsolute(under)) throw new Error(`Only the files of ${notes} can be read or written here.`);
       return whole;
     };
     // A schema as pi declares it, without the words that describe it.

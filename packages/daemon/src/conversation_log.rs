@@ -278,7 +278,9 @@ fn needs_bound(entry: &LogEntry) -> bool {
     match entry {
         LogEntry::User { text, .. } => text.len() > MAX_LOG_TEXT,
         LogEntry::Command { output, .. } => output.len() > MAX_LOG_TEXT,
-        LogEntry::Assistant { content, .. } => content.iter().any(|part| matches!(part, AssistantPart::Text { text } if text.len() > MAX_LOG_TEXT)),
+        LogEntry::Assistant { content, error, .. } => {
+            error.as_deref() == Some("") || content.iter().any(|part| matches!(part, AssistantPart::Text { text } if text.len() > MAX_LOG_TEXT))
+        }
         LogEntry::Conversation { .. } => false,
     }
 }

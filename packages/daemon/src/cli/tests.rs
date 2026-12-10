@@ -1383,6 +1383,13 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     let missing_out = daemon.run(&["model", "logout"]);
     assert_eq!(missing_out.code, 2);
     assert!(missing_out.stderr.contains("ghost model providers"), "{}", missing_out.stderr);
+    // Leading-dash or malformed provider names are rejected before spawning pi.
+    let bad_login = run_at_a_terminal(&daemon, &["model", "login", "--", "-evil"], "");
+    assert_eq!(bad_login.code, 2);
+    assert!(bad_login.stderr.contains("Invalid provider name"), "{}", bad_login.stderr);
+    let bad_logout = daemon.run(&["model", "logout", "--", "-evil"]);
+    assert_eq!(bad_logout.code, 2);
+    assert!(bad_logout.stderr.contains("Invalid provider name"), "{}", bad_logout.stderr);
     // None of the above asked the daemon anything.
     assert!(daemon.requests().is_empty());
     // Remote ghost refuses local pi commands cleanly.

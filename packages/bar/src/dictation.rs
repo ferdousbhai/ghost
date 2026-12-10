@@ -5,7 +5,7 @@
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
 
-use gtk::{gio, glib};
+use omui::gtk::{gio, glib};
 use serde_json::Value;
 
 /// What Omarchy calls the binding that starts and ends dictation (`default/hypr/bindings/dictation.lua`). Hyprland
@@ -23,7 +23,7 @@ pub fn installed() -> bool {
 pub fn toggle() {
     let _ = gio::Subprocess::newv(
         &[OsStr::new("omarchy-dictation"), OsStr::new("toggle")],
-        gio::SubprocessFlags::STDIN_PIPE | gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+        gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
     );
 }
 
@@ -65,7 +65,8 @@ fn keys_of(binds: &Value) -> Option<Vec<String>> {
 /// The keys that toggle dictation on this machine, or none where Hyprland cannot say (another compositor, a
 /// binding Omarchy did not describe): the hint is then left out, never guessed.
 pub async fn keys() -> Option<Vec<String>> {
-    let read = gio::spawn_blocking(|| Command::new("hyprctl").args(["binds", "-j"]).stderr(Stdio::null()).output()).await;
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let read = gio::spawn_blocking(|| Command::new("hyprctl").args(["binds", "-j"]).stdin(Stdio::null()).stderr(Stdio::null()).output()).await;
     let output = read.ok()?.ok().filter(|output| output.status.success())?;
     keys_of(&serde_json::from_slice(&output.stdout).ok()?)
 }

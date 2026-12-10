@@ -467,9 +467,11 @@ fn pi_for_owner(ctx: &mut Context, command: &[&str], words: &[String]) -> Result
     Ok(run)
 }
 
-/// A pi provider name: ASCII letters, digits, dots, underscores, or hyphens, 1..=64 bytes.
+/// A pi provider name: starts with ASCII letter or digit, followed by ASCII letters, digits, dots, underscores, or hyphens, 1..=64 bytes.
 fn valid_provider(name: &str) -> bool {
-    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    (1..=64).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Parse `pi --list-models` output into `(provider, model)` pairs in pi's order.
@@ -666,6 +668,9 @@ fn sign_in(ctx: &mut Context) -> Result<i32, CliError> {
         return Err(CliError::usage("A sign in is done by its owner at a terminal: run `ghost model login [provider]` in one."));
     }
     if let Some(provider) = ctx.parsed.positionals.get(1).cloned() {
+        if !valid_provider(&provider) {
+            return Err(CliError::usage(format!("Invalid provider name \"{provider}\"; run `ghost model providers` to list valid providers.")));
+        }
         let mut args = vec![provider];
         for flag in ["api-key", "no-browser"] {
             if ctx.parsed.boolean(flag) {
@@ -754,6 +759,9 @@ fn sign_out(ctx: &mut Context) -> Result<i32, CliError> {
     let Some(provider) = ctx.parsed.positionals.get(1).cloned() else {
         return Err(CliError::usage("ghost model logout <provider>: name a signed-in provider to sign out of (`ghost model providers` lists them)."));
     };
+    if !valid_provider(&provider) {
+        return Err(CliError::usage(format!("Invalid provider name \"{provider}\"; run `ghost model providers` to list valid providers.")));
+    }
     let ran = pi_for_owner(ctx, &["auth", "logout"], std::slice::from_ref(&provider))?
         .stdin(std::process::Stdio::null())
         .output()

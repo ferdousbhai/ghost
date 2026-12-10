@@ -287,7 +287,7 @@ impl Push {
 
     fn write(&self, subscriptions: &[Subscription]) -> Result<(), String> {
         if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            crate::private_file::ensure_private_dir(parent).map_err(|error| error.to_string())?;
         }
         if subscriptions.is_empty() {
             // Nothing to keep is no file, not an empty one.
@@ -301,6 +301,7 @@ impl Push {
     }
 
     /// How many devices get alerts.
+    #[cfg(test)]
     pub fn count(&self) -> usize {
         self.read().len()
     }
@@ -339,13 +340,14 @@ impl Push {
         Ok(sent)
     }
 
-    /// Send `payload` to every device, and drop the ones their push service
-    /// says are gone. It does not wait: a turn's end never waits on the network.
-    pub fn notify(self: &Arc<Self>, payload: Value) {
+    /// Send `payload` (built only when at least one device is subscribed) to every device,
+    /// and drop the ones their push service says are gone. Does not wait on the network.
+    pub fn notify_with(self: &Arc<Self>, payload: impl FnOnce() -> Value) {
         let subscriptions = self.read();
         if subscriptions.is_empty() {
             return;
         }
+        let payload = payload();
         let this = self.clone();
         std::thread::spawn(move || this.deliver(&subscriptions, &payload));
     }

@@ -252,7 +252,7 @@ impl HookRunner {
         let path = self.state.lock().unwrap().path.clone();
         let commands = parse_hooks_document(&document, &path.display().to_string())?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            crate::private_file::ensure_private_dir(parent).map_err(|error| error.to_string())?;
         }
         crate::private_file::write_json_atomic(&path, &document).map_err(|error| error.to_string())?;
         let mut state = self.state.lock().unwrap();
