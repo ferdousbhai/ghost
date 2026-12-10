@@ -119,10 +119,23 @@ pub(crate) fn connect(host: &str, port: u16, timeout: Option<Duration>, abort: O
             curl_easy_setopt(easy, OPT_NOPROGRESS, 0 as c_long);
         }
     }
+    // Disarm the borrowed abort callback before returning, so `easy` never keeps a dangling pointer to `abort`.
+    struct ClearProgress(*mut Easy);
+    impl Drop for ClearProgress {
+        fn drop(&mut self) {
+            unsafe {
+                curl_easy_setopt(self.0, OPT_NOPROGRESS, 1 as c_long);
+                curl_easy_setopt(self.0, OPT_XFERINFOFUNCTION, std::ptr::null::<c_void>());
+                curl_easy_setopt(self.0, OPT_XFERINFODATA, std::ptr::null::<c_void>());
+            }
+        }
+    }
+    let _clear = abort.map(|_| ClearProgress(easy));
     match unsafe { curl_easy_perform(easy) } {
         E_OK => {}
         code => return Err(stream.error(code)),
     }
+    drop(_clear);
     let mut descriptor: c_int = -1;
     let code = unsafe { curl_easy_getinfo(easy, INFO_ACTIVESOCKET, &raw mut descriptor) };
     if code != E_OK || descriptor < 0 {
@@ -182,6 +195,7 @@ impl Read for Stream {
         }
         loop {
             let mut received = 0;
+            self.said[0] = 0;
             // Asked before waiting: TLS may hold bytes the socket no longer shows.
             match unsafe { curl_easy_recv(self.easy, buffer.as_mut_ptr().cast(), buffer.len(), &raw mut received) } {
                 E_OK => return Ok(received),
@@ -199,6 +213,7 @@ impl Write for Stream {
         }
         loop {
             let mut sent = 0;
+            self.said[0] = 0;
             match unsafe { curl_easy_send(self.easy, buffer.as_ptr().cast(), buffer.len(), &raw mut sent) } {
                 E_OK => return Ok(sent),
                 E_AGAIN => self.wait(libc::POLLOUT)?,

@@ -537,17 +537,28 @@ fn parse_providers_command(output: &str) -> Vec<String> {
 
 /// Valid providers known to pi, each paired with whether pi is currently signed in to it.
 fn discover_providers(ctx: &mut Context) -> Result<Vec<(String, bool)>, CliError> {
-    let (_, models) = pi_models(ctx, &[])?;
+    let mut list_cmd = pi_for_owner(ctx, &["--list-models"], &[])?;
+    let mut probe_cmd = pi_for_owner(ctx, &["auth", "login", "__ghost_list_providers__"], &[])?;
+    list_cmd.stdin(std::process::Stdio::null());
+    probe_cmd.stdin(std::process::Stdio::null());
+    // Run the two independent pi queries in parallel so provider discovery takes one cold start, not two.
+    let (listed_out, probed_out) = std::thread::scope(|scope| {
+        let list = scope.spawn(move || list_cmd.output());
+        let probe = scope.spawn(move || probe_cmd.output());
+        (list.join().expect("list models thread"), probe.join().expect("probe providers thread"))
+    });
+    let listed = listed_out.map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+    if !listed.status.success() {
+        return Err(CliError::failure(format!("pi could not list its models: {}", String::from_utf8_lossy(&listed.stderr).trim())));
+    }
+    let models = parse_model_table(&String::from_utf8_lossy(&listed.stdout));
     let mut signed_in: Vec<String> = Vec::new();
     for (provider, _) in &models {
         if !signed_in.iter().any(|seen| seen == provider) {
             signed_in.push(provider.clone());
         }
     }
-    let probed = pi_for_owner(ctx, &["auth", "login", "__ghost_list_providers__"], &[])?
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+    let probed = probed_out.map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
     let combined = format!("{}\n{}", String::from_utf8_lossy(&probed.stdout), String::from_utf8_lossy(&probed.stderr));
     let mut known = parse_provider_list(&combined);
     if known.is_empty()
@@ -626,21 +637,23 @@ fn line_and_version(name: &str) -> (String, Vec<u64>) {
 /// Of each provider's models, the latest version of each line, in the order they were listed: the higher version,
 /// and of one version the shorter name, which is the plain one and not a dated copy of it.
 pub(crate) fn latest_versions(models: &[(String, String)]) -> Vec<(String, String)> {
-    let mut best: Vec<(String, String, usize)> = Vec::new();
+    let mut best: std::collections::HashMap<(String, String), (Vec<u64>, usize)> = std::collections::HashMap::with_capacity(models.len());
     for (at, (provider, model)) in models.iter().enumerate() {
         let (line, version) = line_and_version(model);
-        match best.iter_mut().find(|(of, name, _)| of == provider && *name == line) {
-            Some((_, _, kept)) => {
-                let held = &models[*kept].1;
-                let (_, holds) = line_and_version(held);
-                if version > holds || (version == holds && model.len() < held.len()) {
+        match best.entry((provider.clone(), line)) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (holds, kept) = entry.get_mut();
+                if version > *holds || (version == *holds && model.len() < models[*kept].1.len()) {
+                    *holds = version;
                     *kept = at;
                 }
             }
-            None => best.push((provider.clone(), line, at)),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((version, at));
+            }
         }
     }
-    let mut kept: Vec<usize> = best.into_iter().map(|(_, _, at)| at).collect();
+    let mut kept: Vec<usize> = best.into_values().map(|(_, at)| at).collect();
     kept.sort_unstable();
     kept.into_iter().map(|at| models[at].clone()).collect()
 }

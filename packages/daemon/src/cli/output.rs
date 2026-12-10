@@ -15,7 +15,7 @@ pub fn write_json(stream: &mut dyn Write, value: &Value) {
 }
 
 fn width(text: &str) -> usize {
-    text.chars().count()
+    crate::text::len(text)
 }
 
 /// How long ago an ISO time was, in the largest whole unit; `—` when it is not a time.
@@ -51,17 +51,7 @@ pub fn truncate(value: &str, limit: usize) -> String {
     if width(value) <= limit {
         return value.to_string();
     }
-    let mut kept = String::new();
-    let mut units = 0;
-    for letter in value.chars() {
-        units += 1;
-        if units > limit.saturating_sub(1) {
-            break;
-        }
-        kept.push(letter);
-    }
-    kept.push('…');
-    kept
+    format!("{}…", crate::text::prefix(value, limit.saturating_sub(1)))
 }
 
 /// Columns padded to their widest cell and joined by two spaces; no trailing spaces.

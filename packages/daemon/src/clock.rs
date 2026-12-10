@@ -62,7 +62,11 @@ pub fn parse_iso(text: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
         return None;
     }
-    Some(days_from_civil(year, month as u32, day as u32) * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis)
+    let days = days_from_civil(year, month as u32, day as u32);
+    if civil(days) != (year, month as u32, day as u32) {
+        return None;
+    }
+    Some(days * 86_400_000 + hour * 3_600_000 + minute * 60_000 + second * 1_000 + millis)
 }
 
 /// Milliseconds of a time as other programs write one (RFC 3339): a date alone, or a date and a time with
@@ -80,7 +84,11 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
-    let mut ms = days_from_civil(year, month as u32, day as u32) * 86_400_000;
+    let days = days_from_civil(year, month as u32, day as u32);
+    if civil(days) != (year, month as u32, day as u32) {
+        return None;
+    }
+    let mut ms = days * 86_400_000;
     if bytes.len() == 10 {
         return Some(ms);
     }
@@ -94,7 +102,14 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
         (second, at) = (number(17, 19)?, 19);
         if bytes.get(19) == Some(&b'.') {
             let digits = bytes[20..].iter().take_while(|b| b.is_ascii_digit()).count();
-            ms += format!("{:0<3}", &text[20..20 + digits.min(3)]).parse::<i64>().ok()?;
+            if digits == 0 {
+                return None;
+            }
+            let mut millis = 0i64;
+            for i in 0..3 {
+                millis = millis * 10 + i64::from(if i < digits { bytes[20 + i] - b'0' } else { 0 });
+            }
+            ms += millis;
             at = 20 + digits;
         }
     }
@@ -105,7 +120,11 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     match text.get(at..)? {
         "" | "Z" | "z" => Some(ms),
         zone if zone.len() == 6 && zone.as_bytes()[3] == b':' => {
-            let offset = (number(at + 1, at + 3)? * 60 + number(at + 4, at + 6)?) * 60_000;
+            let (tz_hour, tz_minute) = (number(at + 1, at + 3)?, number(at + 4, at + 6)?);
+            if tz_hour > 23 || tz_minute > 59 {
+                return None;
+            }
+            let offset = (tz_hour * 60 + tz_minute) * 60_000;
             match zone.as_bytes()[0] {
                 b'+' => Some(ms - offset),
                 b'-' => Some(ms + offset),
@@ -141,11 +160,21 @@ mod tests {
             "2026-11-25 08:21:20Z",
             " 2026-11-25T08:21:20Z",
         ];
-        let invalid =
-            ["", "soon", "2026-13-01T08:21:20Z", "2026-11-25T24:00:00Z", "2026-11-25T08:21:60Z", "2026-11-25T08:21:20.Z", "2026-11-25T08:21:2éZ"];
+        let invalid = [
+            "",
+            "soon",
+            "2026-13-01T08:21:20Z",
+            "2026-02-29T08:21:20Z",
+            "2026-04-31T08:21:20Z",
+            "2026-11-25T24:00:00Z",
+            "2026-11-25T08:21:60Z",
+            "2026-11-25T08:21:20.Z",
+            "2026-11-25T08:21:2éZ",
+        ];
         for bad in others.iter().chain(&invalid) {
             assert_eq!(parse_iso(bad), None, "{bad}");
         }
+        assert!(parse_iso("2024-02-29T08:21:20Z").is_some());
     }
 
     #[test]
@@ -156,9 +185,19 @@ mod tests {
         }
         assert_eq!(parse_rfc3339("2026-11-25T08:21Z"), Some(at - 20_123));
         assert_eq!(parse_rfc3339("2026-11-25"), parse_iso("2026-11-25T00:00:00Z"));
-        for wrong in
-            ["", "tomorrow", "2026-13-01", "2026-11-25T08", "2026-11-25T08:21:20+7", "2026-11-25T08:21:20 UTC", "Tue, 24 Nov 2026 15:38:40 +0700"]
-        {
+        for wrong in [
+            "",
+            "tomorrow",
+            "2026-13-01",
+            "2026-02-30",
+            "2026-11-25T08",
+            "2026-11-25T08:21:20.Z",
+            "2026-11-25T08:21:20+25:00",
+            "2026-11-25T08:21:20+07:60",
+            "2026-11-25T08:21:20+7",
+            "2026-11-25T08:21:20 UTC",
+            "Tue, 24 Nov 2026 15:38:40 +0700",
+        ] {
             assert_eq!(parse_rfc3339(wrong), None, "{wrong}");
         }
     }

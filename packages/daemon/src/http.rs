@@ -8,13 +8,15 @@
 use crate::abort::{Abort, AbortGuard};
 use crate::error::GhostError;
 use serde_json::Value;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::fmt::Write as _;
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 /// A peer that stops mid-request, or stops reading a response, is dropped after this.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -72,16 +74,37 @@ impl Write for Connection {
     }
 }
 
+/// Read bytes through `\n` into `out`, refusing before buffering past `max` bytes total.
+fn read_line_bounded(reader: &mut BufReader<Connection>, out: &mut Vec<u8>, max: usize, label: &str) -> io::Result<usize> {
+    let mut added = 0;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(added);
+        }
+        let (take, done) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(at) => (at + 1, true),
+            None => (available.len(), false),
+        };
+        if out.len() + take > max {
+            return Err(bad(label));
+        }
+        out.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        added += take;
+        if done {
+            return Ok(added);
+        }
+    }
+}
+
 /// Bytes up to and including the blank line that ends a head.
 fn read_head(reader: &mut BufReader<Connection>) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     loop {
         let before = head.len();
-        if reader.read_until(b'\n', &mut head)? == 0 {
+        if read_line_bounded(reader, &mut head, MAX_HEAD_BYTES, "head too large")? == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed before a full head"));
-        }
-        if head.len() > MAX_HEAD_BYTES {
-            return Err(bad("head too large"));
         }
         let line = &head[before..];
         if line == b"\r\n" || line == b"\n" {
@@ -104,8 +127,11 @@ pub(crate) struct Body {
 
 impl Body {
     fn chunk_size(&mut self) -> io::Result<u64> {
-        let mut line = String::new();
-        self.reader.read_line(&mut line)?;
+        let mut raw = Vec::new();
+        if read_line_bounded(&mut self.reader, &mut raw, MAX_CHUNK_LINE_BYTES, "bad chunk size")? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "chunk size missing"));
+        }
+        let line = std::str::from_utf8(&raw).map_err(|_| bad("bad chunk size"))?;
         let size = line.trim().split(';').next().unwrap_or("");
         u64::from_str_radix(size, 16).map_err(|_| bad("bad chunk size"))
     }
@@ -135,9 +161,16 @@ impl Read for Body {
                 let size = self.chunk_size()?;
                 if size == 0 {
                     // Trailers, then the blank line.
-                    let mut line = String::new();
-                    while self.reader.read_line(&mut line)? > 2 {
-                        line.clear();
+                    let mut raw = Vec::new();
+                    loop {
+                        let before = raw.len();
+                        if read_line_bounded(&mut self.reader, &mut raw, MAX_HEAD_BYTES, "trailers too large")? == 0 {
+                            break;
+                        }
+                        let line = &raw[before..];
+                        if line == b"\r\n" || line == b"\n" {
+                            break;
+                        }
                     }
                     self.framing = Framing::Chunked { left: 0, done: true };
                     return Ok(0);
@@ -281,7 +314,7 @@ impl Responder {
     fn head(&self, status: u16, headers: &[(&str, &str)]) -> String {
         let mut head = format!("HTTP/1.1 {status} {}\r\nconnection: close\r\n", reason(status));
         for (name, value) in self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).chain(headers.iter().copied()) {
-            head.push_str(&format!("{name}: {value}\r\n"));
+            let _ = write!(head, "{name}: {value}\r\n");
         }
         head.push_str("\r\n");
         head
@@ -292,9 +325,8 @@ impl Responder {
         let length = body.len().to_string();
         let mut all = headers.to_vec();
         all.push(("content-length", &length));
-        let mut message = self.head(status, &all).into_bytes();
-        message.extend_from_slice(body);
-        let _ = self.stream.write_all(&message);
+        let head = self.head(status, &all);
+        let _ = write_both(&mut self.stream, head.as_bytes(), body);
         let _ = self.stream.shutdown(Shutdown::Write);
     }
 
@@ -361,6 +393,33 @@ impl Drop for EventStream {
     fn drop(&mut self) {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
+}
+
+/// Write `head` followed by `body` with vectored I/O so large bodies are never copied.
+fn write_both(stream: &mut TcpStream, mut head: &[u8], mut body: &[u8]) -> io::Result<()> {
+    while !head.is_empty() || !body.is_empty() {
+        let written = if head.is_empty() {
+            stream.write(body)
+        } else if body.is_empty() {
+            stream.write(head)
+        } else {
+            stream.write_vectored(&[IoSlice::new(head), IoSlice::new(body)])
+        };
+        match written {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write response")),
+            Ok(count) => {
+                if count >= head.len() {
+                    body = &body[count - head.len()..];
+                    head = &[];
+                } else {
+                    head = &head[count..];
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn parse_query(raw: &str) -> Vec<(String, String)> {
@@ -522,6 +581,7 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
     let plain = |stream: TcpStream| -> io::Result<Connection> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(request.timeout)?;
+        stream.set_write_timeout(request.timeout)?;
         Ok(Connection::Plain(stream))
     };
     // The `host` header: the default port of the scheme is left out, as a browser leaves it.
@@ -549,15 +609,22 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
     };
     let mut head = format!("{} {} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n", request.method, request.target);
     for (name, value) in request.headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+        let _ = write!(head, "{name}: {value}\r\n");
     }
     if let Some(body) = request.body {
-        head.push_str(&format!("content-length: {}\r\n", body.len()));
+        let _ = write!(head, "content-length: {}\r\n", body.len());
     }
     head.push_str("\r\n");
-    let mut message = head.into_bytes();
-    message.extend_from_slice(request.body.unwrap_or(b""));
-    stream.write_all(&message)?;
+    match (&mut stream, request.body) {
+        (Connection::Plain(socket), Some(body)) => write_both(socket, head.as_bytes(), body)?,
+        (Connection::Plain(socket), None) => socket.write_all(head.as_bytes())?,
+        (Connection::Tls(tls), Some(body)) => {
+            let mut message = head.into_bytes();
+            message.extend_from_slice(body);
+            tls.write_all(&message)?;
+        }
+        (Connection::Tls(tls), None) => tls.write_all(head.as_bytes())?,
+    }
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader)?;
     let mut slots = [httparse::EMPTY_HEADER; 96];
@@ -591,8 +658,9 @@ impl<R: Read> EventReader<R> {
     /// frames without data are skipped.
     pub(crate) fn next_event(&mut self) -> io::Result<Option<String>> {
         let mut data: Option<String> = None;
+        let mut raw = Vec::new();
         loop {
-            let mut raw = Vec::new();
+            raw.clear();
             if self.reader.read_until(b'\n', &mut raw)? == 0 {
                 return Ok(data);
             }
@@ -703,10 +771,22 @@ mod tests {
         })
         .unwrap();
         let mut stream = TcpStream::connect(server.address).unwrap();
-        stream.write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
+        stream.write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX\n\r\n").unwrap();
         let mut reply = String::new();
         stream.read_to_string(&mut reply).unwrap();
         assert!(reply.ends_with("\r\n\r\nhello world"), "{reply}");
+        server.close();
+    }
+
+    #[test]
+    fn oversized_request_line_is_rejected_without_buffering_unbounded_input() {
+        let server = Server::start(local(), |_, responder| responder.empty(204)).unwrap();
+        let mut stream = TcpStream::connect(server.address).unwrap();
+        let giant = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(MAX_HEAD_BYTES + 1024));
+        let _ = stream.write_all(giant.as_bytes());
+        let mut reply = String::new();
+        let _ = stream.read_to_string(&mut reply);
+        assert!(reply.is_empty(), "oversized head should be dropped, got: {reply}");
         server.close();
     }
 

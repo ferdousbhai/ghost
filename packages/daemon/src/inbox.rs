@@ -12,7 +12,8 @@ use crate::env::Env;
 use crate::process::{ProcessOptions, run_process};
 use crate::text;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,6 +39,8 @@ const RESTART: [Duration; 5] = [
 const SINCE: &str = "{since}";
 /// A watcher that ran this long had started well: the next wait is the first again.
 const SETTLED: Duration = Duration::from_secs(60);
+/// Maximum bytes buffered for one incomplete watcher line before discarding it.
+const MAX_WATCHER_LINE: usize = 256 * 1024;
 /// How often the config file is looked at for a changed `events`.
 const RELOAD: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(2) };
 
@@ -70,8 +73,9 @@ struct State {
     dropped: usize,
     /// The newest time each source has printed, which its watcher is started again from.
     since: BTreeMap<String, i64>,
-    /// The ids kept or handed on, newest last.
-    seen: Vec<String>,
+    /// The ids kept or handed on, newest last, paired with a set for O(1) lookup.
+    seen: VecDeque<String>,
+    seen_set: HashSet<String>,
 }
 
 /// The inbox, kept in one private file of the ghost home.
@@ -155,9 +159,22 @@ impl Inbox {
         let mut state = State::default();
         if let Some(stored) = crate::private_file::read_text(&path).ok().flatten().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
             state.waiting = stored["waiting"].as_array().into_iter().flatten().filter_map(Item::from_json).collect();
+            if state.waiting.len() > MAX_WAITING {
+                let extra = state.waiting.len() - MAX_WAITING;
+                state.waiting.drain(..extra);
+            }
             state.dropped = stored["dropped"].as_u64().unwrap_or(0) as usize;
             state.since = stored["since"].as_object().into_iter().flatten().filter_map(|(source, at)| Some((source.clone(), at.as_i64()?))).collect();
-            state.seen = stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            for id in stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if state.seen_set.insert(id.to_string()) {
+                    state.seen.push_back(id.to_string());
+                }
+            }
+            while state.seen.len() > MAX_SEEN {
+                if let Some(oldest) = state.seen.pop_front() {
+                    state.seen_set.remove(&oldest);
+                }
+            }
         }
         Self { path, state: Mutex::new(state), watching: Default::default() }
     }
@@ -189,16 +206,22 @@ impl Inbox {
         let mut state = self.state.lock().unwrap();
         // Where its watcher starts again: no later than now, whatever the line says.
         let since = state.since.entry(source.to_string()).or_insert(0);
-        *since = (*since).max(item.at.min(now));
+        let prev_since = *since;
+        *since = prev_since.max(item.at.min(now));
+        let since_changed = *since != prev_since;
         let seen = format!("{source}/{}", item.id);
-        if state.seen.contains(&seen) {
-            self.save(&state);
+        if state.seen_set.contains(&seen) {
+            if since_changed {
+                self.save(&state);
+            }
             return false;
         }
-        state.seen.push(seen);
-        if state.seen.len() > MAX_SEEN {
-            let extra = state.seen.len() - MAX_SEEN;
-            state.seen.drain(..extra);
+        state.seen_set.insert(seen.clone());
+        state.seen.push_back(seen);
+        while state.seen.len() > MAX_SEEN {
+            if let Some(oldest) = state.seen.pop_front() {
+                state.seen_set.remove(&oldest);
+            }
         }
         state.waiting.push(item);
         if state.waiting.len() > MAX_WAITING {
@@ -272,7 +295,7 @@ pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) {
         let mut running: BTreeMap<String, (Vec<String>, Abort, crate::abort::AbortGuard)> = BTreeMap::new();
         let mut seen = None;
         while !stop.is_aborted() {
-            let stamp = std::fs::metadata(&config).ok().map(|meta| (meta.modified().ok(), meta.len()));
+            let stamp = std::fs::metadata(&config).ok().map(|meta| (meta.ino(), meta.modified().ok(), meta.len()));
             if seen.as_ref() != Some(&stamp) {
                 seen = Some(stamp);
                 match crate::config::read_events(&config) {
@@ -297,7 +320,7 @@ pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) {
                     Err(error) => watchers.logger.error("events are invalid; the watchers run as they were", json!({ "error": error })),
                 }
             }
-            wait(&stop, RELOAD);
+            stop.wait(RELOAD);
         }
     });
 }
@@ -306,43 +329,53 @@ pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) {
 /// is one (`run_of`), read a line at a time into the inbox, and started again when it ends. `changed` is told each
 /// time an item was kept. The watcher is a process ghostd started, and ends with it.
 fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: Abort) {
-    {
-        let Watchers { inbox, env, home, changed, .. } = watchers.clone();
-        std::thread::spawn(move || {
-            let mut quick = 0;
-            while !stop.is_aborted() {
-                let argv = run_of(&command, inbox.since(&source));
-                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-                let started = std::time::Instant::now();
-                let mut partial = String::new();
-                run_process(
-                    ProcessOptions { argv: &argv, cwd: &home, env: &env, abort: &stop, timeout: None, stdin: None, merge_stderr: false, tick: false },
-                    |chunk| {
-                        partial.push_str(chunk);
-                        while let Some(end) = partial.find('\n') {
-                            let line: String = partial.drain(..=end).collect();
-                            if inbox.take_in(&source, &line) {
-                                changed();
+    let Watchers { inbox, env, home, changed, .. } = watchers.clone();
+    std::thread::spawn(move || {
+        let mut quick = 0;
+        while !stop.is_aborted() {
+            let argv = run_of(&command, inbox.since(&source));
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let started = std::time::Instant::now();
+            let mut partial = String::new();
+            let mut skipping = false;
+            run_process(
+                ProcessOptions { argv: &argv, cwd: &home, env: &env, abort: &stop, timeout: None, stdin: None, merge_stderr: false, tick: false },
+                |chunk| {
+                    let mut rest = chunk;
+                    if skipping {
+                        match rest.find('\n') {
+                            Some(end) => {
+                                skipping = false;
+                                rest = &rest[end + 1..];
                             }
+                            None => return,
                         }
-                    },
-                );
-                if started.elapsed() >= SETTLED {
-                    quick = 0;
-                }
-                wait(&stop, RESTART[quick]);
-                quick = (quick + 1).min(RESTART.len() - 1);
+                    }
+                    partial.push_str(rest);
+                    let mut pos = 0;
+                    while let Some(rel) = partial[pos..].find('\n') {
+                        let line = &partial[pos..pos + rel];
+                        if inbox.take_in(&source, line) {
+                            changed();
+                        }
+                        pos += rel + 1;
+                    }
+                    if pos > 0 {
+                        partial.drain(..pos);
+                    }
+                    if partial.len() > MAX_WATCHER_LINE {
+                        partial.clear();
+                        skipping = true;
+                    }
+                },
+            );
+            if started.elapsed() >= SETTLED {
+                quick = 0;
             }
-        });
-    }
-}
-
-/// Wait `long`, or until `stop`.
-fn wait(stop: &Abort, long: Duration) {
-    let until = std::time::Instant::now() + long;
-    while !stop.is_aborted() && std::time::Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(200));
-    }
+            stop.wait(RESTART[quick]);
+            quick = (quick + 1).min(RESTART.len() - 1);
+        }
+    });
 }
 
 /// Where the inbox is kept: `inbox.json` in the ghost home, beside the conversation it outlives.

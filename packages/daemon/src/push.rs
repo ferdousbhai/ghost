@@ -5,11 +5,11 @@
 //! A device that turns alerts on in the app hands this machine its push
 //! subscription and a signing key the browser made for it. Each alert is
 //! encrypted for that one browser (RFC 8291), signed with that key (VAPID,
-//! RFC 8292), and posted with `curl`: ghostd has no TLS of its own.
+//! RFC 8292), and posted directly over TLS (`http` / `curl`, the system's libcurl).
 use crate::env::Env;
+use crate::http::{Address, ClientRequest, send as http_send};
 use crate::log::Logger;
 use crate::private_file::{read_text, write_json_atomic};
-use crate::process::run_command;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use hkdf::Hkdf;
@@ -86,21 +86,43 @@ pub struct Subscription {
     pub vapid: Vec<u8>,
 }
 
-/// The origin of a push endpoint ghostd will post to, or why it will not.
-fn endpoint_origin(endpoint: &str) -> Result<String, String> {
+/// Split a push endpoint ghostd will post to into `(host, target)`, or say why it is refused.
+fn endpoint_parts(endpoint: &str) -> Result<(String, String), String> {
     let refused = || "endpoint is not a known browser push service.".to_string();
     if endpoint.len() > MAX_ENDPOINT_LENGTH || endpoint.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(refused());
     }
     let rest = endpoint.strip_prefix("https://").ok_or_else(refused)?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let split = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..split];
     // No user, no port: a push service is its bare host.
     if authority.is_empty() || authority.contains(['@', ':']) {
         return Err(refused());
     }
     let host = authority.to_ascii_lowercase();
-    let known = PUSH_DOMAINS.iter().any(|domain| host.ends_with(domain));
-    if known { Ok(format!("https://{host}")) } else { Err(refused()) }
+    let valid_host = !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && !host.contains("..")
+        && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    let known = valid_host && PUSH_DOMAINS.iter().any(|domain| host.len() > domain.len() && host.ends_with(domain));
+    if !known {
+        return Err(refused());
+    }
+    let tail = rest[split..].split('#').next().unwrap_or("");
+    let target = if tail.is_empty() {
+        "/".to_string()
+    } else if tail.starts_with('/') {
+        tail.to_string()
+    } else {
+        format!("/{tail}")
+    };
+    Ok((host, target))
+}
+
+/// The origin of a push endpoint ghostd will post to, or why it will not.
+fn endpoint_origin(endpoint: &str) -> Result<String, String> {
+    let (host, _) = endpoint_parts(endpoint)?;
+    Ok(format!("https://{host}"))
 }
 
 impl Subscription {
@@ -180,66 +202,41 @@ pub enum Sent {
 }
 
 /// Encrypt, sign and post one alert to one device.
-pub fn send(subscription: &Subscription, payload: &Value, env: &Env) -> Sent {
-    let prepared = (|| -> Result<(Vec<u8>, String), String> {
-        let origin = endpoint_origin(&subscription.endpoint)?;
+pub fn send(subscription: &Subscription, payload: &Value) -> Sent {
+    let prepared = (|| -> Result<(String, String, Vec<u8>, String), String> {
+        let (host, target) = endpoint_parts(&subscription.endpoint)?;
+        let origin = format!("https://{host}");
         let body = encrypt(&subscription.p256dh, &subscription.auth, payload.to_string().as_bytes(), &fresh_key(), &crate::random::bytes::<16>())?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|time| time.as_secs()).unwrap_or(0);
-        Ok((body, vapid_authorization(&origin, &subscription.vapid, now)?))
+        Ok((host, target, body, vapid_authorization(&origin, &subscription.vapid, now)?))
     })();
-    let (body, authorization) = match prepared {
+    let (host, target, body, authorization) = match prepared {
         Ok(prepared) => prepared,
         Err(message) => return Sent::Failed(message),
     };
-    // curl reads the body from a private file: it is not text, so not stdin.
-    let file = std::env::temp_dir().join(format!("ghost-push-{}", crate::random::uuid()));
-    let posted = (|| -> Result<String, String> {
-        {
-            use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).map_err(|error| error.to_string())?;
-            out.write_all(&body).map_err(|error| error.to_string())?;
-        }
-        let data = format!("@{}", file.display());
-        let (authorization, ttl) = (format!("Authorization: {authorization}"), format!("TTL: {TTL_SECONDS}"));
-        let args = [
-            "--silent",
-            "--show-error",
-            "--output",
-            "/dev/null",
-            "--write-out",
-            "%{http_code}",
-            "--max-time",
-            "15",
-            "--request",
-            "POST",
-            "--header",
-            &authorization,
-            "--header",
-            &ttl,
-            "--header",
-            "Content-Encoding: aes128gcm",
-            "--header",
-            "Content-Type: application/octet-stream",
-            "--header",
-            "Urgency: normal",
-            "--data-binary",
-            &data,
-            "--",
-            &subscription.endpoint,
-        ];
-        match run_command("curl", &args, env, SEND_TIMEOUT) {
-            Ok(result) => Ok(result.stdout.trim().to_string()),
-            Err(crate::process::CommandFailure::Missing) => Err("curl is not installed".to_string()),
-            Err(crate::process::CommandFailure::Other(message)) => Err(message),
-        }
-    })();
-    let _ = std::fs::remove_file(&file);
-    match posted.as_deref() {
-        Ok("200" | "201" | "202" | "204") => Sent::Delivered,
-        Ok("404" | "410") => Sent::Gone,
-        Ok(status) => Sent::Failed(format!("the push service answered {status}")),
-        Err(message) => Sent::Failed(message.to_string()),
+    let ttl = TTL_SECONDS.to_string();
+    let headers = [
+        ("authorization", authorization.as_str()),
+        ("ttl", ttl.as_str()),
+        ("content-encoding", "aes128gcm"),
+        ("content-type", "application/octet-stream"),
+        ("urgency", "normal"),
+    ];
+    match http_send(ClientRequest {
+        address: Address::Named { host: &host, port: 443, tls: true },
+        method: "POST",
+        target: &target,
+        headers: &headers,
+        body: Some(&body),
+        timeout: Some(SEND_TIMEOUT),
+        abort: None,
+    }) {
+        Ok(response) => match response.status {
+            200 | 201 | 202 | 204 => Sent::Delivered,
+            404 | 410 => Sent::Gone,
+            status => Sent::Failed(format!("the push service answered {status}")),
+        },
+        Err(error) => Sent::Failed(error.to_string()),
     }
 }
 
@@ -266,8 +263,8 @@ pub struct Push {
 }
 
 impl Push {
-    pub fn new(path: PathBuf, logger: Logger, env: Env) -> Arc<Self> {
-        Self::with_sender(path, logger, Box::new(move |subscription, payload| send(subscription, payload, &env)))
+    pub fn new(path: PathBuf, logger: Logger) -> Arc<Self> {
+        Self::with_sender(path, logger, Box::new(send))
     }
 
     pub fn with_sender(path: PathBuf, logger: Logger, sender: Box<Sender>) -> Arc<Self> {

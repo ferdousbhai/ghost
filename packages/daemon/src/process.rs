@@ -87,14 +87,41 @@ struct Utf8Stream(Vec<u8>);
 impl Utf8Stream {
     fn push(&mut self, chunk: &[u8]) -> String {
         self.0.extend_from_slice(chunk);
-        let valid = match std::str::from_utf8(&self.0) {
-            Ok(_) => self.0.len(),
-            // An incomplete character at the end waits for its rest; anything else is replaced.
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => self.0.len(),
-        };
-        let text = String::from_utf8_lossy(&self.0[..valid]).into_owned();
-        self.0.drain(..valid);
+        let mut text = String::new();
+        let mut pos = 0;
+        while pos < self.0.len() {
+            match std::str::from_utf8(&self.0[pos..]) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    pos = self.0.len();
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    if valid > 0 {
+                        text.push_str(std::str::from_utf8(&self.0[pos..pos + valid]).expect("valid_up_to"));
+                        pos += valid;
+                    }
+                    match error.error_len() {
+                        Some(bad) => {
+                            text.push('\u{fffd}');
+                            pos += bad;
+                        }
+                        // An incomplete character at the end waits for its rest.
+                        None => break,
+                    }
+                }
+            }
+        }
+        self.0.drain(..pos);
+        text
+    }
+
+    fn finish(&mut self) -> String {
+        if self.0.is_empty() {
+            return String::new();
+        }
+        let text = String::from_utf8_lossy(&self.0).into_owned();
+        self.0.clear();
         text
     }
 }
@@ -176,6 +203,7 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
         }
     };
     let mut killed_at: Option<Instant> = None;
+    let mut sigkill_sent = false;
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     let mut pipes_open = true;
     let status = loop {
@@ -196,9 +224,16 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
         } else if stopping {
             match killed_at {
                 None => killed_at = Some(Instant::now() + KILL_GRACE),
-                Some(grace) if Instant::now() >= grace => signal_group(pid, libc::SIGKILL),
+                Some(grace) if !sigkill_sent && Instant::now() >= grace => {
+                    sigkill_sent = true;
+                    signal_group(pid, libc::SIGKILL);
+                }
                 Some(_) => {}
             }
+        }
+        if !pipes_open {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
         }
         let mut wait = Duration::from_millis(if exited.is_some() { 10 } else { 50 });
         if let Some(deadline) = deadline.filter(|_| !timed_out) {
@@ -209,6 +244,9 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 pipes_open = false;
                 if exited.is_none() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        break status;
+                    }
                     // Both pipes closed; only the exit is left to wait for.
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -226,6 +264,18 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
     } else {
         while let Ok(chunk) = receiver.try_recv() {
             take(chunk, &mut on_output);
+        }
+        let tail_out = out.finish();
+        if !tail_out.is_empty() {
+            on_output(&tail_out);
+        }
+        let tail_err = err.finish();
+        if !tail_err.is_empty() {
+            if options.merge_stderr {
+                on_output(&tail_err);
+            } else {
+                stderr.push_str(&tail_err);
+            }
         }
     }
     ProcessExit { code: status.code(), signal: status.signal(), stderr, spawn_error: None, timed_out }
@@ -556,8 +606,12 @@ mod tests {
         assert_eq!(stream.push(&[b'a', cat[0], cat[1]]), "a");
         assert_eq!(stream.push(&cat[2..3]), "");
         assert_eq!(stream.push(&[cat[3], b'b']), "🐈b");
-        // Bytes that are no character at all are replaced, not held for ever.
+        // Bytes that are no character at all are replaced, not held for ever; an incomplete character after one still waits.
         assert_eq!(stream.push(&[0xff, b'c']), "\u{fffd}c");
+        assert_eq!(stream.push(&[0xff, cat[0], cat[1]]), "\u{fffd}");
+        assert_eq!(stream.push(&cat[2..]), "🐈");
+        assert_eq!(stream.push(&cat[..2]), "");
+        assert_eq!(stream.finish(), "\u{fffd}");
     }
 
     #[test]

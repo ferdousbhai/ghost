@@ -1002,7 +1002,7 @@ fn answers_exactly_the_contracts_route_table_and_405s_every_other_method_on_it()
     let contract: std::collections::BTreeSet<(String, &str)> =
         ROUTE_TABLE.iter().flat_map(|(path, methods)| methods.iter().map(move |method| (path.to_string(), *method))).collect();
     let served: std::collections::BTreeSet<(String, &str)> =
-        ROUTES.iter().flat_map(|(methods, pattern, _)| methods.split(' ').map(move |method| (format!("/{pattern}"), method))).collect();
+        ROUTES.iter().flat_map(|(path, methods)| methods.iter().map(move |method| ((*path).to_string(), *method))).collect();
     assert_eq!(served, contract);
 
     let daemon = Daemon::start();

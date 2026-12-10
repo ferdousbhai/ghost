@@ -2,7 +2,7 @@
 //! and its own state: capped at 1 MiB and decoded strictly on read, written
 //! private (0600) through a temporary file and one rename.
 use serde_json::Value;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
@@ -10,15 +10,16 @@ const MAX_PRIVATE_FILE_BYTES: u64 = 1_048_576;
 
 /// The file's text, or None when it does not exist; past 1 MiB or invalid UTF-8 is an error naming the file.
 pub fn read_text(path: &Path) -> Result<Option<String>, String> {
-    let size = match std::fs::metadata(path) {
-        Ok(info) => info.len(),
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    if size > MAX_PRIVATE_FILE_BYTES {
+    let mut bytes = Vec::new();
+    file.take(MAX_PRIVATE_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_PRIVATE_FILE_BYTES {
         return Err(format!("{} exceeds the 1 MiB limit.", path.display()));
     }
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     String::from_utf8(bytes).map(Some).map_err(|_| format!("{} is not valid UTF-8.", path.display()))
 }
 

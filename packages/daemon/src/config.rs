@@ -142,7 +142,7 @@ fn app_origin(value: &Value) -> Option<String> {
         None => (authority, None),
     };
     // A browser's origin leaves the default port out and writes no leading zero.
-    let port_ok = port.is_none_or(|port| port.parse::<u16>().is_ok_and(|n| n != 443 && n.to_string() == port));
+    let port_ok = port.is_none_or(|port| port.parse::<u16>().is_ok_and(|n| n != 0 && n != 443 && n.to_string() == port));
     (host_ok(host) && port_ok).then(|| text.to_string())
 }
 
@@ -181,14 +181,9 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
     Ok(events)
 }
 
-fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
-    let shown = path.display().to_string();
-    let Some(text) = crate::private_file::read_text(path).map_err(|error| format!("Cannot read {shown}: {error}"))? else {
-        return Ok(None);
-    };
-    let parsed: Value = serde_json::from_str(&text).map_err(|error| format!("{shown} is not valid JSON: {error}"))?;
+fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    only_keys(file, &["port", "home", "remote", "model", "ghost", "events"], "", &shown)?;
+    only_keys(file, &["port", "home", "remote", "model", "ghost", "events"], "", shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -199,7 +194,7 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
     }
     if let Some(remote) = file.get("remote") {
         let remote = remote.as_object().ok_or_else(|| format!("{shown}: \"remote\" must be a JSON object."))?;
-        only_keys(remote, &["owner", "apps"], "remote.", &shown)?;
+        only_keys(remote, &["owner", "apps"], "remote.", shown)?;
         if let Some(owner) = remote.get("owner") {
             let owner = owner.as_str().and_then(normalise_login);
             config.owner = Some(owner.ok_or_else(|| format!("{shown}: \"remote.owner\" must be a login."))?);
@@ -217,7 +212,7 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
             .ok_or_else(|| format!("{shown}: \"model\" must be \"local\", \"cloud\", or a cloud model as pi names it, \"<provider>/<model>\"."))?;
     }
     if let Some(events) = file.get("events") {
-        config.events = parse_events(events, &shown)?;
+        config.events = parse_events(events, shown)?;
     }
     if let Some(ghost) = file.get("ghost") {
         let address = ghost.as_str().and_then(GhostAddress::parse);
@@ -225,7 +220,16 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
             format!("{shown}: \"ghost\" must be another machine's address like \"machine.tailnet.ts.net\" or \"https://machine.tailnet.ts.net\".")
         })?);
     }
-    Ok(Some(config))
+    Ok(config)
+}
+
+fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
+    let shown = path.display().to_string();
+    let Some(text) = crate::private_file::read_text(path).map_err(|error| format!("Cannot read {shown}: {error}"))? else {
+        return Ok(None);
+    };
+    let parsed: Value = serde_json::from_str(&text).map_err(|error| format!("{shown} is not valid JSON: {error}"))?;
+    validate_config(&parsed, &shown).map(Some)
 }
 
 /// The config file: `$GHOSTD_CONFIG`, else the XDG one.
@@ -278,18 +282,24 @@ fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(
     let path = config_path(env, home);
     // A link (a dotfiles checkout) is written through, to the file it names.
     let path = std::fs::canonicalize(&path).unwrap_or(path);
-    read_config_file(&path)?;
-    let text = crate::private_file::read_text(&path).map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
-    let mut document: Value =
-        text.as_deref().map_or(Ok(Value::Object(Default::default())), serde_json::from_str).map_err(|error| error.to_string())?;
-    let keys = document.as_object_mut().ok_or_else(|| format!("{} must contain a JSON object.", path.display()))?;
+    let shown = path.display().to_string();
+    let text = crate::private_file::read_text(&path).map_err(|error| format!("Cannot read {shown}: {error}"))?;
+    let mut document: Value = match text.as_deref() {
+        Some(text) => {
+            let parsed: Value = serde_json::from_str(text).map_err(|error| format!("{shown} is not valid JSON: {error}"))?;
+            validate_config(&parsed, &shown)?;
+            parsed
+        }
+        None => Value::Object(Default::default()),
+    };
+    let keys = document.as_object_mut().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
     match value {
         Some(value) => drop(keys.insert(key.to_string(), value)),
         // Nothing to take out: the file is left as it is, or absent.
         None if keys.shift_remove(key).is_none() => return Ok(()),
         None => {}
     }
-    let written = |error: std::io::Error| format!("Cannot write {}: {error}", path.display());
+    let written = |error: std::io::Error| format!("Cannot write {shown}: {error}");
     if let Some(directory) = path.parent() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(directory).map_err(written)?;
     }
@@ -405,6 +415,7 @@ mod tests {
             json!([7]),
             json!(["https://Summonghost.com"]),
             json!(["https://summonghost.com:443"]),
+            json!(["https://summonghost.com:0"]),
             json!(["https://summonghost.com:08443"]),
             json!(["https://user@summonghost.com"]),
             json!(["https://"]),

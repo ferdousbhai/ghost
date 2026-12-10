@@ -139,11 +139,17 @@ impl RemoteAccess {
         if let Some(owner) = &self.configured_owner {
             return Some(owner.clone());
         }
-        let mut owner = self.owner.lock().unwrap();
-        if owner.is_none() {
-            *owner = (self.self_login)().as_deref().and_then(normalise_login);
+        if let Some(owner) = self.owner.lock().unwrap().clone() {
+            return Some(owner);
         }
-        owner.clone()
+        let resolved = (self.self_login)().as_deref().and_then(normalise_login);
+        if let Some(login) = &resolved {
+            let mut owner = self.owner.lock().unwrap();
+            if owner.is_none() {
+                *owner = Some(login.clone());
+            }
+        }
+        resolved
     }
 }
 

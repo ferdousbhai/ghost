@@ -120,8 +120,12 @@ impl ShutdownSignal {
         let mut ends = [0 as libc::c_int; 2];
         // SAFETY: plain syscalls on descriptors this function makes; the handler only writes to the pipe.
         unsafe {
-            if libc::pipe(ends.as_mut_ptr()) != 0 {
+            if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
                 return Self { pipe: None };
+            }
+            let flags = libc::fcntl(ends[1], libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(ends[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
             }
             SIGNAL_PIPE.store(ends[1], Ordering::Relaxed);
             libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
@@ -222,7 +226,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         app_url: Some(Box::new(move || links.machine_url())),
         answerer,
         env: env.clone(),
-        push: crate::push::Push::new(crate::push::Push::default_path(&env, home), logger.child(json!({ "part": "push" })), env.clone()),
+        push: crate::push::Push::new(crate::push::Push::default_path(&env, home), logger.child(json!({ "part": "push" }))),
         notifier: crate::env::which("omarchy-notification-send", &env),
         running_source: Some(running_source.clone()),
     });
@@ -269,6 +273,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         Ok(listening) => listening,
         Err(error) => {
             logger.error("could not bind", json!({ "port": config.port, "error": error }));
+            watching.abort();
             host.shut_down();
             return 1;
         }

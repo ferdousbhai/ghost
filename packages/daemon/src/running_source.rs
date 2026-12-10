@@ -59,7 +59,7 @@ pub fn resolve_running_source(version: &str, entry: &Path, env: &Env) -> Running
 /// commit that was not built changes nothing that runs.
 pub fn replaced_since_start(running: &RunningSource) -> bool {
     match std::fs::metadata(&running.entry) {
-        Ok(info) => i128::from(info.ctime()) * 1_000_000_000 + i128::from(info.ctime_nsec()) > i128::from(running.started_at) * 1_000_000,
+        Ok(info) => i128::from(info.ctime()) * 1_000 + i128::from(info.ctime_nsec()) / 1_000_000 > i128::from(running.started_at),
         // Gone: an upgrade replaced it under another name.
         Err(_) => true,
     }
@@ -235,5 +235,17 @@ mod tests {
         let entry = running_executable();
         assert!(entry.is_file());
         assert!(!replaced_since_start(&RunningSource { version: "0".into(), commit: None, root: None, entry, started_at: now_ms() }));
+    }
+
+    #[test]
+    fn same_millisecond_creation_is_not_flagged_as_replaced() {
+        let base = Scratch::new();
+        let entry = base.0.join("ghostd");
+        std::fs::write(&entry, "fresh").unwrap();
+        let info = std::fs::metadata(&entry).unwrap();
+        let ctime_ms = i64::try_from(i128::from(info.ctime()) * 1_000 + i128::from(info.ctime_nsec()) / 1_000_000).unwrap();
+        let running = RunningSource { version: "1.0.0".into(), commit: None, root: None, entry, started_at: ctime_ms };
+        assert!(!replaced_since_start(&running));
+        assert!(replaced_since_start(&RunningSource { started_at: ctime_ms - 1, ..running }));
     }
 }

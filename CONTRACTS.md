@@ -99,7 +99,7 @@ for it; they are kept in `$XDG_STATE_HOME/ghost/push.json` (private, at most
 the ghost's name, a 280-character excerpt of the reply (`Failed: …`
 for a failed turn), and the page's link to this machine. It is encrypted
 for that browser (RFC 8291), signed with that device's key (RFC 8292), and
-posted with `curl` to the subscription's endpoint, which must be `https` on a
+posted over TLS (the system's libcurl) to the subscription's endpoint, which must be `https` on a
 browser's push service (a host under Google's, Apple's, Mozilla's or
 Microsoft's push domains); the service sees
 only ciphertext. Delivery is not waited for and not retried by ghostd (the

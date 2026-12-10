@@ -1,6 +1,7 @@
 //! One stop signal shared by everything a turn or a request started: a flag
 //! to poll, a wait that ends early, and callbacks that end what blocks (a
 //! process group, a socket).
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -13,9 +14,16 @@ struct State {
     callbacks: Vec<(u64, Callback)>,
 }
 
+#[derive(Default)]
+struct Inner {
+    aborted: AtomicBool,
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
 #[derive(Clone, Default)]
 pub struct Abort {
-    state: Arc<(Mutex<State>, Condvar)>,
+    inner: Arc<Inner>,
 }
 
 /// Unregisters its callback when dropped.
@@ -26,7 +34,7 @@ pub(crate) struct AbortGuard {
 
 impl Drop for AbortGuard {
     fn drop(&mut self) {
-        let mut state = self.abort.state.0.lock().unwrap();
+        let mut state = self.abort.inner.state.lock().unwrap();
         state.callbacks.retain(|(id, _)| *id != self.id);
     }
 }
@@ -37,20 +45,21 @@ impl Abort {
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.state.0.lock().unwrap().aborted
+        self.inner.aborted.load(Ordering::Acquire)
     }
 
     /// Set the flag once, wake every waiter, and run each registered callback.
     pub fn abort(&self) {
         let callbacks = {
-            let mut state = self.state.0.lock().unwrap();
+            let mut state = self.inner.state.lock().unwrap();
             if state.aborted {
                 return;
             }
             state.aborted = true;
+            self.inner.aborted.store(true, Ordering::Release);
             std::mem::take(&mut state.callbacks)
         };
-        self.state.1.notify_all();
+        self.inner.wake.notify_all();
         for (_, callback) in callbacks {
             callback();
         }
@@ -59,7 +68,7 @@ impl Abort {
     /// Run `callback` on abort, at once when already aborted. Dropping the
     /// guard withdraws it.
     pub(crate) fn on_abort(&self, callback: impl FnOnce() + Send + 'static) -> AbortGuard {
-        let mut state = self.state.0.lock().unwrap();
+        let mut state = self.inner.state.lock().unwrap();
         let id = state.next;
         state.next += 1;
         if state.aborted {
@@ -81,8 +90,11 @@ impl Abort {
 
     /// Sleep up to `duration`; true when aborted before or during it.
     pub(crate) fn wait(&self, duration: Duration) -> bool {
-        let state = self.state.0.lock().unwrap();
-        let (state, _) = self.state.1.wait_timeout_while(state, duration, |state| !state.aborted).unwrap();
+        if self.is_aborted() {
+            return true;
+        }
+        let state = self.inner.state.lock().unwrap();
+        let (state, _) = self.inner.wake.wait_timeout_while(state, duration, |state| !state.aborted).unwrap();
         state.aborted
     }
 }

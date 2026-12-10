@@ -82,10 +82,15 @@ fn only_a_browsers_push_service_over_https_is_an_endpoint() {
         "https://fcm.googleapis.com:8443/x",
         "https://127.0.0.1/x",
         "https://fcm.googleapis.com/a b",
+        "https://.google.com/x",
+        "https://a..google.com/x",
+        "https://-bad.google.com/x",
         "",
     ] {
         assert!(endpoint_origin(refused).is_err(), "{refused}");
     }
+    assert_eq!(endpoint_parts("https://DB5P.notify.windows.com/w/?token=x#frag"), Ok(("db5p.notify.windows.com".into(), "/w/?token=x".into())));
+    assert_eq!(endpoint_parts("https://fcm.googleapis.com"), Ok(("fcm.googleapis.com".into(), "/".into())));
 }
 
 fn subscription(endpoint: &str) -> Subscription {

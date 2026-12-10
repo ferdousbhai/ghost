@@ -13,7 +13,6 @@ use crate::remote::{RemoteAccess, RemoteServe};
 use crate::running_source::{RunningSource, replaced_since_start};
 use crate::token::{api_token_path, ensure_api_token, token_matches};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -94,7 +93,7 @@ fn ok(body: Value) -> Result<Reply> {
     Ok(Reply::Json(200, body))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Route {
     Whoami,
     Machines,
@@ -116,7 +115,7 @@ enum Route {
     PushTest,
     Read,
     AttachmentSave,
-    AttachmentRead,
+    AttachmentRead(String),
     Transcript,
     Stop,
     Handoff,
@@ -124,67 +123,62 @@ enum Route {
     QueuePost,
 }
 
-/// `"GET PUT"`, `"api/conversation/attachments/:file"`: a `:name` segment is a parameter.
-const ROUTES: &[(&str, &str, Route)] = &[
-    ("GET", "api/remote/whoami", Route::Whoami),
-    ("GET", "api/remote/machines", Route::Machines),
-    ("GET", "api/remote", Route::RemoteGet),
-    ("GET PUT", "api/hooks/config", Route::HooksConfig),
-    ("GET", "api/status", Route::Status),
-    ("PUT", "api/push/subscription", Route::PushPut),
-    ("DELETE", "api/push/subscription", Route::PushDelete),
-    ("POST", "api/push/test", Route::PushTest),
-    ("GET", "api/ghost", Route::Ghost),
-    ("PUT", "api/ghost/model", Route::ModelPut),
-    ("GET", "api/instructions", Route::InstructionsGet),
-    ("PUT", "api/instructions", Route::InstructionsPut),
-    ("POST", "api/complete", Route::Complete),
-    ("POST", "api/messages", Route::Messages),
-    ("GET", "api/events", Route::Events),
-    ("GET", "api/inbox", Route::Inbox),
-    ("GET", "api/conversation", Route::Conversation),
-    ("DELETE", "api/conversation", Route::ConversationDelete),
-    ("PUT", "api/conversation/read", Route::Read),
-    ("POST", "api/conversation/attachments", Route::AttachmentSave),
-    ("GET", "api/conversation/attachments/:file", Route::AttachmentRead),
-    ("GET", "api/conversation/transcript", Route::Transcript),
-    ("POST", "api/conversation/stop", Route::Stop),
-    ("POST", "api/conversation/handoff", Route::Handoff),
-    ("GET", "api/conversation/queue", Route::QueueGet),
-    ("POST", "api/conversation/queue", Route::QueuePost),
-];
-
-enum Matched {
-    Found(Route, HashMap<&'static str, String>),
+enum Matched<'a> {
+    Found(Route),
+    Attachment(&'a str),
     NotFound,
     MethodNotAllowed,
 }
 
-/// The route for this path and method; a path with no route for the method is a 405.
-fn match_route(segments: &[&str], method: &str) -> Matched {
-    let mut path_matched = false;
-    for (methods, pattern, route) in ROUTES {
-        let parts: Vec<&'static str> = pattern.split('/').collect();
-        if parts.len() != segments.len() {
-            continue;
-        }
-        let mut params = HashMap::new();
-        let matches = parts.iter().zip(segments).all(|(part, segment)| match part.strip_prefix(':') {
-            Some(name) => {
-                params.insert(name, (*segment).to_string());
-                true
+macro_rules! routes {
+    (
+        $( [ $($seg:literal),+ $(, :$param:ident)? ] => { $( $method:literal => $result:expr ),+ $(,)? } ),+ $(,)?
+    ) => {
+        /// The route for this path and method; a path with no route for the method is a 405.
+        fn match_route<'a>(segments: &[&'a str], method: &str) -> Matched<'a> {
+            match segments {
+                $(
+                    [ $($seg),+ $(, $param)? ] => match method {
+                        $( $method => $result, )+
+                        _ => Matched::MethodNotAllowed,
+                    },
+                )+
+                _ => Matched::NotFound,
             }
-            None => part == segment,
-        });
-        if !matches {
-            continue;
         }
-        path_matched = true;
-        if methods.split(' ').any(|allowed| allowed == method) {
-            return Matched::Found(*route, params);
-        }
-    }
-    if path_matched { Matched::MethodNotAllowed } else { Matched::NotFound }
+
+        #[cfg(test)]
+        const ROUTES: &[(&str, &[&str])] = &[
+            $(
+                (concat!($( "/", $seg ),+ $(, "/:", stringify!($param))?), &[ $( $method ),+ ]),
+            )+
+        ];
+    };
+}
+
+routes! {
+    ["api", "remote", "whoami"] => { "GET" => Matched::Found(Route::Whoami) },
+    ["api", "remote", "machines"] => { "GET" => Matched::Found(Route::Machines) },
+    ["api", "remote"] => { "GET" => Matched::Found(Route::RemoteGet) },
+    ["api", "hooks", "config"] => { "GET" => Matched::Found(Route::HooksConfig), "PUT" => Matched::Found(Route::HooksConfig) },
+    ["api", "status"] => { "GET" => Matched::Found(Route::Status) },
+    ["api", "push", "subscription"] => { "PUT" => Matched::Found(Route::PushPut), "DELETE" => Matched::Found(Route::PushDelete) },
+    ["api", "push", "test"] => { "POST" => Matched::Found(Route::PushTest) },
+    ["api", "ghost"] => { "GET" => Matched::Found(Route::Ghost) },
+    ["api", "ghost", "model"] => { "PUT" => Matched::Found(Route::ModelPut) },
+    ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
+    ["api", "complete"] => { "POST" => Matched::Found(Route::Complete) },
+    ["api", "messages"] => { "POST" => Matched::Found(Route::Messages) },
+    ["api", "events"] => { "GET" => Matched::Found(Route::Events) },
+    ["api", "inbox"] => { "GET" => Matched::Found(Route::Inbox) },
+    ["api", "conversation"] => { "GET" => Matched::Found(Route::Conversation), "DELETE" => Matched::Found(Route::ConversationDelete) },
+    ["api", "conversation", "read"] => { "PUT" => Matched::Found(Route::Read) },
+    ["api", "conversation", "attachments"] => { "POST" => Matched::Found(Route::AttachmentSave) },
+    ["api", "conversation", "attachments", :file] => { "GET" => Matched::Attachment(file) },
+    ["api", "conversation", "transcript"] => { "GET" => Matched::Found(Route::Transcript) },
+    ["api", "conversation", "stop"] => { "POST" => Matched::Found(Route::Stop) },
+    ["api", "conversation", "handoff"] => { "POST" => Matched::Found(Route::Handoff) },
+    ["api", "conversation", "queue"] => { "GET" => Matched::Found(Route::QueueGet), "POST" => Matched::Found(Route::QueuePost) },
 }
 
 fn bearer_token(header: Option<&str>) -> &str {
@@ -225,14 +219,9 @@ fn string_field<'a>(body: &'a Map<String, Value>, key: &str) -> Result<&'a str> 
 
 struct Context {
     request: Request,
-    params: HashMap<&'static str, String>,
 }
 
 impl Context {
-    fn param(&self, name: &str) -> &str {
-        self.params.get(name).map_or("", String::as_str)
-    }
-
     fn json_body(&mut self) -> Result<Value> {
         let bytes = self.request.read_body(MAX_BODY_BYTES)?;
         serde_json::from_slice(&bytes).map_err(|_| GhostError::invalid("Request body must be JSON."))
@@ -503,8 +492,8 @@ impl Shared {
                 let bytes = context.request.read_body(MAX_ATTACHMENT_BYTES)?;
                 Ok(Reply::Json(201, json!({ "path": host.save_attachment(&bytes)? })))
             }
-            Route::AttachmentRead => {
-                let attachment = host.read_attachment(context.param("file"))?;
+            Route::AttachmentRead(file) => {
+                let attachment = host.read_attachment(&file)?;
                 Ok(Reply::Image { content_type: attachment.content_type, body: attachment.bytes })
             }
             Route::Transcript => {
@@ -529,18 +518,18 @@ impl Shared {
     }
 
     fn route(self: &Arc<Self>, request: Request, responder: &Responder) -> Result<Reply> {
-        let method = request.method.clone();
-        let (route, raw) = match match_route(&request.segments(), &method) {
-            Matched::Found(route, params) => (route, params),
+        let route = match match_route(&request.segments(), &request.method) {
+            Matched::Found(route) => route,
+            Matched::Attachment(file) => {
+                let decoded = percent_decode(file).ok_or_else(|| GhostError::invalid("URL path segments must use valid percent-encoding."))?;
+                Route::AttachmentRead(decoded)
+            }
             Matched::NotFound => return Err(GhostError::not_found("Not found.")),
-            Matched::MethodNotAllowed => return Err(GhostError::new("method_not_allowed", format!("{method} is not allowed here."), 405)),
+            Matched::MethodNotAllowed => {
+                return Err(GhostError::new("method_not_allowed", format!("{} is not allowed here.", request.method), 405));
+            }
         };
-        let mut params = HashMap::new();
-        for (name, segment) in raw {
-            let decoded = percent_decode(&segment).ok_or_else(|| GhostError::invalid("URL path segments must use valid percent-encoding."))?;
-            params.insert(name, decoded);
-        }
-        self.handle(route, Context { request, params }, responder)
+        self.handle(route, Context { request }, responder)
     }
 
     /// Nothing a request carries may take the process down: every failure is
