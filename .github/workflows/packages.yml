@@ -19,16 +19,28 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+      - name: Cache week
+        id: week
+        run: printf 'week=%s\n' "$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v6
         with:
-          path: .cache/native/${{ matrix.arch }}
-          key: native-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
+          path: .cache/native/${{ matrix.arch }}/cargo
+          key: cargo-v2-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            native-${{ matrix.arch }}-
+            cargo-v2-${{ matrix.arch }}-
+      - uses: actions/cache@v6
+        with:
+          path: |
+            .cache/native/${{ matrix.arch }}/pacman
+            .cache/native/${{ matrix.arch }}/target
+          key: native-v2-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-${{ steps.week.outputs.week }}
+          restore-keys: |
+            native-v2-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-
+            native-v2-${{ matrix.arch }}-
       - name: Install Arch chroot tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y arch-install-scripts zstd
+          sudo apt-get install -y --no-install-recommends arch-install-scripts zstd
       - name: Lint, then build and test the package
         run: sudo packaging/arch/arch-run.sh packaging/arch/build-native.sh
       - uses: actions/upload-artifact@v7

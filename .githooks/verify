@@ -13,6 +13,7 @@ cd -- "$(git rev-parse --show-toplevel)"
 gitdir="$(git rev-parse --git-dir)"
 marker="$gitdir/ghost-verified-tree"
 tree="$(git rev-parse 'HEAD^{tree}')"
+started_clean="$(git status --porcelain)"
 
 if [[ "${1:-}" == --check ]]; then
   checked="$(git rev-parse "${2:-HEAD}^{tree}")"
@@ -27,23 +28,57 @@ exec > >(tee "$gitdir/ghost-verify-last.log") 2>&1
 # rustup's own directory when no cargo is on PATH.
 command -v cargo >/dev/null || PATH="$HOME/.cargo/bin:$PATH"
 cargo fmt --all --check
+
+# Non-Cargo checks (the summonghost.com page in headless Chromium and the
+# packaging suites inside a fresh source archive) touch no Cargo build lock,
+# so they run alongside clippy and fail fast before the release build.
+aux_dir=$(mktemp -d "${TMPDIR:-/tmp}/ghost-verify.XXXXXX")
+web_pid=""
+pkg_pid=""
+# shellcheck disable=SC2329
+cleanup_verify() {
+  local pid
+  for pid in "$web_pid" "$pkg_pid"; do
+    [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "$web_pid" "$pkg_pid"; do
+    [[ -z $pid ]] || wait "$pid" 2>/dev/null || true
+  done
+  [[ -z $aux_dir || $aux_dir != */ghost-verify.* ]] || rm -rf -- "$aux_dir"
+}
+trap cleanup_verify EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+bash packages/web/check.sh >"$aux_dir/web.log" 2>&1 &
+web_pid=$!
+bash packaging/release/test-release-source.sh >"$aux_dir/pkg.log" 2>&1 &
+pkg_pid=$!
+
 cargo clippy --workspace --all-targets --locked -- -D warnings
-# The release build is what the package ships; the tests run on it.
+
+web_rc=0
+wait "$web_pid" || web_rc=$?
+web_pid=""
+cat "$aux_dir/web.log"
+
+pkg_rc=0
+wait "$pkg_pid" || pkg_rc=$?
+pkg_pid=""
+cat "$aux_dir/pkg.log"
+
+(( web_rc == 0 && pkg_rc == 0 )) || exit 1
+
+# Build the shipped release binaries, run every unit and integration test
+# (with debug assertions enabled; PKGBUILD check() also runs them under
+# --release in CI), then run the bar's scripted QA against the release ghostd.
 cargo build --workspace --release --locked
-cargo test --workspace --release --locked
-# The bar's main flows, against a scratch ghostd (the release one just built),
-# on a private display.
+cargo test --workspace --locked
 bash packages/bar/dev/qa.sh
-# The summonghost.com page, in headless Chromium.
-bash packages/web/check.sh
-# The packaging checks (packaging/check.sh), run as the PKGBUILD's check()
-# runs them: inside the source archive, so a file the archive loses or a link
-# it breaks fails here, not only in the package build.
-bash packaging/release/test-release-source.sh
 
 # A dirty tree was not what the suite proved, and neither is a HEAD a peer
 # moved mid-run; only the clean tree the run started on earns the marker.
-if [[ -z "$(git status --porcelain)" && "$(git rev-parse 'HEAD^{tree}')" == "$tree" ]]; then
+if [[ -z "$started_clean" && -z "$(git status --porcelain)" && "$(git rev-parse 'HEAD^{tree}')" == "$tree" ]]; then
   printf '%s\n' "$tree" > "$marker"
 else
   rm -f "$marker"

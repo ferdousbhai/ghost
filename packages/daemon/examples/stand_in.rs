@@ -45,7 +45,8 @@ fn model(args: &[String]) {
         args.iter().position(|arg| arg == "--port").and_then(|at| args.get(at + 1)).and_then(|port| port.parse().ok()).expect("--port <n>");
     Server::start(SocketAddr::from(([127, 0, 0, 1], port)), |mut request, responder| match request.path.as_str() {
         "/health" => responder.bytes(200, &[], b"ok"),
-        "/v1/chat/completions" => {
+        "/v1/chat/completions" | "/slow/v1/chat/completions" => {
+            let slow = request.path.starts_with("/slow/");
             // Once per turn it behaves as the model does: it reasons, runs a command, then answers.
             let body: serde_json::Value = request.read_body(8 << 20).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
             let answering = body["messages"].as_array().is_some_and(|messages| messages.last().is_some_and(|last| last["role"] == "tool"));
@@ -80,7 +81,9 @@ fn model(args: &[String]) {
                 if events.write(&format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": word } }] }))).is_err() {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                if slow {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
             let _ = events.write(&ended("stop"));
         }

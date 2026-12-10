@@ -20,6 +20,8 @@ case "$architecture" in
 esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 curl --fail --location --retry 3 "$url" -o "$work/root.tar"
 curl --fail --location --retry 3 "$url.sig" -o "$work/root.tar.sig"
 mkdir -m 700 "$work/gnupg"
@@ -40,13 +42,14 @@ root="$work/root"
 unshare --mount --propagation private bash -euo pipefail -s -- "$root" "$PWD" "$architecture" "$@" <<'CHROOT'
 root=$1 source=$2 architecture=$3; shift 3
 mount --bind "$root" "$root"
-mkdir -p "$root/source" "$root/output" "$root/cache/cargo"
+mkdir -p "$root/source" "$root/output" "$root/cache/cargo" "$root/cache/target"
 cache="$source/.cache/native/$architecture"
-mkdir -p "$source/dist" "$cache/cargo" "$cache/pacman"
+mkdir -p "$source/dist" "$cache/cargo" "$cache/pacman" "$cache/target"
 mount --bind "$source" "$root/source"
 mount -o remount,bind,ro "$root/source"
 mount --bind "$source/dist" "$root/output"
 mount --bind "$cache/cargo" "$root/cache/cargo"
+mount --bind "$cache/target" "$root/cache/target"
 mount --bind "$cache/pacman" "$root/var/cache/pacman/pkg"
 if [[ $architecture == x86_64 ]]; then
   printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > "$root/etc/pacman.d/mirrorlist"
@@ -62,6 +65,11 @@ cp -L /etc/resolv.conf "$root/etc/resolv.conf"
 mount -t tmpfs -o mode=0755 tmpfs /run
 arch-chroot "$root" bash -euc '
   sed -i "/^\[options\]$/a DisableSandbox" /etc/pacman.conf
+  sed -i "s/^#ParallelDownloads.*/ParallelDownloads = 5/" /etc/pacman.conf
+  if [[ $(uname -m) == aarch64 ]]; then
+    # Disposable chroot: never boots a kernel, so skip kernel/firmware/initramfs upgrades.
+    sed -i "/^\[options\]$/a IgnorePkg = linux-aarch64 linux-firmware linux-firmware-* mkinitcpio" /etc/pacman.conf
+  fi
   pacman-key --init
   if [[ $(uname -m) == aarch64 ]]; then pacman-key --populate archlinuxarm; else pacman-key --populate archlinux; fi
   # The recipe depends on pi-coding-agent, which only Omarchy'"'"'s repository has:
@@ -72,7 +80,7 @@ arch-chroot "$root" bash -euc '
   printf "\n[omarchy]\nServer = https://pkgs.omarchy.org/stable/\$arch\n" >> /etc/pacman.conf
   pacman -Syu --noconfirm --needed curl gnupg shadow diffutils
   useradd -m builder
-  chown -R builder:builder /output /cache/cargo
+  chown -R builder:builder /output /cache/cargo /cache/target
 '
 # arch-chroot creates a PID namespace after mounting /proc. D-Bus needs the
 # process IDs in /proc to match that namespace, notably for daemon tests.
