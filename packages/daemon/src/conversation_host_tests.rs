@@ -80,6 +80,7 @@ impl Scratch {
             push: crate::push::Push::with_sender(self.root.join("push.json"), Logger::silent(), Box::new(|_, _| crate::push::Sent::Delivered)),
             // No desktop is told anything by a test.
             notifier: None,
+            running_source: None,
         }
     }
 
@@ -1342,6 +1343,36 @@ fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
     // A ghost that is stopping says nothing more: the file goes with it.
     host.shut_down();
     assert!(!file.exists());
+}
+
+// The widget's state file reports when a newer executable is on disk than the one running.
+#[test]
+fn state_file_reports_when_a_newer_binary_is_on_disk() {
+    let home = Scratch::new();
+    let runtime = home.root.join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let entry = home.root.join("ghostd");
+    std::fs::write(&entry, "bin").unwrap();
+    let mut env = home.env();
+    env.insert("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string());
+    let file = runtime.join("ghost").join("state.json");
+
+    let current = crate::running_source::RunningSource {
+        version: "0.19.0".into(),
+        commit: None,
+        root: None,
+        entry: entry.clone(),
+        started_at: clock::now_ms() + 60_000,
+    };
+    let host = ConversationHost::new(ConversationHostOptions { env: env.clone(), running_source: Some(current), ..home.options(None) });
+    host.publish();
+    assert_eq!(stored(&file).unwrap()["restartNeeded"], false);
+
+    let stale =
+        crate::running_source::RunningSource { version: "0.19.0".into(), commit: None, root: None, entry, started_at: clock::now_ms() - 60_000 };
+    let host = ConversationHost::new(ConversationHostOptions { env, running_source: Some(stale), ..home.options(None) });
+    host.publish();
+    assert_eq!(stored(&file).unwrap()["restartNeeded"], true);
 }
 
 // What arrived while the owner was away is handed to the ghost with their next message, once, as data.

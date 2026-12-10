@@ -37,7 +37,7 @@ BarWidget {
 
   // What ghostd last said: { at, inbox, model: false | { where, name },
   // running, doing, question: null | { text, options: [{ label,
-  // description? }] }, unread, workers }.
+  // description? }] }, unread, workers, restartNeeded }.
   property var said: ({})
   property bool fresh: false
 
@@ -56,6 +56,8 @@ BarWidget {
   readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
   // How many workers the ghost started run on in the background (`ghost status` lists them).
   readonly property int workers: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.workers) || 0))) : 0
+  // The ghostd binary on disk is newer than the running daemon.
+  readonly property bool restartNeeded: fresh && said.restartNeeded === true
   readonly property var question: fresh && said.question && typeof said.question === "object" ? said.question : null
   readonly property string questionText: question ? clipped(question.text, questionLength) : ""
   // The answers offered: { label, description }.
@@ -253,6 +255,11 @@ BarWidget {
   }
   Process { id: stopping; command: ["ghost", "stop", "-q"] }
   function stop() { stopping.running = true }
+  Process { id: restarting; command: ["systemctl", "--user", "restart", "ghostd.service"] }
+  function restart() {
+    popupOpen = false
+    restarting.running = true
+  }
   Process { id: copying }
   function copyLink() {
     if (!reach || reach.link === "") return
@@ -288,8 +295,9 @@ BarWidget {
     dimmed: root.state_ === "away"
     // While it works, what it is doing: the command it runs, or the line it is thinking or writing.
     // At rest there is nothing to say but what a click does.
-    // Workers running in the background lead it, whatever the ghost itself is doing.
+    // Workers running in the background and a pending daemon restart lead it, whatever the ghost itself is doing.
     tooltipText: (root.workers > 0 ? strings.tn("workers", root.workers).arg(root.workers) + "\n" : "")
+      + (root.restartNeeded ? strings.t("tooltip.restart") + "\n" : "")
       + (root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
       : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing))
     onPressed: function(mouseButton) {

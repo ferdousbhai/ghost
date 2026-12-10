@@ -455,9 +455,6 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
     }
 }
 
-/// `ghost model [local|cloud]`: say what answers the ghost's turns, or choose
-/// between a model on its machine and a cloud one. A cloud model is chosen
-/// only by the owner's own yes at a terminal, after what it costs is said.
 /// pi, to run one of its own commands for the owner with what they typed: Ghost keeps no list of models and no
 /// sign in of its own. It is pi on this machine, so it is refused for a ghost on another.
 fn pi_for_owner(ctx: &mut Context, command: &[&str], words: &[String]) -> Result<std::process::Command, CliError> {
@@ -542,17 +539,24 @@ pub(crate) fn latest_versions(models: &[(String, String)]) -> Vec<(String, Strin
     kept.into_iter().map(|at| models[at].clone()).collect()
 }
 
-/// `ghost model login <provider>`: pi's own sign in, which opens the browser or asks for a key, so it is given the terminal.
+/// `ghost model login <provider> [--api-key] [--no-browser]`: pi's own sign in, which opens the browser or asks for a key, so it is given the terminal.
 fn sign_in(ctx: &mut Context) -> Result<i32, CliError> {
     if ctx.parsed.positionals.len() != 2 {
-        return Err(CliError::usage("ghost model login <provider>: the provider to sign in to, as `ghost model list` names it."));
+        return Err(CliError::usage(
+            "ghost model login <provider> [--api-key] [--no-browser]: name a pi provider to sign in to (e.g. anthropic, openai, google).",
+        ));
     }
     if !(ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty) {
         return Err(CliError::usage("A sign in is done by its owner at a terminal: run `ghost model login <provider>` in one."));
     }
-    let provider = ctx.parsed.positionals[1..].to_vec();
+    let mut args = ctx.parsed.positionals[1..].to_vec();
+    for flag in ["api-key", "no-browser"] {
+        if ctx.parsed.boolean(flag) {
+            args.push(format!("--{flag}"));
+        }
+    }
     let status =
-        pi_for_owner(ctx, &["auth", "login"], &provider)?.status().map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
+        pi_for_owner(ctx, &["auth", "login"], &args)?.status().map_err(|error| CliError::failure(format!("pi could not be run: {error}")))?;
     Ok(if status.success() { EXIT_SUCCESS } else { 1 })
 }
 
@@ -560,6 +564,11 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
     let chosen = ctx.parsed.positionals.first().cloned();
     if ctx.parsed.positionals.len() > 1 && !matches!(chosen.as_deref(), Some("list" | "login")) {
         return Err(CliError::usage("ghost model takes a second word only after list or login."));
+    }
+    for flag in ["api-key", "no-browser"] {
+        if ctx.parsed.boolean(flag) && chosen.as_deref() != Some("login") {
+            return Err(CliError::usage(format!("--{flag} is only for `ghost model login`.")));
+        }
     }
     let body = match chosen.as_deref() {
         None => json!({ "model": ctx.request("GET", "/api/ghost", None)?.get("model").cloned().unwrap_or(Value::Bool(false)) }),

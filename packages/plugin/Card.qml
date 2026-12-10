@@ -154,6 +154,29 @@ Column {
     }
   }
 
+  // A newer ghostd is on disk: offer a restart once no turn is running.
+  Column {
+    visible: card.widget.restartNeeded
+    width: parent.width
+    spacing: Style.space(6)
+
+    PanelSeparator { foreground: card.ink }
+    Item { width: 1; height: Style.space(2) }
+    Plain {
+      width: parent.width
+      text: card.words.t(card.widget.running ? "card.restart.busy" : "card.restart")
+      wrapMode: Text.WordWrap
+      maximumLineCount: 2
+    }
+    Button {
+      visible: !card.widget.running
+      text: card.words.t("card.restart.button")
+      bordered: true
+      foreground: card.ink
+      onClicked: card.widget.restart()
+    }
+  }
+
   // The workers the ghost started, running on in the background: `ghost status` lists each.
   Plain {
     visible: card.widget.workers > 0

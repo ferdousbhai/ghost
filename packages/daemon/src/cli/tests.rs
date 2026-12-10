@@ -482,8 +482,8 @@ fn prints_the_usage_screen_with_no_verb() {
     assert_eq!(bare.code, 0);
     assert_eq!(bare.stdout, offline(&["help"], &[]).stdout);
     assert!(bare.stdout.starts_with("ghost — talk to your ghost through ghostd\n\nUsage:\n  ghost <verb> [args] [flags]\n"));
-    // Every summary starts in one column, two spaces past the longest usage (`help`, which lists the topics).
-    let widest = format!("help [command|exit-codes|{}]", HELP_TOPICS.join("|")).len();
+    // Every summary starts in one column, two spaces past the longest usage.
+    let widest = commands().iter().map(|command| command.doc.usage.chars().count()).max().unwrap();
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Stop the running turn.\n", "stop [--json] [-q]")), "{}", bare.stdout);
     assert!(
         bare.stdout.contains(&format!("\n  {:<widest$}  Send a turn, or follow up on the running one.\n", "say [text] [--follow-up] [--json] [-q]"))
@@ -1310,14 +1310,30 @@ fn model_list_and_login_are_pis_own_commands_run_for_the_owner() {
     assert_eq!(daemon.run(&["model", "list"]).code, 0);
     assert_eq!(words(), "--list-models\n");
 
-    // A sign in is the owner's, at a terminal: pi is given it, and the provider as it was typed.
+    // A sign in is the owner's, at a terminal: pi is given it, the provider as typed, and any login flags.
     let piped = daemon.run(&["model", "login", "anthropic"]);
     assert_eq!(piped.code, 2);
     assert!(piped.stderr.contains("at a terminal"), "{}", piped.stderr);
     let signed = run_at_a_terminal(&daemon, &["model", "login", "anthropic"], "");
     assert_eq!(signed.code, 0, "{}", signed.stderr);
     assert_eq!(words(), "auth\nlogin\nanthropic\n");
-    assert_eq!(run_at_a_terminal(&daemon, &["model", "login"], "").code, 2);
+    let api_key = run_at_a_terminal(&daemon, &["model", "login", "anthropic", "--api-key"], "");
+    assert_eq!(api_key.code, 0, "{}", api_key.stderr);
+    assert_eq!(words(), "auth\nlogin\nanthropic\n--api-key\n");
+    let no_browser = run_at_a_terminal(&daemon, &["model", "login", "openai", "--no-browser"], "");
+    assert_eq!(no_browser.code, 0, "{}", no_browser.stderr);
+    assert_eq!(words(), "auth\nlogin\nopenai\n--no-browser\n");
+    let both = run_at_a_terminal(&daemon, &["model", "login", "--api-key", "google", "--no-browser"], "");
+    assert_eq!(both.code, 0, "{}", both.stderr);
+    assert_eq!(words(), "auth\nlogin\ngoogle\n--api-key\n--no-browser\n");
+    // Missing provider is a usage error and must not point at `ghost model list` (which only lists signed-in providers).
+    let missing = run_at_a_terminal(&daemon, &["model", "login"], "");
+    assert_eq!(missing.code, 2);
+    assert!(!missing.stderr.contains("ghost model list"), "{}", missing.stderr);
+    // Login flags are rejected outside `ghost model login`.
+    for bad in [&["model", "--api-key"][..], &["model", "local", "--api-key"], &["model", "list", "--no-browser"], &["status", "--api-key"]] {
+        assert_eq!(daemon.run(bad).code, 2, "{bad:?}");
+    }
     // Neither asks the daemon anything.
     assert!(daemon.requests().is_empty());
     // Without pi there is nothing to run, and it is said how to get it.

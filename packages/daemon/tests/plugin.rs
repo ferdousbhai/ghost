@@ -67,4 +67,7 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     // one chosen is one argument of `ghost model`.
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", String(provider) + "/" + String(model)]"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9._:@-]{1,64}$/.test(provider)"#));
+    // Restart uses systemd's own fixed command, with no shell or dynamic arguments.
+    assert!(widget.contains(r#"command: ["systemctl", "--user", "restart", "ghostd.service"]"#));
+    assert!(card.contains("visible: card.widget.restartNeeded") && card.contains("visible: !card.widget.running"));
 }

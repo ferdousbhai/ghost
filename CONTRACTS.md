@@ -239,10 +239,13 @@ herdr on the terminal's own palette); in the bar's active colour when it has
 a question or an answer not yet looked at; and struck through when no daemon
 runs. A click summons the bar's prompt
 (`ghost-bar`). A right click drops a card: what answers it; an open question with its answers to pick from; what a running
-turn is on (the description of its command), with Stop; and whether a phone can reach it, with its link to
+turn is on (the description of its command), with Stop; when a newer build is on
+disk (`restartNeeded`), a notice with Restart (which runs `systemctl --user
+restart ghostd.service` once no turn is running); and whether a phone can reach it, with its link to
 copy. While a turn runs, the icon's tooltip says what the ghost is doing: the
 description of the command it runs, or the line it is thinking or writing, with no angle
-bracket of it, since the bar's tooltip may read markup. The card shows no word of the conversation but an open question. It has one
+bracket of it, since the bar's tooltip may read markup; it leads with running
+workers and `Restart needed` when either holds. The card shows no word of the conversation but an open question. It has one
 setting, the model, as a drop-down: a row that names the model in use and
 opens on the providers pi is signed in to (read with `ghost model list
 --json` when the card opens) and the models of the one picked, in a list
@@ -268,7 +271,7 @@ ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
 file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
-`{ at, model, running, doing, question, unread, inbox, workers }`: `at` in seconds,
+`{ at, model, running, doing, question, unread, inbox, workers, restartNeeded }`: `at` in seconds,
 `model` as in `GET /api/ghost`, `doing` what a turn is on (the description of the command it
 runs, or `$` and its first line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
 so far, 200 characters at most, told about once a second; or a notice
@@ -276,10 +279,12 @@ as it stands, `Loading the local model…` or pi's `Retrying, 2 of 3: 529
 overloaded`), `question` as in `GET /api/conversation`, `inbox` how many things
 wait in the [inbox](#inbox), `workers` how many of the ghost's
 [workers](#background-work-and-hooks) run (asked of systemd each half
-minute and as each turn ends). A daemon given no runtime
+minute and as each turn ends), and `restartNeeded` as in `GET /api/status`
+(checked on each write). A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the
 `ghost` command line (`say`, `stop`, and `status --json` for reach, asked
-only when the card opens), each word of the model's or a file's its own
+only when the card opens) and `systemctl --user restart ghostd.service` for
+Restart, each word of the model's or a file's its own
 argument and never part of a shell's line.
 
 ### Sources
@@ -789,7 +794,8 @@ icons. Removing it preserves owner data.
   through the conversation's turns (over a question's answers while one is
   open, when Page Up goes through the turns, and an answer's number gives
   it), which turn of how many is on screen, Ctrl+C stops a running turn,
-  Ctrl+Shift+C copies the answer on screen, Escape closes. After them it
+  Ctrl+Shift+C copies the answer on screen, Escape closes, with `Restart needed`
+  before them while `GET /api/status` reports a newer build on disk. After them it
   names the model that answers, a cloud before one that is not on the
   machine. The keys, the model and the dictation key step aside once
   anything is typed; the microphone stays. The ghost at the prompt's head is the widget's colours: yellow
@@ -899,10 +905,11 @@ the two ways to get one. A cloud model is never fallen back to: not when no
 model is set up, and not when one fails.
 
 The models and the sign in are pi's, and Ghost keeps neither: `ghost model
-list [search]` is `pi --list-models`, and `ghost model login <provider>` is
-`pi auth login <provider>`, each run for the owner on the machine the
-command is typed on. When pi's own model is one it is not signed in to, pi
-answers on another that is; naming the model says which.
+list [search]` is `pi --list-models` (the models of providers pi is signed in
+to), and `ghost model login <provider> [--api-key] [--no-browser]` is `pi auth
+login <provider> [--api-key] [--no-browser]`, each run for the owner on the
+machine the command is typed on. When pi's own model is one it is not signed in
+to, pi answers on another that is; naming the model says which.
 
 The choice is the owner's, made with `ghost model cloud` (the model pi is set to) or
 `ghost model <provider>/<model>` (that one), and undone with
@@ -1111,8 +1118,9 @@ longer; each try is said as a notice, `Retrying, 2 of 3: 529 overloaded`,
 which the widget's tooltip, the bar's status line and the page show. A
 failure that cannot pass by waiting (no credit, a usage limit, a bad
 request, no sign in) is not asked again: the turn ends with the provider's
-own words, and after them the way out, which is pi's: `/model` in `pi` for
-another model, `pi auth login <provider>` to sign in. On a model on this machine ghostd turns pi's retries off, since
+own words, and after them the way out: `ghost model <provider>/<model>`
+(`ghost model list` shows signed-in models) for another model, and `ghost model
+login <provider>` to sign in. On a model on this machine ghostd turns pi's retries off, since
 a request its own server failed is not worth asking again.
 
 pi runs the model's commands until it answers without one. There is no

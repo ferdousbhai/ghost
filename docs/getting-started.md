@@ -178,10 +178,10 @@ Omarchy offers a model only where it has measured one for the machine's GPU;
 `omarchy models list` says which fit.
 
 A machine that cannot run a model can have a cloud model answer instead,
-by your choice alone: `ghost model cloud`. `ghost model list` shows the models,
-`ghost model <provider>/<model>` chooses one of them, and
-`ghost model login <provider>` signs you in to its provider; all three
-hand to `pi`, which keeps the models and the sign in. A right click on the
+by your choice alone: `ghost model cloud`. `ghost model list` shows the models
+of providers `pi` is signed in to, `ghost model <provider>/<model>` chooses one
+of them, and `ghost model login <provider> [--api-key] [--no-browser]` signs you
+in to a provider; all three hand to `pi`, which keeps the models and the sign in. A right click on the
 ghost's icon lists the same models, and a click on one chooses it. Each turn then sends the model's provider
 the ghost's whole prompt, the conversation, and everything its commands
 print. It is the model `pi` is set to, under your sign-in for it; `ghost

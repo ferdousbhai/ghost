@@ -35,6 +35,14 @@ const SEEN: &str = "model.json";
 const RESUME: &str = "Continue.";
 const LOCAL_SETTINGS: &str = r#"{"httpIdleTimeoutMs":"disabled","retry":{"enabled":false}}"#;
 
+/// The cloud model pi last said it answers on, tied to a generation counter that
+/// advances whenever `choose_cloud` changes the owner's model choice.
+struct Seen {
+    generation: u64,
+    /// None until pi is asked, and after the choice changes; `Some(None)` when pi named none.
+    model: Option<Option<(String, u64)>>,
+}
+
 /// pi, as what answers turns.
 pub struct PiAnswerer {
     /// The owner chose a cloud model: pi answers on the model it is set to, and what a turn holds leaves the machine.
@@ -49,9 +57,8 @@ pub struct PiAnswerer {
     scratch: PathBuf,
     /// What a completion runs with; a turn brings its own.
     env: crate::env::Env,
-    /// The cloud model pi last said it answers on, its name and context: None until pi is asked, and after the
-    /// choice changes; `Some(None)` when pi named none.
-    seen: Mutex<Option<Option<(String, u64)>>>,
+    /// Cached model name and context from pi, guarded against stale passes after a mid-turn switch.
+    seen: Mutex<Seen>,
 }
 
 /// A model on this machine, as pi is pointed at it.
@@ -415,7 +422,15 @@ impl PiAnswerer {
     }
 
     pub fn new(pi: &str, scratch: PathBuf, env: crate::env::Env) -> Self {
-        Self { cloud: AtomicBool::new(false), named: Mutex::new(None), engine: None, pi: pi.to_string(), scratch, env, seen: Mutex::new(None) }
+        Self {
+            cloud: AtomicBool::new(false),
+            named: Mutex::new(None),
+            engine: None,
+            pi: pi.to_string(),
+            scratch,
+            env,
+            seen: Mutex::new(Seen { generation: 0, model: None }),
+        }
     }
 
     /// Run pi once on `prompt`, in `cwd`, until it ends or `abort` ends it; `on_output` gets what it prints.
@@ -498,17 +513,17 @@ impl PiAnswerer {
     /// kept until a pass says otherwise or the owner's choice changes.
     fn cloud_model(&self) -> Option<(String, u64)> {
         let mut seen = self.seen.lock().unwrap();
-        if seen.is_none() {
+        if seen.model.is_none() {
             let files = self.files("", &local_tools(), &[], &self.scratch).ok()?;
             let mut env = self.env.clone();
             env.insert("GHOST_PI_PROBE".to_string(), "1".to_string());
             let asked = self.run(&files, false, "", &files.0, &env, None, &Abort::new(), |_| {});
             // A pi that could not start is asked again next time.
             if asked.is_ok() || Self::said(&files).is_some() {
-                *seen = Some(Self::said(&files));
+                seen.model = Some(Self::said(&files));
             }
         }
-        seen.clone().flatten()
+        seen.model.clone().flatten()
     }
 }
 
@@ -541,13 +556,20 @@ impl Answerer for PiAnswerer {
             PassTools::Turn => drop(env.insert("GHOST_PI_HINT".to_string(), "1".to_string())),
             PassTools::Notes(dir) => drop(env.insert("GHOST_PI_NOTES".to_string(), dir.to_string_lossy().into_owned())),
         }
+        let mut was_cloud = false;
         let ran = self.with_model(Some(&loading), &stop, |served| {
+            was_cloud = served.is_none();
+            let generation = self.seen.lock().unwrap().generation;
             let ran = self.run(&files, true, prompt, &input.cwd, &env, served, &stop, |chunk| reading.chunk(chunk, &mut **events.borrow_mut()));
-            // The owner may have set pi to another model since it was last asked.
+            // The owner may have set pi to another model since it was last asked;
+            // keep what this pass saw only if the choice did not change while it ran.
             if served.is_none()
                 && let Some(said) = Self::said(&files)
             {
-                *self.seen.lock().unwrap() = Some(Some(said));
+                let mut seen = self.seen.lock().unwrap();
+                if seen.generation == generation {
+                    seen.model = Some(Some(said));
+                }
             }
             ran
         });
@@ -555,8 +577,7 @@ impl Answerer for PiAnswerer {
             return Ok(());
         }
         ran?;
-        let cloud = self.cloud.load(Ordering::SeqCst);
-        reading.error.map_or(Ok(()), |error| Err(with_way_out(failure(&error), cloud)))
+        reading.error.map_or(Ok(()), |error| Err(with_way_out(failure(&error), was_cloud)))
     }
 
     fn complete(&self, prompt: &str, abort: &Abort) -> Result<String, String> {
@@ -578,9 +599,11 @@ impl Answerer for PiAnswerer {
     }
 
     fn choose_cloud(&self, cloud: bool, named: Option<String>) {
+        let mut seen = self.seen.lock().unwrap();
         self.cloud.store(cloud, Ordering::SeqCst);
         *self.named.lock().unwrap() = named.filter(|_| cloud);
-        *self.seen.lock().unwrap() = None;
+        seen.generation += 1;
+        seen.model = None;
     }
 }
 

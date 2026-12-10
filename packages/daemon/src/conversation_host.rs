@@ -53,6 +53,8 @@ pub struct ConversationHostOptions {
     pub push: Arc<crate::push::Push>,
     /// The desktop's notifier (`omarchy-notification-send`), where there is one: a turn that failed is said with it.
     pub notifier: Option<PathBuf>,
+    /// What runs this daemon, so the desktop widget learns when a newer build is on disk.
+    pub running_source: Option<crate::running_source::RunningSource>,
 }
 
 struct LiveTurn {
@@ -110,6 +112,7 @@ struct Inner {
     hooks: Arc<HookRunner>,
     app_url: Option<AppUrl>,
     notifier: Option<PathBuf>,
+    running_source: Option<crate::running_source::RunningSource>,
     answerer: Option<Arc<dyn Answerer>>,
     env: Env,
     push: Arc<crate::push::Push>,
@@ -235,6 +238,7 @@ impl ConversationHost {
                 hooks: options.hooks,
                 app_url: options.app_url,
                 notifier: options.notifier,
+                running_source: options.running_source,
                 answerer: options.answerer,
                 env,
                 push: options.push,
@@ -341,6 +345,7 @@ impl ConversationHost {
             let state = self.inner.state.lock().unwrap();
             (state.doing.clone(), state.workers)
         };
+        let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
         let said = json!({
             "at": clock::now_ms() / 1000,
             "model": model,
@@ -350,6 +355,7 @@ impl ConversationHost {
             "unread": conversation["unread"] == true,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
             "workers": workers,
+            "restartNeeded": restart_needed,
         });
         use std::os::unix::fs::DirBuilderExt;
         if let Some(dir) = path.parent() {

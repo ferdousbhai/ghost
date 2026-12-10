@@ -498,6 +498,75 @@ fn with_no_model_here_nothing_answers_until_the_owner_chooses_a_cloud_model_and_
 }
 
 #[test]
+fn a_pass_that_ends_after_a_model_switch_does_not_overwrite_the_new_model() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let dir = home.scratch.0.display().to_string();
+    let (started, release) = (home.scratch.0.join("started"), home.scratch.0.join("release"));
+    let script = format!(
+        "#!/bin/sh\nmodel=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --model ]; then model=\"$2\"; shift 2; else shift; fi\ndone\n\
+         case \"$model\" in\n\
+           google/gemini-4-neon) printf '%s' '{{\"name\":\"Gemini 4 Neon\",\"context\":1000000}}' > \"$GHOST_PI_SEEN\" ;;\n\
+           *) printf '%s' '{{\"name\":\"Claude Opus 5.5\",\"context\":200000}}' > \"$GHOST_PI_SEEN\" ;;\n\
+         esac\n\
+         [ -n \"$GHOST_PI_PROBE\" ] && exit 0\n\
+         cat > /dev/null\n\
+         touch '{dir}/started'\n\
+         while [ ! -f '{dir}/release' ]; do sleep 0.01; done\n\
+         printf '%s\\n' '{{\"type\":\"message_start\",\"message\":{{\"role\":\"assistant\"}}}}'\n\
+         printf '%s\\n' '{{\"type\":\"message_end\",\"message\":{{\"role\":\"assistant\",\"stopReason\":\"stop\",\"usage\":{{\"totalTokens\":0}}}}}}'\n"
+    );
+    let pi = home.scratch.0.join("switching-pi");
+    std::fs::write(&pi, script).unwrap();
+    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let answerer = PiAnswerer::new(&pi.to_string_lossy(), home.scratch.0.join("pi"), home.input("").env);
+
+    // Case 1: switch and probe mid-turn; the finishing old pass must leave the newly probed model intact.
+    answerer.choose_cloud(true, Some("anthropic/claude-opus-5-5".into()));
+    let opus = Some(Answering {
+        cloud: true,
+        name: Some("Claude Opus 5.5".into()),
+        context: Some(200_000),
+        chosen: Some("anthropic/claude-opus-5-5".into()),
+    });
+    let gemini =
+        Some(Answering { cloud: true, name: Some("Gemini 4 Neon".into()), context: Some(1_000_000), chosen: Some("google/gemini-4-neon".into()) });
+    assert_eq!(answerer.answering(), opus);
+
+    let input = home.input("switch");
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| turn(&answerer, &input).0);
+        let begin = std::time::Instant::now();
+        while !started.exists() && begin.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(started.exists(), "pass never started");
+        answerer.choose_cloud(true, Some("google/gemini-4-neon".into()));
+        assert_eq!(answerer.answering(), gemini);
+        std::fs::write(&release, "").unwrap();
+        assert_eq!(running.join().unwrap(), Ok(()));
+    });
+    assert_eq!(answerer.answering(), gemini);
+
+    // Case 2: switch mid-turn without probing before the old pass finishes; the next answering() probes the new model.
+    std::fs::remove_file(&started).unwrap();
+    std::fs::remove_file(&release).unwrap();
+    let input = home.input("switch back");
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| turn(&answerer, &input).0);
+        let begin = std::time::Instant::now();
+        while !started.exists() && begin.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(started.exists(), "second pass never started");
+        answerer.choose_cloud(true, Some("anthropic/claude-opus-5-5".into()));
+        std::fs::write(&release, "").unwrap();
+        assert_eq!(running.join().unwrap(), Ok(()));
+    });
+    assert_eq!(answerer.answering(), opus);
+}
+
+#[test]
 fn a_model_omarchys_engine_has_set_up_is_started_and_held_for_the_pass() {
     use crate::omarchy_engine::tests::{Scratch as EngineHome, model};
     let home = Home::new();

@@ -231,6 +231,8 @@ pub struct Bar {
     failed: Cell<bool>,
     /// How many workers the ghost started run in the background, as `GET /api/ghost` last said.
     workers: Cell<usize>,
+    /// The daemon's executable on disk is newer than the running daemon, as `GET /api/status` last said.
+    restart_needed: Cell<bool>,
     /// What the answer on screen is, as Markdown: what Ctrl+Shift+C copies.
     copyable: RefCell<String>,
 }
@@ -241,6 +243,11 @@ const DONE_FOR: Duration = Duration::from_secs(4);
 /// How a turn ended, and the workers it leaves running in the background: "Stopped · 2 running".
 fn with_workers(words: String, workers: usize) -> String {
     if workers == 0 { words } else { format!("{words} · {workers} running") }
+}
+
+/// Lead the prompt's small print with "Restart needed" while the daemon on disk is newer than what runs.
+fn with_restart(hints: String, restart_needed: bool) -> String {
+    if restart_needed { format!("Restart needed · {hints}") } else { hints }
 }
 
 /// Whether a turn that ended left the ghost stopped, rather than asking the owner or stuck.
@@ -498,6 +505,7 @@ impl Bar {
             away: Cell::new(false),
             failed: Cell::new(false),
             workers: Cell::new(0),
+            restart_needed: Cell::new(false),
             copyable: RefCell::new(String::new()),
         });
 
@@ -878,7 +886,7 @@ impl Bar {
             keys.push("Ctrl+Shift+C copy".into());
         }
         keys.push("Esc close".into());
-        keys.join(" · ")
+        with_restart(keys.join(" · "), self.restart_needed.get())
     }
 
     /// The panel is there while anything is in it.
@@ -983,9 +991,12 @@ impl Bar {
         let conversation = api::call("GET", "/api/conversation".to_string(), None).await.unwrap_or(Value::Null);
         // The model that answers, named at the prompt's end.
         let ghost = api::call("GET", "/api/ghost".to_string(), None).await.unwrap_or(Value::Null);
+        let status = api::call("GET", "/api/status".to_string(), None).await.unwrap_or(Value::Null);
         let model = model_named(&ghost);
         self.workers.set(ghost["workers"].as_array().map_or(0, Vec::len));
+        self.restart_needed.set(status["restartNeeded"] == true);
         self.model.set_text(&model);
+        self.hints.set_text(&self.keys());
         self.make_room();
         if self.live.borrow().is_some() {
             return;
@@ -1335,6 +1346,12 @@ mod tests {
     fn a_turn_that_ended_says_the_workers_it_left_running() {
         assert_eq!(with_workers("Stopped".into(), 0), "Stopped");
         assert_eq!(with_workers("Stopped".into(), 2), "Stopped · 2 running");
+    }
+
+    #[test]
+    fn the_prompts_small_print_notes_a_needed_restart() {
+        assert_eq!(with_restart("Esc close".into(), false), "Esc close");
+        assert_eq!(with_restart("↑ earlier · Esc close".into(), true), "Restart needed · ↑ earlier · Esc close");
     }
 
     #[test]
