@@ -859,10 +859,7 @@ mod tests {
         let certificate = made.cert.der().clone();
         let trusted = made.cert.pem();
         let key = rustls::pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
-        // rustls deprecates ring for its lack of post-quantum key exchange, which a loopback stand-in does not
-        // need; its other provider, aws-lc-rs, is a C library to build.
-        #[allow(deprecated)]
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
