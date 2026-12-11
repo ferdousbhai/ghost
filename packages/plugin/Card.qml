@@ -46,12 +46,12 @@ Column {
     }
   }
   readonly property int rows: 7
-  readonly property real rowHeight: Style.font.body + Style.space(18)
+  readonly property real rowHeight: Style.font.body + Style.space(12)
   function listHeight(count, spacing) {
     return Math.min(count, card.rows) * (card.rowHeight + spacing) - (count > 0 ? spacing : 0)
   }
 
-  spacing: Style.space(12)
+  spacing: Style.space(8)
 
   function actionLabel(name) {
     if (name === "archive") return card.words.t("action.archive")
@@ -223,6 +223,66 @@ Column {
       width: parent.width
       text: title
       foreground: card.ink
+    }
+  }
+
+  // One compact key-value row for the card's footer: faint label on the left, value + glyph on the right.
+  component CompactRow: Rectangle {
+    id: metaRow
+    required property string label
+    required property string value
+    property string glyph: ""
+    property bool interactive: true
+    property bool active: false
+    property bool dimValue: false
+    property bool glyphStrong: false
+    signal activated()
+
+    width: parent ? parent.width : card.width
+    height: Math.max(metaLabel.implicitHeight, metaValue.implicitHeight) + Style.space(8)
+    radius: Style.cornerRadius
+    color: (metaRow.interactive && metaMouse.containsMouse) || metaRow.active ? Style.hoverFill : "transparent"
+
+    Plain {
+      id: metaLabel
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(4)
+      anchors.verticalCenter: parent.verticalCenter
+      text: metaRow.label
+      font.pixelSize: Style.font.bodySmall
+      opacity: card.faint
+    }
+    Plain {
+      id: metaValue
+      anchors.left: metaLabel.right
+      anchors.leftMargin: Style.space(12)
+      anchors.right: metaGlyph.visible ? metaGlyph.left : parent.right
+      anchors.rightMargin: metaGlyph.visible ? Style.space(6) : Style.space(4)
+      anchors.verticalCenter: parent.verticalCenter
+      horizontalAlignment: LayoutMirroring.enabled ? Text.AlignLeft : Text.AlignRight
+      text: metaRow.value
+      font.pixelSize: Style.font.bodySmall
+      opacity: metaRow.dimValue ? card.faint : 1
+    }
+    Plain {
+      id: metaGlyph
+      visible: metaRow.glyph !== ""
+      width: Math.max(implicitWidth, Style.font.bodySmall)
+      horizontalAlignment: Text.AlignHCenter
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(4)
+      anchors.verticalCenter: parent.verticalCenter
+      text: metaRow.glyph
+      font.pixelSize: Style.font.bodySmall
+      opacity: metaRow.glyphStrong || (metaRow.interactive && metaMouse.containsMouse) || metaRow.active ? 1 : card.faint
+    }
+    MouseArea {
+      id: metaMouse
+      anchors.fill: parent
+      enabled: metaRow.interactive
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: metaRow.activated()
     }
   }
 
@@ -620,263 +680,185 @@ Column {
     }
   }
 
-  // What answers, and the choice of `agy` model: always shown while ghostd runs.
+  // Compact footer: `agy` model, decision model, and remote reach under one divider.
   Column {
     visible: card.widget.state_ !== "away"
     width: parent.width
-    spacing: Style.space(6)
+    spacing: Style.space(2)
 
-    SectionHeader { title: card.words.t("card.model") }
-    Rectangle {
-      id: current
-      width: parent.width
-      height: currentName.implicitHeight + Style.space(10)
-      radius: Style.cornerRadius
-      color: currentMouse.containsMouse ? Style.hoverFill : "transparent"
-      border.width: 1
-      border.color: Qt.alpha(card.ink, card.picking ? 0.6 : 0.18)
+    PanelSeparator { foreground: card.ink }
+    Item { width: 1; height: Style.space(2) }
 
-      Plain {
-        id: currentName
-        anchors.left: parent.left
-        anchors.right: arrow.left
-        anchors.leftMargin: Style.spacing.controlPaddingX
-        anchors.verticalCenter: parent.verticalCenter
-        // The model in use: the display name as ghostd knows it, else the chosen id, else none.
-        text: card.widget.answering !== "" ? card.widget.answering
-          : card.widget.chosen !== "" ? card.widget.chosen
-          : card.words.t("model.none")
-      }
-      Plain {
-        id: arrow
-        anchors.right: parent.right
-        anchors.rightMargin: Style.spacing.controlPaddingX
-        anchors.verticalCenter: parent.verticalCenter
-        text: card.picking ? "▴" : "▾"
-        opacity: card.faint
-      }
-      MouseArea {
-        id: currentMouse
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        onClicked: card.picking = !card.picking
-      }
+    CompactRow {
+      label: card.words.t("card.model")
+      value: card.widget.answering !== "" ? card.widget.answering
+        : card.widget.chosen !== "" ? card.widget.chosen
+        : card.words.t("model.none")
+      glyph: card.picking ? "▴" : "▾"
+      active: card.picking
+      dimValue: card.widget.answering === "" && card.widget.chosen === ""
+      onActivated: card.picking = !card.picking
     }
-    Flow {
+    Column {
       visible: card.picking
       width: parent.width
       spacing: Style.space(6)
 
-      Button {
-        text: card.words.t("card.model.default")
-        bordered: true
-        foreground: card.ink
-        opacity: card.widget.chosen === "" ? 1 : card.faint
-        onClicked: { card.widget.chooseDefault(); card.picking = false }
-      }
-    }
-    // Available `agy` models, a few rows high: the list scrolls.
-    ListView {
-      id: list
-      visible: card.picking && card.widget.models.length > 0
-      width: parent.width
-      height: card.listHeight(count, spacing)
-      spacing: Style.space(4)
-      clip: true
-      boundsBehavior: Flickable.StopAtBounds
-      model: card.widget.models
+      Flow {
+        width: parent.width
+        spacing: Style.space(6)
 
-      delegate: Rectangle {
-        id: row
-        required property var modelData
-        readonly property bool inUse: card.widget.chosen === modelData.id
-
-        width: list.width
-        height: card.rowHeight
-        radius: Style.cornerRadius
-        color: rowMouse.containsMouse ? Style.hoverFill : "transparent"
-        border.width: 1
-        border.color: Qt.alpha(card.ink, row.inUse ? 0.6 : 0.18)
-
-        Plain {
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.leftMargin: Style.spacing.controlPaddingX
-          anchors.rightMargin: Style.spacing.controlPaddingX
-          anchors.verticalCenter: parent.verticalCenter
-          text: row.modelData.name
-          font.bold: row.inUse
-        }
-        MouseArea {
-          id: rowMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: { card.widget.choose(row.modelData.id); card.picking = false }
+        Button {
+          text: card.words.t("card.model.default")
+          bordered: true
+          foreground: card.ink
+          opacity: card.widget.chosen === "" ? 1 : card.faint
+          onClicked: { card.widget.chooseDefault(); card.picking = false }
         }
       }
-    }
-  }
+      // Available `agy` models, a few rows high: the list scrolls.
+      ListView {
+        id: list
+        visible: card.widget.models.length > 0
+        width: parent.width
+        height: card.listHeight(count, spacing)
+        spacing: Style.space(4)
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        model: card.widget.models
 
-  // The decision model (`ghost decide`): local `llama.cpp` or `google/gemini-decision-1`,
-  // chosen independently from `agy`.
-  Column {
-    visible: card.widget.state_ !== "away"
-    width: parent.width
-    spacing: Style.space(6)
+        delegate: Rectangle {
+          id: row
+          required property var modelData
+          readonly property bool inUse: card.widget.chosen === modelData.id
 
-    SectionHeader { title: card.words.t("card.decision") }
-    Rectangle {
-      id: currentDecision
-      width: parent.width
-      height: currentDecisionName.implicitHeight + Style.space(10)
-      radius: Style.cornerRadius
-      color: currentDecisionMouse.containsMouse ? Style.hoverFill : "transparent"
-      border.width: 1
-      border.color: Qt.alpha(card.ink, card.pickingDecision ? 0.6 : 0.18)
+          width: list.width
+          height: card.rowHeight
+          radius: Style.cornerRadius
+          color: rowMouse.containsMouse ? Style.hoverFill : "transparent"
+          border.width: 1
+          border.color: Qt.alpha(card.ink, row.inUse ? 0.6 : 0.18)
 
-      Plain {
-        id: currentDecisionName
-        anchors.left: parent.left
-        anchors.right: decisionArrow.left
-        anchors.leftMargin: Style.spacing.controlPaddingX
-        anchors.verticalCenter: parent.verticalCenter
-        text: card.widget.decisionChosen !== "" ? card.widget.decisionChosen
-          : card.widget.decisionAnswering !== "" ? card.widget.decisionAnswering
-          : card.words.t("decision.none")
-      }
-      Plain {
-        id: decisionArrow
-        anchors.right: parent.right
-        anchors.rightMargin: Style.spacing.controlPaddingX
-        anchors.verticalCenter: parent.verticalCenter
-        text: card.pickingDecision ? "▴" : "▾"
-        opacity: card.faint
-      }
-      MouseArea {
-        id: currentDecisionMouse
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        onClicked: card.pickingDecision = !card.pickingDecision
+          Plain {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: Style.spacing.controlPaddingX
+            anchors.rightMargin: Style.spacing.controlPaddingX
+            anchors.verticalCenter: parent.verticalCenter
+            text: row.modelData.name
+            font.pixelSize: Style.font.bodySmall
+            font.bold: row.inUse
+          }
+          MouseArea {
+            id: rowMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: { card.widget.choose(row.modelData.id); card.picking = false }
+          }
+        }
       }
     }
-    Flow {
+
+    CompactRow {
+      label: card.words.t("card.decision")
+      value: card.widget.decisionAnswering !== "" ? card.widget.decisionAnswering
+        : card.widget.decisionChosen !== "" ? card.widget.decisionChosen
+        : card.words.t("decision.none")
+      glyph: card.pickingDecision ? "▴" : "▾"
+      active: card.pickingDecision
+      dimValue: card.widget.decisionAnswering === "" && card.widget.decisionChosen === ""
+      onActivated: card.pickingDecision = !card.pickingDecision
+    }
+    Column {
       visible: card.pickingDecision
       width: parent.width
       spacing: Style.space(6)
 
-      Button {
-        text: card.words.t("card.model.local")
-        bordered: true
-        foreground: card.ink
-        opacity: card.widget.decisionIsLocal && card.widget.decisionChosen === "" ? 1 : card.faint
-        onClicked: { card.widget.chooseDecisionLocal(); card.pickingDecision = false }
-      }
-      Repeater {
-        model: card.widget.decisionProviders
+      Flow {
+        width: parent.width
+        spacing: Style.space(6)
 
-        delegate: Button {
-          required property string modelData
-          text: modelData
+        Button {
+          text: card.words.t("card.model.local")
           bordered: true
           foreground: card.ink
-          opacity: modelData === card.widget.decisionShowing ? 1 : card.faint
-          onClicked: { card.widget.decisionProvider = modelData }
+          opacity: card.widget.decisionIsLocal && card.widget.decisionChosen === "" ? 1 : card.faint
+          onClicked: { card.widget.chooseDecisionLocal(); card.pickingDecision = false }
+        }
+        Repeater {
+          model: card.widget.decisionProviders
+
+          delegate: Button {
+            required property string modelData
+            text: modelData
+            bordered: true
+            foreground: card.ink
+            opacity: modelData === card.widget.decisionShowing ? 1 : card.faint
+            onClicked: { card.widget.decisionProvider = modelData }
+          }
+        }
+      }
+      ListView {
+        id: decisionList
+        visible: card.listedDecisions.length > 0
+        width: parent.width
+        height: card.listHeight(count, spacing)
+        spacing: Style.space(4)
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        model: card.listedDecisions
+
+        delegate: Rectangle {
+          id: decisionRow
+          required property string modelData
+          readonly property bool inUse: card.widget.decisionChosen === card.widget.decisionShowing + "/" + modelData
+
+          width: decisionList.width
+          height: card.rowHeight
+          radius: Style.cornerRadius
+          color: decisionRowMouse.containsMouse ? Style.hoverFill : "transparent"
+          border.width: 1
+          border.color: Qt.alpha(card.ink, decisionRow.inUse ? 0.6 : 0.18)
+
+          Plain {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.leftMargin: Style.spacing.controlPaddingX
+            anchors.rightMargin: Style.spacing.controlPaddingX
+            anchors.verticalCenter: parent.verticalCenter
+            text: decisionRow.modelData
+            font.pixelSize: Style.font.bodySmall
+            font.bold: decisionRow.inUse
+          }
+          MouseArea {
+            id: decisionRowMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: { card.widget.chooseDecision(card.widget.decisionShowing, decisionRow.modelData); card.pickingDecision = false }
+          }
         }
       }
     }
-    ListView {
-      id: decisionList
-      visible: card.pickingDecision && card.listedDecisions.length > 0
-      width: parent.width
-      height: card.listHeight(count, spacing)
-      spacing: Style.space(4)
-      clip: true
-      boundsBehavior: Flickable.StopAtBounds
-      model: card.listedDecisions
 
-      delegate: Rectangle {
-        id: decisionRow
-        required property string modelData
-        readonly property bool inUse: card.widget.decisionChosen === card.widget.decisionShowing + "/" + modelData
-
-        width: decisionList.width
-        height: card.rowHeight
-        radius: Style.cornerRadius
-        color: decisionRowMouse.containsMouse ? Style.hoverFill : "transparent"
-        border.width: 1
-        border.color: Qt.alpha(card.ink, decisionRow.inUse ? 0.6 : 0.18)
-
-        Plain {
-          anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.leftMargin: Style.spacing.controlPaddingX
-          anchors.rightMargin: Style.spacing.controlPaddingX
-          anchors.verticalCenter: parent.verticalCenter
-          text: decisionRow.modelData
-          font.bold: decisionRow.inUse
-        }
-        MouseArea {
-          id: decisionRowMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: { card.widget.chooseDecision(card.widget.decisionShowing, decisionRow.modelData); card.pickingDecision = false }
-        }
-      }
-    }
-  }
-
-  // Whether a phone can reach it. Where one can, a click copies the phone's link.
-  Column {
-    visible: card.widget.state_ !== "away"
-    width: parent.width
-    spacing: Style.space(6)
-
-    SectionHeader { title: card.words.t("card.reach") }
-    Rectangle {
+    CompactRow {
       id: reachRow
       readonly property bool reachable: !!card.widget.reach && card.widget.reach.on && card.widget.reach.host !== ""
       readonly property bool copies: reachable && card.widget.reach.link !== ""
       property bool copied: false
 
-      width: parent.width
-      height: reachLine.implicitHeight + Style.space(10)
-      radius: Style.cornerRadius
-      color: reachRow.copies && reachMouse.containsMouse ? Style.hoverFill : "transparent"
+      label: card.words.t("card.reach")
+      value: !card.widget.reach ? card.words.t("reach.checking")
+        : reachRow.copied ? card.words.t("reach.copied")
+        : reachRow.reachable ? card.widget.reach.host
+        : card.words.t("reach.off")
+      glyph: reachRow.copies ? (reachRow.copied ? "󰄬" : "󰆏") : ""
+      interactive: reachRow.copies
+      dimValue: !reachRow.reachable && !reachRow.copied
+      glyphStrong: reachRow.copied
+      onActivated: { card.widget.copyLink(); reachRow.copied = true; copiedFor.restart() }
 
-      Plain {
-        id: reachLine
-        anchors.left: parent.left
-        anchors.leftMargin: reachRow.copies ? Style.space(4) : 0
-        anchors.right: reachCopyIcon.visible ? reachCopyIcon.left : parent.right
-        anchors.rightMargin: reachCopyIcon.visible ? Style.space(8) : 0
-        anchors.verticalCenter: parent.verticalCenter
-        text: !card.widget.reach ? card.words.t("reach.checking")
-          : reachRow.copied ? card.words.t("reach.copied")
-          : reachRow.reachable ? card.widget.reach.host
-          : card.words.t("reach.off")
-        opacity: reachRow.reachable ? 1 : card.faint
-      }
-      Plain {
-        id: reachCopyIcon
-        visible: reachRow.copies
-        anchors.right: parent.right
-        anchors.rightMargin: Style.space(4)
-        anchors.verticalCenter: parent.verticalCenter
-        text: reachRow.copied ? "󰄬" : "󰆏"
-        opacity: reachRow.copied || reachMouse.containsMouse ? 1 : card.faint
-      }
-      MouseArea {
-        id: reachMouse
-        anchors.fill: parent
-        enabled: reachRow.copies
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        onClicked: { card.widget.copyLink(); reachRow.copied = true; copiedFor.restart() }
-      }
       // It says that it copied, for a moment.
       Timer { id: copiedFor; interval: 1600; onTriggered: reachRow.copied = false }
     }
