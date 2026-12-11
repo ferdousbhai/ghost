@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_LLAMA_BASE_URL: &str = "http://127.0.0.1:9931";
+const DEFAULT_LLAMA_DECISION_BASE_URL: &str = "http://127.0.0.1:9932";
 const GOOGLE_MODEL_ID: &str = "gemini-decision-1";
 const GOOGLE_MODEL_NAME: &str = "Gemini Decision 1";
 const GOOGLE_CONTEXT_WINDOW: u64 = 262_144;
@@ -27,6 +28,7 @@ const GOOGLE_CONTEXT_WINDOW: u64 = 262_144;
 const GOOGLE_INPUT_COST_PER_M: f64 = 0.10;
 const LLAMA_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 const LOCAL_PROBE_TTL: Duration = Duration::from_secs(5);
+const LOCAL_DECISION_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOUD_CONCURRENCY: usize = 4;
 const CLOUD_MAX_RETRIES: usize = 2;
@@ -51,6 +53,7 @@ pub(crate) struct LlamaModel {
     pub(crate) name: String,
     pub(crate) root: String,
     pub(crate) context: Option<u64>,
+    api_key: Option<String>,
     native_decision: bool,
     chat_capable: bool,
 }
@@ -104,14 +107,28 @@ impl ParsedUrl {
     }
 }
 
-pub(crate) fn llama_root(env: &Env) -> String {
-    let raw = var(env, "LLAMA_BASE_URL").unwrap_or(DEFAULT_LLAMA_BASE_URL).trim();
-    let trimmed = raw.trim_end_matches('/');
+fn normalize_llama_root(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
     trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
+}
+
+pub(crate) fn llama_root(env: &Env) -> String {
+    normalize_llama_root(var(env, "LLAMA_BASE_URL").unwrap_or(DEFAULT_LLAMA_BASE_URL))
 }
 
 pub(crate) fn llama_api_key(env: &Env) -> Option<String> {
     var(env, "LLAMA_API_KEY").map(str::to_string)
+}
+
+fn llama_decision_targets(env: &Env) -> Vec<(String, Option<String>)> {
+    let decision_key = || var(env, "LLAMA_DECISION_API_KEY").or_else(|| var(env, "LLAMA_API_KEY")).map(str::to_string);
+    if let Some(raw) = var(env, "LLAMA_DECISION_BASE_URL") {
+        return vec![(normalize_llama_root(raw), decision_key())];
+    }
+    if let Some(raw) = var(env, "LLAMA_BASE_URL") {
+        return vec![(normalize_llama_root(raw), llama_api_key(env))];
+    }
+    vec![(DEFAULT_LLAMA_DECISION_BASE_URL.to_string(), decision_key()), (DEFAULT_LLAMA_BASE_URL.to_string(), llama_api_key(env))]
 }
 
 fn google_base_url(env: &Env) -> String {
@@ -207,15 +224,13 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504)
 }
 
-/// Probe a local `llama.cpp` server/router (`/v1/models`) for native decision and chat models.
-fn discover_llama_models(env: &Env) -> Vec<LlamaModel> {
-    let root = llama_root(env);
-    let Ok(parsed) = ParsedUrl::parse(&root) else { return Vec::new() };
+/// Probe one `llama.cpp` server/router (`/v1/models`) for native decision and chat models.
+fn discover_llama_models_at(root: &str, key: Option<&str>) -> Vec<LlamaModel> {
+    let Ok(parsed) = ParsedUrl::parse(root) else { return Vec::new() };
     if !port_reachable(&parsed) {
         return Vec::new();
     }
-    let key = llama_api_key(env);
-    let auth_header = key.as_deref().map(|k| format!("Bearer {k}"));
+    let auth_header = key.map(|k| format!("Bearer {k}"));
     let mut headers: Vec<(&str, &str)> = vec![("accept", "application/json")];
     if let Some(auth) = auth_header.as_deref() {
         headers.push(("authorization", auth));
@@ -242,24 +257,53 @@ fn discover_llama_models(env: &Env) -> Vec<LlamaModel> {
         };
         let context = entry["n_ctx"]
             .as_u64()
+            .or_else(|| entry["meta"]["n_ctx"].as_u64())
             .or_else(|| entry["contextWindow"].as_u64())
             .or_else(|| entry["meta"]["n_ctx_train"].as_u64())
             .or_else(|| entry["n_ctx_train"].as_u64())
             .filter(|n| *n > 0);
         let name = entry["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id).to_string();
-        found.push(LlamaModel { id: id.to_string(), name, root: root.clone(), context, native_decision, chat_capable });
+        found.push(LlamaModel {
+            id: id.to_string(),
+            name,
+            root: root.to_string(),
+            context,
+            api_key: key.map(str::to_string),
+            native_decision,
+            chat_capable,
+        });
     }
     found
 }
 
-/// Reachable local `llama.cpp` native decision models (`output_modalities` includes `"decisions"`).
-fn discover_llama_decision_models(env: &Env) -> Vec<LlamaModel> {
-    discover_llama_models(env).into_iter().filter(|m| m.native_decision).collect()
+fn discover_llama_models_for_decisions(env: &Env) -> Vec<LlamaModel> {
+    let mut found = Vec::new();
+    for (root, key) in llama_decision_targets(env) {
+        found.extend(discover_llama_models_at(&root, key.as_deref()));
+    }
+    found
 }
 
-/// Reachable local `llama.cpp` chat-capable models (excluding decision-only models like `Julia-1`).
+fn native_decision_only(models: Vec<LlamaModel>) -> Vec<LlamaModel> {
+    let mut out = Vec::new();
+    for model in models {
+        if model.native_decision && !out.iter().any(|existing: &LlamaModel| existing.id == model.id) {
+            out.push(model);
+        }
+    }
+    out
+}
+
+/// Reachable local `llama.cpp` native decision models (`output_modalities` includes `"decisions"`).
+fn discover_llama_decision_models(env: &Env) -> Vec<LlamaModel> {
+    native_decision_only(discover_llama_models_for_decisions(env))
+}
+
+/// Reachable local `llama.cpp` chat-capable models (excluding decision-only models like `qev-0.8b` or `Julia-1`).
 pub(crate) fn discover_llama_chat_models(env: &Env) -> Vec<LlamaModel> {
-    discover_llama_models(env).into_iter().filter(|m| m.chat_capable).collect()
+    let root = llama_root(env);
+    let key = llama_api_key(env);
+    discover_llama_models_at(&root, key.as_deref()).into_iter().filter(|m| m.chat_capable).collect()
 }
 
 /// List reachable local native `llama.cpp` decision models plus `google/gemini-decision-1` (when a Google key is configured).
@@ -504,7 +548,7 @@ fn classify_system_one_item(
     if let Some(auth) = auth_header.as_deref() {
         headers.push(("authorization", auth));
     }
-    match http_json(parsed_url, "POST", "/v1/systemone", &headers, Some(&payload), None, Some(abort)) {
+    match http_json(parsed_url, "POST", "/v1/systemone", &headers, Some(&payload), Some(LOCAL_DECISION_TIMEOUT), Some(abort)) {
         Ok((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
             Ok(body) => {
                 let usage = parse_google_usage(body.get("usage"));
@@ -583,29 +627,26 @@ impl DecisionClient {
             return Some(Answering { cloud: true, name: Some(spec.clone()), context: None, tier: None, chosen: Some(spec) });
         }
         let picked = self.probe_llama_cached().into_iter().next()?;
-        Some(Answering {
-            cloud: false,
-            name: Some(picked.name),
-            context: picked.context,
-            tier: None,
-            chosen: Some(format!("llama.cpp/{}", picked.id)),
-        })
+        Some(Answering { cloud: false, name: Some(picked.name), context: picked.context, tier: None, chosen: None })
     }
 
     pub fn decide(&self, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         let chosen = self.named.lock().unwrap().clone();
         if let Some(spec) = chosen {
             if let Some(model_id) = spec.strip_prefix("llama.cpp/") {
-                let models = discover_llama_models(&self.env);
-                let hit = models.into_iter().find(|m| m.id == model_id).ok_or_else(|| {
-                    format!("Local llama.cpp decision model \"{spec}\" is not reachable at {}. {DECISION_WAY_OUT}", llama_root(&self.env))
-                })?;
-                if !hit.native_decision {
+                let all = discover_llama_models_for_decisions(&self.env);
+                let native = native_decision_only(all.clone());
+                *self.local_probe.lock().unwrap() = Some((Instant::now(), native.clone()));
+                if let Some(hit) = native.into_iter().find(|m| m.id == model_id) {
+                    return self.run_llama(&hit, request, abort);
+                }
+                if all.iter().any(|m| m.id == model_id) {
                     return Err(format!(
                         "Local llama.cpp model \"{spec}\" is not a native decision model (its /v1/models output_modalities does not include \"decisions\"); chat models are not used for decisions. {DECISION_WAY_OUT}"
                     ));
                 }
-                return self.run_llama(&hit, request, abort);
+                let roots: Vec<String> = llama_decision_targets(&self.env).into_iter().map(|(root, _)| root).collect();
+                return Err(format!("Local llama.cpp decision model \"{spec}\" is not reachable at {}. {DECISION_WAY_OUT}", roots.join(", ")));
             }
             if spec == format!("google/{GOOGLE_MODEL_ID}") {
                 return self.run_google(request, abort);
@@ -614,7 +655,9 @@ impl DecisionClient {
                 "Unsupported decision model \"{spec}\". Use `google/{GOOGLE_MODEL_ID}`, `llama.cpp/<model>`, or `local`. {DECISION_WAY_OUT}"
             ));
         }
-        let picked = discover_llama_decision_models(&self.env).into_iter().next().ok_or_else(|| NO_DECISION_MODEL.to_string())?;
+        let native = discover_llama_decision_models(&self.env);
+        *self.local_probe.lock().unwrap() = Some((Instant::now(), native.clone()));
+        let picked = native.into_iter().next().ok_or_else(|| NO_DECISION_MODEL.to_string())?;
         self.run_llama(&picked, request, abort)
     }
 
@@ -665,14 +708,13 @@ impl DecisionClient {
 
     fn run_llama(&self, model: &LlamaModel, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         let parsed = ParsedUrl::parse(&model.root)?;
-        let api_key = llama_api_key(&self.env);
         let mut results = Vec::with_capacity(request.items.len());
         let mut total = Usage::default();
         for item in &request.items {
             if abort.is_aborted() {
                 return Err("Decision request aborted.".to_string());
             }
-            let (val, u) = classify_system_one_item(&parsed, &model.id, api_key.as_deref(), item, &request.questions, abort);
+            let (val, u) = classify_system_one_item(&parsed, &model.id, model.api_key.as_deref(), item, &request.questions, abort);
             total.input += u.input;
             total.cache_read += u.cache_read;
             total.output += u.output;
@@ -778,8 +820,8 @@ mod tests {
                 200,
                 &json!({
                     "data": [
-                        { "id": "qwen-chat", "name": "Qwen Chat", "meta": { "n_ctx_train": 32768 } },
-                        { "id": "julia-1", "name": "Julia 1", "architecture": { "output_modalities": ["decisions"] }, "meta": { "n_ctx_train": 65536 } }
+                        { "id": "qwen-chat", "name": "Qwen Chat", "meta": { "n_ctx": 8192, "n_ctx_train": 32768 } },
+                        { "id": "julia-1", "name": "Julia 1", "architecture": { "output_modalities": ["decisions"] }, "meta": { "n_ctx": 16384, "n_ctx_train": 65536 } }
                     ]
                 }),
             ),
@@ -808,12 +850,13 @@ mod tests {
 
         let env = Env::from([("LLAMA_BASE_URL".into(), format!("http://{}", server.address))]);
 
-        // Auto local discovers only the native decision model (`julia-1`).
+        // Auto local discovers only the native decision model (`julia-1`), reports `chosen: None`, and prefers `meta.n_ctx`.
         let client = DecisionClient::new(env.clone(), scratch.0.clone(), None);
         let auto = client.deciding().unwrap();
         assert!(!auto.cloud);
-        assert_eq!(auto.chosen.as_deref(), Some("llama.cpp/julia-1"));
+        assert_eq!(auto.chosen, None);
         assert_eq!(auto.name.as_deref(), Some("Julia 1"));
+        assert_eq!(auto.context, Some(16384));
 
         let mut questions = sample_questions();
         questions.insert("bare_bool".into(), json!({ "type": "bool", "instructions": "Bare?", "criteria": { "true": "", "false": "" } }));
@@ -853,6 +896,104 @@ mod tests {
         assert_eq!(chat_client.decide(&req, &Abort::new()).unwrap_err(), NO_DECISION_MODEL);
         assert!(list_decision_models(&chat_env, &scratch.0, &[]).is_empty());
         chat_only.close();
+    }
+
+    #[test]
+    fn dedicated_decision_endpoint_runs_alongside_chat_server_and_refreshes_cache() {
+        let scratch = Scratch::new();
+        let chat_srv = Server::start(SocketAddr::from(([127, 0, 0, 1], 0)), |req, resp| match req.path.as_str() {
+            "/v1/models" => resp.json(
+                200,
+                &json!({
+                    "data": [{
+                        "id": "inkling-2-mini",
+                        "name": "Inkling 2 Mini",
+                        "architecture": { "output_modalities": ["text"] },
+                        "meta": { "n_ctx": 16384, "n_ctx_train": 262144 }
+                    }]
+                }),
+            ),
+            other => panic!("unexpected endpoint on chat server: {other}"),
+        })
+        .unwrap();
+        let decision_srv = Server::start(SocketAddr::from(([127, 0, 0, 1], 0)), |mut req, resp| {
+            assert_eq!(req.header("authorization"), Some("Bearer dec-secret"));
+            match req.path.as_str() {
+                "/v1/models" => resp.json(
+                    200,
+                    &json!({
+                        "data": [{
+                            "id": "qev-0.8b-Q8_0.gguf",
+                            "name": "qev-0.8b",
+                            "architecture": { "output_modalities": ["decisions"] },
+                            "meta": { "n_ctx": 8192, "n_ctx_train": 32768 }
+                        }]
+                    }),
+                ),
+                "/v1/systemone" => {
+                    let body: Value = serde_json::from_slice(&req.read_body(1 << 20).unwrap()).unwrap();
+                    assert_eq!(body["model"], "qev-0.8b-Q8_0.gguf");
+                    resp.json(
+                        200,
+                        &json!({
+                            "answers": {
+                                "keep": { "type": "noul", "noul": 0.92 },
+                                "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.92, "archive": 0.08 }, "confidence": 0.92 },
+                                "priority": { "type": "score", "score": 0.8, "confidence": 0.9 }
+                            },
+                            "usage": { "input_tokens": 120, "output_tokens": 0 }
+                        }),
+                    )
+                }
+                other => panic!("unexpected endpoint on decision server: {other}"),
+            }
+        })
+        .unwrap();
+
+        // Default targets probe port 9932 first, then shared port 9931; explicit LLAMA_BASE_URL stays isolated.
+        let defaults: Vec<String> = llama_decision_targets(&Env::new()).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(defaults, vec![DEFAULT_LLAMA_DECISION_BASE_URL, DEFAULT_LLAMA_BASE_URL]);
+        let base_only = Env::from([("LLAMA_BASE_URL".into(), format!("http://{}", chat_srv.address))]);
+        assert_eq!(llama_decision_targets(&base_only).len(), 1);
+
+        let env = Env::from([
+            ("LLAMA_BASE_URL".into(), format!("http://{}", chat_srv.address)),
+            ("LLAMA_DECISION_BASE_URL".into(), format!("http://{}", decision_srv.address)),
+            ("LLAMA_DECISION_API_KEY".into(), "dec-secret".into()),
+        ]);
+
+        // Chat discovery sees only Inkling 2 Mini with active slot context (16384, not 262144).
+        let chat_models = discover_llama_chat_models(&env);
+        assert_eq!(chat_models.len(), 1);
+        assert_eq!(chat_models[0].id, "inkling-2-mini");
+        assert_eq!(chat_models[0].context, Some(16384));
+
+        // Decision discovery sees only qev-0.8b on the dedicated decision server with slot context 8192.
+        let listed = list_decision_models(&env, &scratch.0, &[]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].model, "qev-0.8b-Q8_0.gguf");
+        assert_eq!(listed[0].context, Some(8192));
+
+        // Even when a stale empty probe was cached <5s ago, decide() probes live and refreshes deciding().
+        let client = DecisionClient::new(env, scratch.0.clone(), None);
+        *client.local_probe.lock().unwrap() = Some((Instant::now(), Vec::new()));
+        assert!(client.deciding().is_none());
+
+        let req = DecisionRequest {
+            items: vec![DecisionItem { state: json!({ "subject": "Flight check-in" }), images: Vec::new() }],
+            questions: sample_questions(),
+            batch: false,
+        };
+        let res = client.decide(&req, &Abort::new()).unwrap();
+        assert_eq!(res.model, "llama.cpp/qev-0.8b-Q8_0.gguf");
+        assert_eq!(res.usage.input, 120);
+        let refreshed = client.deciding().unwrap();
+        assert_eq!(refreshed.chosen, None);
+        assert_eq!(refreshed.name.as_deref(), Some("qev-0.8b"));
+        assert_eq!(refreshed.context, Some(8192));
+
+        chat_srv.close();
+        decision_srv.close();
     }
 
     #[test]

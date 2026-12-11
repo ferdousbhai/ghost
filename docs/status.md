@@ -7,11 +7,13 @@ nor a standalone coding CLI covers. Current direction (pivoted 2026-12-11):
 
 - **Core moat — pure-Rust decision engine & For you hub:** `decision_client.rs`
   runs directly in Rust over `libcurl` (zero `nodejs` / `npm` runtime
-  dependency), supporting native local `llama.cpp` decision models
-  (`/v1/systemone`) and direct Google `google/gemini-decision-1`
-  (`v1beta/decisions`) with no chat-model fallback, powering `ghost decide`,
-  `POST /api/decide`, and the **For you** bar badge + grouped card + 1-click
-  reversible actions + Undo ledger (`for_you.rs`, `sources_poll.rs`).
+  dependency), supporting native local `llama.cpp` ~1B decision models
+  (`/v1/systemone` with multimodal `images` support on `LLAMA_DECISION_BASE_URL`
+  / default port `9932` alongside chat `LLAMA_BASE_URL` / `9931`) and direct
+  Google `google/gemini-decision-1` (`v1beta/decisions`) with no chat-model
+  fallback, powering `ghost decide`, `POST /api/decide`, and the **For you**
+  bar badge + grouped card + 1-click reversible actions + Undo ledger
+  (`for_you.rs`, `sources_poll.rs`).
 - **Dual pure-Rust local agent + `agy` ACP overlay:** `ghost-bar`, `ghost say`,
   and `summonghost.com` run conversational turns either on a pure-Rust local
   five-tool agent (`local_turn.rs` + `omarchy_engine.rs` over `http::send`:
@@ -33,11 +35,11 @@ nor a standalone coding CLI covers. Current direction (pivoted 2026-12-11):
 - **Optional daily review:** `ghost-review.timer` remains opt-in (disabled by
   default), running a concise `agy`-backed review using `ghost for-you` and
   `ghost decide --batch`.
-- **Next milestone (local privacy layer):** replace cloud decision triage with a
-  100% local GGUF decision model (e.g. fine-tuned `Qwen3.5-0.8B` on CPU via
-  `llama-server`), and explore a small local privacy-shield model that
-  pseudonymizes sensitive personal names/facts before delegating complex tasks
-  to cloud agents and rehydrates real details on return.
+- **Next milestone (local 1B decision + shared Inkling 2 Mini chat):** evaluate
+  and fine-tune a public Apache 2.0 ~1B local decision GGUF (`labqoat/qev-0.8b`
+  on CPU via `llama-server` `/v1/systemone`, ~1 GiB RAM) alongside cloud
+  `google/gemini-decision-1`, and pair a shared local Inkling 2 Mini +
+  `ghost-agent` LoRA with the five-tool local agent.
 - **No release, and no publish of the page, without the owner's go.**
 
 What is built is in [`CONTRACTS.md`](../CONTRACTS.md); how it got there is in
@@ -57,10 +59,11 @@ Git history.
 
 - **Daily review (`ghost help review`, `ghost-review.timer`):** not yet run end
   to end on the new `agy` backend with `ghost for-you` + `ghost decide --batch`.
-- **Local `llama serve` GGUF decision model:** `decision_client.rs`'s
-  `/v1/systemone` path is verified on mock servers in Rust unit tests, not yet
-  benchmarked against a live local `llama-server` GGUF (`Julia-1`/`Kev`/fine-tuned
-  `Qwen3.5-0.8B`) on `alarm`.
+- **Local `llama serve` ~1B GGUF decision model:** `decision_client.rs`'s
+  `/v1/systemone` path (including multimodal `images` and dedicated port `9932`
+  discovery) is verified on mock servers in Rust unit tests, not yet
+  benchmarked against a live local `llama-server` ~1B GGUF (`qev-0.8b` /
+  fine-tuned `ghost-decision`) on `alarm`.
 - **Long-running `events` watchers & live `sources` pollers:** hot-reload and
   dedupe are verified in unit tests and short scratch canaries; multi-day
   stability under live `ghostd` still to be watched after cutover.

@@ -13,7 +13,7 @@ pub const MAX_DECIDE_ITEMS: usize = 200;
 pub const MAX_DECIDE_QUESTIONS: usize = 64;
 
 /// What a decision request fails with when neither a local nor a cloud decision model is available.
-pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: start a local llama.cpp server (`llama serve`) with a native decision model, or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1` (`ghost decide model list` shows them).";
+pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: start a local llama.cpp native decision server (port 9932/9931 or `LLAMA_DECISION_BASE_URL`), or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1` (`ghost decide model list` shows them).";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionItem {

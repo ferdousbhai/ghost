@@ -1014,18 +1014,24 @@ In order, decided anew for each request:
    leaves the machine when this cloud decision model is chosen; Ghost never
    falls back to cloud silently.
 2. **An explicit local `llama.cpp` native decision model (`"decisionModel": "llama.cpp/<model>"`)**:
-   pins a native decision model served by a local `llama.cpp` server/router
-   (`LLAMA_BASE_URL`, default `http://127.0.0.1:9931`, optional
-   `LLAMA_API_KEY`). Only models whose `/v1/models` metadata lists
-   `"decisions"` in `architecture.output_modalities` (or
-   `meta.output_modalities`, such as `Julia-1`, `Laya`, `Kev`, `OpenJev`)
-   qualify, answering over `/v1/systemone` (`typesafe-system-one`). Chat models
+   pins a native decision model served by a local `llama.cpp` server/router.
+   Ghost probes `LLAMA_DECISION_BASE_URL` (optional `LLAMA_DECISION_API_KEY`,
+   falling back to `LLAMA_API_KEY`) when set; otherwise `LLAMA_BASE_URL`
+   (`LLAMA_API_KEY`) when set; otherwise both `http://127.0.0.1:9932` (dedicated
+   local decision server, e.g. a 24/7 CPU ~1B GGUF like `qev-0.8b` or
+   `ghost-decision`) and `http://127.0.0.1:9931` (shared `llama serve` port),
+   so a local decision server runs alongside a GPU chat server without port
+   collisions. Only models whose `/v1/models` metadata lists `"decisions"` in
+   `architecture.output_modalities` (or `meta.output_modalities`) qualify,
+   answering over `/v1/systemone` (`typesafe-system-one`, including base64
+   `images` data URLs when the model has a multimodal projector). Chat models
    are never used as a decision fallback.
 3. **Automatic local (`"decisionModel"` absent or `"local"`)**: probes the
-   local `llama.cpp` router (600 ms timeout, 5 s cache) for a reachable native
-   decision model. With none reachable, `GET /api/ghost` reports
-   `decisionModel: false` and `POST /api/decide` returns
-   `409 no_decision_model`.
+   local `llama.cpp` decision endpoint(s) above (600 ms timeout, 5 s cache) for
+   a reachable native decision model and reports `chosen: null`. With none
+   reachable, `GET /api/ghost` reports `decisionModel: false` and
+   `POST /api/decide` returns `409 no_decision_model` (probing live so a newly
+   started local server is picked up immediately).
 
 Batch requests run up to four items concurrently against cloud decision models
 and sequentially against local `llama-server` instances so prompt caches stay
