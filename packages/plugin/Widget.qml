@@ -167,6 +167,7 @@ BarWidget {
       hoverPreview = false
       arrivedOpen = false
       forYouActionsOpen = false
+      forYouError = ""
     }
   }
   onHoverPreviewChanged: {
@@ -297,6 +298,7 @@ BarWidget {
   property bool forYouActionsOpen: false
   property int forYouMore: 0
   property bool forYouRefreshing: false
+  property string forYouError: ""
   function validForYouAction(name) {
     var clean = String(name || "").trim()
     return ["archive", "spam", "trash", "block"].indexOf(clean) !== -1 ? clean : ""
@@ -423,22 +425,60 @@ BarWidget {
   }
   Process {
     id: actingForYou
-    onExited: if (root.popupOpen) loadingForYou.running = true
+    property bool failed: false
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        actingForYou.lastErr = root.clipped(String(text).replace(/\s+/g, " ").trim(), 160)
+        if (actingForYou.failed && actingForYou.lastErr !== "") root.forYouError = actingForYou.lastErr
+      }
+    }
+    onExited: function(code) {
+      actingForYou.failed = code !== 0
+      if (code !== 0) {
+        root.forYouError = actingForYou.lastErr || ("Action failed (exit " + code + ")")
+      } else {
+        root.forYouError = ""
+      }
+      if (root.popupOpen) loadingForYou.running = true
+    }
   }
   function actForYou(id, action) {
     var cleanId = cleanForYouId(id)
     var cleanAction = validForYouAction(action)
     if (cleanId === "" || cleanAction === "" || actingForYou.running) return
+    forYouError = ""
+    actingForYou.failed = false
+    actingForYou.lastErr = ""
     actingForYou.command = ["ghost", "for-you", "act", "-q", "--", cleanId, cleanAction]
     actingForYou.running = true
   }
   Process {
     id: undoingForYou
-    onExited: if (root.popupOpen) loadingForYou.running = true
+    property bool failed: false
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        undoingForYou.lastErr = root.clipped(String(text).replace(/\s+/g, " ").trim(), 160)
+        if (undoingForYou.failed && undoingForYou.lastErr !== "") root.forYouError = undoingForYou.lastErr
+      }
+    }
+    onExited: function(code) {
+      undoingForYou.failed = code !== 0
+      if (code !== 0) {
+        root.forYouError = undoingForYou.lastErr || ("Undo failed (exit " + code + ")")
+      } else {
+        root.forYouError = ""
+      }
+      if (root.popupOpen) loadingForYou.running = true
+    }
   }
   function undoForYou(actionId) {
     var clean = cleanForYouId(actionId)
     if (clean === "" || undoingForYou.running) return
+    forYouError = ""
+    undoingForYou.failed = false
+    undoingForYou.lastErr = ""
     undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]
     undoingForYou.running = true
   }

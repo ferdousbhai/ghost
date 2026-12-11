@@ -474,6 +474,16 @@ Column {
         }
       }
     }
+    Plain {
+      visible: card.widget.forYouError !== ""
+      width: parent.width
+      leftPadding: Style.space(4)
+      text: card.widget.forYouError
+      color: Commons.Color.urgent
+      font.pixelSize: Style.font.caption
+      wrapMode: Text.WordWrap
+      maximumLineCount: 2
+    }
     Column {
       visible: card.widget.forYouItems.length > 0
       width: parent.width
