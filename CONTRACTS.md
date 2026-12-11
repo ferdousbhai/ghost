@@ -294,10 +294,10 @@ raw `<inbox>` hand-over with no error.
 ### The widget
 
 The ghost has one icon in Omarchy's bar (`packages/plugin`, id
-`ferdousbhai.ghost`) and a completion glow (`Glow.qml`). The icon breathes in
-`warning` while a turn runs, turns `urgent` when the ghost has a question or
-unread answer, and turns `accent` when curated [For you](#for-you) items wait
-(`forYou > 0`). Left-clicking the ghost summons `ghost-bar`. Hovering when
+`ferdousbhai.ghost`) and a completion glow (`Glow.qml`). Following `herdr`'s
+status convention, the icon breathes in `warning` while a turn runs and turns
+`urgent` whenever the ghost needs attention (an open question, an unread
+answer, or curated [For you](#for-you) items waiting with `forYou > 0`). Left-clicking the ghost summons `ghost-bar`. Hovering when
 curated items, an open question, or a pending update wait opens the **For you**
 hover popover (via `PopupCard`'s native hover mode, without stealing another
 open popout): full-width lined items backed by `ghost for-you --json` with
