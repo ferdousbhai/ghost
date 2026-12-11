@@ -212,6 +212,35 @@ hook's continuation are handed nothing, and an item answers no open question:
 the owner's own words still do. The page shows the entry folded; the bar,
 which shows what was said, does not show it.
 
+### For you
+
+When a [decision model](#decision-model) is available, Ghost curates a
+decision-filtered **For you** feed ([`for_you.rs`](packages/daemon/src/for_you.rs))
+across four lightweight sources without injecting raw bulk data into the LLM:
+
+- **Inbox items** waiting in [`inbox.rs`](packages/daemon/src/inbox.rs) (mail and messages);
+- **Reminders** (`- [ ]` tasks from `Reminders/*.md`, prioritising overdue and due soon);
+- **Recent notes** (at most 25 recently modified `Notes/*.md` titles and opening lines, never whole files);
+- **Sub-agents / workers** (running `ghost-job-*` units plus structured outcomes posted via `POST /api/for-you` or `ghost for-you add`).
+
+Each candidate is fingerprinted by content so the decision model scores each
+new or changed item once (cached in `for-you.json` inside the ghost home, mode
+`0600`), asking `keep` (`bool`), `action` (`handle` / `fyi` / `archive` /
+`spam` / `block`), and `priority` (`score`, 0–4) in one pass. Low-signal items
+are filtered out of the feed (counted as `filteredCount`, never deleted from
+their source apps or `ghost inbox`). Ambient scoring runs debounced when new
+inbox or posted worker items arrive and on demand (`POST /api/for-you/refresh`).
+Items dismissed with `POST /api/for-you/dismiss` (`ghost for-you dismiss <id>`)
+stay hidden until their content changes or they are restored (`undo: true`).
+
+At the start of an owner turn (never for follow-ups or stop-hook
+continuations), Ghost runs a bounded relevance pass (~3 s limit) against the
+owner's message over current candidates, handing the LLM a `<for-you>` block
+combining prompt-relevant items and urgent/actionable ambient items (with
+closing tags escaped as data, logged under `origin: "inbox"` so clients fold
+it cleanly). Without a decision model (or if the turn-time pass times out or
+fails), Ghost falls back to the raw `<inbox>` hand-over with no error.
+
 ### The widget
 
 The ghost has an icon in Omarchy's bar (`packages/plugin`, id
@@ -227,7 +256,8 @@ plus Sign out via `ghost model logout <provider>`, and `+ Add provider` from
 with strictly validated provider names so secrets stay out of QML and `ghostd`),
 and a Decision model selector (`Local`, reachable `llama.cpp` models and
 signed-in classifier providers from `ghost decide model list --json`, plus
-`+ Add provider`).
+`+ Add provider`), plus a collapsible **For you** section backed by
+`ghost for-you --json` (with dismiss via `ghost for-you dismiss`).
 The card shows no conversation text beyond an open question; text placed in the
 bar tooltip strips angle brackets so markup cannot be injected.
 
@@ -236,18 +266,18 @@ ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
 file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
-`{ at, model, decisionModel, running, doing, question, unread, inbox, workers, restartNeeded }`: `at` in seconds,
+`{ at, model, decisionModel, running, doing, question, unread, inbox, forYou, workers, restartNeeded }`: `at` in seconds,
 `model` and `decisionModel` as in `GET /api/ghost`, `doing` what a turn is on (the description of the command it
 runs, or `$` and its first line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
 so far, 200 characters at most, told about once a second; or a notice
 as it stands, `Loading the local model…` or `Retrying, 2 of 3: 529
 overloaded`), `question` as in `GET /api/conversation`, `inbox` how many things
-wait in the [inbox](#inbox), `workers` how many of the ghost's
+wait in the [inbox](#inbox), `forYou` how many curated items are in [For you](#for-you), `workers` how many of the ghost's
 [workers](#background-work-and-hooks) run (asked of systemd each half
 minute and as each turn ends), and `restartNeeded` as in `GET /api/status`
 (checked on each write). A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the
-`ghost` command line (`say`, `stop`, `model`, `decide`, and `status --json` for reach, asked
+`ghost` command line (`say`, `stop`, `model`, `decide`, `for-you`, and `status --json` for reach, asked
 only when the card opens), `omarchy-launch-floating-terminal-with-presentation`
 for provider sign-in, and `systemctl --user restart ghostd.service` for
 Restart, each word of the model's or a file's its own
@@ -566,6 +596,9 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `POST /api/decide` | `{ state, images?, questions, temperature? }` or `{ items, questions, temperature? }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/inbox` | What arrived and waits for the owner's next message ([Inbox](#inbox)): `{ watching, items, dropped }`. Read only. |
+| `GET\|POST /api/for-you` | GET returns the decision-filtered [For you](#for-you) feed (`{ items, filtered, filteredCount, model, updatedAt }`; `?refresh=1` forces rescoring). POST adds a structured sub-agent/worker or owner item (`{ title, source?, from?, snippet?, id?, kind? }` → `201 { item }`). |
+| `POST /api/for-you/refresh` | Force a fresh candidate scan and decision-model filter for [For you](#for-you) → `{ items, filtered, filteredCount, model, updatedAt }`. |
+| `POST /api/for-you/dismiss` | `{ id, undo? }` → dismisses an item from [For you](#for-you) until its content changes (or restores it when `undo: true`) → `{ ok, dismissed }`. |
 | `GET /api/events` | Conversation invalidation SSE, each event `{ type: "conversation-updated", updatedAt }`; a client that stops reading is dropped. Clients reconnect and refetch state to cover missed invalidations. |
 | `GET /api/conversation` | The conversation, `{ preview, updatedAt, messageCount, unread, running, question }`: `preview` and `updatedAt` are null until a message lands (an owner `!command` the transcript shows counts); `updatedAt` is the last owner or ghost entry; `unread` is true when that is later than the read mark; `running` marks a turn or `!command` in progress, whichever client started it, and a turn's start, each later pass, and its end announce on `/api/events`; `question` is the ghost's open question, or null. |
 | `PUT /api/conversation/read` | `{ readThrough? }` (a timestamp as the transcript gave it, `YYYY-MM-DDTHH:MM:SS[.fff]Z`, no later than now, else `400`; now when absent) → `{ ok, readAt }`: the read mark, which never moves back. `404` before there is a conversation. |
@@ -684,9 +717,10 @@ state goes through the daemon. `ghost use` changes no ghost: it writes where
 this machine's clients find one, in this machine's config
 ([A ghost on another machine](#a-ghost-on-another-machine)). Its command catalog is defined in
 [`cli/mod.rs`](packages/daemon/src/cli/mod.rs). `ghost model` says or
-chooses [what answers](#what-answers), and `ghost decide` says or chooses the
+chooses [what answers](#what-answers), `ghost decide` says or chooses the
 [decision model](#decision-model) (`ghost decide model ...`) or classifies one
-item or a batch against typed questions (`POST /api/decide`). What a ghost needs to drive
+item or a batch against typed questions (`POST /api/decide`), and `ghost for-you`
+views, refreshes, posts to, or dismisses items from [For you](#for-you). What a ghost needs to drive
 and verify itself is a named verb there (instructions, the conversation's say,
 show, stop, handoff and starting over, the inbox, hooks, and status, which also says what answers, where the
 notes are, and what the conversation is doing),

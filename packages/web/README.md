@@ -166,6 +166,9 @@ read marking runs.
 
 ## Not yet verified
 
+- The collapsible "For you" drawer (`/api/for-you`, Refresh, dismiss) and folded
+  `<for-you>` transcript items: written, checked by `check.sh`, and not yet
+  looked at in a live browser or published.
 - The composer saying "Message (cloud model)" for a machine whose ghost a
   cloud model answers (`model.where` in `GET /api/ghost`): written, and not
   yet looked at in a browser.

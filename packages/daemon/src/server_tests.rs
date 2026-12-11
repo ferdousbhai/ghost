@@ -489,6 +489,71 @@ fn decision_model_choice_and_decide_route_work_with_batch_usage_and_live_turns()
 }
 
 #[test]
+fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
+    let daemon = Daemon::answering(replies(&["Checked the ferry and worker."]));
+    let docs = daemon.root.join(".owner/Documents");
+    std::fs::create_dir_all(docs.join("Notes")).unwrap();
+    std::fs::create_dir_all(docs.join("Reminders")).unwrap();
+    std::fs::write(docs.join("Notes/Ferry.md"), "# Ferry\nLeaves at 09:10.\n").unwrap();
+    std::fs::write(docs.join("Reminders/Trips.md"), "- [ ] Confirm ferry tickets 📅 2026-12-12\n").unwrap();
+
+    // Turn on a decision model so ambient & turn-time filtering run.
+    assert_eq!(daemon.put("/api/ghost/decision-model", &json!({ "model": "google/gemini-decision-1" })).status, 200);
+
+    // Post a sub-agent/worker outcome into For you.
+    let posted = daemon.post(
+        "/api/for-you",
+        &json!({ "id": "worker:ci-fix", "source": "ci-fix", "title": "Branch fix/auth is green", "snippet": "397 tests passed" }),
+    );
+    assert_eq!(posted.status, 201);
+    assert_eq!(posted.json()["item"]["id"], "worker:ci-fix");
+
+    // Force a refresh and inspect GET /api/for-you.
+    let refreshed = daemon.post("/api/for-you/refresh", &json!({}));
+    assert_eq!(refreshed.status, 200);
+    let body = refreshed.json();
+    assert_eq!(body["filtered"], true);
+    let items = body["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["id"] == "worker:ci-fix"), "{body}");
+    assert!(items.iter().any(|i| i["kind"] == "note" && i["title"] == "Ferry"), "{body}");
+    assert!(items.iter().any(|i| i["kind"] == "reminder" && i["due"] == "2026-12-12"), "{body}");
+
+    // Dismissing hides the item until restored with undo.
+    let dismissed = daemon.post("/api/for-you/dismiss", &json!({ "id": "note:Ferry.md" }));
+    assert_eq!((dismissed.status, dismissed.json()["dismissed"].clone()), (200, json!(true)));
+    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+    let restored = daemon.post("/api/for-you/dismiss", &json!({ "id": "note:Ferry.md", "undo": true }));
+    assert_eq!((restored.status, restored.json()["dismissed"].clone()), (200, json!(false)));
+    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+
+    // Sending an owner turn injects the curated `<for-you>` block ahead of the prompt and logs it under role `inbox`.
+    let turn = daemon.post("/api/messages", &json!({ "prompt": "What is ready for the ferry trip?" }));
+    assert_eq!(turn.status, 200);
+    let calls = daemon.fake.calls();
+    assert!(
+        calls[0].prompt.contains("<for-you>")
+            && calls[0].prompt.contains("Branch fix/auth is green")
+            && calls[0].prompt.ends_with("What is ready for the ferry trip?"),
+        "{}",
+        calls[0].prompt
+    );
+    let transcript = daemon.get("/api/conversation/transcript").json();
+    let messages = transcript["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["role"], "inbox");
+    assert!(messages[0]["content"][0]["text"].as_str().unwrap().contains("<for-you>"));
+
+    // Dismissing a note hides it until its content changes, when it resurfaces automatically.
+    assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "note:Ferry.md" })).status, 200);
+    assert!(!daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+    std::fs::write(docs.join("Notes/Ferry.md"), "# Ferry\nMoved to 10:30 from south pier.\n").unwrap();
+    assert!(daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+
+    // Invalid payloads return 400.
+    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "   " })).status, 400);
+    assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "-bad" })).status, 400);
+}
+
+#[test]
 fn hooks_config_reads_and_replaces_the_whole_document_through_the_runner() {
     let daemon = Daemon::start();
     let path = daemon.hooks_path.to_string_lossy().into_owned();
@@ -1006,6 +1071,9 @@ const METHODS: [&str; 4] = ["GET", "POST", "PUT", "DELETE"];
 /// answers, and the methods it answers there.
 const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/inbox", &["GET"]),
+    ("/api/for-you", &["GET", "POST"]),
+    ("/api/for-you/refresh", &["POST"]),
+    ("/api/for-you/dismiss", &["POST"]),
     ("/api/remote/whoami", &["GET"]),
     ("/api/remote/machines", &["GET"]),
     ("/api/remote", &["GET"]),

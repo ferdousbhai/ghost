@@ -159,7 +159,7 @@ function lastWords(item) {
   if (!item) return "";
   if (item.kind === "owner") return "You: " + (item.text.split("\n")[0] || "Photo");
   if (item.kind === "hook") return item.text.split("\n")[0];
-  if (item.kind === "inbox") return "Arrived while you were away";
+  if (item.kind === "inbox") return item.text.includes("<for-you>") ? "For you" : "Arrived while you were away";
   const said = plainPreview(item.text);
   return (said || (item.error ? "Failed: " + item.error : worked(item.steps))).slice(0, 200);
 }
@@ -429,6 +429,9 @@ function openChat() {
   show("");
   clearTray();
   $("chat-tools").open = false;
+  $("for-you").hidden = true;
+  $("for-you").open = false;
+  $("for-you-list").replaceChildren();
   $("question").hidden = true;
   $("queue").hidden = true;
   drawTyping();
@@ -527,6 +530,64 @@ async function readConversation(signal) {
   }
   renderHome();
   drawMeta();
+  if (owner()) loadForYou(host, signal, false);
+}
+
+/** Curated For you drawer for the open machine; ignores 404 from older daemons. */
+async function loadForYou(host, signal, force) {
+  try {
+    const data = force
+      ? await api(host, "/for-you/refresh", { method: "POST", headers: { "content-type": "application/json" }, body: "{}", signal })
+      : await api(host, "/for-you", { signal });
+    if (route !== host) return;
+    renderForYou(host, data);
+  } catch {
+    if (route === host && !force) $("for-you").hidden = true;
+  }
+}
+
+function renderForYou(host, data) {
+  const box = $("for-you"), list = $("for-you-list"), title = $("for-you-title");
+  const items = Array.isArray(data?.items) ? data.items : [];
+  if (!owner() || !items.length) {
+    box.hidden = true;
+    list.replaceChildren();
+    return;
+  }
+  const filtered = Number(data?.filteredCount) || 0;
+  title.textContent = `For you · ${items.length}` + (filtered > 0 ? ` (${filtered} filtered)` : "");
+  list.replaceChildren(...items.slice(0, 12).map((item) => {
+    const row = el("div", "fy-item");
+    const body = el("button", "fy-body");
+    body.type = "button";
+    const head = el("div", "fy-head");
+    const badge = item.kind === "inbox" ? `${item.action} · ${item.source}` : `${item.kind} · ${item.source}`;
+    head.append(el("span", "tag", badge), el("span", "fy-title", item.title || ""));
+    body.append(head);
+    const meta = [item.from, item.due ? `due ${item.due}` : "", item.snippet].filter(Boolean).join(" — ");
+    if (meta) body.append(el("span", "fy-sub", meta));
+    body.onclick = () => {
+      if (!prompt.value.trim()) {
+        prompt.value = `Look into ${item.source}: ${item.title}`;
+        grow();
+      }
+      prompt.focus();
+    };
+    const dismiss = el("button", "fy-dismiss", "×");
+    dismiss.type = "button";
+    dismiss.setAttribute("aria-label", "Dismiss");
+    dismiss.onclick = () => {
+      row.remove();
+      api(host, "/for-you/dismiss", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: item.id }),
+      }).then(() => loadForYou(host, null, false), () => {});
+    };
+    row.append(body, dismiss);
+    return row;
+  }));
+  box.hidden = false;
 }
 
 /** Reads the page before the oldest message shown, and keeps the reader where they were. */
@@ -665,10 +726,19 @@ function fillGhost(node, item) {
   node.failed.textContent = item.error ? "Failed: " + item.error.slice(0, 600) : "";
 }
 
-/** What arrived while the owner was away, folded: other people's words, as the ghost was handed them. */
+/** What arrived while the owner was away, or curated For you context, folded as data. */
 function fillInbox(node, item) {
   const note = el("details", "work");
   const raw = item.text.split("\n").map((line) => line.trim()).filter(Boolean);
+  const fyStart = raw.indexOf("<for-you>"), fyEnd = raw.lastIndexOf("</for-you>");
+  if (fyStart >= 0 && fyEnd > fyStart) {
+    const body = raw.slice(fyStart + 1, fyEnd);
+    const more = body.at(-1)?.startsWith("and ") && body.at(-1)?.includes("filtered");
+    const count = more ? body.length - 1 : body.length;
+    note.append(el("summary", "", count === 1 ? "For you · 1 item" : `For you · ${count} items`), el("div", "thinking", body.join("\n")));
+    node.replaceChildren(note);
+    return;
+  }
   const start = raw.indexOf("<inbox>"), end = raw.lastIndexOf("</inbox>");
   const body = start >= 0 && end > start ? raw.slice(start + 1, end) : raw.filter((line) => !line.startsWith("These arrived"));
   const more = body.at(-1)?.startsWith("and ") && body.at(-1)?.includes("ghost inbox");
@@ -1112,6 +1182,11 @@ prompt.onkeydown = (event) => {
   }
 };
 $("composer").onsubmit = (event) => { event.preventDefault(); submit().catch(show); };
+$("for-you-refresh").onclick = (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  if (route && owner()) loadForYou(route, null, true);
+};
 $("camera").onclick = () => $("file").click();
 $("file").onchange = () => { for (const f of $("file").files) attach(f); $("file").value = ""; };
 

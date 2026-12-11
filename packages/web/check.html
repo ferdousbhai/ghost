@@ -135,6 +135,8 @@ try {
   same([items[3].text, worked(items[3].steps)], ["", "Asked you"], "working with no words after it");
   same([items[8].error, items[8].text], ["The model stopped.", ""], "a failed turn");
   same(items[5], { kind: "inbox", key: "e3i.inbox", text: "These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>" }, "what arrived while the owner was away");
+  const fy = thread([{ role: "inbox", entryId: "f1", content: [text("Curated.\n<for-you>\n[handle · mail] Dana: Lunch?\n</for-you>")] }]);
+  same(fy, [{ kind: "inbox", key: "f1.inbox", text: "Curated.\n<for-you>\n[handle · mail] Dana: Lunch?\n</for-you>" }], "curated For you context folds like inbox");
   equal(new Set(items.map((item) => item.key)).size, items.length, "bubble keys repeat");
 
   // An open question's answers are buttons: the last bubble says the question without them numbered under it.

@@ -7,6 +7,7 @@ mod args;
 mod commands;
 mod common;
 mod decide;
+mod for_you;
 mod hook_complete;
 mod output;
 mod say;
@@ -245,6 +246,16 @@ fn commands() -> Vec<Command> {
             none,
             none,
             commands::inbox_command,
+        ),
+        command(
+            "for-you",
+            "for-you [add <title>|dismiss <id>] [--refresh] [--undo] [--json] [-q]",
+            "Show, refresh, post to, or dismiss items in the decision-filtered For you feed.",
+            "ghost for-you --refresh",
+            (0, usize::MAX),
+            &["refresh", "undo"],
+            &["source", "from", "snippet", "kind", "id"],
+            for_you::for_you_command,
         ),
         command(
             "hooks",

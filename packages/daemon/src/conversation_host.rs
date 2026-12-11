@@ -105,6 +105,9 @@ struct State {
     doing: Option<String>,
     /// How many of the ghost's workers ran when systemd was last asked: at each half minute and as each turn ends.
     workers: usize,
+    /// Pending debounced ambient For you refresh triggered by arriving inbox/worker items.
+    for_you_dirty: bool,
+    for_you_refreshing: bool,
 }
 
 type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
@@ -149,6 +152,8 @@ struct Inner {
     watch: Mutex<Option<crate::changes::Watch>>,
     /// What arrived for the owner while they were away (`inbox.rs`); None, this ghost watches nothing.
     inbox: Mutex<Option<Arc<crate::inbox::Inbox>>>,
+    /// Decision-filtered For you feed (`for_you.rs`), kept in `for-you.json` inside the ghost home.
+    for_you: Arc<crate::for_you::ForYou>,
 }
 
 #[derive(Clone)]
@@ -266,6 +271,7 @@ fn valid_question(text: &str, options: &[QuestionOption]) -> Result<OwnerQuestio
 impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;
+        let for_you = Arc::new(crate::for_you::ForYou::open(crate::for_you::path(&options.ghost.dir)));
         Self {
             inner: Arc::new(Inner {
                 ghost: options.ghost,
@@ -285,6 +291,7 @@ impl ConversationHost {
                 wake: std::sync::Condvar::new(),
                 watch: Mutex::new(None),
                 inbox: Mutex::new(None),
+                for_you,
             }),
         }
     }
@@ -362,6 +369,101 @@ impl ConversationHost {
     /// Say how the ghost stands again: something arrived (`inbox.rs`).
     pub fn arrived(&self) {
         self.publish();
+        self.schedule_for_you_refresh();
+    }
+
+    fn documents_dir(&self) -> PathBuf {
+        crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home)
+    }
+
+    fn decide_internal(
+        &self,
+        request: &crate::decision::DecisionRequest,
+        abort: &Abort,
+    ) -> std::result::Result<crate::decision::DecisionResponse, String> {
+        self.decide(request, abort).map_err(|error| error.message)
+    }
+
+    /// Schedule one debounced background ambient For you refresh when a decision model is available.
+    fn schedule_for_you_refresh(&self) {
+        if self.deciding().is_none() {
+            return;
+        }
+        let mut state = self.inner.state.lock().unwrap();
+        if state.shutting_down {
+            return;
+        }
+        state.for_you_dirty = true;
+        if state.for_you_refreshing {
+            return;
+        }
+        state.for_you_refreshing = true;
+        drop(state);
+
+        let host = self.clone();
+        std::thread::spawn(move || {
+            let coalesce = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_millis(1200) };
+            loop {
+                std::thread::sleep(coalesce);
+                {
+                    let mut state = host.inner.state.lock().unwrap();
+                    if state.shutting_down {
+                        state.for_you_dirty = false;
+                        state.for_you_refreshing = false;
+                        return;
+                    }
+                    state.for_you_dirty = false;
+                }
+                let _ = host.refresh_for_you(&Abort::new());
+                host.announce();
+                let mut state = host.inner.state.lock().unwrap();
+                if !state.for_you_dirty || state.shutting_down {
+                    state.for_you_refreshing = false;
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Force a fresh For you candidate scan and decision-model pass.
+    pub fn refresh_for_you(&self, abort: &Abort) -> crate::for_you::Snapshot {
+        let documents = self.documents_dir();
+        let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
+        let workers = self.workers();
+        let has_decision = self.deciding().is_some();
+        let snapshot = self.inner.for_you.refresh(&documents, &inbox_items, &workers, has_decision, &|req, a| self.decide_internal(req, a), abort);
+        self.publish();
+        snapshot
+    }
+
+    /// Current For you snapshot; refreshes once on first read or when `force_refresh` is set.
+    pub fn for_you(&self, force_refresh: bool, abort: &Abort) -> crate::for_you::Snapshot {
+        let current = self.inner.for_you.snapshot();
+        if force_refresh || current.updated_at.is_none() { self.refresh_for_you(abort) } else { current }
+    }
+
+    /// Post a structured sub-agent, worker, or owner item into For you.
+    pub fn post_for_you(&self, item: crate::for_you::PostedItem) -> crate::for_you::PostedItem {
+        let saved = self.inner.for_you.post_item(item);
+        if self.deciding().is_some() {
+            self.schedule_for_you_refresh();
+        } else {
+            let _ = self.refresh_for_you(&Abort::new());
+        }
+        self.announce();
+        saved
+    }
+
+    /// Dismiss (or restore with `undo`) an item from For you.
+    pub fn dismiss_for_you(&self, id: &str, undo: bool) -> bool {
+        let changed = self.inner.for_you.dismiss(id, undo);
+        if undo {
+            let _ = self.refresh_for_you(&Abort::new());
+        } else {
+            self.publish();
+        }
+        self.announce();
+        changed
     }
 
     /// Whose ghost this is and where (`identity.rs`).
@@ -451,6 +553,7 @@ impl ConversationHost {
             "question": conversation["question"],
             "unread": conversation["unread"] == true,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
+            "forYou": self.inner.for_you.count(),
             "workers": workers,
             "restartNeeded": restart_needed,
         });
@@ -623,11 +726,30 @@ impl ConversationHost {
                 *turn_id = crate::random::uuid();
                 owner_prompt = text.clone();
             }
-            // With the owner's own message the ghost is handed what arrived while they were away, before their words.
-            if origin.is_none()
-                && let Some(arrived) = self.inbox().and_then(|inbox| inbox.hand_over())
-            {
-                self.append_entries(&[LogEntry::user(arrived, Some(Origin::Inbox))])?;
+            // With the owner's own message the ghost is handed curated For you context when a decision model is
+            // active (filtering inbox arrivals, due Reminders, recent Notes snippets, and workers against the prompt),
+            // falling back to raw `<inbox>` when no decision model is available or the filter fails.
+            if origin.is_none() {
+                let (taken_inbox, more_inbox) = self.inbox().map(|inbox| inbox.take_items()).unwrap_or_default();
+                let remaining_inbox = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
+                let curated = self.inner.for_you.select_for_turn(
+                    &text,
+                    &self.documents_dir(),
+                    &taken_inbox,
+                    &remaining_inbox,
+                    &self.workers(),
+                    self.deciding().is_some(),
+                    &|req, a| self.decide_internal(req, a),
+                    abort,
+                );
+                let arrived = match curated {
+                    Some(block) if !block.is_empty() => Some(block),
+                    Some(_) => None,
+                    None => crate::inbox::Inbox::format_handed(&taken_inbox, more_inbox),
+                };
+                if let Some(arrived) = arrived {
+                    self.append_entries(&[LogEntry::user(arrived, Some(Origin::Inbox))])?;
+                }
             }
             self.append_entries(&[LogEntry::user(text.clone(), origin)])?;
             // The owner's message answers what the ghost was waiting on.
@@ -952,6 +1074,7 @@ impl ConversationHost {
             answerer.choose_decision(named);
         }
         self.announce();
+        self.schedule_for_you_refresh();
     }
 
     /// Run a decision-model classification without taking conversation admission (so a running turn can call it).

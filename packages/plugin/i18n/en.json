@@ -14,6 +14,8 @@
   "model.unnamed": "A model",
   "doing.thinking": "Thinking",
   "card.workers": { "one": "%1 worker running: ghost status", "other": "%1 workers running: ghost status" },
+  "card.foryou": { "one": "%1 item for you", "other": "%1 items for you" },
+  "card.foryou.more": { "one": "and %1 more: ghost for-you", "other": "and %1 more: ghost for-you" },
   "card.waiting": { "one": "%1 new since you last asked", "other": "%1 new since you last asked" },
   "card.waiting.more": { "one": "and %1 more: ghost inbox", "other": "and %1 more: ghost inbox" },
   "card.away": "ghostd is not running: systemctl --user start ghostd",

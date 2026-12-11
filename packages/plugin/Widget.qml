@@ -34,7 +34,7 @@ BarWidget {
   readonly property int questionLength: 600
   readonly property int optionsShown: 8
 
-  // What ghostd last said: { at, inbox, model: false | { where, name },
+  // What ghostd last said: { at, inbox, forYou, model: false | { where, name },
   // decisionModel: false | { where, name, chosen },
   // running, doing, question: null | { text, options: [{ label,
   // description? }] }, unread, workers, restartNeeded }.
@@ -54,6 +54,8 @@ BarWidget {
   readonly property bool unread: fresh && said.unread === true
   // How many things arrived and wait for the owner's next message to the ghost.
   readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
+  // How many curated items are in For you (`ghost for-you`).
+  readonly property int forYouCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.forYou) || 0))) : 0
   // How many workers the ghost started run on in the background (`ghost status` lists them).
   readonly property int workers: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.workers) || 0))) : 0
   // The ghostd binary on disk is newer than the running daemon.
@@ -150,6 +152,7 @@ BarWidget {
       reaching.running = true
     } else if (!popupOpen) {
       arrivedOpen = false
+      forYouOpen = false
     }
   }
   function loadModels() {
@@ -270,6 +273,62 @@ BarWidget {
       }
     }
   }
+  // Curated For you items (`ghost for-you --json`), loaded on click and dismissible one by one.
+  property var forYouItems: []
+  property int forYouMore: 0
+  property bool forYouOpen: false
+  function toggleForYou() {
+    forYouOpen = !forYouOpen
+    if (forYouOpen) loadingForYou.running = true
+  }
+  onForYouCountChanged: {
+    if (forYouCount === 0) {
+      forYouOpen = false
+      forYouItems = []
+      forYouMore = 0
+    } else if (forYouOpen) {
+      loadingForYou.running = true
+    }
+  }
+  Process {
+    id: loadingForYou
+    command: ["ghost", "for-you", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var kept = [], all = 0
+        try {
+          var items = JSON.parse(String(text)).items
+          all = Array.isArray(items) ? items.length : 0
+          for (var i = 0; i < all && kept.length < 8; i++) {
+            var entry = items[i] && typeof items[i] === "object" ? items[i] : {}
+            var id = root.clipped(entry.id, 200)
+            if (id === "") continue
+            kept.push({
+              id: id,
+              kind: root.clipped(entry.kind, 24),
+              source: root.clipped(entry.source, 32),
+              action: root.clipped(entry.action, 24),
+              from: root.clipped(entry.from, 60),
+              title: root.clipped(entry.title, 160)
+            })
+          }
+        } catch (e) { kept = []; all = 0 }
+        root.forYouItems = kept
+        root.forYouMore = Math.max(0, all - kept.length)
+      }
+    }
+  }
+  Process {
+    id: dismissingForYou
+    onExited: if (root.forYouOpen) loadingForYou.running = true
+  }
+  function dismissForYou(id) {
+    var clean = String(id || "").trim()
+    if (clean.length === 0 || clean.length > 200 || clean[0] === "-" || /[\x00-\x1f\x7f]/.test(clean) || dismissingForYou.running) return
+    dismissingForYou.command = ["ghost", "for-you", "dismiss", "-q", "--", clean]
+    dismissingForYou.running = true
+  }
+
   // What arrived and waits, asked of ghostd (through `ghost inbox`) when the card's line of it is clicked, never
   // on a timer: who each is from and its first line, other people's words, eight of them at most.
   property var arrived: []

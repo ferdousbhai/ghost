@@ -15,6 +15,7 @@ pub mod daemon;
 mod decision;
 pub mod env;
 mod error;
+mod for_you;
 pub mod ghosts;
 mod help_guides;
 mod help_topics;

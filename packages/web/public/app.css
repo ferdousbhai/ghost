@@ -127,6 +127,21 @@ header h1 { margin: 0; flex: 1; font: 600 .95rem var(--mono); letter-spacing: .0
 .note:empty { display: none; }
 .tag { font-family: var(--mono); font-size: .65rem; color: var(--amber); border: 1px solid var(--amber-line); border-radius: .3rem; padding: 0 .3rem; flex: none; }
 
+/* Decision-filtered For you drawer at the top of a machine's chat. */
+.for-you { flex: none; background: var(--deep); border-bottom: 1px solid var(--line); }
+.for-you > summary { display: flex; align-items: center; gap: .6rem; padding: .45rem max(.9rem, env(safe-area-inset-right)) .45rem max(.9rem, env(safe-area-inset-left)); cursor: pointer; font-family: var(--mono); font-size: .78rem; color: var(--amber); list-style: none; max-width: 46rem; margin-inline: auto; }
+.for-you > summary::-webkit-details-marker { display: none; }
+.for-you-btn { margin-left: auto; font-family: var(--mono); font-size: .72rem; color: var(--dim); border: 1px solid var(--line); border-radius: .4rem; padding: .1rem .45rem; }
+.for-you-btn:hover { color: var(--strong); border-color: var(--amber-line); }
+#for-you-list { max-height: 36vh; overflow-y: auto; display: flex; flex-direction: column; gap: .4rem; padding: 0 max(.9rem, env(safe-area-inset-right)) .6rem max(.9rem, env(safe-area-inset-left)); max-width: 46rem; margin-inline: auto; }
+.fy-item { display: flex; align-items: flex-start; gap: .55rem; background: var(--surface); border: 1px solid var(--line); border-radius: .65rem; padding: .45rem .65rem; min-width: 0; }
+.fy-body { flex: 1; min-width: 0; text-align: left; display: flex; flex-direction: column; gap: .15rem; }
+.fy-head { display: flex; align-items: baseline; gap: .4rem; min-width: 0; }
+.fy-title { font-size: .88rem; font-weight: 600; color: var(--strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fy-sub { font-size: .8rem; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fy-dismiss { flex: none; color: var(--faint); font-size: 1rem; line-height: 1; padding: .15rem .3rem; border-radius: .3rem; }
+.fy-dismiss:hover { color: var(--strong); background: var(--deep); }
+
 /* The conversation: bubbles with the owner on the right and the ghost on the left, newest at the bottom. */
 main {
   flex: 1; overflow-y: auto; overscroll-behavior: contain; overflow-anchor: none;

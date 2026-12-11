@@ -285,6 +285,86 @@ Column {
     wrapMode: Text.WordWrap
   }
 
+  // Decision-filtered For you items: click to expand, and × to dismiss an item until it changes.
+  Column {
+    visible: card.widget.forYouCount > 0
+    width: parent.width
+    spacing: Style.space(4)
+
+    Rectangle {
+      width: parent.width
+      height: forYouLine.implicitHeight + Style.space(10)
+      radius: Style.cornerRadius
+      color: forYouMouse.containsMouse ? Style.hoverFill : "transparent"
+
+      Plain {
+        id: forYouLine
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.tn("card.foryou", card.widget.forYouCount).arg(card.widget.forYouCount)
+        font.bold: true
+        wrapMode: Text.WordWrap
+        maximumLineCount: 2
+      }
+      MouseArea {
+        id: forYouMouse
+        anchors.fill: parent
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: card.widget.toggleForYou()
+      }
+    }
+    Repeater {
+      model: card.widget.forYouOpen ? card.widget.forYouItems : []
+
+      delegate: Item {
+        id: fyRow
+        required property var modelData
+        width: card.width
+        height: Math.max(fyText.implicitHeight, fyClose.implicitHeight) + Style.space(4)
+
+        Plain {
+          id: fyText
+          anchors.left: parent.left
+          anchors.right: fyClose.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          text: (fyRow.modelData.kind === "inbox" ? fyRow.modelData.action + " · " : fyRow.modelData.kind + " · ")
+            + fyRow.modelData.source + " · "
+            + (fyRow.modelData.from !== "" ? fyRow.modelData.from + ": " : "")
+            + fyRow.modelData.title
+          font.pixelSize: Style.font.bodySmall
+          opacity: card.faint
+          wrapMode: Text.WordWrap
+          maximumLineCount: 2
+        }
+        Plain {
+          id: fyClose
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: "×"
+          opacity: fyCloseMouse.containsMouse ? 1 : card.faint
+          MouseArea {
+            id: fyCloseMouse
+            anchors.fill: parent
+            anchors.margins: -Style.space(4)
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: card.widget.dismissForYou(fyRow.modelData.id)
+          }
+        }
+      }
+    }
+    Plain {
+      visible: card.widget.forYouOpen && card.widget.forYouMore > 0
+      width: parent.width
+      text: card.words.tn("card.foryou.more", card.widget.forYouMore).arg(card.widget.forYouMore)
+      font.pixelSize: Style.font.bodySmall
+      opacity: card.faint
+    }
+  }
+
   // What arrived and waits: the ghost is handed it with your next message. A click on the line shows who each is
   // from and its first line, and another hides them.
   Column {

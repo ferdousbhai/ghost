@@ -491,7 +491,10 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "show", "new", "handoff", "inbox", "hooks", "instructions", "status", "use", "model", "decide", "help"]);
+    assert_eq!(
+        verbs,
+        ["say", "stop", "show", "new", "handoff", "inbox", "for-you", "hooks", "instructions", "status", "use", "model", "decide", "help"]
+    );
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -2004,4 +2007,64 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
     // Validation errors fail offline with exit 2.
     assert_eq!(daemon.run(&["decide", "--question", "Pick?", "--choice", "only=one"]).code, 2);
     assert_eq!(daemon.run(&["decide", "model", "bad"]).code, 2);
+}
+
+#[test]
+fn for_you_cli_lists_refreshes_posts_and_dismisses_items() {
+    let sample = json!({
+        "items": [
+            { "id": "worker:deploy", "kind": "worker", "source": "deploy", "title": "CI passed", "from": "", "snippet": "branch fix/auth", "due": null, "at": 1000, "scored": true, "action": "handle", "priority": 3.2, "keep": 0.94, "confidence": 0.9 },
+            { "id": "inbox:mail:1", "kind": "inbox", "source": "mail", "title": "Lunch?", "from": "Dana", "snippet": "", "due": null, "at": 2000, "scored": true, "action": "handle", "priority": 2.8, "keep": 0.88, "confidence": 0.85 }
+        ],
+        "filtered": true,
+        "filteredCount": 5,
+        "model": "google/gemini-decision-1",
+        "updatedAt": "2026-12-11T00:00:00Z"
+    });
+    let listed_body = sample.clone();
+    let refreshed_body = sample.clone();
+    let daemon = fake(move |request, responder| match request.line().as_str() {
+        "GET /api/for-you" => responder.json(200, &listed_body),
+        "POST /api/for-you/refresh" => responder.json(200, &refreshed_body),
+        "POST /api/for-you" => {
+            let body = request.body.as_ref().unwrap();
+            responder.json(201, &json!({ "item": { "id": "worker:deploy:abc", "title": body["title"] } }))
+        }
+        "POST /api/for-you/dismiss" => {
+            let undo = request.body.as_ref().and_then(|b| b["undo"].as_bool()).unwrap_or(false);
+            responder.json(200, &json!({ "ok": true, "dismissed": !undo, "changed": true }))
+        }
+        _ => unexpected(responder),
+    });
+
+    let listed = daemon.run(&["for-you"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    assert!(listed.stdout.contains("[worker · deploy] CI passed — branch fix/auth  (worker:deploy)"), "{}", listed.stdout);
+    assert!(listed.stdout.contains("[handle · mail] Dana: Lunch?  (inbox:mail:1)"), "{}", listed.stdout);
+    assert!(listed.stdout.contains("and 5 lower-priority items filtered"), "{}", listed.stdout);
+    let quiet = daemon.run(&["for-you", "-q"]);
+    assert!(!quiet.stdout.contains("filtered"), "{}", quiet.stdout);
+    assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["for-you", "--json"]).stdout).unwrap(), sample);
+
+    let refreshed = daemon.run(&["for-you", "--refresh", "--json"]);
+    assert_eq!(refreshed.code, 0);
+    assert_eq!(daemon.requests().last().map(|(l, _)| l.as_str()), Some("POST /api/for-you/refresh"));
+
+    let added = daemon.run(&["for-you", "add", "CI", "fixed", "--source", "deploy", "--snippet", "All green"]);
+    assert_eq!((added.code, added.stdout.as_str()), (0, "Added to For you (worker:deploy:abc).\n"), "{}", added.stderr);
+    assert_eq!(
+        daemon.requests().last(),
+        Some(&sent("POST /api/for-you", json!({ "title": "CI fixed", "source": "deploy", "snippet": "All green" })))
+    );
+    assert_eq!(daemon.run(&["for-you", "add", "Quiet", "-q"]).stdout, "");
+
+    let dismissed = daemon.run(&["for-you", "dismiss", "worker:deploy"]);
+    assert_eq!((dismissed.code, dismissed.stdout.as_str()), (0, "Dismissed worker:deploy.\n"));
+    let restored = daemon.run(&["for-you", "dismiss", "worker:deploy", "--undo"]);
+    assert_eq!((restored.code, restored.stdout.as_str()), (0, "Restored worker:deploy.\n"));
+
+    // Usage errors fail offline with exit 2.
+    assert_eq!(daemon.run(&["for-you", "add"]).code, 2);
+    assert_eq!(daemon.run(&["for-you", "dismiss"]).code, 2);
+    assert_eq!(daemon.run(&["for-you", "weird"]).code, 2);
 }

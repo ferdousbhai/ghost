@@ -243,18 +243,30 @@ impl Inbox {
         self.state.lock().unwrap().waiting.len()
     }
 
-    /// Hand a turn what waits: its text for the conversation, or None when nothing does. What is handed waits no
-    /// longer; past `MAX_HANDED` the rest stay for the next turn and are counted.
-    pub fn hand_over(&self) -> Option<String> {
+    /// Take up to `MAX_HANDED` waiting items for the next turn, returning `(taken, remaining_plus_dropped)`.
+    pub fn take_items(&self) -> (Vec<Item>, usize) {
         let mut state = self.state.lock().unwrap();
         if state.waiting.is_empty() {
-            return None;
+            return (Vec::new(), 0);
         }
         let take = state.waiting.len().min(MAX_HANDED);
         let handed: Vec<Item> = state.waiting.drain(..take).collect();
         let more = state.waiting.len() + std::mem::take(&mut state.dropped);
         self.save(&state);
-        Some(told(&handed, more))
+        (handed, more)
+    }
+
+    /// Format taken items as the raw `<inbox>` context block (used when no decision model filters them).
+    pub fn format_handed(items: &[Item], more: usize) -> Option<String> {
+        (!items.is_empty()).then(|| told(items, more))
+    }
+
+    /// Hand a turn what waits: its text for the conversation, or None when nothing does. What is handed waits no
+    /// longer; past `MAX_HANDED` the rest stay for the next turn and are counted.
+    #[cfg(test)]
+    pub fn hand_over(&self) -> Option<String> {
+        let (handed, more) = self.take_items();
+        Self::format_handed(&handed, more)
     }
 
     /// Where `source`'s watcher starts again: the newest time it has printed, in Unix milliseconds.

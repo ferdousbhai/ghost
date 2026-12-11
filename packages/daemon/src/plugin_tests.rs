@@ -79,6 +79,7 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]"#));
+    assert!(widget.contains(r#"dismissingForYou.command = ["ghost", "for-you", "dismiss", "-q", "--", clean]"#));
     assert!(widget.contains(r#"loggingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost", "model", "login", "--", clean]"#));
     assert!(widget.contains(r#"loggingOut.command = ["ghost", "model", "logout", "-q", "--", clean]"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider)"#));

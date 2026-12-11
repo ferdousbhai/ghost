@@ -118,6 +118,10 @@ enum Route {
     Messages,
     Events,
     Inbox,
+    ForYouGet,
+    ForYouPost,
+    ForYouRefresh,
+    ForYouDismiss,
     Conversation,
     ConversationDelete,
     PushPut,
@@ -183,6 +187,9 @@ routes! {
     ["api", "messages"] => { "POST" => Matched::Found(Route::Messages) },
     ["api", "events"] => { "GET" => Matched::Found(Route::Events) },
     ["api", "inbox"] => { "GET" => Matched::Found(Route::Inbox) },
+    ["api", "for-you"] => { "GET" => Matched::Found(Route::ForYouGet), "POST" => Matched::Found(Route::ForYouPost) },
+    ["api", "for-you", "refresh"] => { "POST" => Matched::Found(Route::ForYouRefresh) },
+    ["api", "for-you", "dismiss"] => { "POST" => Matched::Found(Route::ForYouDismiss) },
     ["api", "conversation"] => { "GET" => Matched::Found(Route::Conversation), "DELETE" => Matched::Found(Route::ConversationDelete) },
     ["api", "conversation", "read"] => { "PUT" => Matched::Found(Route::Read) },
     ["api", "conversation", "attachments"] => { "POST" => Matched::Found(Route::AttachmentSave) },
@@ -487,6 +494,51 @@ impl Shared {
                 ok(
                     json!({ "watching": options.host.inbox().is_some_and(|inbox| inbox.watching()), "items": waiting.iter().map(crate::inbox::Item::to_json).collect::<Vec<_>>(), "dropped": dropped }),
                 )
+            }
+            Route::ForYouGet => {
+                let refresh = matches!(context.request.query("refresh"), Some("1" | "true"));
+                let abort = caller_gone(responder);
+                ok(host.for_you(refresh, &abort).to_json())
+            }
+            Route::ForYouPost => {
+                let body = context.body()?;
+                let title = body
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 200)
+                    .ok_or_else(|| GhostError::invalid("\"title\" must be non-empty text (at most 200 characters)."))?
+                    .to_string();
+                let kind = match body.get("kind").and_then(Value::as_str) {
+                    None => "worker".to_string(),
+                    Some(k @ ("worker" | "inbox" | "reminder" | "note")) => k.to_string(),
+                    Some(_) => return Err(GhostError::invalid("\"kind\" must be \"worker\", \"inbox\", \"reminder\", or \"note\".")),
+                };
+                let source =
+                    body.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or(&kind).to_string();
+                let from = body.get("from").and_then(Value::as_str).map(|s| s.trim().chars().take(80).collect()).unwrap_or_default();
+                let snippet = body.get("snippet").and_then(Value::as_str).map(|s| s.trim().chars().take(200).collect()).unwrap_or_default();
+                let id = match body.get("id").and_then(Value::as_str) {
+                    Some(id) if crate::for_you::valid_id(id) => id.trim().to_string(),
+                    Some(_) => return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'.")),
+                    None => format!("{kind}:{source}:{}", &crate::random::uuid()[..8]),
+                };
+                let saved = host.post_for_you(crate::for_you::PostedItem { id, kind, source, title, from, snippet, at: crate::clock::now_ms() });
+                Ok(Reply::Json(201, json!({ "item": saved.to_json() })))
+            }
+            Route::ForYouRefresh => {
+                let abort = caller_gone(responder);
+                ok(host.refresh_for_you(&abort).to_json())
+            }
+            Route::ForYouDismiss => {
+                let body = context.body()?;
+                let id = string_field(&body, "id")?;
+                if !crate::for_you::valid_id(id) {
+                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
+                }
+                let undo = body.get("undo").and_then(Value::as_bool).unwrap_or(false);
+                let changed = host.dismiss_for_you(id.trim(), undo);
+                ok(json!({ "ok": true, "dismissed": !undo, "changed": changed }))
             }
             Route::Events => {
                 let shared = self.clone();
