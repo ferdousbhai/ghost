@@ -226,14 +226,17 @@ across five lightweight sources without injecting raw bulk data into the LLM:
 Each candidate is fingerprinted by content so the decision model scores each
 new or changed item once (cached in `for-you.json` inside the ghost home, mode
 `0600`), asking orthogonal questions in one pass: `keep` (`bool`), `action`
-(`handle` / `fyi` / `archive` / `junk`), `auto_clear` (`bool`: whether routine
+(`handle` / `fyi` / `dismiss` / `archive` / `junk`), `auto_clear` (`bool`: whether routine
 noise is clearly safe to archive automatically), `safety_risk` (`bool`: whether
-hiding or trashing could lose a human message, security code, bank/legal notice,
+archiving or trashing in its source app could lose a human message, security code, bank/legal notice,
 invoice, or travel confirmation), `block_sender` (`bool`), and `priority`
-(`score`, 0–4). Low-signal items are filtered out of the feed (counted as
-`filteredCount`, never deleted from their source apps or `ghost inbox` unless
-explicitly configured in `actions` and `auto`); items with high `safety_risk`
-stay visible, and repeated identical-series notifications within a source (such
+(`score`, 0–4). Low-signal items — including `dismiss` decisions such as
+group-chat banter, casual acknowledgments, and passive payment receipts or
+monthly statements — are filtered out of the feed (counted as `filteredCount`,
+never deleted from their source apps or `ghost inbox` unless explicitly
+configured in `actions` and `auto`); `safety_risk` blocks destructive auto
+actions without forcing low-`keep` items into For you, and repeated
+identical-series notifications within a source (such
 as multiple CI-run failures for the same workflow) as well as split email
 threads sharing the same normalized subject (`Re:`/`Fwd:` stripped) collapse
 onto the newest item. Kept items are ordered by a freshness-weighted gravity score combining

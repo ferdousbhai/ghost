@@ -204,7 +204,7 @@ pub struct Candidate {
     pub open: Option<OpenTarget>,
 }
 
-const CURRENT_SCORE_VERSION: u8 = 3;
+const CURRENT_SCORE_VERSION: u8 = 4;
 
 /// Cached ambient triage score for one candidate fingerprint.
 #[derive(Clone, Debug, PartialEq)]
@@ -260,9 +260,14 @@ impl CachedScore {
                 }
                 self.keep >= 0.40 || self.priority >= 2.0 || self.action == "handle"
             }
-            "note" => self.keep >= 0.65,
+            "note" => self.keep >= 0.65 && self.action != "dismiss",
             "worker" => self.keep >= 0.35 || self.priority >= 1.5 || self.action == "handle",
-            _ => self.keep >= 0.45 || self.priority >= 2.0 || self.action == "handle" || self.safety_risk >= 0.25,
+            _ => {
+                if matches!(self.action.as_str(), "dismiss" | "archive" | "spam" | "block") && self.keep < 0.55 {
+                    return false;
+                }
+                self.keep >= 0.45 || self.priority >= 2.0 || self.action == "handle"
+            }
         }
     }
 }
@@ -1087,17 +1092,18 @@ fn ambient_questions() -> Map<String, Value> {
             "type": "bool",
             "instructions": "Does this item deserve the owner's or Ghost's attention right now?",
             "criteria": {
-                "true": "Actionable right now: direct human message, finished sub-agent result, overdue or due-soon reminder (within 2 days of today), today's calendar event, or urgent active work",
-                "false": "Newsletter, receipt, promo, spam, automated CI/build/workflow run alert or bot notification (coding agents handle CI directly), idle chatter, reminder due more than 2 days after today, or background reference note"
+                "true": "Actionable right now for the owner: direct personal message or reply expected from the owner, security/2FA code, urgent financial/legal alert, finished sub-agent result, overdue or due-soon reminder (within 2 days of today), today's calendar event, or urgent active work",
+                "false": "Group-chat banter not directed at the owner, casual acknowledgments ('K', 'ok', 'thanks', 'haha'), routine monthly statements or payment/QR receipts, newsletters, promos, spam, automated CI/build/workflow run alerts or bot notifications (coding agents handle CI directly), reminders due more than 2 days after today, or background reference notes"
             }
         },
         "action": {
             "type": "choice",
             "instructions": "What disposition best fits this item?",
             "criteria": {
-                "handle": "Needs reply, review, decision, or action from a human",
-                "fyi": "Useful context to keep in view, no immediate action needed",
-                "archive": "Routine notice, automated CI/build/workflow alert, bot notification, receipt, or newsletter to archive",
+                "handle": "Needs a reply, review, decision, or action from the owner",
+                "fyi": "Important awareness the owner should see soon (today's event, security/2FA notice, urgent update), even without a reply",
+                "dismiss": "Leave safely in its app but hide from For you: group-chat chatter between other people, casual acknowledgments ('K', 'thanks'), routine payment/QR receipts or monthly statements",
+                "archive": "Routine automated noise safe to archive out of the inbox: CI/build/workflow alerts, bot notifications, newsletters, promos, or generic receipts",
                 "junk": "Unsolicited bulk marketing, spam, scam, or phishing"
             }
         },
@@ -1111,10 +1117,10 @@ fn ambient_questions() -> Map<String, Value> {
         },
         "safety_risk": {
             "type": "bool",
-            "instructions": "Could hiding, archiving, or trashing this lose a real human message, 2FA/security code, bank or legal notice, tax invoice, or travel confirmation?",
+            "instructions": "Could archiving or trashing this in its source app lose a real human message, 2FA/security code, bank or legal notice, tax invoice, or travel confirmation?",
             "criteria": {
-                "true": "Potentially important, security-sensitive, financial/legal, or personal human message",
-                "false": "Clearly routine automated noise, CI/build/workflow run alert, bot notification, promo, marketing, or low-stakes newsletter safe to clear"
+                "true": "Potentially important, security-sensitive, financial/legal, or personal human message that must not be auto-archived or deleted",
+                "false": "Clearly routine automated noise, CI/build/workflow run alert, bot notification, promo, marketing, or low-stakes newsletter safe to archive"
             }
         },
         "block_sender": {
@@ -2724,7 +2730,8 @@ mod tests {
                             "priority": { "type": "score", "score": 0.5, "confidence": 0.9 }
                         }})
                     } else if title.contains("verification") {
-                        // High archive confidence, but safety_risk=0.40 blocks auto-archive and keeps item visible!
+                        // High archive confidence, but safety_risk=0.40 blocks auto-archive in the mailbox,
+                        // while low keep + archive hides it from For you without mutating the source!
                         json!({ "ok": true, "answers": {
                             "keep": { "type": "bool", "probability": 0.30 },
                             "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.96 },
@@ -2750,16 +2757,18 @@ mod tests {
         let env = Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
         let docs = scratch.docs();
 
-        // 1) Shadow mode (`dryRun: true`): proposes archiving receipt without running command; keeps risky verification code visible.
+        // 1) Shadow mode (`dryRun: true`): proposes archiving receipt without running command;
+        // safety_risk=0.40 blocks auto-archive on s1 while low keep still keeps it out of For you.
         let dry_sources = make_sources(true);
         let dry_ctx =
             RefreshContext { documents: &docs, inbox_items: &[], sources: &dry_sources, env: &env, owner_home: &scratch.0, has_decision_model: true };
         let (snap_dry, err_dry) = store.refresh(&dry_ctx, &decider, &Abort::new());
         assert!(err_dry.is_none());
         assert!(!act_log_file.exists(), "dryRun must execute nothing");
-        assert!(snap_dry.items.iter().any(|i| i.id == "source:mail:s1"), "high safety_risk stays visible");
+        assert!(!snap_dry.items.iter().any(|i| i.id == "source:mail:s1"), "low keep archive stays hidden even with safety_risk");
         assert_eq!(snap_dry.recent_actions.len(), 1);
-        assert!(snap_dry.recent_actions[0].dry_run && snap_dry.recent_actions[0].action == "archive");
+        assert!(snap_dry.recent_actions[0].dry_run && snap_dry.recent_actions[0].item_id == "source:mail:r1");
+        assert!(snap_dry.recent_actions[0].action == "archive");
 
         // 2) Manual Apply promotes shadow entry, executes archive, and supports Undo + sender protection.
         let applied = store.act("source:mail:r1", "archive", &dry_sources, &env, &scratch.0, &Abort::new()).unwrap();
@@ -3369,5 +3378,88 @@ mod tests {
         assert_eq!(pruned_snap.recent_actions.len(), 1);
         assert_eq!(pruned_snap.recent_actions[0].id, "act-exec");
         assert!(!stale_store.state.lock().unwrap().acted_fingerprints.contains_key("fp-stale"));
+
+        // 4) `action: "dismiss"` auto-hides group-chat banter & passive bank statements from For you
+        // even with high `safety_risk`, without ever proposing or running destructive source actions.
+        let dismiss_scratch = Scratch::new();
+        let dismiss_store = ForYou::open(path(&dismiss_scratch.0));
+        dismiss_store.replace_source(
+            "gmail",
+            vec![Candidate {
+                id: "source:gmail:stmt1".into(),
+                kind: "source".into(),
+                source: "gmail".into(),
+                title: "Venn Monthly Account Statement".into(),
+                from: "info@venn.ca".into(),
+                from_address: Some("info@venn.ca".into()),
+                raw_id: Some("stmt1".into()),
+                snippet: String::new(),
+                due: None,
+                at: 5_000,
+                fingerprint: fnv1a_hex(&["stmt1"]),
+                open: None,
+            }],
+        );
+        let dismiss_inbox = vec![
+            tg_msg("800", 5_100, "Eric Y (Wonderfruit 24)", "Just chatting about tickets"),
+            wa_msg("m99", 5_200, "Are you free for dinner tonight?"),
+        ];
+        let dismiss_sources = BTreeMap::from([(
+            "gmail".to_string(),
+            SourceConfig {
+                command: vec!["true".into()],
+                every: Duration::from_secs(300),
+                on: Vec::new(),
+                app: None,
+                open_url: None,
+                actions: BTreeMap::from([("archive".to_string(), vec!["true".into(), "{id}".into()])]),
+                auto: BTreeMap::from([("archive".to_string(), 0.85)]),
+                dry_run: true,
+            },
+        )]);
+        let dismiss_decider = |req: &DecisionRequest, _: &Abort| -> Result<DecisionResponse, String> {
+            assert!(req.questions["action"]["criteria"].get("dismiss").is_some());
+            let results = req
+                .items
+                .iter()
+                .map(|item| {
+                    let title = item.state["title"].as_str().unwrap_or_default();
+                    if title.contains("dinner") {
+                        json!({ "ok": true, "answers": {
+                            "keep": { "type": "bool", "probability": 0.92 },
+                            "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.91 },
+                            "auto_clear": { "type": "bool", "probability": 0.01 },
+                            "safety_risk": { "type": "bool", "probability": 0.95 },
+                            "block_sender": { "type": "bool", "probability": 0.0 },
+                            "priority": { "type": "score", "score": 2.4, "confidence": 0.9 }
+                        }})
+                    } else {
+                        json!({ "ok": true, "answers": {
+                            "keep": { "type": "bool", "probability": 0.08 },
+                            "action": { "type": "choice", "choice": "dismiss", "probabilities": {}, "confidence": 0.93 },
+                            "auto_clear": { "type": "bool", "probability": 0.05 },
+                            "safety_risk": { "type": "bool", "probability": 0.88 },
+                            "block_sender": { "type": "bool", "probability": 0.0 },
+                            "priority": { "type": "score", "score": 0.6, "confidence": 0.9 }
+                        }})
+                    }
+                })
+                .collect();
+            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+        };
+        let dismiss_ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &dismiss_inbox,
+            sources: &dismiss_sources,
+            env: &env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+        let (dismiss_snap, dismiss_err) = dismiss_store.refresh(&dismiss_ctx, &dismiss_decider, &Abort::new());
+        assert!(dismiss_err.is_none());
+        assert_eq!(dismiss_snap.items.len(), 1);
+        assert_eq!(dismiss_snap.items[0].title, "Are you free for dinner tonight?");
+        assert_eq!(dismiss_snap.filtered_count, 2);
+        assert!(dismiss_snap.recent_actions.is_empty(), "`dismiss` must never trigger archive actions");
     }
 }
