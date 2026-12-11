@@ -2,6 +2,7 @@
 //! package boundary; each module says what it owns. What is public is what the
 //! two binaries, the bar and the tests beside this crate use.
 pub mod abort;
+mod agy_turn;
 mod attachments;
 mod changes;
 pub mod cli;
@@ -13,6 +14,7 @@ mod conversation_log;
 mod curl;
 pub mod daemon;
 mod decision;
+mod decision_client;
 pub mod env;
 mod error;
 mod for_you;
@@ -20,18 +22,15 @@ pub mod ghosts;
 mod help_guides;
 mod help_topics;
 mod home;
-mod hooks;
 pub mod http;
 mod identity;
 mod inbox;
 mod log;
 mod notes;
-mod omarchy_engine;
 mod persona;
 mod private_file;
 mod process;
 mod prompt_policy;
-mod provider_turn;
 mod push;
 pub mod random;
 mod remote;
@@ -44,7 +43,6 @@ mod text;
 pub mod token;
 mod trash;
 mod turn;
-mod workers;
 mod xdg;
 
 /// The release version, the one in this crate's manifest.

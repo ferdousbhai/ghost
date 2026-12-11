@@ -15,14 +15,13 @@ for name in ghostd ghost ghost-bar; do
   printf '#!/bin/sh\necho 0.3.0\n' > "$binaries/$name"
   chmod 755 "$binaries/$name"
 done
-printf 'export {};\n' > "$binaries/provider.mjs"
 stage() {
   HOME="$work/home" CARGO_HOME="$work/cargo" fakeroot bash "$source_root/packaging/release/install-payload.sh" \
     "$source_root" "$binaries" "$1" ghost
 }
 
 stage "$work/payload"
-[[ -x "$work/payload/usr/bin/ghost-bar" && -f "$work/payload/usr/lib/systemd/user/ghostd.service" && -f "$work/payload/usr/share/ghost/provider.mjs" ]]
+[[ -x "$work/payload/usr/bin/ghost-bar" && -f "$work/payload/usr/lib/systemd/user/ghostd.service" && ! -e "$work/payload/usr/share/ghost/provider.mjs" ]]
 # The daily review's units are shipped, and nothing in the package turns the timer on.
 [[ -f "$work/payload/usr/lib/systemd/user/ghost-review.service" && -f "$work/payload/usr/lib/systemd/user/ghost-review.timer" ]]
 if grep -rn 'ghost-review' "$source_root/packaging/omarchy/pkgbuilds/ghost/ghost.install" "$source_root/packaging/omarchy/bin/omarchy-install-ai-ghost" | grep -v disable; then

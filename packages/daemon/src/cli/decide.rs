@@ -1,7 +1,7 @@
 //! `ghost decide`: choose or inspect the decision model (`ghost decide model ...`),
 //! and classify one JSON item or a batch against typed `choice`, `bool`, and
 //! `score` questions (`POST /api/decide`, CONTRACTS.md "Decision model").
-use super::commands::{format_context, latest_versions, provider_for_owner};
+use super::commands::{format_context, latest_versions};
 use super::common::{read_argument_json, stdin_text};
 use super::output::{Rendered, table};
 use super::{CliError, Context, EXIT_SUCCESS};
@@ -24,7 +24,9 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
             format!("{shown} classifies decisions, a cloud model: data sent to `ghost decide` leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
-            format!("No decision model on {place}: start `llama serve`, set up a local model, or run `ghost decide model <provider>/<model>`.")
+            format!(
+                "No decision model on {place}: start `llama serve`, or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1`."
+            )
         }
         (_, name) => {
             let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("A decision model");
@@ -33,44 +35,11 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
     }
 }
 
-struct ListedClassifier {
-    provider: String,
-    model: String,
-    context: Option<u64>,
-    api: String,
-    local: bool,
-}
-
-fn provider_classifiers(ctx: &mut Context, search: &[String]) -> Result<Vec<ListedClassifier>, CliError> {
-    let ran = provider_for_owner(ctx, "classifiers", search)?
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
-    if !ran.status.success() {
-        return Err(CliError::failure(format!("Could not list decision models: {}", String::from_utf8_lossy(&ran.stderr).trim())));
-    }
-    let parsed: Value =
-        serde_json::from_slice(&ran.stdout).map_err(|error| CliError::failure(format!("Could not read decision model list: {error}")))?;
-    let items = parsed["models"].as_array().map(Vec::as_slice).unwrap_or_default();
-    Ok(items
-        .iter()
-        .filter_map(|item| {
-            let provider = item["provider"].as_str()?;
-            let model = item["model"].as_str()?;
-            crate::config::model_choice(&format!("{provider}/{model}"))?.as_ref()?;
-            Some(ListedClassifier {
-                provider: provider.to_string(),
-                model: model.to_string(),
-                context: item["context"].as_u64(),
-                api: item["api"].as_str().unwrap_or_default().to_string(),
-                local: item["local"].as_bool().unwrap_or(false),
-            })
-        })
-        .collect())
-}
-
 fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, CliError> {
-    let listed = provider_classifiers(ctx, search)?;
+    if let Some(machine) = ctx.client()?.machine() {
+        return Err(CliError::usage(format!("The decision models are on {machine}: run this there.")));
+    }
+    let listed = crate::decision_client::list_decision_models(ctx.runtime.env, ctx.runtime.home, search);
     let pairs: Vec<(String, String)> = listed.iter().map(|entry| (entry.provider.clone(), entry.model.clone())).collect();
     let models: Vec<Value> = listed
         .iter()
@@ -88,7 +57,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
     ctx.emit(&json!({ "models": models, "latest": latest }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No decision models found. Start `llama serve` for local models, or run `ghost model login` to sign in.\n".to_string(),
+                human: "No decision models found. Start `llama serve` for local models, or set `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for `google/gemini-decision-1`.\n".to_string(),
                 quiet: String::new(),
             };
         }
@@ -123,7 +92,7 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     let body = match chosen.as_deref() {
         None => json!({ "decisionModel": ctx.request("GET", "/api/ghost", None)?.get("decisionModel").cloned().unwrap_or(Value::Bool(false)) }),
         Some("local") => ctx.request("PUT", "/api/ghost/decision-model", Some(&json!({ "model": "local" })))?,
-        Some(said) if crate::config::model_choice(said).is_some_and(|named| named.is_some()) => {
+        Some(said) if crate::config::decision_model_choice(said).is_some_and(|named| named.is_some()) => {
             ctx.request("PUT", "/api/ghost/decision-model", Some(&json!({ "model": said })))?
         }
         Some(other) => {

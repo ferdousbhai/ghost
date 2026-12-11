@@ -3,7 +3,7 @@
 pkgname=ghost
 pkgver=@@VERSION@@
 pkgrel=1
-pkgdesc="Your own ghost, answered by a model on your machine"
+pkgdesc="Your own local Omarchy ghost: always-on For you triage and agy-backed assistant"
 # Native code, built per architecture.
 arch=('x86_64' 'aarch64')
 url="https://github.com/ferdousbhai/ghost"
@@ -14,15 +14,14 @@ depends=(
   'gtk4>=4.14'
   'gtk4-layer-shell'
   'jq'
-  'nodejs'
   'systemd'
 )
 makedepends=(
   'cargo'
   'desktop-file-utils'
-  'npm'
 )
 optdepends=(
+  'antigravity-cli: default agent backend for conversational turns (agy)'
   'chromium: optional signed-in browser automation with agent-browser'
   'tailscale: reaching the ghost from a phone or another computer, over Tailscale Serve'
 )
@@ -44,15 +43,13 @@ _cargo() {
 
 prepare() {
   cd -- "$srcdir/ghost-${pkgver}"
-  # Everything the build downloads, it downloads here, from the lockfiles.
+  # Everything the build downloads, it downloads here, from the lockfile.
   cargo fetch --locked
-  npm --prefix packages/provider ci --ignore-scripts --no-audit --no-fund
 }
 
 build() {
   cd -- "$srcdir/ghost-${pkgver}"
   _cargo build --frozen --release
-  bash packages/provider/build.sh
 }
 
 check() {

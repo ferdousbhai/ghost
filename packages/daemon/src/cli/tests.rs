@@ -3,14 +3,14 @@
 //! and points the CLI at it through the runtime's environment.
 use super::args::parse_args;
 use super::output::relative_time;
-use super::{CliRuntime, EXIT_CODES, Stdin, commands, ghost_cli, hook_complete_command};
+use super::{CliRuntime, EXIT_CODES, Stdin, commands, ghost_cli};
 use crate::abort::Abort;
 use crate::client::tests::refusing;
 use crate::env::Env;
 use crate::help_topics::{HELP_TOPICS, render_help_topic};
 use crate::http::{Request, Responder, Server};
 use serde_json::{Value, json};
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -178,21 +178,43 @@ fn write_token(path: &Path, letter: char) {
 // ── The conversation ────────────────────────────────────────────────────
 
 #[test]
-fn handoff_asks_for_one_and_says_when_it_is_written() {
-    // From a terminal no turn is running; the ghost runs it from inside its own.
-    for (state, sentence) in [("started", "Handing off.\n"), ("after_turn", "A handoff will be written when this turn ends.\n")] {
-        let daemon = fake(move |request, responder| match request.line().as_str() {
-            "POST /api/conversation/handoff" => responder.json(200, &json!({ "handoff": state })),
-            _ => unexpected(responder),
-        });
-        let said = daemon.run(&["handoff"]);
-        assert_eq!((said.code, said.stdout.as_str()), (0, sentence));
-        let quiet = daemon.run(&["handoff", "-q"]);
-        assert_eq!((quiet.code, quiet.stdout.as_str()), (0, ""));
-        assert_eq!(daemon.requests(), vec![sent("POST /api/conversation/handoff", json!({})); 2]);
-        // It takes no words and no options.
-        assert_eq!(daemon.run(&["handoff", "now"]).code, 2);
-    }
+fn ask_writes_structured_question_to_ghost_question_file() {
+    let dir = scratch();
+    let question_file = dir.join(".question-pending.json");
+    let env =
+        Env::from([("GHOST_QUESTION".to_string(), question_file.to_string_lossy().into_owned()), ("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+    let res = run_with(
+        &["ask", "Which pier?", "--preview", "Ferry departs at 09:00.", "--option", "North pier=Fast ferry", "--option", "South pier"],
+        &env,
+        &dir,
+        terminal(),
+    );
+    assert_eq!((res.code, res.stderr.as_str()), (0, ""));
+    assert!(res.stdout.contains("Question recorded."), "{}", res.stdout);
+    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&question_file).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        json!({
+            "text": "Which pier?",
+            "preview": "Ferry departs at 09:00.",
+            "options": [
+                { "label": "North pier", "description": "Fast ferry" },
+                { "label": "South pier" },
+            ]
+        })
+    );
+
+    // Without GHOST_QUESTION, fails with exit 2.
+    let outside = offline(&["ask", "Which?", "--option", "A"], &[]);
+    assert_eq!(outside.code, 2);
+    assert!(outside.stderr.contains("GHOST_QUESTION"), "{}", outside.stderr);
+
+    // Without --option, fails with exit 2.
+    let no_opts = run_with(&["ask", "Which?"], &env, &dir, terminal());
+    assert_eq!(no_opts.code, 2);
+    assert!(no_opts.stderr.contains("--option"), "{}", no_opts.stderr);
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -491,10 +513,7 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(
-        verbs,
-        ["say", "stop", "show", "new", "handoff", "inbox", "for-you", "hooks", "instructions", "status", "use", "model", "decide", "help"]
-    );
+    assert_eq!(verbs, ["say", "stop", "show", "new", "ask", "inbox", "for-you", "instructions", "status", "use", "model", "decide", "help"]);
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -504,12 +523,11 @@ fn prints_the_usage_screen_with_no_verb() {
 #[test]
 fn refuses_a_malformed_verb_before_asking_the_daemon_anything() {
     let daemon = fake(|_, responder| unexpected(responder));
-    let cases: [&[&str]; 12] = [
+    let cases: [&[&str]; 11] = [
         &["show", "--limit", "many"],
         &["show", "--offset=-1"],
         &["instructions", "edit"],
         &["instructions", "set"],
-        &["hooks", "show", "extra"],
         &["instructions", "show", "extra"],
         &["say", "hello", "-m", "world"],
         &["say", "--follow-up"],
@@ -525,7 +543,7 @@ fn refuses_a_malformed_verb_before_asking_the_daemon_anything() {
     assert!(daemon.seen().is_empty());
     assert_eq!(daemon.run(&["stop", "now"]).stderr, "ghost: Usage: ghost stop [--json] [-q]\n");
     assert_eq!(daemon.run(&["say"]).stderr, "ghost: Message text cannot be empty.\n");
-    assert_eq!(daemon.run(&["hooks", "edit"]).stderr, "ghost: ghost hooks does not know \"edit\"; use status, show, or set.\n");
+    assert_eq!(daemon.run(&["instructions", "edit"]).stderr, "ghost: ghost instructions takes `show` or `set <file>`\n");
     assert_eq!(daemon.run(&["show", "--limit", "many"]).stderr, "ghost: --limit must be a whole number.\n");
     assert!(daemon.seen().is_empty());
 }
@@ -554,8 +572,8 @@ fn refuses_a_missing_or_malformed_input_file_before_asking_the_daemon_anything()
     let missing = daemon.dir.join("missing.json").display().to_string();
     let malformed = daemon.dir.join("malformed.json").display().to_string();
     std::fs::write(&malformed, "{ not json").unwrap();
-    let hooks = daemon.run(&["hooks", "set", &malformed]);
-    assert_eq!((hooks.code, hooks.stderr), (2, format!("ghost: {malformed} is not valid JSON\n")));
+    let decide = daemon.run(&["decide", "--spec", &malformed]);
+    assert_eq!((decide.code, decide.stderr), (2, format!("ghost: {malformed} is not valid JSON\n")));
     let instructions = daemon.run(&["instructions", "set", &missing]);
     assert_eq!((instructions.code, instructions.stderr), (2, format!("ghost: Cannot read {missing}: No such file or directory (os error 2)\n")));
     assert!(daemon.seen().is_empty());
@@ -592,79 +610,6 @@ fn refuses_a_topic_or_a_verb_it_does_not_know() {
 
 fn answering(body: Value) -> Fake {
     fake(move |_, responder| responder.json(200, &body))
-}
-
-fn hooks_document() -> Value {
-    json!({ "hooks": {
-        "session_stop": [{ "hooks": [
-            { "type": "command", "command": "/bin/true", "name": "Review", "description": "Reviews the pass." },
-            { "type": "command", "command": "/bin/true" },
-        ] }],
-    } })
-}
-
-#[test]
-fn hooks_status_prints_each_hooks_event_name_and_description() {
-    let daemon = answering(json!({ "path": "/home/owner/.config/ghost/hooks.json", "document": hooks_document() }));
-    assert_eq!(
-        daemon.run(&["hooks"]).stdout,
-        "EVENT         NAME                       DESCRIPTION\n\
-         session_stop  Review                     Reviews the pass.\n\
-         session_stop  Session-stop command hook  Runs after the assistant pass and may continue it.\n"
-    );
-    assert_eq!(daemon.run(&["hooks", "status", "-q"]).stdout, "Review\nSession-stop command hook\n");
-    let shown = daemon.run(&["hooks", "show"]);
-    assert!(
-        shown.stdout.starts_with("{\n  \"path\": \"/home/owner/.config/ghost/hooks.json\",\n  \"document\": {\n    \"hooks\": {\n"),
-        "{}",
-        shown.stdout
-    );
-    assert_eq!(shown.stdout, daemon.run(&["hooks", "show", "-q"]).stdout);
-    assert_eq!(daemon.lines(), ["GET /api/hooks/config"; 4]);
-    assert_eq!(answering(json!({ "path": "/h.json", "document": {} })).run(&["hooks"]).stdout, "No hooks configured.\n");
-}
-
-#[test]
-fn hooks_refuses_a_document_ghostd_would_not_run() {
-    let refused = |document: Value| {
-        let result = answering(json!({ "path": "/h.json", "document": document })).run(&["hooks"]);
-        assert_eq!((result.code, result.stdout.as_str()), (1, ""));
-        result.stderr
-    };
-    assert_eq!(refused(json!([])), "ghost: /h.json must contain a JSON object.\n");
-    assert_eq!(refused(json!({ "path": "x", "hooks": {} })), "ghost: /h.json has no top-level \"path\"; send the document itself.\n");
-    assert_eq!(refused(json!({ "hooks": { "pre_tool": [] } })), "ghost: /h.json: unsupported hook event \"pre_tool\".\n");
-    assert_eq!(refused(json!({ "hooks": { "turn_end": [] } })), "ghost: /h.json: unsupported hook event \"turn_end\".\n");
-    assert_eq!(refused(json!({ "hooks": { "session_stop": {} } })), "ghost: /h.json: \"hooks.session_stop\" must be an array.\n");
-    assert_eq!(
-        refused(json!({ "hooks": { "session_stop": [{ "hooks": [{ "type": "command", "command": " " }] }] } })),
-        "ghost: /h.json: hooks.session_stop[0].hooks[0] must be a command hook with a non-empty NUL-free command.\n"
-    );
-    assert_eq!(
-        refused(json!({ "hooks": { "session_stop": [{ "hooks": [{ "type": "command", "command": "x", "timeout": 601 }] }] } })),
-        "ghost: /h.json: hooks.session_stop[0].hooks[0].timeout must be a number in (0, 600].\n"
-    );
-    assert_eq!(
-        refused(json!({ "hooks": { "session_stop": [{ "hooks": [{ "type": "command", "command": "x", "name": "" }] }] } })),
-        "ghost: /h.json: hooks.session_stop[0].hooks[0].name must be a non-empty string of at most 80 characters.\n"
-    );
-}
-
-#[test]
-fn hooks_set_acknowledges_in_words_json_keeps_the_api_body_and_q_prints_nothing() {
-    let document = json!({ "hooks": { "session_stop": [{ "hooks": [{ "type": "command", "command": "/bin/true" }, { "type": "command", "command": "/bin/false" }] }] } });
-    let config = json!({ "path": "/home/owner/.config/ghost/hooks.json", "document": document });
-    let daemon = answering(config.clone());
-    let file = daemon.dir.join("hooks.json").display().to_string();
-    std::fs::write(&file, document.to_string()).unwrap();
-    let set = daemon.run(&["hooks", "set", &file]);
-    assert_eq!((set.code, set.stdout.as_str()), (0, "Replaced /home/owner/.config/ghost/hooks.json (2 hooks).\n"));
-    assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["hooks", "set", &file, "--json"]).stdout).unwrap(), config);
-    let quiet = daemon.run(&["hooks", "set", &file, "-q"]);
-    assert_eq!((quiet.code, quiet.stdout.as_str()), (0, ""));
-    for request in daemon.seen() {
-        assert_eq!((request.line().as_str(), request.body), ("PUT /api/hooks/config", Some(document.clone())));
-    }
 }
 
 const SERVE_COMMAND: &str = "tailscale serve --bg --https=443 http://127.0.0.1:7717";
@@ -1015,7 +960,7 @@ fn prints_and_replaces_the_instructions_through_its_verb() {
     assert_eq!(daemon.run(&["instructions", "set", &file]).stdout, "Instructions replaced.\n");
     assert_eq!(daemon.run(&["instructions"]).stdout, "# Casper\n\nA quiet ghost.\n");
 
-    let refused = daemon.run(&["hooks"]);
+    let refused = daemon.run(&["inbox"]);
     assert_eq!((refused.code, refused.stderr.as_str()), (5, "ghost: Not found.\n"));
 }
 
@@ -1122,9 +1067,6 @@ fn a_ghost_on_another_machine_answers_every_verb_and_status_says_where_it_is() {
     assert_eq!((&json["daemon"], &json["machine"], json.get("tokenFile")), (&json!(address), &json!("127.0.0.1"), None));
 
     assert_eq!(there.run(&["new", "--yes"]).stdout, "Started over; the conversation so far is in Trash on 127.0.0.1.\n");
-    let file = there.dir.join("hooks.json").display().to_string();
-    std::fs::write(&file, "{}").unwrap();
-    assert_eq!(there.run(&["hooks", "set", &file]).stdout, "Replaced /home/owner/.config/ghost/hooks.json on 127.0.0.1 (0 hooks).\n");
     // A turn streams from there as from here.
     let said = there.run(&["say", "hello"]);
     assert_eq!((said.code, said.stdout.as_str(), said.stderr.as_str()), (0, "hello there\n", "$ pwd\nwhoami\n"));
@@ -1169,17 +1111,6 @@ fn a_ghost_on_another_machine_that_refuses_or_is_not_there_says_so_in_one_senten
     let lost = there.run_env(&["status"], &[("GHOST_AT", &gone)]);
     assert_eq!(lost.code, 3);
     assert!(lost.stderr.starts_with(&format!("ghost: cannot reach the ghost at {gone}: ")), "{}", lost.stderr);
-}
-
-// The daemon's own command asks the daemon it was run by, wherever the owner's ghost is.
-#[test]
-fn hook_complete_asks_this_machines_daemon_when_the_ghost_is_on_another() {
-    let mut daemon = answering(json!({ "text": "APPROVE" }));
-    write_token(&daemon.token_file(), 'a');
-    daemon.env.insert("GHOST_AT".into(), "nowhere.invalid".into());
-    let result = hook_complete(&daemon, &json!({ "prompt": "Review this." }).to_string());
-    assert_eq!((result.code, result.stdout.as_str()), (0, "{\"text\":\"APPROVE\"}\n"));
-    assert_eq!(daemon.lines(), ["POST /api/complete"]);
 }
 
 // ── ghost use ───────────────────────────────────────────────────────────
@@ -1275,275 +1206,99 @@ fn of_each_models_versions_only_the_latest_is_offered() {
     assert_eq!(commands::latest_versions(&two), two);
 }
 
-// Provider listing, sign-in, and sign-out run Ghost's bundled `@earendil-works/pi-ai` CLI (`provider.mjs`).
+// `ghost model list` queries `agy models` directly (and `ghost decide model list` runs in pure Rust).
 #[test]
-fn model_list_providers_login_and_logout_run_the_provider_bridge() {
-    use std::os::unix::fs::PermissionsExt;
+fn model_list_queries_agy_and_decide_list_runs_without_node() {
     let mut daemon = fake(|_, responder| responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })));
     let bin = daemon.dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let asked = daemon.dir.join("asked");
-    let fake_script = daemon.dir.join("provider.mjs");
-    std::fs::write(&fake_script, "// stand-in\n").unwrap();
-    let fake_node = format!(
-        "#!/bin/sh\nshift\nfor word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{}'\n\
-         if [ \"$1\" = list ]; then\n\
-           printf '{{\"models\":[{{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"context\":1000000}},{{\"provider\":\"openai\",\"model\":\"gpt-6\",\"context\":400000}}]}}\\n'\n\
-           exit 0\n\
-         fi\n\
-         if [ \"$1\" = providers ]; then\n\
-           printf '{{\"providers\":[{{\"provider\":\"anthropic\",\"signedIn\":true}},{{\"provider\":\"google\",\"signedIn\":false}},{{\"provider\":\"openai\",\"signedIn\":true}}]}}\\n'\n\
-           exit 0\n\
-         fi\n\
-         exit 0\n",
-        asked.display()
-    );
-    std::fs::write(bin.join("node"), fake_node).unwrap();
-    std::fs::set_permissions(bin.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_agy = bin.join("agy");
+    std::fs::write(
+        &fake_agy,
+        "#!/bin/sh\nif [ \"$1\" = models ]; then\n  printf 'gemini-4-neon-high\\tGemini 4 Neon (High)\\nclaude-opus-5-5-high\\tClaude Opus 5.5 (High)\\n'\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
     daemon.env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
-    daemon.env.insert("GHOST_PROVIDER".to_string(), fake_script.display().to_string());
-    let words = || std::fs::read_to_string(&asked).unwrap_or_default();
+    daemon.env.insert("GHOST_AGENT".to_string(), fake_agy.display().to_string());
 
-    let listed = daemon.run(&["model", "list", "opus"]);
+    let listed = daemon.run(&["model", "list"]);
     assert_eq!(
         (listed.code, listed.stdout.as_str()),
-        (0, "PROVIDER   MODEL            CONTEXT\nanthropic  claude-opus-5-5  1M\nopenai     gpt-6            400K\n"),
+        (0, "MODEL                 NAME\ngemini-4-neon-high    Gemini 4 Neon (High)\nclaude-opus-5-5-high  Claude Opus 5.5 (High)\n"),
         "{}",
         listed.stderr
     );
-    assert_eq!(daemon.run(&["model", "list", "-q"]).stdout, "anthropic/claude-opus-5-5\nopenai/gpt-6\n");
-    // For the desktop's widget: each line of it, by provider and model.
-    let json_listed = daemon.run(&["model", "list", "--json"]);
+    assert_eq!(daemon.run(&["model", "list", "opus", "-q"]).stdout, "claude-opus-5-5-high\n");
     assert_eq!(
-        serde_json::from_str::<Value>(&json_listed.stdout).unwrap(),
+        serde_json::from_str::<Value>(&daemon.run(&["model", "list", "--json"]).stdout).unwrap(),
         json!({
-            "models": [{ "provider": "anthropic", "model": "claude-opus-5-5" }, { "provider": "openai", "model": "gpt-6" }],
-            "latest": [{ "provider": "anthropic", "model": "claude-opus-5-5" }, { "provider": "openai", "model": "gpt-6" }],
+            "models": [
+                { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
+                { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)" },
+            ]
         })
     );
-    daemon.run(&["model", "list", "opus"]);
-    assert_eq!(words(), "list\nopus\n");
-    assert_eq!(daemon.run(&["model", "list"]).code, 0);
-    assert_eq!(words(), "list\n");
+    // Remote ghost refuses local `model list` cleanly.
+    let refused = daemon.run_env(&["model", "list"], &[("GHOST_AT", "alarm.tail.ts.net")]);
+    assert_eq!(refused.code, 2);
+    assert!(refused.stderr.contains("on alarm"), "{}", refused.stderr);
 
-    // A sign in is the owner's, at a terminal: the provider bridge is given the provider and any login flags.
-    let piped = daemon.run(&["model", "login", "anthropic"]);
-    assert_eq!(piped.code, 2);
-    assert!(piped.stderr.contains("at a terminal"), "{}", piped.stderr);
-    let signed = run_at_a_terminal(&daemon, &["model", "login", "anthropic"], "");
-    assert_eq!(signed.code, 0, "{}", signed.stderr);
-    assert_eq!(words(), "login\nanthropic\n");
-    let api_key = run_at_a_terminal(&daemon, &["model", "login", "anthropic", "--api-key"], "");
-    assert_eq!(api_key.code, 0, "{}", api_key.stderr);
-    assert_eq!(words(), "login\nanthropic\n--api-key\n");
-    let no_browser = run_at_a_terminal(&daemon, &["model", "login", "openai", "--no-browser"], "");
-    assert_eq!(no_browser.code, 0, "{}", no_browser.stderr);
-    assert_eq!(words(), "login\nopenai\n--no-browser\n");
-    let both = run_at_a_terminal(&daemon, &["model", "login", "--api-key", "google", "--no-browser"], "");
-    assert_eq!(both.code, 0, "{}", both.stderr);
-    assert_eq!(words(), "login\ngoogle\n--api-key\n--no-browser\n");
-    // Non-TTY `ghost model login` (even without a provider) requires a terminal.
-    let missing = daemon.run(&["model", "login"]);
-    assert_eq!(missing.code, 2);
-    assert!(missing.stderr.contains("at a terminal"), "{}", missing.stderr);
-    // At a terminal, Enter cancels guided login cleanly.
-    let cancelled = run_at_a_terminal(&daemon, &["model", "login"], "\n");
-    assert_eq!(cancelled.code, 0, "{}", cancelled.stderr);
-    assert!(
-        cancelled.stdout.contains("anthropic") && cancelled.stdout.contains("google") && cancelled.stdout.contains("signed in"),
-        "{}",
-        cancelled.stdout
-    );
-    // Login flags are rejected outside `ghost model login`.
-    for bad in [
-        &["model", "--api-key"][..],
-        &["model", "local", "--api-key"],
-        &["model", "list", "--no-browser"],
-        &["model", "providers", "--api-key"],
-        &["model", "logout", "anthropic", "--no-browser"],
-        &["status", "--api-key"],
-    ] {
-        assert_eq!(daemon.run(bad).code, 2, "{bad:?}");
-    }
-    // `ghost model providers`: valid providers with signed-in state.
-    let providers = daemon.run(&["model", "providers"]);
-    assert_eq!((providers.code, providers.stdout.as_str()), (0, "anthropic  signed in\ngoogle\nopenai     signed in\n"), "{}", providers.stderr);
-    assert_eq!(daemon.run(&["model", "providers", "-q"]).stdout, "anthropic\ngoogle\nopenai\n");
-    assert_eq!(
-        serde_json::from_str::<Value>(&daemon.run(&["model", "providers", "--json"]).stdout).unwrap(),
-        json!({ "providers": [
-            { "provider": "anthropic", "signedIn": true },
-            { "provider": "google", "signedIn": false },
-            { "provider": "openai", "signedIn": true },
-        ] })
-    );
-    assert_eq!(daemon.run(&["model", "providers", "extra"]).code, 2);
-    // `ghost model logout <provider>`: reverse state for login.
-    let out = daemon.run(&["model", "logout", "openai"]);
-    assert_eq!((out.code, out.stdout.as_str()), (0, "Signed out of openai.\n"), "{}", out.stderr);
-    assert_eq!(words(), "logout\nopenai\n");
-    assert_eq!(daemon.run(&["model", "logout", "openai", "-q"]).stdout, "");
-    assert_eq!(
-        serde_json::from_str::<Value>(&daemon.run(&["model", "logout", "openai", "--json"]).stdout).unwrap(),
-        json!({ "provider": "openai", "loggedOut": true })
-    );
-    let missing_out = daemon.run(&["model", "logout"]);
-    assert_eq!(missing_out.code, 2);
-    assert!(missing_out.stderr.contains("ghost model providers"), "{}", missing_out.stderr);
-    // Leading-dash or malformed provider names are rejected before spawning node.
-    let bad_login = run_at_a_terminal(&daemon, &["model", "login", "--", "-evil"], "");
-    assert_eq!(bad_login.code, 2);
-    assert!(bad_login.stderr.contains("Invalid provider name"), "{}", bad_login.stderr);
-    let bad_logout = daemon.run(&["model", "logout", "--", "-evil"]);
-    assert_eq!(bad_logout.code, 2);
-    assert!(bad_logout.stderr.contains("Invalid provider name"), "{}", bad_logout.stderr);
-    // None of the above asked the daemon anything.
-    assert!(daemon.requests().is_empty());
-    // Remote ghost refuses local provider commands cleanly.
-    for remote_args in [&["model", "providers"][..], &["model", "logout", "openai"], &["model", "list"]] {
-        let refused = daemon.run_env(remote_args, &[("GHOST_AT", "alarm.tail.ts.net")]);
-        assert_eq!(refused.code, 2, "{remote_args:?}");
-        assert!(refused.stderr.contains("on alarm"), "{}", refused.stderr);
-    }
-    // Without node there is nothing to run, and it is said how to get it.
+    // Pure-Rust `ghost decide model list` surfaces `google/gemini-decision-1` whenever `GEMINI_API_KEY` is set.
+    let dec = daemon.run_env(&["decide", "model", "list", "--json"], &[("GEMINI_API_KEY", "test-key"), ("GHOST_LLAMA_URL", "http://127.0.0.1:1")]);
+    assert_eq!(dec.code, 0, "{}", dec.stderr);
+    let dec_json: Value = serde_json::from_str(&dec.stdout).unwrap();
+    assert_eq!(dec_json["latest"], json!([{ "provider": "google", "model": "gemini-decision-1" }]));
+
+    // Without `agy` installed, `ghost model list` reports it clearly.
+    daemon.env.remove("GHOST_AGENT");
     daemon.env.insert("PATH".to_string(), "/nonexistent".to_string());
     let none = daemon.run(&["model", "list"]);
     assert_eq!(none.code, 1);
-    assert!(none.stderr.contains("node is not installed"), "{}", none.stderr);
+    assert!(none.stderr.contains("`agy` is not installed"), "{}", none.stderr);
 }
 
+// `ghost model`: what answers, in a sentence; choosing default or an `agy` model id.
 #[test]
-fn guided_model_login_picks_provider_method_and_switches_model() {
-    use std::os::unix::fs::PermissionsExt;
-    let mut daemon = fake(|request, responder| match request.line().as_str() {
-        "PUT /api/ghost/model" => {
-            let chosen = request.body.as_ref().and_then(|body| body["model"].as_str()).unwrap_or_default();
-            responder.json(200, &json!({ "model": { "where": "cloud", "name": chosen, "chosen": chosen } }))
-        }
-        _ => unexpected(responder),
-    });
-    let bin = daemon.dir.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    let logged = daemon.dir.join("logged");
-    let signed_google = daemon.dir.join("signed-google");
-    let fake_script = daemon.dir.join("provider.mjs");
-    std::fs::write(&fake_script, "// stand-in\n").unwrap();
-    let fake_node = format!(
-        "#!/bin/sh\nshift\n\
-         if [ \"$1\" = list ]; then\n\
-           if [ -f '{signed}' ]; then\n\
-             printf '{{\"models\":[{{\"provider\":\"anthropic\",\"model\":\"claude-opus-5-5\",\"context\":1000000}},{{\"provider\":\"google\",\"model\":\"gemini-4-neon\",\"context\":1000000}},{{\"provider\":\"google\",\"model\":\"gemini-4-neon-20260101\",\"context\":1000000}}]}}\\n'\n\
-           else\n\
-             printf '{{\"models\":[]}}\\n'\n\
-           fi\n\
-           exit 0\n\
-         fi\n\
-         if [ \"$1\" = providers ]; then\n\
-           printf '{{\"providers\":[{{\"provider\":\"anthropic\",\"signedIn\":false}},{{\"provider\":\"google\",\"signedIn\":false}}]}}\\n'\n\
-           exit 0\n\
-         fi\n\
-         if [ \"$1\" = login ]; then\n\
-           for word in \"$@\"; do printf '%s\\n' \"$word\"; done > '{logged}'\n\
-           [ \"$2\" = google ] && touch '{signed}'\n\
-           exit 0\n\
-         fi\n\
-         if [ \"$1\" = logout ]; then\n\
-           printf 'Unknown provider \"%s\".\\n' \"$2\" >&2\n\
-           exit 1\n\
-         fi\n\
-         exit 1\n",
-        signed = signed_google.display(),
-        logged = logged.display(),
-    );
-    std::fs::write(bin.join("node"), fake_node).unwrap();
-    std::fs::set_permissions(bin.join("node"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    daemon.env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
-    daemon.env.insert("GHOST_PROVIDER".to_string(), fake_script.display().to_string());
-
-    // Zero signed-in providers: `list --json` returns empty, `providers --json` lists both.
-    assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["model", "list", "--json"]).stdout).unwrap(), json!({ "models": [], "latest": [] }));
-    assert!(daemon.run(&["model", "list"]).stdout.contains("ghost model login"));
-    assert_eq!(
-        serde_json::from_str::<Value>(&daemon.run(&["model", "providers", "--json"]).stdout).unwrap(),
-        json!({ "providers": [
-            { "provider": "anthropic", "signedIn": false },
-            { "provider": "google", "signedIn": false },
-        ] })
-    );
-
-    // Guided login: pick provider #2 (google), method 2 (--api-key), then model #1 (gemini-4-neon).
-    let guided = run_at_a_terminal(&daemon, &["model", "login"], "2\n2\n1\n");
-    assert_eq!(guided.code, 0, "{}", guided.stderr);
-    assert_eq!(std::fs::read_to_string(&logged).unwrap(), "login\ngoogle\n--api-key\n");
-    assert_eq!(daemon.requests(), [sent("PUT /api/ghost/model", json!({ "model": "google/gemini-4-neon" }))]);
-    assert!(guided.stdout.contains("google/gemini-4-neon answers, a cloud model"), "{}", guided.stdout);
-
-    // Guided login with `--no-browser` skips the method prompt; Enter on model keeps current (no PUT).
-    let before = daemon.requests().len();
-    let keep = run_at_a_terminal(&daemon, &["model", "login", "--no-browser"], "anthropic\n\n");
-    assert_eq!(keep.code, 0, "{}", keep.stderr);
-    assert_eq!(std::fs::read_to_string(&logged).unwrap(), "login\nanthropic\n--no-browser\n");
-    assert_eq!(daemon.requests().len(), before);
-
-    // Invalid provider or method selection fails cleanly with exit 2.
-    assert_eq!(run_at_a_terminal(&daemon, &["model", "login"], "99\n").code, 2);
-    assert_eq!(run_at_a_terminal(&daemon, &["model", "login"], "google\n9\n").code, 2);
-    // Failed logout propagates stderr as exit 1.
-    let failed_logout = daemon.run(&["model", "logout", "nope"]);
-    assert_eq!(failed_logout.code, 1);
-    assert!(failed_logout.stderr.contains("Unknown provider \"nope\""), "{}", failed_logout.stderr);
-}
-
-// `ghost model`: what answers, in a sentence; choosing local or an explicit `<provider>/<model>` cloud model.
-#[test]
-fn model_says_what_answers_and_requires_explicit_cloud_model_name() {
-    let local = json!({ "where": "local", "name": "Inkling 2 Mini" });
-    let cloud = json!({ "where": "cloud", "name": "Claude Opus 5.5", "chosen": "anthropic/claude-opus-5-5" });
-    let (here, afar) = (local.clone(), cloud.clone());
+fn model_says_what_answers_and_switches_model_or_default() {
+    let default_model = json!({ "where": "cloud", "name": "agy", "chosen": null });
+    let pinned = json!({ "where": "cloud", "name": "Gemini 4 Neon (High)", "chosen": "gemini-4-neon-high" });
+    let (def, pin) = (default_model.clone(), pinned.clone());
     let daemon = fake(move |request, responder| match request.line().as_str() {
-        "GET /api/ghost" => responder.json(200, &json!({ "owner": "dous", "machine": "casper", "model": here })),
+        "GET /api/ghost" => responder.json(200, &json!({ "owner": "dous", "machine": "casper", "model": def })),
         "PUT /api/ghost/model" => {
-            let chosen = request.body.as_ref().is_some_and(|body| body["model"] != "local");
-            responder.json(200, &json!({ "model": if chosen { &afar } else { &here } }))
+            let chosen = request.body.as_ref().is_some_and(|body| body["model"] != "default");
+            responder.json(200, &json!({ "model": if chosen { &pin } else { &def } }))
         }
         _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })),
     });
     let said = daemon.run(&["model"]);
-    assert_eq!((said.code, said.stdout.as_str()), (0, "Inkling 2 Mini answers, on this machine.\n"));
-    assert_eq!(daemon.run(&["model", "-q"]).stdout, "local\n");
-    assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["model", "--json"]).stdout).unwrap(), json!({ "model": local }));
+    assert_eq!((said.code, said.stdout.as_str()), (0, "agy answers, a cloud model: every turn leaves this machine.\n"));
+    assert_eq!(daemon.run(&["model", "-q"]).stdout, "cloud\n");
+    assert_eq!(serde_json::from_str::<Value>(&daemon.run(&["model", "--json"]).stdout).unwrap(), json!({ "model": default_model }));
 
-    // A cloud model by its `<provider>/<model>` name: that name is what the daemon is told.
-    let named = daemon.run(&["model", "anthropic/claude-opus-5-5"]);
+    let named = daemon.run(&["model", "gemini-4-neon-high"]);
     assert_eq!(
         (named.code, named.stdout.as_str()),
-        (0, "Claude Opus 5.5 answers, a cloud model: every turn leaves this machine.\n"),
+        (0, "Gemini 4 Neon (High) answers, a cloud model: every turn leaves this machine.\n"),
         "{}",
         named.stderr
     );
-    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "anthropic/claude-opus-5-5" })))));
+    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "gemini-4-neon-high" })))));
     let asked_of = daemon.requests().len();
-    // Bare "cloud", a word that is no model's name, and a second word where none belongs ask nothing.
-    for wrong in [&["model", "cloud"][..], &["model", "opus"][..], &["model", "local", "extra"][..]] {
+    // Bare "cloud" and extra words outside `list` ask nothing.
+    for wrong in [&["model", "cloud"][..], &["model", "default", "extra"][..]] {
         let unknown = daemon.run(wrong);
         assert_eq!((unknown.code, unknown.stdout.as_str()), (2, ""), "{wrong:?}");
     }
-    assert!(daemon.run(&["model", "opus"]).stderr.contains("`ghost model list`"));
+    assert!(daemon.run(&["model", "cloud"]).stderr.contains("`ghost model list`"));
     assert_eq!(daemon.requests().len(), asked_of);
 
-    // Back to a model on the machine.
-    let back = daemon.run(&["model", "local"]);
-    assert_eq!((back.code, back.stdout.as_str()), (0, "Inkling 2 Mini answers, on this machine.\n"));
-    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "local" })))));
-    assert_eq!(daemon.run(&["model", "local", "-q"]).stdout, "");
-    let unknown = daemon.run(&["model", "fast"]);
-    assert_eq!(
-        (unknown.code, unknown.stderr.as_str()),
-        (
-            2,
-            "ghost: ghost model does not know \"fast\"; use local, a cloud model as `ghost model list` names it (<provider>/<model>), list, providers, login, or logout.\n"
-        )
-    );
+    // Back to agy's default model.
+    let back = daemon.run(&["model", "default"]);
+    assert_eq!((back.code, back.stdout.as_str()), (0, "agy answers, a cloud model: every turn leaves this machine.\n"));
+    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "default" })))));
+    assert_eq!(daemon.run(&["model", "default", "-q"]).stdout, "");
 }
 
 #[test]
@@ -1551,13 +1306,10 @@ fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
     let answers = commands::answers;
     assert_eq!(answers(&json!({ "where": "local", "name": "Inkling" }), Some("alarm")), "Inkling answers, on alarm.");
     assert_eq!(
-        answers(&json!({ "where": "cloud", "name": null, "chosen": "anthropic/claude-opus-5-5" }), Some("alarm")),
-        "anthropic/claude-opus-5-5 answers, a cloud model: every turn leaves alarm."
+        answers(&json!({ "where": "cloud", "name": null, "chosen": "gemini-4-neon-high" }), Some("alarm")),
+        "gemini-4-neon-high answers, a cloud model: every turn leaves alarm."
     );
-    assert_eq!(
-        answers(&json!(false), None),
-        "No model answers on this machine: run `omarchy models use best text`, or `ghost model <provider>/<model>`."
-    );
+    assert_eq!(answers(&json!(false), None), "No agent answers on this machine: install `agy`.");
 }
 
 // `ghost use <machine>`: a short name is looked up in Tailscale, the ghost there is asked, and only then is it saved;
@@ -1749,73 +1501,18 @@ fn use_says_when_no_ghost_answers_and_when_tailscale_cannot_be_asked() {
     assert_eq!(config_of(&there), None);
 }
 
-// ── ghostd hook-complete ────────────────────────────────────────────────
-
-fn hook_complete(daemon: &Fake, stdin: &str) -> Output {
-    run_unlocked(hook_complete_command, &[], &daemon.env, &daemon.dir, piped(stdin))
-}
-
 #[test]
-fn hook_complete_asks_its_own_daemon_and_prints_the_completion() {
-    let daemon = answering(json!({ "text": "APPROVE" }));
-    write_token(&daemon.token_file(), 'a');
-    let result = hook_complete(&daemon, &json!({ "ghost_home": "/g/casper", "prompt": "Review this." }).to_string());
-    assert_eq!((result.code, result.stdout.as_str(), result.stderr.as_str()), (0, "{\"text\":\"APPROVE\"}\n", ""));
-    let asked = daemon.seen().remove(0);
-    assert_eq!((asked.line().as_str(), asked.body), ("POST /api/complete", Some(json!({ "prompt": "Review this." }))));
-    assert_eq!(asked.authorization, Some(format!("Bearer {}", "a".repeat(64))));
-}
-
-// A control request gives up at its deadline; hook-complete has none of its
-// own, so the same slow answer reaches it and the hook's `timeout` bounds the call.
-#[test]
-fn a_control_request_times_out_and_hook_complete_sets_no_deadline_of_its_own() {
+fn a_control_request_times_out_at_its_deadline() {
     let control = Duration::from_millis(100);
     let daemon = fake(move |_, responder| {
         std::thread::sleep(control * 4);
-        responder.json(200, &json!({ "text": "APPROVE" }));
+        responder.json(200, &json!({ "stopped": true }));
     });
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let runtime =
         CliRuntime { env: &daemon.env, home: &daemon.dir, stdout: &mut stdout, stderr: &mut stderr, stdin: terminal(), stdout_is_tty: false };
     assert_eq!(super::run(&strings(&["stop"]), runtime, control), 3);
     assert_eq!(String::from_utf8(stderr).unwrap(), "ghost: cannot reach ghostd: the request timed out\n");
-    let result = hook_complete(&daemon, "{\"prompt\":\"Review this.\"}");
-    assert_eq!((result.code, result.stdout.as_str()), (0, "{\"text\":\"APPROVE\"}\n"), "{}", result.stderr);
-}
-
-#[test]
-fn hook_complete_fails_when_its_request_closes_or_the_daemon_refuses() {
-    let closing = fake(|_, responder| drop(responder));
-    let closed = hook_complete(&closing, "{\"prompt\":\"Review this.\"}");
-    assert_eq!((closed.code, closed.stdout.as_str()), (1, ""));
-    let refusing =
-        fake(|_, responder| responder.json(502, &json!({ "error": { "code": "completion_failed", "message": "The model gave no answer." } })));
-    let refused = hook_complete(&refusing, "{\"prompt\":\"Review this.\"}");
-    assert_eq!((refused.code, refused.stderr.as_str()), (1, "The model gave no answer.\n"));
-}
-
-#[test]
-fn hook_complete_rejects_bad_input_before_asking() {
-    let daemon = answering(json!({ "text": "APPROVE" }));
-    let empty = hook_complete(&daemon, "{\"prompt\":\"   \"}");
-    assert_eq!((empty.code, empty.stderr.as_str()), (1, "prompt must be a non-empty string.\n"));
-    let arguments = run_unlocked(hook_complete_command, &["--prompt", "x"], &daemon.env, &daemon.dir, piped("{}"));
-    assert_eq!((arguments.code, arguments.stderr.as_str()), (2, "hook-complete accepts JSON on stdin and no arguments.\n"));
-    let flood = Stdin { reader: Box::new(std::io::repeat(b' ').take(1024 * 1024 + 1)), is_tty: false };
-    assert_eq!(run_unlocked(hook_complete_command, &[], &daemon.env, &daemon.dir, flood).stderr, "stdin exceeds 1048576 bytes.\n");
-    assert!(daemon.seen().is_empty());
-}
-
-#[test]
-fn hook_complete_says_so_clearly_when_its_daemon_is_not_running() {
-    let (dir, nobody) = (scratch(), refusing());
-    let free = nobody.port;
-    let result = run_unlocked(hook_complete_command, &[], &scratch_env(&dir, free), &dir, piped("{\"prompt\":\"x\"}"));
-    std::fs::remove_dir_all(dir).unwrap();
-    assert_eq!(result.code, 1);
-    assert!(result.stderr.starts_with("cannot reach ghostd: "), "{}", result.stderr);
-    assert!(result.stderr.ends_with(&format!(" at http://127.0.0.1:{free}; is it running? (systemctl --user status ghostd)\n")), "{}", result.stderr);
 }
 
 #[test]
@@ -1860,22 +1557,6 @@ fn what_the_model_was_asked_is_one_line_with_the_cached_share_and_the_cost() {
 }
 
 #[test]
-fn each_worker_is_a_status_line_with_its_task_name_and_age() {
-    use super::commands::working;
-    let workers = json!([
-        { "name": "reply", "task": "Draft the reply to Imran", "since": 20_000 },
-        { "name": "tidy", "task": "tidy", "since": null },
-        { "name": "build", "task": "Build the page", "since": 20_000 - 3 * 3600 }
-    ]);
-    assert_eq!(
-        working(Some(&workers), 20_000 + 12 * 60, ""),
-        ["worker         Draft the reply to Imran (reply, 12 min)", "worker         tidy (tidy)", "worker         Build the page (build, 3 h)"]
-    );
-    assert_eq!(working(Some(&json!([])), 0, " (on beelink)"), ["workers        none (on beelink)"]);
-    assert_eq!(working(None, 0, ""), Vec::<String>::new());
-}
-
-#[test]
 fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
     let daemon = fake(|request, responder| match request.line().as_str() {
         "GET /api/ghost" => responder.json(
@@ -1883,11 +1564,10 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
             &json!({
                 "owner": "dous",
                 "machine": "casper",
-                "model": { "where": "cloud", "name": "Claude", "chosen": "anthropic/claude-sonnet-4-6" },
+                "model": { "where": "cloud", "name": "Gemini 4 Neon", "chosen": "gemini-4-neon-high" },
                 "decisionModel": { "where": "cloud", "name": "Gemini Decision 1", "chosen": "google/gemini-decision-1" },
                 "notes": { "path": "/notes" },
-                "usage": { "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 },
-                "workers": []
+                "usage": { "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 }
             }),
         ),
         "GET /api/remote" => responder.json(200, &json!({ "state": "off", "app": { "origin": "https://summonghost.com", "url": null } })),

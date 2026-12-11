@@ -32,8 +32,8 @@ const ASK: &str = "Chat with your ghost";
 const ANSWER: &str = "Type something";
 /// What a machine with no model of its own is told: while its owner's other machines are asked for a ghost, over
 /// the ones found, and, with none, what is missing and how to get one.
-const NO_MODEL: &str = "No model on this machine";
-const HOW: &str = "Set a model up here (`ghost help products`), or turn Tailscale Serve on where your ghost is (`ghost status` there says how).";
+const NO_MODEL: &str = "No agent on this machine";
+const HOW: &str = "Install `agy` here, or turn Tailscale Serve on where your ghost is (`ghost status` there says how).";
 
 /// The one line over what the tailnet came to: the ghosts to choose from, or why there is none.
 fn offering(found: &Result<Vec<Ghost>, Tailnet>) -> String {
@@ -283,8 +283,6 @@ pub struct Bar {
     away: Cell<bool>,
     /// The exchange on screen ended in a failure.
     failed: Cell<bool>,
-    /// How many workers the ghost started run in the background, as `GET /api/ghost` last said.
-    workers: Cell<usize>,
     /// The daemon's executable on disk is newer than the running daemon, as `GET /api/status` last said.
     restart_needed: Cell<bool>,
     /// What the answer on screen is, as Markdown: what Ctrl+Shift+C copies.
@@ -293,11 +291,6 @@ pub struct Bar {
 
 /// How long a capsule that says the ghost stopped stays on the screen.
 const DONE_FOR: Duration = Duration::from_secs(4);
-
-/// How a turn ended, and the workers it leaves running in the background: "Stopped · 2 running".
-fn with_workers(words: String, workers: usize) -> String {
-    if workers == 0 { words } else { format!("{words} · {workers} running") }
-}
 
 /// Lead the prompt's small print with "Restart needed" while the daemon on disk is newer than what runs.
 fn with_restart(hints: String, restart_needed: bool) -> String {
@@ -560,7 +553,6 @@ impl Bar {
             doing,
             away: Cell::new(false),
             failed: Cell::new(false),
-            workers: Cell::new(0),
             restart_needed: Cell::new(false),
             copyable: RefCell::new(String::new()),
         });
@@ -870,7 +862,6 @@ impl Bar {
         } else {
             "Stopped".to_string()
         };
-        let words = if working { words } else { with_workers(words, self.workers.get()) };
         self.doing.set_text(&words);
         omui::set_class(&self.capsule_ghost, "working", working);
         omui::set_class(&self.capsule_ghost, "asking", !working);
@@ -1146,7 +1137,6 @@ impl Bar {
         }
         *self.machine.borrow_mut() = settled.machine.clone();
         let model = model_named(&settled.ghost);
-        self.workers.set(settled.ghost["workers"].as_array().map_or(0, Vec::len));
         self.restart_needed.set(settled.status["restartNeeded"] == true);
         self.model.set_text(&model);
         let transcript = match settled.transcript {
@@ -1557,14 +1547,14 @@ mod tests {
     #[test]
     fn a_machine_with_no_model_is_told_which_ghosts_it_can_use_or_what_is_missing() {
         let alarm = Ghost { machine: "alarm".into(), address: GhostAddress::parse("alarm.tailnet.ts.net"), in_use: false };
-        assert_eq!(offering(&Ok(vec![alarm])), "No model on this machine. Use the ghost on:");
+        assert_eq!(offering(&Ok(vec![alarm])), "No agent on this machine. Use the ghost on:");
         assert_eq!(
             offering(&Ok(Vec::new())),
-            "No model on this machine, and no ghost found on your tailnet. Set a model up here (`ghost help products`), or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
+            "No agent on this machine, and no ghost found on your tailnet. Install `agy` here, or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
         );
         assert_eq!(
             offering(&Err(Tailnet::Missing)),
-            "No model on this machine, and Tailscale is not installed here, so no ghost on another can be looked for. Set a model up here (`ghost help products`), or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
+            "No agent on this machine, and Tailscale is not installed here, so no ghost on another can be looked for. Install `agy` here, or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
         );
     }
 

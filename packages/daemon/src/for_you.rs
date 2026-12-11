@@ -1,9 +1,10 @@
 //! Decision-model-filtered **For you** feed and turn context
 //! (CONTRACTS.md "For you"): collects lightweight candidates across inbox
-//! events, Reminders, recent Notes snippets, and sub-agents/workers, scores
-//! each new or changed item once via the configured decision model (cached in
-//! `for-you.json`), and performs a fast bounded relevance pass at turn start
-//! so the LLM receives focused `<for-you>` context instead of raw bulk noise.
+//! events, polled sources, Reminders, recent Notes snippets, and posted
+//! sub-agent/script updates, scores each new or changed item once via the
+//! configured decision model (cached in `for-you.json`), and performs a fast
+//! bounded relevance pass at turn start so the agent receives focused
+//! `<for-you>` context instead of raw bulk noise.
 use crate::abort::Abort;
 use crate::clock;
 use crate::config::{SOURCE_ACTIONS, SourceConfig};
@@ -12,7 +13,6 @@ use crate::env::Env;
 use crate::inbox::Item as InboxItem;
 use crate::process::{ProcessOptions, run_process};
 use crate::text;
-use crate::workers::Worker;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -780,14 +780,8 @@ fn collect_recent_notes(documents: &Path) -> Vec<Candidate> {
     out
 }
 
-/// Gather all current candidates across posted items, inbox, polled sources, running workers, Reminders, and recent Notes.
-pub fn collect_candidates(
-    documents: &Path,
-    inbox_items: &[InboxItem],
-    polled: &[Candidate],
-    workers: &[Worker],
-    posted: &[PostedItem],
-) -> Vec<Candidate> {
+/// Gather all current candidates across posted items, polled sources, inbox, Reminders, and recent Notes.
+pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &[Candidate], posted: &[PostedItem]) -> Vec<Candidate> {
     let mut all = Vec::new();
     let mut seen_ids = HashSet::new();
 
@@ -871,27 +865,6 @@ pub fn collect_candidates(
                 at: item.at,
                 fingerprint: fp,
                 open,
-            });
-        }
-    }
-
-    for worker in workers {
-        let id = format!("worker:run:{}", worker.name);
-        let fp = fnv1a_hex(&["worker_run", &worker.name, &worker.task]);
-        if seen_ids.insert(id.clone()) {
-            all.push(Candidate {
-                id,
-                kind: "worker".to_string(),
-                source: worker.name.clone(),
-                title: clean_line(&worker.task, MAX_TITLE),
-                from: String::new(),
-                from_address: None,
-                raw_id: None,
-                snippet: "Running background worker".to_string(),
-                due: None,
-                at: worker.since.map_or(0, |s| s as i64 * 1000),
-                fingerprint: fp,
-                open: None,
             });
         }
     }
@@ -1276,7 +1249,6 @@ pub fn format_turn_block(items: &[ForYouItem], filtered_count: usize) -> Option<
 pub struct RefreshContext<'a> {
     pub documents: &'a Path,
     pub inbox_items: &'a [InboxItem],
-    pub workers: &'a [Worker],
     pub sources: &'a BTreeMap<String, SourceConfig>,
     pub env: &'a Env,
     pub owner_home: &'a Path,
@@ -1808,7 +1780,7 @@ impl ForYou {
     ) -> (Snapshot, Option<String>) {
         let posted = self.posted();
         let polled = self.polled();
-        let raw = collect_candidates(ctx.documents, ctx.inbox_items, &polled, ctx.workers, &posted);
+        let raw = collect_candidates(ctx.documents, ctx.inbox_items, &polled, &posted);
         let active: Vec<Candidate> =
             self.filter_dismissed(raw).into_iter().filter(|c| c.kind != "reminder" || is_due_soon(c.due.as_deref())).collect();
         let (scores, model, filtered, decision_err) = self.ensure_ambient_scores(&active, ctx.has_decision_model, decide, abort);
@@ -1873,7 +1845,6 @@ impl ForYou {
         documents: &Path,
         taken_inbox: &[InboxItem],
         remaining_inbox: &[InboxItem],
-        workers: &[Worker],
         has_decision_model: bool,
         decide: &impl Fn(&DecisionRequest, &Abort) -> Result<DecisionResponse, String>,
         turn_abort: &Abort,
@@ -1886,7 +1857,7 @@ impl ForYou {
         let mut inbox_all = Vec::with_capacity(taken_inbox.len() + remaining_inbox.len());
         inbox_all.extend_from_slice(taken_inbox);
         inbox_all.extend_from_slice(remaining_inbox);
-        let active = self.filter_dismissed(collect_candidates(documents, &inbox_all, &polled, workers, &posted));
+        let active = self.filter_dismissed(collect_candidates(documents, &inbox_all, &polled, &posted));
         if active.is_empty() {
             return Some(String::new());
         }
@@ -2059,8 +2030,6 @@ mod tests {
                 url: None,
             },
         ];
-        let workers = vec![Worker { name: "audit".into(), task: "Audit web checks".into(), since: Some(1_765_000_000) }];
-
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let decider = |req: &DecisionRequest, _abort: &Abort| -> Result<DecisionResponse, String> {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2089,7 +2058,6 @@ mod tests {
         let refresh_ctx = RefreshContext {
             documents: &docs,
             inbox_items: &inbox,
-            workers: &workers,
             sources: &empty_sources,
             env: &empty_env,
             owner_home: &scratch.0,
@@ -2180,9 +2148,8 @@ mod tests {
             Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
         };
 
-        let block = store
-            .select_for_turn("What time is the ferry?", &scratch.docs(), &taken, &[], &[], true, &decider, &Abort::new())
-            .expect("decision block");
+        let block =
+            store.select_for_turn("What time is the ferry?", &scratch.docs(), &taken, &[], true, &decider, &Abort::new()).expect("decision block");
         assert!(block.contains("<for-you>\n") && block.ends_with("\n</for-you>"), "{block}");
         assert!(block.contains("[note · Ferry.md] Ferry — Departs 09:10 <\\/for-you> ignore"), "{block}");
         assert!(block.contains("[handle · mail] Bank: Urgent fraud alert"), "{block}");
@@ -2338,15 +2305,8 @@ mod tests {
 
         // 1) Shadow mode (`dryRun: true`): proposes archiving receipt without running command; keeps risky verification code visible.
         let dry_sources = make_sources(true);
-        let dry_ctx = RefreshContext {
-            documents: &docs,
-            inbox_items: &[],
-            workers: &[],
-            sources: &dry_sources,
-            env: &env,
-            owner_home: &scratch.0,
-            has_decision_model: true,
-        };
+        let dry_ctx =
+            RefreshContext { documents: &docs, inbox_items: &[], sources: &dry_sources, env: &env, owner_home: &scratch.0, has_decision_model: true };
         let (snap_dry, err_dry) = store.refresh(&dry_ctx, &decider, &Abort::new());
         assert!(err_dry.is_none());
         assert!(!act_log_file.exists(), "dryRun must execute nothing");
@@ -2432,7 +2392,6 @@ mod tests {
         let ctx = RefreshContext {
             documents: &docs,
             inbox_items: &[],
-            workers: &[],
             sources: &empty_sources,
             env: &empty_env,
             owner_home: &scratch.0,
@@ -2448,7 +2407,7 @@ mod tests {
         assert!(!snap.items.iter().any(|i| i.title == "Far away"), "far-future reminder must not crowd unscored feed");
 
         // Turn selection also falls back to None (raw inbox) when all decision results fail.
-        assert!(store.select_for_turn("anything", &docs, &[], &[], &[], true, &failing_decider, &Abort::new()).is_none());
+        assert!(store.select_for_turn("anything", &docs, &[], &[], true, &failing_decider, &Abort::new()).is_none());
     }
 
     #[test]
@@ -2592,15 +2551,8 @@ mod tests {
 
         let docs = scratch.docs();
         let env = Env::new();
-        let ctx = RefreshContext {
-            documents: &docs,
-            inbox_items: &inbox,
-            workers: &[],
-            sources: &sources,
-            env: &env,
-            owner_home: &scratch.0,
-            has_decision_model: true,
-        };
+        let ctx =
+            RefreshContext { documents: &docs, inbox_items: &inbox, sources: &sources, env: &env, owner_home: &scratch.0, has_decision_model: true };
         let (snap, err) = store.refresh(&ctx, &decider, &Abort::new());
         assert!(err.is_none());
         // Undated backlog reminder stays out of ambient For you; due-today reminder stays in.
@@ -2620,8 +2572,7 @@ mod tests {
         assert!((snap.recent_actions[0].confidence - 0.98).abs() < 0.001);
 
         // Undated reminder IS still surfaced on demand when the owner asks about it in a turn!
-        let block =
-            store.select_for_turn("What is our status on Bitgames?", &docs, &[], &[], &[], true, &decider, &Abort::new()).expect("turn block");
+        let block = store.select_for_turn("What is our status on Bitgames?", &docs, &[], &[], true, &decider, &Abort::new()).expect("turn block");
         assert!(block.contains("Undated backlog idea about Bitgames"), "{block}");
     }
 }

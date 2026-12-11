@@ -255,12 +255,10 @@ pub fn remote_machine(env: &Env, home: &Path) -> Option<String> {
 }
 
 /// Whether this machine has nothing of its own to ask: no address of another's
-/// ghost is set, no model is set up with Omarchy's engine,
-/// and no cloud model is chosen, so nothing here could answer a turn, whether or not its daemon runs. False while the config cannot be
-/// read, which is its own error.
+/// ghost is set and no `agy` agent is installed, so nothing here could answer
+/// a turn. False while the config cannot be read, which is its own error.
 pub fn wanting(env: &Env, home: &Path) -> bool {
-    load_config(&Overrides::default(), env, home).is_ok_and(|config| config.ghost.is_none() && config.cloud_model.is_none())
-        && crate::omarchy_engine::Engine::new(home, env.clone()).model().is_none()
+    load_config(&Overrides::default(), env, home).is_ok_and(|config| config.ghost.is_none()) && crate::agy_turn::find_agent(env).is_none()
 }
 
 /// The ghosts on the owner's other machines, which the bar offers a machine

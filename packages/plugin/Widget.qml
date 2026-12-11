@@ -8,8 +8,9 @@
 // A click on the ghost summons the bar's prompt (ghost-bar). Clicking the
 // For you badge or right-clicking drops a card (Card.qml): what answers,
 // what it is doing with Stop, its question with the answers to pick from,
-// the grouped For you hub (open, tick reminders, Ask Ghost, dismiss),
-// choosing or adding a model/provider, and whether a phone can reach it.
+// the grouped For you hub (open, tick reminders, 1-click actions, Ask Ghost,
+// dismiss, Undo ledger), choosing an agy model or decision model, and whether
+// a phone can reach it.
 // It shows no word of the conversation but an open question.
 import QtQuick
 import Quickshell
@@ -36,10 +37,10 @@ BarWidget {
   readonly property int questionLength: 600
   readonly property int optionsShown: 8
 
-  // What ghostd last said: { at, inbox, forYou, model: false | { where, name },
+  // What ghostd last said: { at, inbox, forYou, model: false | { where, name, chosen },
   // decisionModel: false | { where, name, chosen },
   // running, doing, question: null | { text, options: [{ label,
-  // description? }] }, unread, workers, restartNeeded }.
+  // description? }] }, unread, restartNeeded }.
   property var said: ({})
   property bool fresh: false
 
@@ -58,8 +59,6 @@ BarWidget {
   readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
   // How many curated items are in For you (`ghost for-you`).
   readonly property int forYouCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.forYou) || 0))) : 0
-  // How many workers the ghost started run on in the background (`ghost status` lists them).
-  readonly property int workers: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.workers) || 0))) : 0
   // The ghostd binary on disk is newer than the running daemon.
   readonly property bool restartNeeded: fresh && said.restartNeeded === true
   readonly property var question: fresh && said.question && typeof said.question === "object" ? said.question : null
@@ -126,8 +125,6 @@ BarWidget {
   readonly property string standing: strings.t("state." + state_)
   // The name of what answers, as ghostd knows it; "" where it has none.
   readonly property string answering: fresh && said.model && typeof said.model === "object" ? clipped(said.model.name, nameLength) : ""
-  readonly property string modelWhere: fresh && said.model && typeof said.model === "object" ? clipped(said.model.where, 16) : ""
-  readonly property bool isLocal: modelWhere === "local"
   readonly property string decisionAnswering: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.name, nameLength) : ""
   readonly property string decisionWhere: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.where, 16) : ""
   readonly property bool decisionIsLocal: decisionWhere === "local"
@@ -165,34 +162,11 @@ BarWidget {
     if (fresh) listingDecisions.running = true
   }
 
-  // The models the owner can choose from, asked through `ghost model list` when the card opens: those of
-  // signed-in providers, each `{ provider, model }`. A name is
-  // letters, digits and a few signs, or it is not kept: it becomes an argument of `ghost model`.
+  // The `agy` models the owner can choose from, asked through `ghost model list --json` when the model picker opens:
+  // each `{ id, name }`. A model id is validated strictly before it can become an argument to `ghost model`.
   property var models: []
-  // The cloud model the owner named, as `<provider>/<model>`; "" when a local model answers.
+  // The pinned `agy` model id; "" when using `agy`'s default model.
   readonly property string chosen: fresh && said.model && typeof said.model === "object" ? clipped(said.model.chosen, 200) : ""
-  // Signed-in providers in order, and the one whose models the card shows.
-  readonly property var providers: {
-    var seen = []
-    for (var i = 0; i < models.length; i++) if (seen.indexOf(models[i].provider) === -1) seen.push(models[i].provider)
-    return seen
-  }
-  property string provider: ""
-  readonly property string showing: provider !== "" && providers.indexOf(provider) !== -1 ? provider
-    : chosen.indexOf("/") > 0 && providers.indexOf(chosen.slice(0, chosen.indexOf("/"))) !== -1 ? chosen.slice(0, chosen.indexOf("/"))
-    : providers.length > 0 ? providers[0] : ""
-  // A provider's models, the latest version of each, in pi's own order, with the one in use before them.
-  function modelsOf(name) {
-    var out = []
-    for (var i = 0; i < models.length; i++) if (models[i].provider === name) out.push(models[i].model)
-    // The one in use, though it be an earlier version than the list offers.
-    if (chosen.indexOf(name + "/") === 0) {
-      var used = chosen.slice(name.length + 1), at = out.indexOf(used)
-      if (at > 0) out.splice(at, 1)
-      if (at !== 0) out.unshift(used)
-    }
-    return out
-  }
   Process {
     id: listing
     command: ["ghost", "model", "list", "--json"]
@@ -200,18 +174,18 @@ BarWidget {
       onStreamFinished: {
         var kept = []
         try {
-          // The latest version of each model: the card's list is short, and `ghost model list` has every one.
-          var listed = JSON.parse(String(text)).latest
-          for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 400; i++) {
-            var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
-            if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(model)) kept.push({ provider: provider, model: model })
+          var listed = JSON.parse(String(text)).models
+          for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 200; i++) {
+            var id = String(listed[i].id || "")
+            var name = root.clipped(listed[i].name || id, 120)
+            if (/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)) kept.push({ id: id, name: name })
           }
         } catch (e) { kept = [] }
         root.models = kept
       }
     }
   }
-  // Available decision models (reachable local llama.cpp models + signed-in cloud classifiers), asked through
+  // Available decision models (reachable local llama.cpp models + configured cloud classifiers), asked through
   // `ghost decide model list --json` when the decision-model picker opens.
   property var decisionModels: []
   readonly property var decisionProviders: {
@@ -250,33 +224,7 @@ BarWidget {
       }
     }
   }
-  // Every valid provider, with whether it is signed in: asked via `ghost model providers --json`.
-  property var allProviders: []
-  property bool loadingProviders: false
-  function loadProviders() {
-    loadingProviders = true
-    probingProviders.running = true
-  }
-  Process {
-    id: probingProviders
-    command: ["ghost", "model", "providers", "--json"]
-    onExited: root.loadingProviders = false
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var kept = []
-        try {
-          var listed = JSON.parse(String(text)).providers
-          for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 200; i++) {
-            var name = String(listed[i].provider || "")
-            if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) kept.push({ provider: name, signedIn: listed[i].signedIn === true })
-          }
-        } catch (e) { kept = [] }
-        root.allProviders = kept
-        root.loadingProviders = false
-      }
-    }
-  }
-  // Curated For you items (`ghost for-you --json`), loaded when the card opens, grouped into Needs you vs FYI & Workers,
+  // Curated For you items (`ghost for-you --json`), loaded when the card opens, grouped into Needs you vs FYI,
   // with direct Open, in-place Reminder ticking, 1-click source actions, Ask Ghost, Refresh, Dismiss, and Undo ledger.
   property var forYouItems: []
   property var forYouActions: []
@@ -474,16 +422,16 @@ BarWidget {
     }
   }
   Process { id: choosing }
-  function choose(provider, model) {
-    var cleanProvider = String(provider), cleanModel = String(model)
-    if (!/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(cleanProvider) || !/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(cleanModel)) return
+  function choose(id) {
+    var cleanId = String(id)
+    if (!/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(cleanId)) return
     choosing.running = false
-    choosing.command = ["ghost", "model", "-q", "--", cleanProvider + "/" + cleanModel]
+    choosing.command = ["ghost", "model", "-q", "--", cleanId]
     choosing.running = true
   }
-  function chooseLocal() {
+  function chooseDefault() {
     choosing.running = false
-    choosing.command = ["ghost", "model", "-q", "local"]
+    choosing.command = ["ghost", "model", "-q", "default"]
     choosing.running = true
   }
   Process { id: choosingDecision }
@@ -498,36 +446,6 @@ BarWidget {
     choosingDecision.running = false
     choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]
     choosingDecision.running = true
-  }
-  // Provider sign-in runs in a floating terminal so secrets never pass through QML or ghostd.
-  Process {
-    id: loggingIn
-    onExited: {
-      listing.running = true
-      listingDecisions.running = true
-      root.loadProviders()
-    }
-  }
-  function loginProvider(name) {
-    var clean = String(name)
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(clean) || loggingIn.running) return
-    popupOpen = false
-    loggingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost", "model", "login", "--", clean]
-    loggingIn.running = true
-  }
-  Process {
-    id: loggingOut
-    onExited: {
-      listing.running = true
-      listingDecisions.running = true
-      root.loadProviders()
-    }
-  }
-  function logoutProvider(name) {
-    var clean = String(name)
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(clean) || loggingOut.running) return
-    loggingOut.command = ["ghost", "model", "logout", "-q", "--", clean]
-    loggingOut.running = true
   }
   Process {
     id: reaching
@@ -610,9 +528,8 @@ BarWidget {
       dimmed: root.state_ === "away"
       // While it works, what it is doing: the command it runs, or the line it is thinking or writing.
       // At rest there is nothing to say but what a click does.
-      // Workers running in the background and a pending daemon restart lead it, whatever the ghost itself is doing.
-      tooltipText: (root.workers > 0 ? strings.tn("workers", root.workers).arg(root.workers) + "\n" : "")
-        + (root.restartNeeded ? strings.t("tooltip.restart") + "\n" : "")
+      // A pending daemon restart leads it, whatever the ghost itself is doing.
+      tooltipText: (root.restartNeeded ? strings.t("tooltip.restart") + "\n" : "")
         + (root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
         : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing))
       onPressed: function(mouseButton) {

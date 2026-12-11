@@ -3,7 +3,6 @@ use crate::config::{DaemonConfig, Overrides, load_config};
 use crate::conversation_host::{ConversationHost, ConversationHostOptions};
 use crate::env::Env;
 use crate::home::Home;
-use crate::hooks::HookRunner;
 use crate::log::{Level, Logger, stderr_is_journal};
 use crate::remote::{RemoteAccess, RemoteServe, tailscale_runner};
 use crate::running_source::{resolve_running_source, running_executable};
@@ -19,7 +18,6 @@ pub const USAGE: &str = "ghostd — your ghost, on your machine
 Usage:
   ghostd [options]
   ghostd api-token [--quiet]
-  ghostd hook-complete
 
 Subcommands:
   api-token                Print the bearer token local API clients present
@@ -27,9 +25,6 @@ Subcommands:
                            the file themselves; this is for curl, scripts, and
                            diagnosing a 401. To replace it, delete the file and
                            restart.
-  hook-complete            Command-hook bridge. Reads a prompt as JSON on
-                           stdin, asks the running daemon, and writes one
-                           completion as JSON on stdout, from the model that answers.
 
 Options:
   -p, --port <port>        TCP port to bind on 127.0.0.1 (default 7717)
@@ -40,9 +35,9 @@ Options:
   -v, --version            Show the version
 
 Environment:
-  GHOSTD_PORT, GHOST_HOME, GHOSTD_CONFIG, GHOSTD_HOOKS,
-  GHOSTD_API_TOKEN_FILE, XDG_CONFIG_HOME, XDG_DATA_HOME,
-  XDG_STATE_HOME, XDG_CACHE_HOME, XDG_DOCUMENTS_DIR
+  GHOSTD_PORT, GHOST_HOME, GHOSTD_CONFIG, GHOSTD_API_TOKEN_FILE,
+  XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_CACHE_HOME,
+  XDG_DOCUMENTS_DIR
 ";
 
 #[derive(Debug)]
@@ -83,14 +78,13 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
     Ok(parsed)
 }
 
-/// Point every child — a turn's commands, a hook, `ghostd hook-complete`,
-/// `ghost` — at this daemon: a `--port`, `--config`, or `--home` flag is
-/// otherwise invisible to them, and they would address the default daemon.
+/// Point every child — a turn's commands, `ghost` — at this daemon:
+/// a `--port`, `--config`, or `--home` flag is otherwise invisible to them,
+/// and they would address the default daemon.
 fn daemon_env(config: &DaemonConfig, mut env: Env) -> Env {
     env.insert("GHOSTD_PORT".into(), config.port.to_string());
     env.insert("GHOSTD_CONFIG".into(), config.config_path.to_string_lossy().into_owned());
     env.insert("GHOST_HOME".into(), config.home.to_string_lossy().into_owned());
-    env.insert("GHOSTD_HOOKS".into(), config.hooks_path.to_string_lossy().into_owned());
     // This machine's ghost, even where the owner's `ghost` command and bar are set to one on another machine.
     env.insert("GHOST_AT".into(), "local".into());
     env
@@ -189,13 +183,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         }
     }
     let env = daemon_env(&config, process_env);
-    let hooks = match HookRunner::from_config(&config.hooks_path, logger.clone(), env.clone()) {
-        Ok(hooks) => Arc::new(hooks),
-        Err(error) => {
-            logger.error("hook configuration is invalid", json!({ "path": config.hooks_path.to_string_lossy(), "error": error }));
-            return 1;
-        }
-    };
     // What is running: the source checkout behind this process, if it has one.
     let running_source = resolve_running_source(crate::VERSION, &running_executable(), &env);
     let ghost = match Home::open(config.home.clone()) {
@@ -208,18 +195,14 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let tailscale = tailscale_runner(env.clone());
     let remote_serve = Arc::new(RemoteServe::new(config.port, &config.remote, tailscale.clone()));
     let links = remote_serve.clone();
-    // Ghost runs every turn in Rust over its bundled `@earendil-works/pi-ai` provider bridge,
-    // on Omarchy's local model engine or on the cloud model `<provider>/<model>` the owner chose.
-    let mut answerer = crate::provider_turn::ProviderAnswerer::discover(env.clone());
-    answerer.named = std::sync::Mutex::new(config.cloud_model.clone());
-    answerer.decision_named = std::sync::Mutex::new(config.decision_model.clone());
-    answerer.engine = Some(crate::omarchy_engine::Engine::new(home, env.clone()));
-    let answerer = Some(Arc::new(answerer) as Arc<dyn crate::turn::Answerer>);
+    // Turns delegate to `agy`; decision classification runs in pure Rust (`decision_client.rs`).
+    let answerer =
+        Some(Arc::new(crate::agy_turn::AgyAnswerer::new(env.clone(), home.to_path_buf(), config.model.clone(), config.decision_model.clone()))
+            as Arc<dyn crate::turn::Answerer>);
     let host = ConversationHost::new(ConversationHostOptions {
         ghost: ghost.clone(),
         owner_home: home.to_path_buf(),
         logger: logger.clone(),
-        hooks: hooks.clone(),
         app_url: Some(Box::new(move || links.machine_url())),
         answerer,
         env: env.clone(),
@@ -260,13 +243,11 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         "commit": running_source.commit,
         "source": running_source.root.as_ref().map(|root| root.to_string_lossy()),
         "config": config.config_path.to_string_lossy(),
-        "hooks": config.hooks_path.to_string_lossy(),
     });
     let listening = start_daemon_server(ServerOptions {
         ghost,
         host: host.clone(),
         running_source,
-        hooks,
         logger: logger.clone(),
         api_token: ApiToken::File,
         remote: Some(Arc::new(RemoteAccess::new(&config.remote, tailscale))),
@@ -339,9 +320,7 @@ mod tests {
 
     #[test]
     fn help_advertises_every_subcommand_flag_and_variable() {
-        for command in ["api-token", "hook-complete"] {
-            assert!(USAGE.contains(&format!("ghostd {command}")), "{command}");
-        }
+        assert!(USAGE.contains("ghostd api-token"));
         for flag in ["-p, --port <port>", "--home <dir>", "--config <file>", "--log-level <level>", "-h, --help", "-v, --version"] {
             assert!(USAGE.contains(flag), "{flag}");
         }
@@ -350,7 +329,6 @@ mod tests {
             "GHOSTD_PORT",
             "GHOST_HOME",
             "GHOSTD_CONFIG",
-            "GHOSTD_HOOKS",
             "GHOSTD_API_TOKEN_FILE",
             "XDG_CONFIG_HOME",
             "XDG_DATA_HOME",
@@ -373,13 +351,12 @@ mod tests {
         let config = load_config(&parsed.overrides, &Env::new(), &scratch).unwrap();
         let inherited = Env::from([("HOME".to_string(), scratch.display().to_string()), ("PATH".to_string(), "/usr/bin:/bin".to_string())]);
         let env = daemon_env(&config, inherited.clone());
-        // What the daemon was started with stays; the four that name it are added, and that the ghost is this machine's.
-        assert_eq!((env.len(), env.get("GHOST_AT").map(String::as_str)), (inherited.len() + 5, Some("local")));
+        // What the daemon was started with stays; the three that name it are added, and that the ghost is this machine's.
+        assert_eq!((env.len(), env.get("GHOST_AT").map(String::as_str)), (inherited.len() + 4, Some("local")));
         assert!(inherited.iter().all(|(name, value)| env.get(name) == Some(value)));
-        // A hook's shell sees the flag's port…
-        let print = "printf '%s %s %s %s' \"$GHOSTD_PORT\" \"$GHOSTD_CONFIG\" \"$GHOST_HOME\" \"$GHOSTD_HOOKS\"";
-        let hook = crate::process::run_command("/bin/bash", &["-c", print], &env, std::time::Duration::from_secs(30)).unwrap();
-        assert_eq!(hook.stdout, format!("7788 {config_file} {root} {}", scratch.join("hooks.json").display()));
+        let print = "printf '%s %s %s' \"$GHOSTD_PORT\" \"$GHOSTD_CONFIG\" \"$GHOST_HOME\"";
+        let child = crate::process::run_command("/bin/bash", &["-c", print], &env, std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(child.stdout, format!("7788 {config_file} {root}"));
         // …and a child that loads the config from its environment resolves this daemon's.
         assert_eq!(load_config(&Overrides::default(), &env, &scratch).unwrap(), config);
         // Its `ghost` asks this daemon even where the owner's config names a ghost on another machine.

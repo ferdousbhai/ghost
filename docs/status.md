@@ -1,106 +1,78 @@
 # Status: resumed on 2026-11-24
 
-Ghost targets one assistant per machine that works with the owner's data
-through each app's command line rather than replacing those apps' interfaces.
-Answers show source cards for the items the ghost looked at
-([Sources](../CONTRACTS.md#sources)), while the apps remain the place where
-data lives. Current direction:
+Ghost targets one always-on local daemon per machine over the owner's local-first
+data (`wacli`, `tgcli`, `sigcli`, `icloud`, `cloudmail`, `hey`, `gwscli`, `gh`,
+`Reminders`, `Notes`), doubling down on what neither Google Personal Intelligence
+nor a standalone coding CLI covers. Current direction (pivoted 2026-12-11):
 
-- Local model first (via Omarchy's engine), with an owner-chosen cloud model
-  (`ghost model <provider>/<model>`) on machines that cannot run one; never
-  silent fallback. Every turn runs in Ghost's Rust loop and tools over a
-  bundled `@earendil-works/pi-ai` provider bridge (`packages/provider`,
-  sharing `~/.pi/agent/auth.json` with `pi`), with no `pi-coding-agent`
-  dependency.
-- Separate decision model (`ghost decide`, `POST /api/decide`, and a Decision
-  model picker in the widget card) for fast calibrated `choice`/`bool`/`score`
-  classification of mail, messages, and lists — supporting local `llama.cpp`
-  (`/v1/systemone` native decision models and `llama-cpp-classify`), Omarchy's
-  local engine, direct Google `google/gemini-decision-1` (`v1beta/decisions`),
-  and `@earendil-works/pi-ai`'s built-in cloud classifiers — plus a hybrid
-  decision-filtered **For you** feed (`ghost for-you`, `/api/for-you`,
-  `<for-you>` turn context, consolidated Ghost bar count badge + grouped card
-  with Open/tick-reminder/1-click-action/Ask-Ghost/Dismiss and Handled/Undo
-  ledger, and phone page) curating inbox arrivals, hot-reloaded periodic
-  `"sources"` snapshots (`gh`, `gwscli`, `hey`, `icloud`, `cloudmail`, chats)
-  with declarative reversible `actions`/`auto`/`dryRun` shadow mode, due
-  Reminders, recent Notes snippets, and sub-agent/worker results.
-- Background workers (`ghost-job-*` systemd units) handle tasks longer than a
-  minute, running coding agents in auto mode when judgment is needed.
-- One continuous conversation (no threads), with handoffs updating the owner's
-  `Notes` folder and writing a short handoff note.
-- Bottom-of-screen bar (`ghost-bar`) plus Omarchy bar widget; no desktop window.
-- No release, and no publish of the page, without the owner's go.
+- **Core moat — pure-Rust decision engine & For you hub:** `decision_client.rs`
+  runs directly in Rust over `libcurl` (zero `nodejs` / `npm` runtime
+  dependency), supporting local `llama.cpp` (`/v1/systemone` native decision
+  models and `llama-cpp-classify` logprobs) and direct Google
+  `google/gemini-decision-1` (`v1beta/decisions`), powering `ghost decide`,
+  `POST /api/decide`, and the **For you** bar badge + grouped card + 1-click
+  reversible actions + Undo ledger (`for_you.rs`, `sources_poll.rs`).
+- **Thin `agy`-backed assistant overlay:** `ghost-bar`, `ghost say`, and
+  `summonghost.com` delegate conversational turns to `agy`
+  (`agy --output-format stream-json --mode auto` via `agy_turn.rs`, resuming
+  through `conversation/.agy-session`, with `ghost ask` bridging interactive
+  owner choices). Ghost's parallel `@earendil-works/pi-ai` runtime, Node.js
+  provider bridge (`packages/provider`), OAuth/login UX, custom handoffs,
+  custom `session_stop` hooks, and custom `ghost-job-*` worker orchestration
+  have been removed.
+- **Remote & phone reach kept:** `packages/web` (`summonghost.com`), Web Push
+  alerts (`push.rs`), and Tailscale multi-machine support (`ghost use`,
+  `remote.rs`, `ghosts.rs`) remain first-class.
+- **Optional daily review:** `ghost-review.timer` remains opt-in (disabled by
+  default), running a concise `agy`-backed review using `ghost for-you` and
+  `ghost decide --batch`.
+- **Next milestone (local privacy layer):** replace cloud decision triage with a
+  100% local GGUF decision model (e.g. fine-tuned `Qwen3.5-0.8B` on CPU via
+  `llama-server`), and explore a small local privacy-shield model that
+  pseudonymizes sensitive personal names/facts before delegating complex tasks
+  to cloud agents and rehydrates real details on return.
+- **No release, and no publish of the page, without the owner's go.**
 
 What is built is in [`CONTRACTS.md`](../CONTRACTS.md); how it got there is in
 Git history.
 
+## Proven on real data
+
+- **For you + `google/gemini-decision-1` calibration & actions (2026-12-11):**
+  live scratch-daemon canary on `alarm` against real owner Reminders, Notes,
+  Gmail (`openUrl`), GitHub notifications, and WhatsApp/mail items ($0.0025 for
+  32 items): undated backlog reminders excluded from ambient feed, repeated CI
+  failure rows collapsed (`+N older`), orthogonal `auto_clear` + `safety_risk`
+  cleanly separated promos (`0.96–0.98`) from bank/QRIS/2FA/invoice/human items
+  (`0.01–0.24`, risk `0.75–0.99`), and `done`/`act`/`undo` verified end to end.
+
 ## Unproven
 
-- Workers on a real model (`0.19.0`): handing work longer than a minute to a
-  background worker (`ghost help background`, chosen on 2026-12-09 over forking
-  the conversation). Unproven: whether the model hands work off when it should,
-  whether `claude`/`codex`/`agy` auto modes run a brief unattended, and whether
-  two Claude workers message each other.
-- Daily review (`ghost help review`, `ghost-review.timer`; `0.17.0`, expanded
-  in `0.19.0`): tested as text and payload only, never run on a real model
-  against the owner's messages, mail, and reminders. Unknown: whether it finds
-  what matters, daily cloud cost, whether the `Review` note prevents duplicate
-  items, and whether worker fixes are right.
-- Onboarding setup and provider tools (`0.18.0`): `ghost help setup` has not
-  run on a real model (including installing and signing into tools inside a
-  turn). No `gwscli` command has been run signed in (sign-in flow and JSON
-  cards unseen), and no `hey` or `icloud` card or watcher (`hey watch`,
-  `icloud mail/calendar/reminders watch`) has run on a real turn or under
-  `ghostd` (tested on stand-in lines only).
-- Handoffs and notes on a real model: note quality over real use, whether the
-  remaining quarter of context is room enough to write notes, and the context
-  overflow handoff path (scripted model only).
-- Watchers and live config reload: `cloudmail watch` ran for under a minute on
-  a scratch daemon, and WhatsApp/Telegram items have since landed on the
-  owner's machine, but no watcher has been proved long-running under `ghostd`.
-  Hot-reloading `events` in `config.json` without restart is tested on
-  stand-ins only, not the live install.
-- Local model via Omarchy's engine: Omarchy's engine does not yet run on the
-  owner's machines (no Apple Silicon support; no supported GPU on the
-  ThinkPad), so every machine currently uses a named cloud model
-  (`ghost model <provider>/<model>`). The engine integration is proven on a
-  stand-in only, and prompts taking more than five minutes to read on a local
-  model are untested.
-- Bundled `@earendil-works/pi-ai` provider bridge (`packages/provider`):
-  interactive OAuth sign-in (`ghost model login`) and real cloud streaming
-  against live Anthropic/OpenAI/Google endpoints are not yet verified end to
-  end on the live install (tested against a stand-in OpenAI-compatible server
-  and local `~/.pi/agent/auth.json` discovery). Note for next release:
-  `omacom/omarchy-pkgs`'s `pkgbuilds/ghost/PKGBUILD` needs a PR swapping
-  `pi-coding-agent` for `nodejs` in `depends` and adding `npm` to `makedepends`
-  (matching `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in`).
-- Decision models and **For you** (`ghost decide`, `ghost for-you`,
-  `ghost help decide`, periodic `"sources"` polling + declarative
-  `actions`/`auto`/`dryRun`/Undo ledger in `config.json`, direct
-  `google/gemini-decision-1`, and local `llama.cpp` `/v1/systemone` /
-  `llama-cpp-classify`, plus the Ghost bar badge and grouped For you card):
-  `google/gemini-decision-1` live-tested against
-  `generativelanguage.googleapis.com/v1beta/decisions` on synthetic items
-  (1.06 s / $0.00014 for 4 items × 3 questions), with end-to-end daemon,
-  action-runner, CLI, and widget contract checks verified on stand-ins; not yet
-  run on real owner mail/messages, a real local `llama serve` GGUF decision
-  model (`Julia-1`/`Kev`/`OpenJev`), or the live Omarchy desktop bar.
-- Prompt and recipe wording: the Simplified Technical English rewrite of the
-  seed, policy sections, handoff prompt, and `self`/`background`/`memory`
-  recipes has not been evaluated on a real model.
-- Bar and widget on a real desktop: dictation into the bar, switching windows
-  putting it away, document-change link click and Enter, capsule click/keyboard
-  pass-through, the widget card on screen (including the inbox line), the
-  completion edge ring, desktop failure notifications, and retry notices.
-- Bar against a ghost on a second physical machine: prompt naming that machine,
-  no-model ghost offer, and dictation into it. The `ghost` CLI is proven there
-  (2026-11-30, ThinkPad to this machine over Tailscale Serve: `ghost use`,
-  `ghost status`, and a streaming turn).
-- Phone page (`packages/web`): last published with `0.15.3`; current one-chat
-  changes (including source cards and cloud-model composer label) are
-  unpublished, with unverified items listed in
+- **Daily review (`ghost help review`, `ghost-review.timer`):** not yet run end
+  to end on the new `agy` backend with `ghost for-you` + `ghost decide --batch`.
+- **Local `llama serve` GGUF decision model:** `decision_client.rs`'s
+  `/v1/systemone` and `llama-cpp-classify` paths are verified on mock servers
+  in Rust unit tests, not yet benchmarked against a live local `llama-server`
+  GGUF (`Julia-1`/`Kev`/fine-tuned `Qwen3.5-0.8B`) on `alarm`.
+- **Long-running `events` watchers & live `sources` pollers:** hot-reload and
+  dedupe are verified in unit tests and short scratch canaries; multi-day
+  stability under live `ghostd` still to be watched after cutover.
+- **Bar and widget on a real desktop:** 11 broadway GTK4 QA scenarios pass on
+  the `agy` stand-in, and plugin QML contracts pass unit tests; live desktop
+  dictation, window-focus hide, completion edge ring, widget card For you
+  actions/Undo drawer, and desktop failure notifications are unverified on a
+  live compositor.
+- **Bar against a ghost on a second physical machine:** `ghost` CLI is proven
+  over Tailscale Serve (2026-11-30); `ghost-bar` remote prompt, no-agent offer,
+  and dictation remain tested on stand-ins only.
+- **Phone page (`packages/web`):** last published with `0.15.3`; current
+  changes (source cards, cloud composer label, etc.) remain unpublished until
+  the owner gives the go; unverified items live in
   [its README](../packages/web/README.md#not-yet-verified).
+- **Next Arch release packaging note:** `omacom/omarchy-pkgs`'s
+  `pkgbuilds/ghost/PKGBUILD` will drop `pi-coding-agent`/`nodejs`/`npm` and add
+  `optdepends=('antigravity-cli: ...')` (matching
+  `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in`).
 
 ## Releases
 

@@ -6,7 +6,6 @@ use crate::conversation_host::{ConversationHost, Emit, TurnAdmission};
 use crate::env::Env;
 use crate::error::{GhostError, Result};
 use crate::home::{Home, MAX_INSTRUCTIONS_BODY_LENGTH};
-use crate::hooks::HookRunner;
 use crate::http::{Request, Responder, Server, percent_decode};
 use crate::log::Logger;
 use crate::remote::{RemoteAccess, RemoteServe};
@@ -44,8 +43,6 @@ pub struct ServerOptions {
     pub host: ConversationHost,
     /// What runs this daemon, as `GET /api/status` reports it.
     pub running_source: RunningSource,
-    /// The owner's `hooks.json`, as `HookRunner::from_config` admitted it.
-    pub hooks: Arc<HookRunner>,
     pub logger: Logger,
     pub api_token: ApiToken,
     /// Callers reaching the daemon through `tailscale serve`; None admits none.
@@ -106,14 +103,12 @@ enum Route {
     Whoami,
     Machines,
     RemoteGet,
-    HooksConfig,
     Status,
     Ghost,
     ModelPut,
     DecisionModelPut,
     InstructionsGet,
     InstructionsPut,
-    Complete,
     Decide,
     Messages,
     Events,
@@ -136,7 +131,6 @@ enum Route {
     AttachmentRead(String),
     Transcript,
     Stop,
-    Handoff,
     QueueGet,
     QueuePost,
 }
@@ -178,7 +172,6 @@ routes! {
     ["api", "remote", "whoami"] => { "GET" => Matched::Found(Route::Whoami) },
     ["api", "remote", "machines"] => { "GET" => Matched::Found(Route::Machines) },
     ["api", "remote"] => { "GET" => Matched::Found(Route::RemoteGet) },
-    ["api", "hooks", "config"] => { "GET" => Matched::Found(Route::HooksConfig), "PUT" => Matched::Found(Route::HooksConfig) },
     ["api", "status"] => { "GET" => Matched::Found(Route::Status) },
     ["api", "push", "subscription"] => { "PUT" => Matched::Found(Route::PushPut), "DELETE" => Matched::Found(Route::PushDelete) },
     ["api", "push", "test"] => { "POST" => Matched::Found(Route::PushTest) },
@@ -186,7 +179,6 @@ routes! {
     ["api", "ghost", "model"] => { "PUT" => Matched::Found(Route::ModelPut) },
     ["api", "ghost", "decision-model"] => { "PUT" => Matched::Found(Route::DecisionModelPut) },
     ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
-    ["api", "complete"] => { "POST" => Matched::Found(Route::Complete) },
     ["api", "decide"] => { "POST" => Matched::Found(Route::Decide) },
     ["api", "messages"] => { "POST" => Matched::Found(Route::Messages) },
     ["api", "events"] => { "GET" => Matched::Found(Route::Events) },
@@ -204,7 +196,6 @@ routes! {
     ["api", "conversation", "attachments", :file] => { "GET" => Matched::Attachment(file) },
     ["api", "conversation", "transcript"] => { "GET" => Matched::Found(Route::Transcript) },
     ["api", "conversation", "stop"] => { "POST" => Matched::Found(Route::Stop) },
-    ["api", "conversation", "handoff"] => { "POST" => Matched::Found(Route::Handoff) },
     ["api", "conversation", "queue"] => { "GET" => Matched::Found(Route::QueueGet), "POST" => Matched::Found(Route::QueuePost) },
 }
 
@@ -249,10 +240,6 @@ struct Context {
 }
 
 impl Context {
-    fn json_body(&mut self) -> Result<Value> {
-        self.json_body_limited(MAX_BODY_BYTES)
-    }
-
     fn json_body_limited(&mut self, max_bytes: usize) -> Result<Value> {
         let bytes = self.request.read_body(max_bytes)?;
         serde_json::from_slice(&bytes).map_err(|_| GhostError::invalid("Request body must be JSON."))
@@ -404,18 +391,6 @@ impl Shared {
             Route::Whoami => ok(json!({ "role": "owner" })),
             Route::Machines => ok(json!({ "machines": options.remote_serve.machines()? })),
             Route::RemoteGet => ok(options.remote_serve.status().to_json()),
-            // The owner's `hooks.json`, read and replaced whole. Whole-document
-            // replacement keeps "groups run in file order" honest: there are no
-            // per-hook ids to invent for a file that has none.
-            Route::HooksConfig => {
-                let (path, document) = if context.request.method == "GET" {
-                    options.hooks.config()
-                } else {
-                    let document = context.json_body()?;
-                    options.hooks.replace_config(document).map_err(GhostError::invalid)?
-                };
-                ok(json!({ "path": path.to_string_lossy(), "document": document }))
-            }
             Route::Status => {
                 let running = &options.running_source;
                 ok(json!({
@@ -436,7 +411,6 @@ impl Shared {
                     "decisionModel": deciding(&options.host),
                     "notes": { "path": notes.to_string_lossy() },
                     "usage": options.host.spent(),
-                    "workers": options.host.workers().iter().map(crate::workers::Worker::json).collect::<Vec<_>>(),
                 }))
             }
             Route::ModelPut => {
@@ -445,11 +419,11 @@ impl Shared {
                     .get("model")
                     .and_then(Value::as_str)
                     .and_then(crate::config::model_choice)
-                    .ok_or_else(|| GhostError::invalid("model must be \"local\" or a cloud model, \"<provider>/<model>\"."))?;
+                    .ok_or_else(|| GhostError::invalid("model must be \"default\" or a valid model id."))?;
                 // Saved first: a choice that could not be kept is not made.
-                crate::config::save_cloud(&options.env, &options.home, named.as_deref())
+                crate::config::save_model(&options.env, &options.home, named.as_deref())
                     .map_err(|error| GhostError::new("config_unwritable", error, 500))?;
-                options.host.choose_cloud(named);
+                options.host.choose_model(named);
                 ok(json!({ "model": answering(&options.host) }))
             }
             Route::DecisionModelPut => {
@@ -457,7 +431,7 @@ impl Shared {
                     .body()?
                     .get("model")
                     .and_then(Value::as_str)
-                    .and_then(crate::config::model_choice)
+                    .and_then(crate::config::decision_model_choice)
                     .ok_or_else(|| GhostError::invalid("model must be \"local\" or \"<provider>/<model>\"."))?;
                 // Saved first: a choice that could not be kept is not made.
                 crate::config::save_decision_model(&options.env, &options.home, named.as_deref())
@@ -473,12 +447,6 @@ impl Shared {
                 let body = context.body()?;
                 options.ghost.write_instructions(string_field(&body, "body")?)?;
                 ok(json!({ "ok": true, "limit": MAX_INSTRUCTIONS_BODY_LENGTH }))
-            }
-            Route::Complete => {
-                let body = context.body()?;
-                let prompt = string_field(&body, "prompt")?;
-                let abort = caller_gone(responder);
-                ok(json!({ "text": host.complete(prompt, &abort)? }))
             }
             Route::Decide => {
                 let body = context.body_limited(crate::decision::MAX_DECIDE_BODY_BYTES)?;
@@ -657,7 +625,6 @@ impl Shared {
                 host.stop_turn()?;
                 ok(json!({ "stopped": true }))
             }
-            Route::Handoff => ok(host.request_handoff()?),
             Route::QueueGet => ok(host.queued_messages()),
             Route::QueuePost => {
                 let body = context.body()?;

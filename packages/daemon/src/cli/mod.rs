@@ -1,14 +1,13 @@
-//! The `ghost` command line, a client of the daemon's HTTP API, and
-//! `ghostd hook-complete`. CONTRACTS.md ("`ghost` CLI") is the contract; the
-//! verbs, flags, sentences and exit codes here are text a ghost's prompt and
-//! the owner's scripts rely on. Nothing in this tree reads the process's
-//! environment, home or streams: they come in through [`CliRuntime`].
+//! The `ghost` command line, a client of the daemon's HTTP API.
+//! CONTRACTS.md ("`ghost` CLI") is the contract; the verbs, flags, sentences
+//! and exit codes here are text a ghost's prompt and the owner's scripts rely
+//! on. Nothing in this tree reads the process's environment, home or streams:
+//! they come in through [`CliRuntime`].
 mod args;
 mod commands;
 mod common;
 mod decide;
 mod for_you;
-mod hook_complete;
 mod output;
 mod say;
 #[cfg(test)]
@@ -18,7 +17,6 @@ use crate::client::{CONTROL_TIMEOUT, Client, ClientError};
 use crate::env::Env;
 use crate::help_topics::{HELP_TOPICS, render_help_topic};
 use args::{COMMON, ParsedArgs, parse_args};
-pub use hook_complete::hook_complete_command;
 use output::{CommandDocumentation, Rendered, render_command_help, render_exit_codes, render_usage};
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -228,14 +226,14 @@ fn commands() -> Vec<Command> {
             commands::new_command,
         ),
         command(
-            "handoff",
-            "handoff [--json] [-q]",
-            "Hand the conversation off in the background: bring the notes up to date, then replace it with a short note.",
-            "ghost handoff",
-            (0, 0),
+            "ask",
+            "ask <question> --option <label[=description]> [--preview <text>] [--json] [-q]",
+            "Put a question with numbered choices to the owner during a turn.",
+            "ghost ask \"Which pier?\" --option \"North pier=Fast ferry\" --option \"South pier\"",
+            (1, usize::MAX),
             none,
-            none,
-            commands::handoff_command,
+            &["option", "preview"],
+            commands::ask_command,
         ),
         command(
             "inbox",
@@ -256,16 +254,6 @@ fn commands() -> Vec<Command> {
             &["refresh", "undo"],
             &["source", "from", "snippet", "kind", "id", "url"],
             for_you::for_you_command,
-        ),
-        command(
-            "hooks",
-            "hooks [status|show|set <hooks.json>] [--json] [-q]",
-            "Show or replace the owner's hooks.json.",
-            "ghost hooks show",
-            (0, 2),
-            none,
-            none,
-            commands::hooks_command,
         ),
         command(
             "instructions",
@@ -299,11 +287,11 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "model",
-            "model [local|<provider>/<model>|list|providers|login|logout] [--api-key] [--no-browser] [--json] [-q]",
-            "Say or choose what answers; list models or providers, login [provider], or logout <provider>.",
-            "ghost model anthropic/claude-opus-5-5",
-            (0, 2),
-            &["api-key", "no-browser"],
+            "model [default|<model>|list] [--json] [-q]",
+            "Say or choose which agy model answers, or list available models.",
+            "ghost model gemini-4-neon-high",
+            (0, usize::MAX),
+            none,
             none,
             commands::model_command,
         ),

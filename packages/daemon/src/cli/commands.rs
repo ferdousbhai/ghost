@@ -1,11 +1,12 @@
 //! Every verb but `say`: each asks the daemon one thing and prints the answer
 //! as a table, a transcript, or one acknowledging sentence.
-use super::common::{read_argument_file, read_argument_json};
+use super::common::read_argument_file;
 use super::output::{Rendered, primary, relative_time, table, truncate};
 use super::{CliError, Context, EXIT_SUCCESS};
 use crate::ghosts::{self, GhostAddress};
 use serde_json::{Map, Value, json};
 use std::io::Read;
+use std::path::Path;
 
 // ── The conversation ────────────────────────────────────────────────────
 
@@ -120,13 +121,47 @@ pub fn new_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost handoff`: the notes brought up to date and a short note written in the background, which replaces the conversation.
-pub fn handoff_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let response = ctx.request("POST", "/api/conversation/handoff", Some(&json!({})))?;
-    let waits = response["handoff"] == "after_turn";
-    ctx.emit(&response, || {
-        Rendered::Secondary(if waits { "A handoff will be written when this turn ends.\n".to_string() } else { "Handing off.\n".to_string() })
-    });
+/// `ghost ask <question> --option <label[=description]> [--preview <text>]`:
+/// record a structured owner question during an `agy` turn so `ghostd` presents
+/// 1-click choices across `ghost-bar`, the Omarchy widget, and `summonghost.com`.
+pub fn ask_command(ctx: &mut Context) -> Result<i32, CliError> {
+    let Some(path) = crate::env::var(ctx.runtime.env, crate::agy_turn::QUESTION_ENV).filter(|p| !p.trim().is_empty()) else {
+        return Err(CliError::usage("`ghost ask` can only be run inside a Ghost turn (GHOST_QUESTION is not set)."));
+    };
+    let text = ctx.parsed.positionals.join(" ").trim().to_string();
+    if text.is_empty() {
+        return Err(CliError::usage("Question text cannot be empty."));
+    }
+    let raw_options = ctx.parsed.strings("option");
+    if raw_options.is_empty() {
+        return Err(CliError::usage("Provide at least one `--option <label[=description]>` flag."));
+    }
+    let mut options = Vec::with_capacity(raw_options.len());
+    for entry in raw_options {
+        let (label, desc) = match entry.split_once('=') {
+            Some((l, d)) => (l.trim(), Some(d.trim()).filter(|s| !s.is_empty())),
+            None => (entry.trim(), None),
+        };
+        if label.is_empty() {
+            return Err(CliError::usage(format!("Invalid --option \"{entry}\": label must not be empty.")));
+        }
+        let item = match desc {
+            Some(description) => json!({ "label": label, "description": description }),
+            None => json!({ "label": label }),
+        };
+        options.push(item);
+    }
+    let mut payload = Map::new();
+    payload.insert("text".to_string(), json!(text));
+    if let Some(preview) = ctx.parsed.string("preview").map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("preview".to_string(), json!(preview));
+    }
+    payload.insert("options".to_string(), Value::Array(options.clone()));
+    let payload_val = Value::Object(payload);
+    crate::private_file::write_json_atomic(Path::new(path), &payload_val)
+        .map_err(|error| CliError::failure(format!("Could not record question: {error}")))?;
+    let body = json!({ "asked": true, "text": text, "options": options });
+    ctx.emit(&body, || Rendered::Secondary("Question recorded. End your turn now and wait for the owner's reply.\n".to_string()));
     Ok(EXIT_SUCCESS)
 }
 
@@ -199,7 +234,6 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
     };
     let (notes, model, decision_model, usage) =
         (about.get("notes").cloned(), about.get("model").cloned(), about.get("decisionModel").cloned(), about.get("usage").cloned());
-    let workers = about.get("workers").cloned();
     let remote = ctx.request("GET", "/api/remote", None)?;
     let daemon = ctx.request("GET", "/api/status", None)?;
     let conversation = ctx.request("GET", "/api/conversation", None)?;
@@ -218,7 +252,6 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ("decisionModel", decision_model.clone()),
         ("notes", notes.clone()),
         ("usage", usage.clone()),
-        ("workers", workers.clone()),
         ("version", Some(json!(version))),
         ("daemonVersion", daemon.get("version").cloned()),
         ("source", daemon.get("source").cloned()),
@@ -301,7 +334,6 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ];
         said.extend(states.iter().filter(|(holds, _)| *holds).map(|(_, word)| word.to_string()));
         lines.push(format!("conversation   {}", said.join(", ")));
-        lines.extend(working(workers.as_ref(), u64::try_from(now / 1000).unwrap_or(0), &there));
         Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet: "ok\n".to_string() }
     });
     Ok(EXIT_SUCCESS)
@@ -403,32 +435,9 @@ fn grouped(count: u64) -> String {
     out
 }
 
-/// The ghost's workers (`ghost help background`), from `workers` as `GET /api/ghost` gives it: a line for each,
-/// with what it is doing, its name, and how long it has run; "none" with none, and nothing from a ghost too old to say.
-pub fn working(workers: Option<&Value>, now: u64, there: &str) -> Vec<String> {
-    let Some(Value::Array(workers)) = workers else { return Vec::new() };
-    if workers.is_empty() {
-        return vec![format!("workers        none{there}")];
-    }
-    workers
-        .iter()
-        .map(|worker| {
-            let name = worker["name"].as_str().unwrap_or("—");
-            let task = worker["task"].as_str().unwrap_or(name);
-            let age = match worker["since"].as_u64().map(|since| now.saturating_sub(since) / 60) {
-                Some(0) => ", under a minute".to_string(),
-                Some(minutes) if minutes < 120 => format!(", {minutes} min"),
-                Some(minutes) => format!(", {} h", minutes / 60),
-                None => String::new(),
-            };
-            format!("worker         {task} ({name}{age}){there}")
-        })
-        .collect()
-}
-
 /// What the model was asked since ghostd started, in one line, from `usage` as `GET /api/ghost` gives it: the
 /// requests, the tokens it read (and how many of them the provider had cached, which cost a fraction), the tokens
-/// it wrote, and the cost where pi knows the model's prices.
+/// it wrote, and the cost where known.
 pub fn spent(usage: &Value) -> String {
     let count = |field: &str| usage[field].as_u64().unwrap_or(0);
     let requests = count("requests");
@@ -455,36 +464,14 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
     let place = machine.unwrap_or("this machine");
     match (model["where"].as_str(), model["name"].as_str()) {
         (Some("cloud"), name) => {
-            let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("A cloud model");
+            let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("agy");
             format!("{shown} answers, a cloud model: every turn leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
-            format!("No model answers on {place}: run `omarchy models use best text`, or `ghost model <provider>/<model>`.")
+            format!("No agent answers on {place}: install `agy`.")
         }
-        (_, name) => format!("{} answers, on {place}.", name.unwrap_or("A model")),
+        (_, name) => format!("{} answers, on {place}.", name.unwrap_or("agy")),
     }
-}
-
-/// Ghost's bundled `@earendil-works/pi-ai` provider CLI, run for the owner on this machine
-/// (refused when pointing at a ghost on another machine).
-pub(crate) fn provider_for_owner(ctx: &mut Context, command: &str, words: &[String]) -> Result<std::process::Command, CliError> {
-    if let Some(machine) = ctx.client()?.machine() {
-        return Err(CliError::usage(format!("The models and the sign in are on {machine}: run this there.")));
-    }
-    let node = crate::provider_turn::find_node(ctx.runtime.env).ok_or_else(|| CliError::failure("node is not installed: install `nodejs`."))?;
-    let script = crate::provider_turn::find_provider_script(ctx.runtime.env)
-        .filter(|path| path.is_file())
-        .ok_or_else(|| CliError::failure("Ghost's provider bridge (`provider.mjs`) was not found."))?;
-    let mut run = std::process::Command::new(node);
-    run.arg(script).arg(command).args(words).env_clear().envs(ctx.runtime.env.iter());
-    Ok(run)
-}
-
-/// A provider name: starts with ASCII letter or digit, followed by ASCII letters, digits, dots, underscores, or hyphens, 1..=64 bytes.
-fn valid_provider(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name.as_bytes()[0].is_ascii_alphanumeric()
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 pub(crate) fn format_context(tokens: Option<u64>) -> String {
@@ -496,82 +483,21 @@ pub(crate) fn format_context(tokens: Option<u64>) -> String {
     }
 }
 
-/// Ask Ghost's provider bridge for signed-in models, returning `(provider, model, context)` tuples.
-fn provider_models(ctx: &mut Context, search: &[String]) -> Result<Vec<(String, String, Option<u64>)>, CliError> {
-    let ran = provider_for_owner(ctx, "list", search)?
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
-    if !ran.status.success() {
-        return Err(CliError::failure(format!("Could not list models: {}", String::from_utf8_lossy(&ran.stderr).trim())));
-    }
-    let parsed: Value = serde_json::from_slice(&ran.stdout).map_err(|error| CliError::failure(format!("Could not read model list: {error}")))?;
-    let items = parsed["models"].as_array().map(Vec::as_slice).unwrap_or_default();
-    Ok(items
-        .iter()
-        .filter_map(|item| {
-            let provider = item["provider"].as_str()?;
-            let model = item["model"].as_str()?;
-            crate::config::model_choice(&format!("{provider}/{model}"))?.as_ref()?;
-            Some((provider.to_string(), model.to_string(), item["context"].as_u64()))
-        })
-        .collect())
-}
-
-/// Valid providers known to `@earendil-works/pi-ai`, each paired with whether credentials are configured.
-fn discover_providers(ctx: &mut Context) -> Result<Vec<(String, bool)>, CliError> {
-    let ran = provider_for_owner(ctx, "providers", &[])?
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
-    if !ran.status.success() {
-        return Err(CliError::failure(format!("Could not list providers: {}", String::from_utf8_lossy(&ran.stderr).trim())));
-    }
-    let parsed: Value = serde_json::from_slice(&ran.stdout).map_err(|error| CliError::failure(format!("Could not read provider list: {error}")))?;
-    let items = parsed["providers"].as_array().map(Vec::as_slice).unwrap_or_default();
-    Ok(items
-        .iter()
-        .filter_map(|item| {
-            let name = item["provider"].as_str()?;
-            valid_provider(name).then(|| (name.to_string(), item["signedIn"].as_bool().unwrap_or(false)))
-        })
-        .collect())
-}
-
-/// `ghost model list [search]`: signed-in cloud models; with `--json`, `{ models, latest }` for the desktop's widget.
+/// `ghost model list [search...]`: available `agy` models on this machine.
 fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
+    if let Some(machine) = ctx.client()?.machine() {
+        return Err(CliError::usage(format!("The models are on {machine}: run this there.")));
+    }
     let search = ctx.parsed.positionals[1..].to_vec();
-    let listed = provider_models(ctx, &search)?;
-    let pairs: Vec<(String, String)> = listed.iter().map(|(provider, model, _)| (provider.clone(), model.clone())).collect();
-    let models: Vec<Value> = pairs.iter().map(|(provider, model)| json!({ "provider": provider, "model": model })).collect();
-    let latest: Vec<Value> = latest_versions(&pairs).into_iter().map(|(provider, model)| json!({ "provider": provider, "model": model })).collect();
-    ctx.emit(&json!({ "models": models, "latest": latest }), || {
+    let listed = crate::agy_turn::list_agent_models(ctx.runtime.env, &search).map_err(CliError::failure)?;
+    let models: Vec<Value> = listed.iter().map(|entry| json!({ "id": entry.id, "name": entry.name })).collect();
+    ctx.emit(&json!({ "models": models }), || {
         if listed.is_empty() {
-            return Rendered::Both { human: "No signed-in models found. Run `ghost model login` to sign in.\n".to_string(), quiet: String::new() };
+            return Rendered::Both { human: "No agy models found. Run `agy models` to check your agy setup.\n".to_string(), quiet: String::new() };
         }
-        let rows: Vec<Vec<String>> =
-            listed.iter().map(|(provider, model, context)| vec![provider.clone(), model.clone(), format_context(*context)]).collect();
-        let quiet: String = listed.iter().map(|(provider, model, _)| format!("{provider}/{model}\n")).collect();
-        Rendered::Both { human: format!("{}\n", table(&rows, Some(&["PROVIDER", "MODEL", "CONTEXT"]))), quiet }
-    });
-    Ok(EXIT_SUCCESS)
-}
-
-/// `ghost model providers [--json] [-q]`: valid providers and which are signed in.
-fn providers_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let providers = discover_providers(ctx)?;
-    let body = json!({
-        "providers": providers.iter().map(|(provider, signed_in)| json!({ "provider": provider, "signedIn": signed_in })).collect::<Vec<_>>()
-    });
-    ctx.emit(&body, || {
-        if providers.is_empty() {
-            return Rendered::Both { human: "No providers found.\n".to_string(), quiet: String::new() };
-        }
-        let rows: Vec<Vec<String>> = providers
-            .iter()
-            .map(|(provider, signed_in)| vec![provider.clone(), if *signed_in { "signed in".to_string() } else { String::new() }])
-            .collect();
-        Rendered::Both { human: format!("{}\n", table(&rows, None)), quiet: providers.iter().map(|(provider, _)| format!("{provider}\n")).collect() }
+        let rows: Vec<Vec<String>> = listed.iter().map(|entry| vec![entry.id.clone(), entry.name.clone()]).collect();
+        let quiet: String = listed.iter().map(|entry| format!("{}\n", entry.id)).collect();
+        Rendered::Both { human: format!("{}\n", table(&rows, Some(&["MODEL", "NAME"]))), quiet }
     });
     Ok(EXIT_SUCCESS)
 }
@@ -616,153 +542,21 @@ pub(crate) fn latest_versions(models: &[(String, String)]) -> Vec<(String, Strin
     kept.into_iter().map(|at| models[at].clone()).collect()
 }
 
-/// `ghost model login [provider] [--api-key] [--no-browser]`: interactive sign-in via `@earendil-works/pi-ai`,
-/// sharing credentials in `~/.pi/agent/auth.json`. Without a provider, guides the owner through choosing one,
-/// signing in, and optionally switching to one of its models.
-fn sign_in(ctx: &mut Context) -> Result<i32, CliError> {
-    if !(ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty) {
-        return Err(CliError::usage("A sign in is done by its owner at a terminal: run `ghost model login [provider]` in one."));
-    }
-    if let Some(provider) = ctx.parsed.positionals.get(1).cloned() {
-        if !valid_provider(&provider) {
-            return Err(CliError::usage(format!("Invalid provider name \"{provider}\"; run `ghost model providers` to list valid providers.")));
-        }
-        let mut args = vec![provider];
-        for flag in ["api-key", "no-browser"] {
-            if ctx.parsed.boolean(flag) {
-                args.push(format!("--{flag}"));
-            }
-        }
-        let status = provider_for_owner(ctx, "login", &args)?
-            .status()
-            .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
-        return Ok(if status.success() { EXIT_SUCCESS } else { 1 });
-    }
-    let providers = discover_providers(ctx)?;
-    if providers.is_empty() {
-        return Err(CliError::failure("No providers found; run `ghost model login <provider>` directly."));
-    }
-    let rows: Vec<Vec<String>> = providers
-        .iter()
-        .enumerate()
-        .map(|(index, (provider, signed_in))| {
-            vec![(index + 1).to_string(), provider.clone(), if *signed_in { "signed in".to_string() } else { String::new() }]
-        })
-        .collect();
-    ctx.out(&format!("{}\n", table(&rows, None)));
-    ctx.out("Provider number or name (Enter cancels): ");
-    let typed = typed_line(&mut ctx.runtime.stdin.reader);
-    if typed.is_empty() {
-        return Ok(EXIT_SUCCESS);
-    }
-    let provider = typed
-        .parse::<usize>()
-        .ok()
-        .and_then(|number| providers.get(number.checked_sub(1)?))
-        .or_else(|| providers.iter().find(|(name, _)| name == &typed))
-        .map(|(name, _)| name.clone())
-        .ok_or_else(|| CliError::usage(format!("\"{typed}\" is not a listed provider; nothing was changed.")))?;
-    let mut args = vec![provider.clone()];
-    let mut has_flag = false;
-    for flag in ["api-key", "no-browser"] {
-        if ctx.parsed.boolean(flag) {
-            args.push(format!("--{flag}"));
-            has_flag = true;
-        }
-    }
-    if !has_flag {
-        ctx.out("Sign-in method — 1 default, 2 API key, 3 no browser [1]: ");
-        match typed_line(&mut ctx.runtime.stdin.reader).as_str() {
-            "" | "1" | "default" => {}
-            "2" | "api-key" | "--api-key" => args.push("--api-key".to_string()),
-            "3" | "no-browser" | "--no-browser" => args.push("--no-browser".to_string()),
-            other => return Err(CliError::usage(format!("\"{other}\" is not 1, 2, or 3; nothing was changed."))),
-        }
-    }
-    let status = provider_for_owner(ctx, "login", &args)?
-        .status()
-        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
-    if !status.success() {
-        return Ok(1);
-    }
-    // Offer the signed-in provider's latest models so the owner can switch immediately.
-    let models: Vec<(String, String)> = provider_models(ctx, &[])?.into_iter().map(|(p, m, _)| (p, m)).collect();
-    let offered: Vec<String> = latest_versions(&models).into_iter().filter(|(of, _)| of == &provider).map(|(_, model)| model).collect();
-    if offered.is_empty() {
-        return Ok(EXIT_SUCCESS);
-    }
-    let rows: Vec<Vec<String>> = offered.iter().enumerate().map(|(index, model)| vec![(index + 1).to_string(), model.clone()]).collect();
-    ctx.out(&format!("\n{}\n", table(&rows, None)));
-    ctx.out("Model to use (Enter keeps current): ");
-    let typed = typed_line(&mut ctx.runtime.stdin.reader);
-    if typed.is_empty() {
-        return Ok(EXIT_SUCCESS);
-    }
-    let model = typed
-        .parse::<usize>()
-        .ok()
-        .and_then(|number| offered.get(number.checked_sub(1)?))
-        .or_else(|| offered.iter().find(|name| *name == &typed))
-        .cloned()
-        .ok_or_else(|| CliError::usage(format!("\"{typed}\" is not a number from 1 to {}; model was not changed.", offered.len())))?;
-    let body = ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": format!("{provider}/{model}") })))?;
-    let machine = ctx.client()?.machine().map(str::to_string);
-    let sentence = format!("{}\n", answers(&body["model"], machine.as_deref()));
-    ctx.emit(&body, || Rendered::Secondary(sentence));
-    Ok(EXIT_SUCCESS)
-}
-
-/// `ghost model logout <provider>`: remove stored credentials for `provider` from `~/.pi/agent/auth.json`.
-fn sign_out(ctx: &mut Context) -> Result<i32, CliError> {
-    let Some(provider) = ctx.parsed.positionals.get(1).cloned() else {
-        return Err(CliError::usage("ghost model logout <provider>: name a signed-in provider to sign out of (`ghost model providers` lists them)."));
-    };
-    if !valid_provider(&provider) {
-        return Err(CliError::usage(format!("Invalid provider name \"{provider}\"; run `ghost model providers` to list valid providers.")));
-    }
-    let ran = provider_for_owner(ctx, "logout", std::slice::from_ref(&provider))?
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| CliError::failure(format!("Ghost's provider bridge could not be run: {error}")))?;
-    if !ran.status.success() {
-        let stderr = String::from_utf8_lossy(&ran.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&ran.stdout).trim().to_string();
-        let why = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("Could not sign out of {provider}.")
-        };
-        return Err(CliError::failure(why));
-    }
-    ctx.emit(&json!({ "provider": provider, "loggedOut": true }), || Rendered::Secondary(format!("Signed out of {provider}.\n")));
-    Ok(EXIT_SUCCESS)
-}
-
 pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
     let chosen = ctx.parsed.positionals.first().cloned();
-    if ctx.parsed.positionals.len() > 1 && !matches!(chosen.as_deref(), Some("list" | "login" | "logout")) {
-        return Err(CliError::usage("ghost model takes a second word only after list, login, or logout."));
-    }
-    for flag in ["api-key", "no-browser"] {
-        if ctx.parsed.boolean(flag) && chosen.as_deref() != Some("login") {
-            return Err(CliError::usage(format!("--{flag} is only for `ghost model login`.")));
-        }
+    if ctx.parsed.positionals.len() > 1 && chosen.as_deref() != Some("list") {
+        return Err(CliError::usage("ghost model takes extra words only after `list`."));
     }
     let body = match chosen.as_deref() {
         None => json!({ "model": ctx.request("GET", "/api/ghost", None)?.get("model").cloned().unwrap_or(Value::Bool(false)) }),
-        Some("local") => ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "local" })))?,
+        Some("default" | "local") => ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "default" })))?,
+        Some("list") => return listed_models(ctx),
         Some(said) if crate::config::model_choice(said).is_some_and(|named| named.is_some()) => {
             ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": said })))?
         }
-        Some("list") => return listed_models(ctx),
-        Some("providers") => return providers_command(ctx),
-        Some("login") => return sign_in(ctx),
-        Some("logout") => return sign_out(ctx),
         Some(other) => {
             return Err(CliError::usage(format!(
-                "ghost model does not know \"{other}\"; use local, a cloud model as `ghost model list` names it (<provider>/<model>), list, providers, login, or logout."
+                "ghost model does not know \"{other}\"; use default, a model id as `ghost model list` names it, or list."
             )));
         }
     };
@@ -773,54 +567,5 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
         Some(_) => Rendered::Secondary(sentence),
         None => Rendered::Both { human: sentence, quiet: format!("{}\n", body["model"]["where"].as_str().unwrap_or("none")) },
     });
-    Ok(EXIT_SUCCESS)
-}
-
-// ── Hooks ───────────────────────────────────────────────────────────────
-
-/// The `(event, name, description)` of every hook in a `hooks.json` document,
-/// admitted by the daemon's own rules and refusals, so `ghost hooks` never
-/// lists what ghostd would not run.
-fn hook_rows(document: &Value, path: &str) -> Result<Vec<Vec<String>>, CliError> {
-    let hooks = crate::hooks::parse_hooks_document(document, path).map_err(CliError::failure)?;
-    Ok(hooks.into_iter().map(|hook| vec![crate::hooks::SESSION_STOP.to_string(), hook.name, hook.description]).collect())
-}
-
-/// `ghost hooks [status|show|set <file>]` over the daemon's `hooks.json`.
-pub fn hooks_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let (action, file) = action_and_file(ctx, "status");
-    let body = match (action.as_str(), file) {
-        ("status" | "show", Some(_)) => return Err(CliError::usage(format!("ghost hooks {action} takes no further arguments"))),
-        ("status" | "show", None) => ctx.request("GET", "/api/hooks/config", None)?,
-        ("set", None) => return Err(CliError::usage("ghost hooks set needs a JSON file path")),
-        ("set", Some(file)) => {
-            let document = read_argument_json(&file)?;
-            ctx.request("PUT", "/api/hooks/config", Some(&document))?
-        }
-        _ => return Err(CliError::usage(format!("ghost hooks does not know \"{action}\"; use status, show, or set."))),
-    };
-    let there = ctx.elsewhere()?;
-    let rendered = if ctx.parsed.boolean("json") {
-        // --json prints the API body as it came, unexamined.
-        Rendered::Secondary(String::new())
-    } else if action == "show" {
-        primary(format!("{}\n", serde_json::to_string_pretty(&body).unwrap_or_default()))
-    } else {
-        let path = body["path"].as_str().unwrap_or("hooks.json");
-        let rows = hook_rows(&body["document"], path)?;
-        if action == "set" {
-            Rendered::Secondary(format!("Replaced {path}{there} ({} {}).\n", rows.len(), if rows.len() == 1 { "hook" } else { "hooks" }))
-        } else {
-            Rendered::Both {
-                human: if rows.is_empty() {
-                    "No hooks configured.\n".to_string()
-                } else {
-                    format!("{}\n", table(&rows, Some(&["EVENT", "NAME", "DESCRIPTION"])))
-                },
-                quiet: rows.iter().map(|row| format!("{}\n", row[1])).collect(),
-            }
-        }
-    };
-    ctx.emit(&body, || rendered);
     Ok(EXIT_SUCCESS)
 }
