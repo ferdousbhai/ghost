@@ -561,7 +561,7 @@ function renderForYou(host, data) {
     const body = el("button", "fy-body");
     body.type = "button";
     const head = el("div", "fy-head");
-    const badge = item.kind === "inbox" ? `${item.action} · ${item.source}` : `${item.kind} · ${item.source}`;
+    const badge = item.kind === "inbox" || item.kind === "source" ? `${item.action} · ${item.source}` : `${item.kind} · ${item.source}`;
     head.append(el("span", "tag", badge), el("span", "fy-title", item.title || ""));
     body.append(head);
     const meta = [item.from, item.due ? `due ${item.due}` : "", item.snippet].filter(Boolean).join(" — ");
@@ -573,7 +573,30 @@ function renderForYou(host, data) {
       }
       prompt.focus();
     };
-    const dismiss = el("button", "fy-dismiss", "×");
+    const actions = el("div", "fy-actions");
+    if (item.kind === "reminder") {
+      const done = el("button", "fy-btn", "✓");
+      done.type = "button";
+      done.setAttribute("aria-label", "Complete reminder");
+      done.onclick = () => {
+        row.remove();
+        api(host, "/for-you/done", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: item.id }),
+        }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
+      };
+      actions.append(done);
+    }
+    if (item.open?.kind === "url" && typeof item.open.url === "string" && /^https:\/\/[^\s]+$/.test(item.open.url)) {
+      const link = el("a", "fy-btn", "↗");
+      link.href = item.open.url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.setAttribute("aria-label", "Open link");
+      actions.append(link);
+    }
+    const dismiss = el("button", "fy-btn", "×");
     dismiss.type = "button";
     dismiss.setAttribute("aria-label", "Dismiss");
     dismiss.onclick = () => {
@@ -584,7 +607,8 @@ function renderForYou(host, data) {
         body: JSON.stringify({ id: item.id }),
       }).then(() => loadForYou(host, null, false), () => {});
     };
-    row.append(body, dismiss);
+    actions.append(dismiss);
+    row.append(body, actions);
     return row;
   }));
   box.hidden = false;

@@ -243,6 +243,16 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         logger: logger.child(json!({ "part": "inbox" })),
     };
     crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
+    // Periodic read-only snapshot sources (`sources` in config.json) feed For you (`sources_poll.rs`).
+    let polled_host = host.clone();
+    let pollers = crate::sources_poll::Pollers {
+        for_you: host.for_you_store(),
+        env: env.clone(),
+        home: home.to_path_buf(),
+        changed: Arc::new(move || polled_host.sources_changed()),
+        logger: logger.child(json!({ "part": "sources" })),
+    };
+    crate::sources_poll::watch(pollers, config.config_path.clone(), watching.clone());
     let summary = json!({
         "url": format!("http://127.0.0.1:{}", config.port),
         "home": config.home.to_string_lossy(),

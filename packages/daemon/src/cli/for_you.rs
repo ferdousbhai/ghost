@@ -1,8 +1,11 @@
-//! `ghost for-you`: inspect, refresh, post to, or dismiss items from the
-//! decision-filtered For you feed (CONTRACTS.md "For you").
+//! `ghost for-you`: inspect, refresh, post to, open locally, tick off reminders,
+//! or dismiss items from the decision-filtered For you feed (CONTRACTS.md "For you").
 use super::output::Rendered;
-use super::{CliError, Context, EXIT_SUCCESS};
+use super::{CliError, Context, EXIT_NOT_FOUND, EXIT_SUCCESS};
+use crate::for_you::OpenTarget;
 use serde_json::{Map, Value, json};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -13,7 +16,7 @@ fn format_item_line(item: &Value) -> String {
     let action = item["action"].as_str().unwrap_or("fyi");
     let due = item["due"].as_str();
     let tag = match kind {
-        "inbox" => format!("{action} · {source}"),
+        "inbox" | "source" => format!("{action} · {source}"),
         "reminder" => match due {
             Some(due) => format!("reminder · due {due} · {source}"),
             None => format!("reminder · {source}"),
@@ -34,17 +37,26 @@ pub fn for_you_command(ctx: &mut Context) -> Result<i32, CliError> {
     match sub {
         None => list_for_you(ctx),
         Some("add") => add_for_you(ctx),
+        Some("open") => open_for_you(ctx),
+        Some("done") => done_for_you(ctx),
         Some("dismiss") => dismiss_for_you(ctx),
-        Some(other) => Err(CliError::usage(format!("ghost for-you does not know \"{other}\"; use no subcommand, add <title>, or dismiss <id>."))),
+        Some(other) => Err(CliError::usage(format!(
+            "ghost for-you does not know \"{other}\"; use no subcommand, add <title>, open <id>, done <id>, or dismiss <id>."
+        ))),
     }
 }
 
-fn list_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    for flag in ["undo", "source", "from", "snippet", "kind", "id"] {
+fn reject_flags(ctx: &Context, flags: &[&str], where_used: &str) -> Result<(), CliError> {
+    for flag in flags {
         if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
-            return Err(CliError::usage(format!("--{flag} is not valid when listing `ghost for-you`.")));
+            return Err(CliError::usage(format!("--{flag} is not valid with `{where_used}`.")));
         }
     }
+    Ok(())
+}
+
+fn list_for_you(ctx: &mut Context) -> Result<i32, CliError> {
+    reject_flags(ctx, &["undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you")?;
     let refresh = ctx.parsed.boolean("refresh");
     let body = if refresh {
         let timeout = if ctx.timeout == crate::client::CONTROL_TIMEOUT { REFRESH_TIMEOUT } else { ctx.timeout };
@@ -77,18 +89,16 @@ fn list_for_you(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn add_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    for flag in ["refresh", "undo"] {
-        if ctx.parsed.boolean(flag) {
-            return Err(CliError::usage(format!("--{flag} is not valid with `ghost for-you add`.")));
-        }
-    }
+    reject_flags(ctx, &["refresh", "undo"], "ghost for-you add")?;
     let title = ctx.parsed.positionals[1..].join(" ").trim().to_string();
     if title.is_empty() {
-        return Err(CliError::usage("ghost for-you add <title> [--source <name>] [--from <who>] [--snippet <text>] [--kind <kind>] [--id <id>]"));
+        return Err(CliError::usage(
+            "ghost for-you add <title> [--source <name>] [--from <who>] [--snippet <text>] [--url <https://...>] [--kind <kind>] [--id <id>]",
+        ));
     }
     let mut payload = Map::new();
     payload.insert("title".to_string(), Value::String(title));
-    for key in ["source", "from", "snippet", "kind", "id"] {
+    for key in ["source", "from", "snippet", "kind", "id", "url"] {
         if let Some(value) = ctx.parsed.string(key) {
             payload.insert(key.to_string(), Value::String(value.to_string()));
         }
@@ -99,12 +109,65 @@ fn add_for_you(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-fn dismiss_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    for flag in ["refresh", "source", "from", "snippet", "kind", "id"] {
-        if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
-            return Err(CliError::usage(format!("--{flag} is not valid with `ghost for-you dismiss`.")));
-        }
+fn done_for_you(ctx: &mut Context) -> Result<i32, CliError> {
+    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you done")?;
+    if ctx.parsed.positionals.len() != 2 {
+        return Err(CliError::usage("ghost for-you done <id>"));
     }
+    let id = ctx.parsed.positionals[1].clone();
+    let body = ctx.request("POST", "/api/for-you/done", Some(&json!({ "id": id })))?;
+    ctx.emit(&body, || Rendered::Secondary(format!("Completed {id}.\n")));
+    Ok(EXIT_SUCCESS)
+}
+
+fn open_for_you(ctx: &mut Context) -> Result<i32, CliError> {
+    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you open")?;
+    if ctx.parsed.positionals.len() != 2 {
+        return Err(CliError::usage("ghost for-you open <id>"));
+    }
+    if ctx.client()?.machine().is_some() {
+        return Err(CliError::failure("Opening For you items works only for this machine's ghost."));
+    }
+    let id = ctx.parsed.positionals[1].clone();
+    let feed = ctx.request("GET", "/api/for-you", None)?;
+    let Some(item) = feed["items"].as_array().and_then(|items| items.iter().find(|entry| entry["id"].as_str() == Some(id.as_str()))) else {
+        return Err(CliError { exit_code: EXIT_NOT_FOUND, message: format!("No For you item matches {id}.") });
+    };
+    let Some(target) = item.get("open").and_then(OpenTarget::from_json) else {
+        return Err(CliError::failure(format!("Item {id} has no local opener.")));
+    };
+    let (program, args): (String, Vec<String>) = match &target {
+        OpenTarget::App { app, id: open_id } => (app.clone(), vec!["open".to_string(), open_id.clone()]),
+        OpenTarget::Url(url) => ("xdg-open".to_string(), vec![url.clone()]),
+        OpenTarget::File(raw_path) => {
+            let docs = crate::xdg::documents_dir(ctx.runtime.env, ctx.runtime.home);
+            let canonical_docs =
+                std::fs::canonicalize(&docs).map_err(|err| CliError::failure(format!("Cannot inspect Documents directory: {err}")))?;
+            let canonical_file =
+                std::fs::canonicalize(Path::new(raw_path)).map_err(|err| CliError::failure(format!("Cannot open {raw_path}: {err}")))?;
+            if !canonical_file.starts_with(&canonical_docs) || !canonical_file.is_file() {
+                return Err(CliError::failure("Refusing to open a file outside the Documents directory."));
+            }
+            ("xdg-open".to_string(), vec![canonical_file.to_string_lossy().into_owned()])
+        }
+    };
+    let resolved = crate::env::which(&program, ctx.runtime.env).ok_or_else(|| CliError::failure(format!("Cannot find `{program}` on PATH.")))?;
+    Command::new(resolved)
+        .args(&args)
+        .env_clear()
+        .envs(ctx.runtime.env.iter())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| CliError::failure(format!("Failed to launch {program}: {err}")))?;
+    let body = json!({ "ok": true, "id": id, "open": target.to_json() });
+    ctx.emit(&body, || Rendered::Secondary(format!("Opened {id}.\n")));
+    Ok(EXIT_SUCCESS)
+}
+
+fn dismiss_for_you(ctx: &mut Context) -> Result<i32, CliError> {
+    reject_flags(ctx, &["refresh", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you dismiss")?;
     if ctx.parsed.positionals.len() != 2 {
         return Err(CliError::usage("ghost for-you dismiss <id> [--undo]"));
     }

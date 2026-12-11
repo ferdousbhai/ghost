@@ -53,16 +53,40 @@ pub struct Item {
     pub at: i64,
     pub from: String,
     pub line: String,
+    /// Optional native app opener metadata derived from the watch command and event payload.
+    pub app: Option<String>,
+    pub open_id: Option<String>,
+    /// Optional validated `https://` URL carried by the event payload.
+    pub url: Option<String>,
 }
 
 impl Item {
     pub fn to_json(&self) -> Value {
-        json!({ "source": self.source, "id": self.id, "at": self.at, "from": self.from, "line": self.line })
+        let mut obj = json!({ "source": self.source, "id": self.id, "at": self.at, "from": self.from, "line": self.line });
+        if let Some(app) = &self.app {
+            obj["app"] = json!(app);
+        }
+        if let Some(open_id) = &self.open_id {
+            obj["openId"] = json!(open_id);
+        }
+        if let Some(url) = &self.url {
+            obj["url"] = json!(url);
+        }
+        obj
     }
 
     fn from_json(value: &Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
-        Some(Self { source: text("source")?, id: text("id")?, at: value["at"].as_i64()?, from: text("from")?, line: text("line")? })
+        Some(Self {
+            source: text("source")?,
+            id: text("id")?,
+            at: value["at"].as_i64()?,
+            from: text("from")?,
+            line: text("line")?,
+            app: text("app"),
+            open_id: text("openId"),
+            url: text("url").filter(|u| crate::for_you::valid_https_url(u)),
+        })
     }
 }
 
@@ -101,7 +125,7 @@ fn one_line(text: &str, max: usize) -> String {
 
 /// An event line as an item: who it is from and its first line, by the names the apps use for them. None for a
 /// line that says nothing to keep (an error, a line with no words, the owner's own message).
-fn item(source: &str, line: &Value, now_ms: i64) -> Option<Item> {
+fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: Option<&str>) -> Option<Item> {
     if !line.is_object() || line.get("event").is_some_and(|event| event == "error") || field(line, &["from_me"]) == Some(&json!(true)) {
         return None;
     }
@@ -131,7 +155,10 @@ fn item(source: &str, line: &Value, now_ms: i64) -> Option<Item> {
     };
     let at = field(line, &["at", "last_at"]).and_then(|at| at.as_i64().or_else(|| crate::clock::parse_rfc3339(at.as_str()?)));
     let at = at.filter(|at| *at > 0).unwrap_or(now_ms);
-    Some(Item { source: source.to_string(), id, at, from: one_line(&from, MAX_FROM), line: one_line(said, MAX_LINE) })
+    let open_id = app.and_then(|a| crate::for_you::derive_app_open_id(a, subcommand, &id, line));
+    let app = open_id.as_ref().and(app).map(str::to_string);
+    let url = crate::for_you::extract_https_url(line);
+    Some(Item { source: source.to_string(), id, at, from: one_line(&from, MAX_FROM), line: one_line(said, MAX_LINE), app, open_id, url })
 }
 
 /// What a turn is told arrived: one line an item, oldest first, inside `<inbox>`, where a closing tag in a line
@@ -199,10 +226,16 @@ impl Inbox {
     }
 
     /// Take in one line a source's watcher printed; true when it was kept.
+    #[cfg(test)]
     pub fn take_in(&self, source: &str, line: &str) -> bool {
+        self.take_in_from(source, line, None, None)
+    }
+
+    /// Take in one line from a watcher command (`app`, optional `subcommand`); true when kept.
+    pub fn take_in_from(&self, source: &str, line: &str, app: Option<&str>, subcommand: Option<&str>) -> bool {
         let Ok(line) = serde_json::from_str::<Value>(line.trim()) else { return false };
         let now = crate::clock::now_ms();
-        let Some(item) = item(source, &line, now) else { return false };
+        let Some(item) = item(source, &line, now, app, subcommand) else { return false };
         let mut state = self.state.lock().unwrap();
         // Where its watcher starts again: no later than now, whatever the line says.
         let since = state.since.entry(source.to_string()).or_insert(0);
@@ -342,6 +375,7 @@ pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) {
 /// time an item was kept. The watcher is a process ghostd started, and ends with it.
 fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: Abort) {
     let Watchers { inbox, env, home, changed, .. } = watchers.clone();
+    let (app, subcommand) = crate::for_you::command_app_parts(&command, None);
     std::thread::spawn(move || {
         let mut quick = 0;
         while !stop.is_aborted() {
@@ -367,7 +401,7 @@ fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: 
                     let mut pos = 0;
                     while let Some(rel) = partial[pos..].find('\n') {
                         let line = &partial[pos..pos + rel];
-                        if inbox.take_in(&source, line) {
+                        if inbox.take_in_from(&source, line, app.as_deref(), subcommand.as_deref()) {
                             changed();
                         }
                         pos += rel + 1;
@@ -421,27 +455,36 @@ mod tests {
     #[test]
     fn an_item_is_who_it_is_from_and_its_first_line_by_the_names_the_apps_use() {
         let now = 5;
-        let mail = item("mail", &serde_json::from_str(MAIL).unwrap(), now).unwrap();
+        let mail = item("mail", &serde_json::from_str(MAIL).unwrap(), now, Some("cloudmail"), Some("watch")).unwrap();
         assert_eq!(
             mail,
-            Item { source: "mail".into(), id: "t_1".into(), at: 1_761_280_773_000, from: "Dana Putri".into(), line: "Lunch tomorrow?".into() }
+            Item {
+                source: "mail".into(),
+                id: "t_1".into(),
+                at: 1_761_280_773_000,
+                from: "Dana Putri".into(),
+                line: "Lunch tomorrow?".into(),
+                app: Some("cloudmail".into()),
+                open_id: Some("t_1".into()),
+                url: None,
+            }
         );
-        let chat = item("whatsapp", &serde_json::from_str(CHAT).unwrap(), now).unwrap();
-        assert_eq!((chat.from.as_str(), chat.id.as_str()), ("Sara (Book club)", "3EB0"));
+        let chat = item("whatsapp", &serde_json::from_str(CHAT).unwrap(), now, Some("wacli"), Some("watch")).unwrap();
+        assert_eq!((chat.from.as_str(), chat.id.as_str(), chat.open_id.as_deref()), ("Sara (Book club)", "3EB0", Some("Personal/3EB0")));
         // A sender with no name is their address, by either name the apps give it (`cloudmail watch` says `email`).
         for from in [json!({ "name": "", "email": "dana@example.com" }), json!({ "address": "dana@example.com" })] {
-            assert_eq!(item("mail", &json!({ "id": "1", "from": from, "subject": "Hi" }), now).unwrap().from, "dana@example.com");
+            assert_eq!(item("mail", &json!({ "id": "1", "from": from, "subject": "Hi" }), now, None, None).unwrap().from, "dana@example.com");
         }
         // A line that holds its item one object down beside another object (a mailbox, a calendar): the item is
         // the line's own id, its sender is the one who wrote it, and its time may be in words.
         let held = json!({ "change": "added", "at": "2025-10-24T04:39:33Z", "box": { "id": 1, "kind": "inbox", "name": "Inbox" }, "posting_id": 71, "new": true,
-            "posting": { "id": 71, "name": "Lunch tomorrow?", "creator": { "name": "Dana Putri", "email_address": "dana@example.com" }, "summary": "Are you free at noon" } });
-        let held = item("hey", &held, now).unwrap();
+            "posting": { "id": 71, "name": "Lunch tomorrow?", "creator": { "name": "Dana Putri", "email_address": "dana@example.com" }, "summary": "Are you free at noon", "app_url": "https://app.hey.com/topics/71" } });
+        let held = item("hey", &held, now, Some("hey"), Some("watch")).unwrap();
         assert_eq!(
-            (held.id.as_str(), held.at, held.from.as_str(), held.line.as_str()),
-            ("71", 1_761_280_773_000, "Dana Putri", "Are you free at noon")
+            (held.id.as_str(), held.at, held.from.as_str(), held.line.as_str(), held.url.as_deref()),
+            ("71", 1_761_280_773_000, "Dana Putri", "Are you free at noon", Some("https://app.hey.com/topics/71"))
         );
-        assert_eq!(item("hey", &json!({ "change": "ready", "at": "2025-10-24T04:39:33Z" }), now), None);
+        assert_eq!(item("hey", &json!({ "change": "ready", "at": "2025-10-24T04:39:33Z" }), now, None, None), None);
         // Nothing to keep: an error, the owner's own message, a line with no words, a line that is no object.
         for nothing in [
             json!({ "event": "error", "code": "x", "message": "the worker is down" }),
@@ -449,10 +492,10 @@ mod tests {
             json!({ "id": "1", "from": "Sara", "text": "  " }),
             json!("words"),
         ] {
-            assert_eq!(item("x", &nothing, now), None, "{nothing}");
+            assert_eq!(item("x", &nothing, now, None, None), None, "{nothing}");
         }
         // No more of anyone's words than a line, and none of its control characters; no time of its own, the time it was read.
-        let long = item("x", &json!({ "from": "A\u{7}B", "text": format!("{}\nmore", "w".repeat(400)) }), now).unwrap();
+        let long = item("x", &json!({ "from": "A\u{7}B", "text": format!("{}\nmore", "w".repeat(400)) }), now, None, None).unwrap();
         assert_eq!((long.from.as_str(), text::len(&long.line), long.line.ends_with('…'), long.at), ("A B", MAX_LINE, true, now));
         assert!(!long.id.is_empty());
     }
@@ -460,23 +503,35 @@ mod tests {
     /// The lines of `icloud mail watch`, `icloud calendar watch` and `icloud reminders watch`, as their `--help` says.
     #[test]
     fn icloud_watchers_lines_are_items() {
-        let line = |source: &str, line: Value| {
-            let kept = item(source, &line, 5).unwrap();
-            (kept.id, kept.at, kept.from, kept.line)
+        let line = |source: &str, sub: &str, line: Value| {
+            let kept = item(source, &line, 5, Some("icloud"), Some(sub)).unwrap();
+            (kept.id, kept.at, kept.from, kept.line, kept.open_id)
         };
         let mail = json!({ "source": "mail", "id": "t7", "at": 1_761_280_773_000_i64, "from": "Dana Putri", "subject": "Lunch tomorrow?",
             "text": "Are you free at noon", "unread": true });
-        assert_eq!(line("mail", mail), ("t7".into(), 1_761_280_773_000, "Dana Putri".into(), "Lunch tomorrow?".into()));
+        assert_eq!(
+            line("mail", "mail", mail),
+            ("t7".into(), 1_761_280_773_000, "Dana Putri".into(), "Lunch tomorrow?".into(), Some("mail:t7".into()))
+        );
         let event = json!({ "source": "calendar", "id": "p1/e1~1761281400000|10", "at": 1_761_280_800_000_i64, "from": "Work", "title": "Standup",
             "text": "Standup · in 10 min · 09:00–09:15 · Work", "event": "p1/e1", "start": "2025-10-24T04:50:00Z",
             "end": "2025-10-24T05:05:00Z", "minutes_before": 10 });
         assert_eq!(
-            line("calendar", event),
-            ("p1/e1~1761281400000|10".into(), 1_761_280_800_000, "Work".into(), "Standup · in 10 min · 09:00–09:15 · Work".into())
+            line("calendar", "calendar", event),
+            (
+                "p1/e1~1761281400000|10".into(),
+                1_761_280_800_000,
+                "Work".into(),
+                "Standup · in 10 min · 09:00–09:15 · Work".into(),
+                Some("calendar:p1/e1".into()),
+            )
         );
         let due = json!({ "source": "reminders", "id": "r1|1761280800000", "at": 1_761_280_800_000_i64, "from": "Home", "title": "Pay rent",
             "text": "Pay rent · due 09:00", "all_day": false });
-        assert_eq!(line("reminders", due), ("r1|1761280800000".into(), 1_761_280_800_000, "Home".into(), "Pay rent · due 09:00".into()));
+        assert_eq!(
+            line("reminders", "reminders", due),
+            ("r1|1761280800000".into(), 1_761_280_800_000, "Home".into(), "Pay rent · due 09:00".into(), Some("reminders:r1".into()))
+        );
         // Each takes the time to start again from as `--since <unix ms>`, which ghostd adds.
         let command: Vec<String> = ["icloud", "mail", "watch"].map(str::to_string).to_vec();
         assert_eq!(run_of(&command, Some(1_761_280_773_000)), ["icloud", "mail", "watch", "--since", "1761280773000"]);

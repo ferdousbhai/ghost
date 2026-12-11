@@ -500,10 +500,16 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     // Turn on a decision model so ambient & turn-time filtering run.
     assert_eq!(daemon.put("/api/ghost/decision-model", &json!({ "model": "google/gemini-decision-1" })).status, 200);
 
-    // Post a sub-agent/worker outcome into For you.
+    // Post a sub-agent/worker outcome into For you (with a validated https:// URL).
     let posted = daemon.post(
         "/api/for-you",
-        &json!({ "id": "worker:ci-fix", "source": "ci-fix", "title": "Branch fix/auth is green", "snippet": "397 tests passed" }),
+        &json!({
+            "id": "worker:ci-fix",
+            "source": "ci-fix",
+            "title": "Branch fix/auth is green",
+            "snippet": "397 tests passed",
+            "url": "https://github.com/ferdousbhai/ghost/pull/1"
+        }),
     );
     assert_eq!(posted.status, 201);
     assert_eq!(posted.json()["item"]["id"], "worker:ci-fix");
@@ -514,9 +520,13 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     let body = refreshed.json();
     assert_eq!(body["filtered"], true);
     let items = body["items"].as_array().unwrap();
-    assert!(items.iter().any(|i| i["id"] == "worker:ci-fix"), "{body}");
-    assert!(items.iter().any(|i| i["kind"] == "note" && i["title"] == "Ferry"), "{body}");
-    assert!(items.iter().any(|i| i["kind"] == "reminder" && i["due"] == "2026-12-12"), "{body}");
+    let worker_item = items.iter().find(|i| i["id"] == "worker:ci-fix").expect("worker item");
+    assert_eq!(worker_item["open"], json!({ "kind": "url", "url": "https://github.com/ferdousbhai/ghost/pull/1" }));
+    let note_item = items.iter().find(|i| i["kind"] == "note" && i["title"] == "Ferry").expect("note item");
+    assert_eq!(note_item["open"]["kind"], "file");
+    let reminder_item = items.iter().find(|i| i["kind"] == "reminder" && i["due"] == "2026-12-12").expect("reminder item");
+    assert_eq!(reminder_item["open"]["kind"], "file");
+    let reminder_id = reminder_item["id"].as_str().unwrap().to_string();
 
     // Dismissing hides the item until restored with undo.
     let dismissed = daemon.post("/api/for-you/dismiss", &json!({ "id": "note:Ferry.md" }));
@@ -548,8 +558,17 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     std::fs::write(docs.join("Notes/Ferry.md"), "# Ferry\nMoved to 10:30 from south pier.\n").unwrap();
     assert!(daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
 
+    // Completing a reminder ticks `- [ ]` to `- [x]` atomically and drops it from For you.
+    let done = daemon.post("/api/for-you/done", &json!({ "id": reminder_id }));
+    assert_eq!((done.status, done.json()["ok"].clone()), (200, json!(true)));
+    assert_eq!(std::fs::read_to_string(docs.join("Reminders/Trips.md")).unwrap(), "- [x] Confirm ferry tickets 📅 2026-12-12\n");
+    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == reminder_id));
+    assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": reminder_id })).status, 404);
+
     // Invalid payloads return 400.
     assert_eq!(daemon.post("/api/for-you", &json!({ "title": "   " })).status, 400);
+    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "Bad link", "url": "javascript:alert(1)" })).status, 400);
+    assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": "-bad" })).status, 400);
     assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "-bad" })).status, 400);
 }
 
@@ -1073,6 +1092,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/inbox", &["GET"]),
     ("/api/for-you", &["GET", "POST"]),
     ("/api/for-you/refresh", &["POST"]),
+    ("/api/for-you/done", &["POST"]),
     ("/api/for-you/dismiss", &["POST"]),
     ("/api/remote/whoami", &["GET"]),
     ("/api/remote/machines", &["GET"]),

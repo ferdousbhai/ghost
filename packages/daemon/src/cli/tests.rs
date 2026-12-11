@@ -2010,11 +2010,46 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
 }
 
 #[test]
-fn for_you_cli_lists_refreshes_posts_and_dismisses_items() {
+fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
+    let docs_dir = std::env::temp_dir().join(format!("ghost-cli-fy-{}", crate::random::uuid()));
+    std::fs::create_dir_all(docs_dir.join("Notes")).unwrap();
+    let note_file = docs_dir.join("Notes/Launch.md");
+    std::fs::write(&note_file, "# Launch\n").unwrap();
+    let outside_file = docs_dir.join("../outside-secret.md");
+    std::fs::write(&outside_file, "secret").unwrap();
+
+    let bin_dir = docs_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let calls_log = docs_dir.join("open-calls.log");
+    for prog in ["cloudmail", "xdg-open"] {
+        let stub = bin_dir.join(prog);
+        std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s:%s\\n' '{prog}' \"$*\" >> '{}'\n", calls_log.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     let sample = json!({
         "items": [
-            { "id": "worker:deploy", "kind": "worker", "source": "deploy", "title": "CI passed", "from": "", "snippet": "branch fix/auth", "due": null, "at": 1000, "scored": true, "action": "handle", "priority": 3.2, "keep": 0.94, "confidence": 0.9 },
-            { "id": "inbox:mail:1", "kind": "inbox", "source": "mail", "title": "Lunch?", "from": "Dana", "snippet": "", "due": null, "at": 2000, "scored": true, "action": "handle", "priority": 2.8, "keep": 0.88, "confidence": 0.85 }
+            {
+                "id": "worker:deploy", "kind": "worker", "source": "deploy", "title": "CI passed", "from": "", "snippet": "branch fix/auth",
+                "due": null, "at": 1000, "scored": true, "action": "handle", "priority": 3.2, "keep": 0.94, "confidence": 0.9,
+                "open": { "kind": "url", "url": "https://github.com/ferdousbhai/ghost/pull/1" }
+            },
+            {
+                "id": "inbox:mail:1", "kind": "inbox", "source": "mail", "title": "Lunch?", "from": "Dana", "snippet": "",
+                "due": null, "at": 2000, "scored": true, "action": "handle", "priority": 2.8, "keep": 0.88, "confidence": 0.85,
+                "open": { "kind": "app", "app": "cloudmail", "id": "t_42" }
+            },
+            {
+                "id": "note:Launch.md", "kind": "note", "source": "Launch.md", "title": "Launch", "from": "", "snippet": "",
+                "due": null, "at": 3000, "scored": true, "action": "fyi", "priority": 1.2, "keep": 0.6, "confidence": 0.8,
+                "open": { "kind": "file", "path": note_file.to_string_lossy() }
+            },
+            {
+                "id": "note:escape", "kind": "note", "source": "escape", "title": "Escape", "from": "", "snippet": "",
+                "due": null, "at": 3001, "scored": true, "action": "fyi", "priority": 1.0, "keep": 0.6, "confidence": 0.8,
+                "open": { "kind": "file", "path": outside_file.to_string_lossy() }
+            }
         ],
         "filtered": true,
         "filteredCount": 5,
@@ -2029,6 +2064,10 @@ fn for_you_cli_lists_refreshes_posts_and_dismisses_items() {
         "POST /api/for-you" => {
             let body = request.body.as_ref().unwrap();
             responder.json(201, &json!({ "item": { "id": "worker:deploy:abc", "title": body["title"] } }))
+        }
+        "POST /api/for-you/done" => {
+            let id = request.body.as_ref().and_then(|b| b["id"].as_str()).unwrap_or("");
+            responder.json(200, &json!({ "ok": true, "id": id }))
         }
         "POST /api/for-you/dismiss" => {
             let undo = request.body.as_ref().and_then(|b| b["undo"].as_bool()).unwrap_or(false);
@@ -2050,21 +2089,71 @@ fn for_you_cli_lists_refreshes_posts_and_dismisses_items() {
     assert_eq!(refreshed.code, 0);
     assert_eq!(daemon.requests().last().map(|(l, _)| l.as_str()), Some("POST /api/for-you/refresh"));
 
-    let added = daemon.run(&["for-you", "add", "CI", "fixed", "--source", "deploy", "--snippet", "All green"]);
+    let added = daemon.run(&[
+        "for-you",
+        "add",
+        "CI",
+        "fixed",
+        "--source",
+        "deploy",
+        "--snippet",
+        "All green",
+        "--url",
+        "https://github.com/ferdousbhai/ghost/pull/1",
+    ]);
     assert_eq!((added.code, added.stdout.as_str()), (0, "Added to For you (worker:deploy:abc).\n"), "{}", added.stderr);
     assert_eq!(
         daemon.requests().last(),
-        Some(&sent("POST /api/for-you", json!({ "title": "CI fixed", "source": "deploy", "snippet": "All green" })))
+        Some(&sent(
+            "POST /api/for-you",
+            json!({ "title": "CI fixed", "source": "deploy", "snippet": "All green", "url": "https://github.com/ferdousbhai/ghost/pull/1" })
+        ))
     );
     assert_eq!(daemon.run(&["for-you", "add", "Quiet", "-q"]).stdout, "");
+
+    let done = daemon.run(&["for-you", "done", "reminder:Trips:12345678"]);
+    assert_eq!((done.code, done.stdout.as_str()), (0, "Completed reminder:Trips:12345678.\n"), "{}", done.stderr);
+    assert_eq!(daemon.requests().last(), Some(&sent("POST /api/for-you/done", json!({ "id": "reminder:Trips:12345678" }))));
 
     let dismissed = daemon.run(&["for-you", "dismiss", "worker:deploy"]);
     assert_eq!((dismissed.code, dismissed.stdout.as_str()), (0, "Dismissed worker:deploy.\n"));
     let restored = daemon.run(&["for-you", "dismiss", "worker:deploy", "--undo"]);
     assert_eq!((restored.code, restored.stdout.as_str()), (0, "Restored worker:deploy.\n"));
 
+    // Local `ghost for-you open` launches `<app> open <id>` or `xdg-open` safely, and refuses files outside Documents or remote ghosts.
+    let mut env = daemon.env.clone();
+    env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin_dir.display()));
+    env.insert("XDG_DOCUMENTS_DIR".into(), docs_dir.to_string_lossy().into_owned());
+    let run_open = |extra_env: &Env, args: &[&str]| run_with(args, extra_env, &daemon.dir, piped(""));
+    assert_eq!(run_open(&env, &["for-you", "open", "inbox:mail:1"]).code, 0);
+    assert_eq!(run_open(&env, &["for-you", "open", "worker:deploy"]).code, 0);
+    assert_eq!(run_open(&env, &["for-you", "open", "note:Launch.md"]).code, 0);
+    // Wait briefly for detached stub shell scripts to append their lines.
+    for _ in 0..40 {
+        if std::fs::read_to_string(&calls_log).unwrap_or_default().lines().count() >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let logged = std::fs::read_to_string(&calls_log).unwrap_or_default();
+    assert!(logged.contains("cloudmail:open t_42\n"), "{logged}");
+    assert!(logged.contains("xdg-open:https://github.com/ferdousbhai/ghost/pull/1\n"), "{logged}");
+    assert!(logged.contains(&format!("xdg-open:{}\n", std::fs::canonicalize(&note_file).unwrap().display())), "{logged}");
+
+    // File outside Documents is refused; unknown id exits 5; remote ghost refuses local open.
+    assert_eq!(run_open(&env, &["for-you", "open", "note:escape"]).code, 1);
+    assert_eq!(run_open(&env, &["for-you", "open", "missing:id"]).code, 5);
+    let mut remote_env = env.clone();
+    remote_env.insert("GHOST_AT".into(), format!("http://127.0.0.1:{}", daemon.server.address.port()));
+    assert_eq!(run_open(&remote_env, &["for-you", "open", "inbox:mail:1"]).code, 1);
+
     // Usage errors fail offline with exit 2.
     assert_eq!(daemon.run(&["for-you", "add"]).code, 2);
+    assert_eq!(daemon.run(&["for-you", "open"]).code, 2);
+    assert_eq!(daemon.run(&["for-you", "done"]).code, 2);
     assert_eq!(daemon.run(&["for-you", "dismiss"]).code, 2);
     assert_eq!(daemon.run(&["for-you", "weird"]).code, 2);
+
+    let _ = std::fs::remove_file(&outside_file);
+    let _ = std::fs::remove_dir_all(&docs_dir);
 }

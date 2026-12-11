@@ -19,8 +19,11 @@ data lives. Current direction:
   local engine, direct Google `google/gemini-decision-1` (`v1beta/decisions`),
   and `@earendil-works/pi-ai`'s built-in cloud classifiers — plus a hybrid
   decision-filtered **For you** feed (`ghost for-you`, `/api/for-you`,
-  `<for-you>` turn context, widget card, and phone page) curating inbox
-  arrivals, due Reminders, recent Notes snippets, and sub-agent/worker results.
+  `<for-you>` turn context, consolidated Ghost bar count badge + grouped card
+  with Open/tick-reminder/Ask-Ghost/Dismiss actions, and phone page) curating
+  inbox arrivals, hot-reloaded periodic `"sources"` snapshots (`gh`, `gwscli`,
+  `hey`, `icloud`, `cloudmail`, chats), due Reminders, recent Notes snippets,
+  and sub-agent/worker results.
 - Background workers (`ghost-job-*` systemd units) handle tasks longer than a
   minute, running coding agents in auto mode when judgment is needed.
 - One continuous conversation (no threads), with handoffs updating the owner's
@@ -72,12 +75,14 @@ Git history.
   `pi-coding-agent` for `nodejs` in `depends` and adding `npm` to `makedepends`
   (matching `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in`).
 - Decision models and **For you** (`ghost decide`, `ghost for-you`,
-  `ghost help decide`, direct `google/gemini-decision-1`, and local `llama.cpp`
-  `/v1/systemone` / `llama-cpp-classify`): verified against local HTTP stand-in
-  servers and bundled `@earendil-works/pi-ai`, not yet run against live cloud
-  `generativelanguage.googleapis.com/v1beta/decisions` or a real local
-  `llama serve` GGUF decision model (such as `Julia-1`/`Kev`/`OpenJev`) on
-  owner mail, messages, notes, reminders, and sub-agents.
+  `ghost help decide`, periodic `"sources"` polling in `config.json`,
+  direct `google/gemini-decision-1`, and local `llama.cpp`
+  `/v1/systemone` / `llama-cpp-classify`, plus the Ghost bar badge and grouped
+  For you card): verified against local HTTP stand-in servers, stub CLIs, and
+  bundled `@earendil-works/pi-ai`, not yet run against live cloud
+  `generativelanguage.googleapis.com/v1beta/decisions`, a real local
+  `llama serve` GGUF decision model (such as `Julia-1`/`Kev`/`OpenJev`), or the
+  live Omarchy desktop bar.
 - Prompt and recipe wording: the Simplified Technical English rewrite of the
   seed, policy sections, handoff prompt, and `self`/`background`/`memory`
   recipes has not been evaluated on a real model.

@@ -249,12 +249,12 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "for-you",
-            "for-you [add <title>|dismiss <id>] [--refresh] [--undo] [--json] [-q]",
-            "Show, refresh, post to, or dismiss items in the decision-filtered For you feed.",
+            "for-you [add <title>|open <id>|done <id>|dismiss <id>] [--refresh] [--undo] [--json] [-q]",
+            "Show, refresh, post to, open, tick off, or dismiss items in For you.",
             "ghost for-you --refresh",
             (0, usize::MAX),
             &["refresh", "undo"],
-            &["source", "from", "snippet", "kind", "id"],
+            &["source", "from", "snippet", "kind", "id", "url"],
             for_you::for_you_command,
         ),
         command(

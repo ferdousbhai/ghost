@@ -6,6 +6,7 @@ use crate::xdg::{Base, base_dir, expand_home, resolve};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// The web apps admitted to call this daemon with a tailnet identity (CONTRACTS.md "Daemon HTTP API").
 const DEFAULT_REMOTE_APPS: &[&str] = &["https://summonghost.com"];
@@ -146,6 +147,18 @@ fn app_origin(value: &Value) -> Option<String> {
     (host_ok(host) && port_ok).then(|| text.to_string())
 }
 
+/// One periodic read-only snapshot source in `config.json` (`sources`, CONTRACTS.md "For you").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceConfig {
+    pub command: Vec<String>,
+    pub every: Duration,
+    pub app: Option<String>,
+}
+
+const DEFAULT_SOURCE_EVERY: Duration = Duration::from_secs(5 * 60);
+const MIN_SOURCE_EVERY_SECS: u64 = 30;
+const MAX_SOURCE_EVERY_SECS: u64 = 24 * 60 * 60;
+
 #[derive(Default)]
 struct ConfigFile {
     port: Option<u16>,
@@ -156,6 +169,70 @@ struct ConfigFile {
     decision_model: Option<String>,
     ghost: Option<GhostAddress>,
     events: BTreeMap<String, Vec<String>>,
+    sources: BTreeMap<String, SourceConfig>,
+}
+
+fn valid_source_name(source: &str) -> bool {
+    !source.is_empty() && source.len() <= 32 && source.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn parse_source_every(raw: &Value, path: &str) -> Result<Duration, String> {
+    let wrong = || format!("{path}: \"sources.<name>.every\" must be a duration from 30s to 24h (like \"5m\", \"1h\", or \"90s\").");
+    let text = raw.as_str().map(str::trim).filter(|s| s.len() >= 2).ok_or_else(wrong)?;
+    let (digits, unit) = text.split_at(text.len() - 1);
+    let count: u64 = digits.parse().ok().filter(|n| *n > 0).ok_or_else(wrong)?;
+    let multiplier = match unit {
+        "s" => 1u64,
+        "m" => 60,
+        "h" => 3600,
+        _ => return Err(wrong()),
+    };
+    let secs = count.checked_mul(multiplier).ok_or_else(wrong)?;
+    if !(MIN_SOURCE_EVERY_SECS..=MAX_SOURCE_EVERY_SECS).contains(&secs) {
+        return Err(wrong());
+    }
+    Ok(Duration::from_secs(secs))
+}
+
+fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfig>, String> {
+    let wrong = || {
+        format!(
+            "{path}: \"sources\" must map a source's name (lowercase letters, digits and hyphens) to {{ \"command\": [...], \"every\"?: \"5m\", \"app\"?: \"...\" }}."
+        )
+    };
+    let entries = raw.as_object().ok_or_else(wrong)?;
+    let mut parsed = BTreeMap::new();
+    for (name, spec) in entries {
+        if !valid_source_name(name) {
+            return Err(wrong());
+        }
+        let obj = spec.as_object().ok_or_else(wrong)?;
+        let within = format!("sources.{name}.");
+        only_keys(obj, &["command", "every", "app"], &within, path)?;
+        let command: Vec<String> = obj
+            .get("command")
+            .and_then(Value::as_array)
+            .and_then(|words| words.iter().map(|word| word.as_str().filter(|word| !word.is_empty()).map(str::to_string)).collect())
+            .filter(|words: &Vec<String>| !words.is_empty())
+            .ok_or_else(wrong)?;
+        let every = match obj.get("every") {
+            Some(raw_every) => parse_source_every(raw_every, path)?,
+            None => DEFAULT_SOURCE_EVERY,
+        };
+        let app = match obj.get("app") {
+            Some(raw_app) => {
+                let text = raw_app
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 40 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+                    .ok_or_else(|| format!("{path}: \"sources.{name}.app\" must be an app command name."))?;
+                Some(text.to_string())
+            }
+            None => None,
+        };
+        parsed.insert(name.clone(), SourceConfig { command, every, app });
+    }
+    Ok(parsed)
 }
 
 /// `events`: `{ <source>: [<command>, <argument>…] }`, each an app's `watch` command (CONTRACTS.md "Inbox"). A
@@ -169,8 +246,7 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
     let sources = raw.as_object().ok_or_else(wrong)?;
     let mut events = BTreeMap::new();
     for (source, command) in sources {
-        let named =
-            !source.is_empty() && source.len() <= 32 && source.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
+        let named = valid_source_name(source);
         let words: Option<Vec<String>> =
             command.as_array().and_then(|words| words.iter().map(|word| word.as_str().filter(|word| !word.is_empty()).map(str::to_string)).collect());
         match words.filter(|words| named && !words.is_empty()) {
@@ -183,7 +259,7 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
 
 fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    only_keys(file, &["port", "home", "remote", "model", "decisionModel", "ghost", "events"], "", shown)?;
+    only_keys(file, &["port", "home", "remote", "model", "decisionModel", "ghost", "events", "sources"], "", shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -220,6 +296,9 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     if let Some(events) = file.get("events") {
         config.events = parse_events(events, shown)?;
     }
+    if let Some(sources) = file.get("sources") {
+        config.sources = parse_sources(sources, shown)?;
+    }
     if let Some(ghost) = file.get("ghost") {
         let address = ghost.as_str().and_then(GhostAddress::parse);
         config.ghost = Some(address.ok_or_else(|| {
@@ -248,6 +327,11 @@ fn config_path(env: &Env, home: &Path) -> PathBuf {
 /// each source. None when there is no file. ghostd reads it again whenever the file changes (`inbox::watch`).
 pub fn read_events(path: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
     Ok(read_config_file(path)?.map(|file| file.events).unwrap_or_default())
+}
+
+/// `sources` in the config file at `path`: periodic snapshot commands feeding For you (`sources_poll::watch`).
+pub fn read_sources(path: &Path) -> Result<BTreeMap<String, SourceConfig>, String> {
+    Ok(read_config_file(path)?.map(|file| file.sources).unwrap_or_default())
 }
 
 pub fn saved_ghost(env: &Env, home: &Path) -> Result<Option<GhostAddress>, String> {
@@ -671,7 +755,7 @@ mod tests {
         // A key ghostd does not read is named, with the ones it does, wherever it is.
         assert_eq!(
             refused(json!({ "host": "0.0.0.0", "prot": 1 })),
-            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"decisionModel\", \"ghost\", \"events\"."
+            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"decisionModel\", \"ghost\", \"events\", \"sources\"."
         );
         assert_eq!(refused(json!({ "remote": { "port": 443 } })), "unknown \"remote.port\"; the keys are \"remote.owner\", \"remote.apps\".");
         assert_eq!(refused(json!({ "home": 7 })), "\"home\" must be a string.");
@@ -699,6 +783,36 @@ mod tests {
         for bad in [json!("cloud"), json!("bare"), json!(7), json!("-bad/model")] {
             rewrite(&dir, json!({ "decisionModel": bad }));
             assert!(load(&dir, &env).unwrap_err().contains("\"decisionModel\" must be \"local\" or \"<provider>/<model>\"."), "{bad}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_polled_sources_and_validates_intervals_and_apps() {
+        let (dir, env) = scratch(Some(json!({
+            "sources": {
+                "github": { "command": ["gh", "api", "notifications?participating=true"] },
+                "icloud-cal": { "command": ["icloud", "calendar", "list", "--range", "today", "--quiet"], "every": "15m", "app": "icloud" }
+            }
+        })));
+        let sources = read_sources(&load(&dir, &env).unwrap().config_path).unwrap();
+        assert_eq!(sources["github"].every, Duration::from_secs(300));
+        assert_eq!(sources["github"].app, None);
+        assert_eq!(sources["icloud-cal"].every, Duration::from_secs(900));
+        assert_eq!(sources["icloud-cal"].app.as_deref(), Some("icloud"));
+
+        for wrong in [
+            json!([]),
+            json!({ "GitHub": { "command": ["gh"] } }),
+            json!({ "gh": { "command": [] } }),
+            json!({ "gh": { "command": ["gh"], "every": "10s" } }),
+            json!({ "gh": { "command": ["gh"], "every": "25h" } }),
+            json!({ "gh": { "command": ["gh"], "every": "5d" } }),
+            json!({ "gh": { "command": ["gh"], "app": "-bad" } }),
+            json!({ "gh": { "command": ["gh"], "extra": 1 } }),
+        ] {
+            rewrite(&dir, json!({ "sources": wrong }));
+            assert!(load(&dir, &env).is_err(), "{wrong}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

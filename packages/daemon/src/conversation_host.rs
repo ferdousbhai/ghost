@@ -366,6 +366,16 @@ impl ConversationHost {
         self.inner.inbox.lock().unwrap().clone()
     }
 
+    /// Shared For you store (used by `sources_poll::watch` to update polled snapshots).
+    pub fn for_you_store(&self) -> Arc<crate::for_you::ForYou> {
+        self.inner.for_you.clone()
+    }
+
+    /// A polled source's snapshot changed (`sources_poll.rs`): refresh For you and notify clients.
+    pub fn sources_changed(&self) {
+        self.schedule_for_you_refresh();
+    }
+
     /// Say how the ghost stands again: something arrived (`inbox.rs`).
     pub fn arrived(&self) {
         self.publish();
@@ -384,11 +394,9 @@ impl ConversationHost {
         self.decide(request, abort).map_err(|error| error.message)
     }
 
-    /// Schedule one debounced background ambient For you refresh when a decision model is available.
+    /// Schedule one debounced background ambient For you refresh (scored when a decision model is active,
+    /// or fast local snapshot refresh otherwise).
     fn schedule_for_you_refresh(&self) {
-        if self.deciding().is_none() {
-            return;
-        }
         let mut state = self.inner.state.lock().unwrap();
         if state.shutting_down {
             return;
@@ -464,6 +472,16 @@ impl ConversationHost {
         }
         self.announce();
         changed
+    }
+
+    /// Tick off an open Reminder item in `<Documents>/Reminders/<List>.md` and refresh For you.
+    pub fn complete_for_you_reminder(&self, id: &str) -> Result<bool> {
+        let ticked = crate::for_you::tick_reminder(&self.documents_dir(), id).map_err(GhostError::internal)?;
+        if ticked {
+            let _ = self.refresh_for_you(&Abort::new());
+            self.announce();
+        }
+        Ok(ticked)
     }
 
     /// Whose ghost this is and where (`identity.rs`).

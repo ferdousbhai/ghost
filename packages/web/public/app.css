@@ -139,8 +139,9 @@ header h1 { margin: 0; flex: 1; font: 600 .95rem var(--mono); letter-spacing: .0
 .fy-head { display: flex; align-items: baseline; gap: .4rem; min-width: 0; }
 .fy-title { font-size: .88rem; font-weight: 600; color: var(--strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fy-sub { font-size: .8rem; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fy-dismiss { flex: none; color: var(--faint); font-size: 1rem; line-height: 1; padding: .15rem .3rem; border-radius: .3rem; }
-.fy-dismiss:hover { color: var(--strong); background: var(--deep); }
+.fy-actions { flex: none; display: flex; align-items: center; gap: .2rem; }
+.fy-btn { flex: none; color: var(--faint); font-size: 1rem; line-height: 1; padding: .15rem .3rem; border-radius: .3rem; text-decoration: none; }
+.fy-btn:hover { color: var(--strong); background: var(--deep); }
 
 /* The conversation: bubbles with the owner on the right and the ghost on the left, newest at the bottom. */
 main {

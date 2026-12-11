@@ -71,6 +71,123 @@ Column {
     maximumLineCount: 1
   }
 
+  // One curated For you row: optional reminder checkbox on the left, clickable body (opens in app/browser/editor
+  // or asks Ghost), plus inline Ask Ghost and Dismiss buttons on the right.
+  component ForYouRow: Item {
+    id: fyRow
+    required property var item
+    property bool urgent: false
+    readonly property string metaText: {
+      var parts = []
+      if (item.source !== "") parts.push(item.source)
+      if (item.from !== "") parts.push(item.from)
+      if (item.due !== "") parts.push(item.due)
+      return parts.join(" · ")
+    }
+
+    width: card.width
+    height: fyBody.implicitHeight + Style.space(10)
+
+    Rectangle {
+      anchors.fill: parent
+      radius: Style.cornerRadius
+      color: fyBodyMouse.containsMouse || fyTickMouse.containsMouse ? Style.hoverFill : "transparent"
+    }
+    Column {
+      id: fyBody
+      anchors.left: parent.left
+      anchors.leftMargin: fyTick.visible ? fyTick.width + Style.space(14) : Style.space(4)
+      anchors.right: fyActions.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(2)
+
+      Plain {
+        width: parent.width
+        text: fyRow.item.title
+        font.bold: fyRow.urgent
+        opacity: fyRow.urgent ? 1 : 0.9
+      }
+      Plain {
+        visible: fyRow.metaText !== ""
+        width: parent.width
+        text: fyRow.metaText
+        font.pixelSize: Style.font.caption
+        opacity: card.faint
+      }
+    }
+    MouseArea {
+      id: fyBodyMouse
+      anchors.left: parent.left
+      anchors.right: fyActions.left
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: {
+        if (fyRow.item.canOpen) card.widget.openForYou(fyRow.item.id)
+        else card.widget.askForYou(fyRow.item.id)
+      }
+    }
+    // Reminder checkbox, drawn over the row's left edge so a click completes the item in place.
+    Rectangle {
+      id: fyTick
+      visible: fyRow.item.canTick
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(4)
+      anchors.verticalCenter: parent.verticalCenter
+      width: Style.font.body + Style.space(2)
+      height: width
+      radius: Math.min(Style.cornerRadius, Style.space(4))
+      color: fyTickMouse.containsMouse ? Style.hoverFill : "transparent"
+      border.width: Math.max(1, Style.space(1))
+      border.color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, fyTickMouse.containsMouse ? 1 : card.faint)
+
+      MouseArea {
+        id: fyTickMouse
+        anchors.fill: parent
+        anchors.margins: -Style.space(4)
+        hoverEnabled: true
+        cursorShape: Qt.PointingHandCursor
+        onClicked: card.widget.completeForYou(fyRow.item.id)
+      }
+    }
+    Row {
+      id: fyActions
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(4)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(8)
+
+      Plain {
+        text: "󰊠"
+        font.pixelSize: Style.font.body
+        opacity: fyAskMouse.containsMouse ? 1 : card.faint
+        MouseArea {
+          id: fyAskMouse
+          anchors.fill: parent
+          anchors.margins: -Style.space(4)
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: card.widget.askForYou(fyRow.item.id)
+        }
+      }
+      Plain {
+        text: "×"
+        font.pixelSize: Style.font.body
+        opacity: fyCloseMouse.containsMouse ? 1 : card.faint
+        MouseArea {
+          id: fyCloseMouse
+          anchors.fill: parent
+          anchors.margins: -Style.space(4)
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: card.widget.dismissForYou(fyRow.item.id)
+        }
+      }
+    }
+  }
+
   component SectionHeader: Column {
     property string title: ""
     width: parent.width
@@ -285,79 +402,88 @@ Column {
     wrapMode: Text.WordWrap
   }
 
-  // Decision-filtered For you items: click to expand, and × to dismiss an item until it changes.
+  // Consolidated decision-filtered For you hub: grouped into Needs you and FYI & Workers,
+  // with direct Open, Reminder checkboxes, Ask Ghost, Refresh, and Dismiss.
   Column {
-    visible: card.widget.forYouCount > 0
+    visible: card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0
     width: parent.width
-    spacing: Style.space(4)
+    spacing: Style.space(6)
 
-    Rectangle {
+    PanelSeparator { foreground: card.ink }
+    Item {
       width: parent.width
-      height: forYouLine.implicitHeight + Style.space(10)
-      radius: Style.cornerRadius
-      color: forYouMouse.containsMouse ? Style.hoverFill : "transparent"
+      height: forYouTitle.implicitHeight + Style.space(4)
 
-      Plain {
-        id: forYouLine
+      PanelSectionHeader {
+        id: forYouTitle
         anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.width - forYouRefresh.width - Style.space(8)
+        text: card.words.tn("card.foryou", card.widget.forYouCount).arg(Commons.I18n.formatNumber(card.widget.forYouCount))
+        foreground: card.ink
+        elide: Text.ElideRight
+      }
+      Plain {
+        id: forYouRefresh
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        text: card.words.tn("card.foryou", card.widget.forYouCount).arg(card.widget.forYouCount)
-        font.bold: true
-        wrapMode: Text.WordWrap
-        maximumLineCount: 2
-      }
-      MouseArea {
-        id: forYouMouse
-        anchors.fill: parent
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        onClicked: card.widget.toggleForYou()
+        text: card.widget.forYouRefreshing ? "…" : card.words.t("card.foryou.refresh")
+        font.pixelSize: Style.font.caption
+        opacity: forYouRefreshMouse.containsMouse ? 1 : card.faint
+        MouseArea {
+          id: forYouRefreshMouse
+          anchors.fill: parent
+          anchors.margins: -Style.space(4)
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: card.widget.refreshForYou()
+        }
       }
     }
-    Repeater {
-      model: card.widget.forYouOpen ? card.widget.forYouItems : []
+    Column {
+      visible: card.widget.forYouNeeds.length > 0
+      width: parent.width
+      spacing: Style.space(2)
 
-      delegate: Item {
-        id: fyRow
-        required property var modelData
-        width: card.width
-        height: Math.max(fyText.implicitHeight, fyClose.implicitHeight) + Style.space(4)
-
-        Plain {
-          id: fyText
-          anchors.left: parent.left
-          anchors.right: fyClose.left
-          anchors.rightMargin: Style.space(6)
-          anchors.verticalCenter: parent.verticalCenter
-          text: (fyRow.modelData.kind === "inbox" ? fyRow.modelData.action + " · " : fyRow.modelData.kind + " · ")
-            + fyRow.modelData.source + " · "
-            + (fyRow.modelData.from !== "" ? fyRow.modelData.from + ": " : "")
-            + fyRow.modelData.title
-          font.pixelSize: Style.font.bodySmall
-          opacity: card.faint
-          wrapMode: Text.WordWrap
-          maximumLineCount: 2
+      Plain {
+        visible: card.widget.forYouRest.length > 0
+        width: parent.width
+        text: card.words.t("card.foryou.needs")
+        font.pixelSize: Style.font.caption
+        opacity: card.faint
+      }
+      Repeater {
+        model: card.widget.forYouNeeds
+        delegate: ForYouRow {
+          required property var modelData
+          item: modelData
+          urgent: true
         }
-        Plain {
-          id: fyClose
-          anchors.right: parent.right
-          anchors.verticalCenter: parent.verticalCenter
-          text: "×"
-          opacity: fyCloseMouse.containsMouse ? 1 : card.faint
-          MouseArea {
-            id: fyCloseMouse
-            anchors.fill: parent
-            anchors.margins: -Style.space(4)
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: card.widget.dismissForYou(fyRow.modelData.id)
-          }
+      }
+    }
+    Column {
+      visible: card.widget.forYouRest.length > 0
+      width: parent.width
+      spacing: Style.space(2)
+
+      Plain {
+        visible: card.widget.forYouNeeds.length > 0
+        width: parent.width
+        text: card.words.t("card.foryou.fyi")
+        font.pixelSize: Style.font.caption
+        opacity: card.faint
+      }
+      Repeater {
+        model: card.widget.forYouRest
+        delegate: ForYouRow {
+          required property var modelData
+          item: modelData
+          urgent: false
         }
       }
     }
     Plain {
-      visible: card.widget.forYouOpen && card.widget.forYouMore > 0
+      visible: card.widget.forYouMore > 0
       width: parent.width
       text: card.words.tn("card.foryou.more", card.widget.forYouMore).arg(card.widget.forYouMore)
       font.pixelSize: Style.font.bodySmall

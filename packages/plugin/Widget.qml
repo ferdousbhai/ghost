@@ -1,14 +1,16 @@
 // Ghost in the bar: at rest, working, or lit when it has a question for
-// you. ghostd says how it stands in one small file in the session's runtime
+// you, paired with a filtered For you count badge when items need attention.
+// ghostd says how it stands in one small file in the session's runtime
 // directory, whenever that changes and every half minute, and this watches
 // the file: nothing here asks the daemon, and nothing here polls. A file
 // gone old means the daemon is gone.
 //
-// A click summons the bar's prompt (ghost-bar), since asking is the one
-// thing done with a ghost. A right click drops a card (Card.qml): what
-// answers, what it is doing with Stop, its question with the answers to
-// pick from, choosing or adding a model/provider, and whether a phone can
-// reach it. It shows no word of the conversation but an open question.
+// A click on the ghost summons the bar's prompt (ghost-bar). Clicking the
+// For you badge or right-clicking drops a card (Card.qml): what answers,
+// what it is doing with Stop, its question with the answers to pick from,
+// the grouped For you hub (open, tick reminders, Ask Ghost, dismiss),
+// choosing or adding a model/provider, and whether a phone can reach it.
+// It shows no word of the conversation but an open question.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -19,8 +21,8 @@ import qs.Ui
 BarWidget {
   id: root
   moduleName: "ferdousbhai.ghost"
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: strip.implicitWidth
+  implicitHeight: strip.implicitHeight
 
   // ghostd says the same again every 30 seconds; a file this old, in
   // seconds, was left by one that was killed.
@@ -150,9 +152,9 @@ BarWidget {
     if (popupOpen && fresh) {
       reach = null
       reaching.running = true
+      if (forYouCount > 0) loadingForYou.running = true
     } else if (!popupOpen) {
       arrivedOpen = false
-      forYouOpen = false
     }
   }
   function loadModels() {
@@ -273,20 +275,54 @@ BarWidget {
       }
     }
   }
-  // Curated For you items (`ghost for-you --json`), loaded on click and dismissible one by one.
+  // Curated For you items (`ghost for-you --json`), loaded when the card opens, grouped into Needs you vs FYI & Workers,
+  // with direct Open, in-place Reminder ticking, Ask Ghost, Refresh, and Dismiss actions.
   property var forYouItems: []
   property int forYouMore: 0
-  property bool forYouOpen: false
-  function toggleForYou() {
-    forYouOpen = !forYouOpen
-    if (forYouOpen) loadingForYou.running = true
+  property bool forYouRefreshing: false
+  function isForYouUrgent(item) {
+    return item.action === "handle" || item.priority >= 2.5 || item.due !== ""
+  }
+  readonly property var forYouNeeds: forYouItems.filter(function(item) { return root.isForYouUrgent(item) })
+  readonly property var forYouRest: forYouItems.filter(function(item) { return !root.isForYouUrgent(item) })
+  function parseForYou(text) {
+    var kept = [], all = 0
+    try {
+      var items = JSON.parse(String(text)).items
+      all = Array.isArray(items) ? items.length : 0
+      for (var i = 0; i < all && kept.length < 12; i++) {
+        var entry = items[i] && typeof items[i] === "object" ? items[i] : {}
+        var id = root.clipped(entry.id, 200)
+        if (id === "") continue
+        var hasOpen = !!(entry.open && typeof entry.open === "object" && typeof entry.open.kind === "string")
+        var prio = Number(entry.priority)
+        kept.push({
+          id: id,
+          kind: root.clipped(entry.kind, 24),
+          source: root.clipped(entry.source, 32),
+          action: root.clipped(entry.action, 24),
+          from: root.clipped(entry.from, 60),
+          title: root.clipped(entry.title, 160),
+          due: root.clipped(entry.due, 16),
+          priority: isNaN(prio) ? 1.0 : prio,
+          canOpen: hasOpen,
+          canTick: entry.kind === "reminder"
+        })
+      }
+    } catch (e) { kept = []; all = 0 }
+    root.forYouItems = kept
+    root.forYouMore = Math.max(0, all - kept.length)
+  }
+  function cleanForYouId(id) {
+    var clean = String(id || "").trim()
+    if (clean.length === 0 || clean.length > 200 || clean[0] === "-" || /[\x00-\x1f\x7f]/.test(clean)) return ""
+    return clean
   }
   onForYouCountChanged: {
     if (forYouCount === 0) {
-      forYouOpen = false
       forYouItems = []
       forYouMore = 0
-    } else if (forYouOpen) {
+    } else if (popupOpen) {
       loadingForYou.running = true
     }
   }
@@ -294,39 +330,61 @@ BarWidget {
     id: loadingForYou
     command: ["ghost", "for-you", "--json"]
     stdout: StdioCollector {
-      onStreamFinished: {
-        var kept = [], all = 0
-        try {
-          var items = JSON.parse(String(text)).items
-          all = Array.isArray(items) ? items.length : 0
-          for (var i = 0; i < all && kept.length < 8; i++) {
-            var entry = items[i] && typeof items[i] === "object" ? items[i] : {}
-            var id = root.clipped(entry.id, 200)
-            if (id === "") continue
-            kept.push({
-              id: id,
-              kind: root.clipped(entry.kind, 24),
-              source: root.clipped(entry.source, 32),
-              action: root.clipped(entry.action, 24),
-              from: root.clipped(entry.from, 60),
-              title: root.clipped(entry.title, 160)
-            })
-          }
-        } catch (e) { kept = []; all = 0 }
-        root.forYouItems = kept
-        root.forYouMore = Math.max(0, all - kept.length)
-      }
+      onStreamFinished: root.parseForYou(text)
     }
   }
   Process {
+    id: refreshingForYou
+    command: ["ghost", "for-you", "--refresh", "--json"]
+    onExited: root.forYouRefreshing = false
+    stdout: StdioCollector {
+      onStreamFinished: root.parseForYou(text)
+    }
+  }
+  function refreshForYou() {
+    if (!fresh || refreshingForYou.running) return
+    forYouRefreshing = true
+    refreshingForYou.running = true
+  }
+  Process {
+    id: openingForYou
+  }
+  function openForYou(id) {
+    var clean = cleanForYouId(id)
+    if (clean === "" || openingForYou.running) return
+    popupOpen = false
+    openingForYou.command = ["ghost", "for-you", "open", "-q", "--", clean]
+    openingForYou.running = true
+  }
+  Process {
+    id: completingForYou
+    onExited: if (root.popupOpen) loadingForYou.running = true
+  }
+  function completeForYou(id) {
+    var clean = cleanForYouId(id)
+    if (clean === "" || completingForYou.running) return
+    completingForYou.command = ["ghost", "for-you", "done", "-q", "--", clean]
+    completingForYou.running = true
+  }
+  Process {
     id: dismissingForYou
-    onExited: if (root.forYouOpen) loadingForYou.running = true
+    onExited: if (root.popupOpen) loadingForYou.running = true
   }
   function dismissForYou(id) {
-    var clean = String(id || "").trim()
-    if (clean.length === 0 || clean.length > 200 || clean[0] === "-" || /[\x00-\x1f\x7f]/.test(clean) || dismissingForYou.running) return
+    var clean = cleanForYouId(id)
+    if (clean === "" || dismissingForYou.running) return
     dismissingForYou.command = ["ghost", "for-you", "dismiss", "-q", "--", clean]
     dismissingForYou.running = true
+  }
+  // Ask Ghost about a curated item without ever placing untrusted item text into a command or owner prompt:
+  // only the validated item id is passed, and Ghost receives the item in `<for-you>` data.
+  function askForYou(id) {
+    var cleanId = cleanForYouId(id)
+    if (cleanId === "" || saying.running) return
+    popupOpen = false
+    saying.command = ["ghost", "say", "-q", "--", "Handle For you item: " + cleanId]
+    saying.running = true
+    if (root.bar) root.bar.run("ghost-bar")
   }
 
   // What arrived and waits, asked of ghostd (through `ghost inbox`) when the card's line of it is clicked, never
@@ -481,30 +539,49 @@ BarWidget {
     NumberAnimation { to: 1; duration: 900; easing.type: Easing.InOutSine }
   }
 
-  WidgetButton {
-    id: button
+  Grid {
+    id: strip
     anchors.fill: parent
-    bar: root.bar
-    // The ghost; in outline while it works; struck through when there is none.
-    text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
-    // Lit in the theme's yellow while it works, as a working agent is in herdr on the terminal's own palette,
-    // and in the bar's active colour, as the Agents widget turns, when it waits on you: it asks, or it has answered.
-    // While it works the yellow breathes, so a glance tells working from waiting without reading a colour.
-    active: root.state_ === "working" || root.state_ === "asking" || root.state_ === "unread"
-    activeColor: root.state_ === "working"
-      ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
-      : (root.bar ? root.bar.urgent : Commons.Color.urgent)
-    dimmed: root.state_ === "away"
-    // While it works, what it is doing: the command it runs, or the line it is thinking or writing.
-    // At rest there is nothing to say but what a click does.
-    // Workers running in the background and a pending daemon restart lead it, whatever the ghost itself is doing.
-    tooltipText: (root.workers > 0 ? strings.tn("workers", root.workers).arg(root.workers) + "\n" : "")
-      + (root.restartNeeded ? strings.t("tooltip.restart") + "\n" : "")
-      + (root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
-      : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing))
-    onPressed: function(mouseButton) {
-      if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
-      else if (mouseButton === Qt.LeftButton) root.summon()
+    columns: root.bar && root.bar.vertical ? 1 : 2
+    spacing: 0
+
+    WidgetButton {
+      id: button
+      bar: root.bar
+      // The ghost; in outline while it works; struck through when there is none.
+      text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
+      // Lit in the theme's yellow while it works, as a working agent is in herdr on the terminal's own palette,
+      // and in the bar's active colour, as the Agents widget turns, when it waits on you: it asks, or it has answered.
+      // While it works the yellow breathes, so a glance tells working from waiting without reading a colour.
+      active: root.state_ === "working" || root.state_ === "asking" || root.state_ === "unread"
+      activeColor: root.state_ === "working"
+        ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
+        : (root.bar ? root.bar.urgent : Commons.Color.urgent)
+      dimmed: root.state_ === "away"
+      // While it works, what it is doing: the command it runs, or the line it is thinking or writing.
+      // At rest there is nothing to say but what a click does.
+      // Workers running in the background and a pending daemon restart lead it, whatever the ghost itself is doing.
+      tooltipText: (root.workers > 0 ? strings.tn("workers", root.workers).arg(root.workers) + "\n" : "")
+        + (root.restartNeeded ? strings.t("tooltip.restart") + "\n" : "")
+        + (root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
+        : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing))
+      onPressed: function(mouseButton) {
+        if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
+        else if (mouseButton === Qt.LeftButton) root.summon()
+      }
+    }
+
+    WidgetButton {
+      id: forYouBadge
+      bar: root.bar
+      text: root.forYouCount > 0 ? Commons.I18n.formatNumber(root.forYouCount) : ""
+      horizontalMargin: 4
+      active: root.forYouCount > 0
+      activeColor: root.bar ? root.bar.urgent : Commons.Color.urgent
+      tooltipText: root.forYouCount > 0 ? strings.tn("card.foryou", root.forYouCount).arg(Commons.I18n.formatNumber(root.forYouCount)) : ""
+      onPressed: function(mouseButton) {
+        if (mouseButton === Qt.LeftButton || mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
+      }
     }
   }
 
@@ -517,7 +594,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    contentWidth: popup.fittedContentWidth(Style.space(340))
+    contentWidth: popup.fittedContentWidth(Style.space(360))
     contentHeight: popup.fittedContentHeight(card.implicitHeight)
 
     // On a screen too short for everything, the card scrolls.

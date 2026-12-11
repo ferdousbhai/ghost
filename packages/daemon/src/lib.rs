@@ -39,6 +39,7 @@ mod running_source;
 mod server;
 mod sidecars;
 mod sources;
+mod sources_poll;
 mod text;
 pub mod token;
 mod trash;

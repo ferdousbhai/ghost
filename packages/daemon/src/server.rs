@@ -121,6 +121,7 @@ enum Route {
     ForYouGet,
     ForYouPost,
     ForYouRefresh,
+    ForYouDone,
     ForYouDismiss,
     Conversation,
     ConversationDelete,
@@ -189,6 +190,7 @@ routes! {
     ["api", "inbox"] => { "GET" => Matched::Found(Route::Inbox) },
     ["api", "for-you"] => { "GET" => Matched::Found(Route::ForYouGet), "POST" => Matched::Found(Route::ForYouPost) },
     ["api", "for-you", "refresh"] => { "POST" => Matched::Found(Route::ForYouRefresh) },
+    ["api", "for-you", "done"] => { "POST" => Matched::Found(Route::ForYouDone) },
     ["api", "for-you", "dismiss"] => { "POST" => Matched::Found(Route::ForYouDismiss) },
     ["api", "conversation"] => { "GET" => Matched::Found(Route::Conversation), "DELETE" => Matched::Found(Route::ConversationDelete) },
     ["api", "conversation", "read"] => { "PUT" => Matched::Found(Route::Read) },
@@ -518,17 +520,35 @@ impl Shared {
                     body.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or(&kind).to_string();
                 let from = body.get("from").and_then(Value::as_str).map(|s| s.trim().chars().take(80).collect()).unwrap_or_default();
                 let snippet = body.get("snippet").and_then(Value::as_str).map(|s| s.trim().chars().take(200).collect()).unwrap_or_default();
+                let url = match body.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(u) if crate::for_you::valid_https_url(u) => Some(u.to_string()),
+                    Some(_) => return Err(GhostError::invalid("\"url\" must be a valid https:// URL.")),
+                    None => None,
+                };
                 let id = match body.get("id").and_then(Value::as_str) {
                     Some(id) if crate::for_you::valid_id(id) => id.trim().to_string(),
                     Some(_) => return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'.")),
                     None => format!("{kind}:{source}:{}", &crate::random::uuid()[..8]),
                 };
-                let saved = host.post_for_you(crate::for_you::PostedItem { id, kind, source, title, from, snippet, at: crate::clock::now_ms() });
+                let saved = host.post_for_you(crate::for_you::PostedItem { id, kind, source, title, from, snippet, at: crate::clock::now_ms(), url });
                 Ok(Reply::Json(201, json!({ "item": saved.to_json() })))
             }
             Route::ForYouRefresh => {
                 let abort = caller_gone(responder);
                 ok(host.refresh_for_you(&abort).to_json())
+            }
+            Route::ForYouDone => {
+                let body = context.body()?;
+                let id = string_field(&body, "id")?;
+                if !crate::for_you::valid_id(id) {
+                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
+                }
+                let clean = id.trim();
+                if host.complete_for_you_reminder(clean)? {
+                    ok(json!({ "ok": true, "id": clean }))
+                } else {
+                    Err(GhostError::new("not_found", format!("No open reminder matches {clean}."), 404))
+                }
             }
             Route::ForYouDismiss => {
                 let body = context.body()?;
