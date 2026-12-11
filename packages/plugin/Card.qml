@@ -829,7 +829,7 @@ Column {
     }
   }
 
-  // Whether a phone can reach it. Where one can, a click on the line copies the phone's link.
+  // Whether a phone can reach it. Where one can, a click copies the phone's link.
   Column {
     visible: card.widget.state_ !== "away"
     width: parent.width
@@ -838,7 +838,8 @@ Column {
     SectionHeader { title: card.words.t("card.reach") }
     Rectangle {
       id: reachRow
-      readonly property bool copies: !!card.widget.reach && card.widget.reach.on && card.widget.reach.link !== ""
+      readonly property bool reachable: !!card.widget.reach && card.widget.reach.on && card.widget.reach.host !== ""
+      readonly property bool copies: reachable && card.widget.reach.link !== ""
       property bool copied: false
 
       width: parent.width
@@ -849,15 +850,24 @@ Column {
       Plain {
         id: reachLine
         anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.leftMargin: reachRow.copies ? Style.space(4) : 0
+        anchors.right: reachCopyIcon.visible ? reachCopyIcon.left : parent.right
+        anchors.rightMargin: reachCopyIcon.visible ? Style.space(8) : 0
         anchors.verticalCenter: parent.verticalCenter
         text: !card.widget.reach ? card.words.t("reach.checking")
           : reachRow.copied ? card.words.t("reach.copied")
-          : card.widget.reach.on ? card.words.t("reach.on").arg(card.widget.reach.host)
+          : reachRow.reachable ? card.widget.reach.host
           : card.words.t("reach.off")
-        opacity: card.widget.reach && card.widget.reach.on ? 1 : card.faint
-        wrapMode: Text.WordWrap
-        maximumLineCount: 2
+        opacity: reachRow.reachable ? 1 : card.faint
+      }
+      Plain {
+        id: reachCopyIcon
+        visible: reachRow.copies
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(4)
+        anchors.verticalCenter: parent.verticalCenter
+        text: reachRow.copied ? "󰄬" : "󰆏"
+        opacity: reachRow.copied || reachMouse.containsMouse ? 1 : card.faint
       }
       MouseArea {
         id: reachMouse

@@ -44,8 +44,7 @@
   "card.restart.busy": "A newer version is installed. Restart once this turn ends.",
   "card.restart.button": "Restart",
   "card.type": "Type an answer",
-  "reach.on": "Your phone can reach it, at %1. Click to copy its link.",
-  "reach.copied": "Copied your phone's link",
-  "reach.off": "Only this computer can reach it",
+  "reach.copied": "Copied link",
+  "reach.off": "This computer only",
   "reach.checking": "Looking"
 }
