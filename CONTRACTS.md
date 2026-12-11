@@ -901,23 +901,28 @@ loopback TCP and system `libcurl` TLS for paired tailnet endpoints):
   `omarchy-local-ai hold <recipe>` for the pass; also discovers chat models on a
   standalone `llama.cpp` server (`LLAMA_BASE_URL`, optional `LLAMA_API_KEY`,
   600 ms probe cached for 5 s, excluding decision-only models).
-- **Five tools:** local turns expose exactly five tools matching Ghost's shared
-  UI and formatting contracts:
-  - `bash` (`command`, `description`): runs via `bash -c` in `conversation/`,
-    streams live `ToolUpdate`, caps inline output at 2,000 lines / 50 KiB
-    (spilling full output to a mode-0600 temp file), and wraps output in
-    `<output>…</output>` data tags.
-  - `read_file` (`path`, `start_line?`, `end_line?`): bounded 1-based
-    line-numbered UTF-8 reads (default 400 lines / 50 KiB cap), feeding
-    [Sources](#sources) file cards and wrapped in `<output>…</output>`.
+- **Five tools:** local turns expose exactly five token-efficient tools matching
+  Ghost's shared UI and formatting contracts:
+  - `bash` (`command`, `description?`): runs via `bash -c` in `conversation/`,
+    streams live `ToolUpdate`, strips ANSI escape codes and `\r` progress
+    overwrites, caps inline output with head+tail truncation (120 lines / 12 KiB,
+    keeping the first 40 and last 80 lines and spilling full output to a
+    mode-0600 temp file readable with `read_file`), and wraps non-empty output
+    in `<output>…</output>` data tags (`"ok"` when empty on exit 0).
+  - `read_file` (`path`, `start_line?`, `end_line?`): bounded UTF-8 slices
+    (default 200 lines / 12 KiB; explicit range up to 400 lines / 24 KiB) with
+    no per-line number prefixes (emitting a `[L<start>-<end>/<total>]` header
+    only when sliced or truncated), feeding [Sources](#sources) file cards and
+    wrapped in `<output>…</output>`.
   - `edit_file` (`path`, `old_text`, `new_text`): atomic unique-match string
-    replacement, feeding [Document changes](#document-changes) diffs.
+    replacement returning `"ok"`, feeding [Document changes](#document-changes)
+    diffs.
   - `write_file` (`path`, `content`, `append?`): atomic write or append creating
-    parent directories as needed, feeding [Document changes](#document-changes).
-  - `ask_question` (`questions: [{ question, options, is_multi_select? }]`):
-    uses the exact same live mid-turn elicitation flow (`GET /api/conversation`,
-    `state.json`, SSE `question`/`question_answered`, `POST /api/conversation/answer`)
-    as `agy`.
+    parent directories as needed and returning `"ok (<N>B)"` / `"+<N>B"`,
+    feeding [Document changes](#document-changes).
+  - `ask_question` (`question`, `options`, `multi?`): uses the exact same live
+    mid-turn elicitation flow (`GET /api/conversation`, `state.json`, SSE
+    `question`/`question_answered`, `POST /api/conversation/answer`) as `agy`.
 - **Streaming, history, and sliding window:** streams OpenAI-compatible
   `POST <endpoint>/chat/completions` (`stream: true`), handling both structured
   `reasoning_content`/`reasoning` deltas and inline `<think>…</think>` blocks.

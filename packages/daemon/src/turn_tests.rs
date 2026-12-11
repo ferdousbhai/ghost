@@ -150,19 +150,20 @@ fn owner_question_from_tool_args_handles_array_and_flat_fallback_and_formats_mod
     };
     assert_eq!(q.format_reply_for_model(&content), "Which pier?: South pier\nSnacks?: Tea, Cake, Water");
 
-    // Flat single-question fallback for smaller local models.
+    // Flat single-question schema (`question`, `options`, `multi?`).
     let flat = OwnerQuestion::from_tool_args(
         "call-flat".into(),
-        &json!({ "question": "Continue?", "options": ["Yes", "No"] }),
+        &json!({ "question": "Continue?", "options": ["Yes", "No"], "multi": true }),
         "2026-12-11T10:00:00.000Z".into(),
     )
     .unwrap();
     assert_eq!(flat.text, "Continue?");
     assert_eq!(flat.questions.len(), 1);
+    assert!(flat.questions[0].multi_select);
     let ElicitationReply::Accept { content, .. } = flat.resolve_answer(json!({ "text": "1" }).as_object().unwrap()).unwrap() else {
         panic!("expected accept");
     };
-    assert_eq!(flat.format_reply_for_model(&content), "Owner answered: Yes");
+    assert_eq!(flat.format_reply_for_model(&content), "Yes");
 }
 
 #[test]

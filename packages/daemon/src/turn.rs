@@ -190,7 +190,8 @@ impl OwnerQuestion {
         for raw in raw_list {
             let text = raw.get("question").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
             let multi_select = raw
-                .get("is_multi_select")
+                .get("multi")
+                .or_else(|| raw.get("is_multi_select"))
                 .or_else(|| raw.get("multi_select"))
                 .or_else(|| raw.get("multiSelect"))
                 .and_then(Value::as_bool)
@@ -255,13 +256,13 @@ impl OwnerQuestion {
             }
             if !answers.is_empty() {
                 if self.questions.len() == 1 {
-                    lines.push(format!("Owner answered: {}", answers.join(", ")));
+                    lines.push(answers.join(", "));
                 } else {
                     lines.push(format!("{}: {}", item.text, answers.join(", ")));
                 }
             }
         }
-        if lines.is_empty() { "Owner answered.".to_string() } else { lines.join("\n") }
+        if lines.is_empty() { "ok".to_string() } else { lines.join("\n") }
     }
 
     /// Parse an ACP `elicitation/create` params object into an [`OwnerQuestion`].
@@ -651,7 +652,16 @@ pub(crate) fn printed(output: &str) -> String {
             }
         }
     }
-    format!("<output>\n{escaped}\n</output>")
+    format!("<output>{escaped}</output>")
+}
+
+/// Format a tool result identically for both live local-model rounds and replayed history so KV prompt caches stay warm.
+pub(crate) fn tool_model_content(name: &str, display_output: &str, is_error: bool) -> String {
+    match name {
+        "bash" if !is_error && (display_output.is_empty() || display_output == "ok") => "ok".to_string(),
+        "bash" | "read_file" | "ask_question" | "question" => printed(display_output),
+        _ => display_output.to_string(),
+    }
 }
 
 /// Build an OpenAI `user` message: plain string when no valid image attachments are referenced,
@@ -697,8 +707,8 @@ pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Val
             }
             LogEntry::Assistant { content, .. } => {
                 let mut text = String::new();
-                let mut calls: Vec<(&str, &str, &Value, Option<&str>)> = Vec::new();
-                let flush = |messages: &mut Vec<Value>, text: &mut String, calls: &mut Vec<(&str, &str, &Value, Option<&str>)>| {
+                let mut calls: Vec<(&str, &str, &Value, bool, Option<&str>)> = Vec::new();
+                let flush = |messages: &mut Vec<Value>, text: &mut String, calls: &mut Vec<(&str, &str, &Value, bool, Option<&str>)>| {
                     if calls.is_empty() {
                         if !text.is_empty() {
                             messages.push(json!({ "role": "assistant", "content": std::mem::take(text) }));
@@ -707,7 +717,7 @@ pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Val
                     }
                     let made: Vec<Value> = calls
                         .iter()
-                        .map(|(id, name, arguments, _)| {
+                        .map(|(id, name, arguments, _, _)| {
                             json!({
                                 "id": id,
                                 "type": "function",
@@ -718,9 +728,9 @@ pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Val
                     let said = std::mem::take(text);
                     let content_val = if said.is_empty() { Value::Null } else { Value::String(said) };
                     messages.push(json!({ "role": "assistant", "content": content_val, "tool_calls": made }));
-                    for (id, name, _, output) in calls.drain(..) {
+                    for (id, name, _, failed, output) in calls.drain(..) {
                         let raw = output.unwrap_or("(no output)");
-                        let content = if matches!(name, "bash" | "read_file" | "ask_question" | "question") { printed(raw) } else { raw.to_string() };
+                        let content = tool_model_content(name, raw, failed);
                         messages.push(json!({ "role": "tool", "tool_call_id": id, "content": content }));
                     }
                 };
@@ -735,8 +745,8 @@ pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Val
                             }
                             text.push_str(said);
                         }
-                        AssistantPart::ToolCall { id, name, arguments, output, .. } => {
-                            calls.push((id.as_str(), name.as_str(), arguments, output.as_deref()));
+                        AssistantPart::ToolCall { id, name, arguments, failed, output } => {
+                            calls.push((id.as_str(), name.as_str(), arguments, *failed, output.as_deref()));
                         }
                         AssistantPart::Thinking { .. }
                         | AssistantPart::Handoff { .. }

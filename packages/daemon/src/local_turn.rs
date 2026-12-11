@@ -11,7 +11,7 @@ use crate::http::{Address, ClientRequest, EventReader, send};
 use crate::omarchy_engine::{Engine, EngineModel, Hold};
 use crate::process::{ProcessOptions, run_process};
 use crate::turn::{
-    Answering, ElicitationReply, NO_FIT, OwnerQuestion, PassEvent, PassInput, Usage, characters, newest, openai_user_message, printed,
+    Answering, ElicitationReply, NO_FIT, OwnerQuestion, PassEvent, PassInput, Usage, characters, newest, openai_user_message, tool_model_content,
 };
 use crate::xdg::expand_home;
 use serde_json::{Value, json};
@@ -29,11 +29,14 @@ const MAX_ERROR_BODY: u64 = 64 * 1024;
 const MAX_RETRIES: usize = 2;
 const LATEST_CHARS: usize = 4_000;
 const OUTPUT_UPDATE: Duration = Duration::from_millis(100);
-const BASH_MAX_LINES: usize = 2_000;
-const BASH_MAX_BYTES: usize = 50 * 1024;
-const READ_DEFAULT_LINES: usize = 400;
-const READ_MAX_LINES: usize = 2_000;
-const READ_MAX_BYTES: usize = 50 * 1024;
+const BASH_HEAD_LINES: usize = 40;
+const BASH_TAIL_LINES: usize = 80;
+const BASH_MAX_LINES: usize = BASH_HEAD_LINES + BASH_TAIL_LINES;
+const BASH_MAX_BYTES: usize = 12 * 1024;
+const READ_DEFAULT_LINES: usize = 200;
+const READ_DEFAULT_BYTES: usize = 12 * 1024;
+const READ_MAX_LINES: usize = 400;
+const READ_MAX_BYTES: usize = 24 * 1024;
 const READ_FILE_CAP_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Which local model source a turn targets.
@@ -196,21 +199,22 @@ impl LocalBackend {
     }
 }
 
-/// The five tools declared to local models: `bash`, `read_file`, `edit_file`, `write_file`, `ask_question`.
+/// The five token-efficient tools declared to local models: `bash`, `read_file`, `edit_file`, `write_file`, `ask_question`.
+/// Every parameter name is self-documenting so zero prompt tokens are spent restating field names.
 pub(crate) fn local_tools() -> Value {
     json!([
         {
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": "Run a shell command in bash. Use for CLIs, git, search (rg/fd), and scripts.",
+                "description": "Run bash.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "command": { "type": "string", "description": "Shell command to execute." },
-                        "description": { "type": "string", "description": "Short plain-English summary shown to the owner." }
+                        "command": { "type": "string" },
+                        "description": { "type": "string" }
                     },
-                    "required": ["command", "description"]
+                    "required": ["command"]
                 }
             }
         },
@@ -218,13 +222,13 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read a UTF-8 text file with 1-based line numbers (bounded slice).",
+                "description": "Read file lines (1-based).",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "File path (absolute, ~/..., or relative)." },
-                        "start_line": { "type": "integer", "description": "1-based first line to read (default 1)." },
-                        "end_line": { "type": "integer", "description": "1-based last line to read (inclusive)." }
+                        "path": { "type": "string" },
+                        "start_line": { "type": "integer" },
+                        "end_line": { "type": "integer" }
                     },
                     "required": ["path"]
                 }
@@ -234,13 +238,13 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Replace one exact unique snippet in an existing text file.",
+                "description": "Replace unique text in a file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "File path to modify." },
-                        "old_text": { "type": "string", "description": "Exact existing text to replace (must match uniquely)." },
-                        "new_text": { "type": "string", "description": "Replacement text." }
+                        "path": { "type": "string" },
+                        "old_text": { "type": "string" },
+                        "new_text": { "type": "string" }
                     },
                     "required": ["path", "old_text", "new_text"]
                 }
@@ -250,13 +254,13 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Create, overwrite, or append to a text file.",
+                "description": "Write/append file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "File path to write." },
-                        "content": { "type": "string", "description": "Text content to write." },
-                        "append": { "type": "boolean", "description": "Append instead of overwriting (default false)." }
+                        "path": { "type": "string" },
+                        "content": { "type": "string" },
+                        "append": { "type": "boolean" }
                     },
                     "required": ["path", "content"]
                 }
@@ -266,28 +270,15 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "ask_question",
-                "description": "Ask the owner a question with selectable options (and free-form Other) and wait for their reply.",
+                "description": "Ask owner; recommended option first.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "questions": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "question": { "type": "string", "description": "The question to ask." },
-                                    "options": {
-                                        "type": "array",
-                                        "items": { "type": "string" },
-                                        "description": "Unnumbered choices; put the recommended choice first prefixed with '(Recommended) '."
-                                    },
-                                    "is_multi_select": { "type": "boolean", "description": "Allow choosing multiple options." }
-                                },
-                                "required": ["question", "options"]
-                            }
-                        }
+                        "question": { "type": "string" },
+                        "options": { "type": "array", "items": { "type": "string" } },
+                        "multi": { "type": "boolean" }
                     },
-                    "required": ["questions"]
+                    "required": ["question", "options"]
                 }
             }
         }
@@ -297,7 +288,7 @@ pub(crate) fn local_tools() -> Value {
 /// Compute a conservative character budget for conversation history given the model's context window.
 fn history_char_budget(context_tokens: u64, persona: &str) -> usize {
     let ctx = if context_tokens == 0 { DEFAULT_CONTEXT_WINDOW } else { context_tokens } as usize;
-    let system_tokens = persona.len().div_ceil(3) + 900; // persona + 5 tool schemas
+    let system_tokens = persona.len().div_ceil(3) + 450; // persona + lean 5-tool schemas
     let reply_reserve = (ctx / 5).clamp(1_024, 8_192);
     let available_tokens = ctx.saturating_sub(system_tokens + reply_reserve).max(1_024);
     available_tokens.saturating_mul(3)
@@ -370,32 +361,37 @@ pub(crate) fn run_local_loop(
             return Ok(());
         }
 
-        // Record assistant message without reasoning so intra-pass prefix matches replayed history for KV cache hits.
-        let wire_calls: Vec<Value> = reply
+        // Parse arguments up front and serialize via `args.to_string()` so intra-pass assistant messages
+        // match replayed `.conversation.jsonl` byte-for-byte for llama.cpp KV prompt cache reuse.
+        let parsed_calls: Vec<(PendingToolCall, Value, Option<String>)> = reply
             .tool_calls
-            .iter()
+            .into_iter()
             .map(|c| {
+                let (args, parse_err) = parse_tool_arguments(&c.raw_arguments);
+                (c, args, parse_err)
+            })
+            .collect();
+        let wire_calls: Vec<Value> = parsed_calls
+            .iter()
+            .map(|(c, args, _)| {
                 json!({
                     "id": c.id,
                     "type": "function",
-                    "function": { "name": c.name, "arguments": c.raw_arguments },
+                    "function": { "name": c.name, "arguments": args.to_string() },
                 })
             })
             .collect();
         let content_val = if reply.text.is_empty() { Value::Null } else { Value::String(reply.text) };
         messages.push(json!({ "role": "assistant", "content": content_val, "tool_calls": wire_calls }));
 
-        for call in reply.tool_calls {
+        for (call, args, parse_err) in parsed_calls {
             if input.abort.is_aborted() {
                 return Ok(());
             }
-            let (args, parse_err) = parse_tool_arguments(&call.raw_arguments);
             on_event(PassEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: args.clone() });
-            let (is_error, display_output, model_output) = if let Some(err) = parse_err {
-                (true, err.clone(), err)
-            } else {
-                execute_local_tool(&call.id, &call.name, &args, owner_home, input, on_event)
-            };
+            let (is_error, display_output) =
+                if let Some(err) = parse_err { (true, err) } else { execute_local_tool(&call.id, &call.name, &args, owner_home, input, on_event) };
+            let model_output = tool_model_content(&call.name, &display_output, is_error);
             on_event(PassEvent::ToolEnd { id: call.id.clone(), is_error, output: display_output });
             messages.push(json!({
                 "role": "tool",
@@ -788,7 +784,7 @@ fn partial_tag_suffix(text: &str, tag: &str) -> usize {
 
 // ── Native Rust five-tool execution ──────────────────────────────────────
 
-/// Execute one local tool call; returns `(is_error, display_output, model_output)`.
+/// Execute one local tool call; returns `(is_error, output)`.
 fn execute_local_tool(
     call_id: &str,
     name: &str,
@@ -796,80 +792,188 @@ fn execute_local_tool(
     owner_home: &Path,
     input: &PassInput,
     on_event: &mut dyn FnMut(PassEvent),
-) -> (bool, String, String) {
+) -> (bool, String) {
     match name {
         "bash" => run_bash_tool(call_id, args, input, on_event),
         "read_file" => run_read_file(args, &input.cwd, owner_home),
         "edit_file" => run_edit_file(args, &input.cwd, owner_home),
         "write_file" => run_write_file(args, &input.cwd, owner_home),
         "ask_question" => run_ask_question(call_id, args, input),
-        other => {
-            let msg = format!("Unknown tool \"{other}\". Available tools: bash, read_file, edit_file, write_file, ask_question.");
-            (true, msg.clone(), msg)
-        }
+        other => (true, format!("unknown tool \"{other}\" (use bash, read_file, edit_file, write_file, ask_question)")),
     }
 }
 
 fn resolve_tool_path(raw: &str, cwd: &Path, owner_home: &Path) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("\"path\" must not be empty.".to_string());
+        return Err("path is empty".to_string());
     }
     let expanded = expand_home(trimmed, owner_home);
     if expanded.is_absolute() { Ok(expanded) } else { Ok(cwd.join(expanded)) }
 }
 
-fn bound_bash_output(output: &str) -> String {
-    let line_count = output.lines().count();
-    if line_count <= BASH_MAX_LINES && output.len() <= BASH_MAX_BYTES {
-        return output.to_string();
-    }
-    let mut kept_lines: Vec<&str> = Vec::new();
-    let mut bytes = 0usize;
-    for line in output.lines().rev() {
-        let extra = line.len() + usize::from(!kept_lines.is_empty());
-        if kept_lines.len() >= BASH_MAX_LINES || (bytes + extra > BASH_MAX_BYTES && !kept_lines.is_empty()) {
-            break;
+/// Strip ANSI escape sequences (CSI/OSC/ESC), resolve `\r` progress overwrites, trim trailing
+/// line whitespace, and collapse runs of 2+ blank lines into 1 so terminal noise wastes zero tokens.
+pub(crate) fn clean_terminal_output(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut stripped = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    i += 1;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b']' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        } else {
+            stripped.push(bytes[i]);
+            i += 1;
         }
-        kept_lines.push(line);
-        bytes += extra;
     }
-    kept_lines.reverse();
-    let mut tail = kept_lines.join("\n");
-    if tail.len() > BASH_MAX_BYTES {
-        let mut cut = tail.len() - BASH_MAX_BYTES;
-        while !tail.is_char_boundary(cut) {
-            cut += 1;
+    let text = String::from_utf8_lossy(&stripped);
+    let mut lines: Vec<&str> = Vec::new();
+    let mut blank_run = 0usize;
+    for raw_line in text.split('\n') {
+        let without_crlf = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        // Resolve terminal progress bar overwrites (`step 1\rstep 2` -> `step 2`).
+        let latest = without_crlf.rsplit('\r').next().unwrap_or(without_crlf);
+        let trimmed = latest.trim_end_matches([' ', '\t']);
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !lines.is_empty() {
+                lines.push("");
+            }
+        } else {
+            blank_run = 0;
+            lines.push(trimmed);
         }
-        tail = tail[cut..].to_string();
     }
+    while lines.last() == Some(&"") {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn spill_bash_output(output: &str) -> Option<PathBuf> {
     let spill = std::env::temp_dir().join(format!("ghost-bash-{}.log", crate::random::uuid()));
-    let saved = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&spill)
         .and_then(|mut file| file.write_all(output.as_bytes()))
-        .is_ok();
-    let header = if saved {
-        format!(
-            "[Showing last {} lines ({} bytes) of {} lines ({} bytes). Full output: {}]\n",
-            kept_lines.len(),
-            tail.len(),
-            line_count,
-            output.len(),
-            spill.display()
-        )
-    } else {
-        format!("[Showing last {} lines ({} bytes) of {} lines ({} bytes).]\n", kept_lines.len(), tail.len(), line_count, output.len())
-    };
-    format!("{header}{tail}")
+        .ok()
+        .map(|()| spill)
 }
 
-fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> (bool, String, String) {
+fn floor_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index > 0 && !s.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
+    index = index.min(s.len());
+    while index < s.len() && !s.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+/// Keep head (40 lines) + tail (80 lines) within `BASH_MAX_LINES` and `BASH_MAX_BYTES`, spilling full
+/// output to a private temp file readable via `read_file` when truncated.
+pub(crate) fn bound_bash_output(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    if lines.len() <= BASH_MAX_LINES && output.len() <= BASH_MAX_BYTES {
+        return output.to_string();
+    }
+    let spill = spill_bash_output(output);
+    let spill_note = spill.as_ref().map_or_else(String::new, |p| format!("; full: {}", p.display()));
+
+    // Single huge line (e.g. minified JSON): keep head + tail byte slices.
+    if lines.len() == 1 {
+        let head_budget = BASH_MAX_BYTES / 3;
+        let tail_budget = (BASH_MAX_BYTES * 2) / 3;
+        let head = &output[..floor_char_boundary(output, head_budget)];
+        let tail = &output[ceil_char_boundary(output, output.len().saturating_sub(tail_budget))..];
+        let omitted = output.len().saturating_sub(head.len() + tail.len());
+        return format!("{head}\n[...{omitted}B omitted{spill_note}]\n{tail}");
+    }
+
+    let head_budget = BASH_MAX_BYTES / 3;
+    let tail_budget = (BASH_MAX_BYTES * 2) / 3;
+    let mut head_lines: Vec<&str> = Vec::new();
+    let mut head_bytes = 0usize;
+    for &line in lines.iter().take(BASH_HEAD_LINES) {
+        let extra = line.len() + usize::from(!head_lines.is_empty());
+        if head_bytes + extra > head_budget {
+            break;
+        }
+        head_lines.push(line);
+        head_bytes += extra;
+    }
+
+    let mut tail_lines: Vec<&str> = Vec::new();
+    let mut tail_bytes = 0usize;
+    let tail_limit = lines.len().saturating_sub(head_lines.len()).min(BASH_TAIL_LINES);
+    for &line in lines.iter().rev().take(tail_limit) {
+        let extra = line.len() + usize::from(!tail_lines.is_empty());
+        if tail_bytes + extra > tail_budget && !tail_lines.is_empty() {
+            break;
+        }
+        tail_lines.push(line);
+        tail_bytes += extra;
+    }
+    tail_lines.reverse();
+
+    let omitted = lines.len().saturating_sub(head_lines.len() + tail_lines.len());
+    let mut tail_text = tail_lines.join("\n");
+    if tail_text.len() > tail_budget {
+        let cut = ceil_char_boundary(&tail_text, tail_text.len() - tail_budget);
+        tail_text = tail_text[cut..].to_string();
+    }
+
+    if head_lines.is_empty() {
+        format!("[...{omitted} lines omitted{spill_note}]\n{tail_text}")
+    } else if tail_text.is_empty() {
+        format!("{}\n[...{omitted} lines omitted{spill_note}]", head_lines.join("\n"))
+    } else {
+        format!("{}\n[...{omitted} lines omitted{spill_note}]\n{tail_text}", head_lines.join("\n"))
+    }
+}
+
+fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> (bool, String) {
     let Some(command) = args.get("command").or_else(|| args.get("CommandLine")).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
-        let msg = "Missing required string \"command\".".to_string();
-        return (true, msg.clone(), msg);
+        return (true, "missing command".to_string());
     };
     let mut combined = String::new();
     let mut last_update = Instant::now() - OUTPUT_UPDATE;
@@ -898,16 +1002,15 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, on_event: &mut 
         },
     );
     if let Some(err) = exit.spawn_error {
-        let msg = format!("Could not start bash: {err}");
-        return (true, msg.clone(), printed(&msg));
+        return (true, format!("bash spawn failed: {err}"));
     }
-    let bounded = bound_bash_output(&combined);
+    let cleaned = clean_terminal_output(&combined);
     let is_error = exit.code != Some(0);
-    let mut display = bounded;
+    let mut display = bound_bash_output(&cleaned);
     if is_error && !input.abort.is_aborted() {
         let suffix = match (exit.code, exit.signal) {
-            (Some(code), _) => format!("[exit code {code}]"),
-            (None, Some(sig)) => format!("[killed by signal {sig}]"),
+            (Some(code), _) => format!("[exit {code}]"),
+            (None, Some(sig)) => format!("[sig {sig}]"),
             (None, None) => "[failed]".to_string(),
         };
         if !display.is_empty() && !display.ends_with('\n') {
@@ -915,74 +1018,70 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, on_event: &mut 
         }
         display.push_str(&suffix);
     }
-    let model_out = printed(&display);
-    (is_error, display, model_out)
+    (is_error, display)
 }
 
-fn run_read_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String, String) {
+fn run_read_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) {
     let raw_path = args.get("path").or_else(|| args.get("Path")).or_else(|| args.get("file_path")).and_then(Value::as_str).unwrap_or("");
     let path = match resolve_tool_path(raw_path, cwd, owner_home) {
         Ok(p) => p,
-        Err(e) => return (true, e.clone(), e),
+        Err(e) => return (true, e),
     };
     let meta = match std::fs::metadata(&path) {
         Ok(m) => m,
-        Err(err) => {
-            let msg = format!("Could not read {}: {err}", path.display());
-            return (true, msg.clone(), msg);
-        }
+        Err(err) => return (true, format!("read failed: {err}")),
     };
     if meta.is_dir() {
-        let msg = format!("{} is a directory.", path.display());
-        return (true, msg.clone(), msg);
+        return (true, "is a directory".to_string());
     }
     if meta.len() > READ_FILE_CAP_BYTES {
-        let msg = format!("{} is {} bytes (over 4 MiB limit); inspect slices with bash.", path.display(), meta.len());
-        return (true, msg.clone(), msg);
+        return (true, format!("file too large ({}B > 4MiB); inspect with bash", meta.len()));
     }
     let mut bytes = Vec::new();
     if let Err(err) = std::fs::File::open(&path).and_then(|f| f.take(READ_FILE_CAP_BYTES + 1).read_to_end(&mut bytes)) {
-        let msg = format!("Could not read {}: {err}", path.display());
-        return (true, msg.clone(), msg);
+        return (true, format!("read failed: {err}"));
     }
     if bytes.iter().take(8_192).any(|b| *b == 0) {
-        let msg = format!("{} appears to be a binary file.", path.display());
-        return (true, msg.clone(), msg);
+        return (true, "binary file".to_string());
     }
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     if total == 0 {
-        let display = format!("[Empty file: {}]", path.display());
-        return (false, display.clone(), printed(&display));
+        return (false, "[empty]".to_string());
     }
-    let start_1 = args.get("start_line").or_else(|| args.get("StartLine")).and_then(Value::as_u64).map_or(1, |n| n.max(1) as usize);
-    if start_1 > total {
-        let msg = format!("start_line {start_1} is past the end of {} ({total} lines).", path.display());
-        return (true, msg.clone(), msg);
-    }
+    let explicit_start = args.get("start_line").or_else(|| args.get("StartLine")).and_then(Value::as_u64);
     let explicit_end = args.get("end_line").or_else(|| args.get("EndLine")).and_then(Value::as_u64).map(|n| n as usize);
-    let max_span = if explicit_end.is_some() { READ_MAX_LINES } else { READ_DEFAULT_LINES };
+    let start_1 = explicit_start.map_or(1, |n| n.max(1) as usize);
+    if start_1 > total {
+        return (true, format!("start_line {start_1} past EOF ({total} lines)"));
+    }
+    let sliced_request = explicit_start.is_some() || explicit_end.is_some();
+    let max_span = if sliced_request { READ_MAX_LINES } else { READ_DEFAULT_LINES };
+    let max_bytes = if sliced_request { READ_MAX_BYTES } else { READ_DEFAULT_BYTES };
     let end_1 = explicit_end.map_or((start_1 + max_span - 1).min(total), |e| e.max(start_1).min(total).min(start_1 + max_span - 1));
 
-    let mut out = String::new();
+    // Emit bare lines (no `N: ` per-line prefix) to save 2-3 tokens/line and prevent `edit_file` prefix mismatches.
+    let mut body = String::new();
     let mut last_included = start_1 - 1;
-    for (offset, line) in lines[start_1 - 1..end_1].iter().enumerate() {
-        let lineno = start_1 + offset;
-        let formatted = format!("{lineno}: {line}\n");
-        if out.len() + formatted.len() > READ_MAX_BYTES && !out.is_empty() {
+    for (offset, &line) in lines[start_1 - 1..end_1].iter().enumerate() {
+        let extra = line.len() + usize::from(!body.is_empty());
+        if body.len() + extra > max_bytes && !body.is_empty() {
             break;
         }
-        out.push_str(&formatted);
-        last_included = lineno;
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(line);
+        last_included = start_1 + offset;
     }
-    if start_1 > 1 || last_included < total {
-        out.push_str(&format!("[Showing lines {start_1}-{last_included} of {total}]"));
-    } else if out.ends_with('\n') {
-        out.pop();
+    if body.len() > max_bytes {
+        let cut = floor_char_boundary(&body, max_bytes);
+        body.truncate(cut);
+        body.push('…');
     }
-    let model_out = printed(&out);
-    (false, out, model_out)
+    let out = if start_1 > 1 || last_included < total { format!("[L{start_1}-{last_included}/{total}]\n{body}") } else { body };
+    (false, out)
 }
 
 fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
@@ -1019,18 +1118,15 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String, String) {
+fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) {
     let raw_path = args.get("path").or_else(|| args.get("Path")).and_then(Value::as_str).unwrap_or("");
     let path = match resolve_tool_path(raw_path, cwd, owner_home) {
         Ok(p) => p,
-        Err(e) => return (true, e.clone(), e),
+        Err(e) => return (true, e),
     };
     let mut text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(err) => {
-            let msg = format!("Could not read {}: {err}", path.display());
-            return (true, msg.clone(), msg);
-        }
+        Err(err) => return (true, format!("read failed: {err}")),
     };
 
     // Primary `{ old_text, new_text }`, plus forgiving support for `Target`/`Replacement` or `Edits` array.
@@ -1041,10 +1137,7 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String, 
             let new = item.get("new_text").or_else(|| item.get("Replacement")).or_else(|| item.get("newText")).and_then(Value::as_str);
             match (old, new) {
                 (Some(o), Some(n)) => pairs.push((o, n)),
-                _ => {
-                    let msg = "Each edit requires \"old_text\" and \"new_text\".".to_string();
-                    return (true, msg.clone(), msg);
-                }
+                _ => return (true, "each edit needs old_text and new_text".to_string()),
             }
         }
         pairs
@@ -1053,29 +1146,21 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String, 
         let new = args.get("new_text").or_else(|| args.get("Replacement")).or_else(|| args.get("newText")).and_then(Value::as_str);
         match (old, new) {
             (Some(o), Some(n)) => vec![(o, n)],
-            _ => {
-                let msg = "Provide \"old_text\" and \"new_text\".".to_string();
-                return (true, msg.clone(), msg);
-            }
+            _ => return (true, "need old_text and new_text".to_string()),
         }
     };
 
     if edits.is_empty() {
-        let msg = "No edits provided.".to_string();
-        return (true, msg.clone(), msg);
+        return (true, "no edits".to_string());
     }
 
     for (old, new) in edits {
         if old.is_empty() {
-            let msg = "\"old_text\" must not be empty.".to_string();
-            return (true, msg.clone(), msg);
+            return (true, "old_text is empty".to_string());
         }
         let matches: Vec<_> = text.match_indices(old).collect();
         match matches.as_slice() {
-            [] => {
-                let msg = format!("Could not find \"old_text\" in {}.", path.display());
-                return (true, msg.clone(), msg);
-            }
+            [] => return (true, "old_text not found".to_string()),
             [(at, _)] => {
                 let mut next = String::with_capacity(text.len() - old.len() + new.len());
                 next.push_str(&text[..*at]);
@@ -1083,34 +1168,24 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String, 
                 next.push_str(&text[*at + old.len()..]);
                 text = next;
             }
-            many => {
-                let msg = format!("Found {} matches for \"old_text\" in {}; include more surrounding context.", many.len(), path.display());
-                return (true, msg.clone(), msg);
-            }
+            many => return (true, format!("{} matches for old_text; add context", many.len())),
         }
     }
 
     match write_file_atomic(&path, text.as_bytes()) {
-        Ok(()) => {
-            let msg = format!("Edited {}.", path.display());
-            (false, msg.clone(), msg)
-        }
-        Err(err) => {
-            let msg = format!("Could not write {}: {err}", path.display());
-            (true, msg.clone(), msg)
-        }
+        Ok(()) => (false, "ok".to_string()),
+        Err(err) => (true, format!("write failed: {err}")),
     }
 }
 
-fn run_write_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String, String) {
+fn run_write_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) {
     let raw_path = args.get("path").or_else(|| args.get("Path")).and_then(Value::as_str).unwrap_or("");
     let path = match resolve_tool_path(raw_path, cwd, owner_home) {
         Ok(p) => p,
-        Err(e) => return (true, e.clone(), e),
+        Err(e) => return (true, e),
     };
     let Some(content) = args.get("content").or_else(|| args.get("Content")).and_then(Value::as_str) else {
-        let msg = "Missing required string \"content\".".to_string();
-        return (true, msg.clone(), msg);
+        return (true, "missing content".to_string());
     };
     let append = args.get("append").or_else(|| args.get("Append")).and_then(Value::as_bool).unwrap_or(false);
     if append {
@@ -1118,47 +1193,27 @@ fn run_write_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String,
             && !parent.as_os_str().is_empty()
             && let Err(err) = std::fs::create_dir_all(parent)
         {
-            let msg = format!("Could not create {}: {err}", parent.display());
-            return (true, msg.clone(), msg);
+            return (true, format!("mkdir failed: {err}"));
         }
         match std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(content.as_bytes())) {
-            Ok(()) => {
-                let msg = format!("Appended {} bytes to {}.", content.len(), path.display());
-                (false, msg.clone(), msg)
-            }
-            Err(err) => {
-                let msg = format!("Could not append to {}: {err}", path.display());
-                (true, msg.clone(), msg)
-            }
+            Ok(()) => (false, format!("+{}B", content.len())),
+            Err(err) => (true, format!("append failed: {err}")),
         }
     } else {
         match write_file_atomic(&path, content.as_bytes()) {
-            Ok(()) => {
-                let msg = format!("Wrote {} bytes to {}.", content.len(), path.display());
-                (false, msg.clone(), msg)
-            }
-            Err(err) => {
-                let msg = format!("Could not write {}: {err}", path.display());
-                (true, msg.clone(), msg)
-            }
+            Ok(()) => (false, format!("ok ({}B)", content.len())),
+            Err(err) => (true, format!("write failed: {err}")),
         }
     }
 }
 
-fn run_ask_question(call_id: &str, args: &Value, input: &PassInput) -> (bool, String, String) {
+fn run_ask_question(call_id: &str, args: &Value, input: &PassInput) -> (bool, String) {
     let Some(question) = OwnerQuestion::from_tool_args(call_id.to_string(), args, crate::clock::now_iso()) else {
-        let msg = "Provide at least one non-empty question in \"questions\".".to_string();
-        return (true, msg.clone(), msg);
+        return (true, "need non-empty question".to_string());
     };
     match (input.elicit)(question.clone()) {
-        ElicitationReply::Accept { content, summary } => {
-            let for_model = printed(&question.format_reply_for_model(&content));
-            (false, summary, for_model)
-        }
-        ElicitationReply::Cancel => {
-            let msg = "The owner cancelled the question.".to_string();
-            (true, "Cancelled.".to_string(), msg)
-        }
+        ElicitationReply::Accept { content, .. } => (false, question.format_reply_for_model(&content)),
+        ElicitationReply::Cancel => (true, "cancelled".to_string()),
     }
 }
 
@@ -1262,7 +1317,7 @@ mod tests {
                                 },
                                 {
                                     "index": 1, "id": "call-q",
-                                    "function": { "name": "ask_question", "arguments": "{\"questions\":[{\"question\":\"Which pier?\",\"options\":[\"(Recommended) North pier\",\"South pier\"]}]}" }
+                                    "function": { "name": "ask_question", "arguments": "{\"question\":\"Which pier?\",\"options\":[\"(Recommended) North pier\",\"South pier\"]}" }
                                 }
                             ]
                         }
@@ -1315,10 +1370,12 @@ mod tests {
             })
             .collect();
         assert_eq!(started, vec!["write_file", "edit_file", "read_file", "bash", "ask_question"]);
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-w" && output == "ok (21B)")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-e" && output == "ok")));
         assert!(
             events
                 .iter()
-                .any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-r" && output.contains("1: hello ghost")))
+                .any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-r" && output == "hello ghost\nline two"))
         );
         assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-q" && output == "South pier")));
         assert!(events.iter().any(|e| matches!(e, PassEvent::Thinking { delta, .. } if delta.contains("Let me write"))));
@@ -1326,15 +1383,15 @@ mod tests {
         assert!(events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta == "All set for South pier!")));
         assert!(events.iter().any(|e| matches!(e, PassEvent::Usage(u) if u.input == 80 && u.cache_read == 40 && u.output == 15)));
 
-        // Verify the model received 5 tools, escaped `</output>`, and the owner's answer.
+        // Verify the model received 5 tools, escaped `</output>`, and the compact owner answer.
         let bodies = seen_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 4);
         assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 5);
         let final_msgs = bodies[3]["messages"].as_array().unwrap();
         let bash_msg = final_msgs.iter().find(|m| m["tool_call_id"] == "call-b").unwrap();
-        assert!(bash_msg["content"].as_str().unwrap().contains("hi</\\output>there"));
+        assert_eq!(bash_msg["content"], "<output>hi</\\output>there</output>");
         let ask_msg = final_msgs.iter().find(|m| m["tool_call_id"] == "call-q").unwrap();
-        assert!(ask_msg["content"].as_str().unwrap().contains("Owner answered: South pier"));
+        assert_eq!(ask_msg["content"], "<output>South pier</output>");
     }
 
     #[test]
@@ -1418,5 +1475,99 @@ mod tests {
         // Explicitly asking for decision-only model is not found as a chat model.
         assert_eq!(backend.answering(LocalChoice::Llama("julia-1"), Some("llama.cpp/julia-1".into())), None);
         server.close();
+    }
+
+    #[test]
+    fn local_tool_schemas_stay_within_token_budget() {
+        let encoded = local_tools().to_string();
+        // Exact ratchet on the 5 local tool schemas (paid on every local request).
+        assert_eq!(encoded.len(), 1_263, "local_tools schema size changed: {encoded}");
+    }
+
+    #[test]
+    fn empty_bash_returns_ok_and_matches_replayed_history_byte_for_byte() {
+        let scratch = Scratch::new();
+        let input = PassInput {
+            prompt: "noop".into(),
+            history: Vec::new(),
+            persona: String::new(),
+            cwd: scratch.0.clone(),
+            env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let (is_err, display) = run_bash_tool("c1", &json!({ "command": "true" }), &input, &mut |_| {});
+        assert!(!is_err);
+        assert_eq!(display, "");
+        let live = tool_model_content("bash", &display, is_err);
+        assert_eq!(live, "ok");
+
+        // Replaying the logged entry produces the exact same OpenAI tool message (preserving llama.cpp KV cache).
+        let replayed = crate::turn::conversation_messages(
+            &[crate::conversation_log::LogEntry::Assistant {
+                at: "t1".into(),
+                content: vec![crate::conversation_log::AssistantPart::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "true" }),
+                    failed: false,
+                    output: Some(display),
+                }],
+                error: None,
+            }],
+            &scratch.0,
+        );
+        assert_eq!(replayed[1]["content"], live);
+    }
+
+    #[test]
+    fn clean_terminal_output_strips_ansi_progress_spinners_and_blank_runs() {
+        let raw = "\x1b[32mCompiling\x1b[0m   \n[1/3]\r[2/3]\r[3/3] done  \n\n\n\n\x1b]0;title\x07final line\t\n\n";
+        assert_eq!(clean_terminal_output(raw), "Compiling\n[3/3] done\n\nfinal line");
+    }
+
+    #[test]
+    fn bound_bash_output_keeps_head_and_tail_and_spills_readable_full_log() {
+        let many: String = (1..=300).map(|i| format!("line-{i:03}")).collect::<Vec<_>>().join("\n");
+        let bounded = bound_bash_output(&many);
+        assert!(bounded.starts_with("line-001\n"));
+        assert!(bounded.contains("line-040\n[...180 lines omitted; full: "));
+        assert!(bounded.ends_with("\nline-300"));
+        assert!(bounded.len() <= BASH_MAX_BYTES + 200);
+        // Extract spill path and clean it up after verifying full content is intact.
+        let spill_path = bounded.split("full: ").nth(1).unwrap().split(']').next().unwrap();
+        assert_eq!(std::fs::read_to_string(spill_path).unwrap(), many);
+        let _ = std::fs::remove_file(spill_path);
+
+        // Single huge minified line keeps head + tail bytes instead of truncating blindly.
+        let single_giant = format!("START{}END", "a".repeat(30_000));
+        let giant_bounded = bound_bash_output(&single_giant);
+        assert!(giant_bounded.starts_with("START"));
+        assert!(giant_bounded.ends_with("END"));
+        assert!(giant_bounded.contains("B omitted; full: "));
+        let spill_path2 = giant_bounded.split("full: ").nth(1).unwrap().split(']').next().unwrap();
+        let _ = std::fs::remove_file(spill_path2);
+    }
+
+    #[test]
+    fn read_file_omits_line_prefixes_and_headers_when_whole_file_fits_and_paginates_large_files() {
+        let scratch = Scratch::new();
+        let short = scratch.0.join("short.txt");
+        std::fs::write(&short, "alpha\nbeta\n").unwrap();
+        let (err, out) = run_read_file(&json!({ "path": "short.txt" }), &scratch.0, &scratch.0);
+        assert!(!err);
+        assert_eq!(out, "alpha\nbeta");
+
+        let long = scratch.0.join("long.txt");
+        let body: String = (1..=250).map(|i| format!("row-{i}")).collect::<Vec<_>>().join("\n");
+        std::fs::write(&long, &body).unwrap();
+        let (err, out) = run_read_file(&json!({ "path": "long.txt" }), &scratch.0, &scratch.0);
+        assert!(!err);
+        assert!(out.starts_with("[L1-200/250]\nrow-1\n"));
+        assert!(out.ends_with("\nrow-200"));
+
+        let (err, slice) = run_read_file(&json!({ "path": "long.txt", "start_line": 201, "end_line": 203 }), &scratch.0, &scratch.0);
+        assert!(!err);
+        assert_eq!(slice, "[L201-203/250]\nrow-201\nrow-202\nrow-203");
     }
 }
