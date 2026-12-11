@@ -2,7 +2,9 @@
 //!
 //!   stand_in agy [args...]               a fake `agy` CLI (`models` and `acp` stdio JSON-RPC server)
 //!                                        that reasons, runs one shell command and streams one short reply without calling
-//!                                        any network model; told "Which pier?", it writes `$GHOST_QUESTION` to ask the owner
+//!                                        any network model; told "Which pier?", it sends an ACP `elicitation/create`
+//!                                        `ask_question` prompt; told "Plan the picnic?", it sends `update_steps` plus a
+//!                                        multi-question + multi-select ACP `elicitation/create` prompt
 //!   stand_in port                        a loopback port that is free now
 //!   stand_in serve <port> <to> <login>   what Tailscale Serve is to a daemon on loopback port <to>, but for the TLS:
 //!                                        every request to <port> is passed on, stamped as that tailnet login's
@@ -22,6 +24,7 @@ const REPLY: &str =
 const ASK_FOR: &str = "Which pier?";
 const QUESTION: &str = "There are two piers. Which do you mean?";
 const ANSWERS: [&str; 3] = ["The north pier", "The south pier", "Neither"];
+const MULTI_FOR: &str = "Plan the picnic?";
 
 /// The command its one tool call runs: a shell command that reads a note where
 /// the scratch home has one, and records two items in `$GHOST_SOURCES` for the bar's cards.
@@ -120,14 +123,8 @@ fn agy_acp() {
                 step += 1;
 
                 if prompt.contains(ASK_FOR) {
-                    if let Ok(path) = std::env::var("GHOST_QUESTION") {
-                        let payload = json!({
-                            "text": QUESTION,
-                            "options": ANSWERS.map(|label| json!({ "label": label })),
-                        });
-                        let _ = std::fs::write(&path, payload.to_string());
-                    }
                     let call_id = format!("call-ask-{step}");
+                    let elicit_id = format!("elicit-{step}");
                     emit(&json!({
                         "jsonrpc": "2.0",
                         "method": "session/update",
@@ -136,8 +133,105 @@ fn agy_acp() {
                             "update": {
                                 "sessionUpdate": "tool_call",
                                 "toolCallId": call_id,
-                                "name": "run_command",
-                                "args": { "CommandLine": "ghost ask", "toolSummary": "Asking you" },
+                                "name": "ask_question",
+                                "args": { "questions": [{ "question": QUESTION, "options": ANSWERS, "is_multi_select": false }] },
+                                "status": "in_progress"
+                            }
+                        }
+                    }));
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "id": elicit_id,
+                        "method": "elicitation/create",
+                        "params": {
+                            "sessionId": sid,
+                            "toolCallId": call_id,
+                            "mode": "form",
+                            "message": "The agent has a question.",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "q1": {
+                                        "type": "string",
+                                        "title": QUESTION,
+                                        "oneOf": [
+                                            { "const": "1", "title": ANSWERS[0] },
+                                            { "const": "2", "title": ANSWERS[1] },
+                                            { "const": "3", "title": ANSWERS[2] }
+                                        ]
+                                    },
+                                    "q1_other": { "type": "string", "title": "Other" }
+                                }
+                            }
+                        }
+                    }));
+                    let mut accepted = false;
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    while Instant::now() < deadline && !cancelled.load(Ordering::SeqCst) {
+                        match rx.recv_timeout(Duration::from_millis(20)) {
+                            Ok(reply) if reply["id"] == elicit_id => {
+                                accepted = reply["result"]["action"] == "accept";
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": call_id,
+                                "name": "ask_question",
+                                "status": if accepted { "completed" } else { "cancelled" },
+                                "rawOutput": { "output": if accepted { "Answered." } else { "Cancelled." } }
+                            }
+                        }
+                    }));
+                    if accepted && !cancelled.load(Ordering::SeqCst) {
+                        let msg_id = format!("msg-ask-{step}");
+                        emit(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": REPLY },
+                                    "messageId": msg_id
+                                }
+                            }
+                        }));
+                    }
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "stopReason": if cancelled.load(Ordering::SeqCst) || !accepted { "cancelled" } else { "end_turn" } }
+                    }));
+                    continue;
+                }
+
+                if prompt.contains(MULTI_FOR) {
+                    let steps_id = format!("call-steps-{step}");
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": steps_id,
+                                "name": "update_steps",
+                                "args": {
+                                    "steps": [
+                                        { "title": "Pick pier", "status": "in_progress" },
+                                        { "title": "Pack snacks", "status": "pending" }
+                                    ]
+                                },
                                 "status": "in_progress"
                             }
                         }
@@ -149,21 +243,136 @@ fn agy_acp() {
                             "sessionId": sid,
                             "update": {
                                 "sessionUpdate": "tool_call_update",
-                                "toolCallId": call_id,
-                                "name": "run_command",
+                                "toolCallId": steps_id,
+                                "name": "update_steps",
                                 "status": "completed",
-                                "rawOutput": { "output": "Question recorded.", "exit_code": 0 }
+                                "rawOutput": { "output": "ok" }
                             }
                         }
                     }));
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let call_id = format!("call-multi-{step}");
+                    let elicit_id = format!("elicit-multi-{step}");
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": call_id,
+                                "name": "ask_question",
+                                "args": {
+                                    "questions": [
+                                        { "question": "Which pier?", "options": ["North", "South"], "is_multi_select": false },
+                                        { "question": "Which snacks?", "options": ["Tea", "Coffee", "Cake"], "is_multi_select": true }
+                                    ]
+                                },
+                                "status": "in_progress"
+                            }
+                        }
+                    }));
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "id": elicit_id,
+                        "method": "elicitation/create",
+                        "params": {
+                            "sessionId": sid,
+                            "toolCallId": call_id,
+                            "mode": "form",
+                            "message": "The agent has 2 questions.",
+                            "requestedSchema": {
+                                "type": "object",
+                                "properties": {
+                                    "q1": {
+                                        "type": "string",
+                                        "title": "Which pier?",
+                                        "oneOf": [
+                                            { "const": "1", "title": "North" },
+                                            { "const": "2", "title": "South" }
+                                        ]
+                                    },
+                                    "q1_other": { "type": "string", "title": "Other" },
+                                    "q2": {
+                                        "type": "array",
+                                        "title": "Which snacks?",
+                                        "items": {
+                                            "anyOf": [
+                                                { "const": "1", "title": "Tea" },
+                                                { "const": "2", "title": "Coffee" },
+                                                { "const": "3", "title": "Cake" }
+                                            ]
+                                        }
+                                    },
+                                    "q2_other": { "type": "string", "title": "Other" }
+                                }
+                            }
+                        }
+                    }));
+                    let mut reply_content = Value::Null;
+                    let deadline = Instant::now() + Duration::from_secs(30);
                     while Instant::now() < deadline && !cancelled.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(10));
+                        match rx.recv_timeout(Duration::from_millis(20)) {
+                            Ok(reply) if reply["id"] == elicit_id => {
+                                if reply["result"]["action"] == "accept" {
+                                    reply_content = reply["result"]["content"].clone();
+                                }
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    let accepted = reply_content.is_object();
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": call_id,
+                                "name": "ask_question",
+                                "status": if accepted { "completed" } else { "cancelled" },
+                                "rawOutput": { "output": "ok" }
+                            }
+                        }
+                    }));
+                    if accepted && !cancelled.load(Ordering::SeqCst) {
+                        let pier = match reply_content["q1"].as_str() {
+                            Some("1") => "North",
+                            Some("2") => "South",
+                            _ => reply_content["q1_other"].as_str().unwrap_or("Unknown"),
+                        };
+                        let snacks: Vec<&str> = reply_content["q2"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| match v.as_str() {
+                                Some("1") => Some("Tea"),
+                                Some("2") => Some("Coffee"),
+                                Some("3") => Some("Cake"),
+                                _ => None,
+                            })
+                            .collect();
+                        let text = format!("Picnic ready: {pier} with {}.", snacks.join(" + "));
+                        emit(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": text },
+                                    "messageId": format!("msg-multi-{step}")
+                                }
+                            }
+                        }));
                     }
                     emit(&json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
-                        "result": { "stopReason": if cancelled.load(Ordering::SeqCst) { "cancelled" } else { "end_turn" } }
+                        "result": { "stopReason": if accepted { "end_turn" } else { "cancelled" } }
                     }));
                     continue;
                 }

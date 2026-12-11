@@ -17,7 +17,8 @@ nor a standalone coding CLI covers. Current direction (pivoted 2026-12-11):
   binary over the official Agent Client Protocol (`agy acp` stdio JSON-RPC via
   `agy_turn.rs`, resuming through `conversation/.agy-session`, delivering
   persona via `_meta.antigravity.systemPrompt.append`, native ACP `image`
-  blocks, live thoughts, and `ghost ask` bridging interactive owner choices).
+  blocks, live thoughts, native ACP `ask_question` elicitations, and UI support
+  for all 15 `agy` tools).
   Ghost never bundles `agy`, and its parallel `@earendil-works/pi-ai` runtime,
   Node.js provider bridge (`packages/provider`), OAuth/login UX, custom
   handoffs, custom `session_stop` hooks, and custom `ghost-job-*` worker

@@ -82,9 +82,42 @@
   padding: 8px 10px;
 }
 
-/* The answers the ghost's question offers: a row each, the one the arrows are on marked as omui marks a chosen chip. */
+/* Live checklist rendered from `update_steps` while a turn runs. */
+.bar-steps { margin-top: 2px; padding: 6px 10px; border-radius: 10px; background: alpha(@om_text, 0.04); border: 1px solid alpha(@om_border, 0.35); }
+.bar-step-row { font-size: 0.9em; }
+.bar-step-glyph { font-family: monospace; font-weight: 700; min-width: 14px; }
+.bar-step-glyph.step-done { color: @om_success; }
+.bar-step-glyph.step-active { color: @om_accent; }
+.bar-step-glyph.step-pending { color: alpha(@om_text, 0.45); }
+.bar-step-glyph.step-failed { color: @om_danger; }
+.bar-step-glyph.step-skipped { color: alpha(@om_text, 0.4); }
+.bar-step-title.step-done { color: @om_dim_text; }
+.bar-step-title.step-active { color: @om_text; font-weight: 600; }
+.bar-step-title.step-pending, .bar-step-title.step-skipped { color: alpha(@om_text, 0.55); }
+.bar-step-title.step-failed { color: @om_danger; }
+
+/* The ghost's live `ask_question` header and option chips (single-select, multi-select, and multi-question). */
+.bar-question-head { margin-top: 2px; }
+.bar-question-step { color: @om_accent; font-family: monospace; font-size: 0.85em; font-weight: 650; }
+.bar-question-text { font-size: 1.04em; font-weight: 600; color: @om_text; }
 .bar-options > button.chip { padding: 8px 14px; border-radius: 12px; }
+.bar-options > button.chip.selected { border-color: alpha(@om_accent, 0.8); background: alpha(@om_accent, 0.16); }
+.bar-options > button.bar-question-submit { margin-top: 4px; border-color: alpha(@om_accent, 0.65); background: alpha(@om_accent, 0.14); font-weight: 650; }
 .bar-option-key { color: alpha(@om_text, 0.5); border: 1px solid alpha(@om_border, 0.45); border-radius: 5px; font-size: 0.8em; padding: 0 6px; }
+.bar-option-check {
+  min-width: 16px;
+  min-height: 16px;
+  border: 1.5px solid alpha(@om_border, 0.65);
+  border-radius: 4px;
+  font-size: 0.78em;
+  font-weight: 700;
+  color: transparent;
+}
+.bar-option-check.checked {
+  background: @om_accent;
+  border-color: @om_accent;
+  color: @om_bg;
+}
 .bar-option-meaning { color: @om_dim_text; font-size: 0.92em; }
 
 /* What the bar shrinks to while the ghost works: the ghost, what it is doing, and a way to send it off. */

@@ -15,20 +15,17 @@ use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
 use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::stable_policy_sections;
-use crate::sidecars::{OwnerQuestion, QuestionOption, read_question, read_read_at, remove_question, write_question, write_read_at};
+use crate::sidecars::{read_read_at, write_read_at};
 use crate::text;
-use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, answered_option};
-use serde_json::{Value, json};
+use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The live tail of a tool's output shown on its card.
 const TOOL_SUMMARY_MAX: usize = 800;
-const MAX_QUESTION_LENGTH: usize = 2_000;
-const MAX_QUESTION_OPTION_LENGTH: usize = 120;
-const MAX_QUESTION_DESCRIPTION_LENGTH: usize = 300;
 const DEFAULT_TRANSCRIPT_LIMIT: usize = 1_000;
 const MAX_TRANSCRIPT_LIMIT: usize = 2_000;
 
@@ -55,11 +52,18 @@ pub struct ConversationHostOptions {
     pub running_source: Option<crate::running_source::RunningSource>,
 }
 
+struct PendingQuestion {
+    question: OwnerQuestion,
+    reply: Arc<(Mutex<Option<ElicitationReply>>, Condvar)>,
+}
+
 struct LiveTurn {
     /// The owner's queued messages, in order, which a client shows.
     follow_ups: Vec<String>,
     /// The turn's own stream, which announces each change to `follow_ups`.
     emit: Emit,
+    /// Active mid-turn `ask_question` elicitation waiting on `POST /api/conversation/answer`.
+    question: Option<PendingQuestion>,
 }
 
 struct Listener {
@@ -153,6 +157,13 @@ impl Drop for TurnAdmission {
     fn drop(&mut self) {
         if self.active {
             let mut state = self.host.inner.state.lock().unwrap();
+            if let Some(pending) = state.live.as_mut().and_then(|t| t.question.take()) {
+                let mut slot = pending.reply.0.lock().unwrap();
+                if slot.is_none() {
+                    *slot = Some(ElicitationReply::Cancel);
+                    pending.reply.1.notify_all();
+                }
+            }
             state.admission = None;
             state.live = None;
             state.doing = None;
@@ -204,35 +215,6 @@ fn owner_command(prompt: &str) -> Option<OwnerCommand> {
 
 fn error_event(reason: &str, message: &str) -> Value {
     json!({ "type": "error", "reason": reason, "errorMessage": message })
-}
-
-/// A question as asked: trimmed, bounded, its options deduplicated by label in order, at least one.
-fn valid_question(text: &str, options: &[QuestionOption]) -> Result<OwnerQuestion> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(GhostError::invalid("A question needs text."));
-    }
-    if text::len(trimmed) > MAX_QUESTION_LENGTH {
-        return Err(GhostError::invalid(format!("A question must be at most {MAX_QUESTION_LENGTH} characters.")));
-    }
-    let mut kept: Vec<QuestionOption> = Vec::new();
-    for option in options {
-        let label = option.label.trim();
-        if !label.is_empty() && !kept.iter().any(|seen| seen.label == label) {
-            let description = option.description.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_string);
-            kept.push(QuestionOption { label: label.to_string(), description });
-        }
-    }
-    if kept.is_empty() {
-        return Err(GhostError::invalid("No options provided."));
-    }
-    if kept.iter().any(|option| text::len(&option.label) > MAX_QUESTION_OPTION_LENGTH) {
-        return Err(GhostError::invalid(format!("Each option's label must be at most {MAX_QUESTION_OPTION_LENGTH} characters.")));
-    }
-    if kept.iter().any(|option| option.description.as_deref().is_some_and(|text| text::len(text) > MAX_QUESTION_DESCRIPTION_LENGTH)) {
-        return Err(GhostError::invalid(format!("Each option's description must be at most {MAX_QUESTION_DESCRIPTION_LENGTH} characters.")));
-    }
-    Ok(OwnerQuestion { text: trimmed.to_string(), options: kept, asked_at: clock::now_iso() })
 }
 
 impl ConversationHost {
@@ -757,7 +739,7 @@ impl ConversationHost {
             self.announce();
             return self.run_owner_command(command, emit, abort);
         }
-        self.inner.state.lock().unwrap().live = Some(LiveTurn { follow_ups: Vec::new(), emit: emit.clone() });
+        self.inner.state.lock().unwrap().live = Some(LiveTurn { follow_ups: Vec::new(), emit: emit.clone(), question: None });
         let outcome = self.run_passes(prompt, emit, abort);
         self.inner.state.lock().unwrap().live = None;
         let terminal = outcome.unwrap_or_else(|error| {
@@ -786,7 +768,6 @@ impl ConversationHost {
 
     /// The passes of one turn: the prompt, then each queued follow-up.
     fn run_passes(&self, prompt: &str, emit: &Emit, abort: &Abort) -> Result<Value> {
-        let dir = self.dir();
         let mut blocks = 0usize;
         let mut terminal = json!({ "type": "done" });
         let mut next: Option<(String, Option<Origin>)> = Some((prompt.to_string(), None));
@@ -821,10 +802,7 @@ impl ConversationHost {
                     arrived_prefix = Some(arrived);
                 }
             }
-            let open_question = read_question(&dir);
             self.append_entries(&[LogEntry::user(text.clone(), origin)])?;
-            // The owner's message answers what the ghost was waiting on.
-            remove_question(&dir)?;
             // Other clients learn the turn is running with its prompt already readable.
             self.announce();
 
@@ -835,11 +813,7 @@ impl ConversationHost {
             if let Some(arrived) = arrived_prefix {
                 pass_parts.push(arrived);
             }
-            let owner_msg = match open_question {
-                Some(q) => answered_option(&q.options, &text),
-                None => text.clone(),
-            };
-            pass_parts.push(owner_msg);
+            pass_parts.push(text.clone());
             let pass_prompt = pass_parts.join("\n\n");
 
             let failure = self.run_turn_on_model(&pass_prompt, emit, &mut blocks, abort)?;
@@ -977,16 +951,17 @@ impl ConversationHost {
         }
         emit(json!({ "type": "pass" }));
         let host = self.clone();
-        let ask: crate::turn::Ask =
-            Arc::new(move |question, options| host.set_question(question, options).map(|_| ()).map_err(|error| error.to_string()));
-        let mut result = self.run_pass(prompt.to_string(), emit, blocks, abort, ask)?;
+        let elicit_emit = emit.clone();
+        let elicit_abort = abort.clone();
+        let elicit: crate::turn::Elicit = Arc::new(move |question| host.wait_for_answer(question, &elicit_emit, &elicit_abort));
+        let mut result = self.run_pass(prompt.to_string(), emit, blocks, abort, elicit)?;
         self.add_sources(&mut result.content, emit);
         self.append_entries(&[LogEntry::Assistant { at: clock::now_iso(), content: result.content, error: result.error.clone() }])?;
         Ok(result.error.map(|message| error_event(if result.aborted { "aborted" } else { "error" }, &message)))
     }
 
-    /// One pass on what answers turns, streamed to `emit`; `ask` is what `ghost ask` invokes.
-    fn run_pass(&self, prompt: String, emit: &Emit, blocks: &mut usize, abort: &Abort, ask: crate::turn::Ask) -> Result<PassResult> {
+    /// One pass on what answers turns, streamed to `emit`; `elicit` handles live ACP `ask_question` prompts.
+    fn run_pass(&self, prompt: String, emit: &Emit, blocks: &mut usize, abort: &Abort, elicit: crate::turn::Elicit) -> Result<PassResult> {
         let Some(answerer) = self.inner.answerer.as_ref() else { return Err(GhostError::new("no_model", NO_MODEL, 409)) };
         let dir = self.dir();
         let persona = self.render_persona()?;
@@ -1094,7 +1069,7 @@ impl ConversationHost {
                 emit(event);
                 // What the command did to the owner's documents and the ghost's own is shown where it happened: the
                 // lines added and removed, under the document's name, which opens it.
-                let changes = if name == "question" {
+                let changes = if matches!(name.as_str(), "question" | "ask_question" | "update_steps") {
                     Vec::new()
                 } else {
                     self.inner.watch.lock().unwrap().as_mut().map(crate::changes::Watch::changed).unwrap_or_default()
@@ -1146,7 +1121,7 @@ impl ConversationHost {
         // A turn's commands are told where to say what they showed (`sources.rs`).
         crate::sources::start(&dir);
         env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(&dir).to_string_lossy().into_owned());
-        let input = PassInput { prompt, persona, cwd: dir.clone(), env, abort: abort.clone(), ask };
+        let input = PassInput { prompt, persona, cwd: dir.clone(), env, abort: abort.clone(), elicit };
         let outcome = answerer.turn(&input, &mut on_event);
         if let Err(failure) = outcome
             && !abort.is_aborted()
@@ -1312,7 +1287,10 @@ impl ConversationHost {
     pub fn conversation(&self) -> Result<Value> {
         let dir = self.dir();
         // An owner command logs when it ends, so a running one shows before anything is logged.
-        let running = self.inner.state.lock().unwrap().admission.is_some();
+        let (running, question) = {
+            let state = self.inner.state.lock().unwrap();
+            (state.admission.is_some(), state.live.as_ref().and_then(|turn| turn.question.as_ref()).map(|pending| pending.question.to_json()))
+        };
         let (_, log) = self.cached_log()?;
         let updated_at = log.active_at.filter(|_| log.message_count > 0);
         let unread = updated_at.as_ref().is_some_and(|updated_at| read_read_at(&dir).is_none_or(|read_at| *updated_at > read_at));
@@ -1322,7 +1300,7 @@ impl ConversationHost {
             "messageCount": log.message_count,
             "unread": unread,
             "running": running,
-            "question": read_question(&dir).map(|question| question.to_json()),
+            "question": question,
         }))
     }
 
@@ -1334,14 +1312,89 @@ impl ConversationHost {
         Ok(())
     }
 
-    /// Record what the ghost asks the owner, replacing an earlier open
-    /// question. It stays until the owner's next message.
-    fn set_question(&self, text: &str, options: &[QuestionOption]) -> Result<Value> {
-        let question = valid_question(text, options)?;
-        self.require_conversation()?;
-        write_question(&self.dir(), &question)?;
+    /// Present a live ACP `ask_question` elicitation to all clients and block until answered or aborted.
+    fn wait_for_answer(&self, question: OwnerQuestion, emit: &Emit, abort: &Abort) -> ElicitationReply {
+        if abort.is_aborted() {
+            return ElicitationReply::Cancel;
+        }
+        let reply = Arc::new((Mutex::new(None::<ElicitationReply>), Condvar::new()));
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            let Some(live) = state.live.as_mut() else { return ElicitationReply::Cancel };
+            live.question = Some(PendingQuestion { question: question.clone(), reply: reply.clone() });
+            state.doing = Some("Asking you".to_string());
+        }
         self.announce();
-        Ok(question.to_json())
+        emit(json!({ "type": "question", "question": question.to_json() }));
+
+        let cancel_reply = reply.clone();
+        let _abort_guard = abort.on_abort(move || {
+            let mut slot = cancel_reply.0.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(ElicitationReply::Cancel);
+                cancel_reply.1.notify_all();
+            }
+        });
+
+        let answer = {
+            let mut slot = reply.0.lock().unwrap();
+            while slot.is_none() {
+                if abort.is_aborted() {
+                    *slot = Some(ElicitationReply::Cancel);
+                    break;
+                }
+                slot = reply.1.wait(slot).unwrap();
+            }
+            slot.take().unwrap_or(ElicitationReply::Cancel)
+        };
+
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if let Some(live) = state.live.as_mut()
+                && live.question.as_ref().is_some_and(|p| p.question.id == question.id)
+            {
+                live.question = None;
+            }
+            if state.doing.as_deref() == Some("Asking you") {
+                state.doing = None;
+            }
+        }
+        self.announce();
+        match &answer {
+            ElicitationReply::Accept { summary, .. } => emit(json!({ "type": "question_answered", "id": question.id, "summary": summary })),
+            ElicitationReply::Cancel => emit(json!({ "type": "question_answered", "id": question.id, "cancelled": true })),
+        }
+        answer
+    }
+
+    /// Answer or cancel the active mid-turn `ask_question` elicitation (`POST /api/conversation/answer`).
+    pub fn answer_question(&self, body: &Map<String, Value>) -> Result<Value> {
+        let (question, reply) = {
+            let state = self.inner.state.lock().unwrap();
+            let Some(pending) = state.live.as_ref().and_then(|turn| turn.question.as_ref()) else {
+                return Err(GhostError::new("no_open_question", "No question is waiting for an answer.", 409));
+            };
+            if let Some(wanted_id) = body.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+                && wanted_id != pending.question.id
+            {
+                return Err(GhostError::new("no_open_question", "That question is no longer open.", 409));
+            }
+            (pending.question.clone(), pending.reply.clone())
+        };
+        let resolved = question.resolve_answer(body).map_err(GhostError::invalid)?;
+        let response = match &resolved {
+            ElicitationReply::Accept { summary, .. } => json!({ "ok": true, "id": question.id, "summary": summary }),
+            ElicitationReply::Cancel => json!({ "ok": true, "id": question.id, "cancelled": true }),
+        };
+        {
+            let mut slot = reply.0.lock().unwrap();
+            if slot.is_some() {
+                return Err(GhostError::new("no_open_question", "That question was already answered.", 409));
+            }
+            *slot = Some(resolved);
+            reply.1.notify_all();
+        }
+        Ok(response)
     }
 
     /// Mark the conversation read up to `opened_at`; a read time never moves back.

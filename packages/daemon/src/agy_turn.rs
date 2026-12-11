@@ -12,22 +12,20 @@
 //!   `Documents` is passed via `--add-dir` / `additionalDirectories`.
 //! - Attached photos (`![image](attachments/<file>)`) are handed to `agy acp`
 //!   as native ACP `image` content blocks in `session/prompt`.
-//! - Interactive owner questions flow through `$GHOST_QUESTION` (`ghost ask`),
-//!   preserving 1-click choices across `ghost-bar`, the Omarchy widget, and
-//!   `summonghost.com`.
+//! - Interactive owner questions flow through ACP's native `elicitation/create`
+//!   form requests (`ask_question`), pausing mid-turn and resuming in-place
+//!   across `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost`.
 //! - Decision-model classification (`POST /api/decide` and ambient For you)
 //!   runs directly in Rust via [`DecisionClient`].
 use crate::abort::Abort;
 use crate::decision::{DecisionRequest, DecisionResponse};
 use crate::decision_client::DecisionClient;
 use crate::env::{Env, var, which};
-use crate::sidecars::QuestionOption;
-use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, Usage};
+use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage};
 use crate::xdg::documents_dir;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -38,13 +36,9 @@ use std::time::{Duration, Instant};
 
 /// Sidecar inside `conversation/` holding the `agy` ACP session UUID for resume.
 pub const SESSION_FILE: &str = ".agy-session";
-/// Environment variable naming the per-pass pending question file written by `ghost ask`.
-pub const QUESTION_ENV: &str = "GHOST_QUESTION";
-const QUESTION_PENDING_FILE: &str = ".question-pending.json";
 const STDERR_TAIL_BYTES: usize = 8_192;
 const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_GRACE: Duration = Duration::from_secs(5);
-const QUESTION_CANCEL_GRACE: Duration = Duration::from_secs(3);
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 /// Locate the agent binary (`$GHOST_AGENT` override, else `agy` on `PATH`).
@@ -129,46 +123,6 @@ fn write_session_id(conversation_dir: &Path, id: &str) {
 
 fn remove_session_id(conversation_dir: &Path) {
     let _ = std::fs::remove_file(conversation_dir.join(SESSION_FILE));
-}
-
-struct PendingQuestion {
-    text: String,
-    preview: Option<String>,
-    options: Vec<QuestionOption>,
-}
-
-fn read_pending_question(path: &Path) -> Option<PendingQuestion> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let parsed: Value = serde_json::from_str(trimmed).ok()?;
-    let text = parsed["text"].as_str()?.trim().to_string();
-    if text.is_empty() {
-        return None;
-    }
-    let preview = parsed["preview"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let options: Vec<QuestionOption> = parsed["options"].as_array()?.iter().filter_map(QuestionOption::from_json).collect();
-    if options.is_empty() {
-        return None;
-    }
-    Some(PendingQuestion { text, preview, options })
-}
-
-/// Format a question's preview, prompt, and numbered options as Markdown for the conversation transcript.
-/// Uses `QuestionOption::line` so `ghost-bar` strips the numbered lines cleanly when showing buttons.
-fn format_question_markdown(q: &PendingQuestion) -> String {
-    let mut out = String::new();
-    if let Some(preview) = &q.preview {
-        out.push_str(preview);
-        out.push_str("\n\n");
-    }
-    out.push_str(&q.text);
-    out.push_str("\n\n");
-    let lines: Vec<String> = q.options.iter().enumerate().map(|(index, opt)| opt.line(index)).collect();
-    out.push_str(&lines.join("\n"));
-    out
 }
 
 /// Standard padded RFC 4648 base64 for ACP `image` prompt blocks.
@@ -367,8 +321,9 @@ fn send_cancel(stdin: &Arc<Mutex<ChildStdin>>, session_id: &str) {
     );
 }
 
-/// Answer an incoming ACP server→client JSON-RPC request (`session/request_permission`
-/// is auto-approved with its allow option; any unknown request receives `-32601`).
+/// Answer an incoming ACP server→client JSON-RPC request outside a live prompt
+/// (`session/request_permission` is auto-approved with its allow option;
+/// unexpected `elicitation/create` cancels cleanly; unknown requests receive `-32601`).
 fn handle_server_request(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) {
     let Some(id) = msg.get("id").filter(|v| !v.is_null()) else { return };
     let method = msg["method"].as_str().unwrap_or("");
@@ -385,6 +340,10 @@ fn handle_server_request(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) {
             None => json!({ "outcome": "cancelled" }),
         };
         let _ = send_rpc_line(stdin, &json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": outcome } }));
+        return;
+    }
+    if method == "elicitation/create" {
+        let _ = send_rpc_line(stdin, &json!({ "jsonrpc": "2.0", "id": id, "result": { "action": "cancel" } }));
         return;
     }
     let _ = send_rpc_line(
@@ -455,7 +414,6 @@ struct AcpClient {
 impl AcpClient {
     fn spawn(agent: &Path, cwd: &Path, documents: &Path, env: &Env, meta: &Arc<Mutex<AcpMeta>>) -> Result<Self, String> {
         let mut child_env = env.clone();
-        child_env.insert(QUESTION_ENV.to_string(), cwd.join(QUESTION_PENDING_FILE).to_string_lossy().into_owned());
         if !child_env.contains_key(crate::sources::VARIABLE) {
             child_env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(cwd).to_string_lossy().into_owned());
         }
@@ -520,6 +478,7 @@ impl AcpClient {
                 "clientCapabilities": {
                     "fs": { "readTextFile": false, "writeTextFile": false },
                     "terminal": false,
+                    "elicitation": { "form": {} },
                 },
                 "clientInfo": {
                     "name": "ghost",
@@ -705,17 +664,6 @@ impl AcpClient {
         meta: &Arc<Mutex<AcpMeta>>,
         on_event: &mut dyn FnMut(PassEvent),
     ) -> Result<bool, String> {
-        // Prepare an empty private file for `ghost ask` so `agy` can put a structured question to the owner.
-        let question_path = input.cwd.join(QUESTION_PENDING_FILE);
-        let _ = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&question_path);
-        struct RemoveOnDrop(PathBuf);
-        impl Drop for RemoveOnDrop {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-        let _clean_question = RemoveOnDrop(question_path.clone());
-
         let blocks = build_prompt_blocks(&input.cwd, &input.prompt);
         let req_id = self.send_request("session/prompt", json!({ "sessionId": session_id, "prompt": blocks }))?;
         let stdin = self.stdin_arc()?;
@@ -736,7 +684,7 @@ impl AcpClient {
 
         let mut started_tools: HashSet<String> = HashSet::new();
         let mut ended_tools: HashSet<String> = HashSet::new();
-        let mut saw_question = false;
+        let mut question_summaries: HashMap<String, String> = HashMap::new();
         let mut eof_broken = false;
         let mut outcome: Result<(), String> = Ok(());
 
@@ -745,7 +693,7 @@ impl AcpClient {
                 Ok(Some(msg)) => msg,
                 Ok(None) => {
                     eof_broken = true;
-                    if !saw_question && !input.abort.is_aborted() {
+                    if !input.abort.is_aborted() {
                         let why = self.last_stderr_line();
                         outcome = Err(if why.is_empty() { "`agy acp` exited unexpectedly during the turn.".to_string() } else { why });
                     }
@@ -753,15 +701,40 @@ impl AcpClient {
                 }
                 Err(err) => {
                     eof_broken = true;
-                    if !saw_question && !input.abort.is_aborted() {
+                    if !input.abort.is_aborted() {
                         outcome = Err(err);
                     }
                     break;
                 }
             };
 
-            // Server→client RPC requests (such as `session/request_permission`).
+            // Server→client RPC requests (`elicitation/create` for `ask_question`, `session/request_permission`).
             if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
+                if msg["method"].as_str() == Some("elicitation/create") {
+                    let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    let tool_call_id = msg["params"]["toolCallId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("elicit-{rpc_id}"));
+                    if let Some(question) = OwnerQuestion::from_elicitation(tool_call_id.clone(), &msg["params"], crate::clock::now_iso()) {
+                        match (input.elicit)(question) {
+                            ElicitationReply::Accept { content, summary } => {
+                                question_summaries.insert(tool_call_id, summary);
+                                let _ = send_rpc_line(
+                                    &stdin,
+                                    &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "accept", "content": content } }),
+                                );
+                            }
+                            ElicitationReply::Cancel => {
+                                let _ = send_rpc_line(&stdin, &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "cancel" } }));
+                            }
+                        }
+                    } else {
+                        let _ = send_rpc_line(&stdin, &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "decline" } }));
+                    }
+                    continue;
+                }
                 handle_server_request(&stdin, &msg);
                 continue;
             }
@@ -769,9 +742,6 @@ impl AcpClient {
             if msg["method"].as_str() == Some("session/update") {
                 let update = &msg["params"]["update"];
                 meta.lock().unwrap().ingest_update(update);
-                if saw_question {
-                    continue;
-                }
                 match update["sessionUpdate"].as_str() {
                     Some("agent_thought_chunk") => {
                         if let Some(delta) = extract_chunk_text(&update["content"]) {
@@ -792,19 +762,16 @@ impl AcpClient {
                         let call_id = emit_tool_start(update, &mut started_tools, on_event);
                         let status = update["status"].as_str().unwrap_or("");
                         if matches!(status, "completed" | "failed" | "error" | "cancelled") && ended_tools.insert(call_id.clone()) {
-                            let output = extract_tool_output(update);
+                            let mut output = extract_tool_output(update);
+                            if let Some(summary) = question_summaries.remove(&call_id) {
+                                output = summary;
+                            }
                             let is_error = is_tool_error(update, status);
-                            on_event(PassEvent::ToolEnd { id: call_id.clone(), is_error, output });
-
-                            // If the tool invoked `ghost ask`, register the question and cancel the rest of the turn cleanly.
-                            if let Some(q) = read_pending_question(&question_path)
-                                && (input.ask)(&q.text, &q.options).is_ok()
-                            {
-                                let formatted = format_question_markdown(&q);
-                                on_event(PassEvent::Text { block: format!("q-{call_id}"), delta: formatted });
-                                saw_question = true;
-                                send_cancel(&stdin, session_id);
-                                spawn_cancel_watchdog(pid, finished.clone(), QUESTION_CANCEL_GRACE);
+                            on_event(PassEvent::ToolEnd { id: call_id, is_error, output });
+                        } else if status == "in_progress" {
+                            let output = extract_tool_output(update);
+                            if !output.is_empty() {
+                                on_event(PassEvent::ToolUpdate { id: call_id, output });
                             }
                         }
                     }
@@ -816,7 +783,7 @@ impl AcpClient {
             if msg["id"].as_u64() == Some(req_id) {
                 finished.store(true, Ordering::SeqCst);
                 if let Some(error) = msg.get("error").filter(|v| !v.is_null()) {
-                    if !saw_question && !input.abort.is_aborted() {
+                    if !input.abort.is_aborted() {
                         outcome = Err(format_rpc_error(error));
                     }
                     break;
@@ -831,15 +798,7 @@ impl AcpClient {
                         cost: u.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
                     }));
                 }
-                if !saw_question
-                    && let Some(q) = read_pending_question(&question_path)
-                    && (input.ask)(&q.text, &q.options).is_ok()
-                {
-                    let formatted = format_question_markdown(&q);
-                    on_event(PassEvent::Text { block: "q-final".to_string(), delta: formatted });
-                    saw_question = true;
-                }
-                if !saw_question && !input.abort.is_aborted() {
+                if !input.abort.is_aborted() {
                     match result["stopReason"].as_str() {
                         Some("refusal") => outcome = Err("The agent refused this request.".to_string()),
                         Some("cancelled") => outcome = Err("Turn cancelled.".to_string()),
@@ -1155,19 +1114,39 @@ for raw in sys.stdin:
         images = [b for b in blocks if b.get("type") == "image"]
 
         if "ASK_PIER" in text:
-            qpath = os.environ.get("GHOST_QUESTION")
-            if qpath:
-                with open(qpath, "w") as qf:
-                    json.dump({{"text": "Which pier?", "options": [{{"label": "North pier", "description": "Fast ferry"}}, {{"label": "South pier"}}]}}, qf)
-            emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call-ask", "name": "run_command", "args": {{"CommandLine": "ghost ask", "toolSummary": "Asking"}}, "status": "in_progress"}}}}}})
-            emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call-ask", "name": "run_command", "status": "completed", "rawOutput": {{"output": "ok", "exit_code": 0}}}}}}}})
-            # Wait for client's session/cancel notification and finish cleanly!
-            for next_raw in sys.stdin:
-                next_msg = json.loads(next_raw)
-                log({{"recv_during_cancel": next_msg}})
-                if next_msg.get("method") == "session/cancel":
-                    emit({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "cancelled"}}}})
-                    break
+            emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call", "toolCallId": "call-ask", "name": "ask_question", "args": {{"questions": [{{"question": "Which pier?", "options": ["(Recommended) North pier", "South pier"], "is_multi_select": False}}]}}, "status": "in_progress"}}}}}})
+            emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call-ask", "name": "ask_question", "status": "pending"}}}}}})
+            emit({{
+                "jsonrpc": "2.0", "id": "elicit-1", "method": "elicitation/create",
+                "params": {{
+                    "sessionId": sid,
+                    "toolCallId": "call-ask",
+                    "mode": "form",
+                    "message": "The agent has a question.",
+                    "requestedSchema": {{
+                        "type": "object",
+                        "properties": {{
+                            "q1": {{
+                                "type": "string",
+                                "title": "Which pier?",
+                                "oneOf": [
+                                    {{"const": "1", "title": "(Recommended) North pier"}},
+                                    {{"const": "2", "title": "South pier"}}
+                                ]
+                            }},
+                            "q1_other": {{"type": "string", "title": "Other"}}
+                        }}
+                    }}
+                }}
+            }})
+            elicit_reply = json.loads(sys.stdin.readline())
+            log({{"elicit_reply": elicit_reply}})
+            action = elicit_reply.get("result", {{}}).get("action")
+            content = elicit_reply.get("result", {{}}).get("content", {{}})
+            emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "tool_call_update", "toolCallId": "call-ask", "name": "ask_question", "status": "completed", "rawOutput": {{"output": "answered"}}}}}}}})
+            answer_word = content.get("q1_other") or content.get("q1") or action
+            emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"Booked: {{answer_word}}"}}, "messageId": "m-ask"}}}}}})
+            emit({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
             continue
 
         if "NEED_PERM" in text:
@@ -1227,7 +1206,7 @@ for raw in sys.stdin:
             cwd: conv.clone(),
             env: env.clone(),
             abort: Abort::new(),
-            ask: Arc::new(|_, _| Ok(())),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
         answerer.turn(&input, &mut |ev| events.push(ev)).unwrap();
 
@@ -1276,7 +1255,7 @@ for raw in sys.stdin:
     }
 
     #[test]
-    fn ghost_ask_cancels_acp_prompt_cleanly_and_keeps_process_warm() {
+    fn native_acp_elicitation_answers_mid_turn_and_keeps_process_warm() {
         let scratch = Scratch::new();
         let log_path = scratch.0.join("acp-ask.jsonl");
         let stub = write_fake_acp(&scratch.0, &log_path);
@@ -1285,39 +1264,44 @@ for raw in sys.stdin:
         let conv = scratch.0.join("conversation");
         std::fs::create_dir_all(&conv).unwrap();
 
-        let asked = Arc::new(Mutex::new(None::<(String, Vec<QuestionOption>)>));
+        let asked = Arc::new(Mutex::new(None::<OwnerQuestion>));
         let asked_cb = asked.clone();
-        let mut texts = String::new();
+        let mut events = Vec::new();
         let input = PassInput {
             prompt: "ASK_PIER".into(),
             persona: String::new(),
             cwd: conv.clone(),
             env: env.clone(),
             abort: Abort::new(),
-            ask: Arc::new(move |text, opts| {
-                *asked_cb.lock().unwrap() = Some((text.to_string(), opts.to_vec()));
-                Ok(())
+            elicit: Arc::new(move |question| {
+                *asked_cb.lock().unwrap() = Some(question.clone());
+                question.resolve_answer(json!({ "text": "2" }).as_object().unwrap()).unwrap()
             }),
         };
-        answerer
-            .turn(&input, &mut |ev| {
-                if let PassEvent::Text { delta, .. } = ev {
-                    texts.push_str(&delta);
-                }
-            })
-            .unwrap();
+        answerer.turn(&input, &mut |ev| events.push(ev)).unwrap();
 
-        let (q_text, opts) = asked.lock().unwrap().clone().expect("question recorded");
-        assert_eq!(q_text, "Which pier?");
-        assert_eq!(opts.len(), 2);
-        assert!(texts.contains("Which pier?") && texts.contains("1. North pier: Fast ferry"));
+        let q = asked.lock().unwrap().clone().expect("elicitation received");
+        assert_eq!(q.text, "Which pier?");
+        assert_eq!(q.questions[0].options.len(), 2);
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "ask_question")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { output, is_error: false, .. } if output == "South pier")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta == "Booked: 2")));
 
-        // Follow-up turn still runs on the same warm ACP process after cooperative `session/cancel`.
-        let input2 = PassInput { prompt: "User selected: 1. North pier".into(), ..input };
+        // Follow-up turn still runs on the same warm ACP process, and `initialize` advertised `elicitation.form`.
+        let input2 = PassInput { prompt: "Next turn".into(), ..input };
         answerer.turn(&input2, &mut |_| {}).unwrap();
 
         let logged: Vec<Value> = std::fs::read_to_string(&log_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        assert!(logged.iter().any(|e| e["recv_during_cancel"]["method"] == "session/cancel"));
+        assert!(
+            logged
+                .iter()
+                .any(|e| { e["recv"]["method"] == "initialize" && e["recv"]["params"]["clientCapabilities"]["elicitation"]["form"].is_object() })
+        );
+        assert!(logged.iter().any(|e| {
+            e["elicit_reply"]["id"] == "elicit-1"
+                && e["elicit_reply"]["result"]["action"] == "accept"
+                && e["elicit_reply"]["result"]["content"]["q1"] == "2"
+        }));
         assert_eq!(logged.iter().filter(|e| e.get("argv").is_some()).count(), 1);
         answerer.shut_down();
     }
@@ -1340,7 +1324,7 @@ for raw in sys.stdin:
             cwd: conv.clone(),
             env: env.clone(),
             abort: Abort::new(),
-            ask: Arc::new(|_, _| Ok(())),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
         answerer.turn(&input, &mut |_| {}).unwrap();
         assert_eq!(read_session_id(&conv).as_deref(), Some("acp-sess-1"));

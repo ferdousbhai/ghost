@@ -42,7 +42,7 @@ mod sources_poll;
 mod text;
 pub mod token;
 mod trash;
-mod turn;
+pub mod turn;
 mod xdg;
 
 /// The release version, the one in this crate's manifest.

@@ -46,7 +46,7 @@ for (const name of scripts) document.write(`<script type="module" src="public/js
 import { renderMarkdown } from "./public/js/markdown.js";
 import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
 import { asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
-import { toolCall } from "./public/js/tool-call.js";
+import { stepsOf, toolCall } from "./public/js/tool-call.js";
 
 const same = (got, want, what) => equal(JSON.stringify(got), JSON.stringify(want), what);
 
@@ -98,7 +98,23 @@ try {
 
   equal(toolCall("bash", { command: "gcalcli agenda", description: " Reading your  calendar " }), "Reading your calendar", "a command is shown by its description");
   equal(toolCall("bash", { command: "gcalcli agenda", description: " " }), "$ gcalcli agenda", "and without one by the command");
-  equal(toolCall("question", { question: "Which?" }), "Asking you", "a question");
+  equal(toolCall("ask_question", { questions: [{ question: "Which?" }] }), "Asking you", "ask_question");
+  equal(toolCall("question", { question: "Which?" }), "Asking you", "legacy question");
+  equal(toolCall("read_file", { Path: "/home/x/Documents/Notes/Ferry.md", StartLine: 1, EndLine: 20 }), "Reading Ferry.md:1-20", "read_file");
+  equal(toolCall("write_file", { Path: "/home/x/Plan.md", Append: true }), "Appending to Plan.md", "write_file");
+  equal(toolCall("edit_file", { Path: "/repo/bar.rs", Edits: [{}, {}] }), "Editing bar.rs (2 edits)", "edit_file");
+  equal(toolCall("search_web", { query: "ferry", domain: "gov.uk" }), "Searching web: ferry (gov.uk)", "search_web");
+  equal(toolCall("update_steps", { steps: [{ title: "Inspect", status: "done" }, { title: "Ship", status: "in_progress" }] }), "Steps (1/2): Ship", "update_steps");
+  equal(toolCall("manage_task", { Action: "kill", TaskId: "t1" }), "Stopping task t1", "manage_task");
+  equal(toolCall("define_subagent", { Name: "auditor" }), "Defining subagent: auditor", "define_subagent");
+  equal(toolCall("invoke_subagent", { Role: "Codebase Researcher", TypeName: "research" }), "Subagent: Codebase Researcher", "invoke_subagent");
+  equal(toolCall("manage_subagents", { Action: "list" }), "Listing subagents", "manage_subagents");
+  equal(toolCall("send_message", { Recipient: "peer-1" }), "Messaging peer-1", "send_message");
+  equal(toolCall("schedule", { CronExpression: "*/5 * * * *", Prompt: "Check" }), "Scheduling (*/5 * * * *): Check", "schedule");
+  equal(toolCall("run_workflow", { Description: "Audit repo" }), "Workflow: Audit repo", "run_workflow");
+  equal(toolCall("swarm", { action: "add", name: "worker-1" }), "Swarm: add worker-1", "swarm");
+  same(stepsOf("update_steps", { steps: [{ title: "One", status: "done" }, { title: "Two", status: "in_progress" }] }),
+    [{ title: "One", status: "done", glyph: "✓" }, { title: "Two", status: "in_progress", glyph: "▸" }], "stepsOf checklist");
 
   equal(attachmentOf("![image](attachments/a.png)"), "attachments/a.png", "an attachment line");
   equal(attachmentOf("see ![image](attachments/a.png)"), null, "an attachment inside a sentence");
@@ -128,11 +144,23 @@ try {
   equal(items[1].text, "At nine.\n\nFrom the north pier.", "words between two commands are one bubble");
   same(items[1].steps, [
     { type: "handoff", text: "Earlier: the trip." }, { type: "thinking", text: "The note says." },
-    { type: "call", asks: false, line: "$ cat note", output: "nine" },
+    { type: "call", kind: "bash", asks: false, line: "$ cat note", output: "nine" },
   ], "the working over a reply, in the order it happened");
   equal(worked(items[1].steps), "Wrote a handoff note, thought, ran 1 command", "a fold's line");
   equal(worked(items[2].steps), "Ran 2 commands, 1 failed", "a fold's line with a failed command");
   same([items[3].text, worked(items[3].steps)], ["", "Asked you"], "working with no words after it");
+  // Mixed agy tools summarize accurately in the working fold.
+  const agyTurn = thread([{ role: "assistant", entryId: "agy1", content: [
+    { type: "toolCall", id: "s1", name: "update_steps", arguments: { steps: [{ title: "Check", status: "in_progress" }] } },
+    { type: "toolCall", id: "r1", name: "read_file", arguments: { Path: "/docs/a.md" }, output: "hi" },
+    { type: "toolCall", id: "e1", name: "edit_file", arguments: { Path: "/docs/a.md" }, output: "ok" },
+    { type: "toolCall", id: "w1", name: "search_web", arguments: { query: "ferry" }, output: "results" },
+    { type: "toolCall", id: "a1", name: "invoke_subagent", arguments: { Role: "Researcher" }, output: "done" },
+    { type: "toolCall", id: "q1", name: "ask_question", arguments: { questions: [{ question: "Go?" }] }, output: "Yes" },
+    text("All set."),
+  ] }]);
+  equal(agyTurn[0].steps[0].type, "steps", "update_steps becomes a checklist step");
+  equal(worked(agyTurn[0].steps), "Planned steps, read 1 file, edited 1 file, searched the web, used 1 tool, asked you", "mixed agy tools summary");
   same([items[8].error, items[8].text], ["The model stopped.", ""], "a failed turn");
   same(items[5], { kind: "inbox", key: "e3i.inbox", text: "These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>" }, "what arrived while the owner was away");
   const fy = thread([{ role: "inbox", entryId: "f1", content: [text("Curated.\n<for-you>\n[handle · mail] Dana: Lunch?\n</for-you>")] }]);
@@ -173,7 +201,7 @@ try {
     { type: "tool_execution_update", id: "c1", summary: "ni" },
   ].map((ev) => fold(live, ev));
   same(notices.filter(Boolean), ["Loading the local model…", "Retrying, 1 of 3: 529 overloaded", "Handing off: updating the notes and writing a handoff note…"], "a notice is not reasoning, wherever it comes");
-  same(thread(live).at(-1).steps, [{ type: "thinking", text: "The note says." }, { type: "call", asks: false, line: "$ cat note", output: "ni", running: true }], "a command while it runs");
+  same(thread(live).at(-1).steps, [{ type: "thinking", text: "The note says." }, { type: "call", kind: "bash", asks: false, line: "$ cat note", output: "ni", running: true }], "a command while it runs");
   for (const ev of [
     { type: "tool_execution_end", id: "c1", toolName: "bash", isError: false, summary: "nine", output: "nine\n" },
     { type: "text_start" }, { type: "text_delta", delta: "At " }, { type: "text_delta", delta: "nine." },

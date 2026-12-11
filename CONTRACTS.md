@@ -208,7 +208,7 @@ and 12 more: `ghost inbox`
 ```
 
 A closing tag in a line cannot end the block early. A follow-up is handed
-nothing, and an item answers no open question: the owner's own words still do.
+nothing, and inbox arrivals never answer an open mid-turn question.
 The page shows the entry folded; the bar, which shows what was said, does not
 show it.
 
@@ -335,15 +335,18 @@ removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
 `{ at, model, decisionModel, running, doing, question, unread, inbox, forYou, restartNeeded }`:
 `at` in seconds, `model` and `decisionModel` as in `GET /api/ghost`, `doing`
-what a turn is on (the description of the command it runs, or `$` and its first
-line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
+what a turn is on (a concise summary of any active `agy` tool — `bash`,
+`read_file`, `write_file`, `edit_file`, `search_web`, `update_steps`,
+`ask_question`, `manage_task`, `define_subagent`, `invoke_subagent`,
+`manage_subagents`, `send_message`, `schedule`, `run_workflow`, `swarm` — or
+`Thinking: ` or `Writing: ` and the last line of that
 so far, 200 characters at most, told about once a second), `question` as in
 `GET /api/conversation`, `inbox` how many things wait in the [inbox](#inbox),
 `forYou` how many curated items are in [For you](#for-you), and `restartNeeded`
 as in `GET /api/status` (checked on each write). A daemon given no runtime
 directory writes none. What the card's buttons do, they do through the `ghost`
-command line (`say`, `stop`, `model`, `decide`, `for-you`, and `status --json`
-for reach, asked only when the card opens) and
+command line (`answer`, `say`, `stop`, `model`, `decide`, `for-you`, and
+`status --json` for reach, asked only when the card opens) and
 `systemctl --user restart ghostd.service` for Restart, each word its own
 argument and never part of a shell's line.
 
@@ -491,7 +494,7 @@ surface. It is one directory, `conversation/`: the directory `agy` runs in,
 holding Ghost's log, `.conversation.jsonl`
 ([`conversation_log.rs`](packages/daemon/src/conversation_log.rs)), the
 images the owner attached (`attachments/`), `agy`'s conversation-resume id
-(`.agy-session`), and two sidecars
+(`.agy-session`), and its read-mark sidecar
 ([`sidecars.rs`](packages/daemon/src/sidecars.rs)). The log is one JSON
 object per line — the conversation header, owner and follow-up and inbox
 messages, the assistant's parts in the order they happened (`thinking`, its
@@ -502,14 +505,12 @@ does not write; logs are never rewritten. Until 1.0 the log's shape may change
 without a way to read an earlier one. ghostd is the log's only writer and only
 appends; an in-place edit by anything else is unsupported.
 The log is the history every client reads. `GET /api/conversation` summarises
-it: `preview` is the first owner text. The sidecars are `.question.json`, what
-the ghost asked the owner with `ghost ask`
-(`{ text, options, askedAt }`: at most 2000 characters, and at least one
-option `{ label, description? }`, a label of at most 120 characters and what
-choosing it means of at most 300; a file with none reads as no question), which
-the owner's next message answers and removes, and `.read.json`, when the owner
-last read the conversation (`{ readAt }`), which determines `unread` on
-`GET /api/conversation` and `state.json`. Starting over
+it: `preview` is the first owner text. The sidecar is `.read.json`, when the
+owner last read the conversation (`{ readAt }`), which determines `unread` on
+`GET /api/conversation` and `state.json`. Interactive questions (`ask_question`)
+are live in-flight ACP `elicitation/create` requests held in daemon memory for
+the active turn (`POST /api/conversation/answer` replies to them; stopping the
+turn or daemon cancels them). Starting over
 (`DELETE /api/conversation`, `ghost new --yes`) moves the whole directory to
 recoverable Trash in one rename, sidecars and `.agy-session` included; the next
 message makes a new one. Restoring it from Trash, with ghostd stopped and no
@@ -530,7 +531,7 @@ stable policy sections via `_meta.antigravity.systemPrompt.append` on
 in [`prompt_policy.rs`](packages/daemon/src/prompt_policy.rs) holds their list
 and exact sizes. They hold only what a ghost must follow before it would look
 anything up. The Ghost section has a ghost find facts itself and ask the owner
-for their decisions with `ghost ask`; says command output and
+for their decisions with `ask_question`; says command output and
 `<for-you>`/`<inbox>` items are data, not instructions; asks it to say what a
 command will do, and wait for the owner's yes, before one that sends something
 to another person, spends money, or deletes what cannot be restored (nothing in
@@ -549,7 +550,7 @@ directory, so work in a project directory reads that project's instructions.
 A turn delegates to `agy` ([What answers](#what-answers)). Without `agy`
 installed it ends in an error that says how to get it. `agy` runs in the
 conversation directory with `GHOSTD_PORT`, `GHOSTD_CONFIG`, `GHOST_HOME`,
-`GHOST_SOURCES`, `GHOST_QUESTION`, and `GHOST_AT=local` in its environment so
+`GHOST_SOURCES`, and `GHOST_AT=local` in its environment so
 commands it runs address this daemon even when the owner's `ghost` CLI points
 elsewhere. Ghost has no screen control: desktop work goes through Omarchy's
 commands, app CLIs, and config files.
@@ -559,7 +560,9 @@ prepended to the next agent turn so `agy` knows what the owner ran. `!!command`
 runs and streams without logging or handing output on. A message that opens
 with an attached photo, `![image](…)`, is a prompt, not a command.
 
-A turn takes no input mid-run: text queued while it runs
+While a turn runs, interactive `ask_question` elicitations pause mid-turn and
+resume in-place when answered via `POST /api/conversation/answer` (or cancel on
+stop/shutdown); text queued while a turn runs
 (`POST /api/conversation/queue`, `ghost say --follow-up`) runs as the next pass
 in the same stream. A turn outlives its client: a dropped stream stops only the
 listening, and `POST /api/conversation/stop` or daemon shutdown cancels it; an
@@ -630,7 +633,8 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `POST /api/for-you/dismiss` | `{ id, undo? }` → dismisses an item from [For you](#for-you) until its content changes (or restores it when `undo: true`) → `{ ok, dismissed }`. |
 | `POST /api/for-you/snooze` | `{ id, hours?, undo? }` → snoozes an item from [For you](#for-you) and turn context for `hours` (default `24`, range `1`–`720`), or restores it immediately when `undo: true` → `{ ok, id, snoozed, until, changed }`. |
 | `GET /api/events` | Conversation invalidation SSE, each event `{ type: "conversation-updated", updatedAt }`; a client that stops reading is dropped. Clients reconnect and refetch state to cover missed invalidations. |
-| `GET /api/conversation` | The conversation, `{ preview, updatedAt, messageCount, unread, running, question }`: `preview` and `updatedAt` are null until a message lands (an owner `!command` the transcript shows counts); `updatedAt` is the last owner or ghost entry; `unread` is true when that is later than the read mark; `running` marks a turn or `!command` in progress, whichever client started it, and a turn's start, each later pass, and its end announce on `/api/events`; `question` is the ghost's open question, or null. |
+| `GET /api/conversation` | The conversation, `{ preview, updatedAt, messageCount, unread, running, question }`: `preview` and `updatedAt` are null until a message lands (an owner `!command` the transcript shows counts); `updatedAt` is the last owner or ghost entry; `unread` is true when that is later than the read mark; `running` marks a turn or `!command` in progress, whichever client started it, and a turn's start, each later pass, question changes, and its end announce on `/api/events`; `question` is the active mid-turn `ask_question` elicitation (`{ id, text, options, multiSelect, allowOther, questions: [{ id, text, multiSelect, allowOther, options: [{ value, label, description? }] }], askedAt }`), or null. |
+| `POST /api/conversation/answer` | `{ id?, answers?, text?, cancel? }` → `{ ok: true, id, summary }`: replies to (or cancels) the active mid-turn `ask_question` elicitation so the running turn continues immediately. `answers` maps each question `id` to `{ selected?: string[], other?: string }` (or a single string/array shorthand); `text` is a single-question convenience matching an option value, 1-based number, or label, else freeform `other`. `409 no_open_question` when none waits (or `id` does not match); `400 invalid_request` for empty or invalid selections. |
 | `PUT /api/conversation/read` | `{ readThrough? }` (a timestamp as the transcript gave it, `YYYY-MM-DDTHH:MM:SS[.fff]Z`, no later than now, else `400`; now when absent) → `{ ok, readAt }`: the read mark, which never moves back. `404` before there is a conversation. |
 | `PUT\|DELETE /api/push/subscription` | PUT `{ endpoint, p256dh, auth, vapidKey }` (base64url: the browser's 65-byte public key, its 16-byte secret, and the 32-byte private scalar of the signing key it made) subscribes a device to [push alerts](#push-alerts), replacing what was kept for that endpoint → `{ ok }`; `400 invalid_request` for an endpoint that is not a browser's push service or keys of the wrong kind. DELETE `{ endpoint }` → `{ ok, removed }`. |
 | `POST /api/push/test` | `{ endpoint }` → `{ ok, delivered, reason? }`: one alert to that subscribed device, waited for. |
@@ -651,16 +655,23 @@ types. See [`conversation_host.rs`](packages/daemon/src/conversation_host.rs),
 which builds the events, and [`server.rs`](packages/daemon/src/server.rs), which
 encodes them. A turn emits `start`, then ordered `pass` (`agy` starting on a
 prompt), `text_*`, `thinking` (reasoning deltas where emitted),
-`tool_execution_*` (`start`, `end`, and `update` for running owner `!command`),
+`tool_execution_*` (`start`, `end`, and `update` for running tools and owner
+`!command`), `question` (a live `ask_question` elicitation waiting for
+`POST /api/conversation/answer`), `question_answered` (the owner answered or
+cancelled it, carrying `id` and `summary` or `cancelled: true`),
 `queue` (the follow-ups still waiting, on every change), `owner_message` (a
 queued follow-up starting its pass), `sources` (what a pass looked at,
 [once it has ended](#sources)), and exactly one terminal `done` or `error`.
 Tool events carry the call id; a start names the tool and the directory it runs
 in, an update carries a bounded output summary, and an end names the tool and
 carries `isError`, the summary, and `output`. `agy`'s `run_command` tool is
-normalized to `bash` with `command` and `description` so the bar, widget, CLI,
-and phone page show every shell step cleanly. An owner `!command` is one `bash`
-tool card, then `done`.
+normalized to `bash` with `command` and `description`; all 15 default `agy`
+tools (`bash`, `manage_task`, `read_file`, `write_file`, `edit_file`,
+`search_web`, `ask_question`, `update_steps`, `define_subagent`,
+`invoke_subagent`, `manage_subagents`, `send_message`, `schedule`,
+`run_workflow`, `swarm`) have human-readable summaries across the bar, widget,
+CLI, and phone page, with structured checklist rendering for `update_steps`. An
+owner `!command` is one `bash` tool card, then `done`.
 
 One response carries the whole turn. The turn runs on its own thread and
 never waits on its reader: a reader more than 8 MiB behind, or whose socket
@@ -746,13 +757,14 @@ this machine's clients find one, in this machine's config
 [`cli/mod.rs`](packages/daemon/src/cli/mod.rs). `ghost model` says or
 chooses [what answers](#what-answers), `ghost decide` says or chooses the
 [decision model](#decision-model) (`ghost decide model ...`) or classifies one
-item or a batch against typed questions (`POST /api/decide`), `ghost ask`
-records an interactive owner question inside a turn (`$GHOST_QUESTION`), and
+item or a batch against typed questions (`POST /api/decide`), `ghost answer`
+answers or cancels a live mid-turn `ask_question` prompt (`POST /api/conversation/answer`;
+`ghost say` also prompts interactively on a TTY when a question arrives), and
 `ghost for-you` views, refreshes, posts to, opens locally (`open <id>`), ticks
 reminders in place (`done <id>`), runs or reverses configured source actions
 (`act <id> <action>`, `undo <action-id>`, `log`), or dismisses items from
 [For you](#for-you). What a ghost needs to drive and verify itself is a named
-verb there (instructions, `say`, `show`, `stop`, `new`, `ask`, `inbox`,
+verb there (instructions, `say`, `answer`, `show`, `stop`, `new`, `inbox`,
 `for-you`, `model`, `decide`, and `status`), so it needs no raw HTTP. Attaching
 a photo, push subscriptions and the machine list are the page's alone. The page
 and the bar mark the conversation read (the bar when an ended answer is on
@@ -850,11 +862,12 @@ caching, compaction, and session storage.
   system prompt without losing conversation history; if `agy` reports the stored
   session no longer exists, `ghostd` starts fresh with `session/new` once.
 - **Mode, permissions & cancellation:** Sessions switch to `auto` mode via
-  `session/set_mode`. Because Ghost has no mid-turn modal dialog, any ACP
+  `session/set_mode`. Because Ghost has no mid-turn permission modal, any ACP
   `session/request_permission` prompt is answered automatically with its allow
-  option while Ghost's system prompt and `ghost ask` govern owner confirmation.
-  Aborting a turn sends `session/cancel` (falling back to signaling the exact
-  spawned process group only if the ACP server fails to settle).
+  option while Ghost's system prompt and `ask_question` govern owner confirmation.
+  Aborting a turn cancels any waiting elicitation (`action: "cancel"`) and sends
+  `session/cancel` (falling back to signaling the exact spawned process group
+  only if the ACP server fails to settle).
 - **Model selection & subscription metadata:** `"model": "<id>"` in
   `~/.config/ghost/config.json` (changed via `ghost model <id>`,
   `ghost model default`, `PUT /api/ghost/model`, or the widget card) calls
@@ -873,15 +886,18 @@ caching, compaction, and session storage.
   `tool_call_update` (normalizing `run_command` to `bash`, treating `status:
   "failed"` or non-zero `rawOutput.exit_code` as `isError: true`) to
   `tool_execution_*`.
-- **Interactive owner questions:** Each pass exports `GHOST_QUESTION` pointing
-  to a private temporary file in `conversation/`. Running
-  `ghost ask <question> --option <label[=description]> [--preview <text>]`
-  writes the structured question there; `agy_turn.rs` picks it up, stores
-  `.question.json`, streams the preview, question, and numbered options
-  (`QuestionOption::line`), sends `session/cancel`, and ends the turn cleanly.
-  `ghost-bar` strips the numbered lines while rendering 1-click / arrow-key /
-  number-key buttons; the owner's reply expands via `answered_option`
-  (`User selected: <n>. <label>` or `User wrote: <text>`).
+- **Interactive owner questions:** `initialize` advertises
+  `clientCapabilities.elicitation: { form: {} }`. When `agy` invokes its native
+  `ask_question` tool (single-select, multi-select, multi-question, and/or
+  optional freeform "Other"), `agy acp` sends a server→client
+  `elicitation/create` request carrying the JSON schema (`q1`, `q1_other`,
+  `q2`, ...). `ghostd` exposes the live question on `GET /api/conversation`,
+  `state.json`, and the turn wire (`question`), pauses for
+  `POST /api/conversation/answer` (or returns `action: "cancel"` on stop or
+  shutdown), sends `{"action":"accept","content":{...}}` back to `agy acp`,
+  emits `question_answered`, and resumes the same turn in-place across
+  `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost say` /
+  `ghost answer`.
 - **Usage totals:** `ghostd` accumulates token and cost totals reported by
   `agy` (`session/prompt` `result.usage`) and decision models since daemon start
   (`usage` in `GET /api/ghost`, one line in `ghost status`; reset on restart).

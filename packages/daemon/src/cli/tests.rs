@@ -178,43 +178,33 @@ fn write_token(path: &Path, letter: char) {
 // ── The conversation ────────────────────────────────────────────────────
 
 #[test]
-fn ask_writes_structured_question_to_ghost_question_file() {
-    let dir = scratch();
-    let question_file = dir.join(".question-pending.json");
-    let env =
-        Env::from([("GHOST_QUESTION".to_string(), question_file.to_string_lossy().into_owned()), ("PATH".to_string(), "/usr/bin:/bin".to_string())]);
-    let res = run_with(
-        &["ask", "Which pier?", "--preview", "Ferry departs at 09:00.", "--option", "North pier=Fast ferry", "--option", "South pier"],
-        &env,
-        &dir,
-        terminal(),
-    );
-    assert_eq!((res.code, res.stderr.as_str()), (0, ""));
-    assert!(res.stdout.contains("Question recorded."), "{}", res.stdout);
-    let stored: Value = serde_json::from_str(&std::fs::read_to_string(&question_file).unwrap()).unwrap();
+fn answer_posts_single_multi_keyed_and_cancel_answers() {
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "POST /api/conversation/answer" => responder.json(200, &json!({ "ok": true, "id": "q1", "summary": "North" })),
+        _ => unexpected(responder),
+    });
+    let single = daemon.run(&["answer", "North", "pier"]);
+    assert_eq!((single.code, single.stdout.as_str()), (0, "Answered.\n"));
+    let multi = daemon.run(&["answer", "--id", "q-1", "--pick", "1", "--pick", "2", "-q"]);
+    assert_eq!((multi.code, multi.stdout.as_str()), (0, ""));
+    let keyed = daemon.run(&["answer", "--set", "q1=1", "--set", "q2=1,3", "--other", "q2=Mint"]);
+    assert_eq!((keyed.code, keyed.stdout.as_str()), (0, "Answered.\n"));
+    let cancelled = daemon.run(&["answer", "--cancel"]);
+    assert_eq!((cancelled.code, cancelled.stdout.as_str()), (0, "Cancelled.\n"));
     assert_eq!(
-        stored,
-        json!({
-            "text": "Which pier?",
-            "preview": "Ferry departs at 09:00.",
-            "options": [
-                { "label": "North pier", "description": "Fast ferry" },
-                { "label": "South pier" },
-            ]
-        })
+        daemon.requests(),
+        vec![
+            sent("POST /api/conversation/answer", json!({ "text": "North pier" })),
+            sent("POST /api/conversation/answer", json!({ "id": "q-1", "selected": ["1", "2"] })),
+            sent(
+                "POST /api/conversation/answer",
+                json!({ "answers": { "q1": { "selected": ["1"] }, "q2": { "selected": ["1", "3"], "other": "Mint" } } })
+            ),
+            sent("POST /api/conversation/answer", json!({ "cancel": true })),
+        ]
     );
-
-    // Without GHOST_QUESTION, fails with exit 2.
-    let outside = offline(&["ask", "Which?", "--option", "A"], &[]);
-    assert_eq!(outside.code, 2);
-    assert!(outside.stderr.contains("GHOST_QUESTION"), "{}", outside.stderr);
-
-    // Without --option, fails with exit 2.
-    let no_opts = run_with(&["ask", "Which?"], &env, &dir, terminal());
-    assert_eq!(no_opts.code, 2);
-    assert!(no_opts.stderr.contains("--option"), "{}", no_opts.stderr);
-
-    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(daemon.run(&["answer"]).code, 2);
+    assert_eq!(daemon.run(&["answer", "--cancel", "North"]).code, 2);
 }
 
 #[test]
@@ -337,13 +327,22 @@ fn show_prints_a_long_conversations_newest_page_and_says_which_messages_it_is() 
 #[test]
 fn show_renders_tool_calls_hook_messages_and_an_empty_conversation() {
     let daemon = answering(json!({ "total": 2, "truncated": false, "readThrough": null, "messages": [
-        { "role": "assistant", "content": [{ "type": "text", "text": "On it." }, { "type": "thinking", "text": "List it.\nThen say." }, { "type": "toolCall", "name": "bash", "arguments": { "command": "ls" }, "output": "a.txt\n" }, { "type": "text", "text": "" }, { "type": "toolCall", "name": "question", "arguments": { "question": "Which?", "options": [{ "label": "A" }, { "label": "B" }] } }, { "type": "text", "text": "Which?\n\n1. A\n2. B" }] },
+        { "role": "assistant", "content": [
+            { "type": "text", "text": "On it." },
+            { "type": "thinking", "text": "List it.\nThen say." },
+            { "type": "toolCall", "name": "update_steps", "arguments": { "steps": [{ "title": "List files", "status": "done" }, { "title": "Ask owner", "status": "in_progress" }] } },
+            { "type": "toolCall", "name": "read_file", "arguments": { "Path": "/home/x/Documents/Notes/Ferry.md" } },
+            { "type": "toolCall", "name": "bash", "arguments": { "command": "ls" }, "output": "a.txt\n" },
+            { "type": "text", "text": "" },
+            { "type": "toolCall", "name": "ask_question", "arguments": { "questions": [{ "question": "Which?" }] }, "output": "North" },
+            { "type": "text", "text": "Done." }
+        ] },
         { "role": "hook", "content": [{ "type": "text", "text": "Not done." }] },
     ] }));
     let shown = daemon.run(&["show"]);
     assert_eq!(
         shown.stdout,
-        "**ghost:**\n\nOn it.\n> List it.\n> Then say.\n```\n$ ls\na.txt\n```\n> ⚙ question\nWhich?\n\n1. A\n2. B\n\n**Stop hook:**\n\nNot done.\n"
+        "**ghost:**\n\nOn it.\n> List it.\n> Then say.\n> Steps (1/2): Ask owner\n>   ✓ List files\n>   ▸ Ask owner\n> ⚙ Reading Ferry.md\n```\n$ ls\na.txt\n```\n> ⚙ Asking you → North\nDone.\n\n**Stop hook:**\n\nNot done.\n"
     );
     assert_eq!(daemon.lines(), ["GET /api/conversation/transcript"]);
     let empty = answering(json!({ "total": 0, "truncated": false, "readThrough": null, "messages": [] })).run(&["show"]);
@@ -513,7 +512,7 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "show", "new", "ask", "inbox", "for-you", "instructions", "status", "use", "model", "decide", "help"]);
+    assert_eq!(verbs, ["say", "stop", "show", "new", "answer", "inbox", "for-you", "instructions", "status", "use", "model", "decide", "help"]);
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -781,17 +780,37 @@ fn json_lines(text: &str) -> Vec<Value> {
 }
 
 #[test]
-fn say_prints_a_question_and_its_answers_as_the_reply() {
-    let daemon = turn_daemon(vec![
-        json!({ "type": "start" }),
-        json!({ "type": "pass" }),
-        json!({ "type": "tool_execution_start", "id": "1", "toolName": "question", "arguments": { "question": "Which pier?", "options": [{ "label": "North" }, { "label": "South" }] }, "cwd": "/tmp" }),
-        json!({ "type": "text_delta", "contentIndex": 0, "delta": "Which pier?\n\n1. North\n2. South" }),
-        json!({ "type": "tool_execution_end", "id": "1", "toolName": "question", "isError": false }),
-        json!({ "type": "done", "usage": {} }),
-    ]);
-    let result = daemon.run(&["say", "book the boat"]);
-    assert_eq!((result.code, result.stdout.as_str(), result.stderr.as_str()), (0, "Which pier?\n\n1. North\n2. South\n", "⚙ question\n"));
+fn say_renders_agy_tools_and_answers_live_questions_on_tty() {
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "POST /api/messages" => events(
+            responder,
+            &[
+                json!({ "type": "start" }),
+                json!({ "type": "pass" }),
+                json!({ "type": "tool_execution_start", "id": "s1", "toolName": "update_steps", "arguments": { "steps": [{ "title": "Ask pier", "status": "in_progress" }] }, "cwd": "/tmp" }),
+                json!({ "type": "tool_execution_end", "id": "s1", "toolName": "update_steps", "isError": false, "output": "ok" }),
+                json!({ "type": "tool_execution_start", "id": "1", "toolName": "ask_question", "arguments": { "questions": [{ "question": "Which pier?" }] }, "cwd": "/tmp" }),
+                json!({ "type": "question", "question": { "id": "q-live", "text": "Which pier?", "multiSelect": false, "allowOther": true, "options": [{ "value": "1", "label": "North" }, { "value": "2", "label": "South" }], "questions": [{ "id": "q1", "text": "Which pier?", "multiSelect": false, "allowOther": true, "options": [{ "value": "1", "label": "North" }, { "value": "2", "label": "South" }] }], "askedAt": "2026-12-11T10:00:00.000Z" } }),
+                json!({ "type": "question_answered", "id": "q-live", "summary": "South" }),
+                json!({ "type": "tool_execution_end", "id": "1", "toolName": "ask_question", "isError": false, "output": "South" }),
+                json!({ "type": "text_delta", "contentIndex": 0, "delta": "Booked South." }),
+                json!({ "type": "done", "usage": {} }),
+            ],
+        ),
+        "POST /api/conversation/answer" => responder.json(200, &json!({ "ok": true, "id": "q-live", "summary": "South" })),
+        _ => unexpected(responder),
+    });
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let stdin = Stdin { reader: Box::new(Cursor::new("2\n")), is_tty: true };
+    let runtime = CliRuntime { env: &daemon.env, home: &daemon.dir, stdout: &mut stdout, stderr: &mut stderr, stdin, stdout_is_tty: true };
+    let code = ghost_cli(&["say".into(), "book".into(), "the".into(), "boat".into()], runtime);
+    let out = String::from_utf8(stdout).unwrap();
+    let err = String::from_utf8(stderr).unwrap();
+    assert_eq!((code, out.as_str()), (0, "Booked South.\n"));
+    assert!(err.contains("Steps (0/1): Ask pier") && err.contains("▸ Ask pier"), "{err}");
+    assert!(err.contains("Which pier?") && err.contains("✓ Answered: South"), "{err}");
+    assert!(daemon.requests().contains(&sent("POST /api/conversation/answer", json!({ "id": "q-live", "text": "2" }))));
 }
 
 // The turn is the only request: nothing is listed first and no conversation is named, there being one.

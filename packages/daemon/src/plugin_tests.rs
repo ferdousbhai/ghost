@@ -75,7 +75,9 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(!widget.contains(" Text {") && !glow.contains(" Text {"));
     // No dynamic word is ever passed to a shell or interpreted as a CLI flag: `--` separates positional arguments.
     assert!(!widget.contains("sh\", \"-c"));
-    assert!(widget.contains(r#"saying.command = ["ghost", "say", "-q", "--", String(label)]"#));
+    assert!(widget.contains(r#"["ghost", "answer", "-q", "--id", cleanId, "--", cleanVal]"#));
+    assert!(widget.contains(r#"["ghost", "answer", "-q", "--", cleanVal]"#));
+    assert!(widget.contains(r#"cmd.push("--pick", cleanVal)"#));
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "--", cleanId]"#));
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "default"]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));

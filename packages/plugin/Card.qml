@@ -300,7 +300,30 @@ Column {
     }
   }
 
-  // Its question, and the answers it offers: a click gives one, or jump straight to typing.
+  // Selected option values while answering a multi-select question inline in the card.
+  property var pickedOptions: ({})
+  property int pickedCount: 0
+  Connections {
+    target: card.widget
+    function onQuestionIdChanged() {
+      card.pickedOptions = ({})
+      card.pickedCount = 0
+    }
+  }
+  function toggleOption(value) {
+    var next = Object.assign({}, card.pickedOptions)
+    if (next[value]) delete next[value]
+    else next[value] = true
+    card.pickedOptions = next
+    card.pickedCount = Object.keys(next).length
+  }
+  function submitMulti() {
+    var chosen = Object.keys(card.pickedOptions)
+    if (chosen.length === 0) return
+    card.widget.answerMulti(chosen)
+  }
+
+  // Its question, and the answers it offers: a click gives one (or toggles multi-select), or jump straight to Ghost.
   Column {
     visible: card.widget.questionText !== ""
     width: parent.width
@@ -309,23 +332,34 @@ Column {
     PanelSeparator { visible: !card.compact; foreground: card.ink }
     Item {
       width: parent.width
-      height: Math.max(questionTitle.implicitHeight, typeBtn.implicitHeight)
+      height: Math.max(questionTitle.implicitHeight, questionBtns.implicitHeight)
 
       PanelSectionHeader {
         id: questionTitle
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
-        width: parent.width - typeBtn.width - Style.space(8)
-        text: card.words.t("card.question")
+        width: parent.width - questionBtns.width - Style.space(8)
+        text: card.widget.questionCount > 1
+          ? card.words.tn("card.question.many", card.widget.questionCount).arg(card.widget.questionCount)
+          : card.words.t("card.question")
         foreground: card.ink
         elide: Text.ElideRight
       }
-      PillButton {
-        id: typeBtn
+      Row {
+        id: questionBtns
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        text: card.words.t("card.type")
-        onClicked: card.widget.summon()
+        spacing: Style.space(4)
+
+        PillButton {
+          visible: card.widget.questionCount <= 1 && card.widget.questionMultiSelect && card.pickedCount > 0
+          text: card.words.t("card.answer.send")
+          onClicked: card.submitMulti()
+        }
+        PillButton {
+          text: card.widget.questionCount > 1 ? card.words.t("card.answer.open") : card.words.t("card.type")
+          onClicked: card.widget.summon()
+        }
       }
     }
     Plain {
@@ -336,19 +370,20 @@ Column {
       maximumLineCount: 8
     }
     Repeater {
-      model: card.widget.options
+      model: card.widget.questionCount > 1 ? [] : card.widget.options
 
       delegate: Rectangle {
         id: option
         required property var modelData
         required property int index
+        readonly property bool isPicked: card.widget.questionMultiSelect && card.pickedOptions[option.modelData.value] === true
 
         width: card.width
         height: label.implicitHeight + (meaning.visible ? meaning.implicitHeight : 0) + Style.space(8)
         radius: Style.cornerRadius
-        color: optionMouse.containsMouse ? Style.hoverFill : "transparent"
+        color: option.isPicked ? Qt.alpha(Commons.Color.accent, 0.18) : optionMouse.containsMouse ? Style.hoverFill : "transparent"
         border.width: 1
-        border.color: Qt.alpha(card.ink, optionMouse.containsMouse ? 0.45 : 0.18)
+        border.color: option.isPicked ? Qt.alpha(Commons.Color.accent, 0.7) : Qt.alpha(card.ink, optionMouse.containsMouse ? 0.45 : 0.18)
 
         Column {
           anchors.left: parent.left
@@ -360,10 +395,10 @@ Column {
           Plain {
             id: label
             width: parent.width
-            text: option.modelData.label
+            text: (card.widget.questionMultiSelect ? (option.isPicked ? "󰄲 " : "󰄱 ") : "") + option.modelData.label
             font.pixelSize: Style.font.bodySmall
             // The ghost lists the answer it recommends first.
-            font.bold: option.index === 0
+            font.bold: option.index === 0 || option.isPicked
           }
           Plain {
             id: meaning
@@ -379,7 +414,10 @@ Column {
           anchors.fill: parent
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
-          onClicked: card.widget.answer(option.modelData.label)
+          onClicked: {
+            if (card.widget.questionMultiSelect) card.toggleOption(option.modelData.value)
+            else card.widget.answer(option.modelData.value)
+          }
         }
       }
     }

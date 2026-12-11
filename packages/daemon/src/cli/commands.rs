@@ -1,12 +1,10 @@
 //! Every verb but `say`: each asks the daemon one thing and prints the answer
 //! as a table, a transcript, or one acknowledging sentence.
-use super::common::read_argument_file;
-use super::output::{Rendered, primary, relative_time, table, truncate};
+use super::common::{read_argument_file, typed_line};
+use super::output::{Rendered, primary, relative_time, table};
 use super::{CliError, Context, EXIT_SUCCESS};
 use crate::ghosts::{self, GhostAddress};
 use serde_json::{Map, Value, json};
-use std::io::Read;
-use std::path::Path;
 
 // ── The conversation ────────────────────────────────────────────────────
 
@@ -44,16 +42,35 @@ fn transcript_markdown(body: &Value) -> String {
                     let cited: Vec<String> = items(part, "cited").iter().filter_map(named).collect();
                     if cited.is_empty() { String::new() } else { format!("> Sources: {}", cited.join("; ")) }
                 }
-                // The question and its answers are the text that follows.
-                (Some("toolCall"), Some("question"), _) => "> ⚙ question".to_string(),
+                // What the ghost asked and what the owner answered.
+                (Some("toolCall"), Some("ask_question" | "question"), _) => {
+                    let output = part.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    match output {
+                        Some(answer) => format!("> ⚙ Asking you → {answer}"),
+                        None => "> ⚙ Asking you".to_string(),
+                    }
+                }
+                (Some("toolCall"), Some("update_steps"), _) => {
+                    let args = part.get("arguments").unwrap_or(&Value::Null);
+                    let head = crate::turn::call_shown("update_steps", args);
+                    match crate::turn::steps_of("update_steps", args) {
+                        Some(steps) => {
+                            let body = crate::turn::format_steps_lines(&steps).lines().map(|l| format!(">   {l}")).collect::<Vec<_>>().join("\n");
+                            format!("> {head}\n{body}")
+                        }
+                        None => format!("> ⚙ {head}"),
+                    }
+                }
                 (Some("toolCall"), Some("bash"), Some(command)) => {
                     let output = part.get("output").and_then(Value::as_str).map_or_else(String::new, |output| format!("\n{}", output.trim_end()));
                     let failed = if part["failed"] == true { " ✗" } else { "" };
                     format!("```\n$ {command}{failed}{output}\n```")
                 }
                 (Some("toolCall"), name, _) => {
-                    let arguments = part.get("arguments").filter(|arguments| !arguments.is_null()).map_or_else(|| "{}".to_string(), Value::to_string);
-                    format!("> ⚙ {}({})", name.unwrap_or("tool"), truncate(&arguments, 120))
+                    let args = part.get("arguments").unwrap_or(&Value::Null);
+                    let label = crate::turn::call_shown(name.unwrap_or("tool"), args);
+                    let failed = if part["failed"] == true { " ✗" } else { "" };
+                    format!("> ⚙ {label}{failed}")
                 }
                 _ => text.to_string(),
             }
@@ -121,47 +138,77 @@ pub fn new_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost ask <question> --option <label[=description]> [--preview <text>]`:
-/// record a structured owner question during an `agy` turn so `ghostd` presents
-/// 1-click choices across `ghost-bar`, the Omarchy widget, and `summonghost.com`.
-pub fn ask_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let Some(path) = crate::env::var(ctx.runtime.env, crate::agy_turn::QUESTION_ENV).filter(|p| !p.trim().is_empty()) else {
-        return Err(CliError::usage("`ghost ask` can only be run inside a Ghost turn (GHOST_QUESTION is not set)."));
-    };
-    let text = ctx.parsed.positionals.join(" ").trim().to_string();
-    if text.is_empty() {
-        return Err(CliError::usage("Question text cannot be empty."));
-    }
-    let raw_options = ctx.parsed.strings("option");
-    if raw_options.is_empty() {
-        return Err(CliError::usage("Provide at least one `--option <label[=description]>` flag."));
-    }
-    let mut options = Vec::with_capacity(raw_options.len());
-    for entry in raw_options {
-        let (label, desc) = match entry.split_once('=') {
-            Some((l, d)) => (l.trim(), Some(d.trim()).filter(|s| !s.is_empty())),
-            None => (entry.trim(), None),
-        };
-        if label.is_empty() {
-            return Err(CliError::usage(format!("Invalid --option \"{entry}\": label must not be empty.")));
-        }
-        let item = match desc {
-            Some(description) => json!({ "label": label, "description": description }),
-            None => json!({ "label": label }),
-        };
-        options.push(item);
-    }
+/// `ghost answer [text...] [--id <id>] [--pick <val>] [--set <qid=val>] [--other <qid=text>] [--cancel]`:
+/// reply to or cancel the active mid-turn `ask_question` elicitation.
+pub fn answer_command(ctx: &mut Context) -> Result<i32, CliError> {
     let mut payload = Map::new();
-    payload.insert("text".to_string(), json!(text));
-    if let Some(preview) = ctx.parsed.string("preview").map(str::trim).filter(|s| !s.is_empty()) {
-        payload.insert("preview".to_string(), json!(preview));
+    if let Some(id) = ctx.parsed.string("id").map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("id".to_string(), json!(id));
     }
-    payload.insert("options".to_string(), Value::Array(options.clone()));
-    let payload_val = Value::Object(payload);
-    crate::private_file::write_json_atomic(Path::new(path), &payload_val)
-        .map_err(|error| CliError::failure(format!("Could not record question: {error}")))?;
-    let body = json!({ "asked": true, "text": text, "options": options });
-    ctx.emit(&body, || Rendered::Secondary("Question recorded. End your turn now and wait for the owner's reply.\n".to_string()));
+    let cancel = ctx.parsed.boolean("cancel");
+    let picks = ctx.parsed.strings("pick");
+    let sets = ctx.parsed.strings("set");
+    let others = ctx.parsed.strings("other");
+    let positional = ctx.parsed.positionals.join(" ").trim().to_string();
+
+    if cancel {
+        if !picks.is_empty() || !sets.is_empty() || !others.is_empty() || !positional.is_empty() {
+            return Err(CliError::usage("--cancel cannot be combined with an answer."));
+        }
+        payload.insert("cancel".to_string(), json!(true));
+    } else if !sets.is_empty() || !others.is_empty() {
+        if !picks.is_empty() || !positional.is_empty() {
+            return Err(CliError::usage("Use either --set/--other or positional text / --pick, not both."));
+        }
+        let mut answers: Map<String, Value> = Map::new();
+        for entry in sets {
+            let Some((qid, val)) = entry.split_once('=') else {
+                return Err(CliError::usage(format!("Invalid --set \"{entry}\": expected <question-id>=<value>.")));
+            };
+            let (qid, val) = (qid.trim(), val.trim());
+            if qid.is_empty() || val.is_empty() {
+                return Err(CliError::usage(format!("Invalid --set \"{entry}\": question id and value must not be empty.")));
+            }
+            let slot = answers.entry(qid.to_string()).or_insert_with(|| json!({ "selected": [] }));
+            let list = slot.as_object_mut().and_then(|o| o.get_mut("selected")).and_then(Value::as_array_mut).expect("selected array");
+            for token in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                list.push(json!(token));
+            }
+        }
+        for entry in others {
+            let Some((qid, text)) = entry.split_once('=') else {
+                return Err(CliError::usage(format!("Invalid --other \"{entry}\": expected <question-id>=<text>.")));
+            };
+            let (qid, text) = (qid.trim(), text.trim());
+            if qid.is_empty() || text.is_empty() {
+                return Err(CliError::usage(format!("Invalid --other \"{entry}\": question id and text must not be empty.")));
+            }
+            let slot = answers.entry(qid.to_string()).or_insert_with(|| json!({}));
+            slot.as_object_mut().expect("answer object").insert("other".to_string(), json!(text));
+        }
+        payload.insert("answers".to_string(), Value::Object(answers));
+    } else if !picks.is_empty() {
+        let mut selected = Vec::new();
+        for entry in picks {
+            for token in entry.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                selected.push(json!(token));
+            }
+        }
+        if selected.is_empty() {
+            return Err(CliError::usage("--pick must not be empty."));
+        }
+        payload.insert("selected".to_string(), Value::Array(selected));
+        if !positional.is_empty() {
+            payload.insert("other".to_string(), json!(positional));
+        }
+    } else if !positional.is_empty() {
+        payload.insert("text".to_string(), json!(positional));
+    } else {
+        return Err(CliError::usage("Provide an answer, --pick, --set/--other, or --cancel."));
+    }
+
+    let response = ctx.request("POST", "/api/conversation/answer", Some(&Value::Object(payload)))?;
+    ctx.emit(&response, || Rendered::Secondary(if cancel { "Cancelled.\n".to_string() } else { "Answered.\n".to_string() }));
     Ok(EXIT_SUCCESS)
 }
 
@@ -354,14 +401,6 @@ fn using(ctx: &mut Context, address: Option<&GhostAddress>) -> Result<i32, CliEr
 }
 
 /// One line typed at the terminal, without its end.
-fn typed_line(reader: &mut dyn Read) -> String {
-    let (mut line, mut byte) = (Vec::new(), [0u8; 1]);
-    while reader.read(&mut byte).is_ok_and(|read| read == 1) && byte[0] != b'\n' {
-        line.push(byte[0]);
-    }
-    String::from_utf8_lossy(&line).trim().to_string()
-}
-
 /// `ghost use [machine|local]`: say which machine's ghost answers here. With
 /// no machine, list the ghosts that answer on the tailnet, this machine's own
 /// first; at a terminal one is then picked by its number.
