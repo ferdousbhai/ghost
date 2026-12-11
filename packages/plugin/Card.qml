@@ -103,8 +103,8 @@ Column {
     }
   }
 
-  // One curated For you row: uniform done checkbox on the left, clickable body (opens in app/browser/editor
-  // or asks Ghost), optional 1-click action pill, and hover-revealed Ask Ghost icon on the right.
+  // One curated For you row: full-width clickable body (opens in app/browser/editor or asks Ghost),
+  // optional 1-click action pill, and a hover-revealed rounded-square done (`󰄬`) button on the right.
   component ForYouRow: Item {
     id: fyRow
     required property var item
@@ -139,9 +139,9 @@ Column {
     Column {
       id: fyBody
       anchors.left: parent.left
-      anchors.leftMargin: fyTick.width + Style.space(10)
+      anchors.leftMargin: Style.space(4)
       anchors.right: fyActions.width > 0 ? fyActions.left : parent.right
-      anchors.rightMargin: fyActions.width > 0 ? Style.space(6) : Style.space(4)
+      anchors.rightMargin: fyActions.width > 0 ? Style.space(8) : Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(1)
 
@@ -161,9 +161,8 @@ Column {
     }
     MouseArea {
       id: fyBodyMouse
-      anchors.left: fyTick.right
-      anchors.leftMargin: Style.space(4)
-      anchors.right: fyActions.left
+      anchors.left: parent.left
+      anchors.right: fyActions.width > 0 ? fyActions.left : parent.right
       anchors.top: parent.top
       anchors.bottom: parent.bottom
       cursorShape: Qt.PointingHandCursor
@@ -171,35 +170,6 @@ Column {
         if (!fyRow.entry.id) return
         if (fyRow.entry.canOpen) card.widget.openForYou(fyRow.entry.id)
         else card.widget.askForYou(fyRow.entry.id)
-      }
-    }
-    // Uniform done checkbox: ticks off reminders in place and clears any other item so Ghost won't resurface it.
-    Rectangle {
-      id: fyTick
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(4)
-      anchors.verticalCenter: parent.verticalCenter
-      width: Style.font.bodySmall + Style.space(2)
-      height: width
-      radius: Math.min(Style.cornerRadius, Style.space(3))
-      color: fyTickMouse.containsMouse ? Style.hoverFill : "transparent"
-      border.width: Math.max(1, Style.space(1))
-      border.color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, fyTickMouse.containsMouse ? 1 : card.faint)
-
-      Plain {
-        visible: fyTickMouse.containsMouse
-        anchors.centerIn: parent
-        text: "✓"
-        font.pixelSize: Math.max(9, Style.font.caption - 1)
-        opacity: 0.9
-      }
-      MouseArea {
-        id: fyTickMouse
-        anchors.fill: parent
-        anchors.margins: -Style.space(4)
-        hoverEnabled: true
-        cursorShape: Qt.PointingHandCursor
-        onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind)
       }
     }
     Row {
@@ -215,19 +185,28 @@ Column {
         text: card.actionLabel(fyRow.entry.recommendedAction || "")
         onClicked: if (fyRow.entry.id) card.widget.actForYou(fyRow.entry.id, fyRow.entry.recommendedAction)
       }
-      Plain {
+      // Hover-revealed rounded-square done button: ticks off reminders in place and clears any other item.
+      Rectangle {
+        id: fyDone
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
-        text: "󰊠"
-        font.pixelSize: Style.font.bodySmall
-        opacity: fyAskMouse.containsMouse ? 1 : card.faint
+        width: Style.space(26)
+        height: width
+        radius: Math.max(Style.cornerRadius, Style.space(6))
+        color: Qt.alpha(card.ink, fyDoneMouse.containsMouse ? 0.22 : 0.12)
+
+        Plain {
+          anchors.centerIn: parent
+          text: "󰄬"
+          font.pixelSize: Style.font.body
+          opacity: fyDoneMouse.containsMouse ? 1 : 0.8
+        }
         MouseArea {
-          id: fyAskMouse
+          id: fyDoneMouse
           anchors.fill: parent
-          anchors.margins: -Style.space(4)
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
-          onClicked: if (fyRow.entry.id) card.widget.askForYou(fyRow.entry.id)
+          onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind)
         }
       }
     }
@@ -453,15 +432,15 @@ Column {
     }
   }
 
-  // Consolidated decision-filtered For you list: uniform lined items with done checkboxes,
-  // direct Open, 1-click configured actions, Ask Ghost, Refresh, and Undo ledger.
+  // Consolidated decision-filtered For you list (hover popover only; right-click opens Ghost settings):
+  // full-width lined items with hover-revealed done button on the right, direct Open, 1-click actions, Refresh, and Undo ledger.
   Column {
-    visible: card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0 || card.widget.forYouActions.length > 0
+    visible: card.compact && (card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0 || card.widget.forYouActions.length > 0)
     width: parent.width
     spacing: Style.space(4)
 
     PanelSeparator {
-      visible: !card.compact || card.widget.questionText !== "" || card.widget.running || card.widget.restartNeeded
+      visible: card.widget.questionText !== "" || card.widget.running || card.widget.restartNeeded
       foreground: card.ink
     }
     Item {
@@ -650,10 +629,9 @@ Column {
     }
   }
 
-  // What arrived and waits: the ghost is handed it with your next message. A click on the line shows who each is
-  // from and its first line, and another hides them.
+  // What arrived and waits: shown in the right-click card only when For you is empty.
   Column {
-    visible: !card.compact && card.widget.waiting > 0
+    visible: !card.compact && card.widget.forYouCount === 0 && card.widget.waiting > 0
     width: parent.width
     spacing: Style.space(2)
 
