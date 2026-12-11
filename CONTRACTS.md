@@ -295,21 +295,22 @@ The ghost has one icon in Omarchy's bar (`packages/plugin`, id
 `warning` while a turn runs, turns `urgent` when the ghost has a question or
 unread answer, and turns `accent` when curated [For you](#for-you) items wait
 (`forYou > 0`). Left-clicking the ghost summons `ghost-bar`. Hovering when
-curated items, an open question, or a pending update wait opens a lean hover
-popover (via `PopupCard`'s native hover mode, without stealing another open
-popout) showing just the waiting checklist/question/update; when idle, hovering
-shows a quiet tooltip. Right-clicking opens (or pins from hover) the full card,
-which adds what answers, the inbox drawer, Tailscale reach with its copyable
-link, a Model selector (`Default` and available `agy` models from
-`ghost model list --json`), and a Decision model selector (`Local`, reachable
-`llama.cpp` models, and `google/gemini-decision-1` from
-`ghost decide model list --json`). Inside the **For you** section (backed by
-`ghost for-you --json`), every row has inline Refresh, a uniform done checkbox
-(`ghost for-you done` for reminders, `ghost for-you dismiss` for other items),
-one-click Open (`ghost for-you open`), 1-click configured actions
-(`ghost for-you act`), Ask Ghost on hover (`ghost say` passing only the
-validated item id), and a collapsible **Handled by Ghost** drawer with 1-click
-Apply/Undo (`ghost for-you act`/`undo`).
+curated items, an open question, or a pending update wait opens the **For you**
+hover popover (via `PopupCard`'s native hover mode, without stealing another
+open popout): full-width lined items backed by `ghost for-you --json` with
+inline Refresh, one-click Open (`ghost for-you open`, or `ghost say` passing
+only the validated item id when an item has no opener), 1-click configured
+actions (`ghost for-you act`), a hover-revealed rounded-square done button on
+the right (`ghost for-you done` for reminders, `ghost for-you dismiss` for
+other items), and a collapsible **Handled by Ghost** drawer with 1-click
+Apply/Undo (`ghost for-you act`/`undo`); when idle, hovering shows a quiet
+tooltip. Right-clicking opens the pinned settings card showing what answers,
+any open question, running turn status with Stop, a `restartNeeded` notice with
+Restart (`systemctl --user restart ghostd.service` when idle), a Model selector
+(`Default` and available `agy` models from `ghost model list --json`), a
+Decision model selector (`Local`, reachable `llama.cpp` models, and
+`google/gemini-decision-1` from `ghost decide model list --json`), and
+Tailscale reach with its copyable link.
 The card shows no conversation text beyond an open question; text placed in the
 bar tooltip strips angle brackets so markup cannot be injected.
 

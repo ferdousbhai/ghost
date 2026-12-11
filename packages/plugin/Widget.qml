@@ -6,10 +6,10 @@
 // gone old means the daemon is gone.
 //
 // A click on the ghost summons the bar's prompt (ghost-bar). Hovering when
-// items, a question, or an update wait opens a lean checklist popover
-// (uniform done checkboxes, Open, 1-click actions, Ask Ghost, Refresh).
-// Right-clicking opens the full pinned card (Card.qml): what answers, what it
-// is doing with Stop, its question, For you, choosing an agy model or decision
+// items, a question, or an update wait opens the For you popover (lined items
+// with hover-revealed done buttons, Open, 1-click actions, Refresh).
+// Right-clicking opens the Ghost settings card (Card.qml): what answers, what
+// it is doing with Stop, its question, choosing an agy model or decision
 // model, and whether a phone can reach it.
 // It shows no word of the conversation but an open question.
 import QtQuick
@@ -155,11 +155,12 @@ BarWidget {
   property var reach: null
   onPopupOpenChanged: {
     if (popupOpen && fresh) {
-      if (!hoverPreview) {
+      if (hoverPreview) {
+        if (!loadingForYou.running) loadingForYou.running = true
+      } else {
         reach = null
         reaching.running = true
       }
-      if (!loadingForYou.running) loadingForYou.running = true
     } else if (!popupOpen) {
       hoverOpenTimer.stop()
       hoverCloseTimer.stop()
