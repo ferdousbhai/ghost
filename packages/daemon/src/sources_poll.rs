@@ -28,7 +28,9 @@ const MAX_TITLE: usize = 160;
 const MAX_FROM: usize = 80;
 const MAX_SNIPPET: usize = 200;
 
-const ID_KEYS: &[&str] = &["posting_id", "recording_id", "thread_id", "id", "resourceName", "number"];
+const ID_KEYS: &[&str] = &["posting_id", "recording_id", "thread_id", "threadId", "id", "resourceName", "number"];
+const CONTAINER_ARRAY_KEYS: &[&str] =
+    &["postings", "threads", "items", "events", "notifications", "entries", "results", "records", "topics", "emails"];
 const TITLE_KEYS: &[&str] = &["subject", "title", "name", "summary", "displayName", "text", "snippet"];
 const FROM_KEYS: &[&str] = &["from", "sender", "creator", "author", "organizer", "repository", "calendar", "chat", "list"];
 const SNIPPET_KEYS: &[&str] = &["snippet", "preview", "text", "reason", "body", "description", "summary"];
@@ -100,9 +102,14 @@ fn headers(value: &Value, depth: usize) -> Option<&Vec<Value>> {
     }
 }
 
-fn first_message_field<'a>(object: &'a Value, keys: &[&str]) -> Option<&'a Value> {
-    let msg = object.get("messages").and_then(Value::as_array)?.first()?;
+fn latest_message_field<'a>(object: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    let msgs = object.get("messages").and_then(Value::as_array)?;
+    let msg = msgs.last()?;
     keys.iter().find_map(|k| msg.get(*k).filter(|v| !v.is_null()))
+}
+
+fn has_container_array(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| CONTAINER_ARRAY_KEYS.iter().any(|key| map.get(*key).is_some_and(Value::is_array)))
 }
 
 fn email_of(field: &Value) -> Option<String> {
@@ -138,24 +145,26 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
     let title = TITLE_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(words_of))
+        .or_else(|| latest_message_field(object, &["subject", "title"]).and_then(words_of))
         .or_else(|| header("subject"))
         .map(|t| clean_line(&t, MAX_TITLE))
         .filter(|t| !t.is_empty())?;
     let from = FROM_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(words_of))
-        .or_else(|| first_message_field(object, &["sender", "from"]).and_then(words_of))
+        .or_else(|| latest_message_field(object, &["sender", "from"]).and_then(words_of))
         .or_else(|| header("from"))
         .map(|f| clean_line(&f, MAX_FROM))
         .unwrap_or_default();
     let from_address = FROM_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(email_of))
-        .or_else(|| first_message_field(object, &["sender", "from"]).and_then(email_of))
+        .or_else(|| latest_message_field(object, &["sender", "from"]).and_then(email_of))
         .or_else(|| extract_email_addr(&from));
     let snippet = SNIPPET_KEYS
         .iter()
         .filter_map(|k| object.get(*k).and_then(words_of))
+        .chain(latest_message_field(object, &["snippet", "preview", "text"]).and_then(words_of))
         .map(|s| clean_line(&s, MAX_SNIPPET))
         .find(|s| !s.is_empty() && *s != title)
         .unwrap_or_default();
@@ -163,7 +172,7 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
     let at = AT_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(when_ms))
-        .or_else(|| first_message_field(object, &["date", "at"]).and_then(when_ms))
+        .or_else(|| latest_message_field(object, &["date", "at", "internalDate"]).and_then(when_ms))
         .or_else(|| header("date").and_then(|d| crate::clock::parse_rfc3339(&d)))
         .filter(|t| *t > 0);
     let raw_id = ID_KEYS.iter().find_map(|k| match object.get(*k) {
@@ -218,8 +227,25 @@ fn collect_value(value: &Value, ctx: &ExtractCtx<'_>, depth: usize, seen: &mut H
             }
         }
         Value::Object(fields) => {
-            // Skip known non-item envelope containers (`{ ok: true, data: [...] }`, `{ threads: [...] }`, etc.)
-            // by descending into child arrays first unless this object itself already carries item details.
+            // Unwrap CLI response envelopes (`{ ok, data: { ... } }`, `{ data: [...] }`) before parsing.
+            if let Some(data) =
+                fields.get("data").filter(|v| v.is_array() || (v.is_object() && (fields.contains_key("ok") || has_container_array(v))))
+            {
+                collect_value(data, ctx, depth + 1, seen, out);
+                return;
+            }
+            // Descend into named collection arrays (`postings`, `threads`, `items`, `events`, etc.) without turning the wrapper into a fake item.
+            let containers: Vec<&Value> = CONTAINER_ARRAY_KEYS.iter().filter_map(|key| fields.get(*key).filter(|v| v.is_array())).collect();
+            if !containers.is_empty() {
+                for child in containers {
+                    collect_value(child, ctx, depth + 1, seen, out);
+                }
+                return;
+            }
+            // Skip empty calendar/feed metadata headers (e.g. Google Calendar omits `items` when 0 events match).
+            if fields.contains_key("defaultReminders") && fields.contains_key("accessRole") {
+                return;
+            }
             let parsed = candidate_from_object(value, ctx);
             if let Some((cand, true)) = parsed {
                 if seen.insert(cand.id.clone()) {
@@ -464,6 +490,64 @@ mod tests {
         assert_eq!(cal_items.len(), 1);
         assert_eq!(cal_items[0].due.as_deref(), Some("2026-12-11"));
         assert_eq!(cal_items[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "calendar:home/ev1".into() }));
+
+        // Real `hey box view imbox --json` nested envelope (`{ ok, data: { name, app_url, postings: [...] }, summary, breadcrumbs }`).
+        let hey_real = json!({
+            "ok": true,
+            "summary": "Imbox — 1 posting",
+            "breadcrumbs": [{ "action": "view", "command": "hey box view imbox", "description": "View box" }],
+            "data": {
+                "id": 1,
+                "name": "Imbox",
+                "app_url": "https://app.hey.com/boxes/1",
+                "postings": [{
+                    "id": 987,
+                    "name": "Contract revision",
+                    "summary": "Attached v2 for signature",
+                    "creator": { "name": "Dana", "email_address": "dana@example.com" },
+                    "active_at": "2026-12-11T09:00:00Z",
+                    "app_url": "https://app.hey.com/topics/987"
+                }]
+            }
+        })
+        .to_string();
+        let hey_real_items = extract_polled_items("hey", &hey_cmd, None, &hey_real, now);
+        assert_eq!(hey_real_items.len(), 1);
+        assert_eq!(hey_real_items[0].raw_id.as_deref(), Some("987"));
+        assert_eq!(hey_real_items[0].title, "Contract revision");
+        assert_eq!(hey_real_items[0].from_address.as_deref(), Some("dana@example.com"));
+        assert_eq!(hey_real_items[0].open, Some(OpenTarget::Url("https://app.hey.com/topics/987".into())));
+
+        // Real `gwscli gmail search_threads` (subject + sender live inside `messages[]`, thread id at top level).
+        let gmail_real = json!({
+            "threads": [{
+                "id": "19abc",
+                "messageCount": 2,
+                "messages": [
+                    { "id": "19abc", "subject": "Old", "sender": "A <a@example.com>", "threadId": "19abc" },
+                    { "id": "19def", "subject": "Re: Budget", "sender": "Bob <bob@example.com>", "threadId": "19abc" }
+                ]
+            }],
+            "resultCountEstimate": "1"
+        })
+        .to_string();
+        let gmail_real_items = extract_polled_items("gmail", &gmail_cmd, None, &gmail_real, now);
+        assert_eq!(gmail_real_items.len(), 1);
+        assert_eq!(gmail_real_items[0].raw_id.as_deref(), Some("19abc"));
+        assert_eq!(gmail_real_items[0].title, "Re: Budget");
+        assert_eq!(gmail_real_items[0].from_address.as_deref(), Some("bob@example.com"));
+
+        // Empty Google Calendar response (`defaultReminders` + `accessRole` with no `items`) produces 0 candidates.
+        let gcal_empty = json!({
+            "summary": "owner@example.com",
+            "updated": "2026-12-11T02:00:00.000Z",
+            "timeZone": "Asia/Makassar",
+            "accessRole": "owner",
+            "defaultReminders": [{ "method": "popup", "minutes": 30 }]
+        })
+        .to_string();
+        let gcal_cmd: Vec<String> = ["gwscli", "calendar", "list_events"].map(str::to_string).to_vec();
+        assert!(extract_polled_items("gcal", &gcal_cmd, None, &gcal_empty, now).is_empty());
     }
 
     #[test]

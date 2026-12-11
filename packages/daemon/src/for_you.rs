@@ -241,8 +241,18 @@ impl CachedScore {
         })
     }
 
-    fn passes_ambient(&self) -> bool {
-        self.keep >= 0.45 || self.priority >= 2.0 || self.action == "handle" || self.safety_risk >= 0.25
+    fn passes_ambient(&self, candidate: &Candidate) -> bool {
+        match candidate.kind.as_str() {
+            "reminder" => {
+                if candidate.due.is_some() && !is_due_soon(candidate.due.as_deref()) {
+                    return false;
+                }
+                self.keep >= 0.40 || self.priority >= 2.0 || self.action == "handle"
+            }
+            "note" => self.keep >= 0.65,
+            "worker" => self.keep >= 0.35 || self.priority >= 1.5 || self.action == "handle",
+            _ => self.keep >= 0.45 || self.priority >= 2.0 || self.action == "handle" || self.safety_risk >= 0.25,
+        }
     }
 }
 
@@ -887,8 +897,8 @@ fn ambient_questions() -> Map<String, Value> {
             "type": "bool",
             "instructions": "Does this item deserve the owner's or Ghost's attention right now?",
             "criteria": {
-                "true": "Actionable, urgent, time-sensitive, direct human message, finished sub-agent result, due reminder, or active relevant work",
-                "false": "Newsletter, receipt, promo, spam, idle chatter, or stale low-priority background note"
+                "true": "Actionable right now: direct human message, finished sub-agent result, overdue or due-soon reminder (within 2 days of today), today's calendar event, or urgent active work",
+                "false": "Newsletter, receipt, promo, spam, idle chatter, reminder due more than 2 days after today, or background reference note"
             }
         },
         "action": {
@@ -1695,9 +1705,16 @@ impl ForYou {
                     continue;
                 }
                 match scores.get(&candidate.fingerprint) {
-                    Some(score) if score.passes_ambient() => kept.push(item_from_score(candidate, Some(score), ctx.sources)),
+                    Some(score) if score.passes_ambient(candidate) => kept.push(item_from_score(candidate, Some(score), ctx.sources)),
                     Some(_) => filtered_count += 1,
-                    None => kept.push(item_from_score(candidate, None, ctx.sources)),
+                    None if candidate.kind == "worker"
+                        || candidate.kind == "inbox"
+                        || candidate.kind == "source"
+                        || is_due_soon(candidate.due.as_deref()) =>
+                    {
+                        kept.push(item_from_score(candidate, None, ctx.sources))
+                    }
+                    None => {}
                 }
             }
             kept.sort_by(|a, b| b.priority.total_cmp(&a.priority).then_with(|| b.keep.total_cmp(&a.keep)).then_with(|| b.at.cmp(&a.at)));
