@@ -3,7 +3,7 @@
 # is offered.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
-{"do":"wait","role":"label","name":"No agent on this machine, and no ghost found on your tailnet. Install `agy` here, or turn Tailscale Serve on where your ghost is (`ghost status` there says how).","visible":true,"timeout_ms":15000}
+{"do":"wait","role":"label","name":"No model on this machine, and no ghost found on your tailnet. Set up a local model (`omarchy models use best text`), install `agy`, or turn Tailscale Serve on where your ghost is (`ghost status` there says how).","visible":true,"timeout_ms":15000}
 {"do":"wait","role":"button","name":"localhost","visible":false}
 {"do":"shot","path":"qa-bar-offer-none.png"}
 # Enter with nothing typed does nothing: there is no row to take.

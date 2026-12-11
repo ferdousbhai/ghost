@@ -160,7 +160,7 @@ pub fn use_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Resu
             }
             Probe::NoModel => {
                 return Err(Refusal::Failed(format!(
-                    "The ghost on {machine} has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model <provider>/<model>` there."
+                    "The ghost on {machine} has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or install `agy` there."
                 )));
             }
         }
@@ -255,10 +255,11 @@ pub fn remote_machine(env: &Env, home: &Path) -> Option<String> {
 }
 
 /// Whether this machine has nothing of its own to ask: no address of another's
-/// ghost is set and no `agy` agent is installed, so nothing here could answer
-/// a turn. False while the config cannot be read, which is its own error.
+/// ghost is set, no local model is configured/reachable, and no `agy` agent is
+/// installed, so nothing here could answer a turn. False while the config cannot
+/// be read, which is its own error.
 pub fn wanting(env: &Env, home: &Path) -> bool {
-    load_config(&Overrides::default(), env, home).is_ok_and(|config| config.ghost.is_none()) && crate::agy_turn::find_agent(env).is_none()
+    load_config(&Overrides::default(), env, home).is_ok_and(|config| config.ghost.is_none()) && !crate::answerer::has_any_model(env, home)
 }
 
 /// The ghosts on the owner's other machines, which the bar offers a machine

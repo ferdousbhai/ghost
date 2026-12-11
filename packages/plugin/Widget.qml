@@ -234,10 +234,10 @@ BarWidget {
     if (fresh) listingDecisions.running = true
   }
 
-  // The `agy` models the owner can choose from, asked through `ghost model list --json` when the model picker opens:
-  // each `{ id, name }`. A model id is validated strictly before it can become an argument to `ghost model`.
+  // The local and `agy` models the owner can choose from, asked through `ghost model list --json` when the picker opens:
+  // each `{ id, name, cloud }`. A model id is validated strictly before it can become an argument to `ghost model`.
   property var models: []
-  // The pinned `agy` model id; "" when using `agy`'s default model.
+  // The pinned model choice ("local", "local/<recipe>", "llama.cpp/<id>", "agy", or "<agy-id>"); "" for automatic default.
   readonly property string chosen: fresh && said.model && typeof said.model === "object" ? clipped(said.model.chosen, 200) : ""
   Process {
     id: listing
@@ -250,7 +250,8 @@ BarWidget {
           for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 200; i++) {
             var id = String(listed[i].id || "")
             var name = root.clipped(listed[i].name || id, 120)
-            if (/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)) kept.push({ id: id, name: name })
+            var cloud = listed[i].where === "cloud"
+            if (/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)) kept.push({ id: id, name: name, cloud: cloud })
           }
         } catch (e) { kept = [] }
         root.models = kept
@@ -574,6 +575,16 @@ BarWidget {
   function chooseDefault() {
     choosing.running = false
     choosing.command = ["ghost", "model", "-q", "default"]
+    choosing.running = true
+  }
+  function chooseLocal() {
+    choosing.running = false
+    choosing.command = ["ghost", "model", "-q", "local"]
+    choosing.running = true
+  }
+  function chooseAgy() {
+    choosing.running = false
+    choosing.command = ["ghost", "model", "-q", "agy"]
     choosing.running = true
   }
   Process { id: choosingDecision }

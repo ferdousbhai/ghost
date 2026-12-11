@@ -1240,11 +1240,15 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
     std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
     daemon.env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
     daemon.env.insert("GHOST_AGENT".to_string(), fake_agy.display().to_string());
+    daemon.env.insert("LLAMA_BASE_URL".to_string(), "http://127.0.0.1:1".to_string());
 
     let listed = daemon.run(&["model", "list"]);
     assert_eq!(
         (listed.code, listed.stdout.as_str()),
-        (0, "MODEL                 NAME\ngemini-4-neon-high    Gemini 4 Neon (High)\nclaude-opus-5-5-high  Claude Opus 5.5 (High)\n"),
+        (
+            0,
+            "MODEL                 WHERE  NAME\ngemini-4-neon-high    cloud  Gemini 4 Neon (High)\nclaude-opus-5-5-high  cloud  Claude Opus 5.5 (High)\n"
+        ),
         "{}",
         listed.stderr
     );
@@ -1253,8 +1257,8 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
         serde_json::from_str::<Value>(&daemon.run(&["model", "list", "--json"]).stdout).unwrap(),
         json!({
             "models": [
-                { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
-                { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)" },
+                { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)", "where": "cloud" },
+                { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)", "where": "cloud" },
             ]
         })
     );
@@ -1264,17 +1268,18 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
     assert!(refused.stderr.contains("on alarm"), "{}", refused.stderr);
 
     // Pure-Rust `ghost decide model list` surfaces `google/gemini-decision-1` whenever `GEMINI_API_KEY` is set.
-    let dec = daemon.run_env(&["decide", "model", "list", "--json"], &[("GEMINI_API_KEY", "test-key"), ("GHOST_LLAMA_URL", "http://127.0.0.1:1")]);
+    let dec = daemon.run_env(&["decide", "model", "list", "--json"], &[("GEMINI_API_KEY", "test-key"), ("LLAMA_BASE_URL", "http://127.0.0.1:1")]);
     assert_eq!(dec.code, 0, "{}", dec.stderr);
     let dec_json: Value = serde_json::from_str(&dec.stdout).unwrap();
     assert_eq!(dec_json["latest"], json!([{ "provider": "google", "model": "gemini-decision-1" }]));
 
-    // Without `agy` installed, `ghost model list` reports it clearly.
+    // Without local models or `agy` installed, `ghost model list` reports an empty list cleanly.
     daemon.env.remove("GHOST_AGENT");
     daemon.env.insert("PATH".to_string(), "/nonexistent".to_string());
     let none = daemon.run(&["model", "list"]);
-    assert_eq!(none.code, 1);
-    assert!(none.stderr.contains("`agy` is not installed"), "{}", none.stderr);
+    assert_eq!(none.code, 0);
+    assert!(none.stdout.contains("No models found."), "{}", none.stdout);
+    assert_eq!(daemon.run(&["model", "list", "-q"]).stdout, "");
 }
 
 // `ghost model`: what answers, in a sentence; choosing default or an `agy` model id.
@@ -1313,7 +1318,15 @@ fn model_says_what_answers_and_switches_model_or_default() {
     assert!(daemon.run(&["model", "cloud"]).stderr.contains("`ghost model list`"));
     assert_eq!(daemon.requests().len(), asked_of);
 
-    // Back to agy's default model.
+    // Pinning local or agy sends `"local"` / `"agy"` verbatim.
+    let local_pin = daemon.run(&["model", "local"]);
+    assert_eq!(local_pin.code, 0, "{}", local_pin.stderr);
+    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "local" })))));
+    let agy_pin = daemon.run(&["model", "agy"]);
+    assert_eq!(agy_pin.code, 0, "{}", agy_pin.stderr);
+    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "agy" })))));
+
+    // Back to automatic default (local if available, else agy).
     let back = daemon.run(&["model", "default"]);
     assert_eq!((back.code, back.stdout.as_str()), (0, "agy answers, a cloud model: every turn leaves this machine.\n"));
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model".to_string(), Some(json!({ "model": "default" })))));
@@ -1332,7 +1345,10 @@ fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
         answers(&json!({ "where": "cloud", "name": "Gemini 4 Neon (XHigh)", "tier": "Google AI Ultra", "context": 1_048_576 }), None),
         "Gemini 4 Neon (XHigh) (Google AI Ultra, 1M context) answers, a cloud model: every turn leaves this machine."
     );
-    assert_eq!(answers(&json!(false), None), "No agent answers on this machine: install `agy`.");
+    assert_eq!(
+        answers(&json!(false), None),
+        "No model answers on this machine: set up a local model (`omarchy models use best text`) or install `agy`."
+    );
 }
 
 // `ghost use <machine>`: a short name is looked up in Tailscale, the ghost there is asked, and only then is it saved;
@@ -1408,7 +1424,7 @@ fn use_writes_nothing_and_says_which_thing_failed() {
         failed(&["use", &no_model]),
         (
             1,
-            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model <provider>/<model>` there.\n"
+            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or install `agy` there.\n"
                 .to_string()
         )
     );

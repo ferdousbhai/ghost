@@ -415,7 +415,7 @@ impl Shared {
                     .get("model")
                     .and_then(Value::as_str)
                     .and_then(crate::config::model_choice)
-                    .ok_or_else(|| GhostError::invalid("model must be \"default\" or a valid model id."))?;
+                    .ok_or_else(|| GhostError::invalid("model must be \"default\", \"local\", \"agy\", or a valid model id."))?;
                 // Saved first: a choice that could not be kept is not made.
                 crate::config::save_model(&options.env, &options.home, named.as_deref())
                     .map_err(|error| GhostError::new("config_unwritable", error, 500))?;

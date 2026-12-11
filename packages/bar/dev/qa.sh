@@ -115,7 +115,7 @@ run_script() {
 
   echo "qa: ${script#"$here/"}"
   local elsewhere=() qa_root=$root machine=$root/machine
-  local no_model=(GHOST_AGENT=/nonexistent GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
+  local no_model=(HOME="$machine" GHOST_AGENT=/nonexistent LLAMA_BASE_URL=http://127.0.0.1:1 GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
   stand_in_slow=0
   [[ $name != fade.jsonl ]] || stand_in_slow=1
 

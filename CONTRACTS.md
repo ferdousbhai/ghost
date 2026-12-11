@@ -24,11 +24,16 @@ decision-filtered **For you** triage over local-first personal data. The owner's
 data stays in the products that hold it, each with its own app; the ghost
 reaches it through each product's command line and skill, and Ghost keeps no
 second view of it. What an answer shows is what the ghost looked at for it, as
-cards under it ([Sources](#sources)). Conversational turns delegate to `agy` over the official Agent Client Protocol
-(`agy acp --disable-telemetry --add-dir <Documents>`, JSON-RPC 2.0 over stdio,
-resuming via `conversation/.agy-session` so `agy` owns history, caching,
-compaction, OAuth sign-in, skills, subagents, and tools; Ghost never bundles
-`agy` and uses Omarchy's installed binary; [What answers](#what-answers)). Decision-model
+cards under it ([Sources](#sources)). Conversational turns run either on a
+**local model** (pure-Rust OpenAI-compatible SSE client with five tools —
+`bash`, `read_file`, `edit_file`, `write_file`, `ask_question` — talking to
+Omarchy's local AI engine `omarchy-local-ai` / paired tailnet models or a
+standalone `llama.cpp` server) or via Omarchy's installed `agy` binary over the
+official Agent Client Protocol (`agy acp --disable-telemetry --add-dir <Documents>`,
+JSON-RPC 2.0 over stdio, resuming via `conversation/.agy-session` so `agy` owns
+OAuth sign-in, caching, compaction, skills, subagents, and its 15 tools; Ghost
+never bundles `agy`). By default Ghost prefers a configured local model and
+automatically falls back to `agy` when none is set up ([What answers](#what-answers)). Decision-model
 classification (`POST /api/decide`, `ghost decide`, and ambient **For you**)
 runs directly in Rust (`decision_client.rs`) over `libcurl`, talking to local
 `llama.cpp` servers or `google/gemini-decision-1` with zero Node.js dependency
@@ -321,7 +326,8 @@ when idle, hovering shows a quiet
 tooltip. Right-clicking opens the pinned settings card showing what answers,
 any open question, running turn status with Stop, a `restartNeeded` notice with
 Restart (`systemctl --user restart ghostd.service` when idle), a Model selector
-(`Default` and available `agy` models from `ghost model list --json`), a
+(`Default`, `Local`, `agy`, and available local + `agy` models from
+`ghost model list --json`), a
 Decision model selector (`Local`, reachable `llama.cpp` models, and
 `google/gemini-decision-1` from `ghost decide model list --json`), and
 Tailscale reach with its copyable link.
@@ -524,10 +530,11 @@ not retention: nothing here is a backup.
 
 ## Runtime contract
 
-Every conversation's ACP session receives the ghost's instructions and the
-stable policy sections via `_meta.antigravity.systemPrompt.append` on
-`session/new` and `session/resume` (re-resuming transparently whenever
-`instructions.md` changes). The one budget test
+Every turn receives the ghost's instructions and the stable policy sections:
+via `_meta.antigravity.systemPrompt.append` on `session/new` and
+`session/resume` for `agy` (re-resuming transparently whenever
+`instructions.md` changes), or as the `system` message for local-model turns.
+The one budget test
 in [`prompt_policy.rs`](packages/daemon/src/prompt_policy.rs) holds their list
 and exact sizes. They hold only what a ghost must follow before it would look
 anything up. The Ghost section has a ghost find facts itself and ask the owner
@@ -547,30 +554,37 @@ directory, so work in a project directory reads that project's instructions.
 
 ### Turns
 
-A turn delegates to `agy` ([What answers](#what-answers)). Without `agy`
-installed it ends in an error that says how to get it. `agy` runs in the
-conversation directory with `GHOSTD_PORT`, `GHOSTD_CONFIG`, `GHOST_HOME`,
-`GHOST_SOURCES`, and `GHOST_AT=local` in its environment so
-commands it runs address this daemon even when the owner's `ghost` CLI points
-elsewhere. Ghost has no screen control: desktop work goes through Omarchy's
-commands, app CLIs, and config files.
+A turn runs on the resolved model ([What answers](#what-answers)): a local
+model (`omarchy-local-ai` or standalone `llama.cpp`) using Ghost's pure-Rust
+five-tool loop (`bash`, `read_file`, `edit_file`, `write_file`, `ask_question`),
+or `agy` over ACP. Without a local model or `agy` installed (or when pinned to
+an unavailable target), it ends in an error that says how to set one up. Both
+paths run commands in the conversation directory with `GHOSTD_PORT`,
+`GHOSTD_CONFIG`, `GHOST_HOME`, `GHOST_SOURCES`, and `GHOST_AT=local` in their
+environment so commands address this daemon even when the owner's `ghost` CLI
+points elsewhere. Ghost has no screen control: desktop work goes through
+Omarchy's commands, app CLIs, and config files.
 
 The owner's `!command` runs in the owner home and is logged; its output is
-prepended to the next agent turn so `agy` knows what the owner ran. `!!command`
-runs and streams without logging or handing output on. A message that opens
-with an attached photo, `![image](…)`, is a prompt, not a command.
+prepended to the next `agy` pass and replayed in local history so the model
+knows what the owner ran. `!!command` runs and streams without logging or
+handing output on. A message that opens with an attached photo,
+`![image](…)`, is a prompt, not a command.
 
-While a turn runs, interactive `ask_question` elicitations pause mid-turn and
-resume in-place when answered via `POST /api/conversation/answer` (or cancel on
-stop/shutdown); text queued while a turn runs
+While a turn runs, interactive `ask_question` elicitations (from either a local
+model's `ask_question` tool call or `agy`'s ACP `elicitation/create`) pause
+mid-turn and resume in-place when answered via `POST /api/conversation/answer`
+(or cancel on stop/shutdown); text queued while a turn runs
 (`POST /api/conversation/queue`, `ghost say --follow-up`) runs as the next pass
 in the same stream. A turn outlives its client: a dropped stream stops only the
 listening, and `POST /api/conversation/stop` or daemon shutdown cancels it; an
-internal runtime failure ends it in error. Aborting a turn sends ACP
-`session/cancel` to `agy acp` (falling back to signaling its exact spawned
-process group, SIGTERM then SIGKILL, only if it fails to settle). Attached
-images (`![image](attachments/<file>)`) are stored under `conversation/` and
-handed to `agy acp` as native ACP `image` content blocks in `session/prompt`.
+internal runtime failure ends it in error. Aborting a turn cancels any waiting
+elicitation, closes any in-flight local HTTP stream / kills its running child
+process group, or sends ACP `session/cancel` to `agy acp` (falling back to
+signaling its exact spawned process group, SIGTERM then SIGKILL, only if it
+fails to settle). Attached images (`![image](attachments/<file>)`) are stored
+under `conversation/` and handed to `agy acp` as native ACP `image` content
+blocks or to local models as OpenAI `image_url` base64 data URLs.
 
 ### Daily review
 
@@ -617,8 +631,8 @@ Route parsing, validation, status codes, and reverse states are executable in
 | Route | Contract |
 |---|---|
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what `agy` and decision models were asked since ghostd started, in tokens and dollars; `model` is `false` when `agy` is not installed, or `{ where, name, chosen, context?, tier? }` where `name` is the display name when known or `"agy"`, `chosen` is the pinned `agy` model id or null for default, and optional `context` / `tier` come from the ACP session handshake; `decisionModel` has the same shape for [Decision model](#decision-model), where `where` is `local` or `cloud` and `chosen` may name `llama.cpp/<model>` or `google/gemini-decision-1`). |
-| `PUT /api/ghost/model` | `{ model: "default" \| "<model>" }` → `{ model }` as above: the owner's choice between `agy`'s default model and a pinned model id from `agy models`, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
+| `GET /api/ghost` | `{ owner, machine, model, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what local models, `agy`, and decision models were asked since ghostd started, in tokens and dollars; `model` is `false` when no model can answer the current choice, or `{ where, name, chosen, context?, tier? }` where `where` is `"local"` or `"cloud"`, `name` is the display name when known, `chosen` is the configured selection or null for automatic default, and optional `context` / `tier` come from the local engine or ACP handshake; `decisionModel` has the same shape for [Decision model](#decision-model), where `where` is `local` or `cloud` and `chosen` may name `llama.cpp/<model>` or `google/gemini-decision-1`). |
+| `PUT /api/ghost/model` | `{ model: "default" \| "local" \| "local/<recipe>" \| "llama.cpp/<id>" \| "agy" \| "<agy-id>" }` → `{ model }` as above: the owner's model choice, saved in the config's `model` key (`"default"` removes the key) before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `PUT /api/ghost/decision-model` | `{ model: "local" \| "<provider>/<model>" }` → `{ decisionModel }` as above: the owner's choice of [decision model](#decision-model) (local auto, `llama.cpp/<model>`, or `google/gemini-decision-1`), saved in the config's `decisionModel` key before it takes effect. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/decide` | `{ state, images?, questions, temperature? }` or `{ items, questions, temperature? }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs directly in Rust on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
@@ -725,8 +739,8 @@ Without Tailscale installed, signed in and running it is one sentence (exit
 ghosts but this command and the bar's offer, when they are run; none of it
 needs a daemon on this machine.
 
-The bar offers the same on a machine with no `ghost` address and no `agy`
-installed, choosing and saving through `ghostd::ghosts` (see
+The bar offers the same on a machine with no `ghost` address, no local model,
+and no `agy` installed, choosing and saving through `ghostd::ghosts` (see
 [`packages/bar/README.md`](packages/bar/README.md)).
 
 With it set, every request of both clients goes to that address and none to
@@ -798,7 +812,10 @@ runtime dependency. Removing it preserves owner data.
 
 - [`packages/daemon`](packages/daemon/src/daemon.rs) owns the ghost home and the
   persona prompt, configuration, authentication, the conversation transcript,
-  the `agy` turn adapter ([`agy_turn.rs`](packages/daemon/src/agy_turn.rs)),
+  the pure-Rust local agent ([`local_turn.rs`](packages/daemon/src/local_turn.rs),
+  [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)), the `agy` ACP
+  turn adapter ([`agy_turn.rs`](packages/daemon/src/agy_turn.rs)), the dual
+  answerer dispatcher ([`answerer.rs`](packages/daemon/src/answerer.rs)),
   the pure-Rust decision-model engine
   ([`decision_client.rs`](packages/daemon/src/decision_client.rs)), inbox
   watchers, periodic source pollers, **For you** triage + action ledger, HTTP,
@@ -839,9 +856,81 @@ Chromium over loopback CDP, each task in its own tab under one owner-wide
 
 ### What answers
 
-Every conversational pass delegates to Omarchy's installed `agy` binary over
-the official **Agent Client Protocol** (ACP, JSON-RPC 2.0 over stdio;
-[`agy_turn.rs`](packages/daemon/src/agy_turn.rs)):
+Ghost answers conversational turns with either a **local model** (pure Rust,
+zero Node.js) or Omarchy's installed **`agy`** binary over the official **Agent
+Client Protocol** ([`answerer.rs`](packages/daemon/src/answerer.rs)).
+
+#### Model selection
+
+Configured by `"model"` in `~/.config/ghost/config.json` (changed via
+`ghost model …`, `PUT /api/ghost/model`, or the widget card; bare `"cloud"` is
+refused):
+
+1. **Automatic default (`"model"` absent or `"default"`):** prefers a local
+   model when available — first Omarchy's local AI engine (`omarchy-local-ai`,
+   local or paired tailnet text model), then a reachable standalone `llama.cpp`
+   chat model (`LLAMA_BASE_URL`, default `http://127.0.0.1:9931`, skipping
+   decision-only models) — and automatically falls back to `agy` when no local
+   model is set up.
+2. **Local pinned (`"local"`, `"local/<recipe>"`, `"llama.cpp/<id>"`):** stays
+   strictly local and never falls back to `agy` / cloud. `"local"` picks
+   Omarchy's default/active local text model, else a standalone `llama.cpp` chat
+   model; `"local/<recipe>"` (including paired `<host>/<recipe>`) pins one
+   Omarchy model; `"llama.cpp/<id>"` pins one standalone `llama.cpp` chat model.
+3. **`agy` pinned (`"agy"` or `<agy-id>`):** runs through `agy acp` (using
+   `agy`'s own default model for `"agy"`, or `session/set_model` for a model id
+   from `agy models`).
+
+`ghost model list` lists all available local models (`local/<recipe>`,
+`llama.cpp/<id>`) and `agy` models (`<id>`). When nothing can answer the current
+selection, `GET /api/ghost` reports `model: false` and turns fail with
+`NO_MODEL` (or a selection-specific hint).
+
+#### Local model path
+
+Implemented in pure Rust ([`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs),
+[`local_turn.rs`](packages/daemon/src/local_turn.rs)) over `http::send` (plain
+loopback TCP and system `libcurl` TLS for paired tailnet endpoints):
+
+- **Sources & lifecycle:** discovers local and paired tailnet text models from
+  Omarchy's engine (`~/.local/state/omarchy/agent-local/status.json` and
+  `network.json`, `~/.config/omarchy/defaults/local-model`, private keys in
+  `~/.config/omarchy/agent-local/key` and `remotes/<host>.{json,key}`), starts
+  stopped local models via `omarchy-local-ai start <recipe>` (emitting a
+  `"Loading the local model…"` notice) and holds them with
+  `omarchy-local-ai hold <recipe>` for the pass; also discovers chat models on a
+  standalone `llama.cpp` server (`LLAMA_BASE_URL`, optional `LLAMA_API_KEY`,
+  600 ms probe cached for 5 s, excluding decision-only models).
+- **Five tools:** local turns expose exactly five tools matching Ghost's shared
+  UI and formatting contracts:
+  - `bash` (`command`, `description`): runs via `bash -c` in `conversation/`,
+    streams live `ToolUpdate`, caps inline output at 2,000 lines / 50 KiB
+    (spilling full output to a mode-0600 temp file), and wraps output in
+    `<output>…</output>` data tags.
+  - `read_file` (`path`, `start_line?`, `end_line?`): bounded 1-based
+    line-numbered UTF-8 reads (default 400 lines / 50 KiB cap), feeding
+    [Sources](#sources) file cards and wrapped in `<output>…</output>`.
+  - `edit_file` (`path`, `old_text`, `new_text`): atomic unique-match string
+    replacement, feeding [Document changes](#document-changes) diffs.
+  - `write_file` (`path`, `content`, `append?`): atomic write or append creating
+    parent directories as needed, feeding [Document changes](#document-changes).
+  - `ask_question` (`questions: [{ question, options, is_multi_select? }]`):
+    uses the exact same live mid-turn elicitation flow (`GET /api/conversation`,
+    `state.json`, SSE `question`/`question_answered`, `POST /api/conversation/answer`)
+    as `agy`.
+- **Streaming, history, and sliding window:** streams OpenAI-compatible
+  `POST <endpoint>/chat/completions` (`stream: true`), handling both structured
+  `reasoning_content`/`reasoning` deltas and inline `<think>…</think>` blocks.
+  Replays `.conversation.jsonl` (attaching `![image](attachments/<file>)` as
+  OpenAI `image_url` data URLs, omitting reasoning so KV prompt caches stay hot),
+  and trims oldest turns cleanly on user-turn boundaries to fit the model's
+  context window (retrying with a tighter window on context-overflow refusals;
+  Notes remain durable memory).
+
+#### `agy` ACP path
+
+Delegates to Omarchy's installed `agy` binary over the official **Agent Client
+Protocol** (ACP, JSON-RPC 2.0 over stdio; [`agy_turn.rs`](packages/daemon/src/agy_turn.rs)):
 
 ```sh
 agy acp --disable-telemetry --add-dir <Documents>
@@ -868,17 +957,11 @@ caching, compaction, and session storage.
   Aborting a turn cancels any waiting elicitation (`action: "cancel"`) and sends
   `session/cancel` (falling back to signaling the exact spawned process group
   only if the ACP server fails to settle).
-- **Model selection & subscription metadata:** `"model": "<id>"` in
-  `~/.config/ghost/config.json` (changed via `ghost model <id>`,
-  `ghost model default`, `PUT /api/ghost/model`, or the widget card) calls
-  `session/set_model` with an `agy` model id (`ghost model list` reads
-  `agy models`); absent or `"default"` keeps `agy`'s own default model. Bare
-  `"cloud"` is refused. The ACP handshake also populates the active model's
-  display name, context window (`usage_update.size`), and subscription tier
-  (`_meta.antigravity.tier.name`, shown in `ghost status` and `GET /api/ghost`).
-  Without `agy` installed (or `$GHOST_AGENT` in tests), `GET /api/ghost` reports
-  `model: false` and turns fail with `NO_MODEL`; if `agy` is not signed in, ACP
-  error `-32000` instructs the owner to run `agy login` or `agy acp --login`.
+- **Subscription metadata & sign-in:** The ACP handshake populates the active
+  model's display name, context window (`usage_update.size`), and subscription
+  tier (`_meta.antigravity.tier.name`, shown in `ghost status` and
+  `GET /api/ghost`). If `agy` is not signed in, ACP error `-32000` instructs the
+  owner to run `agy login` or `agy acp --login`.
 - **Prompt blocks & streaming:** `session/prompt` carries text plus native ACP
   `image` blocks for `![image](attachments/<file>)` references under
   `conversation/`. `session/update` notifications map `agent_thought_chunk` to
@@ -899,8 +982,9 @@ caching, compaction, and session storage.
   `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost say` /
   `ghost answer`.
 - **Usage totals:** `ghostd` accumulates token and cost totals reported by
-  `agy` (`session/prompt` `result.usage`) and decision models since daemon start
-  (`usage` in `GET /api/ghost`, one line in `ghost status`; reset on restart).
+  local models, `agy` (`session/prompt` `result.usage`), and decision models
+  since daemon start (`usage` in `GET /api/ghost`, one line in `ghost status`;
+  reset on restart).
 
 ### Decision model
 

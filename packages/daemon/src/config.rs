@@ -81,7 +81,8 @@ pub struct DaemonConfig {
     pub remote: RemoteConfig,
     /// The config file read; it need not exist.
     pub config_path: PathBuf,
-    /// The `agy` model id the owner named (`"model": "<model-id>"`); None uses `agy`'s default model.
+    /// The conversational model choice (`"local"`, `"local/<recipe>"`, `"llama.cpp/<id>"`, `"agy"`, or `"<agy-id>"`);
+    /// None means automatic default (prefer local when available, else `agy`).
     pub model: Option<String>,
     /// The decision model the owner named (`"decisionModel": "<provider>/<model>"`, including `"llama.cpp/<model>"`);
     /// None means local automatic resolution (`llama.cpp` router).
@@ -349,7 +350,10 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
         }
     }
     if let Some(model) = file.get("model") {
-        config.model = model.as_str().and_then(model_choice).ok_or_else(|| format!("{shown}: \"model\" must be \"default\" or a valid model id."))?;
+        config.model = model
+            .as_str()
+            .and_then(model_choice)
+            .ok_or_else(|| format!("{shown}: \"model\" must be \"default\", \"local\", \"agy\", or a valid model id."))?;
     }
     if let Some(model) = file.get("decisionModel") {
         config.decision_model = model
@@ -407,7 +411,7 @@ pub fn save_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Res
     save_key(env, home, "ghost", address.map(|address| Value::String(address.written())))
 }
 
-/// Set the file's `model` to the `agy` model id named, or remove it (`default`).
+/// Set the file's `model` to the named choice, or remove it (`default`).
 pub fn save_model(env: &Env, home: &Path, named: Option<&str>) -> Result<(), String> {
     save_key(env, home, "model", named.map(|name| Value::String(name.to_string())))
 }
@@ -417,17 +421,20 @@ pub fn save_decision_model(env: &Env, home: &Path, named: Option<&str>) -> Resul
     save_key(env, home, "decisionModel", named.map(|name| Value::String(name.to_string())))
 }
 
-/// The owner's agent model choice: `default` or `local` (`Some(None)`), or a model id like `gemini-4-neon-high`
-/// (`Some(Some(id))`). Bare `"cloud"` and invalid characters are refused (`None`).
+/// The owner's conversational model choice:
+/// - `"default"` → `Some(None)` (removes `"model"`, preferring local and falling back to `agy`)
+/// - `"local"`, `"local/<recipe>"`, `"llama.cpp/<id>"`, `"agy"`, or `"<agy-id>"` → `Some(Some(id))`
+/// - Bare `"cloud"` and invalid characters/slashes are refused (`None`).
 pub fn model_choice(said: &str) -> Option<Option<String>> {
     match said {
-        "default" | "local" => Some(None),
+        "default" => Some(None),
         "cloud" => None,
         named => {
             let valid = !named.is_empty()
                 && named.len() <= 160
                 && !named.starts_with(['-', '/'])
                 && !named.ends_with('/')
+                && !named.contains("//")
                 && named.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@~".contains(c));
             valid.then(|| Some(named.to_string()))
         }
@@ -664,16 +671,25 @@ mod tests {
         assert_eq!(save_model(&env, &dir, None), Ok(()));
         assert_eq!(model_choice("claude-opus-5-5-high"), Some(Some("claude-opus-5-5-high".to_string())));
         assert_eq!(model_choice("default"), Some(None));
-        assert_eq!(model_choice("local"), Some(None));
-        for refused in ["", "cloud", "/opus", "anthropic/", "--model", "a b", "a/-x; rm"] {
+        assert_eq!(model_choice("local"), Some(Some("local".to_string())));
+        assert_eq!(model_choice("local/spark/big"), Some(Some("local/spark/big".to_string())));
+        assert_eq!(model_choice("llama.cpp/qwen3-8b"), Some(Some("llama.cpp/qwen3-8b".to_string())));
+        assert_eq!(model_choice("agy"), Some(Some("agy".to_string())));
+        for refused in ["", "cloud", "/opus", "anthropic/", "local/", "local//a", "--model", "a b", "a/-x; rm"] {
             assert_eq!(model_choice(refused), None, "{refused:?}");
         }
         assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "port": 7000 }));
         std::fs::write(&path, json!({ "model": "default" }).to_string()).unwrap();
         assert_eq!(chosen(&dir), Ok(None));
+        std::fs::write(&path, json!({ "model": "local" }).to_string()).unwrap();
+        assert_eq!(chosen(&dir), Ok(Some("local".to_string())));
         for refused in [json!("cloud"), json!(true), json!(null)] {
             std::fs::write(&path, json!({ "model": refused }).to_string()).unwrap();
-            assert_eq!(chosen(&dir), Err(format!("{}: \"model\" must be \"default\" or a valid model id.", path.display())), "{refused}");
+            assert_eq!(
+                chosen(&dir),
+                Err(format!("{}: \"model\" must be \"default\", \"local\", \"agy\", or a valid model id.", path.display())),
+                "{refused}"
+            );
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

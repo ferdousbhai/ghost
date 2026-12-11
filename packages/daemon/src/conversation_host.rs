@@ -766,6 +766,21 @@ impl ConversationHost {
         parts.join("\n\n")
     }
 
+    /// Collect prior conversation history (excluding any pending `!command` outputs already packed into the
+    /// current pass's prompt) so local-model passes replay full history cleanly without duplication.
+    fn prior_history(&self) -> Vec<Value> {
+        let Ok((entries, _)) = self.cached_log() else { return Vec::new() };
+        let last_assistant_end = entries.iter().rposition(|e| matches!(e, LogEntry::Assistant { .. })).map_or(0, |at| at + 1);
+        let mut prior = Vec::with_capacity(entries.len());
+        prior.extend_from_slice(&entries[..last_assistant_end]);
+        for entry in &entries[last_assistant_end..] {
+            if !matches!(entry, LogEntry::Command { excluded: false, .. }) {
+                prior.push(entry.clone());
+            }
+        }
+        crate::turn::conversation_messages(&prior, &self.dir())
+    }
+
     /// The passes of one turn: the prompt, then each queued follow-up.
     fn run_passes(&self, prompt: &str, emit: &Emit, abort: &Abort) -> Result<Value> {
         let mut blocks = 0usize;
@@ -775,6 +790,7 @@ impl ConversationHost {
             if abort.is_aborted() {
                 break;
             }
+            let history = self.prior_history();
             let commands_prefix = self.pending_owner_commands();
             // With the owner's own message the ghost is handed curated For you context when a decision model is
             // active (filtering inbox arrivals, polled sources, Reminders, recent Notes snippets, and posted items),
@@ -816,7 +832,7 @@ impl ConversationHost {
             pass_parts.push(text.clone());
             let pass_prompt = pass_parts.join("\n\n");
 
-            let failure = self.run_turn_on_model(&pass_prompt, emit, &mut blocks, abort)?;
+            let failure = self.run_turn_on_model(&pass_prompt, history, emit, &mut blocks, abort)?;
             // A failed pass ends the turn only when nothing is queued behind it:
             // the owner's follow-ups were accepted and still run.
             let failed = failure.is_some();
@@ -944,9 +960,9 @@ impl ConversationHost {
         Ok(response)
     }
 
-    /// Run one prompt on the `agy` backend, streaming events to `emit` and logging the reply.
-    fn run_turn_on_model(&self, prompt: &str, emit: &Emit, blocks: &mut usize, abort: &Abort) -> Result<Option<Value>> {
-        if self.answering().is_none() {
+    /// Run one prompt on the resolved model (local or `agy`), streaming events to `emit` and logging the reply.
+    fn run_turn_on_model(&self, prompt: &str, history: Vec<Value>, emit: &Emit, blocks: &mut usize, abort: &Abort) -> Result<Option<Value>> {
+        if self.inner.answerer.is_none() {
             return Ok(Some(error_event("error", NO_MODEL)));
         }
         emit(json!({ "type": "pass" }));
@@ -954,14 +970,22 @@ impl ConversationHost {
         let elicit_emit = emit.clone();
         let elicit_abort = abort.clone();
         let elicit: crate::turn::Elicit = Arc::new(move |question| host.wait_for_answer(question, &elicit_emit, &elicit_abort));
-        let mut result = self.run_pass(prompt.to_string(), emit, blocks, abort, elicit)?;
+        let mut result = self.run_pass(prompt.to_string(), history, emit, blocks, abort, elicit)?;
         self.add_sources(&mut result.content, emit);
         self.append_entries(&[LogEntry::Assistant { at: clock::now_iso(), content: result.content, error: result.error.clone() }])?;
         Ok(result.error.map(|message| error_event(if result.aborted { "aborted" } else { "error" }, &message)))
     }
 
-    /// One pass on what answers turns, streamed to `emit`; `elicit` handles live ACP `ask_question` prompts.
-    fn run_pass(&self, prompt: String, emit: &Emit, blocks: &mut usize, abort: &Abort, elicit: crate::turn::Elicit) -> Result<PassResult> {
+    /// One pass on what answers turns, streamed to `emit`; `elicit` handles live `ask_question` prompts.
+    fn run_pass(
+        &self,
+        prompt: String,
+        history: Vec<Value>,
+        emit: &Emit,
+        blocks: &mut usize,
+        abort: &Abort,
+        elicit: crate::turn::Elicit,
+    ) -> Result<PassResult> {
         let Some(answerer) = self.inner.answerer.as_ref() else { return Err(GhostError::new("no_model", NO_MODEL, 409)) };
         let dir = self.dir();
         let persona = self.render_persona()?;
@@ -1121,7 +1145,7 @@ impl ConversationHost {
         // A turn's commands are told where to say what they showed (`sources.rs`).
         crate::sources::start(&dir);
         env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(&dir).to_string_lossy().into_owned());
-        let input = PassInput { prompt, persona, cwd: dir.clone(), env, abort: abort.clone(), elicit };
+        let input = PassInput { prompt, history, persona, cwd: dir.clone(), env, abort: abort.clone(), elicit };
         let outcome = answerer.turn(&input, &mut on_event);
         if let Err(failure) = outcome
             && !abort.is_aborted()

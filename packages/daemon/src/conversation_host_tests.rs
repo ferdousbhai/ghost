@@ -1420,3 +1420,126 @@ fn read_file_under_documents_produces_a_files_source_card() {
     assert_eq!(sources["cited"][0]["title"], "Ferry");
     assert_eq!(sources["cited"][0]["from"], "Notes");
 }
+
+#[test]
+fn local_agent_end_to_end_updates_notes_emits_diff_and_sources_and_answers_live_question_with_history_replay() {
+    use crate::http::Server;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let home = Scratch::new();
+    let notes_dir = home.owner_home().join("Documents/Notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    let note_path = notes_dir.join("Trip.md");
+    std::fs::write(&note_path, "# Trip\n\nPier: TBD\n").unwrap();
+
+    let seen_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let round = Arc::new(AtomicUsize::new(0));
+    let note_arg = note_path.display().to_string();
+    let seen_srv = seen_msgs.clone();
+    let round_srv = round.clone();
+
+    let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+        if req.path.ends_with("/models") {
+            responder.json(200, &json!({ "data": [{ "id": "qwen3-8b", "name": "Qwen3 8B", "meta": { "n_ctx_train": 65536 } }] }));
+            return;
+        }
+        if !req.path.ends_with("/chat/completions") {
+            responder.empty(404);
+            return;
+        }
+        let raw = req.read_body(1024 * 1024).unwrap();
+        let body: Value = serde_json::from_slice(&raw).unwrap();
+        seen_srv.lock().unwrap().push(body);
+        let n = round_srv.fetch_add(1, Ordering::SeqCst);
+        let mut stream = responder.event_stream().unwrap();
+        let chunks: Vec<Value> = match n {
+            0 => vec![json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [
+                            { "index": 0, "id": "r1", "function": { "name": "read_file", "arguments": json!({ "path": note_arg }).to_string() } },
+                            { "index": 1, "id": "q1", "function": { "name": "ask_question", "arguments": json!({ "questions": [{ "question": "Which pier?", "options": ["(Recommended) North pier", "South pier"] }] }).to_string() } }
+                        ]
+                    }
+                }]
+            })],
+            1 => vec![json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [
+                            { "index": 0, "id": "e1", "function": { "name": "edit_file", "arguments": json!({ "path": note_arg, "old_text": "Pier: TBD", "new_text": "Pier: South pier" }).to_string() } }
+                        ]
+                    }
+                }]
+            })],
+            2 => vec![json!({ "choices": [{ "delta": { "content": "Updated Trip.md for South pier." } }] })],
+            _ => vec![json!({ "choices": [{ "delta": { "content": "You picked South pier earlier." } }] })],
+        };
+        let mut payload = String::new();
+        for c in chunks {
+            payload.push_str("data: ");
+            payload.push_str(&c.to_string());
+            payload.push_str("\n\n");
+        }
+        payload.push_str("data: [DONE]\n\n");
+        stream.write(&payload).unwrap();
+    })
+    .unwrap();
+
+    let mut opts = home.options(None);
+    opts.env.insert("LLAMA_BASE_URL".into(), format!("http://{}", server.address));
+    opts.env.insert("GHOST_AGENT".into(), "/nonexistent".into());
+    opts.answerer = Some(Arc::new(crate::answerer::GhostAnswerer::new(opts.env.clone(), home.owner_home(), Some("local".into()), None)));
+    let host = ConversationHost::new(opts);
+
+    // Run turn 1 on a background thread and answer the live `ask_question` via `ConversationHost::answer_question`.
+    let turn_host = host.clone();
+    let admitted = host.admit_turn("Update my trip note").unwrap();
+    let handle = std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let s = sink.clone();
+        admitted.run(Arc::new(move |ev| s.lock().unwrap().push(ev)));
+        collected.extend(sink.lock().unwrap().clone());
+        collected
+    });
+
+    // Wait for live question, then answer "2" (South pier).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if let Ok(conv) = turn_host.conversation()
+            && let Some(q) = crate::turn::OwnerQuestion::from_json(&conv["question"])
+        {
+            assert_eq!(q.text, "Which pier?");
+            turn_host.answer_question(json!({ "text": "2" }).as_object().unwrap()).unwrap();
+            break;
+        }
+        if handle.is_finished() {
+            panic!("turn finished before opening ask_question: {:?}", handle.join().unwrap());
+        }
+        assert!(std::time::Instant::now() < deadline, "local ask_question never opened");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let events = handle.join().unwrap();
+
+    // Verify note edited, inline diff emitted, and final answer delivered.
+    assert_eq!(std::fs::read_to_string(&note_path).unwrap(), "# Trip\n\nPier: South pier\n");
+    assert!(events.iter().any(|e| e["type"] == "question"));
+    assert!(events.iter().any(|e| e["type"] == "question_answered" && e["summary"] == "South pier"));
+    assert!(events.iter().any(|e| e["type"] == "text_end" && e["content"].as_str().is_some_and(|s| s.contains("+Pier: South pier"))));
+    assert!(events.iter().any(|e| e["type"] == "text_end" && e["content"] == "Updated Trip.md for South pier."));
+    assert_eq!(events.last().unwrap()["type"], "done");
+
+    // Turn 2 replays turn 1's conversation history cleanly without duplicating the prompt.
+    let events2 = turn(&host, "Which pier did I pick?");
+    assert!(events2.iter().any(|e| e["type"] == "text_end" && e["content"] == "You picked South pier earlier."));
+    let bodies = seen_msgs.lock().unwrap();
+    let turn2_msgs = bodies.last().unwrap()["messages"].as_array().unwrap();
+    assert!(turn2_msgs.iter().any(|m| m["role"] == "user" && m["content"] == "Update my trip note"));
+    assert!(turn2_msgs.iter().any(|m| m["role"] == "assistant" && m["content"] == "Updated Trip.md for South pier."));
+    assert_eq!(turn2_msgs.last().unwrap()["content"], "Which pier did I pick?");
+    // Ensure "Which pier did I pick?" appears only once (no duplicate from log + prompt).
+    assert_eq!(turn2_msgs.iter().filter(|m| m["content"] == "Which pier did I pick?").count(), 1);
+
+    server.close();
+}

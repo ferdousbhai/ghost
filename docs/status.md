@@ -12,17 +12,21 @@ nor a standalone coding CLI covers. Current direction (pivoted 2026-12-11):
   `google/gemini-decision-1` (`v1beta/decisions`), powering `ghost decide`,
   `POST /api/decide`, and the **For you** bar badge + grouped card + 1-click
   reversible actions + Undo ledger (`for_you.rs`, `sources_poll.rs`).
-- **Thin `agy` ACP assistant overlay:** `ghost-bar`, `ghost say`, and
-  `summonghost.com` delegate conversational turns to Omarchy's installed `agy`
+- **Dual pure-Rust local agent + `agy` ACP overlay:** `ghost-bar`, `ghost say`,
+  and `summonghost.com` run conversational turns either on a pure-Rust local
+  five-tool agent (`local_turn.rs` + `omarchy_engine.rs` over `http::send`:
+  `bash`, `read_file`, `edit_file`, `write_file`, `ask_question`, supporting
+  both `omarchy-local-ai` local/paired models and standalone `llama.cpp` chat
+  servers with sliding-window history replay) or on Omarchy's installed `agy`
   binary over the official Agent Client Protocol (`agy acp` stdio JSON-RPC via
   `agy_turn.rs`, resuming through `conversation/.agy-session`, delivering
   persona via `_meta.antigravity.systemPrompt.append`, native ACP `image`
   blocks, live thoughts, native ACP `ask_question` elicitations, and UI support
-  for all 15 `agy` tools).
-  Ghost never bundles `agy`, and its parallel `@earendil-works/pi-ai` runtime,
-  Node.js provider bridge (`packages/provider`), OAuth/login UX, custom
-  handoffs, custom `session_stop` hooks, and custom `ghost-job-*` worker
-  orchestration have been removed.
+  for all 15 `agy` tools). Default prefers a configured local model and
+  automatically falls back to `agy`; `ghost model local|local/<recipe>|llama.cpp/<id>|agy|<agy-id>|default`
+  pins or resets the choice. Ghost never bundles `agy`, and its Node.js
+  provider bridge (`packages/provider`), OAuth/login UX, custom handoffs,
+  `session_stop` hooks, and custom `ghost-job-*` worker orchestration stay removed.
 - **Remote & phone reach kept:** `packages/web` (`summonghost.com`), Web Push
   alerts (`push.rs`), and Tailscale multi-machine support (`ghost use`,
   `remote.rs`, `ghosts.rs`) remain first-class.
