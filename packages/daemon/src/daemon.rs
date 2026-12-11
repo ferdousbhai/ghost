@@ -245,7 +245,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         }),
         logger: logger.child(json!({ "part": "inbox" })),
     };
-    crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
+    let inbox_watcher = crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
     let reminders_host = host.clone();
     crate::sources_poll::watch_reminders_dir(
         crate::xdg::documents_dir(&env, home),
@@ -278,6 +278,8 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         Err(error) => {
             logger.error("could not bind", json!({ "port": config.port, "error": error }));
             watching.abort();
+            poll_control.join();
+            let _ = inbox_watcher.join();
             host.shut_down();
             return 1;
         }
@@ -291,6 +293,8 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let signal = shutdown.wait();
     logger.info("shutting down", json!({ "signal": signal }));
     watching.abort();
+    poll_control.join();
+    let _ = inbox_watcher.join();
     host.shut_down();
     listening.close();
     logger.info("stopped", serde_json::Value::Null);

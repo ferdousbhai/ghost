@@ -47,6 +47,12 @@ Git history.
 
 ## Proven on real data
 
+- **Live `agy` ACP + `google/gemini-decision-1` scratch canary (2026-12-11):**
+  verified release `ghostd` + `ghost` end-to-end against real `/usr/bin/agy`
+  (`agy models`, `agy acp` session create/resume, `read_file` over `Documents/Notes`
+  + source cards, `session/set_model` to `gemini-4-hydrogen-low` reporting
+  `Google AI Ultra, 1M context`, and token/cache usage accounting) and real
+  `google/gemini-decision-1` (`ghost decide` single/batch + `ghost for-you --refresh`).
 - **For you + `google/gemini-decision-1` calibration & actions (2026-12-11):**
   live scratch-daemon canary on `alarm` against real owner Reminders, Notes,
   Gmail (`openUrl`), GitHub notifications, and WhatsApp/mail items ($0.0025 for
@@ -94,6 +100,15 @@ installs from the repo or builds `ghost-recipe.tar.gz`. The page is published
 separately by `packages/web/publish.sh` on the owner's go. `products.json`
 matches ferdousbhai.com's `content/products.json` (checked 2026-12-09).
 
+- **0.20.0 (2026-12-11):** pure-Rust decision engine (`google/gemini-decision-1`
+  over HTTP/1.1 keep-alive with 12x batch concurrency, plus native local
+  `llama.cpp` `/v1/systemone` on `LLAMA_DECISION_BASE_URL`/port `9932` with
+  multimodal `images` and no chat-model fallback), **For you** bar badge +
+  grouped triage card + 1-click reversible actions + Undo ledger, official
+  `agy acp` persistent overlay (with full 15-tool UI and native ACP
+  `ask_question`), token-efficient pure-Rust local five-tool agent
+  (`omarchy-local-ai` / `llama.cpp`), zero Node.js/`npm`/`pi-coding-agent`
+  runtime dependency, and deterministic watcher shutdown. Page not published.
 - **0.19.1 (2026-12-10):** `omui` 0.7.1 (QA runner prints crash backtraces and
   uses omui's own `dev/qa.sh`), updated RustCrypto crates for push alerts,
   signed Arch roots in native package CI, empty owner-only `GHOST_SOURCES` per

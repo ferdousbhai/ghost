@@ -790,7 +790,7 @@ impl ConversationHost {
             if abort.is_aborted() {
                 break;
             }
-            let history = self.prior_history();
+            let history = if self.inner.answerer.as_ref().is_some_and(|a| a.needs_history()) { self.prior_history() } else { Vec::new() };
             let commands_prefix = self.pending_owner_commands();
             // With the owner's own message the ghost is handed curated For you context when a decision model is
             // active (filtering inbox arrivals, polled sources, Reminders, recent Notes snippets, and posted items),
@@ -1089,8 +1089,21 @@ impl ConversationHost {
                 }
                 emit(event);
                 // What the command did to the owner's documents and the ghost's own is shown where it happened: the
-                // lines added and removed, under the document's name, which opens it.
-                let changes = if matches!(name.as_str(), "question" | "ask_question" | "update_steps") {
+                // lines added and removed, under the document's name, which opens it. Skip walking `Documents/`
+                // after strictly read-only tools.
+                let changes = if matches!(
+                    name.as_str(),
+                    "question"
+                        | "ask_question"
+                        | "update_steps"
+                        | "read_file"
+                        | "search_web"
+                        | "manage_task"
+                        | "manage_subagents"
+                        | "send_message"
+                        | "define_subagent"
+                        | "schedule"
+                ) {
                     Vec::new()
                 } else {
                     self.inner.watch.lock().unwrap().as_mut().map(crate::changes::Watch::changed).unwrap_or_default()

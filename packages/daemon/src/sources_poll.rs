@@ -422,11 +422,19 @@ impl PollerHandle {
 #[derive(Clone, Default)]
 pub struct PollControl {
     handles: Arc<Mutex<BTreeMap<String, Arc<PollerHandle>>>>,
+    supervisor: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl PollControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Wait for the supervisor thread to exit after its `Abort` has fired.
+    pub fn join(&self) {
+        if let Some(handle) = self.supervisor.lock().unwrap().take() {
+            let _ = handle.join();
+        }
     }
 
     fn register(&self, name: &str, handle: Arc<PollerHandle>) {
@@ -502,7 +510,7 @@ impl PollControl {
 pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) -> PollControl {
     let control = PollControl::new();
     let thread_control = control.clone();
-    std::thread::spawn(move || {
+    let handle = std::thread::spawn(move || {
         let mut running: BTreeMap<String, (SourceConfig, Abort, crate::abort::AbortGuard)> = BTreeMap::new();
         let mut seen = None;
         while !stop.is_aborted() {
@@ -539,9 +547,15 @@ pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) -> PollControl {
                                 free.insert((spec, one, guard));
                             }
                         }
-                        pollers.logger.info("polling sources", json!({ "sources": running.keys().collect::<Vec<_>>() }));
+                        if !stop.is_aborted() {
+                            pollers.logger.info("polling sources", json!({ "sources": running.keys().collect::<Vec<_>>() }));
+                        }
                     }
-                    Err(error) => pollers.logger.error("sources are invalid; the pollers run as they were", json!({ "error": error })),
+                    Err(error) => {
+                        if !stop.is_aborted() {
+                            pollers.logger.error("sources are invalid; the pollers run as they were", json!({ "error": error }));
+                        }
+                    }
                 }
             }
             stop.wait(RELOAD);
@@ -550,6 +564,7 @@ pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) -> PollControl {
             thread_control.unregister(name);
         }
     });
+    *control.supervisor.lock().unwrap() = Some(handle);
     control
 }
 

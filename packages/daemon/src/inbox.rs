@@ -523,7 +523,7 @@ pub struct Watchers {
 /// it changes, the watchers of the sources it no longer names, or names with another command, are stopped, and
 /// those of the sources it newly names are started; the others run on. A file that does not read leaves them as
 /// they were. The file is looked at every `RELOAD`, and read only when its time or length changed.
-pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) {
+pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut running: BTreeMap<String, (Vec<String>, Abort, crate::abort::AbortGuard)> = BTreeMap::new();
         let mut seen = None;
@@ -548,14 +548,20 @@ pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) {
                             }
                         }
                         watchers.inbox.set_watching(!running.is_empty());
-                        watchers.logger.info("watching", json!({ "sources": running.keys().collect::<Vec<_>>() }));
+                        if !stop.is_aborted() {
+                            watchers.logger.info("watching", json!({ "sources": running.keys().collect::<Vec<_>>() }));
+                        }
                     }
-                    Err(error) => watchers.logger.error("events are invalid; the watchers run as they were", json!({ "error": error })),
+                    Err(error) => {
+                        if !stop.is_aborted() {
+                            watchers.logger.error("events are invalid; the watchers run as they were", json!({ "error": error }));
+                        }
+                    }
                 }
             }
             stop.wait(RELOAD);
         }
-    });
+    })
 }
 
 /// Run one source's watcher until `stop`: its command, with `--since` the newest time it has printed once there

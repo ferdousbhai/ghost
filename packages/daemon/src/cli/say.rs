@@ -201,7 +201,6 @@ impl Turn {
                     self.final_text.push_str(&human);
                 }
                 "owner_message" => human = text("text").map_or_else(String::new, |text| format!("{text}\n")),
-                "session_stop_continued" => human = text("reason").map_or_else(String::new, |reason| format!("Stop hook · {reason}\n")),
                 "tool_execution_end" if self.owner_command => {
                     human = text("summary").map_or_else(String::new, |summary| format!("{summary}\n"));
                     quiet = human.clone();

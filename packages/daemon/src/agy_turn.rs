@@ -51,7 +51,7 @@ pub struct ListedAgentModel {
     pub name: String,
 }
 
-/// Parse `agy models` stdout (`<id>\t<Display Name>` per line, skipping status lines).
+/// Parse `agy models` stdout (`<id>\t<Display Name>` when piped, or `<id>  <Display Name>` on a TTY, skipping status lines).
 pub fn parse_agy_models(stdout: &str) -> Vec<ListedAgentModel> {
     let mut out = Vec::new();
     for line in stdout.lines() {
@@ -59,7 +59,7 @@ pub fn parse_agy_models(stdout: &str) -> Vec<ListedAgentModel> {
         if trimmed.is_empty() {
             continue;
         }
-        let Some((id, name)) = trimmed.split_once('\t') else { continue };
+        let Some((id, name)) = trimmed.split_once('\t').or_else(|| trimmed.split_once("  ")) else { continue };
         let id = id.trim();
         let name = name.trim();
         if id.is_empty()
@@ -1305,7 +1305,8 @@ for raw in sys.stdin:
 
     #[test]
     fn parses_agy_models_output_and_encodes_base64() {
-        let sample = "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5 (High)\n";
+        let sample =
+            "Fetching available models...\ngemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high           Claude Opus 5.5 (High)\n";
         let listed = parse_agy_models(sample);
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0], ListedAgentModel { id: "gemini-4-neon-high".into(), name: "Gemini 4 Neon (High)".into() });

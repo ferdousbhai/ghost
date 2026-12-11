@@ -168,6 +168,15 @@ impl Answerer for GhostAnswerer {
         }
     }
 
+    fn needs_history(&self) -> bool {
+        let chosen = self.named.lock().unwrap().clone();
+        match classify(chosen.as_deref()) {
+            ModelTarget::Default => self.local.answering(LocalChoice::Auto, None).is_some(),
+            ModelTarget::LocalAuto | ModelTarget::LocalOmarchy(_) | ModelTarget::LocalLlama(_) => true,
+            ModelTarget::AgyDefault | ModelTarget::AgyModel(_) => false,
+        }
+    }
+
     fn choose_model(&self, named: Option<String>) {
         *self.named.lock().unwrap() = named;
     }
@@ -246,6 +255,7 @@ mod tests {
         assert!(!ans.cloud);
         assert_eq!(ans.name.as_deref(), Some("QWEN"));
         assert_eq!(ans.chosen, None);
+        assert!(answerer.needs_history());
 
         let conv = scratch.0.join("conversation");
         std::fs::create_dir_all(&conv).unwrap();
@@ -273,6 +283,7 @@ mod tests {
         let agy_ans = answerer.answering().unwrap();
         assert!(agy_ans.cloud);
         assert_eq!(agy_ans.chosen.as_deref(), Some("agy"));
+        assert!(!answerer.needs_history());
 
         // Pinning `local` stays strictly local and never falls back to agy when local disappears.
         std::fs::remove_file(scratch.0.join(".local/state/omarchy/agent-local/status.json")).unwrap();
@@ -286,6 +297,7 @@ mod tests {
         let fallback = answerer.answering().unwrap();
         assert!(fallback.cloud);
         assert_eq!(fallback.chosen, None);
+        assert!(!answerer.needs_history());
 
         local_server.close();
     }

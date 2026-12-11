@@ -813,6 +813,10 @@ pub trait Answerer: Send + Sync {
     fn answering(&self) -> Option<Answering> {
         Some(Answering::default())
     }
+    /// Whether `turn` consumes `PassInput::history` (local stateless backends do; persistent ACP `agy` does not).
+    fn needs_history(&self) -> bool {
+        false
+    }
     /// The owner's model choice for `agy`: `None` for `agy`'s default, or `Some("<model>")`.
     fn choose_model(&self, _named: Option<String>) {}
     /// Warm up an existing ACP session on disk so subscription tier/context and prompt cache are ready.

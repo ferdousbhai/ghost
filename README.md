@@ -7,11 +7,12 @@
 **Your always-on local ghost over your own data: mail, chats, calendar,
 reminders, notes, and GitHub.** Ghost runs on [Omarchy](https://omarchy.org)
 as a lightweight native Rust daemon (`ghostd`, zero Node.js dependency) paired
-with a fast local or cloud decision model (`llama.cpp` or
-`google/gemini-decision-1`) that curates a live **For you** badge, grouped
-triage card, 1-click reversible actions, and Undo ledger right in the Omarchy
-bar. Conversational turns delegate directly to `agy` through the bottom-of-screen
-bar (`ghost-bar`), the terminal (`ghost`), or your phone
+with a fast cloud or local decision model (`google/gemini-decision-1` or a
+native `llama.cpp` `/v1/systemone` model) that curates a live **For you** badge,
+grouped triage card, 1-click reversible actions, and Undo ledger right in the
+Omarchy bar. Conversational turns run on either Omarchy's installed `agy` over
+ACP or a pure-Rust local five-tool agent through the bottom-of-screen bar
+(`ghost-bar`), the terminal (`ghost`), or your phone
 ([summonghost.com](https://summonghost.com) over Tailscale).
 
 Talk to it from its bar at the bottom of the screen or the terminal; a ghost

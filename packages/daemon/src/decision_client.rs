@@ -8,7 +8,7 @@
 use crate::abort::Abort;
 use crate::decision::{DecisionItem, DecisionRequest, DecisionResponse, NO_DECISION_MODEL};
 use crate::env::{Env, var};
-use crate::http::{Address, ClientRequest, send};
+use crate::http::{Address, ClientRequest, KeepAlive, send};
 use crate::turn::{Answering, Usage};
 use crate::xdg::{Base, base_dir, expand_home};
 use serde_json::{Map, Value, json};
@@ -30,7 +30,8 @@ const LLAMA_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 const LOCAL_PROBE_TTL: Duration = Duration::from_secs(5);
 const LOCAL_DECISION_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(60);
-const CLOUD_CONCURRENCY: usize = 4;
+const CLOUD_CONCURRENCY: usize = 12;
+const CLOUD_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
 const CLOUD_MAX_RETRIES: usize = 2;
 const MAX_RESPONSE_BYTES: u64 = 4 * 1_048_576;
 
@@ -175,6 +176,20 @@ fn port_reachable(parsed: &ParsedUrl) -> bool {
     let Ok(addrs) = (parsed.host.as_str(), parsed.port).to_socket_addrs() else { return false };
     let addrs: Vec<SocketAddr> = addrs.collect();
     addrs.iter().any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(120)).is_ok())
+}
+
+fn post_json_keep_alive(
+    conn: &mut KeepAlive,
+    parsed: &ParsedUrl,
+    suffix: &str,
+    headers: &[(&str, &str)],
+    body: &Value,
+    timeout: Duration,
+    abort: &Abort,
+) -> Result<(u16, String), String> {
+    let encoded = serde_json::to_vec(body).map_err(|e| format!("Failed to encode JSON request: {e}"))?;
+    let target = parsed.target(suffix);
+    conn.send_text("POST", &target, headers, Some(&encoded), Some(timeout), Some(abort), MAX_RESPONSE_BYTES).map_err(|e| e.to_string())
 }
 
 fn http_json(
@@ -447,7 +462,14 @@ fn parse_google_usage(raw: Option<&Value>) -> Usage {
     Usage { input, cache_read, cache_write: 0, output, cost }
 }
 
-fn classify_google_item(parsed_url: &ParsedUrl, api_key: &str, item: &DecisionItem, questions: &Map<String, Value>, abort: &Abort) -> (Value, Usage) {
+fn classify_google_item(
+    conn: &mut KeepAlive,
+    parsed_url: &ParsedUrl,
+    api_key: &str,
+    item: &DecisionItem,
+    questions: &Map<String, Value>,
+    abort: &Abort,
+) -> (Value, Usage) {
     let payload = json!({
         "model": GOOGLE_MODEL_ID,
         "input": google_wire_input(item),
@@ -459,7 +481,7 @@ fn classify_google_item(parsed_url: &ParsedUrl, api_key: &str, item: &DecisionIt
         if abort.is_aborted() {
             return (json!({ "ok": false, "error": "Aborted." }), Usage::default());
         }
-        match http_json(parsed_url, "POST", "/decisions", &headers, Some(&payload), Some(CLOUD_TIMEOUT), Some(abort)) {
+        match post_json_keep_alive(conn, parsed_url, "/decisions", &headers, &payload, CLOUD_TIMEOUT, abort) {
             Ok((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
                 Ok(body) => {
                     let usage = parse_google_usage(body.get("usage"));
@@ -517,6 +539,7 @@ fn system_one_wire_questions(questions: &Map<String, Value>) -> Map<String, Valu
 }
 
 fn classify_system_one_item(
+    conn: &mut KeepAlive,
     parsed_url: &ParsedUrl,
     model_id: &str,
     api_key: Option<&str>,
@@ -548,7 +571,7 @@ fn classify_system_one_item(
     if let Some(auth) = auth_header.as_deref() {
         headers.push(("authorization", auth));
     }
-    match http_json(parsed_url, "POST", "/v1/systemone", &headers, Some(&payload), Some(LOCAL_DECISION_TIMEOUT), Some(abort)) {
+    match post_json_keep_alive(conn, parsed_url, "/v1/systemone", &headers, &payload, LOCAL_DECISION_TIMEOUT, abort) {
         Ok((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
             Ok(body) => {
                 let usage = parse_google_usage(body.get("usage"));
@@ -576,11 +599,32 @@ pub struct DecisionClient {
     home: PathBuf,
     named: Mutex<Option<String>>,
     local_probe: Mutex<Option<(Instant, Vec<LlamaModel>)>>,
+    cloud_pool: Mutex<Vec<(String, Instant, KeepAlive)>>,
 }
 
 impl DecisionClient {
     pub fn new(env: Env, home: PathBuf, named: Option<String>) -> Self {
-        Self { env, home, named: Mutex::new(named), local_probe: Mutex::new(None) }
+        Self { env, home, named: Mutex::new(named), local_probe: Mutex::new(None), cloud_pool: Mutex::new(Vec::new()) }
+    }
+
+    fn take_cloud_conn(&self, base: &str, parsed: &ParsedUrl) -> KeepAlive {
+        let mut pool = self.cloud_pool.lock().unwrap();
+        pool.retain(|(_, at, _)| at.elapsed() < CLOUD_POOL_IDLE_TTL);
+        if let Some(pos) = pool.iter().position(|(key, _, _)| key == base) {
+            return pool.swap_remove(pos).2;
+        }
+        KeepAlive::new(&parsed.host, parsed.port, parsed.tls)
+    }
+
+    fn return_cloud_conn(&self, base: String, conn: KeepAlive) {
+        if !conn.is_open() {
+            return;
+        }
+        let mut pool = self.cloud_pool.lock().unwrap();
+        pool.retain(|(_, at, _)| at.elapsed() < CLOUD_POOL_IDLE_TTL);
+        if pool.len() < CLOUD_CONCURRENCY {
+            pool.push((base, Instant::now(), conn));
+        }
     }
 
     pub fn choose(&self, named: Option<String>) {
@@ -676,15 +720,20 @@ impl DecisionClient {
                 let next_ref = &next;
                 let slots_ref = &slots;
                 let parsed_ref = &parsed;
+                let base_ref = base.as_str();
                 let api_key_ref = api_key.as_str();
                 scope.spawn(move || {
+                    let mut conn = self.take_cloud_conn(base_ref, parsed_ref);
                     loop {
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
                         if idx >= n {
                             break;
                         }
-                        let res = classify_google_item(parsed_ref, api_key_ref, &request.items[idx], &request.questions, abort);
+                        let res = classify_google_item(&mut conn, parsed_ref, api_key_ref, &request.items[idx], &request.questions, abort);
                         slots_ref.lock().unwrap()[idx] = Some(res);
+                    }
+                    if !abort.is_aborted() {
+                        self.return_cloud_conn(base_ref.to_string(), conn);
                     }
                 });
             }
@@ -708,13 +757,14 @@ impl DecisionClient {
 
     fn run_llama(&self, model: &LlamaModel, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         let parsed = ParsedUrl::parse(&model.root)?;
+        let mut conn = KeepAlive::new(&parsed.host, parsed.port, parsed.tls);
         let mut results = Vec::with_capacity(request.items.len());
         let mut total = Usage::default();
         for item in &request.items {
             if abort.is_aborted() {
                 return Err("Decision request aborted.".to_string());
             }
-            let (val, u) = classify_system_one_item(&parsed, &model.id, model.api_key.as_deref(), item, &request.questions, abort);
+            let (val, u) = classify_system_one_item(&mut conn, &parsed, &model.id, model.api_key.as_deref(), item, &request.questions, abort);
             total.input += u.input;
             total.cache_read += u.cache_read;
             total.output += u.output;

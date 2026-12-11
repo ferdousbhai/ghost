@@ -2314,31 +2314,22 @@ impl ForYou {
         }
 
         // Bound the entire turn-start pass so a slow decision endpoint never stalls the owner's turn.
-        let bounded = Abort::new();
-        let inner = bounded.clone();
-        let _link = turn_abort.on_abort(move || inner.abort());
+        let (bounded, _link) = turn_abort.child();
+        let finished = Abort::new();
         let timer_abort = bounded.clone();
-        let timer_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let done_flag = timer_done.clone();
+        let timer_done = finished.clone();
         std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            while start.elapsed() < TURN_RELEVANCE_TIMEOUT {
-                if done_flag.load(std::sync::atomic::Ordering::Relaxed) || timer_abort.is_aborted() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if !done_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            if !timer_done.wait(TURN_RELEVANCE_TIMEOUT) {
                 timer_abort.abort();
             }
         });
-        struct FinishTimer(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        struct FinishTimer(Abort);
         impl Drop for FinishTimer {
             fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.0.abort();
             }
         }
-        let _finish = FinishTimer(timer_done);
+        let _finish = FinishTimer(finished);
 
         let (scores, _model, ok, _err) = self.ensure_ambient_scores(&active, true, decide, &bounded);
         if !ok || bounded.is_aborted() {

@@ -31,8 +31,8 @@ Omarchy's repository takes a few hours or more to carry a new release. To
 install the latest release now, run this as yourself:
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.14.4/install.sh
-echo "056d4f02ab759a6b1e7b860a261b8ed1184bde8d6e7b03ee95608659dfcc468b  install.sh" | sha256sum -c && bash install.sh
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.20.0/install.sh
+echo "430cfaf8c4b6568554c0d7af8336877e6ce923ef50369e30dff4aa052cba8fdd  install.sh" | sha256sum -c && bash install.sh
 ```
 
 The second line runs the installer only if it is the file this page was
@@ -175,11 +175,12 @@ the ghost icon in Omarchy's bar offers the same model picker.
 
 Ambient **For you** triage and `ghost decide` use a separate, fast pure-Rust
 decision-model engine:
-- **Local:** start a `llama.cpp` server (`llama serve` on `127.0.0.1:9931`) and
-  run `ghost decide model local` (or `ghost decide model llama.cpp/<model>`).
 - **Cloud (`google/gemini-decision-1`):** set `GEMINI_API_KEY` (or write the
   key to `~/.config/ghost/gemini-api-key`, mode `0600`) and run
   `ghost decide model google/gemini-decision-1`.
+- **Local (native `/v1/systemone`):** start a local `llama.cpp` native decision
+  server (port `9932` or `9931`, or `LLAMA_DECISION_BASE_URL`) and run
+  `ghost decide model local` (or `ghost decide model llama.cpp/<model>`).
 
 `ghost decide model list` shows reachable local and cloud decision models.
 Ghost never falls back to a cloud decision model silently.

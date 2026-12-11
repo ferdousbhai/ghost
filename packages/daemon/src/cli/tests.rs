@@ -846,11 +846,10 @@ fn say_reports_a_failed_tool_and_the_other_secondary_lines() {
         json!({ "type": "thinking", "delta": "be there." }),
         json!({ "type": "tool_execution_start", "id": "1", "toolName": "bash", "arguments": { "command": "cat /x\nls /" } }),
         json!({ "type": "tool_execution_end", "id": "1", "toolName": "bash", "isError": true, "summary": "no such file", "output": "cat: /x: no such file\n(exit 1)\n" }),
-        json!({ "type": "session_stop_continued", "reason": "tests are red" }),
         json!({ "type": "done" }),
     ]);
     let result = daemon.run(&["say", "go"]);
-    assert_eq!(result.stdout, "and another thing\nStop hook · tests are red\n");
+    assert_eq!(result.stdout, "and another thing\n");
     // Nothing is held back: the reasoning, the whole command, and all it printed.
     assert_eq!(result.stderr, "It should be there.\n$ cat /x\nls /\ncat: /x: no such file\n(exit 1)\n✗ bash\n");
     let quiet = daemon.run(&["say", "go", "-q"]);
