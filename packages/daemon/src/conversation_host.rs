@@ -454,7 +454,10 @@ impl ConversationHost {
             owner_home: &self.inner.owner_home,
             has_decision_model: has_decision,
         };
-        let snapshot = self.inner.for_you.refresh(&ctx, &|req, a| self.decide_internal(req, a), abort);
+        let (snapshot, err) = self.inner.for_you.refresh(&ctx, &|req, a| self.decide_internal(req, a), abort);
+        if let Some(error) = err {
+            self.inner.logger.warn("for-you decision pass failed", json!({ "error": error }));
+        }
         self.publish();
         snapshot
     }

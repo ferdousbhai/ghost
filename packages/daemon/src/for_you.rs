@@ -859,8 +859,19 @@ pub fn collect_candidates(
     all
 }
 
-fn candidate_state(candidate: &Candidate) -> Value {
+fn today_ymd() -> String {
+    clock::iso(clock::now_ms())[..10].to_string()
+}
+
+fn is_due_soon(due: Option<&str>) -> bool {
+    let Some(date) = due.and_then(|d| d.get(..10)) else { return false };
+    let horizon = clock::iso(clock::now_ms() + 2 * 86_400_000);
+    date <= &horizon[..10]
+}
+
+fn candidate_state(candidate: &Candidate, today: &str) -> Value {
     json!({
+        "today": today,
         "kind": candidate.kind,
         "source": candidate.source,
         "from": candidate.from,
@@ -1029,7 +1040,15 @@ fn item_from_score(candidate: &Candidate, score: Option<&CachedScore>, sources: 
             at: candidate.at,
             scored: false,
             action: "fyi".to_string(),
-            priority: if candidate.kind == "worker" || candidate.due.is_some() { 2.0 } else { 1.0 },
+            priority: if candidate.kind == "worker" {
+                2.5
+            } else if is_due_soon(candidate.due.as_deref()) {
+                2.2
+            } else if candidate.kind == "inbox" || candidate.kind == "source" {
+                1.5
+            } else {
+                1.0
+            },
             keep: 0.5,
             confidence: 0.0,
             safety_risk: 0.0,
@@ -1343,14 +1362,14 @@ impl ForYou {
     }
 
     /// Score any unscored candidates in `candidates` via `decide` (when a decision model is available),
-    /// caching results by fingerprint, and return `(scores_map, model_used)`.
+    /// caching results by fingerprint, and return `(scores_map, model_used, filtered, error)`.
     fn ensure_ambient_scores(
         &self,
         candidates: &[Candidate],
         has_decision_model: bool,
         decide: &impl Fn(&DecisionRequest, &Abort) -> Result<DecisionResponse, String>,
         abort: &Abort,
-    ) -> (HashMap<String, CachedScore>, Option<String>, bool) {
+    ) -> (HashMap<String, CachedScore>, Option<String>, bool, Option<String>) {
         let mut known = {
             let state = self.state.lock().unwrap();
             let mut map = HashMap::new();
@@ -1362,33 +1381,44 @@ impl ForYou {
             map
         };
         if !has_decision_model {
-            return (known, None, false);
+            return (known, None, false, None);
         }
         let missing: Vec<&Candidate> = candidates.iter().filter(|c| !known.contains_key(&c.fingerprint)).take(MAX_UNSCORED_BATCH).collect();
         if missing.is_empty() {
             let model = self.state.lock().unwrap().snapshot.model.clone();
-            return (known, model, true);
+            return (known, model, true, None);
         }
+        let today = today_ymd();
         let req = DecisionRequest {
-            items: missing.iter().map(|c| DecisionItem { state: candidate_state(c), images: Vec::new() }).collect(),
+            items: missing.iter().map(|c| DecisionItem { state: candidate_state(c, &today), images: Vec::new() }).collect(),
             questions: ambient_questions(),
             temperature: None,
             batch: true,
         };
-        let Ok(resp) = decide(&req, abort) else {
-            return (known, None, false);
+        let resp = match decide(&req, abort) {
+            Ok(resp) => resp,
+            Err(err) => return (known, None, false, Some(err)),
         };
         let now = clock::now_ms();
+        let mut succeeded = 0usize;
+        let mut first_error: Option<String> = None;
         let mut state = self.state.lock().unwrap();
         for (candidate, result) in missing.iter().zip(resp.results.iter()) {
             if let Some(score) = parse_ambient_score(result, now) {
                 known.insert(candidate.fingerprint.clone(), score.clone());
                 state.scores.insert(candidate.fingerprint.clone(), score);
+                succeeded += 1;
+            } else if first_error.is_none() {
+                first_error = result["error"].as_str().map(str::to_string);
             }
+        }
+        if succeeded == 0 {
+            let err = first_error.unwrap_or_else(|| "decision model returned no valid scores".to_string());
+            return (known, None, false, Some(err));
         }
         Self::trim_caches(&mut state);
         self.save(&state);
-        (known, Some(resp.model), true)
+        (known, Some(resp.model), true, first_error)
     }
 
     /// Evaluate and execute (or record in `dryRun` shadow mode) eligible autonomous source actions.
@@ -1642,17 +1672,18 @@ impl ForYou {
     }
 
     /// Refresh the ambient For you feed from current sources using `decide` when a decision model is available.
+    /// Returns the new snapshot plus any error string if the decision pass failed (partially or completely).
     pub fn refresh(
         &self,
         ctx: &RefreshContext<'_>,
         decide: &impl Fn(&DecisionRequest, &Abort) -> Result<DecisionResponse, String>,
         abort: &Abort,
-    ) -> Snapshot {
+    ) -> (Snapshot, Option<String>) {
         let posted = self.posted();
         let polled = self.polled();
         let raw = collect_candidates(ctx.documents, ctx.inbox_items, &polled, ctx.workers, &posted);
         let active = self.filter_dismissed(raw);
-        let (scores, model, filtered) = self.ensure_ambient_scores(&active, ctx.has_decision_model, decide, abort);
+        let (scores, model, filtered, decision_err) = self.ensure_ambient_scores(&active, ctx.has_decision_model, decide, abort);
         let auto_executed =
             if filtered { self.evaluate_auto_actions(&active, &scores, ctx.sources, ctx.env, ctx.owner_home, abort) } else { HashSet::new() };
 
@@ -1671,9 +1702,9 @@ impl ForYou {
             }
             kept.sort_by(|a, b| b.priority.total_cmp(&a.priority).then_with(|| b.keep.total_cmp(&a.keep)).then_with(|| b.at.cmp(&a.at)));
         } else {
-            // Without a decision model: surface posted worker updates, running workers, due reminders, inbox, and polled sources.
+            // Without a decision model: surface posted worker updates, running workers, due-soon reminders, inbox, and polled sources.
             for candidate in &active {
-                if candidate.kind == "worker" || candidate.kind == "inbox" || candidate.kind == "source" || candidate.due.is_some() {
+                if candidate.kind == "worker" || candidate.kind == "inbox" || candidate.kind == "source" || is_due_soon(candidate.due.as_deref()) {
                     kept.push(item_from_score(candidate, scores.get(&candidate.fingerprint), ctx.sources));
                 }
             }
@@ -1692,7 +1723,7 @@ impl ForYou {
         }
         state.snapshot = snapshot.clone();
         self.save(&state);
-        snapshot
+        (snapshot, decision_err)
     }
 
     /// Hybrid turn-time selection: combines urgent/actionable ambient items with items relevant to `prompt`.
@@ -1751,18 +1782,22 @@ impl ForYou {
         }
         let _finish = FinishTimer(timer_done);
 
-        let (scores, _model, ok) = self.ensure_ambient_scores(&active, true, decide, &bounded);
+        let (scores, _model, ok, _err) = self.ensure_ambient_scores(&active, true, decide, &bounded);
         if !ok || bounded.is_aborted() {
             return None;
         }
 
         // Rank prompt relevance over the top candidates (at most MAX_TURN_CANDIDATES).
+        let today = today_ymd();
         let prompt_trimmed = clean_line(prompt, 400);
         let candidates_for_prompt: Vec<&Candidate> = active.iter().take(MAX_TURN_CANDIDATES).collect();
         let rel_req = DecisionRequest {
             items: candidates_for_prompt
                 .iter()
-                .map(|c| DecisionItem { state: json!({ "ownerMessage": prompt_trimmed, "item": candidate_state(c) }), images: Vec::new() })
+                .map(|c| DecisionItem {
+                    state: json!({ "today": today, "ownerMessage": prompt_trimmed, "item": candidate_state(c, &today) }),
+                    images: Vec::new(),
+                })
                 .collect(),
             questions: relevance_questions(),
             temperature: None,
@@ -1773,16 +1808,21 @@ impl ForYou {
             return None;
         }
 
+        let mut rel_ok = 0usize;
         let mut relevant: Vec<(f64, f64, &Candidate)> = Vec::new();
         for (candidate, result) in candidates_for_prompt.iter().zip(rel_resp.results.iter()) {
             if result["ok"] != Value::Bool(true) {
                 continue;
             }
+            rel_ok += 1;
             let prob = result["answers"]["relevant"]["probability"].as_f64().unwrap_or(0.0);
             let fit = result["answers"]["fit"]["score"].as_f64().unwrap_or(0.0);
             if prob >= 0.55 || fit >= 1.8 {
                 relevant.push((fit, prob, *candidate));
             }
+        }
+        if !candidates_for_prompt.is_empty() && rel_ok == 0 {
+            return None;
         }
         relevant.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
 
@@ -1919,7 +1959,8 @@ mod tests {
             owner_home: &scratch.0,
             has_decision_model: true,
         };
-        let snap = store.refresh(&refresh_ctx, &decider, &Abort::new());
+        let (snap, err) = store.refresh(&refresh_ctx, &decider, &Abort::new());
+        assert!(err.is_none());
         assert!(snap.filtered);
         assert_eq!(snap.filtered_count, 1); // Promo email filtered out
         assert!(!snap.items.iter().any(|i| i.title.contains("50% OFF")));
@@ -1930,15 +1971,16 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Second refresh with unchanged items hits the fingerprint cache: 0 decision calls!
-        let _snap2 = store.refresh(&refresh_ctx, &decider, &Abort::new());
+        let (_snap2, err2) = store.refresh(&refresh_ctx, &decider, &Abort::new());
+        assert!(err2.is_none());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Dismissing hides the item until restored with undo.
         store.dismiss("inbox:mail:2", false);
-        let after_dismiss = store.refresh(&refresh_ctx, &decider, &Abort::new());
+        let (after_dismiss, _) = store.refresh(&refresh_ctx, &decider, &Abort::new());
         assert!(!after_dismiss.items.iter().any(|i| i.id == "inbox:mail:2"));
         assert!(store.dismiss("inbox:mail:2", true));
-        let restored = store.refresh(&refresh_ctx, &decider, &Abort::new());
+        let (restored, _) = store.refresh(&refresh_ctx, &decider, &Abort::new());
         assert!(restored.items.iter().any(|i| i.id == "inbox:mail:2"));
     }
 
@@ -2168,7 +2210,8 @@ mod tests {
             owner_home: &scratch.0,
             has_decision_model: true,
         };
-        let snap_dry = store.refresh(&dry_ctx, &decider, &Abort::new());
+        let (snap_dry, err_dry) = store.refresh(&dry_ctx, &decider, &Abort::new());
+        assert!(err_dry.is_none());
         assert!(!act_log_file.exists(), "dryRun must execute nothing");
         assert!(snap_dry.items.iter().any(|i| i.id == "source:mail:s1"), "high safety_risk stays visible");
         assert_eq!(snap_dry.recent_actions.len(), 1);
@@ -2198,7 +2241,8 @@ mod tests {
         store.replace_source("mail", vec![uber2, lyft, scam]);
         let live_sources = make_sources(false);
         let live_ctx = RefreshContext { sources: &live_sources, ..dry_ctx };
-        let _snap_live = store.refresh(&live_ctx, &decider, &Abort::new());
+        let (_snap_live, err_live) = store.refresh(&live_ctx, &decider, &Abort::new());
+        assert!(err_live.is_none());
         let logged = std::fs::read_to_string(&act_log_file).unwrap();
         assert!(logged.contains("archive r3\n"), "unprotected sender auto-archived: {logged}");
         assert!(!logged.contains("archive r2\n"), "protected sender must never auto-archive: {logged}");
@@ -2207,5 +2251,66 @@ mod tests {
         let blocked = store.act("source:mail:j1", "block", &live_sources, &env, &scratch.0, &Abort::new()).unwrap();
         assert_eq!(blocked.action, "block");
         assert!(std::fs::read_to_string(&act_log_file).unwrap().contains("block scam@evil.biz\n"));
+    }
+
+    #[test]
+    fn all_failed_decision_results_report_unfiltered_error_and_skip_far_future_reminders() {
+        let scratch = Scratch::new();
+        let today = today_ymd();
+        let far_future = clock::iso(clock::now_ms() + 30 * 86_400_000)[..10].to_string();
+        std::fs::write(scratch.docs().join("Reminders/Personal.md"), format!("- [ ] Due today 📅 {today}\n- [ ] Far away 📅 {far_future}\n"))
+            .unwrap();
+
+        let store = ForYou::open(path(&scratch.0));
+        store.replace_source(
+            "gmail",
+            vec![Candidate {
+                id: "source:gmail:m1".into(),
+                kind: "source".into(),
+                source: "gmail".into(),
+                title: "Unread mail".into(),
+                from: "Alex <alex@example.com>".into(),
+                from_address: Some("alex@example.com".into()),
+                raw_id: Some("m1".into()),
+                snippet: "Quick question".into(),
+                due: None,
+                at: 2_000,
+                fingerprint: fnv1a_hex(&["m1"]),
+                open: None,
+            }],
+        );
+
+        let saw_today = std::sync::atomic::AtomicBool::new(false);
+        let failing_decider = |req: &DecisionRequest, _abort: &Abort| -> Result<DecisionResponse, String> {
+            if req.items.iter().all(|item| item.state["today"].as_str() == Some(today.as_str())) {
+                saw_today.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let results = req.items.iter().map(|_| json!({ "ok": false, "error": "401 UNAUTHENTICATED" })).collect();
+            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+        };
+
+        let empty_sources = BTreeMap::new();
+        let empty_env = Env::new();
+        let docs = scratch.docs();
+        let ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &[],
+            workers: &[],
+            sources: &empty_sources,
+            env: &empty_env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+        let (snap, err) = store.refresh(&ctx, &failing_decider, &Abort::new());
+        assert!(saw_today.load(std::sync::atomic::Ordering::SeqCst), "decision candidates must include today's date");
+        assert!(!snap.filtered, "0 valid scores must report filtered=false");
+        assert!(snap.model.is_none(), "failed pass must not stamp model");
+        assert_eq!(err.as_deref(), Some("401 UNAUTHENTICATED"));
+        assert!(snap.items.iter().any(|i| i.title == "Due today"), "due-soon reminder stays visible");
+        assert!(snap.items.iter().any(|i| i.id == "source:gmail:m1"), "polled mail stays visible");
+        assert!(!snap.items.iter().any(|i| i.title == "Far away"), "far-future reminder must not crowd unscored feed");
+
+        // Turn selection also falls back to None (raw inbox) when all decision results fail.
+        assert!(store.select_for_turn("anything", &docs, &[], &[], &[], true, &failing_decider, &Abort::new()).is_none());
     }
 }
