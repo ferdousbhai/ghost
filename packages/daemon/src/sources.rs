@@ -312,15 +312,15 @@ pub fn printed(command: &str, output: &str) -> Vec<Source> {
     found
 }
 
-/// The files of the owner's documents that the commands name, each read: the ghost named it itself. Not one it
-/// changed (`changed`), which the answer shows as a change already, and no hidden one.
-pub fn named(commands: &[&str], documents: &Path, home: &Path, changed: &[&str]) -> Vec<Source> {
+/// The files of the owner's documents named by explicit paths (e.g. `read_file`) or shell words, each read.
+/// Not one the pass changed (`changed`), which the answer shows as a change already, and no hidden one.
+pub fn files<'a>(paths: impl IntoIterator<Item = &'a str>, documents: &Path, home: &Path, changed: &[&str]) -> Vec<Source> {
     let mut found: Vec<Source> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for word in commands.iter().flat_map(|command| words(command)) {
+    for word in paths {
         let path = match word.strip_prefix("~/").or_else(|| word.strip_prefix("$HOME/")) {
             Some(under) => home.join(under),
-            None => PathBuf::from(&word),
+            None => PathBuf::from(word),
         };
         let Ok(under) = path.strip_prefix(documents) else { continue };
         let hidden = under.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
@@ -348,6 +348,13 @@ pub fn named(commands: &[&str], documents: &Path, home: &Path, changed: &[&str])
         });
     }
     found
+}
+
+/// The files of the owner's documents that the commands name, each read: the ghost named it itself. Not one it
+/// changed (`changed`), which the answer shows as a change already, and no hidden one.
+pub fn named(commands: &[&str], documents: &Path, home: &Path, changed: &[&str]) -> Vec<Source> {
+    let split: Vec<String> = commands.iter().flat_map(|command| words(command)).collect();
+    files(split.iter().map(String::as_str), documents, home, changed)
 }
 
 /// A note's first line of prose: not its front matter, a heading's marks, a blank, or its title over again.

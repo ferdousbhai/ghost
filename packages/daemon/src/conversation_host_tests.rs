@@ -1336,3 +1336,26 @@ fn a_dropped_admission_releases_the_conversation_and_log_cache_follows_external_
     assert_eq!(host.conversation().unwrap()["messageCount"], 3);
     assert_eq!(messages(&host).len(), 3);
 }
+
+#[test]
+fn read_file_under_documents_produces_a_files_source_card() {
+    let home = Scratch::new();
+    let note = home.owner_home().join("Documents/Notes/Ferry.md");
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    std::fs::write(&note, "# Ferry\n\nLeaves at nine.\n").unwrap();
+
+    let fake = Fake::new(vec![FakeTurn {
+        events: vec![
+            PassEvent::ToolStart { id: "r1".into(), name: "read_file".into(), args: json!({ "Path": note.display().to_string() }) },
+            PassEvent::ToolEnd { id: "r1".into(), is_error: false, output: "Leaves at nine.".into() },
+            said("a1", "The ferry leaves at nine."),
+        ],
+        ..FakeTurn::default()
+    }]);
+    let host = home.host(&fake);
+    let events = turn(&host, "When is the ferry?");
+    let sources = events.iter().find(|e| e["type"] == "sources").expect("sources event");
+    assert_eq!(sources["cited"][0]["app"], "files");
+    assert_eq!(sources["cited"][0]["title"], "Ferry");
+    assert_eq!(sources["cited"][0]["from"], "Notes");
+}

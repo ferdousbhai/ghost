@@ -78,20 +78,12 @@ enum Reply {
     Stream(Box<dyn FnOnce(Responder) + Send>),
 }
 
-/// What answers the ghost's turns, as `GET /api/ghost` says it: `false` with nothing to answer one.
-fn model_json(chosen: Option<crate::turn::Answering>) -> Value {
-    chosen.map_or(
-        json!(false),
-        |answering| json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name, "chosen": answering.chosen }),
-    )
-}
-
 fn answering(host: &ConversationHost) -> Value {
-    model_json(host.answering())
+    crate::turn::model_json(host.answering())
 }
 
 fn deciding(host: &ConversationHost) -> Value {
-    model_json(host.deciding())
+    crate::turn::model_json(host.deciding())
 }
 
 fn ok(body: Value) -> Result<Reply> {

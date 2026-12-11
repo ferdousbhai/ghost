@@ -21,7 +21,7 @@ makedepends=(
   'desktop-file-utils'
 )
 optdepends=(
-  'antigravity-cli: default agent backend for conversational turns (agy)'
+  'antigravity-cli: default agent backend over ACP (agy acp; preinstalled on Omarchy)'
   'chromium: optional signed-in browser automation with agent-browser'
   'tailscale: reaching the ghost from a phone or another computer, over Tailscale Serve'
 )

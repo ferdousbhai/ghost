@@ -1309,6 +1309,10 @@ fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
         answers(&json!({ "where": "cloud", "name": null, "chosen": "gemini-4-neon-high" }), Some("alarm")),
         "gemini-4-neon-high answers, a cloud model: every turn leaves alarm."
     );
+    assert_eq!(
+        answers(&json!({ "where": "cloud", "name": "Gemini 4 Neon (XHigh)", "tier": "Google AI Ultra", "context": 1_048_576 }), None),
+        "Gemini 4 Neon (XHigh) (Google AI Ultra, 1M context) answers, a cloud model: every turn leaves this machine."
+    );
     assert_eq!(answers(&json!(false), None), "No agent answers on this machine: install `agy`.");
 }
 

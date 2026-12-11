@@ -160,10 +160,12 @@ waiting for that.
 
 ## 5. The agent & decision model
 
-Conversational turns run through `agy`, using `agy`'s own sign-in, skills, and
-tools. `ghost model list` lists the models `agy` offers, `ghost model <id>`
-pins one, and `ghost model default` returns to `agy`'s default. Right-clicking
-the ghost icon in Omarchy's bar offers the same model picker.
+Conversational turns run through Omarchy's installed `agy` binary over the
+official Agent Client Protocol (`agy acp`), using `agy`'s own Google sign-in,
+skills, and tools. `ghost model list` lists the models `agy` offers,
+`ghost model <id>` pins one, and `ghost model default` returns to `agy`'s
+default. Right-clicking the ghost icon in Omarchy's bar offers the same model
+picker.
 
 Ambient **For you** triage and `ghost decide` use a separate, fast pure-Rust
 decision-model engine:

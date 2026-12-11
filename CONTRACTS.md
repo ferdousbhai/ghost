@@ -24,10 +24,11 @@ decision-filtered **For you** triage over local-first personal data. The owner's
 data stays in the products that hold it, each with its own app; the ghost
 reaches it through each product's command line and skill, and Ghost keeps no
 second view of it. What an answer shows is what the ghost looked at for it, as
-cards under it ([Sources](#sources)). Conversational turns delegate to `agy`
-(`agy --output-format stream-json --mode auto`, resuming the conversation via
-`conversation/.agy-session` so `agy` owns history, caching, compaction, auth,
-skills, subagents, and tools; [What answers](#what-answers)). Decision-model
+cards under it ([Sources](#sources)). Conversational turns delegate to `agy` over the official Agent Client Protocol
+(`agy acp --disable-telemetry --add-dir <Documents>`, JSON-RPC 2.0 over stdio,
+resuming via `conversation/.agy-session` so `agy` owns history, caching,
+compaction, OAuth sign-in, skills, subagents, and tools; Ghost never bundles
+`agy` and uses Omarchy's installed binary; [What answers](#what-answers)). Decision-model
 classification (`POST /api/decide`, `ghost decide`, and ambient **For you**)
 runs directly in Rust (`decision_client.rs`) over `libcurl`, talking to local
 `llama.cpp` servers or `google/gemini-decision-1` with zero Node.js dependency
@@ -403,7 +404,7 @@ no such object, is nothing, and what the model is given of a command is
 never changed. An app that said a line of its own in the pass has none of
 its output read this way.
 
-A file of the owner's documents that a command names is an item too, said
+A file of the owner's documents that a command names or `read_file` reads is an item too, said
 by ghostd itself as app `files`, read, with its path as its id, its name
 as its title, its folder and when it was last changed. Not a hidden one,
 and not one the pass changed, which the answer shows as a
@@ -522,8 +523,10 @@ not retention: nothing here is a backup.
 
 ## Runtime contract
 
-Every new conversation's first pass receives the ghost's instructions and the
-stable policy sections wrapped in `<ghost-instructions>`. The one budget test
+Every conversation's ACP session receives the ghost's instructions and the
+stable policy sections via `_meta.antigravity.systemPrompt.append` on
+`session/new` and `session/resume` (re-resuming transparently whenever
+`instructions.md` changes). The one budget test
 in [`prompt_policy.rs`](packages/daemon/src/prompt_policy.rs) holds their list
 and exact sizes. They hold only what a ghost must follow before it would look
 anything up. The Ghost section has a ghost find facts itself and ask the owner
@@ -560,9 +563,11 @@ A turn takes no input mid-run: text queued while it runs
 (`POST /api/conversation/queue`, `ghost say --follow-up`) runs as the next pass
 in the same stream. A turn outlives its client: a dropped stream stops only the
 listening, and `POST /api/conversation/stop` or daemon shutdown cancels it; an
-internal runtime failure ends it in error. Aborting a turn signals the spawned
-`agy` process group, SIGTERM then SIGKILL, and nothing else. Ghost only stores
-an attached image; reading one is up to `agy`.
+internal runtime failure ends it in error. Aborting a turn sends ACP
+`session/cancel` to `agy acp` (falling back to signaling its exact spawned
+process group, SIGTERM then SIGKILL, only if it fails to settle). Attached
+images (`![image](attachments/<file>)`) are stored under `conversation/` and
+handed to `agy acp` as native ACP `image` content blocks in `session/prompt`.
 
 ### Daily review
 
@@ -609,7 +614,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 | Route | Contract |
 |---|---|
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what `agy` and decision models were asked since ghostd started, in tokens and dollars; `model` is `false` when `agy` is not installed, or `{ where, name, chosen }` where `name` is the display name when known or `"agy"` and `chosen` is the pinned `agy` model id or null for default; `decisionModel` has the same shape for [Decision model](#decision-model), where `where` is `local` or `cloud` and `chosen` may name `llama.cpp/<model>` or `google/gemini-decision-1`). |
+| `GET /api/ghost` | `{ owner, machine, model, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what `agy` and decision models were asked since ghostd started, in tokens and dollars; `model` is `false` when `agy` is not installed, or `{ where, name, chosen, context?, tier? }` where `name` is the display name when known or `"agy"`, `chosen` is the pinned `agy` model id or null for default, and optional `context` / `tier` come from the ACP session handshake; `decisionModel` has the same shape for [Decision model](#decision-model), where `where` is `local` or `cloud` and `chosen` may name `llama.cpp/<model>` or `google/gemini-decision-1`). |
 | `PUT /api/ghost/model` | `{ model: "default" \| "<model>" }` → `{ model }` as above: the owner's choice between `agy`'s default model and a pinned model id from `agy models`, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `PUT /api/ghost/decision-model` | `{ model: "local" \| "<provider>/<model>" }` → `{ decisionModel }` as above: the owner's choice of [decision model](#decision-model) (local auto, `llama.cpp/<model>`, or `google/gemini-decision-1`), saved in the config's `decisionModel` key before it takes effect. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
@@ -630,7 +635,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `PUT\|DELETE /api/push/subscription` | PUT `{ endpoint, p256dh, auth, vapidKey }` (base64url: the browser's 65-byte public key, its 16-byte secret, and the 32-byte private scalar of the signing key it made) subscribes a device to [push alerts](#push-alerts), replacing what was kept for that endpoint → `{ ok }`; `400 invalid_request` for an endpoint that is not a browser's push service or keys of the wrong kind. DELETE `{ endpoint }` → `{ ok, removed }`. |
 | `POST /api/push/test` | `{ endpoint }` → `{ ok, delivered, reason? }`: one alert to that subscribed device, waited for. |
 | `GET /api/conversation/transcript` | Paged renderable history projected from the conversation log, `{ messages, total, truncated, readThrough }`: `?limit=` messages (default 1000, at most 2000) from `?offset=` (counted from the oldest, default 0), both whole numbers of zero or more, else `400`, out of `total` (0, not a 404, with no log yet), `truncated` when the page is not all of them. Each message is `{ role, content, entryId }`: `role` is `user`, `assistant`, or `inbox`, `content` a part list, and `entryId` unique per message (`e<n>` for log entry n, counting every entry from 0; `e<n>o` for a `!command`'s output). An owner message's optional `contentTruncated: true` marks text cut to the log bound, an assistant message's `errorMessage` a failed turn. An owner `!command` reads as the owner's `!command` followed by its output. |
-| `POST /api/conversation/attachments` | An image body (PNG, JPEG, GIF, or WebP by its bytes, at most 20 MiB) → `201 { path }`, `attachments/<file>` relative to the conversation directory, which need not hold a turn yet. A message names it on its own line as `![image](attachments/<file>)`; `agy` reads it and clients show it as a picture. |
+| `POST /api/conversation/attachments` | An image body (PNG, JPEG, GIF, or WebP by its bytes, at most 20 MiB) → `201 { path }`, `attachments/<file>` relative to the conversation directory, which need not hold a turn yet. A message names it on its own line as `![image](attachments/<file>)`; `agy acp` receives it as a native ACP `image` content block and clients show it as a picture. |
 | `GET /api/conversation/attachments/:file` | The stored image. |
 | `POST /api/conversation/stop` | Abort the running turn or `!command`; its stream ends `aborted`. With none running, `409 conversation_not_streaming`. |
 | `GET\|POST /api/conversation/queue` | Inspect (`{ streaming, followUp }`) or enqueue `{ text }` into a live turn; it runs as the next pass of the same stream, even after a pass that failed. A stop ends the turn without running it. With none running, `409 conversation_not_streaming`; `ghost say --follow-up` then posts the text as a new turn instead. A running `!command` answers `409 conversation_busy`, which `ghost say --follow-up` waits out (for up to ten minutes) before it sends. |
@@ -822,37 +827,64 @@ Chromium over loopback CDP, each task in its own tab under one owner-wide
 
 ### What answers
 
-Every conversational pass delegates to `agy`
-([`agy_turn.rs`](packages/daemon/src/agy_turn.rs)):
+Every conversational pass delegates to Omarchy's installed `agy` binary over
+the official **Agent Client Protocol** (ACP, JSON-RPC 2.0 over stdio;
+[`agy_turn.rs`](packages/daemon/src/agy_turn.rs)):
 
 ```sh
-agy --output-format stream-json --mode auto [--model <id>] [--conversation <id>] --print=<prompt>
+agy acp --disable-telemetry --add-dir <Documents>
 ```
 
-- **Session continuity:** `agy`'s `conversation_id` is stored in
-  `conversation/.agy-session` (automatically moved to Trash by `ghost new --yes`).
-  The first pass of a new conversation prepends `<ghost-instructions>` with the
-  ghost's rendered instructions and policy sections; subsequent passes resume
-  via `--conversation <id>` (transparently starting fresh once if `agy` reports
-  the stored session no longer exists).
-- **Model selection:** `"model": "<id>"` in `~/.config/ghost/config.json`
-  (changed via `ghost model <id>`, `ghost model default`, `PUT /api/ghost/model`,
-  or the widget card) pins an `agy` model from `agy models` (`ghost model list`);
-  absent or `"default"` uses `agy`'s own default model. Bare `"cloud"` is
-  refused. Without `agy` installed (or `$GHOST_AGENT` in tests), `GET /api/ghost`
-  reports `model: false` and turns fail with `NO_MODEL`.
+Ghost never bundles `agy`, scrapes credentials, or proxies OAuth tokens: `agy`
+runs unmodified as an ACP subprocess and owns its Google OAuth sign-in, tools,
+caching, compaction, and session storage.
+
+- **Session continuity & persona:** `ghostd` keeps a persistent `agy acp`
+  process initialized over ACP protocol version 1. `agy`'s `sessionId` is stored
+  in `conversation/.agy-session` (automatically moved to Trash by
+  `ghost new --yes`, which also sends `session/close`). `session/new` and
+  `session/resume` pass `additionalDirectories: [<Documents>]` and deliver the
+  ghost's rendered instructions and policy sections via
+  `_meta.antigravity.systemPrompt.append`. If `instructions.md` changes between
+  passes, `ghostd` closes and re-resumes the same `sessionId` with the updated
+  system prompt without losing conversation history; if `agy` reports the stored
+  session no longer exists, `ghostd` starts fresh with `session/new` once.
+- **Mode, permissions & cancellation:** Sessions switch to `auto` mode via
+  `session/set_mode`. Because Ghost has no mid-turn modal dialog, any ACP
+  `session/request_permission` prompt is answered automatically with its allow
+  option while Ghost's system prompt and `ghost ask` govern owner confirmation.
+  Aborting a turn sends `session/cancel` (falling back to signaling the exact
+  spawned process group only if the ACP server fails to settle).
+- **Model selection & subscription metadata:** `"model": "<id>"` in
+  `~/.config/ghost/config.json` (changed via `ghost model <id>`,
+  `ghost model default`, `PUT /api/ghost/model`, or the widget card) calls
+  `session/set_model` with an `agy` model id (`ghost model list` reads
+  `agy models`); absent or `"default"` keeps `agy`'s own default model. Bare
+  `"cloud"` is refused. The ACP handshake also populates the active model's
+  display name, context window (`usage_update.size`), and subscription tier
+  (`_meta.antigravity.tier.name`, shown in `ghost status` and `GET /api/ghost`).
+  Without `agy` installed (or `$GHOST_AGENT` in tests), `GET /api/ghost` reports
+  `model: false` and turns fail with `NO_MODEL`; if `agy` is not signed in, ACP
+  error `-32000` instructs the owner to run `agy login` or `agy acp --login`.
+- **Prompt blocks & streaming:** `session/prompt` carries text plus native ACP
+  `image` blocks for `![image](attachments/<file>)` references under
+  `conversation/`. `session/update` notifications map `agent_thought_chunk` to
+  `thinking`, `agent_message_chunk` to `text_*`, and `tool_call` /
+  `tool_call_update` (normalizing `run_command` to `bash`, treating `status:
+  "failed"` or non-zero `rawOutput.exit_code` as `isError: true`) to
+  `tool_execution_*`.
 - **Interactive owner questions:** Each pass exports `GHOST_QUESTION` pointing
   to a private temporary file in `conversation/`. Running
   `ghost ask <question> --option <label[=description]> [--preview <text>]`
   writes the structured question there; `agy_turn.rs` picks it up, stores
   `.question.json`, streams the preview, question, and numbered options
-  (`QuestionOption::line`), and ends the turn cleanly. `ghost-bar` strips the
-  numbered lines while rendering 1-click / arrow-key / number-key buttons; the
-  owner's reply expands via `answered_option` (`User selected: <n>. <label>` or
-  `User wrote: <text>`).
+  (`QuestionOption::line`), sends `session/cancel`, and ends the turn cleanly.
+  `ghost-bar` strips the numbered lines while rendering 1-click / arrow-key /
+  number-key buttons; the owner's reply expands via `answered_option`
+  (`User selected: <n>. <label>` or `User wrote: <text>`).
 - **Usage totals:** `ghostd` accumulates token and cost totals reported by
-  `agy` and decision models since daemon start (`usage` in `GET /api/ghost`,
-  one line in `ghost status`; reset on restart).
+  `agy` (`session/prompt` `result.usage`) and decision models since daemon start
+  (`usage` in `GET /api/ghost`, one line in `ghost status`; reset on restart).
 
 ### Decision model
 
@@ -870,15 +902,15 @@ In order, decided anew for each request:
 
 1. **Google Gemini Decision (`"decisionModel": "google/gemini-decision-1"`)**:
    posts directly to `https://generativelanguage.googleapis.com/v1beta/decisions`
-   (override via `GHOST_GOOGLE_BASE_URL` in tests) using `GEMINI_API_KEY`,
+   (override via `GOOGLE_DECISIONS_BASE_URL` in tests) using `GEMINI_API_KEY`,
    `GOOGLE_API_KEY`, `~/.config/ghost/gemini-api-key`, or read-only
    `~/.pi/agent/auth.json` fallback. Runs up to 4 items concurrently with 2
    retries on HTTP 429/5xx. Data sent to `POST /api/decide` or ambient triage
    leaves the machine when this cloud decision model is chosen; Ghost never
    falls back to cloud silently.
 2. **An explicit local `llama.cpp` model (`"decisionModel": "llama.cpp/<model>"`)**:
-   pins a model served by a local `llama.cpp` server/router (`LLAMA_BASE_URL` /
-   `GHOST_LLAMA_URL`, default `http://127.0.0.1:9931`, optional `LLAMA_API_KEY`).
+   pins a model served by a local `llama.cpp` server/router (`LLAMA_BASE_URL`,
+   default `http://127.0.0.1:9931`, optional `LLAMA_API_KEY`).
    Models whose `/v1/models` metadata lists `"decisions"` in
    `architecture.output_modalities` (such as `Julia-1`, `Laya`, `Kev`, `OpenJev`)
    answer natively over `/v1/systemone` (`typesafe-system-one`); chat models on

@@ -12,14 +12,16 @@ nor a standalone coding CLI covers. Current direction (pivoted 2026-12-11):
   `google/gemini-decision-1` (`v1beta/decisions`), powering `ghost decide`,
   `POST /api/decide`, and the **For you** bar badge + grouped card + 1-click
   reversible actions + Undo ledger (`for_you.rs`, `sources_poll.rs`).
-- **Thin `agy`-backed assistant overlay:** `ghost-bar`, `ghost say`, and
-  `summonghost.com` delegate conversational turns to `agy`
-  (`agy --output-format stream-json --mode auto` via `agy_turn.rs`, resuming
-  through `conversation/.agy-session`, with `ghost ask` bridging interactive
-  owner choices). Ghost's parallel `@earendil-works/pi-ai` runtime, Node.js
-  provider bridge (`packages/provider`), OAuth/login UX, custom handoffs,
-  custom `session_stop` hooks, and custom `ghost-job-*` worker orchestration
-  have been removed.
+- **Thin `agy` ACP assistant overlay:** `ghost-bar`, `ghost say`, and
+  `summonghost.com` delegate conversational turns to Omarchy's installed `agy`
+  binary over the official Agent Client Protocol (`agy acp` stdio JSON-RPC via
+  `agy_turn.rs`, resuming through `conversation/.agy-session`, delivering
+  persona via `_meta.antigravity.systemPrompt.append`, native ACP `image`
+  blocks, live thoughts, and `ghost ask` bridging interactive owner choices).
+  Ghost never bundles `agy`, and its parallel `@earendil-works/pi-ai` runtime,
+  Node.js provider bridge (`packages/provider`), OAuth/login UX, custom
+  handoffs, custom `session_stop` hooks, and custom `ghost-job-*` worker
+  orchestration have been removed.
 - **Remote & phone reach kept:** `packages/web` (`summonghost.com`), Web Push
   alerts (`push.rs`), and Tailscale multi-machine support (`ghost use`,
   `remote.rs`, `ghosts.rs`) remain first-class.

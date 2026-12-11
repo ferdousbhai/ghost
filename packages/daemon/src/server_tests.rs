@@ -435,7 +435,10 @@ fn decision_model_choice_and_decide_route_work_with_batch_usage_and_live_turns()
     // Choose a cloud decision model: saved in config and exposed in GET /api/ghost.
     let chosen = daemon.put("/api/ghost/decision-model", &json!({ "model": "google/gemini-decision-1" }));
     assert_eq!(chosen.status, 200);
-    assert_eq!(chosen.json()["decisionModel"], json!({ "where": "cloud", "name": "Gemini Decision 1", "chosen": "google/gemini-decision-1" }));
+    assert_eq!(
+        chosen.json()["decisionModel"],
+        json!({ "where": "cloud", "name": "Gemini Decision 1", "chosen": "google/gemini-decision-1", "context": 262144 })
+    );
     assert_eq!(saved(), Some(json!({ "decisionModel": "google/gemini-decision-1" })));
     assert_eq!(daemon.get("/api/ghost").json()["decisionModel"]["chosen"], "google/gemini-decision-1");
 

@@ -606,14 +606,8 @@ impl ConversationHost {
             return;
         }
         let conversation = self.conversation().unwrap_or(Value::Null);
-        let encode = |chosen: Option<Answering>| match chosen {
-            Some(answering) => {
-                json!({ "where": if answering.cloud { "cloud" } else { "local" }, "name": answering.name, "chosen": answering.chosen })
-            }
-            None => json!(false),
-        };
-        let model = encode(self.answering());
-        let decision_model = encode(self.deciding());
+        let model = crate::turn::model_json(self.answering());
+        let decision_model = crate::turn::model_json(self.deciding());
         let doing = self.inner.state.lock().unwrap().doing.clone();
         let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
         let said = json!({
@@ -680,6 +674,17 @@ impl ConversationHost {
         let Some(line) = so_far.lines().rev().map(str::trim).find(|line| !line.is_empty()) else { return };
         *told = Some(std::time::Instant::now());
         self.doing(Some(format!("{what}: {}", text::suffix(line, 200))));
+    }
+
+    /// Warm an existing `agy acp` session in the background so tier, context window, and models populate immediately.
+    pub fn warm_answerer(&self) {
+        let Some(answerer) = self.inner.answerer.clone() else { return };
+        let host = self.clone();
+        std::thread::spawn(move || {
+            let Ok(persona) = host.render_persona() else { return };
+            answerer.warm_session(&host.dir(), &persona);
+            host.publish();
+        });
     }
 
     /// Say how the ghost stands every half minute until the host shuts down, on a thread of its own.
@@ -864,13 +869,20 @@ impl ConversationHost {
     /// What the pass looked at, as the answer's last part and an event of its own: the items its commands showed
     /// (`sources.rs`), sorted into those the answer has cards for and the rest.
     fn add_sources(&self, content: &mut Vec<AssistantPart>, emit: &Emit) {
-        let (mut commands, mut changed, mut answer, mut printed) = (Vec::new(), Vec::new(), String::new(), Vec::new());
+        let (mut commands, mut read_paths, mut changed, mut answer, mut printed) = (Vec::new(), Vec::new(), Vec::new(), String::new(), Vec::new());
         for part in content.iter() {
             match part {
-                AssistantPart::ToolCall { arguments, output, .. } => {
-                    let Some(command) = arguments["command"].as_str() else { continue };
-                    commands.push(command);
-                    printed.extend(crate::sources::printed(command, output.as_deref().unwrap_or_default()));
+                AssistantPart::ToolCall { name, arguments, output, .. } => {
+                    if let Some(command) = arguments["command"].as_str() {
+                        commands.push(command);
+                        printed.extend(crate::sources::printed(command, output.as_deref().unwrap_or_default()));
+                    }
+                    if name == "read_file"
+                        && let Some(path) =
+                            arguments["Path"].as_str().or_else(|| arguments["path"].as_str()).or_else(|| arguments["file_path"].as_str())
+                    {
+                        read_paths.push(path);
+                    }
                 }
                 AssistantPart::Change { path, .. } => changed.push(path.as_str()),
                 AssistantPart::Text { text } => {
@@ -886,6 +898,7 @@ impl ConversationHost {
         printed.retain(|item| !all.iter().any(|said| said.app == item.app));
         all.extend(printed);
         all.extend(crate::sources::named(&commands, &documents, &self.inner.owner_home, &changed));
+        all.extend(crate::sources::files(read_paths, &documents, &self.inner.owner_home, &changed));
         let (cited, also) = crate::sources::chosen(all, &answer);
         if cited.is_empty() && also.is_empty() {
             return;
@@ -1388,6 +1401,9 @@ impl ConversationHost {
             }
         }
         let _reserved = ResetReserved(&self.inner.state);
+        if let Some(answerer) = &self.inner.answerer {
+            answerer.reset_session();
+        }
         // The environment `gio trash` resolves the owner's Trash from.
         let mut env = self.inner.env.clone();
         env.insert("HOME".to_string(), self.inner.owner_home.to_string_lossy().into_owned());
@@ -1418,6 +1434,9 @@ impl ConversationHost {
         }
         if let Some(abort) = abort {
             abort.abort();
+        }
+        if let Some(answerer) = &self.inner.answerer {
+            answerer.shut_down();
         }
         for close in closers {
             close();
