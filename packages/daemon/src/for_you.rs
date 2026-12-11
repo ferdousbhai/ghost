@@ -1904,7 +1904,6 @@ impl ForYou {
         let req = DecisionRequest {
             items: missing.iter().map(|c| DecisionItem { state: candidate_state(c, &today), images: Vec::new() }).collect(),
             questions: ambient_questions(),
-            temperature: None,
             batch: true,
         };
         let resp = match decide(&req, abort) {
@@ -2359,7 +2358,6 @@ impl ForYou {
                 })
                 .collect(),
             questions: relevance_questions(),
-            temperature: None,
             batch: true,
         };
         let rel_resp = decide(&rel_req, &bounded).ok()?;

@@ -13,7 +13,7 @@ pub const MAX_DECIDE_ITEMS: usize = 200;
 pub const MAX_DECIDE_QUESTIONS: usize = 64;
 
 /// What a decision request fails with when neither a local nor a cloud decision model is available.
-pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: start a local llama.cpp server (`llama serve`), or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1` (`ghost decide model list` shows them).";
+pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: start a local llama.cpp server (`llama serve`) with a native decision model, or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1` (`ghost decide model list` shows them).";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionItem {
@@ -25,7 +25,6 @@ pub struct DecisionItem {
 pub struct DecisionRequest {
     pub items: Vec<DecisionItem>,
     pub questions: Map<String, Value>,
-    pub temperature: Option<f64>,
     pub batch: bool,
 }
 
@@ -214,14 +213,6 @@ pub fn parse_request(body: &Map<String, Value>) -> Result<DecisionRequest, Strin
         questions.insert(id.clone(), validate_question(id, question)?);
     }
 
-    let temperature = match body.get("temperature") {
-        None | Some(Value::Null) => None,
-        Some(value) => {
-            let n = value.as_f64().filter(|n| n.is_finite() && *n > 0.0).ok_or_else(|| "\"temperature\" must be a positive number.".to_string())?;
-            Some(n)
-        }
-    };
-
     let (items, batch) = if has_state {
         if body.get("state").is_some_and(Value::is_null) {
             return Err("\"state\" must not be null.".to_string());
@@ -264,7 +255,7 @@ pub fn parse_request(body: &Map<String, Value>) -> Result<DecisionRequest, Strin
         (parsed, true)
     };
 
-    Ok(DecisionRequest { items, questions, temperature, batch })
+    Ok(DecisionRequest { items, questions, batch })
 }
 
 #[cfg(test)]
@@ -321,7 +312,6 @@ mod tests {
             json!({ "state": {}, "questions": { "q": { "type": "choice", "instructions": "Pick", "criteria": { "only": "one" } } } }),
             json!({ "state": {}, "questions": { "q": { "type": "score", "instructions": "Rate", "criteria": ["one"] } } }),
             json!({ "state": {}, "questions": { "q": { "type": "weird", "instructions": "Huh" } } }),
-            json!({ "state": {}, "questions": sample_questions(), "temperature": 0 }),
         ] {
             assert!(parse_request(bad.as_object().unwrap()).is_err(), "{bad}");
         }

@@ -25,7 +25,7 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
         }
         _ if *model == Value::Bool(false) => {
             format!(
-                "No decision model on {place}: start `llama serve`, or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1`."
+                "No decision model on {place}: start a local native decision model (`llama serve`), or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1`."
             )
         }
         (_, name) => {
@@ -57,14 +57,14 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
     ctx.emit(&json!({ "models": models, "latest": latest }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No decision models found. Start `llama serve` for local models, or set `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for `google/gemini-decision-1`.\n".to_string(),
+                human: "No decision models found. Start a local native decision model (`llama serve`), or set `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for `google/gemini-decision-1`.\n".to_string(),
                 quiet: String::new(),
             };
         }
         let rows: Vec<Vec<String>> = listed
             .iter()
             .map(|entry| {
-                let kind = if entry.local { if entry.api == "typesafe-system-one" { "local (native)" } else { "local (classify)" } } else { "cloud" };
+                let kind = if entry.local { "local" } else { "cloud" };
                 vec![entry.provider.clone(), entry.model.clone(), kind.to_string(), format_context(entry.context)]
             })
             .collect();
@@ -75,7 +75,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
 }
 
 fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
-    for flag in ["batch", "bool", "question", "choice", "score", "true", "false", "spec", "state", "temperature"] {
+    for flag in ["batch", "bool", "question", "choice", "score", "true", "false", "spec", "state"] {
         if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
             return Err(CliError::usage(format!("--{flag} is not valid with `ghost decide model`.")));
         }
@@ -274,18 +274,6 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         )));
     }
 
-    let temperature = match ctx.parsed.string("temperature") {
-        Some(raw) => {
-            let n = raw
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite() && *n > 0.0)
-                .ok_or_else(|| CliError::usage("--temperature must be a positive number."))?;
-            Some(n)
-        }
-        None => None,
-    };
-
     let inline_questions = build_inline_questions(ctx)?;
     let spec_path = ctx.parsed.string("spec").map(str::to_string);
     if inline_questions.is_some() && spec_path.is_some() {
@@ -306,8 +294,8 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         Ok((!text.trim().is_empty()).then_some(text))
     };
 
-    // Assemble (questions, optional temperature, single state OR batch items).
-    let (questions, spec_temp, single_state, single_images, batch_items) = if let Some(path) = spec_path {
+    // Assemble (questions, single state OR batch items).
+    let (questions, single_state, single_images, batch_items) = if let Some(path) = spec_path {
         let spec = read_argument_json(&path)?;
         let obj = spec.as_object().ok_or_else(|| CliError::usage(format!("{path} must contain a JSON object.")))?;
         let questions = obj
@@ -315,32 +303,31 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
             .and_then(Value::as_object)
             .cloned()
             .ok_or_else(|| CliError::usage(format!("{path} must contain a \"questions\" object.")))?;
-        let spec_temp = obj.get("temperature").and_then(Value::as_f64);
         if batch_flag {
             let raw = read_stdin(ctx)?.ok_or_else(|| CliError::usage("--batch reads JSONL or a JSON array from stdin."))?;
-            (questions, spec_temp, None, None, Some(parse_batch_items(&raw)?))
+            (questions, None, None, Some(parse_batch_items(&raw)?))
         } else if let Some(raw_state) = state_arg {
-            (questions, spec_temp, Some(parse_state_value(&raw_state)), None, None)
+            (questions, Some(parse_state_value(&raw_state)), None, None)
         } else if let Some(items) = obj.get("items").and_then(Value::as_array) {
-            (questions, spec_temp, None, None, Some(items.clone()))
+            (questions, None, None, Some(items.clone()))
         } else if let Some(state) = obj.get("state") {
-            (questions, spec_temp, Some(state.clone()), obj.get("images").cloned(), None)
+            (questions, Some(state.clone()), obj.get("images").cloned(), None)
         } else {
             let raw = read_stdin(ctx)?.ok_or_else(|| CliError::usage("Provide an item on stdin, with --state, or inside the --spec file."))?;
-            (questions, spec_temp, Some(parse_state_value(&raw)), None, None)
+            (questions, Some(parse_state_value(&raw)), None, None)
         }
     } else if let Some(questions) = inline_questions {
         if batch_flag {
             let raw = read_stdin(ctx)?.ok_or_else(|| CliError::usage("--batch reads JSONL or a JSON array from stdin."))?;
-            (questions, None, None, None, Some(parse_batch_items(&raw)?))
+            (questions, None, None, Some(parse_batch_items(&raw)?))
         } else if let Some(raw_state) = state_arg {
-            (questions, None, Some(parse_state_value(&raw_state)), None, None)
+            (questions, Some(parse_state_value(&raw_state)), None, None)
         } else {
             let raw = read_stdin(ctx)?.ok_or_else(|| CliError::usage("Provide an item via --state or on stdin."))?;
-            (questions, None, Some(parse_state_value(&raw)), None, None)
+            (questions, Some(parse_state_value(&raw)), None, None)
         }
     } else {
-        // Raw JSON request on stdin: `{ state|items, questions, temperature?, images? }`.
+        // Raw JSON request on stdin: `{ state|items, questions, images? }`.
         let raw = read_stdin(ctx)?.ok_or_else(|| {
             CliError::usage(
                 "Provide --question with --choice/--bool/--score, --spec <file>, a raw JSON request on stdin, or `ghost decide model ...`.",
@@ -354,17 +341,14 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
             .and_then(Value::as_object)
             .cloned()
             .ok_or_else(|| CliError::usage("JSON request on stdin must contain \"questions\"."))?;
-        let spec_temp = obj.get("temperature").and_then(Value::as_f64);
         if let Some(items) = obj.get("items").and_then(Value::as_array) {
-            (questions, spec_temp, None, None, Some(items.clone()))
+            (questions, None, None, Some(items.clone()))
         } else if let Some(state) = obj.get("state") {
-            (questions, spec_temp, Some(state.clone()), obj.get("images").cloned(), None)
+            (questions, Some(state.clone()), obj.get("images").cloned(), None)
         } else {
             return Err(CliError::usage("JSON request on stdin must contain \"state\" or \"items\"."));
         }
     };
-
-    let effective_temp = temperature.or(spec_temp);
 
     if let Some(items) = batch_items {
         let mut all_results: Vec<Value> = Vec::with_capacity(items.len());
@@ -380,9 +364,6 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
             let mut body = Map::new();
             body.insert("items".to_string(), Value::Array(chunk.to_vec()));
             body.insert("questions".to_string(), Value::Object(questions.clone()));
-            if let Some(temp) = effective_temp {
-                body.insert("temperature".to_string(), json!(temp));
-            }
             let reply = post_decide(ctx, &Value::Object(body))?;
             if model_name.is_empty() {
                 model_name = reply["model"].as_str().unwrap_or_default().to_string();
@@ -446,9 +427,6 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         body.insert("images".to_string(), images);
     }
     body.insert("questions".to_string(), Value::Object(questions));
-    if let Some(temp) = effective_temp {
-        body.insert("temperature".to_string(), json!(temp));
-    }
     let reply = post_decide(ctx, &Value::Object(body))?;
     ctx.emit(&reply, || {
         let answers = reply["answers"].as_object();

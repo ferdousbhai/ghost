@@ -635,7 +635,7 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `PUT /api/ghost/model` | `{ model: "default" \| "local" \| "local/<recipe>" \| "llama.cpp/<id>" \| "agy" \| "<agy-id>" }` → `{ model }` as above: the owner's model choice, saved in the config's `model` key (`"default"` removes the key) before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `PUT /api/ghost/decision-model` | `{ model: "local" \| "<provider>/<model>" }` → `{ decisionModel }` as above: the owner's choice of [decision model](#decision-model) (local auto, `llama.cpp/<model>`, or `google/gemini-decision-1`), saved in the config's `decisionModel` key before it takes effect. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
-| `POST /api/decide` | `{ state, images?, questions, temperature? }` or `{ items, questions, temperature? }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs directly in Rust on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
+| `POST /api/decide` | `{ state, images?, questions }` or `{ items, questions }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs directly in Rust on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/inbox` | What arrived and waits for the owner's next message ([Inbox](#inbox)): `{ watching, items, dropped }`. Read only. |
 | `GET\|POST /api/for-you` | GET returns the decision-filtered [For you](#for-you) feed (`{ items, recentActions, snoozed, filtered, filteredCount, model, updatedAt }`, each item carrying optional `open`, `actions`, and `recommendedAction`; `?refresh=1` forces rescoring). POST adds a structured item (`{ title, source?, from?, snippet?, url?, id?, kind? }` → `201 { item }`). |
@@ -1013,19 +1013,18 @@ In order, decided anew for each request:
    retries on HTTP 429/5xx. Data sent to `POST /api/decide` or ambient triage
    leaves the machine when this cloud decision model is chosen; Ghost never
    falls back to cloud silently.
-2. **An explicit local `llama.cpp` model (`"decisionModel": "llama.cpp/<model>"`)**:
-   pins a model served by a local `llama.cpp` server/router (`LLAMA_BASE_URL`,
-   default `http://127.0.0.1:9931`, optional `LLAMA_API_KEY`).
-   Models whose `/v1/models` metadata lists `"decisions"` in
-   `architecture.output_modalities` (such as `Julia-1`, `Laya`, `Kev`, `OpenJev`)
-   answer natively over `/v1/systemone` (`typesafe-system-one`); chat models on
-   `llama-server` answer via next-token label log-probabilities
-   (`/tokenize`, `/apply-template` with `<think></think>`, `/completion` with
-   `n_probs` escalation and `cache_prompt: true`).
+2. **An explicit local `llama.cpp` native decision model (`"decisionModel": "llama.cpp/<model>"`)**:
+   pins a native decision model served by a local `llama.cpp` server/router
+   (`LLAMA_BASE_URL`, default `http://127.0.0.1:9931`, optional
+   `LLAMA_API_KEY`). Only models whose `/v1/models` metadata lists
+   `"decisions"` in `architecture.output_modalities` (or
+   `meta.output_modalities`, such as `Julia-1`, `Laya`, `Kev`, `OpenJev`)
+   qualify, answering over `/v1/systemone` (`typesafe-system-one`). Chat models
+   are never used as a decision fallback.
 3. **Automatic local (`"decisionModel"` absent or `"local"`)**: probes the
-   local `llama.cpp` router (600 ms timeout, 5 s cache), preferring a native
-   decision model over a chat model. With none reachable, `GET /api/ghost`
-   reports `decisionModel: false` and `POST /api/decide` returns
+   local `llama.cpp` router (600 ms timeout, 5 s cache) for a reachable native
+   decision model. With none reachable, `GET /api/ghost` reports
+   `decisionModel: false` and `POST /api/decide` returns
    `409 no_decision_model`.
 
 Batch requests run up to four items concurrently against cloud decision models

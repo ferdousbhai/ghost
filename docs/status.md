@@ -7,9 +7,9 @@ nor a standalone coding CLI covers. Current direction (pivoted 2026-12-11):
 
 - **Core moat — pure-Rust decision engine & For you hub:** `decision_client.rs`
   runs directly in Rust over `libcurl` (zero `nodejs` / `npm` runtime
-  dependency), supporting local `llama.cpp` (`/v1/systemone` native decision
-  models and `llama-cpp-classify` logprobs) and direct Google
-  `google/gemini-decision-1` (`v1beta/decisions`), powering `ghost decide`,
+  dependency), supporting native local `llama.cpp` decision models
+  (`/v1/systemone`) and direct Google `google/gemini-decision-1`
+  (`v1beta/decisions`) with no chat-model fallback, powering `ghost decide`,
   `POST /api/decide`, and the **For you** bar badge + grouped card + 1-click
   reversible actions + Undo ledger (`for_you.rs`, `sources_poll.rs`).
 - **Dual pure-Rust local agent + `agy` ACP overlay:** `ghost-bar`, `ghost say`,
@@ -58,9 +58,9 @@ Git history.
 - **Daily review (`ghost help review`, `ghost-review.timer`):** not yet run end
   to end on the new `agy` backend with `ghost for-you` + `ghost decide --batch`.
 - **Local `llama serve` GGUF decision model:** `decision_client.rs`'s
-  `/v1/systemone` and `llama-cpp-classify` paths are verified on mock servers
-  in Rust unit tests, not yet benchmarked against a live local `llama-server`
-  GGUF (`Julia-1`/`Kev`/fine-tuned `Qwen3.5-0.8B`) on `alarm`.
+  `/v1/systemone` path is verified on mock servers in Rust unit tests, not yet
+  benchmarked against a live local `llama-server` GGUF (`Julia-1`/`Kev`/fine-tuned
+  `Qwen3.5-0.8B`) on `alarm`.
 - **Long-running `events` watchers & live `sources` pollers:** hot-reload and
   dedupe are verified in unit tests and short scratch canaries; multi-day
   stability under live `ghostd` still to be watched after cutover.
