@@ -132,7 +132,6 @@ struct ExtractCtx<'a> {
     app: Option<&'a str>,
     subcommand: Option<&'a str>,
     open_url: Option<&'a str>,
-    now_ms: i64,
 }
 
 fn expand_open_url(template: &str, raw_id: Option<&str>) -> Option<String> {
@@ -228,7 +227,7 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
         raw_id,
         snippet,
         due,
-        at: at.unwrap_or(ctx.now_ms),
+        at: at.unwrap_or(0),
         fingerprint: fp,
         open,
     };
@@ -288,21 +287,14 @@ fn collect_value(value: &Value, ctx: &ExtractCtx<'_>, depth: usize, seen: &mut H
 }
 
 /// Parse stdout of a polled source command into generic `Candidate`s.
-pub fn extract_polled_items(
-    source: &str,
-    command: &[String],
-    app_override: Option<&str>,
-    open_url: Option<&str>,
-    stdout: &str,
-    now_ms: i64,
-) -> Vec<Candidate> {
+pub fn extract_polled_items(source: &str, command: &[String], app_override: Option<&str>, open_url: Option<&str>, stdout: &str) -> Vec<Candidate> {
     let starts = std::iter::once(0).chain(stdout.match_indices('\n').map(|(at, _)| at + 1));
     let Some(json_text) = starts.map(|at| &stdout[at..]).find(|rest| rest.starts_with(['{', '['])) else {
         return Vec::new();
     };
     let bounded = if json_text.len() > MAX_POLL_BYTES { &json_text[..MAX_POLL_BYTES] } else { json_text };
     let (app, subcommand) = command_app_parts(command, app_override);
-    let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url, now_ms };
+    let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for value in serde_json::Deserializer::from_str(bounded).into_iter::<Value>().map_while(Result::ok).take(MAX_POLL_ITEMS * 2) {
@@ -569,8 +561,7 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
             );
             if !stop.is_aborted() {
                 if outcome.code == Some(0) && outcome.signal.is_none() && outcome.spawn_error.is_none() && !outcome.timed_out {
-                    let items =
-                        extract_polled_items(&source, &spec.command, spec.app.as_deref(), spec.open_url.as_deref(), &stdout, crate::clock::now_ms());
+                    let items = extract_polled_items(&source, &spec.command, spec.app.as_deref(), spec.open_url.as_deref(), &stdout);
                     if for_you.replace_source(&source, items) {
                         changed();
                     }
@@ -742,8 +733,6 @@ mod tests {
 
     #[test]
     fn extracts_github_gmail_hey_cloudmail_and_icloud_shapes_generically() {
-        let now = 1_765_000_000_000;
-
         // GitHub notifications (`gh api notifications?participating=true`): nested subject.title, repository.full_name, html_url.
         let gh = json!([{
             "id": "99",
@@ -754,7 +743,7 @@ mod tests {
         }])
         .to_string();
         let gh_cmd: Vec<String> = ["gh", "api", "notifications?participating=true"].map(str::to_string).to_vec();
-        let gh_items = extract_polled_items("github", &gh_cmd, None, None, &gh, now);
+        let gh_items = extract_polled_items("github", &gh_cmd, None, None, &gh);
         assert_eq!(gh_items.len(), 1);
         assert_eq!(gh_items[0].title, "Fix OAuth refresh");
         assert_eq!(gh_items[0].from, "ferdousbhai/ghost");
@@ -773,7 +762,7 @@ mod tests {
         })
         .to_string();
         let gmail_cmd: Vec<String> = ["gwscli", "gmail", "search_threads"].map(str::to_string).to_vec();
-        let gmail_items = extract_polled_items("gmail", &gmail_cmd, None, None, &gmail, now);
+        let gmail_items = extract_polled_items("gmail", &gmail_cmd, None, None, &gmail);
         assert_eq!(gmail_items.len(), 1);
         assert_eq!(gmail_items[0].title, "Quarterly invoice");
         assert_eq!(gmail_items[0].from, "Alice <alice@example.com>");
@@ -792,7 +781,7 @@ mod tests {
         })
         .to_string();
         let hey_cmd: Vec<String> = ["hey", "box", "view", "imbox", "--json"].map(str::to_string).to_vec();
-        let hey_items = extract_polled_items("hey", &hey_cmd, None, None, &hey, now);
+        let hey_items = extract_polled_items("hey", &hey_cmd, None, None, &hey);
         assert_eq!(hey_items.len(), 1);
         assert_eq!(hey_items[0].from, "Sam");
         assert_eq!(hey_items[0].open, Some(OpenTarget::Url("https://app.hey.com/topics/71".into())));
@@ -804,7 +793,7 @@ mod tests {
         })
         .to_string();
         let cm_cmd: Vec<String> = ["cloudmail", "inbox", "--unread", "--json"].map(str::to_string).to_vec();
-        let cm_items = extract_polled_items("mail", &cm_cmd, None, None, &cm, now);
+        let cm_items = extract_polled_items("mail", &cm_cmd, None, None, &cm);
         assert_eq!(cm_items.len(), 1);
         assert_eq!(cm_items[0].open, Some(OpenTarget::App { app: "cloudmail".into(), id: "t_1".into() }));
 
@@ -815,7 +804,7 @@ mod tests {
         ])
         .to_string();
         let cal_cmd: Vec<String> = ["icloud", "calendar", "list", "--range", "today", "--quiet"].map(str::to_string).to_vec();
-        let cal_items = extract_polled_items("icloud-cal", &cal_cmd, None, None, &cal, now);
+        let cal_items = extract_polled_items("icloud-cal", &cal_cmd, None, None, &cal);
         assert_eq!(cal_items.len(), 1);
         assert_eq!(cal_items[0].due.as_deref(), Some("2026-12-11"));
         assert_eq!(cal_items[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "calendar:home/ev1".into() }));
@@ -840,7 +829,7 @@ mod tests {
             }
         })
         .to_string();
-        let hey_real_items = extract_polled_items("hey", &hey_cmd, None, None, &hey_real, now);
+        let hey_real_items = extract_polled_items("hey", &hey_cmd, None, None, &hey_real);
         assert_eq!(hey_real_items.len(), 1);
         assert_eq!(hey_real_items[0].raw_id.as_deref(), Some("987"));
         assert_eq!(hey_real_items[0].title, "Contract revision");
@@ -860,17 +849,17 @@ mod tests {
             "resultCountEstimate": "1"
         })
         .to_string();
-        let gmail_real_items =
-            extract_polled_items("gmail", &gmail_cmd, None, Some("https://mail.google.com/mail/u/0/#inbox/{id}"), &gmail_real, now);
+        let gmail_real_items = extract_polled_items("gmail", &gmail_cmd, None, Some("https://mail.google.com/mail/u/0/#inbox/{id}"), &gmail_real);
         assert_eq!(gmail_real_items.len(), 1);
         assert_eq!(gmail_real_items[0].raw_id.as_deref(), Some("19abc"));
         assert_eq!(gmail_real_items[0].title, "Re: Budget");
+        assert_eq!(gmail_real_items[0].at, 0);
         assert_eq!(gmail_real_items[0].from_address.as_deref(), Some("bob@example.com"));
         assert_eq!(gmail_real_items[0].open, Some(OpenTarget::Url("https://mail.google.com/mail/u/0/#inbox/19abc".into())));
 
         // Unsafe ids with path traversal or query injection are refused for openUrl templates.
         let bad_id = json!({ "threads": [{ "id": "19abc/../../evil", "subject": "Bad", "from": "a@b.com" }] }).to_string();
-        let bad_items = extract_polled_items("gmail", &gmail_cmd, None, Some("https://mail.google.com/mail/u/0/#inbox/{id}"), &bad_id, now);
+        let bad_items = extract_polled_items("gmail", &gmail_cmd, None, Some("https://mail.google.com/mail/u/0/#inbox/{id}"), &bad_id);
         assert_eq!(bad_items[0].open, None);
 
         // Empty Google Calendar response (`defaultReminders` + `accessRole` with no `items`) produces 0 candidates.
@@ -883,7 +872,7 @@ mod tests {
         })
         .to_string();
         let gcal_cmd: Vec<String> = ["gwscli", "calendar", "list_events"].map(str::to_string).to_vec();
-        assert!(extract_polled_items("gcal", &gcal_cmd, None, None, &gcal_empty, now).is_empty());
+        assert!(extract_polled_items("gcal", &gcal_cmd, None, None, &gcal_empty).is_empty());
     }
 
     #[test]

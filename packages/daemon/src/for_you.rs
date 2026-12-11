@@ -485,6 +485,7 @@ impl Snapshot {
 struct State {
     scores: HashMap<String, CachedScore>,
     dismissed: HashMap<String, String>,
+    first_seen: HashMap<String, i64>,
     fingerprints: HashMap<String, String>,
     posted: Vec<PostedItem>,
     polled: BTreeMap<String, Vec<Candidate>>,
@@ -1068,6 +1069,123 @@ fn series_base_title(title: &str) -> Option<String> {
     (looks_like_run_id && base.len() >= 12).then(|| base.to_ascii_lowercase())
 }
 
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(m);
+    let d = u64::from(d);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_ymd_days(ymd: &str) -> Option<i64> {
+    let b = ymd.get(..10)?.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = ymd[0..4].parse().ok()?;
+    let m: u32 = ymd[5..7].parse().ok()?;
+    let d: u32 = ymd[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+fn days_between_ymd(from_ymd: &str, to_ymd: &str) -> Option<i64> {
+    Some(parse_ymd_days(to_ymd)? - parse_ymd_days(from_ymd)?)
+}
+
+fn is_live_chat_item(item: &ForYouItem) -> bool {
+    matches!(item.source.as_str(), "whatsapp" | "telegram" | "signal")
+        || (item.kind == "inbox"
+            && !matches!(item.source.as_str(), "mail" | "cloudmail" | "icloud-mail" | "hey" | "calendar" | "icloud-cal" | "reminders"))
+}
+
+/// Gravity score combining decision-model importance with freshness decay.
+fn base_rank_score(item: &ForYouItem, now_ms: i64, today: &str) -> f64 {
+    let importance = 0.5 + item.priority.max(0.0) + 0.8 * item.keep.clamp(0.0, 1.0) + if item.action == "handle" { 0.5 } else { 0.0 };
+    if item.kind == "reminder" {
+        let freshness = match item.due.as_deref().and_then(|d| days_between_ymd(d, today)) {
+            Some(0) => 1.00,
+            Some(1..=2) => 0.90,
+            Some(-1) => 0.78,
+            Some(-2) => 0.65,
+            Some(d) if d > 2 => 0.85 / (1.0 + ((d - 2) as f64) / 5.0).powf(0.70),
+            Some(_) => 0.45,
+            None => 0.50,
+        };
+        return importance * freshness;
+    }
+    if item.at <= 0 {
+        return importance * 0.65;
+    }
+    if item.at > now_ms {
+        let hours_until = (item.at - now_ms) as f64 / 3_600_000.0;
+        let freshness = if hours_until <= 2.0 { 1.0 } else { 1.0 / (1.0 + (hours_until - 2.0) / 12.0).powf(0.70) };
+        return importance * freshness;
+    }
+    let age_hours = (now_ms - item.at) as f64 / 3_600_000.0;
+    let live_chat = is_live_chat_item(item);
+    let half_life = if live_chat {
+        6.0
+    } else if item.kind == "worker" {
+        12.0
+    } else if item.kind == "note" {
+        24.0
+    } else {
+        18.0
+    };
+    let freshness = 1.0 / (1.0 + age_hours / half_life).powf(0.80);
+    let live_bonus = if live_chat && item.keep >= 0.60 && age_hours <= 6.0 { 0.40 * freshness } else { 0.0 };
+    importance * freshness + live_bonus
+}
+
+/// Greedy soft-diversity rerank: keeps the 1st and 2nd item from each bucket at full gravity score
+/// and gently damps 3rd+ items (`0.82^(count - 1)`) so a backlog cannot crowd out live chats or mail.
+fn rank_ambient_items(items: Vec<ForYouItem>, now_ms: i64, today: &str) -> Vec<ForYouItem> {
+    let mut bucket_ids: HashMap<(String, String), usize> = HashMap::new();
+    let mut pool: Vec<(f64, usize, ForYouItem)> = items
+        .into_iter()
+        .map(|item| {
+            let score = base_rank_score(&item, now_ms, today);
+            let key = if item.kind == "reminder" { ("reminder".to_string(), String::new()) } else { (item.kind.clone(), item.source.clone()) };
+            let next = bucket_ids.len();
+            let bucket = *bucket_ids.entry(key).or_insert(next);
+            (score, bucket, item)
+        })
+        .collect();
+    let mut counts = vec![0usize; bucket_ids.len()];
+    let mut out = Vec::with_capacity(pool.len());
+    while !pool.is_empty() {
+        let mut best_idx = 0usize;
+        let mut best_eff = f64::NEG_INFINITY;
+        for (idx, (base, bucket, item)) in pool.iter().enumerate() {
+            let seen = counts[*bucket];
+            let mult = if seen <= 1 { 1.0 } else { 0.82_f64.powi((seen - 1) as i32) };
+            let eff = base * mult;
+            let better = match eff.total_cmp(&best_eff) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Equal => {
+                    let best_item = &pool[best_idx].2;
+                    item.at.cmp(&best_item.at).then_with(|| best_item.id.cmp(&item.id)).is_gt()
+                }
+                std::cmp::Ordering::Less => false,
+            };
+            if better {
+                best_eff = eff;
+                best_idx = idx;
+            }
+        }
+        let (_, bucket, chosen) = pool.remove(best_idx);
+        counts[bucket] += 1;
+        out.push(chosen);
+    }
+    out
+}
+
 /// Collapse repeated identical-series notifications within the same `(kind, source, from)` into the newest/top
 /// item with a `(+N older)` note in its snippet, preserving distinct items untouched.
 fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
@@ -1288,6 +1406,13 @@ impl ForYou {
                     }
                 }
             }
+            if let Some(first_seen) = saved["firstSeen"].as_object() {
+                for (id, ts) in first_seen {
+                    if let Some(ts) = ts.as_i64().filter(|t| *t > 0) {
+                        state.first_seen.insert(id.clone(), ts);
+                    }
+                }
+            }
             if let Some(posted) = saved["posted"].as_array() {
                 state.posted = posted.iter().filter_map(PostedItem::from_json).take(MAX_POSTED).collect();
             }
@@ -1321,12 +1446,14 @@ impl ForYou {
     fn save(&self, state: &State) {
         let scores: Map<String, Value> = state.scores.iter().map(|(fp, score)| (fp.clone(), score.to_json())).collect();
         let dismissed: Map<String, Value> = state.dismissed.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
+        let first_seen: Map<String, Value> = state.first_seen.iter().map(|(id, ts)| (id.clone(), json!(ts))).collect();
         let acted: Map<String, Value> = state.acted_fingerprints.iter().map(|(fp, id)| (fp.clone(), Value::String(id.clone()))).collect();
         let mut protected: Vec<&String> = state.protected_senders.iter().collect();
         protected.sort();
         let body = json!({
             "scores": scores,
             "dismissed": dismissed,
+            "firstSeen": first_seen,
             "posted": state.posted.iter().map(PostedItem::to_json).collect::<Vec<_>>(),
             "actionLog": state.action_log.iter().map(ActionEntry::to_json).collect::<Vec<_>>(),
             "actedFingerprints": acted,
@@ -1353,6 +1480,13 @@ impl ForYou {
             let keys: Vec<String> = state.dismissed.keys().take(extra).cloned().collect();
             for key in keys {
                 state.dismissed.remove(&key);
+            }
+        }
+        if state.first_seen.len() > MAX_CACHED_SCORES {
+            let mut entries: Vec<(String, i64)> = state.first_seen.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            for (key, _) in entries.into_iter().take(state.first_seen.len() - MAX_CACHED_SCORES) {
+                state.first_seen.remove(&key);
             }
         }
         if state.acted_fingerprints.len() > MAX_CACHED_SCORES {
@@ -1793,11 +1927,26 @@ impl ForYou {
         let posted = self.posted();
         let polled = self.polled();
         let raw = collect_candidates(ctx.documents, ctx.inbox_items, &polled, &posted);
-        let active: Vec<Candidate> =
+        let mut active: Vec<Candidate> =
             self.filter_dismissed(raw).into_iter().filter(|c| c.kind != "reminder" || is_due_soon(c.due.as_deref())).collect();
         let (scores, model, filtered, decision_err) = self.ensure_ambient_scores(&active, ctx.has_decision_model, decide, abort);
         let auto_executed =
             if filtered { self.evaluate_auto_actions(&active, &scores, ctx.sources, ctx.env, ctx.owner_home, abort) } else { HashSet::new() };
+
+        let now_ms = clock::now_ms();
+        let today = today_ymd();
+        {
+            let mut state = self.state.lock().unwrap();
+            for candidate in &mut active {
+                if candidate.at <= 0 {
+                    let ts = *state
+                        .first_seen
+                        .entry(candidate.id.clone())
+                        .or_insert_with(|| scores.get(&candidate.fingerprint).map(|s| s.scored_at).filter(|t| *t > 0).unwrap_or(now_ms));
+                    candidate.at = ts;
+                }
+            }
+        }
 
         let mut kept: Vec<ForYouItem> = Vec::new();
         let mut filtered_count = 0usize;
@@ -1819,7 +1968,6 @@ impl ForYou {
                     None => {}
                 }
             }
-            kept.sort_by(|a, b| b.priority.total_cmp(&a.priority).then_with(|| b.keep.total_cmp(&a.keep)).then_with(|| b.at.cmp(&a.at)));
         } else {
             // Without a decision model: surface posted worker updates, running workers, due-soon reminders, inbox, and polled sources.
             for candidate in &active {
@@ -1827,9 +1975,10 @@ impl ForYou {
                     kept.push(item_from_score(candidate, scores.get(&candidate.fingerprint), ctx.sources));
                 }
             }
-            kept.sort_by(|a, b| b.priority.total_cmp(&a.priority).then_with(|| b.at.cmp(&a.at)));
         }
+        kept.sort_by(|a, b| base_rank_score(b, now_ms, &today).total_cmp(&base_rank_score(a, now_ms, &today)).then_with(|| b.at.cmp(&a.at)));
         kept = collapse_series(kept);
+        kept = rank_ambient_items(kept, now_ms, &today);
         kept.truncate(MAX_AMBIENT_ITEMS);
 
         let mut state = self.state.lock().unwrap();
@@ -1842,6 +1991,7 @@ impl ForYou {
             }
         }
         state.snapshot = snapshot.clone();
+        Self::trim_caches(&mut state);
         self.save(&state);
         (snapshot, decision_err)
     }
@@ -2605,5 +2755,106 @@ mod tests {
         let due_matches: Vec<&Candidate> = cands.iter().filter(|c| c.title == "Due today task").collect();
         assert_eq!(due_matches.len(), 1);
         assert_eq!(due_matches[0].kind, "reminder");
+    }
+
+    #[test]
+    fn gravity_ranker_balances_freshness_importance_diversity_and_first_seen() {
+        assert_eq!(days_between_ymd("2026-12-01", "2026-12-11"), Some(10));
+        assert_eq!(days_between_ymd("2026-12-11", "2026-12-11"), Some(0));
+        assert_eq!(days_between_ymd("2026-12-12", "2026-12-11"), Some(-1));
+        assert_eq!(days_between_ymd("2024-02-28", "2024-03-01"), Some(2));
+
+        let now = 1_796_966_000_000i64; // 2026-12-11
+        let today = "2026-12-11";
+        let make = |id: &str, kind: &str, source: &str, priority: f64, keep: f64, action: &str, due: Option<&str>, at: i64| ForYouItem {
+            id: id.into(),
+            kind: kind.into(),
+            source: source.into(),
+            title: id.into(),
+            from: String::new(),
+            snippet: String::new(),
+            due: due.map(str::to_string),
+            at,
+            scored: true,
+            action: action.into(),
+            priority,
+            keep,
+            confidence: 0.9,
+            safety_risk: 0.1,
+            open: None,
+            actions: Vec::new(),
+            recommended_action: None,
+        };
+
+        // 1. Live 1h WhatsApp message outranks a 10-day-overdue reminder even with lower static priority.
+        let wa = make("wa1", "inbox", "whatsapp", 1.87, 0.96, "handle", None, now - 3_600_000);
+        let stale_rem = make("rem_old", "reminder", "Work", 2.70, 0.96, "handle", Some("2026-12-01"), now);
+        let due_today = make("rem_today", "reminder", "Bills", 2.40, 0.95, "handle", Some("2026-12-11"), now);
+        let ranked = rank_ambient_items(vec![stale_rem.clone(), wa.clone(), due_today.clone()], now, today);
+        let ids: Vec<&str> = ranked.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["rem_today", "wa1", "rem_old"]);
+
+        // 2. Soft diversity damping prevents 4 high-priority reminders from burying a fresh chat/mail item.
+        let r1 = make("r1", "reminder", "Work", 2.50, 0.95, "handle", Some("2026-12-11"), now);
+        let r2 = make("r2", "reminder", "Bills", 2.45, 0.95, "handle", Some("2026-12-11"), now);
+        let r3 = make("r3", "reminder", "Work", 2.40, 0.95, "handle", Some("2026-12-11"), now);
+        let r4 = make("r4", "reminder", "Bills", 2.35, 0.95, "handle", Some("2026-12-11"), now);
+        let mail = make("mail1", "source", "gmail", 2.30, 0.92, "handle", None, now - 1_800_000);
+        let diverse = rank_ambient_items(vec![r1, r2, r3, r4, mail], now, today);
+        let mail_pos = diverse.iter().position(|i| i.id == "mail1").unwrap();
+        assert!(mail_pos <= 2, "expected fresh mail in top 3, got {:?}", diverse.iter().map(|i| &i.id).collect::<Vec<_>>());
+
+        // 3. Dateless polled items (`at: 0`) keep a stable persisted `firstSeen` timestamp across refreshes
+        // and never trigger spurious `replace_source` diffs.
+        let scratch = Scratch::new();
+        let fy_path = path(&scratch.0);
+        let store = ForYou::open(fy_path.clone());
+        let dateless = Candidate {
+            id: "source:gmail:g1".into(),
+            kind: "source".into(),
+            source: "gmail".into(),
+            title: "Invoice #9".into(),
+            from: "billing@example.com".into(),
+            from_address: Some("billing@example.com".into()),
+            raw_id: Some("g1".into()),
+            snippet: "Attached".into(),
+            due: None,
+            at: 0,
+            fingerprint: fnv1a_hex(&["g1"]),
+            open: None,
+        };
+        assert!(store.replace_source("gmail", vec![dateless.clone()]));
+        assert!(!store.replace_source("gmail", vec![dateless]));
+        let docs = scratch.docs();
+        let env = Env::new();
+        let sources = BTreeMap::new();
+        let ctx =
+            RefreshContext { documents: &docs, inbox_items: &[], sources: &sources, env: &env, owner_home: &scratch.0, has_decision_model: false };
+        let no_decide = |_: &DecisionRequest, _: &Abort| Err("unused".into());
+        let (snap1, _) = store.refresh(&ctx, &no_decide, &Abort::new());
+        let ts1 = snap1.items[0].at;
+        assert!(ts1 > 0);
+        // Reopen from disk and refresh again: `firstSeen` stays locked to `ts1`.
+        let reopened = ForYou::open(fy_path);
+        reopened.replace_source(
+            "gmail",
+            vec![Candidate {
+                id: "source:gmail:g1".into(),
+                kind: "source".into(),
+                source: "gmail".into(),
+                title: "Invoice #9".into(),
+                from: "billing@example.com".into(),
+                from_address: Some("billing@example.com".into()),
+                raw_id: Some("g1".into()),
+                snippet: "Attached".into(),
+                due: None,
+                at: 0,
+                fingerprint: fnv1a_hex(&["g1"]),
+                open: None,
+            }],
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        let (snap2, _) = reopened.refresh(&ctx, &no_decide, &Abort::new());
+        assert_eq!(snap2.items[0].at, ts1);
     }
 }

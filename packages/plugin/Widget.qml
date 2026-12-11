@@ -1,16 +1,15 @@
-// Ghost in the bar: at rest, working, or lit when it has a question for
-// you, paired with a filtered For you count badge when items need attention.
+// Ghost in the bar: at rest, working, lit in accent when curated For you items
+// wait, or lit in urgent when it has a question or unread answer for you.
 // ghostd says how it stands in one small file in the session's runtime
 // directory, whenever that changes and every half minute, and this watches
 // the file: nothing here asks the daemon, and nothing here polls. A file
 // gone old means the daemon is gone.
 //
-// A click on the ghost summons the bar's prompt (ghost-bar). Clicking the
-// For you badge or right-clicking drops a card (Card.qml): what answers,
-// what it is doing with Stop, its question with the answers to pick from,
-// the grouped For you hub (open, tick reminders, 1-click actions, Ask Ghost,
-// dismiss, Undo ledger), choosing an agy model or decision model, and whether
-// a phone can reach it.
+// A click on the ghost summons the bar's prompt (ghost-bar). Right-clicking
+// drops a card (Card.qml): what answers, what it is doing with Stop, its
+// question with the answers to pick from, the ranked For you list (uniform
+// done checkboxes, Open, 1-click actions, Ask Ghost, Undo ledger), choosing an
+// agy model or decision model, and whether a phone can reach it.
 // It shows no word of the conversation but an open question.
 import QtQuick
 import Quickshell
@@ -22,8 +21,8 @@ import qs.Ui
 BarWidget {
   id: root
   moduleName: "ferdousbhai.ghost"
-  implicitWidth: strip.implicitWidth
-  implicitHeight: strip.implicitHeight
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
 
   // ghostd says the same again every 30 seconds; a file this old, in
   // seconds, was left by one that was killed.
@@ -224,18 +223,13 @@ BarWidget {
       }
     }
   }
-  // Curated For you items (`ghost for-you --json`), loaded when the card opens, grouped into Needs you vs FYI,
-  // with direct Open, in-place Reminder ticking, 1-click source actions, Ask Ghost, Refresh, Dismiss, and Undo ledger.
+  // Curated For you items (`ghost for-you --json`), loaded when the card opens, ranked by freshness × importance,
+  // with uniform done checkboxes, direct Open, 1-click source actions, Ask Ghost, Refresh, and Undo ledger.
   property var forYouItems: []
   property var forYouActions: []
   property bool forYouActionsOpen: false
   property int forYouMore: 0
   property bool forYouRefreshing: false
-  function isForYouUrgent(item) {
-    return item.action === "handle" || item.priority >= 2.5 || item.due !== ""
-  }
-  readonly property var forYouNeeds: forYouItems.filter(function(item) { return root.isForYouUrgent(item) })
-  readonly property var forYouRest: forYouItems.filter(function(item) { return !root.isForYouUrgent(item) })
   function validForYouAction(name) {
     var clean = String(name || "").trim()
     return ["archive", "spam", "trash", "block"].indexOf(clean) !== -1 ? clean : ""
@@ -251,19 +245,15 @@ BarWidget {
         var id = root.clipped(entry.id, 200)
         if (id === "") continue
         var hasOpen = !!(entry.open && typeof entry.open === "object" && typeof entry.open.kind === "string")
-        var prio = Number(entry.priority)
         kept.push({
           id: id,
           kind: root.clipped(entry.kind, 24),
           source: root.clipped(entry.source, 32),
-          action: root.clipped(entry.action, 24),
           recommendedAction: root.validForYouAction(entry.recommendedAction),
           from: root.clipped(entry.from, 60),
           title: root.clipped(entry.title, 160),
           due: root.clipped(entry.due, 16),
-          priority: isNaN(prio) ? 1.0 : prio,
-          canOpen: hasOpen,
-          canTick: entry.kind === "reminder"
+          canOpen: hasOpen
         })
       }
       var actions = parsed.recentActions
@@ -333,15 +323,32 @@ BarWidget {
     openingForYou.command = ["ghost", "for-you", "open", "-q", "--", clean]
     openingForYou.running = true
   }
+  property var doneQueue: []
   Process {
-    id: completingForYou
-    onExited: if (root.popupOpen) loadingForYou.running = true
+    id: markingDone
+    onExited: {
+      if (root.doneQueue.length > 0) {
+        root.drainDoneQueue()
+      } else if (root.popupOpen) {
+        loadingForYou.running = true
+      }
+    }
   }
-  function completeForYou(id) {
+  function drainDoneQueue() {
+    if (markingDone.running || doneQueue.length === 0) return
+    var next = doneQueue[0]
+    doneQueue = doneQueue.slice(1)
+    markingDone.command = next.kind === "reminder"
+      ? ["ghost", "for-you", "done", "-q", "--", next.id]
+      : ["ghost", "for-you", "dismiss", "-q", "--", next.id]
+    markingDone.running = true
+  }
+  function doneForYou(id, kind) {
     var clean = cleanForYouId(id)
-    if (clean === "" || completingForYou.running) return
-    completingForYou.command = ["ghost", "for-you", "done", "-q", "--", clean]
-    completingForYou.running = true
+    if (clean === "") return
+    root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
+    doneQueue = doneQueue.concat([{ id: clean, kind: String(kind || "") }])
+    drainDoneQueue()
   }
   Process {
     id: actingForYou
@@ -363,16 +370,6 @@ BarWidget {
     if (clean === "" || undoingForYou.running) return
     undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]
     undoingForYou.running = true
-  }
-  Process {
-    id: dismissingForYou
-    onExited: if (root.popupOpen) loadingForYou.running = true
-  }
-  function dismissForYou(id) {
-    var clean = cleanForYouId(id)
-    if (clean === "" || dismissingForYou.running) return
-    dismissingForYou.command = ["ghost", "for-you", "dismiss", "-q", "--", clean]
-    dismissingForYou.running = true
   }
   // Ask Ghost about a curated item without ever placing untrusted item text into a command or owner prompt:
   // only the validated item id is passed, and Ghost receives the item in `<for-you>` data.
@@ -507,48 +504,29 @@ BarWidget {
     NumberAnimation { to: 1; duration: 900; easing.type: Easing.InOutSine }
   }
 
-  Grid {
-    id: strip
+  WidgetButton {
+    id: button
     anchors.fill: parent
-    columns: root.bar && root.bar.vertical ? 1 : 2
-    spacing: 0
-
-    WidgetButton {
-      id: button
-      bar: root.bar
-      // The ghost; in outline while it works; struck through when there is none.
-      text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
-      // Lit in the theme's yellow while it works, as a working agent is in herdr on the terminal's own palette,
-      // and in the bar's active colour, as the Agents widget turns, when it waits on you: it asks, or it has answered.
-      // While it works the yellow breathes, so a glance tells working from waiting without reading a colour.
-      active: root.state_ === "working" || root.state_ === "asking" || root.state_ === "unread"
-      activeColor: root.state_ === "working"
-        ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
-        : (root.bar ? root.bar.urgent : Commons.Color.urgent)
-      dimmed: root.state_ === "away"
-      // While it works, what it is doing: the command it runs, or the line it is thinking or writing.
-      // At rest there is nothing to say but what a click does.
-      // A pending daemon restart leads it, whatever the ghost itself is doing.
-      tooltipText: (root.restartNeeded ? strings.t("tooltip.restart") + "\n" : "")
-        + (root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
-        : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing))
-      onPressed: function(mouseButton) {
-        if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
-        else if (mouseButton === Qt.LeftButton) root.summon()
-      }
-    }
-
-    WidgetButton {
-      id: forYouBadge
-      bar: root.bar
-      text: root.forYouCount > 0 ? Commons.I18n.formatNumber(root.forYouCount) : ""
-      horizontalMargin: 4
-      active: root.forYouCount > 0
-      activeColor: root.bar ? root.bar.urgent : Commons.Color.urgent
-      tooltipText: root.forYouCount > 0 ? strings.tn("card.foryou", root.forYouCount).arg(Commons.I18n.formatNumber(root.forYouCount)) : ""
-      onPressed: function(mouseButton) {
-        if (mouseButton === Qt.LeftButton || mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
-      }
+    bar: root.bar
+    // The ghost; in outline while it works; struck through when there is none.
+    text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
+    // Breathing yellow while working, urgent red when asking or unread, theme accent when curated For you items wait.
+    active: root.state_ === "working" || root.state_ === "asking" || root.state_ === "unread" || root.forYouCount > 0
+    activeColor: root.state_ === "working"
+      ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
+      : (root.state_ === "asking" || root.state_ === "unread")
+        ? (root.bar ? root.bar.urgent : Commons.Color.urgent)
+        : Commons.Color.accent
+    dimmed: root.state_ === "away"
+    tooltipText: [
+      root.restartNeeded ? strings.t("tooltip.restart") : "",
+      root.forYouCount > 0 ? strings.tn("card.foryou", root.forYouCount).arg(Commons.I18n.formatNumber(root.forYouCount)) : "",
+      root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
+        : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing)
+    ].filter(function(line) { return line !== "" }).join("\n")
+    onPressed: function(mouseButton) {
+      if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
+      else if (mouseButton === Qt.LeftButton) root.summon()
     }
   }
 

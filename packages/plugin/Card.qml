@@ -102,12 +102,12 @@ Column {
     }
   }
 
-  // One curated For you row: optional reminder checkbox on the left, clickable body (opens in app/browser/editor
-  // or asks Ghost), 1-click recommended action pill, and hover-revealed Ask Ghost + Dismiss icons on the right.
+  // One curated For you row: uniform done checkbox on the left, clickable body (opens in app/browser/editor
+  // or asks Ghost), optional 1-click action pill, and hover-revealed Ask Ghost icon on the right.
   component ForYouRow: Item {
     id: fyRow
     required property var item
-    property bool urgent: false
+    property int rowIndex: 0
     readonly property var entry: item && typeof item === "object" ? item : ({})
     readonly property string metaText: {
       var parts = []
@@ -118,10 +118,18 @@ Column {
     }
 
     width: card.width
-    height: fyBody.implicitHeight + Style.space(6)
+    height: fyBody.implicitHeight + Style.space(8)
 
     HoverHandler { id: fyHover }
 
+    Rectangle {
+      visible: fyRow.rowIndex > 0
+      anchors.top: parent.top
+      anchors.left: parent.left
+      anchors.right: parent.right
+      height: 1
+      color: Qt.alpha(card.ink, 0.08)
+    }
     Rectangle {
       anchors.fill: parent
       radius: Style.cornerRadius
@@ -130,7 +138,7 @@ Column {
     Column {
       id: fyBody
       anchors.left: parent.left
-      anchors.leftMargin: fyTick.visible ? fyTick.width + Style.space(10) : Style.space(4)
+      anchors.leftMargin: fyTick.width + Style.space(10)
       anchors.right: fyActions.width > 0 ? fyActions.left : parent.right
       anchors.rightMargin: fyActions.width > 0 ? Style.space(6) : Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
@@ -140,8 +148,7 @@ Column {
         width: parent.width
         text: fyRow.entry.title || ""
         font.pixelSize: Style.font.bodySmall
-        font.bold: fyRow.urgent
-        opacity: fyRow.urgent ? 1 : 0.9
+        opacity: 0.95
       }
       Plain {
         visible: fyRow.metaText !== ""
@@ -153,7 +160,8 @@ Column {
     }
     MouseArea {
       id: fyBodyMouse
-      anchors.left: parent.left
+      anchors.left: fyTick.right
+      anchors.leftMargin: Style.space(4)
       anchors.right: fyActions.left
       anchors.top: parent.top
       anchors.bottom: parent.bottom
@@ -164,10 +172,9 @@ Column {
         else card.widget.askForYou(fyRow.entry.id)
       }
     }
-    // Reminder checkbox, drawn over the row's left edge so a click completes the item in place.
+    // Uniform done checkbox: ticks off reminders in place and clears any other item so Ghost won't resurface it.
     Rectangle {
       id: fyTick
-      visible: fyRow.entry.canTick === true
       anchors.left: parent.left
       anchors.leftMargin: Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
@@ -178,13 +185,20 @@ Column {
       border.width: Math.max(1, Style.space(1))
       border.color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, fyTickMouse.containsMouse ? 1 : card.faint)
 
+      Plain {
+        visible: fyTickMouse.containsMouse
+        anchors.centerIn: parent
+        text: "✓"
+        font.pixelSize: Math.max(9, Style.font.caption - 1)
+        opacity: 0.9
+      }
       MouseArea {
         id: fyTickMouse
         anchors.fill: parent
         anchors.margins: -Style.space(4)
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: if (fyRow.entry.id) card.widget.completeForYou(fyRow.entry.id)
+        onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind)
       }
     }
     Row {
@@ -213,21 +227,6 @@ Column {
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
           onClicked: if (fyRow.entry.id) card.widget.askForYou(fyRow.entry.id)
-        }
-      }
-      Plain {
-        visible: fyHover.hovered
-        anchors.verticalCenter: parent.verticalCenter
-        text: "×"
-        font.pixelSize: Style.font.bodySmall
-        opacity: fyCloseMouse.containsMouse ? 1 : card.faint
-        MouseArea {
-          id: fyCloseMouse
-          anchors.fill: parent
-          anchors.margins: -Style.space(4)
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: if (fyRow.entry.id) card.widget.dismissForYou(fyRow.entry.id)
         }
       }
     }
@@ -452,8 +451,8 @@ Column {
     }
   }
 
-  // Consolidated decision-filtered For you hub: grouped into Needs you and FYI,
-  // with direct Open, Reminder checkboxes, 1-click configured actions, Ask Ghost, Refresh, Dismiss, and Undo ledger.
+  // Consolidated decision-filtered For you list: uniform lined items with done checkboxes,
+  // direct Open, 1-click configured actions, Ask Ghost, Refresh, and Undo ledger.
   Column {
     visible: card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0 || card.widget.forYouActions.length > 0
     width: parent.width
@@ -491,45 +490,17 @@ Column {
       }
     }
     Column {
-      visible: card.widget.forYouNeeds.length > 0
+      visible: card.widget.forYouItems.length > 0
       width: parent.width
-      spacing: Style.space(1)
+      spacing: 0
 
-      Plain {
-        visible: card.widget.forYouRest.length > 0
-        width: parent.width
-        text: card.words.t("card.foryou.needs")
-        font.pixelSize: Style.font.caption
-        opacity: card.faint
-      }
       Repeater {
-        model: card.widget.forYouNeeds
+        model: card.widget.forYouItems
         delegate: ForYouRow {
           required property var modelData
+          required property int index
           item: modelData
-          urgent: true
-        }
-      }
-    }
-    Column {
-      visible: card.widget.forYouRest.length > 0
-      width: parent.width
-      spacing: Style.space(1)
-
-      Plain {
-        visible: card.widget.forYouNeeds.length > 0
-        width: parent.width
-        topPadding: Style.space(2)
-        text: card.words.t("card.foryou.fyi")
-        font.pixelSize: Style.font.caption
-        opacity: card.faint
-      }
-      Repeater {
-        model: card.widget.forYouRest
-        delegate: ForYouRow {
-          required property var modelData
-          item: modelData
-          urgent: false
+          rowIndex: index
         }
       }
     }

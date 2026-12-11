@@ -184,7 +184,7 @@ the fields programs already use, at the top of the object or one object down.
 | its id | `posting_id`, else `recording_id`, `id`; an item with an id seen before is not kept twice |
 
 An error line, the owner's own message (`from_me`), lifecycle notices (`change: "ready" | "disconnected"`), and a line with no words
-are not kept. Watcher update/removal events reconcile waiting items in place: `kind: "edit"` (`<id>:edit-<ms>`) updates the waiting item's line, `kind: "delete"` (`<id>:delete-<ms>`) or `change: "deleted" | "recording_deleted"` removes the waiting item, `kind: "gone"` removes waiting items for that chat, and `change: "resync" | "calendar_resync"` or `change: "updated"` with `new: false` skips adding an arrival while still waking linked snapshot sources. That is all of an item that is stored or handed on: the rest
+are not kept. Watcher update/removal events reconcile waiting items in place: `kind: "edit"` (`of` or `<id>:edit-<ms>`) updates the waiting item's line, `kind: "delete"` (`of` or `<id>:delete-<ms>`), `event: "deleted"`, or `change: "deleted" | "recording_deleted"` removes matching waiting items (including `<id>|...` calendar lead-time alerts), `event: "updated"` with `folder != "inbox"` or `unread: false` removes the waiting item, `kind: "gone"` removes waiting items for that chat, and `change: "resync" | "calendar_resync"` or `change: "updated"` with `new: false` skips adding an arrival while still waking linked snapshot sources. That is all of an item that is stored or handed on: the rest
 of a mail or a message stays with its app, for the ghost to read with that
 app's command when it matters. While a cloud model answers, that sender and
 first line are what leaves the computer.
@@ -235,7 +235,13 @@ invoice, or travel confirmation), `block_sender` (`bool`), and `priority`
 explicitly configured in `actions` and `auto`); items with high `safety_risk`
 stay visible, and repeated identical-series notifications within a source (such
 as multiple CI-run failures for the same workflow) collapse onto the newest
-item. Ambient scoring runs debounced when new inbox, polled-source, reminder, or
+item. Kept items are ordered by a freshness-weighted gravity score combining
+importance (`priority`, `keep`, and `handle` action) with time decay (using
+`due` vs today for reminders, time-until-start for upcoming events, and
+source-appropriate half-lives for chats, mail, notes, and workers, with a
+persisted `firstSeen` timestamp in `for-you.json` for dateless polled items)
+and soft per-bucket diversity damping so a backlog in one bucket cannot bury
+live messages or mail. Ambient scoring runs debounced when new inbox, polled-source, reminder, or
 posted items change and on demand (`POST /api/for-you/refresh`, which also
 re-runs configured `sources` pollers in parallel up to a bounded wait before
 re-scoring). Without
@@ -284,21 +290,22 @@ raw `<inbox>` hand-over with no error.
 
 ### The widget
 
-The ghost has an icon in Omarchy's bar (`packages/plugin`, id
-`ferdousbhai.ghost`) and a completion glow (`Glow.qml`). When curated
-[For you](#for-you) items exist (`forYou > 0`), a filtered count badge appears
-beside the ghost icon. Left-clicking the ghost summons `ghost-bar`; clicking the
-count badge or right-clicking opens the card. The card shows what answers, an
-open question with its options, running turn status with Stop, a `restartNeeded`
-notice with Restart (`systemctl --user restart ghostd.service` when idle), a
-grouped **For you** hub (**Needs you** and **FYI**, backed by
-`ghost for-you --json` with inline Refresh, one-click Open via
-`ghost for-you open`, in-place Reminder checkboxes via `ghost for-you done`,
-1-click configured actions via `ghost for-you act`, Ask Ghost via `ghost say`
-passing only the validated item id, Dismiss via `ghost for-you dismiss`, and a
-collapsible **Handled by Ghost** drawer showing recent auto/shadow actions with
-1-click Apply/Undo via `ghost for-you act`/`undo`), Tailscale reach with its
-copyable link, a Model selector (`Default` and available `agy` models from
+The ghost has one icon in Omarchy's bar (`packages/plugin`, id
+`ferdousbhai.ghost`) and a completion glow (`Glow.qml`). The icon breathes in
+`warning` while a turn runs, turns `urgent` when the ghost has a question or
+unread answer, and turns `accent` when curated [For you](#for-you) items wait
+(`forYou > 0`, with the count shown in the bar tooltip). Left-clicking the ghost
+summons `ghost-bar`; right-clicking opens the card. The card shows what answers,
+an open question with its options, running turn status with Stop, a
+`restartNeeded` notice with Restart (`systemctl --user restart ghostd.service`
+when idle), a ranked **For you** list (backed by `ghost for-you --json` with
+inline Refresh, uniform done checkboxes via `ghost for-you done` for reminders
+and `ghost for-you dismiss` for other items, one-click Open via
+`ghost for-you open`, 1-click configured actions via `ghost for-you act`, Ask
+Ghost via `ghost say` passing only the validated item id, and a collapsible
+**Handled by Ghost** drawer showing recent auto/shadow actions with 1-click
+Apply/Undo via `ghost for-you act`/`undo`), Tailscale reach with its copyable
+link, a Model selector (`Default` and available `agy` models from
 `ghost model list --json`), and a Decision model selector (`Local`, reachable
 `llama.cpp` models, and `google/gemini-decision-1` from
 `ghost decide model list --json`).
