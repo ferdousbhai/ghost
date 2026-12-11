@@ -80,9 +80,8 @@ only after `cargo build --release --locked` and a restart.
 The bar is one binary, `ghost-bar`, and a client of the daemon's API.
 The same build compiles a clone's to `target/release/ghost-bar`. One bar
 runs at a time and stays running once summoned, hidden by Escape. Launching
-a bar of another version replaces the one running; a build of the same
-version, as a clone's is, needs the running one ended first, with `Ctrl+Q`
-in it. `packages/bar/dev/qa.sh` walks a change's flows, with
+a bar of another version or build replaces the one running automatically;
+`Ctrl+Q` in the bar also ends it. `packages/bar/dev/qa.sh` walks a change's flows, with
 screenshots, against a scratch ghostd and a stand-in model.
 
 The ghost's prompt carries none of this: the loop, the restart unit, and the

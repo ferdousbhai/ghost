@@ -826,7 +826,7 @@ icons. Removing it preserves owner data.
   Rust/GTK 4 layer-shell client (`gtk4-layer-shell`, falling back to an
   undecorated window) styled with [omui](https://github.com/ferdousbhai/omui).
   It keeps no local state, discovers the daemon through `ghostd::client`, runs
-  single-instance (a newer version replaces the running instance), integrates
+  single-instance (a different version or rebuilt binary replaces the running instance), integrates
   with Omarchy's dictation without its own speech stack, and ships
   `io.github.ferdousbhai.Ghost.desktop` and `--version`. It is a cargo
   workspace member gated by [`dev/qa.sh`](packages/bar/dev/qa.sh) (skipped by
