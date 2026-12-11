@@ -156,6 +156,27 @@ fn bump_since(state: &mut State, source: &str, at: Option<i64>, now: i64) -> boo
     *since != prev
 }
 
+fn remove_waiting(state: &mut State, source: &str, id: &str) -> bool {
+    if id.is_empty() {
+        return false;
+    }
+    let prefix = format!("{id}|");
+    let before = state.waiting.len();
+    state.waiting.retain(|w| !(w.source == source && (w.id == id || w.id.starts_with(&prefix))));
+    state.waiting.len() != before
+}
+
+fn target_ref_id(line: &Value, suffix: &str) -> Option<String> {
+    if let Some(val) = field(line, &["of"]) {
+        match val {
+            Value::String(id) if !id.is_empty() => return Some(id.clone()),
+            Value::Number(id) => return Some(id.to_string()),
+            _ => {}
+        }
+    }
+    line_id(line).map(|raw| raw.split_once(suffix).map_or(raw.as_str(), |(base, _)| base).to_string())
+}
+
 /// One line of text: the first with anything in it, without control characters, cut to `max`.
 fn one_line(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
@@ -275,7 +296,35 @@ impl Inbox {
         let now = crate::clock::now_ms();
         let at_opt = line_at_ms(&line);
 
-        // Lifecycle & state-reconciliation notices from `hey watch` (and similar push watchers).
+        // State-change & removal notices from `cloudmail watch` (`event: "deleted" | "updated"`).
+        if let Some(event) = line.get("event").and_then(Value::as_str) {
+            match event {
+                "deleted" => {
+                    let mut state = self.state.lock().unwrap();
+                    let since_changed = bump_since(&mut state, source, at_opt, now);
+                    let removed = line_id(&line).is_some_and(|id| remove_waiting(&mut state, source, &id));
+                    if removed || since_changed {
+                        self.save(&state);
+                    }
+                    return TakeOutcome { inbox_changed: removed, activity: true };
+                }
+                "updated" => {
+                    let mut state = self.state.lock().unwrap();
+                    let since_changed = bump_since(&mut state, source, at_opt, now);
+                    let left_inbox = field(&line, &["folder"]).and_then(Value::as_str).is_some_and(|f| f != "inbox");
+                    let marked_read = field(&line, &["unread"]) == Some(&Value::Bool(false));
+                    let removed =
+                        if left_inbox || marked_read { line_id(&line).is_some_and(|id| remove_waiting(&mut state, source, &id)) } else { false };
+                    if removed || since_changed {
+                        self.save(&state);
+                    }
+                    return TakeOutcome { inbox_changed: removed, activity: true };
+                }
+                _ => {}
+            }
+        }
+
+        // Lifecycle & state-reconciliation notices from `hey watch` and `icloud <app> watch`.
         if let Some(change) = line.get("change").and_then(Value::as_str) {
             match change {
                 "ready" | "disconnected" => return TakeOutcome::default(),
@@ -289,11 +338,10 @@ impl Inbox {
                 "deleted" | "recording_deleted" | "updated" if change != "updated" || line.get("new") == Some(&Value::Bool(false)) => {
                     let mut state = self.state.lock().unwrap();
                     let since_changed = bump_since(&mut state, source, at_opt, now);
-                    let removed = line_id(&line).is_some_and(|id| {
-                        let before = state.waiting.len();
-                        state.waiting.retain(|w| !(w.source == source && w.id == id));
-                        state.waiting.len() != before
-                    });
+                    let mut removed = line_id(&line).is_some_and(|id| remove_waiting(&mut state, source, &id));
+                    if let Some(ev) = line.get("event").and_then(Value::as_str) {
+                        removed |= remove_waiting(&mut state, source, ev);
+                    }
                     if removed || since_changed {
                         self.save(&state);
                     }
@@ -309,12 +357,7 @@ impl Inbox {
                 "delete" => {
                     let mut state = self.state.lock().unwrap();
                     let since_changed = bump_since(&mut state, source, at_opt, now);
-                    let removed = line_id(&line).is_some_and(|raw| {
-                        let base = raw.split_once(":delete-").map_or(raw.as_str(), |(b, _)| b);
-                        let before = state.waiting.len();
-                        state.waiting.retain(|w| !(w.source == source && w.id == base));
-                        state.waiting.len() != before
-                    });
+                    let removed = target_ref_id(&line, ":delete-").is_some_and(|id| remove_waiting(&mut state, source, &id));
                     if removed || since_changed {
                         self.save(&state);
                     }
@@ -353,9 +396,8 @@ impl Inbox {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|s| one_line(s, MAX_LINE));
-                    let updated = match (line_id(&line), edited_text) {
-                        (Some(raw), Some(new_line)) => {
-                            let base = raw.split_once(":edit-").map_or(raw.as_str(), |(b, _)| b);
+                    let updated = match (target_ref_id(&line, ":edit-"), edited_text) {
+                        (Some(base), Some(new_line)) => {
                             if let Some(existing) = state.waiting.iter_mut().find(|w| w.source == source && w.id == base) {
                                 existing.line = new_line;
                                 if let Some(at) = at_opt {
@@ -901,5 +943,26 @@ mod tests {
         let mail_reply = r#"{"event":"thread","thread":{"id":"t_1","folder":"inbox","from":{"name":"Dana Putri"},"subject":"Re: Lunch tomorrow?","last_at":1761280999000}}"#;
         assert_eq!(inbox.take_in_from("mail", mail_reply, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
         assert_eq!(inbox.waiting().0[0].line, "Re: Lunch tomorrow?");
+
+        // 4. `cloudmail watch` `updated` (marked read / archived) and `deleted` remove waiting items and signal activity.
+        let mail_read = r#"{"event":"updated","thread":{"id":"t_1","folder":"inbox","unread":false,"last_at":1761281000000}}"#;
+        assert_eq!(inbox.take_in_from("mail", mail_read, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 0);
+        let mail2 = r#"{"event":"thread","thread":{"id":"t_2","folder":"inbox","from":{"name":"Alex"},"subject":"Hello","last_at":1761281010000}}"#;
+        assert!(inbox.take_in_from("mail", mail2, Some("cloudmail"), Some("watch")).inbox_changed);
+        let mail_del = r#"{"event":"deleted","id":"t_2","folder":"inbox","at":1761281020000}"#;
+        assert_eq!(inbox.take_in_from("mail", mail_del, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 0);
+
+        // 5. `icloud` `change: "deleted"` removes mail threads, reminders, and calendar `<event>|...|lead` alerts.
+        let cal_lead = json!({
+            "source": "calendar", "id": "home/ev1|1791968400|10", "event": "home/ev1",
+            "at": 1_761_281_030_000i64, "from": "Home", "title": "Dentist", "text": "Dentist · in 10 min"
+        })
+        .to_string();
+        assert!(inbox.take_in_from("calendar", &cal_lead, Some("icloud"), Some("calendar")).inbox_changed);
+        let cal_del = r#"{"source":"calendar","change":"deleted","id":"home/ev1","event":"home/ev1","at":1761281040000}"#;
+        assert_eq!(inbox.take_in_from("calendar", cal_del, Some("icloud"), Some("calendar")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 0);
     }
 }

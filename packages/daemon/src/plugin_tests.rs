@@ -81,17 +81,16 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]"#));
     assert!(widget.contains(r#"openingForYou.command = ["ghost", "for-you", "open", "-q", "--", clean]"#));
-    assert!(widget.contains(r#"completingForYou.command = ["ghost", "for-you", "done", "-q", "--", clean]"#));
+    assert!(widget.contains(r#"["ghost", "for-you", "done", "-q", "--", next.id]"#));
+    assert!(widget.contains(r#"["ghost", "for-you", "dismiss", "-q", "--", next.id]"#));
     assert!(widget.contains(r#"actingForYou.command = ["ghost", "for-you", "act", "-q", "--", cleanId, cleanAction]"#));
     assert!(widget.contains(r#"undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]"#));
-    assert!(widget.contains(r#"dismissingForYou.command = ["ghost", "for-you", "dismiss", "-q", "--", clean]"#));
     assert!(widget.contains(r#"saying.command = ["ghost", "say", "-q", "--", "Handle For you item: " + cleanId]"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider)"#));
     // What arrived is read with one fixed command, and no word of an item is ever part of one.
     assert!(!widget.contains("item.line]") && !widget.contains("item.from]") && !widget.contains("arrived[") && !widget.contains("entry.title]"));
     // What the ghost is doing reaches the bar's own tooltip, which the widget cannot make plain: angle brackets are neutralized.
-    // The For you badge tooltip contains only a formatted integer count.
     assert!(widget.contains("root.unmarked(root.doing)"));
-    assert_eq!(widget.matches("tooltipText:").count(), 2);
+    assert_eq!(widget.matches("tooltipText:").count(), 1);
 }

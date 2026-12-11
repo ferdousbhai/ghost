@@ -575,20 +575,18 @@ function renderForYou(host, data) {
       prompt.focus();
     };
     const actions = el("div", "fy-actions");
-    if (item.kind === "reminder") {
-      const done = el("button", "fy-btn", "✓");
-      done.type = "button";
-      done.setAttribute("aria-label", "Complete reminder");
-      done.onclick = () => {
-        row.remove();
-        api(host, "/for-you/done", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: item.id }),
-        }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
-      };
-      actions.append(done);
-    }
+    const done = el("button", "fy-btn", "✓");
+    done.type = "button";
+    done.setAttribute("aria-label", "Mark done");
+    done.onclick = () => {
+      row.remove();
+      api(host, item.kind === "reminder" ? "/for-you/done" : "/for-you/dismiss", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: item.id }),
+      }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
+    };
+    actions.append(done);
     const rec = typeof item.recommendedAction === "string" ? item.recommendedAction : "";
     if (["archive", "spam", "trash", "block"].includes(rec)) {
       const actBtn = el("button", "fy-pill", rec[0].toUpperCase() + rec.slice(1));
@@ -611,18 +609,6 @@ function renderForYou(host, data) {
       link.setAttribute("aria-label", "Open link");
       actions.append(link);
     }
-    const dismiss = el("button", "fy-btn", "×");
-    dismiss.type = "button";
-    dismiss.setAttribute("aria-label", "Dismiss");
-    dismiss.onclick = () => {
-      row.remove();
-      api(host, "/for-you/dismiss", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: item.id }),
-      }).then(() => loadForYou(host, null, false), () => {});
-    };
-    actions.append(dismiss);
     row.append(body, actions);
     return row;
   });
