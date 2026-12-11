@@ -46,12 +46,12 @@ Column {
     }
   }
   readonly property int rows: 7
-  readonly property real rowHeight: Style.font.body + Style.space(12)
+  readonly property real rowHeight: Style.font.bodySmall + Style.space(10)
   function listHeight(count, spacing) {
     return Math.min(count, card.rows) * (card.rowHeight + spacing) - (count > 0 ? spacing : 0)
   }
 
-  spacing: Style.space(8)
+  spacing: Style.space(6)
 
   function actionLabel(name) {
     if (name === "archive") return card.words.t("action.archive")
@@ -70,40 +70,76 @@ Column {
     maximumLineCount: 1
   }
 
+  // Compact inline bordered action button used across banners, For you rows, and picker chips.
+  component PillButton: Rectangle {
+    id: pill
+    required property string text
+    property bool active: false
+    property bool strong: false
+    signal clicked()
+
+    implicitWidth: pillLabel.implicitWidth + Style.space(12)
+    implicitHeight: pillLabel.implicitHeight + Style.space(6)
+    radius: Style.cornerRadius
+    color: pillMouse.containsMouse ? Style.hoverFill : "transparent"
+    border.width: 1
+    border.color: Qt.alpha(card.ink, pill.active || pillMouse.containsMouse ? 0.6 : 0.25)
+
+    Plain {
+      id: pillLabel
+      anchors.centerIn: parent
+      text: pill.text
+      font.pixelSize: Style.font.caption
+      font.bold: pill.strong
+      opacity: pill.active || pillMouse.containsMouse ? 1 : 0.85
+    }
+    MouseArea {
+      id: pillMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: pill.clicked()
+    }
+  }
+
   // One curated For you row: optional reminder checkbox on the left, clickable body (opens in app/browser/editor
-  // or asks Ghost), plus inline Ask Ghost and Dismiss buttons on the right.
+  // or asks Ghost), 1-click recommended action pill, and hover-revealed Ask Ghost + Dismiss icons on the right.
   component ForYouRow: Item {
     id: fyRow
     required property var item
     property bool urgent: false
+    readonly property var entry: item && typeof item === "object" ? item : ({})
     readonly property string metaText: {
       var parts = []
-      if (item.source !== "") parts.push(item.source)
-      if (item.from !== "") parts.push(item.from)
-      if (item.due !== "") parts.push(item.due)
+      if (entry.source) parts.push(entry.source)
+      if (entry.from) parts.push(entry.from)
+      if (entry.due) parts.push(entry.due)
       return parts.join(" · ")
     }
 
     width: card.width
-    height: fyBody.implicitHeight + Style.space(10)
+    height: fyBody.implicitHeight + Style.space(6)
+
+    HoverHandler { id: fyHover }
 
     Rectangle {
       anchors.fill: parent
       radius: Style.cornerRadius
-      color: fyBodyMouse.containsMouse || fyTickMouse.containsMouse ? Style.hoverFill : "transparent"
+      color: fyHover.hovered ? Style.hoverFill : "transparent"
     }
     Column {
       id: fyBody
       anchors.left: parent.left
-      anchors.leftMargin: fyTick.visible ? fyTick.width + Style.space(14) : Style.space(4)
-      anchors.right: fyActions.left
-      anchors.rightMargin: Style.space(8)
+      anchors.leftMargin: fyTick.visible ? fyTick.width + Style.space(10) : Style.space(4)
+      anchors.right: fyActions.width > 0 ? fyActions.left : parent.right
+      anchors.rightMargin: fyActions.width > 0 ? Style.space(6) : Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(2)
+      spacing: Style.space(1)
 
       Plain {
         width: parent.width
-        text: fyRow.item.title
+        text: fyRow.entry.title || ""
+        font.pixelSize: Style.font.bodySmall
         font.bold: fyRow.urgent
         opacity: fyRow.urgent ? 1 : 0.9
       }
@@ -121,23 +157,23 @@ Column {
       anchors.right: fyActions.left
       anchors.top: parent.top
       anchors.bottom: parent.bottom
-      hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       onClicked: {
-        if (fyRow.item.canOpen) card.widget.openForYou(fyRow.item.id)
-        else card.widget.askForYou(fyRow.item.id)
+        if (!fyRow.entry.id) return
+        if (fyRow.entry.canOpen) card.widget.openForYou(fyRow.entry.id)
+        else card.widget.askForYou(fyRow.entry.id)
       }
     }
     // Reminder checkbox, drawn over the row's left edge so a click completes the item in place.
     Rectangle {
       id: fyTick
-      visible: fyRow.item.canTick
+      visible: fyRow.entry.canTick === true
       anchors.left: parent.left
       anchors.leftMargin: Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
-      width: Style.font.body + Style.space(2)
+      width: Style.font.bodySmall + Style.space(2)
       height: width
-      radius: Math.min(Style.cornerRadius, Style.space(4))
+      radius: Math.min(Style.cornerRadius, Style.space(3))
       color: fyTickMouse.containsMouse ? Style.hoverFill : "transparent"
       border.width: Math.max(1, Style.space(1))
       border.color: Qt.rgba(card.ink.r, card.ink.g, card.ink.b, fyTickMouse.containsMouse ? 1 : card.faint)
@@ -148,7 +184,7 @@ Column {
         anchors.margins: -Style.space(4)
         hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
-        onClicked: card.widget.completeForYou(fyRow.item.id)
+        onClicked: if (fyRow.entry.id) card.widget.completeForYou(fyRow.entry.id)
       }
     }
     Row {
@@ -156,36 +192,19 @@ Column {
       anchors.right: parent.right
       anchors.rightMargin: Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(8)
+      spacing: Style.space(6)
 
-      Rectangle {
-        visible: fyRow.item.recommendedAction !== ""
-        height: fyActLabel.implicitHeight + Style.space(4)
-        width: fyActLabel.implicitWidth + Style.space(10)
+      PillButton {
+        visible: !!fyRow.entry.recommendedAction
         anchors.verticalCenter: parent.verticalCenter
-        radius: Style.cornerRadius
-        color: fyActMouse.containsMouse ? Style.hoverFill : "transparent"
-        border.width: 1
-        border.color: Qt.alpha(card.ink, fyActMouse.containsMouse ? 0.6 : 0.25)
-
-        Plain {
-          id: fyActLabel
-          anchors.centerIn: parent
-          text: card.actionLabel(fyRow.item.recommendedAction)
-          font.pixelSize: Style.font.caption
-          opacity: fyActMouse.containsMouse ? 1 : 0.85
-        }
-        MouseArea {
-          id: fyActMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: card.widget.actForYou(fyRow.item.id, fyRow.item.recommendedAction)
-        }
+        text: card.actionLabel(fyRow.entry.recommendedAction || "")
+        onClicked: if (fyRow.entry.id) card.widget.actForYou(fyRow.entry.id, fyRow.entry.recommendedAction)
       }
       Plain {
+        visible: fyHover.hovered
+        anchors.verticalCenter: parent.verticalCenter
         text: "󰊠"
-        font.pixelSize: Style.font.body
+        font.pixelSize: Style.font.bodySmall
         opacity: fyAskMouse.containsMouse ? 1 : card.faint
         MouseArea {
           id: fyAskMouse
@@ -193,12 +212,14 @@ Column {
           anchors.margins: -Style.space(4)
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
-          onClicked: card.widget.askForYou(fyRow.item.id)
+          onClicked: if (fyRow.entry.id) card.widget.askForYou(fyRow.entry.id)
         }
       }
       Plain {
+        visible: fyHover.hovered
+        anchors.verticalCenter: parent.verticalCenter
         text: "×"
-        font.pixelSize: Style.font.body
+        font.pixelSize: Style.font.bodySmall
         opacity: fyCloseMouse.containsMouse ? 1 : card.faint
         MouseArea {
           id: fyCloseMouse
@@ -206,23 +227,9 @@ Column {
           anchors.margins: -Style.space(4)
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
-          onClicked: card.widget.dismissForYou(fyRow.item.id)
+          onClicked: if (fyRow.entry.id) card.widget.dismissForYou(fyRow.entry.id)
         }
       }
-    }
-  }
-
-  component SectionHeader: Column {
-    property string title: ""
-    width: parent.width
-    spacing: Style.space(6)
-    PanelSeparator { foreground: card.ink }
-    Item { width: 1; height: Style.space(2) }
-    PanelSectionHeader {
-      visible: title !== ""
-      width: parent.width
-      text: title
-      foreground: card.ink
     }
   }
 
@@ -302,16 +309,38 @@ Column {
     }
   }
 
-  // Its question, and the answers it offers: a click gives one.
+  // Its question, and the answers it offers: a click gives one, or jump straight to typing.
   Column {
     visible: card.widget.questionText !== ""
     width: parent.width
-    spacing: Style.space(6)
+    spacing: Style.space(4)
 
-    SectionHeader { title: card.words.t("card.question") }
+    PanelSeparator { foreground: card.ink }
+    Item {
+      width: parent.width
+      height: Math.max(questionTitle.implicitHeight, typeBtn.implicitHeight)
+
+      PanelSectionHeader {
+        id: questionTitle
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.width - typeBtn.width - Style.space(8)
+        text: card.words.t("card.question")
+        foreground: card.ink
+        elide: Text.ElideRight
+      }
+      PillButton {
+        id: typeBtn
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.t("card.type")
+        onClicked: card.widget.summon()
+      }
+    }
     Plain {
       width: parent.width
       text: card.widget.questionText
+      font.pixelSize: Style.font.bodySmall
       wrapMode: Text.WordWrap
       maximumLineCount: 8
     }
@@ -324,11 +353,11 @@ Column {
         required property int index
 
         width: card.width
-        height: label.implicitHeight + (meaning.visible ? meaning.implicitHeight : 0) + Style.space(10)
+        height: label.implicitHeight + (meaning.visible ? meaning.implicitHeight : 0) + Style.space(8)
         radius: Style.cornerRadius
         color: optionMouse.containsMouse ? Style.hoverFill : "transparent"
         border.width: 1
-        border.color: Qt.alpha(card.ink, 0.18)
+        border.color: Qt.alpha(card.ink, optionMouse.containsMouse ? 0.45 : 0.18)
 
         Column {
           anchors.left: parent.left
@@ -341,6 +370,7 @@ Column {
             id: label
             width: parent.width
             text: option.modelData.label
+            font.pixelSize: Style.font.bodySmall
             // The ghost lists the answer it recommends first.
             font.bold: option.index === 0
           }
@@ -349,7 +379,7 @@ Column {
             visible: option.modelData.description !== ""
             width: parent.width
             text: option.modelData.description
-            font.pixelSize: Style.font.bodySmall
+            font.pixelSize: Style.font.caption
             opacity: card.faint
           }
         }
@@ -362,54 +392,63 @@ Column {
         }
       }
     }
-    Button {
-      text: card.words.t("card.type")
-      bordered: true
-      foreground: card.ink
-      onClicked: card.widget.summon()
-    }
   }
 
-  // The turn that is running: the command it is on, and Stop.
+  // Live status banners: running turn (inline Stop) and pending update (inline Restart) under one divider.
   Column {
-    visible: card.widget.running
+    visible: card.widget.running || card.widget.restartNeeded
     width: parent.width
-    spacing: Style.space(6)
+    spacing: Style.space(4)
 
-    SectionHeader { title: card.words.t("card.working") }
-    Plain {
+    PanelSeparator { foreground: card.ink }
+    Item {
+      visible: card.widget.running
       width: parent.width
-      text: card.widget.doing !== "" ? card.widget.doing : card.words.t("doing.thinking")
-      font.family: card.widget.doing !== "" ? Style.font.monoFamily || Style.font.family : Style.font.family
-      opacity: card.widget.doing !== "" ? 1 : card.faint
-    }
-    Button {
-      text: card.words.t("card.stop")
-      bordered: true
-      foreground: card.ink
-      onClicked: card.widget.stop()
-    }
-  }
+      height: Math.max(doingLine.implicitHeight, stopBtn.implicitHeight)
 
-  // A newer ghostd is on disk: offer a restart once no turn is running.
-  Column {
-    visible: card.widget.restartNeeded
-    width: parent.width
-    spacing: Style.space(6)
-
-    SectionHeader {}
-    Plain {
+      Plain {
+        id: doingLine
+        anchors.left: parent.left
+        anchors.right: stopBtn.left
+        anchors.rightMargin: Style.space(8)
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.widget.doing !== "" ? card.widget.doing : card.words.t("doing.thinking")
+        font.family: card.widget.doing !== "" ? Style.font.monoFamily || Style.font.family : Style.font.family
+        font.pixelSize: Style.font.bodySmall
+        opacity: card.widget.doing !== "" ? 1 : card.faint
+      }
+      PillButton {
+        id: stopBtn
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.t("card.stop")
+        onClicked: card.widget.stop()
+      }
+    }
+    Item {
+      visible: card.widget.restartNeeded
       width: parent.width
-      text: card.words.t(card.widget.running ? "card.restart.busy" : "card.restart")
-      wrapMode: Text.WordWrap
-      maximumLineCount: 2
-    }
-    Button {
-      visible: !card.widget.running
-      text: card.words.t("card.restart.button")
-      bordered: true
-      foreground: card.ink
-      onClicked: card.widget.restart()
+      height: Math.max(restartLine.implicitHeight, restartBtn.visible ? restartBtn.implicitHeight : 0)
+
+      Plain {
+        id: restartLine
+        anchors.left: parent.left
+        anchors.right: restartBtn.visible ? restartBtn.left : parent.right
+        anchors.rightMargin: restartBtn.visible ? Style.space(8) : 0
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.t(card.widget.running ? "card.restart.busy" : "card.restart")
+        font.pixelSize: Style.font.bodySmall
+        opacity: card.widget.running ? card.faint : 1
+      }
+      PillButton {
+        id: restartBtn
+        visible: !card.widget.running
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.t("card.restart.button")
+        strong: true
+        onClicked: card.widget.restart()
+      }
     }
   }
 
@@ -418,12 +457,12 @@ Column {
   Column {
     visible: card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0 || card.widget.forYouActions.length > 0
     width: parent.width
-    spacing: Style.space(6)
+    spacing: Style.space(4)
 
     PanelSeparator { foreground: card.ink }
     Item {
       width: parent.width
-      height: forYouTitle.implicitHeight + Style.space(4)
+      height: forYouTitle.implicitHeight
 
       PanelSectionHeader {
         id: forYouTitle
@@ -454,7 +493,7 @@ Column {
     Column {
       visible: card.widget.forYouNeeds.length > 0
       width: parent.width
-      spacing: Style.space(2)
+      spacing: Style.space(1)
 
       Plain {
         visible: card.widget.forYouRest.length > 0
@@ -475,11 +514,12 @@ Column {
     Column {
       visible: card.widget.forYouRest.length > 0
       width: parent.width
-      spacing: Style.space(2)
+      spacing: Style.space(1)
 
       Plain {
         visible: card.widget.forYouNeeds.length > 0
         width: parent.width
+        topPadding: Style.space(2)
         text: card.words.t("card.foryou.fyi")
         font.pixelSize: Style.font.caption
         opacity: card.faint
@@ -496,26 +536,29 @@ Column {
     Plain {
       visible: card.widget.forYouMore > 0
       width: parent.width
+      leftPadding: Style.space(4)
       text: card.words.tn("card.foryou.more", card.widget.forYouMore).arg(card.widget.forYouMore)
-      font.pixelSize: Style.font.bodySmall
+      font.pixelSize: Style.font.caption
       opacity: card.faint
     }
     // Collapsible Handled by Ghost drawer: recent auto-executed and shadow-mode (dryRun) actions with Apply/Undo.
     Column {
       visible: card.widget.forYouActions.length > 0
       width: parent.width
-      spacing: Style.space(4)
+      spacing: Style.space(2)
 
       Rectangle {
         width: parent.width
-        height: handledHeader.implicitHeight + Style.space(8)
+        height: handledHeader.implicitHeight + Style.space(6)
         radius: Style.cornerRadius
         color: handledMouse.containsMouse ? Style.hoverFill : "transparent"
 
         Plain {
           id: handledHeader
           anchors.left: parent.left
+          anchors.leftMargin: Style.space(4)
           anchors.right: handledArrow.left
+          anchors.rightMargin: Style.space(6)
           anchors.verticalCenter: parent.verticalCenter
           text: card.words.tn("card.foryou.handled", card.widget.forYouActions.length).arg(Commons.I18n.formatNumber(card.widget.forYouActions.length))
           font.pixelSize: Style.font.bodySmall
@@ -523,10 +566,13 @@ Column {
         }
         Plain {
           id: handledArrow
+          width: Math.max(implicitWidth, Style.font.bodySmall)
+          horizontalAlignment: Text.AlignHCenter
           anchors.right: parent.right
+          anchors.rightMargin: Style.space(4)
           anchors.verticalCenter: parent.verticalCenter
           text: card.widget.forYouActionsOpen ? "▴" : "▾"
-          font.pixelSize: Style.font.caption
+          font.pixelSize: Style.font.bodySmall
           opacity: card.faint
         }
         MouseArea {
@@ -549,6 +595,7 @@ Column {
           Column {
             id: actTextCol
             anchors.left: parent.left
+            anchors.leftMargin: Style.space(4)
             anchors.right: actBtns.left
             anchors.rightMargin: Style.space(8)
             anchors.verticalCenter: parent.verticalCenter
@@ -574,6 +621,7 @@ Column {
           Row {
             id: actBtns
             anchors.right: parent.right
+            anchors.rightMargin: Style.space(4)
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(6)
 
@@ -631,23 +679,35 @@ Column {
   Column {
     visible: card.widget.waiting > 0
     width: parent.width
-    spacing: Style.space(4)
+    spacing: Style.space(2)
 
     Rectangle {
       width: parent.width
-      height: waitingLine.implicitHeight + Style.space(10)
+      height: waitingLine.implicitHeight + Style.space(6)
       radius: Style.cornerRadius
       color: waitingMouse.containsMouse ? Style.hoverFill : "transparent"
 
       Plain {
         id: waitingLine
         anchors.left: parent.left
-        anchors.right: parent.right
+        anchors.leftMargin: Style.space(4)
+        anchors.right: waitingArrow.left
+        anchors.rightMargin: Style.space(6)
         anchors.verticalCenter: parent.verticalCenter
         text: card.words.tn("card.waiting", card.widget.waiting).arg(card.widget.waiting)
+        font.pixelSize: Style.font.bodySmall
         opacity: card.faint
-        wrapMode: Text.WordWrap
-        maximumLineCount: 2
+      }
+      Plain {
+        id: waitingArrow
+        width: Math.max(implicitWidth, Style.font.bodySmall)
+        horizontalAlignment: Text.AlignHCenter
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(4)
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.widget.arrivedOpen ? "▴" : "▾"
+        font.pixelSize: Style.font.bodySmall
+        opacity: card.faint
       }
       MouseArea {
         id: waitingMouse
@@ -664,8 +724,9 @@ Column {
       delegate: Plain {
         required property var modelData
         width: card.width
+        leftPadding: Style.space(4)
         text: modelData.source + " · " + (modelData.from !== "" ? modelData.from + ": " : "") + modelData.line
-        font.pixelSize: Style.font.bodySmall
+        font.pixelSize: Style.font.caption
         opacity: card.faint
         wrapMode: Text.WordWrap
         maximumLineCount: 2
@@ -674,8 +735,9 @@ Column {
     Plain {
       visible: card.widget.arrivedOpen && card.widget.arrivedMore > 0
       width: parent.width
+      leftPadding: Style.space(4)
       text: card.words.tn("card.waiting.more", card.widget.arrivedMore).arg(card.widget.arrivedMore)
-      font.pixelSize: Style.font.bodySmall
+      font.pixelSize: Style.font.caption
       opacity: card.faint
     }
   }
@@ -687,7 +749,6 @@ Column {
     spacing: Style.space(2)
 
     PanelSeparator { foreground: card.ink }
-    Item { width: 1; height: Style.space(2) }
 
     CompactRow {
       label: card.words.t("card.model")
@@ -702,17 +763,15 @@ Column {
     Column {
       visible: card.picking
       width: parent.width
-      spacing: Style.space(6)
+      spacing: Style.space(4)
 
       Flow {
         width: parent.width
-        spacing: Style.space(6)
+        spacing: Style.space(4)
 
-        Button {
+        PillButton {
           text: card.words.t("card.model.default")
-          bordered: true
-          foreground: card.ink
-          opacity: card.widget.chosen === "" ? 1 : card.faint
+          active: card.widget.chosen === ""
           onClicked: { card.widget.chooseDefault(); card.picking = false }
         }
       }
@@ -722,7 +781,7 @@ Column {
         visible: card.widget.models.length > 0
         width: parent.width
         height: card.listHeight(count, spacing)
-        spacing: Style.space(4)
+        spacing: Style.space(2)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         model: card.widget.models
@@ -773,28 +832,24 @@ Column {
     Column {
       visible: card.pickingDecision
       width: parent.width
-      spacing: Style.space(6)
+      spacing: Style.space(4)
 
       Flow {
         width: parent.width
-        spacing: Style.space(6)
+        spacing: Style.space(4)
 
-        Button {
+        PillButton {
           text: card.words.t("card.model.local")
-          bordered: true
-          foreground: card.ink
-          opacity: card.widget.decisionIsLocal && card.widget.decisionChosen === "" ? 1 : card.faint
+          active: card.widget.decisionIsLocal && card.widget.decisionChosen === ""
           onClicked: { card.widget.chooseDecisionLocal(); card.pickingDecision = false }
         }
         Repeater {
           model: card.widget.decisionProviders
 
-          delegate: Button {
+          delegate: PillButton {
             required property string modelData
             text: modelData
-            bordered: true
-            foreground: card.ink
-            opacity: modelData === card.widget.decisionShowing ? 1 : card.faint
+            active: modelData === card.widget.decisionShowing
             onClicked: { card.widget.decisionProvider = modelData }
           }
         }
@@ -804,7 +859,7 @@ Column {
         visible: card.listedDecisions.length > 0
         width: parent.width
         height: card.listHeight(count, spacing)
-        spacing: Style.space(4)
+        spacing: Style.space(2)
         clip: true
         boundsBehavior: Flickable.StopAtBounds
         model: card.listedDecisions
