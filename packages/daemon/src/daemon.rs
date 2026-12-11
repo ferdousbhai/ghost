@@ -212,6 +212,8 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     });
     // The widget in the desktop's bar reads how the ghost stands from a file of its own.
     host.keep_saying();
+    // If an ACP session already exists on disk, warm it in the background so tier/context populate immediately.
+    host.warm_answerer();
     // The owner's apps say what arrives; the ghost is handed it with the owner's next message (`inbox.rs`).
     // `events` in the config names them, and `sources` pollers wake immediately when a matching watcher fires.
     let watching = crate::abort::Abort::new();

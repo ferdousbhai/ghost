@@ -175,7 +175,7 @@ impl Answerer for Fake {
     fn answering(&self) -> Option<crate::turn::Answering> {
         let chosen = self.named.lock().unwrap().clone();
         let name = chosen.clone().unwrap_or_else(|| "agy".to_string());
-        Some(crate::turn::Answering { cloud: true, name: Some(name), context: None, chosen })
+        Some(crate::turn::Answering { cloud: true, name: Some(name), context: None, tier: None, chosen })
     }
 
     fn choose_model(&self, named: Option<String>) {
@@ -190,6 +190,7 @@ impl Answerer for Fake {
                 cloud,
                 name: Some(if cloud { "Gemini Decision 1".to_string() } else { spec.strip_prefix("llama.cpp/").unwrap_or(&spec).to_string() }),
                 context: Some(262_144),
+                tier: None,
                 chosen: Some(spec),
             });
         }

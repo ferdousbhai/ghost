@@ -855,6 +855,7 @@ impl DecisionClient {
                     cloud: false,
                     name: Some(found.as_ref().map_or_else(|| model_id.to_string(), |m| m.name.clone())),
                     context: found.and_then(|m| m.context),
+                    tier: None,
                     chosen: Some(spec),
                 });
             }
@@ -863,13 +864,20 @@ impl DecisionClient {
                     cloud: true,
                     name: Some(GOOGLE_MODEL_NAME.to_string()),
                     context: Some(GOOGLE_CONTEXT_WINDOW),
+                    tier: None,
                     chosen: Some(spec),
                 });
             }
-            return Some(Answering { cloud: true, name: Some(spec.clone()), context: None, chosen: Some(spec) });
+            return Some(Answering { cloud: true, name: Some(spec.clone()), context: None, tier: None, chosen: Some(spec) });
         }
         let picked = self.probe_llama_cached().into_iter().next()?;
-        Some(Answering { cloud: false, name: Some(picked.name), context: picked.context, chosen: Some(format!("llama.cpp/{}", picked.id)) })
+        Some(Answering {
+            cloud: false,
+            name: Some(picked.name),
+            context: picked.context,
+            tier: None,
+            chosen: Some(format!("llama.cpp/{}", picked.id)),
+        })
     }
 
     pub fn decide(&self, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {

@@ -462,20 +462,30 @@ pub fn spent(usage: &Value) -> String {
 /// What answers the ghost's turns, in one sentence, from `model` as `GET /api/ghost` gives it.
 pub fn answers(model: &Value, machine: Option<&str>) -> String {
     let place = machine.unwrap_or("this machine");
+    let mut details = Vec::new();
+    if let Some(tier) = model["tier"].as_str().filter(|s| !s.is_empty()) {
+        details.push(tier.to_string());
+    }
+    let ctx = format_context(model["context"].as_u64());
+    if !ctx.is_empty() {
+        details.push(format!("{ctx} context"));
+    }
+    let detail = if details.is_empty() { String::new() } else { format!(" ({})", details.join(", ")) };
     match (model["where"].as_str(), model["name"].as_str()) {
         (Some("cloud"), name) => {
             let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("agy");
-            format!("{shown} answers, a cloud model: every turn leaves {place}.")
+            format!("{shown}{detail} answers, a cloud model: every turn leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
             format!("No agent answers on {place}: install `agy`.")
         }
-        (_, name) => format!("{} answers, on {place}.", name.unwrap_or("agy")),
+        (_, name) => format!("{}{detail} answers, on {place}.", name.unwrap_or("agy")),
     }
 }
 
 pub(crate) fn format_context(tokens: Option<u64>) -> String {
     match tokens {
+        Some(n) if n >= 1_048_576 && n.is_multiple_of(1_048_576) => format!("{}M", n / 1_048_576),
         Some(n) if n >= 1_000_000 && n.is_multiple_of(1_000_000) => format!("{}M", n / 1_000_000),
         Some(n) if n >= 1_000 => format!("{}K", n / 1_000),
         Some(n) if n > 0 => n.to_string(),

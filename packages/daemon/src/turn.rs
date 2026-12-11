@@ -1,12 +1,12 @@
 //! What a turn is made of, whatever answers it (CONTRACTS.md "What answers"):
 //! a pass's input and events, tool summary formatting, and option-answer expansion.
-//! Ghost delegates passes to `agy` (`agy_turn.rs`) and decision classification
+//! Ghost delegates passes to `agy acp` (`agy_turn.rs`) and decision classification
 //! to pure Rust (`decision_client.rs`).
 use crate::abort::Abort;
 use crate::env::Env;
 use crate::sidecars::QuestionOption;
-use serde_json::Value;
-use std::path::PathBuf;
+use serde_json::{Map, Value, json};
+use std::path::{Path, PathBuf};
 
 /// What a pass says and does, as it happens.
 #[derive(Clone, Debug, PartialEq)]
@@ -75,8 +75,30 @@ pub struct Answering {
     pub name: Option<String>,
     /// Context window in tokens, where known.
     pub context: Option<u64>,
+    /// Subscription tier name (e.g. "Google AI Ultra"), where reported by ACP.
+    pub tier: Option<String>,
     /// Explicitly configured model id (`<model>` or `<provider>/<model>`); None for default/auto.
     pub chosen: Option<String>,
+}
+
+/// Encode `Answering` as JSON for `GET /api/ghost` and `state.json` (`false` when unavailable).
+pub fn model_json(chosen: Option<Answering>) -> Value {
+    match chosen {
+        Some(answering) => {
+            let mut obj = Map::new();
+            obj.insert("where".to_string(), json!(if answering.cloud { "cloud" } else { "local" }));
+            obj.insert("name".to_string(), json!(answering.name));
+            obj.insert("chosen".to_string(), json!(answering.chosen));
+            if let Some(context) = answering.context {
+                obj.insert("context".to_string(), json!(context));
+            }
+            if let Some(tier) = answering.tier {
+                obj.insert("tier".to_string(), json!(tier));
+            }
+            Value::Object(obj)
+        }
+        None => json!(false),
+    }
 }
 
 /// What a turn ends in when no agent is installed on this machine.
@@ -93,6 +115,12 @@ pub trait Answerer: Send + Sync {
     }
     /// The owner's model choice for `agy`: `None` for `agy`'s default, or `Some("<model>")`.
     fn choose_model(&self, _named: Option<String>) {}
+    /// Warm up an existing ACP session on disk so subscription tier/context and prompt cache are ready.
+    fn warm_session(&self, _cwd: &Path, _persona: &str) {}
+    /// Close any open session (called when starting over via `DELETE /api/conversation`).
+    fn reset_session(&self) {}
+    /// Shut down any persistent agent process cleanly (called on daemon shutdown).
+    fn shut_down(&self) {}
     /// What decision model would classify requests now; None when none is available.
     fn deciding(&self) -> Option<Answering> {
         None
