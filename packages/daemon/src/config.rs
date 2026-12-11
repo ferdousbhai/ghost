@@ -153,6 +153,8 @@ const SOURCE_ACTION_KEYS: [&str; 8] = ["archive", "spam", "trash", "block", "und
 pub struct SourceConfig {
     pub command: Vec<String>,
     pub every: Duration,
+    /// Optional `events` watcher names that immediately trigger a snapshot refresh of this source.
+    pub on: Vec<String>,
     pub app: Option<String>,
     /// Optional `https://` URL template with `{id}` placeholder for sources whose CLI omits browser links.
     pub open_url: Option<String>,
@@ -206,7 +208,7 @@ fn parse_source_every(raw: &Value, path: &str) -> Result<Duration, String> {
 fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfig>, String> {
     let wrong = || {
         format!(
-            "{path}: \"sources\" must map a source's name (lowercase letters, digits and hyphens) to {{ \"command\": [...], \"every\"?: \"5m\", \"app\"?: \"...\", \"openUrl\"?: \"https://...\", \"actions\"?: {{...}}, \"auto\"?: {{...}}, \"dryRun\"?: true }}."
+            "{path}: \"sources\" must map a source's name (lowercase letters, digits and hyphens) to {{ \"command\": [...], \"every\"?: \"5m\", \"on\"?: \"...\" | [...], \"app\"?: \"...\", \"openUrl\"?: \"https://...\", \"actions\"?: {{...}}, \"auto\"?: {{...}}, \"dryRun\"?: true }}."
         )
     };
     let entries = raw.as_object().ok_or_else(wrong)?;
@@ -217,7 +219,7 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
         }
         let obj = spec.as_object().ok_or_else(wrong)?;
         let within = format!("sources.{name}.");
-        only_keys(obj, &["command", "every", "app", "openUrl", "actions", "auto", "dryRun"], &within, path)?;
+        only_keys(obj, &["command", "every", "on", "app", "openUrl", "actions", "auto", "dryRun"], &within, path)?;
         let command: Vec<String> = obj
             .get("command")
             .and_then(Value::as_array)
@@ -227,6 +229,19 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
         let every = match obj.get("every") {
             Some(raw_every) => parse_source_every(raw_every, path)?,
             None => DEFAULT_SOURCE_EVERY,
+        };
+        let on = match obj.get("on") {
+            None => Vec::new(),
+            Some(Value::String(one)) if valid_source_name(one) => vec![one.clone()],
+            Some(Value::Array(list)) => {
+                let names: Option<Vec<String>> = list.iter().map(|v| v.as_str().filter(|s| valid_source_name(s)).map(str::to_string)).collect();
+                names.filter(|v| !v.is_empty()).ok_or_else(|| {
+                    format!("{path}: \"sources.{name}.on\" must be a valid event source name or non-empty list of event source names.")
+                })?
+            }
+            Some(_) => {
+                return Err(format!("{path}: \"sources.{name}.on\" must be a valid event source name or non-empty list of event source names."));
+            }
         };
         let app = match obj.get("app") {
             Some(raw_app) => {
@@ -282,7 +297,7 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
             Some(raw_dry) => raw_dry.as_bool().ok_or_else(|| format!("{path}: \"sources.{name}.dryRun\" must be a boolean."))?,
             None => true,
         };
-        parsed.insert(name.clone(), SourceConfig { command, every, app, open_url, actions, auto, dry_run });
+        parsed.insert(name.clone(), SourceConfig { command, every, on, app, open_url, actions, auto, dry_run });
     }
     Ok(parsed)
 }
@@ -847,26 +862,35 @@ mod tests {
                 "icloud-cal": { "command": ["icloud", "calendar", "list", "--range", "today", "--quiet"], "every": "15m", "app": "icloud" },
                 "mail": {
                     "command": ["cloudmail", "inbox", "--unread", "--quiet"],
+                    "on": "mail",
                     "openUrl": "https://mail.example.com/threads/{id}",
                     "actions": {
                         "archive": ["cloudmail", "thread", "archive", "{id}"],
                         "undo_archive": ["cloudmail", "thread", "unarchive", "{id}"]
                     },
                     "auto": { "archive": 0.90 }
+                },
+                "multi": {
+                    "command": ["icloud", "mail", "list", "--unread", "--quiet"],
+                    "every": "30m",
+                    "on": ["icloud-mail", "mail"]
                 }
             }
         })));
         let sources = read_sources(&load(&dir, &env).unwrap().config_path).unwrap();
         assert_eq!(sources["github"].every, Duration::from_secs(300));
+        assert!(sources["github"].on.is_empty());
         assert_eq!(sources["github"].app, None);
         assert_eq!(sources["github"].open_url, None);
         assert!(sources["github"].dry_run);
         assert_eq!(sources["icloud-cal"].every, Duration::from_secs(900));
         assert_eq!(sources["icloud-cal"].app.as_deref(), Some("icloud"));
+        assert_eq!(sources["mail"].on, ["mail"]);
         assert_eq!(sources["mail"].open_url.as_deref(), Some("https://mail.example.com/threads/{id}"));
         assert_eq!(sources["mail"].actions["archive"], ["cloudmail", "thread", "archive", "{id}"]);
         assert_eq!(sources["mail"].auto["archive"], 0.90);
         assert!(sources["mail"].dry_run);
+        assert_eq!(sources["multi"].on, ["icloud-mail", "mail"]);
 
         for wrong in [
             json!([]),
@@ -875,6 +899,10 @@ mod tests {
             json!({ "gh": { "command": ["gh"], "every": "10s" } }),
             json!({ "gh": { "command": ["gh"], "every": "25h" } }),
             json!({ "gh": { "command": ["gh"], "every": "5d" } }),
+            json!({ "gh": { "command": ["gh"], "on": "" } }),
+            json!({ "gh": { "command": ["gh"], "on": [] } }),
+            json!({ "gh": { "command": ["gh"], "on": ["BadName"] } }),
+            json!({ "gh": { "command": ["gh"], "on": 123 } }),
             json!({ "gh": { "command": ["gh"], "app": "-bad" } }),
             json!({ "gh": { "command": ["gh"], "openUrl": "http://insecure.example/{id}" } }),
             json!({ "gh": { "command": ["gh"], "openUrl": "https://bad url/{id}" } }),
