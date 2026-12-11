@@ -219,29 +219,53 @@ decision-filtered **For you** feed ([`for_you.rs`](packages/daemon/src/for_you.r
 across five lightweight sources without injecting raw bulk data into the LLM:
 
 - **Inbox items** waiting in [`inbox.rs`](packages/daemon/src/inbox.rs) (`events` watchers for mail, messages, and alerts);
-- **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): periodic read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "app"?: "name" }` (`every` defaults to `5m`, bounded `30s`–`24h`; `app` defaults to the command basename). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Unlike `events`, each poll replaces that source's current snapshot so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), skipping `from_me: true`, `done: true`, and error objects;
+- **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): periodic read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "app"?: "name", "actions"?: { ... }, "auto"?: { ... }, "dryRun"?: true }` (`every` defaults to `5m`, bounded `30s`–`24h`; `app` defaults to the command basename). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Unlike `events`, each poll replaces that source's current snapshot so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), skipping `from_me: true`, `done: true`, and error objects;
 - **Reminders** (`- [ ]` tasks from `Reminders/*.md`, prioritising overdue and due soon);
 - **Recent notes** (at most 25 recently modified `Notes/*.md` titles and opening lines, never whole files);
 - **Sub-agents / workers** (running `ghost-job-*` units plus structured outcomes posted via `POST /api/for-you` or `ghost for-you add`).
 
 Each candidate is fingerprinted by content so the decision model scores each
 new or changed item once (cached in `for-you.json` inside the ghost home, mode
-`0600`), asking `keep` (`bool`), `action` (`handle` / `fyi` / `archive` /
-`spam` / `block`), and `priority` (`score`, 0–4) in one pass. Low-signal items
-are filtered out of the feed (counted as `filteredCount`, never deleted from
-their source apps or `ghost inbox`). Ambient scoring runs debounced when new
-inbox, polled-source, or posted worker items arrive and on demand
-(`POST /api/for-you/refresh`). Without a decision model, For you still surfaces
-polled-source items, inbox arrivals, due reminders, and workers unscored.
+`0600`), asking orthogonal questions in one pass: `keep` (`bool`), `action`
+(`handle` / `fyi` / `archive` / `junk`), `safety_risk` (`bool`: whether hiding
+or trashing could lose a human message, security code, bank/legal notice,
+invoice, or travel confirmation), `block_sender` (`bool`), and `priority`
+(`score`, 0–4). Low-signal items are filtered out of the feed (counted as
+`filteredCount`, never deleted from their source apps or `ghost inbox` unless
+explicitly configured in `actions` and `auto`); items with high `safety_risk`
+stay visible. Ambient scoring runs debounced when new inbox, polled-source, or
+posted worker items arrive and on demand (`POST /api/for-you/refresh`). Without
+a decision model, For you still surfaces polled-source items, inbox arrivals,
+due reminders, and workers unscored.
+
+**Declarative actions & autonomous triage:** A polled source may declare
+command templates under `actions` (`archive`, `spam`, `trash`, `block`, plus
+optional `undo_archive`, `undo_spam`, `undo_trash`, `undo_block`, each an argv
+array with `{id}` and/or `{from}` placeholders — never run through a shell) and
+confidence thresholds under `auto` (`0.50`–`1.00`, referencing configured
+`actions` keys). `dryRun` defaults to `true` (shadow mode): ghostd logs
+proposed auto-actions without running them until the owner sets
+`"dryRun": false`. During ambient refresh (never during a turn), ghostd runs
+eligible `auto` actions only when confidence meets the threshold, `safety_risk`
+is below `< 0.15` for `archive` (`< 0.10` for `spam`/`trash`/`block`), and the
+sender has not been protected by a prior Undo. Every executed or shadow-mode
+action is recorded in the action ledger inside `for-you.json` (up to 200 recent
+entries, exposed by `GET /api/for-you/actions`, `recentActions` on
+`GET /api/for-you`, and `ghost for-you log`). Owners can trigger any configured
+action on demand (`POST /api/for-you/act`, `ghost for-you act <id> <action>`)
+or reverse an action (`POST /api/for-you/undo`, `ghost for-you undo <action-id>`),
+which runs the matching `undo_<action>` command and protects that sender from
+future automatic actions.
 
 Each curated item carries an optional `open` target (`{ kind: "app", app, id }`
 for the apps with `<app> open <id>` in [Sources](#sources), `{ kind: "url", url }`
 for a validated `https://` URL, or `{ kind: "file", path }` for a Markdown note
-or reminder under `Documents/`). Items open locally via `ghost for-you open <id>`
-(refused for a remote ghost). Reminder items can be ticked off in place via
-`POST /api/for-you/done` (`ghost for-you done <id>`), atomically updating
-`- [ ]` to `- [x]` in `Reminders/<List>.md` (refusing symlinks outside
-`Reminders/`). Items dismissed with `POST /api/for-you/dismiss`
+or reminder under `Documents/`), plus configured `actions` and optional
+`recommendedAction` when the source defines action commands. Items open locally
+via `ghost for-you open <id>` (refused for a remote ghost). Reminder items can
+be ticked off in place via `POST /api/for-you/done` (`ghost for-you done <id>`),
+atomically updating `- [ ]` to `- [x]` in `Reminders/<List>.md` (refusing
+symlinks outside `Reminders/`). Items dismissed with `POST /api/for-you/dismiss`
 (`ghost for-you dismiss <id>`) stay hidden until their content changes or they
 are restored (`undo: true`).
 
@@ -265,8 +289,10 @@ notice with Restart (`systemctl --user restart ghostd.service` when idle), a
 grouped **For you** hub (**Needs you** and **FYI & Workers**, backed by
 `ghost for-you --json` with inline Refresh, one-click Open via
 `ghost for-you open`, in-place Reminder checkboxes via `ghost for-you done`,
-Ask Ghost via `ghost say` passing only the validated item id, and
-Dismiss via `ghost for-you dismiss`), Tailscale reach with its copyable link, a
+1-click configured actions via `ghost for-you act`, Ask Ghost via `ghost say`
+passing only the validated item id, Dismiss via `ghost for-you dismiss`, and a
+collapsible **Handled by Ghost** drawer showing recent auto/shadow actions with
+1-click Apply/Undo via `ghost for-you act`/`undo`), Tailscale reach with its copyable link, a
 Model selector (`Local`, signed-in providers from `ghost model list --json`
 showing each model's `latest` version in catalog order plus Sign out via
 `ghost model logout <provider>`, and `+ Add provider` from
@@ -614,9 +640,12 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `POST /api/decide` | `{ state, images?, questions, temperature? }` or `{ items, questions, temperature? }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/inbox` | What arrived and waits for the owner's next message ([Inbox](#inbox)): `{ watching, items, dropped }`. Read only. |
-| `GET\|POST /api/for-you` | GET returns the decision-filtered [For you](#for-you) feed (`{ items, filtered, filteredCount, model, updatedAt }`, each item carrying optional `open: { kind, ... }`; `?refresh=1` forces rescoring). POST adds a structured sub-agent/worker or owner item (`{ title, source?, from?, snippet?, url?, id?, kind? }` → `201 { item }`). |
-| `POST /api/for-you/refresh` | Force a fresh candidate scan and decision-model filter for [For you](#for-you) → `{ items, filtered, filteredCount, model, updatedAt }`. |
+| `GET\|POST /api/for-you` | GET returns the decision-filtered [For you](#for-you) feed (`{ items, recentActions, filtered, filteredCount, model, updatedAt }`, each item carrying optional `open`, `actions`, and `recommendedAction`; `?refresh=1` forces rescoring). POST adds a structured sub-agent/worker or owner item (`{ title, source?, from?, snippet?, url?, id?, kind? }` → `201 { item }`). |
+| `POST /api/for-you/refresh` | Force a fresh candidate scan and decision-model filter for [For you](#for-you) → `{ items, recentActions, filtered, filteredCount, model, updatedAt }`. |
 | `POST /api/for-you/done` | `{ id }` → ticks an open Reminder item (`- [ ]` → `- [x]`) atomically inside `Reminders/` and refreshes [For you](#for-you) → `{ ok: true, id }` (`404` when not an open reminder). |
+| `POST /api/for-you/act` | `{ id, action }` → runs a configured source action (`archive`, `spam`, `trash`, `block`) on an item, logs it to the action ledger, and removes it from For you → `{ ok: true, entry }` (`404` unknown item, `409` action unconfigured, `502` command failed). |
+| `POST /api/for-you/undo` | `{ id }` → reverses an action ledger entry via its configured `undo_<action>` command (or dismisses a shadow-mode suggestion) and protects that sender from future automatic actions → `{ ok: true, entry }` (`404` unknown entry, `409` no undo configured, `502` command failed). |
+| `GET /api/for-you/actions` | Recent auto-executed and shadow-mode action ledger entries → `{ actions }`. |
 | `POST /api/for-you/dismiss` | `{ id, undo? }` → dismisses an item from [For you](#for-you) until its content changes (or restores it when `undo: true`) → `{ ok, dismissed }`. |
 | `GET /api/events` | Conversation invalidation SSE, each event `{ type: "conversation-updated", updatedAt }`; a client that stops reading is dropped. Clients reconnect and refetch state to cover missed invalidations. |
 | `GET /api/conversation` | The conversation, `{ preview, updatedAt, messageCount, unread, running, question }`: `preview` and `updatedAt` are null until a message lands (an owner `!command` the transcript shows counts); `updatedAt` is the last owner or ghost entry; `unread` is true when that is later than the read mark; `running` marks a turn or `!command` in progress, whichever client started it, and a turn's start, each later pass, and its end announce on `/api/events`; `question` is the ghost's open question, or null. |
@@ -740,7 +769,8 @@ chooses [what answers](#what-answers), `ghost decide` says or chooses the
 [decision model](#decision-model) (`ghost decide model ...`) or classifies one
 item or a batch against typed questions (`POST /api/decide`), and `ghost for-you`
 views, refreshes, posts to, opens locally (`open <id>`), ticks reminders in
-place (`done <id>`), or dismisses items from [For you](#for-you). What a ghost needs to drive
+place (`done <id>`), runs or reverses configured source actions (`act <id> <action>`,
+`undo <action-id>`, `log`), or dismisses items from [For you](#for-you). What a ghost needs to drive
 and verify itself is a named verb there (instructions, the conversation's say,
 show, stop, handoff and starting over, the inbox, hooks, and status, which also says what answers, where the
 notes are, and what the conversation is doing),

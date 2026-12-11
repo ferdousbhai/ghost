@@ -152,9 +152,10 @@ BarWidget {
     if (popupOpen && fresh) {
       reach = null
       reaching.running = true
-      if (forYouCount > 0) loadingForYou.running = true
+      loadingForYou.running = true
     } else if (!popupOpen) {
       arrivedOpen = false
+      forYouActionsOpen = false
     }
   }
   function loadModels() {
@@ -276,8 +277,10 @@ BarWidget {
     }
   }
   // Curated For you items (`ghost for-you --json`), loaded when the card opens, grouped into Needs you vs FYI & Workers,
-  // with direct Open, in-place Reminder ticking, Ask Ghost, Refresh, and Dismiss actions.
+  // with direct Open, in-place Reminder ticking, 1-click source actions, Ask Ghost, Refresh, Dismiss, and Undo ledger.
   property var forYouItems: []
+  property var forYouActions: []
+  property bool forYouActionsOpen: false
   property int forYouMore: 0
   property bool forYouRefreshing: false
   function isForYouUrgent(item) {
@@ -285,10 +288,15 @@ BarWidget {
   }
   readonly property var forYouNeeds: forYouItems.filter(function(item) { return root.isForYouUrgent(item) })
   readonly property var forYouRest: forYouItems.filter(function(item) { return !root.isForYouUrgent(item) })
+  function validForYouAction(name) {
+    var clean = String(name || "").trim()
+    return ["archive", "spam", "trash", "block"].indexOf(clean) !== -1 ? clean : ""
+  }
   function parseForYou(text) {
-    var kept = [], all = 0
+    var kept = [], logged = [], all = 0
     try {
-      var items = JSON.parse(String(text)).items
+      var parsed = JSON.parse(String(text))
+      var items = parsed.items
       all = Array.isArray(items) ? items.length : 0
       for (var i = 0; i < all && kept.length < 12; i++) {
         var entry = items[i] && typeof items[i] === "object" ? items[i] : {}
@@ -301,6 +309,7 @@ BarWidget {
           kind: root.clipped(entry.kind, 24),
           source: root.clipped(entry.source, 32),
           action: root.clipped(entry.action, 24),
+          recommendedAction: root.validForYouAction(entry.recommendedAction),
           from: root.clipped(entry.from, 60),
           title: root.clipped(entry.title, 160),
           due: root.clipped(entry.due, 16),
@@ -309,8 +318,28 @@ BarWidget {
           canTick: entry.kind === "reminder"
         })
       }
-    } catch (e) { kept = []; all = 0 }
+      var actions = parsed.recentActions
+      for (var j = 0; Array.isArray(actions) && j < actions.length && logged.length < 8; j++) {
+        var act = actions[j] && typeof actions[j] === "object" ? actions[j] : {}
+        var actId = root.clipped(act.id, 64)
+        var actName = root.validForYouAction(act.action)
+        if (actId === "" || actName === "") continue
+        var conf = Math.max(0, Math.min(100, Math.round((Number(act.confidence) || 0) * 100)))
+        logged.push({
+          id: actId,
+          itemId: root.clipped(act.itemId, 200),
+          source: root.clipped(act.source, 32),
+          action: actName,
+          title: root.clipped(act.title, 140),
+          confidence: conf,
+          dryRun: act.dryRun === true,
+          undone: act.undone === true,
+          canUndo: act.canUndo === true
+        })
+      }
+    } catch (e) { kept = []; logged = []; all = 0 }
     root.forYouItems = kept
+    root.forYouActions = logged
     root.forYouMore = Math.max(0, all - kept.length)
   }
   function cleanForYouId(id) {
@@ -365,6 +394,27 @@ BarWidget {
     if (clean === "" || completingForYou.running) return
     completingForYou.command = ["ghost", "for-you", "done", "-q", "--", clean]
     completingForYou.running = true
+  }
+  Process {
+    id: actingForYou
+    onExited: if (root.popupOpen) loadingForYou.running = true
+  }
+  function actForYou(id, action) {
+    var cleanId = cleanForYouId(id)
+    var cleanAction = validForYouAction(action)
+    if (cleanId === "" || cleanAction === "" || actingForYou.running) return
+    actingForYou.command = ["ghost", "for-you", "act", "-q", "--", cleanId, cleanAction]
+    actingForYou.running = true
+  }
+  Process {
+    id: undoingForYou
+    onExited: if (root.popupOpen) loadingForYou.running = true
+  }
+  function undoForYou(actionId) {
+    var clean = cleanForYouId(actionId)
+    if (clean === "" || undoingForYou.running) return
+    undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]
+    undoingForYou.running = true
   }
   Process {
     id: dismissingForYou

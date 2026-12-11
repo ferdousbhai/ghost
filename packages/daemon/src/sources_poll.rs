@@ -8,7 +8,9 @@
 use crate::abort::Abort;
 use crate::config::SourceConfig;
 use crate::env::Env;
-use crate::for_you::{Candidate, ForYou, OpenTarget, clean_line, command_app_parts, derive_app_open_id, extract_https_url, fnv1a_hex};
+use crate::for_you::{
+    Candidate, ForYou, OpenTarget, clean_line, command_app_parts, derive_app_open_id, extract_email_addr, extract_https_url, fnv1a_hex,
+};
 use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -103,6 +105,17 @@ fn first_message_field<'a>(object: &'a Value, keys: &[&str]) -> Option<&'a Value
     keys.iter().find_map(|k| msg.get(*k).filter(|v| !v.is_null()))
 }
 
+fn email_of(field: &Value) -> Option<String> {
+    match field {
+        Value::String(s) => extract_email_addr(s),
+        Value::Object(_) => {
+            ["address", "email", "email_address"].iter().find_map(|k| field.get(*k).and_then(Value::as_str).and_then(extract_email_addr))
+        }
+        Value::Array(list) => email_of(list.first()?),
+        _ => None,
+    }
+}
+
 struct ExtractCtx<'a> {
     source: &'a str,
     app: Option<&'a str>,
@@ -135,6 +148,11 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
         .or_else(|| header("from"))
         .map(|f| clean_line(&f, MAX_FROM))
         .unwrap_or_default();
+    let from_address = FROM_KEYS
+        .iter()
+        .find_map(|k| object.get(*k).and_then(email_of))
+        .or_else(|| first_message_field(object, &["sender", "from"]).and_then(email_of))
+        .or_else(|| extract_email_addr(&from));
     let snippet = SNIPPET_KEYS
         .iter()
         .filter_map(|k| object.get(*k).and_then(words_of))
@@ -178,6 +196,8 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
         source: ctx.source.to_string(),
         title,
         from,
+        from_address,
+        raw_id,
         snippet,
         due,
         at: at.unwrap_or(ctx.now_ms),

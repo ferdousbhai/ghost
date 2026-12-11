@@ -122,6 +122,9 @@ enum Route {
     ForYouPost,
     ForYouRefresh,
     ForYouDone,
+    ForYouAct,
+    ForYouUndo,
+    ForYouActions,
     ForYouDismiss,
     Conversation,
     ConversationDelete,
@@ -191,6 +194,9 @@ routes! {
     ["api", "for-you"] => { "GET" => Matched::Found(Route::ForYouGet), "POST" => Matched::Found(Route::ForYouPost) },
     ["api", "for-you", "refresh"] => { "POST" => Matched::Found(Route::ForYouRefresh) },
     ["api", "for-you", "done"] => { "POST" => Matched::Found(Route::ForYouDone) },
+    ["api", "for-you", "act"] => { "POST" => Matched::Found(Route::ForYouAct) },
+    ["api", "for-you", "undo"] => { "POST" => Matched::Found(Route::ForYouUndo) },
+    ["api", "for-you", "actions"] => { "GET" => Matched::Found(Route::ForYouActions) },
     ["api", "for-you", "dismiss"] => { "POST" => Matched::Found(Route::ForYouDismiss) },
     ["api", "conversation"] => { "GET" => Matched::Found(Route::Conversation), "DELETE" => Matched::Found(Route::ConversationDelete) },
     ["api", "conversation", "read"] => { "PUT" => Matched::Found(Route::Read) },
@@ -549,6 +555,34 @@ impl Shared {
                 } else {
                     Err(GhostError::new("not_found", format!("No open reminder matches {clean}."), 404))
                 }
+            }
+            Route::ForYouAct => {
+                let body = context.body()?;
+                let id = string_field(&body, "id")?;
+                let action = string_field(&body, "action")?;
+                if !crate::for_you::valid_id(id) {
+                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
+                }
+                if !crate::config::SOURCE_ACTIONS.contains(&action) {
+                    return Err(GhostError::invalid("\"action\" must be \"archive\", \"spam\", \"trash\", or \"block\"."));
+                }
+                let abort = caller_gone(responder);
+                let entry = host.act_for_you(id.trim(), action, &abort)?;
+                ok(json!({ "ok": true, "entry": entry.to_json() }))
+            }
+            Route::ForYouUndo => {
+                let body = context.body()?;
+                let id = string_field(&body, "id")?;
+                if !crate::for_you::valid_id(id) {
+                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
+                }
+                let abort = caller_gone(responder);
+                let entry = host.undo_for_you(id.trim(), &abort)?;
+                ok(json!({ "ok": true, "entry": entry.to_json() }))
+            }
+            Route::ForYouActions => {
+                let actions = host.for_you_actions();
+                ok(json!({ "actions": actions.iter().map(crate::for_you::ActionEntry::to_json).collect::<Vec<_>>() }))
             }
             Route::ForYouDismiss => {
                 let body = context.body()?;

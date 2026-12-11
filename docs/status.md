@@ -20,10 +20,11 @@ data lives. Current direction:
   and `@earendil-works/pi-ai`'s built-in cloud classifiers — plus a hybrid
   decision-filtered **For you** feed (`ghost for-you`, `/api/for-you`,
   `<for-you>` turn context, consolidated Ghost bar count badge + grouped card
-  with Open/tick-reminder/Ask-Ghost/Dismiss actions, and phone page) curating
-  inbox arrivals, hot-reloaded periodic `"sources"` snapshots (`gh`, `gwscli`,
-  `hey`, `icloud`, `cloudmail`, chats), due Reminders, recent Notes snippets,
-  and sub-agent/worker results.
+  with Open/tick-reminder/1-click-action/Ask-Ghost/Dismiss and Handled/Undo
+  ledger, and phone page) curating inbox arrivals, hot-reloaded periodic
+  `"sources"` snapshots (`gh`, `gwscli`, `hey`, `icloud`, `cloudmail`, chats)
+  with declarative reversible `actions`/`auto`/`dryRun` shadow mode, due
+  Reminders, recent Notes snippets, and sub-agent/worker results.
 - Background workers (`ghost-job-*` systemd units) handle tasks longer than a
   minute, running coding agents in auto mode when judgment is needed.
 - One continuous conversation (no threads), with handoffs updating the owner's
@@ -75,14 +76,16 @@ Git history.
   `pi-coding-agent` for `nodejs` in `depends` and adding `npm` to `makedepends`
   (matching `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in`).
 - Decision models and **For you** (`ghost decide`, `ghost for-you`,
-  `ghost help decide`, periodic `"sources"` polling in `config.json`,
-  direct `google/gemini-decision-1`, and local `llama.cpp`
-  `/v1/systemone` / `llama-cpp-classify`, plus the Ghost bar badge and grouped
-  For you card): verified against local HTTP stand-in servers, stub CLIs, and
-  bundled `@earendil-works/pi-ai`, not yet run against live cloud
-  `generativelanguage.googleapis.com/v1beta/decisions`, a real local
-  `llama serve` GGUF decision model (such as `Julia-1`/`Kev`/`OpenJev`), or the
-  live Omarchy desktop bar.
+  `ghost help decide`, periodic `"sources"` polling + declarative
+  `actions`/`auto`/`dryRun`/Undo ledger in `config.json`, direct
+  `google/gemini-decision-1`, and local `llama.cpp` `/v1/systemone` /
+  `llama-cpp-classify`, plus the Ghost bar badge and grouped For you card):
+  `google/gemini-decision-1` live-tested against
+  `generativelanguage.googleapis.com/v1beta/decisions` on synthetic items
+  (1.06 s / $0.00014 for 4 items × 3 questions), with end-to-end daemon,
+  action-runner, CLI, and widget contract checks verified on stand-ins; not yet
+  run on real owner mail/messages, a real local `llama serve` GGUF decision
+  model (`Julia-1`/`Kev`/`OpenJev`), or the live Omarchy desktop bar.
 - Prompt and recipe wording: the Simplified Technical English rewrite of the
   seed, policy sections, handoff prompt, and `self`/`background`/`memory`
   recipes has not been evaluated on a real model.

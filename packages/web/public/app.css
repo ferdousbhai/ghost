@@ -142,6 +142,11 @@ header h1 { margin: 0; flex: 1; font: 600 .95rem var(--mono); letter-spacing: .0
 .fy-actions { flex: none; display: flex; align-items: center; gap: .2rem; }
 .fy-btn { flex: none; color: var(--faint); font-size: 1rem; line-height: 1; padding: .15rem .3rem; border-radius: .3rem; text-decoration: none; }
 .fy-btn:hover { color: var(--strong); background: var(--deep); }
+.fy-pill { flex: none; font-family: var(--mono); font-size: .7rem; color: var(--dim); border: 1px solid var(--line); border-radius: .35rem; padding: .1rem .4rem; }
+.fy-pill:hover { color: var(--strong); border-color: var(--amber-line); }
+.fy-handled { margin-top: .25rem; font-size: .78rem; color: var(--dim); }
+.fy-handled > summary { cursor: pointer; font-family: var(--mono); padding: .2rem .2rem; color: var(--faint); }
+.fy-act-row { display: flex; align-items: center; gap: .5rem; padding: .3rem .5rem; margin-top: .25rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--surface); }
 
 /* The conversation: bubbles with the owner on the right and the ghost on the left, newest at the bottom. */
 main {

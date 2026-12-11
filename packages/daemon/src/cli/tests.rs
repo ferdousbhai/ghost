@@ -2058,7 +2058,8 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     });
     let listed_body = sample.clone();
     let refreshed_body = sample.clone();
-    let daemon = fake(move |request, responder| match request.line().as_str() {
+    let daemon = fake(move |request, responder| {
+        match request.line().as_str() {
         "GET /api/for-you" => responder.json(200, &listed_body),
         "POST /api/for-you/refresh" => responder.json(200, &refreshed_body),
         "POST /api/for-you" => {
@@ -2069,11 +2070,28 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
             let id = request.body.as_ref().and_then(|b| b["id"].as_str()).unwrap_or("");
             responder.json(200, &json!({ "ok": true, "id": id }))
         }
+        "POST /api/for-you/act" => {
+            let body = request.body.as_ref().unwrap();
+            responder.json(200, &json!({ "ok": true, "entry": { "id": "act-1234", "itemId": body["id"], "action": body["action"], "dryRun": false } }))
+        }
+        "POST /api/for-you/undo" => {
+            let id = request.body.as_ref().and_then(|b| b["id"].as_str()).unwrap_or("");
+            responder.json(200, &json!({ "ok": true, "entry": { "id": id, "undone": true } }))
+        }
+        "GET /api/for-you/actions" => responder.json(
+            200,
+            &json!({
+                "actions": [
+                    { "id": "act-1234", "itemId": "source:mail:1", "source": "mail", "action": "archive", "title": "Receipt", "from": "Uber", "confidence": 0.94, "dryRun": true, "undone": false, "canUndo": false, "at": 1000 }
+                ]
+            }),
+        ),
         "POST /api/for-you/dismiss" => {
             let undo = request.body.as_ref().and_then(|b| b["undo"].as_bool()).unwrap_or(false);
             responder.json(200, &json!({ "ok": true, "dismissed": !undo, "changed": true }))
         }
         _ => unexpected(responder),
+    }
     });
 
     let listed = daemon.run(&["for-you"]);
@@ -2115,6 +2133,18 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     assert_eq!((done.code, done.stdout.as_str()), (0, "Completed reminder:Trips:12345678.\n"), "{}", done.stderr);
     assert_eq!(daemon.requests().last(), Some(&sent("POST /api/for-you/done", json!({ "id": "reminder:Trips:12345678" }))));
 
+    let acted = daemon.run(&["for-you", "act", "source:mail:1", "archive"]);
+    assert_eq!((acted.code, acted.stdout.as_str()), (0, "Ran archive on source:mail:1 (act-1234).\n"), "{}", acted.stderr);
+    assert_eq!(daemon.requests().last(), Some(&sent("POST /api/for-you/act", json!({ "id": "source:mail:1", "action": "archive" }))));
+
+    let undone = daemon.run(&["for-you", "undo", "act-1234"]);
+    assert_eq!((undone.code, undone.stdout.as_str()), (0, "Undid act-1234.\n"), "{}", undone.stderr);
+    assert_eq!(daemon.requests().last(), Some(&sent("POST /api/for-you/undo", json!({ "id": "act-1234" }))));
+
+    let log = daemon.run(&["for-you", "log"]);
+    assert_eq!(log.code, 0, "{}", log.stderr);
+    assert!(log.stdout.contains("[would archive · mail · 94%] Uber: Receipt  (act-1234)"), "{}", log.stdout);
+
     let dismissed = daemon.run(&["for-you", "dismiss", "worker:deploy"]);
     assert_eq!((dismissed.code, dismissed.stdout.as_str()), (0, "Dismissed worker:deploy.\n"));
     let restored = daemon.run(&["for-you", "dismiss", "worker:deploy", "--undo"]);
@@ -2151,6 +2181,10 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     assert_eq!(daemon.run(&["for-you", "add"]).code, 2);
     assert_eq!(daemon.run(&["for-you", "open"]).code, 2);
     assert_eq!(daemon.run(&["for-you", "done"]).code, 2);
+    assert_eq!(daemon.run(&["for-you", "act", "id"]).code, 2);
+    assert_eq!(daemon.run(&["for-you", "act", "id", "invalid"]).code, 2);
+    assert_eq!(daemon.run(&["for-you", "undo"]).code, 2);
+    assert_eq!(daemon.run(&["for-you", "log", "extra"]).code, 2);
     assert_eq!(daemon.run(&["for-you", "dismiss"]).code, 2);
     assert_eq!(daemon.run(&["for-you", "weird"]).code, 2);
 

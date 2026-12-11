@@ -39,10 +39,13 @@ pub fn for_you_command(ctx: &mut Context) -> Result<i32, CliError> {
         Some("add") => add_for_you(ctx),
         Some("open") => open_for_you(ctx),
         Some("done") => done_for_you(ctx),
+        Some("act") => act_for_you(ctx),
+        Some("undo") => undo_for_you(ctx),
+        Some("log") => log_for_you(ctx),
         Some("dismiss") => dismiss_for_you(ctx),
-        Some(other) => Err(CliError::usage(format!(
-            "ghost for-you does not know \"{other}\"; use no subcommand, add <title>, open <id>, done <id>, or dismiss <id>."
-        ))),
+        Some(other) => {
+            Err(CliError::usage(format!("ghost for-you does not know \"{other}\"; use no subcommand, add, open, done, act, undo, log, or dismiss.")))
+        }
     }
 }
 
@@ -117,6 +120,71 @@ fn done_for_you(ctx: &mut Context) -> Result<i32, CliError> {
     let id = ctx.parsed.positionals[1].clone();
     let body = ctx.request("POST", "/api/for-you/done", Some(&json!({ "id": id })))?;
     ctx.emit(&body, || Rendered::Secondary(format!("Completed {id}.\n")));
+    Ok(EXIT_SUCCESS)
+}
+
+fn act_for_you(ctx: &mut Context) -> Result<i32, CliError> {
+    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you act")?;
+    if ctx.parsed.positionals.len() != 3 {
+        return Err(CliError::usage("ghost for-you act <id> <archive|spam|trash|block>"));
+    }
+    let id = ctx.parsed.positionals[1].clone();
+    let action = ctx.parsed.positionals[2].clone();
+    if !crate::config::SOURCE_ACTIONS.contains(&action.as_str()) {
+        return Err(CliError::usage("ghost for-you act <id> <archive|spam|trash|block>"));
+    }
+    let body = ctx.request("POST", "/api/for-you/act", Some(&json!({ "id": id, "action": action })))?;
+    let entry_id = body["entry"]["id"].as_str().unwrap_or("");
+    ctx.emit(&body, || Rendered::Secondary(format!("Ran {action} on {id} ({entry_id}).\n")));
+    Ok(EXIT_SUCCESS)
+}
+
+fn undo_for_you(ctx: &mut Context) -> Result<i32, CliError> {
+    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you undo")?;
+    if ctx.parsed.positionals.len() != 2 {
+        return Err(CliError::usage("ghost for-you undo <action-id>"));
+    }
+    let id = ctx.parsed.positionals[1].clone();
+    let body = ctx.request("POST", "/api/for-you/undo", Some(&json!({ "id": id })))?;
+    ctx.emit(&body, || Rendered::Secondary(format!("Undid {id}.\n")));
+    Ok(EXIT_SUCCESS)
+}
+
+fn format_action_line(entry: &Value) -> String {
+    let dry = entry["dryRun"].as_bool().unwrap_or(false);
+    let undone = entry["undone"].as_bool().unwrap_or(false);
+    let action = entry["action"].as_str().unwrap_or("");
+    let state = if undone {
+        format!("undone {action}")
+    } else if dry {
+        format!("would {action}")
+    } else {
+        action.to_string()
+    };
+    let source = entry["source"].as_str().unwrap_or("");
+    let conf = (entry["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
+    let from = entry["from"].as_str().unwrap_or("");
+    let who = if from.is_empty() { String::new() } else { format!("{from}: ") };
+    let title = entry["title"].as_str().unwrap_or("");
+    let id = entry["id"].as_str().unwrap_or("");
+    format!("[{state} · {source} · {conf}%] {who}{title}  ({id})")
+}
+
+fn log_for_you(ctx: &mut Context) -> Result<i32, CliError> {
+    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you log")?;
+    if ctx.parsed.positionals.len() != 1 {
+        return Err(CliError::usage("ghost for-you log [--json] [-q]"));
+    }
+    let body = ctx.request("GET", "/api/for-you/actions", None)?;
+    let actions = body["actions"].as_array().map(Vec::as_slice).unwrap_or_default();
+    ctx.emit(&body, || {
+        if actions.is_empty() {
+            return Rendered::Both { human: "No For you actions logged.\n".to_string(), quiet: String::new() };
+        }
+        let lines: Vec<String> = actions.iter().map(format_action_line).collect();
+        let text = format!("{}\n", lines.join("\n"));
+        Rendered::Both { human: text.clone(), quiet: text }
+    });
     Ok(EXIT_SUCCESS)
 }
 

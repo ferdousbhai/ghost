@@ -386,6 +386,11 @@ impl ConversationHost {
         crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home)
     }
 
+    fn configured_sources(&self) -> std::collections::BTreeMap<String, crate::config::SourceConfig> {
+        let path = crate::config::config_path(&self.inner.env, &self.inner.owner_home);
+        crate::config::read_sources(&path).unwrap_or_default()
+    }
+
     fn decide_internal(
         &self,
         request: &crate::decision::DecisionRequest,
@@ -433,13 +438,23 @@ impl ConversationHost {
         });
     }
 
-    /// Force a fresh For you candidate scan and decision-model pass.
+    /// Force a fresh For you candidate scan, decision-model pass, and auto-action evaluation.
     pub fn refresh_for_you(&self, abort: &Abort) -> crate::for_you::Snapshot {
         let documents = self.documents_dir();
         let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
         let workers = self.workers();
+        let sources = self.configured_sources();
         let has_decision = self.deciding().is_some();
-        let snapshot = self.inner.for_you.refresh(&documents, &inbox_items, &workers, has_decision, &|req, a| self.decide_internal(req, a), abort);
+        let ctx = crate::for_you::RefreshContext {
+            documents: &documents,
+            inbox_items: &inbox_items,
+            workers: &workers,
+            sources: &sources,
+            env: &self.inner.env,
+            owner_home: &self.inner.owner_home,
+            has_decision_model: has_decision,
+        };
+        let snapshot = self.inner.for_you.refresh(&ctx, &|req, a| self.decide_internal(req, a), abort);
         self.publish();
         snapshot
     }
@@ -482,6 +497,37 @@ impl ConversationHost {
             self.announce();
         }
         Ok(ticked)
+    }
+
+    /// Recent auto-executed and shadow-mode (`dryRun`) For you actions.
+    pub fn for_you_actions(&self) -> Vec<crate::for_you::ActionEntry> {
+        self.inner.for_you.action_log()
+    }
+
+    /// Execute a configured source action (`archive`, `spam`, `trash`, `block`) on a For you item.
+    pub fn act_for_you(&self, id: &str, action: &str, abort: &Abort) -> Result<crate::for_you::ActionEntry> {
+        let sources = self.configured_sources();
+        let entry = self.inner.for_you.act(id, action, &sources, &self.inner.env, &self.inner.owner_home, abort).map_err(|err| match err {
+            crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
+            crate::for_you::ActError::Unconfigured(msg) => GhostError::new("action_unconfigured", msg, 409),
+            crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
+        })?;
+        self.publish();
+        self.announce();
+        Ok(entry)
+    }
+
+    /// Reverse a logged For you action via `undo_<action>` (or dismiss a shadow proposal) and protect its sender.
+    pub fn undo_for_you(&self, action_id: &str, abort: &Abort) -> Result<crate::for_you::ActionEntry> {
+        let sources = self.configured_sources();
+        let entry = self.inner.for_you.undo(action_id, &sources, &self.inner.env, &self.inner.owner_home, abort).map_err(|err| match err {
+            crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
+            crate::for_you::ActError::Unconfigured(msg) => GhostError::new("undo_unavailable", msg, 409),
+            crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
+        })?;
+        self.publish();
+        self.announce();
+        Ok(entry)
     }
 
     /// Whose ghost this is and where (`identity.rs`).

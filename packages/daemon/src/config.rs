@@ -147,12 +147,22 @@ fn app_origin(value: &Value) -> Option<String> {
     (host_ok(host) && port_ok).then(|| text.to_string())
 }
 
+/// Supported declarative source action names (CONTRACTS.md "For you").
+pub const SOURCE_ACTIONS: [&str; 4] = ["archive", "spam", "trash", "block"];
+const SOURCE_ACTION_KEYS: [&str; 8] = ["archive", "spam", "trash", "block", "undo_archive", "undo_spam", "undo_trash", "undo_block"];
+
 /// One periodic read-only snapshot source in `config.json` (`sources`, CONTRACTS.md "For you").
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SourceConfig {
     pub command: Vec<String>,
     pub every: Duration,
     pub app: Option<String>,
+    /// Declarative CLI argv templates (`archive`, `spam`, `trash`, `block`, `undo_*`) using `{id}` / `{from}`.
+    pub actions: BTreeMap<String, Vec<String>>,
+    /// Confidence thresholds (`0.50..=1.00`) for automatic triage per action name.
+    pub auto: BTreeMap<String, f64>,
+    /// Shadow mode (default `true`): logs proposed auto-actions without executing until explicitly set `false`.
+    pub dry_run: bool,
 }
 
 const DEFAULT_SOURCE_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -197,7 +207,7 @@ fn parse_source_every(raw: &Value, path: &str) -> Result<Duration, String> {
 fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfig>, String> {
     let wrong = || {
         format!(
-            "{path}: \"sources\" must map a source's name (lowercase letters, digits and hyphens) to {{ \"command\": [...], \"every\"?: \"5m\", \"app\"?: \"...\" }}."
+            "{path}: \"sources\" must map a source's name (lowercase letters, digits and hyphens) to {{ \"command\": [...], \"every\"?: \"5m\", \"app\"?: \"...\", \"actions\"?: {{...}}, \"auto\"?: {{...}}, \"dryRun\"?: true }}."
         )
     };
     let entries = raw.as_object().ok_or_else(wrong)?;
@@ -208,7 +218,7 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
         }
         let obj = spec.as_object().ok_or_else(wrong)?;
         let within = format!("sources.{name}.");
-        only_keys(obj, &["command", "every", "app"], &within, path)?;
+        only_keys(obj, &["command", "every", "app", "actions", "auto", "dryRun"], &within, path)?;
         let command: Vec<String> = obj
             .get("command")
             .and_then(Value::as_array)
@@ -230,7 +240,39 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
             }
             None => None,
         };
-        parsed.insert(name.clone(), SourceConfig { command, every, app });
+        let mut actions = BTreeMap::new();
+        if let Some(raw_actions) = obj.get("actions") {
+            let map = raw_actions.as_object().ok_or_else(|| format!("{path}: \"sources.{name}.actions\" must be a JSON object."))?;
+            only_keys(map, &SOURCE_ACTION_KEYS, &format!("sources.{name}.actions."), path)?;
+            for (act_name, cmd_val) in map {
+                let argv: Vec<String> = cmd_val
+                    .as_array()
+                    .and_then(|words| words.iter().map(|w| w.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect())
+                    .filter(|words: &Vec<String>| !words.is_empty())
+                    .ok_or_else(|| format!("{path}: \"sources.{name}.actions.{act_name}\" must be a non-empty list of strings."))?;
+                actions.insert(act_name.clone(), argv);
+            }
+        }
+        let mut auto = BTreeMap::new();
+        if let Some(raw_auto) = obj.get("auto") {
+            let map = raw_auto.as_object().ok_or_else(|| format!("{path}: \"sources.{name}.auto\" must be a JSON object."))?;
+            only_keys(map, &SOURCE_ACTIONS, &format!("sources.{name}.auto."), path)?;
+            for (act_name, threshold_val) in map {
+                let threshold = threshold_val
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (0.50..=1.0).contains(v))
+                    .ok_or_else(|| format!("{path}: \"sources.{name}.auto.{act_name}\" must be a number from 0.50 to 1.00."))?;
+                if !actions.contains_key(act_name) {
+                    return Err(format!("{path}: \"sources.{name}.auto.{act_name}\" requires \"sources.{name}.actions.{act_name}\"."));
+                }
+                auto.insert(act_name.clone(), threshold);
+            }
+        }
+        let dry_run = match obj.get("dryRun") {
+            Some(raw_dry) => raw_dry.as_bool().ok_or_else(|| format!("{path}: \"sources.{name}.dryRun\" must be a boolean."))?,
+            None => true,
+        };
+        parsed.insert(name.clone(), SourceConfig { command, every, app, actions, auto, dry_run });
     }
     Ok(parsed)
 }
@@ -318,7 +360,7 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
 }
 
 /// The config file: `$GHOSTD_CONFIG`, else the XDG one.
-fn config_path(env: &Env, home: &Path) -> PathBuf {
+pub(crate) fn config_path(env: &Env, home: &Path) -> PathBuf {
     var(env, "GHOSTD_CONFIG").map(|path| expand_home(path, home)).unwrap_or_else(|| default_config_path(env, home))
 }
 
@@ -792,14 +834,26 @@ mod tests {
         let (dir, env) = scratch(Some(json!({
             "sources": {
                 "github": { "command": ["gh", "api", "notifications?participating=true"] },
-                "icloud-cal": { "command": ["icloud", "calendar", "list", "--range", "today", "--quiet"], "every": "15m", "app": "icloud" }
+                "icloud-cal": { "command": ["icloud", "calendar", "list", "--range", "today", "--quiet"], "every": "15m", "app": "icloud" },
+                "mail": {
+                    "command": ["cloudmail", "inbox", "--unread", "--quiet"],
+                    "actions": {
+                        "archive": ["cloudmail", "thread", "archive", "{id}"],
+                        "undo_archive": ["cloudmail", "thread", "unarchive", "{id}"]
+                    },
+                    "auto": { "archive": 0.90 }
+                }
             }
         })));
         let sources = read_sources(&load(&dir, &env).unwrap().config_path).unwrap();
         assert_eq!(sources["github"].every, Duration::from_secs(300));
         assert_eq!(sources["github"].app, None);
+        assert!(sources["github"].dry_run);
         assert_eq!(sources["icloud-cal"].every, Duration::from_secs(900));
         assert_eq!(sources["icloud-cal"].app.as_deref(), Some("icloud"));
+        assert_eq!(sources["mail"].actions["archive"], ["cloudmail", "thread", "archive", "{id}"]);
+        assert_eq!(sources["mail"].auto["archive"], 0.90);
+        assert!(sources["mail"].dry_run);
 
         for wrong in [
             json!([]),
@@ -810,6 +864,11 @@ mod tests {
             json!({ "gh": { "command": ["gh"], "every": "5d" } }),
             json!({ "gh": { "command": ["gh"], "app": "-bad" } }),
             json!({ "gh": { "command": ["gh"], "extra": 1 } }),
+            json!({ "gh": { "command": ["gh"], "actions": { "delete": ["rm", "{id}"] } } }),
+            json!({ "gh": { "command": ["gh"], "actions": { "archive": [] } } }),
+            json!({ "gh": { "command": ["gh"], "auto": { "archive": 0.90 } } }),
+            json!({ "gh": { "command": ["gh"], "actions": { "archive": ["x", "{id}"] }, "auto": { "archive": 0.30 } } }),
+            json!({ "gh": { "command": ["gh"], "dryRun": "yes" } }),
         ] {
             rewrite(&dir, json!({ "sources": wrong }));
             assert!(load(&dir, &env).is_err(), "{wrong}");

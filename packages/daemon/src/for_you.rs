@@ -6,8 +6,11 @@
 //! so the LLM receives focused `<for-you>` context instead of raw bulk noise.
 use crate::abort::Abort;
 use crate::clock;
+use crate::config::{SOURCE_ACTIONS, SourceConfig};
 use crate::decision::{DecisionItem, DecisionRequest, DecisionResponse};
+use crate::env::Env;
 use crate::inbox::Item as InboxItem;
+use crate::process::{ProcessOptions, run_process};
 use crate::text;
 use crate::workers::Worker;
 use serde_json::{Map, Value, json};
@@ -164,6 +167,10 @@ const MAX_REMINDER_FILE_BYTES: u64 = 128 * 1_024;
 const MAX_POSTED: usize = 50;
 const MAX_CACHED_SCORES: usize = 1_000;
 const MAX_DISMISSED: usize = 1_000;
+const MAX_ACTION_LOG: usize = 200;
+const MAX_PROTECTED_SENDERS: usize = 500;
+const MAX_RECENT_ACTIONS: usize = 12;
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_AMBIENT_ITEMS: usize = 25;
 const MAX_UNSCORED_BATCH: usize = 80;
 const MAX_TURN_CANDIDATES: usize = 40;
@@ -188,6 +195,8 @@ pub struct Candidate {
     pub source: String,
     pub title: String,
     pub from: String,
+    pub from_address: Option<String>,
+    pub raw_id: Option<String>,
     pub snippet: String,
     pub due: Option<String>,
     pub at: i64,
@@ -202,6 +211,8 @@ struct CachedScore {
     action: String,
     confidence: f64,
     priority: f64,
+    safety_risk: f64,
+    block_prob: f64,
     scored_at: i64,
 }
 
@@ -212,6 +223,8 @@ impl CachedScore {
             "action": self.action,
             "confidence": self.confidence,
             "priority": self.priority,
+            "safetyRisk": self.safety_risk,
+            "blockProb": self.block_prob,
             "scoredAt": self.scored_at,
         })
     }
@@ -222,13 +235,83 @@ impl CachedScore {
             action: value["action"].as_str()?.to_string(),
             confidence: value["confidence"].as_f64().unwrap_or(0.0),
             priority: value["priority"].as_f64()?,
+            safety_risk: value["safetyRisk"].as_f64().unwrap_or(0.0),
+            block_prob: value["blockProb"].as_f64().unwrap_or(0.0),
             scored_at: value["scoredAt"].as_i64().unwrap_or(0),
         })
     }
 
     fn passes_ambient(&self) -> bool {
-        self.keep >= 0.45 || self.priority >= 2.0 || self.action == "handle"
+        self.keep >= 0.45 || self.priority >= 2.0 || self.action == "handle" || self.safety_risk >= 0.25
     }
+}
+
+/// One executed or shadow-mode (`dryRun`) autonomous/manual action entry in the undoable ledger.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionEntry {
+    pub id: String,
+    pub item_id: String,
+    pub raw_id: String,
+    pub source: String,
+    pub action: String,
+    pub title: String,
+    pub from: String,
+    pub from_address: Option<String>,
+    pub confidence: f64,
+    pub dry_run: bool,
+    pub undone: bool,
+    pub can_undo: bool,
+    pub at: i64,
+}
+
+impl ActionEntry {
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "id": self.id,
+            "itemId": self.item_id,
+            "rawId": self.raw_id,
+            "source": self.source,
+            "action": self.action,
+            "title": self.title,
+            "from": self.from,
+            "confidence": (self.confidence * 1000.0).round() / 1000.0,
+            "dryRun": self.dry_run,
+            "undone": self.undone,
+            "canUndo": self.can_undo,
+            "at": self.at,
+        });
+        if let Some(addr) = &self.from_address {
+            obj["fromAddress"] = Value::String(addr.clone());
+        }
+        obj
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let s = |key: &str| value[key].as_str().map(str::to_string);
+        Some(Self {
+            id: s("id")?,
+            item_id: s("itemId")?,
+            raw_id: s("rawId").unwrap_or_default(),
+            source: s("source")?,
+            action: s("action")?,
+            title: s("title")?,
+            from: s("from").unwrap_or_default(),
+            from_address: s("fromAddress"),
+            confidence: value["confidence"].as_f64().unwrap_or(0.0),
+            dry_run: value["dryRun"].as_bool().unwrap_or(false),
+            undone: value["undone"].as_bool().unwrap_or(false),
+            can_undo: value["canUndo"].as_bool().unwrap_or(false),
+            at: value["at"].as_i64().unwrap_or(0),
+        })
+    }
+}
+
+/// Failure modes when executing or reversing a declarative source action.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActError {
+    NotFound(String),
+    Unconfigured(String),
+    Failed(String),
 }
 
 /// One item posted explicitly by a sub-agent, worker, or script (`POST /api/for-you`).
@@ -292,7 +375,10 @@ pub struct ForYouItem {
     pub priority: f64,
     pub keep: f64,
     pub confidence: f64,
+    pub safety_risk: f64,
     pub open: Option<OpenTarget>,
+    pub actions: Vec<String>,
+    pub recommended_action: Option<String>,
 }
 
 impl ForYouItem {
@@ -311,15 +397,23 @@ impl ForYouItem {
             "priority": (self.priority * 100.0).round() / 100.0,
             "keep": (self.keep * 1000.0).round() / 1000.0,
             "confidence": (self.confidence * 1000.0).round() / 1000.0,
+            "safetyRisk": (self.safety_risk * 1000.0).round() / 1000.0,
         });
         if let Some(open) = &self.open {
             obj["open"] = open.to_json();
+        }
+        if !self.actions.is_empty() {
+            obj["actions"] = json!(self.actions);
+        }
+        if let Some(rec) = &self.recommended_action {
+            obj["recommendedAction"] = Value::String(rec.clone());
         }
         obj
     }
 
     fn from_json(value: &Value) -> Option<Self> {
         let s = |key: &str| value[key].as_str().map(str::to_string);
+        let actions = value["actions"].as_array().map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         Some(Self {
             id: s("id")?,
             kind: s("kind")?,
@@ -334,7 +428,10 @@ impl ForYouItem {
             priority: value["priority"].as_f64().unwrap_or(1.0),
             keep: value["keep"].as_f64().unwrap_or(0.5),
             confidence: value["confidence"].as_f64().unwrap_or(0.0),
+            safety_risk: value["safetyRisk"].as_f64().unwrap_or(0.0),
             open: value.get("open").and_then(OpenTarget::from_json),
+            actions,
+            recommended_action: s("recommendedAction"),
         })
     }
 }
@@ -343,6 +440,7 @@ impl ForYouItem {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub items: Vec<ForYouItem>,
+    pub recent_actions: Vec<ActionEntry>,
     pub filtered: bool,
     pub filtered_count: usize,
     pub model: Option<String>,
@@ -353,6 +451,7 @@ impl Snapshot {
     pub fn to_json(&self) -> Value {
         json!({
             "items": self.items.iter().map(ForYouItem::to_json).collect::<Vec<_>>(),
+            "recentActions": self.recent_actions.iter().map(ActionEntry::to_json).collect::<Vec<_>>(),
             "filtered": self.filtered,
             "filteredCount": self.filtered_count,
             "model": self.model,
@@ -368,6 +467,9 @@ struct State {
     fingerprints: HashMap<String, String>,
     posted: Vec<PostedItem>,
     polled: BTreeMap<String, Vec<Candidate>>,
+    action_log: Vec<ActionEntry>,
+    acted_fingerprints: HashMap<String, String>,
+    protected_senders: HashSet<String>,
     snapshot: Snapshot,
 }
 
@@ -548,6 +650,8 @@ fn collect_reminders(documents: &Path) -> Vec<Candidate> {
                         source: list.clone(),
                         title,
                         from: String::new(),
+                        from_address: None,
+                        raw_id: None,
                         snippet,
                         due,
                         at: mtime,
@@ -643,6 +747,8 @@ fn collect_recent_notes(documents: &Path) -> Vec<Candidate> {
             source: rel,
             title,
             from: String::new(),
+            from_address: None,
+            raw_id: None,
             snippet,
             due: None,
             at: mtime_ms,
@@ -673,6 +779,8 @@ pub fn collect_candidates(
                 source: item.source.clone(),
                 title: item.title.clone(),
                 from: item.from.clone(),
+                from_address: extract_email_addr(&item.from),
+                raw_id: None,
                 snippet: item.snippet.clone(),
                 due: None,
                 at: item.at,
@@ -698,6 +806,8 @@ pub fn collect_candidates(
                 source: item.source.clone(),
                 title: clean_line(&item.line, MAX_TITLE),
                 from: clean_line(&item.from, MAX_FROM),
+                from_address: extract_email_addr(&item.from),
+                raw_id: Some(item.id.clone()),
                 snippet: String::new(),
                 due: None,
                 at: item.at,
@@ -723,6 +833,8 @@ pub fn collect_candidates(
                 source: worker.name.clone(),
                 title: clean_line(&worker.task, MAX_TITLE),
                 from: String::new(),
+                from_address: None,
+                raw_id: None,
                 snippet: "Running background worker".to_string(),
                 due: None,
                 at: worker.since.map_or(0, |s| s as i64 * 1000),
@@ -770,13 +882,28 @@ fn ambient_questions() -> Map<String, Value> {
         },
         "action": {
             "type": "choice",
-            "instructions": "What action best fits this item?",
+            "instructions": "What disposition best fits this item?",
             "criteria": {
                 "handle": "Needs reply, review, decision, or action",
                 "fyi": "Useful context to keep in view, no immediate action needed",
                 "archive": "Routine notice, receipt, or newsletter to archive",
-                "spam": "Unsolicited bulk marketing or junk",
-                "block": "Scam, phishing, or repeated unwanted sender to block"
+                "junk": "Unsolicited bulk marketing, spam, scam, or phishing"
+            }
+        },
+        "safety_risk": {
+            "type": "bool",
+            "instructions": "Could hiding, archiving, or trashing this lose a real human message, 2FA/security code, bank or legal notice, tax invoice, or travel confirmation?",
+            "criteria": {
+                "true": "Potentially important, security-sensitive, financial/legal, or personal human message",
+                "false": "Clearly routine automated noise, promo, marketing, or low-stakes newsletter safe to clear"
+            }
+        },
+        "block_sender": {
+            "type": "bool",
+            "instructions": "Is this a scam, phishing attempt, or repeated unwanted sender that should be blocked?",
+            "criteria": {
+                "true": "Malicious, phishing, or egregious unsolicited spam sender",
+                "false": "Legitimate service, human contact, or ordinary mailing list"
             }
         },
         "priority": {
@@ -811,19 +938,66 @@ fn relevance_questions() -> Map<String, Value> {
     .unwrap()
 }
 
+/// Extract a clean email address from `"Name <addr@domain>"` or `"addr@domain"`.
+pub(crate) fn extract_email_addr(raw: &str) -> Option<String> {
+    let candidate =
+        if let Some((_, after)) = raw.split_once('<') { after.split_once('>').map_or(after, |(inside, _)| inside).trim() } else { raw.trim() };
+    let valid = !candidate.is_empty()
+        && candidate.len() <= 254
+        && !candidate.starts_with('-')
+        && candidate.contains('@')
+        && !candidate.chars().any(|c| c.is_whitespace() || c.is_control());
+    valid.then(|| candidate.to_string())
+}
+
+fn sender_key(source: &str, from: &str, from_address: Option<&str>) -> Option<String> {
+    let who = from_address.filter(|s| !s.trim().is_empty()).unwrap_or(from).trim();
+    (!who.is_empty()).then(|| format!("{source}:{}", who.to_ascii_lowercase()))
+}
+
 fn parse_ambient_score(result: &Value, now: i64) -> Option<CachedScore> {
     if result["ok"] != Value::Bool(true) {
         return None;
     }
     let answers = result["answers"].as_object()?;
     let keep = answers.get("keep").and_then(|v| v["probability"].as_f64()).unwrap_or(0.5);
-    let action = answers.get("action").and_then(|v| v["choice"].as_str()).unwrap_or("fyi").to_string();
+    let raw_action = answers.get("action").and_then(|v| v["choice"].as_str()).unwrap_or("fyi");
     let confidence = answers.get("action").and_then(|v| v["confidence"].as_f64()).unwrap_or(keep);
     let priority = answers.get("priority").and_then(|v| v["score"].as_f64()).unwrap_or(1.0);
-    Some(CachedScore { keep, action, confidence, priority, scored_at: now })
+    let safety_risk = answers.get("safety_risk").and_then(|v| v["probability"].as_f64()).unwrap_or(0.0);
+    let block_prob = answers.get("block_sender").and_then(|v| v["probability"].as_f64()).unwrap_or(0.0);
+    let action = match raw_action {
+        "junk" => {
+            if block_prob >= 0.70 {
+                "block".to_string()
+            } else {
+                "spam".to_string()
+            }
+        }
+        other => other.to_string(),
+    };
+    Some(CachedScore { keep, action, confidence, priority, safety_risk, block_prob, scored_at: now })
 }
 
-fn item_from_score(candidate: &Candidate, score: Option<&CachedScore>) -> ForYouItem {
+fn available_actions(source: &str, sources: &BTreeMap<String, SourceConfig>) -> Vec<String> {
+    let Some(spec) = sources.get(source) else { return Vec::new() };
+    SOURCE_ACTIONS.iter().filter(|name| spec.actions.contains_key(**name)).map(|s| (*s).to_string()).collect()
+}
+
+fn recommend_action(score: Option<&CachedScore>, configured: &[String]) -> Option<String> {
+    let score = score?;
+    let pick = |wanted: &[&str]| wanted.iter().find(|w| configured.iter().any(|c| c == **w)).map(|s| (*s).to_string());
+    match score.action.as_str() {
+        "archive" => pick(&["archive"]),
+        "spam" => pick(&["spam", "trash", "archive"]),
+        "block" => pick(&["block", "spam", "trash"]),
+        _ => None,
+    }
+}
+
+fn item_from_score(candidate: &Candidate, score: Option<&CachedScore>, sources: &BTreeMap<String, SourceConfig>) -> ForYouItem {
+    let actions = if candidate.raw_id.is_some() { available_actions(&candidate.source, sources) } else { Vec::new() };
+    let recommended_action = recommend_action(score, &actions);
     match score {
         Some(score) => ForYouItem {
             id: candidate.id.clone(),
@@ -839,7 +1013,10 @@ fn item_from_score(candidate: &Candidate, score: Option<&CachedScore>) -> ForYou
             priority: score.priority,
             keep: score.keep,
             confidence: score.confidence,
+            safety_risk: score.safety_risk,
             open: candidate.open.clone(),
+            actions,
+            recommended_action,
         },
         None => ForYouItem {
             id: candidate.id.clone(),
@@ -855,9 +1032,62 @@ fn item_from_score(candidate: &Candidate, score: Option<&CachedScore>) -> ForYou
             priority: if candidate.kind == "worker" || candidate.due.is_some() { 2.0 } else { 1.0 },
             keep: 0.5,
             confidence: 0.0,
+            safety_risk: 0.0,
             open: candidate.open.clone(),
+            actions,
+            recommended_action: None,
         },
     }
+}
+
+fn substitute_template(template: &[String], raw_id: &str, from_val: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(template.len());
+    for token in template {
+        let mut word = token.clone();
+        if word.contains("{id}") {
+            if !valid_open_arg(raw_id) {
+                return Err("Item has an invalid native id for action command.".to_string());
+            }
+            if word != "{id}" && (raw_id.chars().any(char::is_whitespace) || raw_id.contains("..")) {
+                return Err("Item id is unsafe inside a path argument.".to_string());
+            }
+            word = word.replace("{id}", raw_id);
+        }
+        if word.contains("{from}") {
+            let clean_from = from_val.trim();
+            if clean_from.is_empty() || clean_from.len() > 320 || clean_from.starts_with('-') || clean_from.chars().any(char::is_control) {
+                return Err("Item has no valid sender for `{from}` action command.".to_string());
+            }
+            word = word.replace("{from}", clean_from);
+        }
+        out.push(word);
+    }
+    Ok(out)
+}
+
+fn run_action_template(template: &[String], raw_id: &str, from_val: &str, cwd: &Path, env: &Env, abort: &Abort) -> Result<(), String> {
+    let argv_owned = substitute_template(template, raw_id, from_val)?;
+    let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+    let mut output = String::new();
+    let exit = run_process(
+        ProcessOptions { argv: &argv, cwd, env, abort, timeout: Some(ACTION_TIMEOUT), stdin: None, merge_stderr: true, tick: false },
+        |chunk| {
+            if output.len() < 4096 {
+                output.push_str(chunk);
+            }
+        },
+    );
+    if exit.code == Some(0) && exit.signal.is_none() && exit.spawn_error.is_none() && !exit.timed_out {
+        return Ok(());
+    }
+    if let Some(err) = exit.spawn_error {
+        return Err(format!("Failed to start {}: {err}", argv[0]));
+    }
+    if exit.timed_out {
+        return Err(format!("Action command {} timed out.", argv[0]));
+    }
+    let detail = clean_line(if output.trim().is_empty() { &exit.stderr } else { &output }, 160);
+    Err(format!("Action command {} failed (exit {:?}): {detail}", argv[0], exit.code))
 }
 
 fn escape_for_you_tag(text: &str) -> String {
@@ -907,6 +1137,17 @@ pub fn format_turn_block(items: &[ForYouItem], filtered_count: usize) -> Option<
     ))
 }
 
+/// Inputs for an ambient `ForYou::refresh` pass.
+pub struct RefreshContext<'a> {
+    pub documents: &'a Path,
+    pub inbox_items: &'a [InboxItem],
+    pub workers: &'a [Worker],
+    pub sources: &'a BTreeMap<String, SourceConfig>,
+    pub env: &'a Env,
+    pub owner_home: &'a Path,
+    pub has_decision_model: bool,
+}
+
 impl ForYou {
     /// Load `for-you.json` from `path`; a missing or unreadable file starts empty.
     pub fn open(path: PathBuf) -> Self {
@@ -931,9 +1172,25 @@ impl ForYou {
             if let Some(posted) = saved["posted"].as_array() {
                 state.posted = posted.iter().filter_map(PostedItem::from_json).take(MAX_POSTED).collect();
             }
+            if let Some(log) = saved["actionLog"].as_array() {
+                state.action_log = log.iter().filter_map(ActionEntry::from_json).take(MAX_ACTION_LOG).collect();
+            }
+            if let Some(acted) = saved["actedFingerprints"].as_object() {
+                for (fp, act_id) in acted {
+                    if let Some(act_id) = act_id.as_str() {
+                        state.acted_fingerprints.insert(fp.clone(), act_id.to_string());
+                    }
+                }
+            }
+            if let Some(protected) = saved["protectedSenders"].as_array() {
+                for entry in protected.iter().filter_map(Value::as_str).take(MAX_PROTECTED_SENDERS) {
+                    state.protected_senders.insert(entry.to_string());
+                }
+            }
             if let Some(items) = saved["items"].as_array() {
                 state.snapshot.items = items.iter().filter_map(ForYouItem::from_json).collect();
             }
+            state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
             state.snapshot.filtered = saved["filtered"].as_bool().unwrap_or(false);
             state.snapshot.filtered_count = saved["filteredCount"].as_u64().unwrap_or(0) as usize;
             state.snapshot.model = saved["model"].as_str().map(str::to_string);
@@ -945,10 +1202,16 @@ impl ForYou {
     fn save(&self, state: &State) {
         let scores: Map<String, Value> = state.scores.iter().map(|(fp, score)| (fp.clone(), score.to_json())).collect();
         let dismissed: Map<String, Value> = state.dismissed.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
+        let acted: Map<String, Value> = state.acted_fingerprints.iter().map(|(fp, id)| (fp.clone(), Value::String(id.clone()))).collect();
+        let mut protected: Vec<&String> = state.protected_senders.iter().collect();
+        protected.sort();
         let body = json!({
             "scores": scores,
             "dismissed": dismissed,
             "posted": state.posted.iter().map(PostedItem::to_json).collect::<Vec<_>>(),
+            "actionLog": state.action_log.iter().map(ActionEntry::to_json).collect::<Vec<_>>(),
+            "actedFingerprints": acted,
+            "protectedSenders": protected,
             "items": state.snapshot.items.iter().map(ForYouItem::to_json).collect::<Vec<_>>(),
             "filtered": state.snapshot.filtered,
             "filteredCount": state.snapshot.filtered_count,
@@ -973,6 +1236,28 @@ impl ForYou {
                 state.dismissed.remove(&key);
             }
         }
+        if state.acted_fingerprints.len() > MAX_CACHED_SCORES {
+            let extra = state.acted_fingerprints.len() - MAX_CACHED_SCORES;
+            let keys: Vec<String> = state.acted_fingerprints.keys().take(extra).cloned().collect();
+            for key in keys {
+                state.acted_fingerprints.remove(&key);
+            }
+        }
+        if state.action_log.len() > MAX_ACTION_LOG {
+            state.action_log.truncate(MAX_ACTION_LOG);
+        }
+        if state.protected_senders.len() > MAX_PROTECTED_SENDERS {
+            let extra = state.protected_senders.len() - MAX_PROTECTED_SENDERS;
+            let keys: Vec<String> = state.protected_senders.iter().take(extra).cloned().collect();
+            for key in keys {
+                state.protected_senders.remove(&key);
+            }
+        }
+    }
+
+    /// Recent auto-executed and shadow-mode (`dryRun`) action ledger entries, newest first.
+    pub fn action_log(&self) -> Vec<ActionEntry> {
+        self.state.lock().unwrap().action_log.clone()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1106,30 +1391,282 @@ impl ForYou {
         (known, Some(resp.model), true)
     }
 
+    /// Evaluate and execute (or record in `dryRun` shadow mode) eligible autonomous source actions.
+    /// Returns the set of item ids actually executed and removed so they leave the active feed immediately.
+    fn evaluate_auto_actions(
+        &self,
+        active: &[Candidate],
+        scores: &HashMap<String, CachedScore>,
+        sources: &BTreeMap<String, SourceConfig>,
+        env: &Env,
+        owner_home: &Path,
+        abort: &Abort,
+    ) -> HashSet<String> {
+        let mut executed_ids = HashSet::new();
+        if sources.is_empty() {
+            return executed_ids;
+        }
+        let (already_acted, protected) = {
+            let state = self.state.lock().unwrap();
+            (state.acted_fingerprints.clone(), state.protected_senders.clone())
+        };
+        let mut new_entries: Vec<(String, ActionEntry, bool)> = Vec::new();
+        for candidate in active {
+            if abort.is_aborted() || candidate.kind != "source" {
+                continue;
+            }
+            let Some(raw_id) = candidate.raw_id.as_deref() else { continue };
+            let Some(spec) = sources.get(&candidate.source) else { continue };
+            if spec.auto.is_empty() || already_acted.contains_key(&candidate.fingerprint) {
+                continue;
+            }
+            if sender_key(&candidate.source, &candidate.from, candidate.from_address.as_deref()).is_some_and(|k| protected.contains(&k)) {
+                continue;
+            }
+            let Some(score) = scores.get(&candidate.fingerprint) else { continue };
+            let chosen: Option<&str> = match score.action.as_str() {
+                "archive" if score.safety_risk < 0.15 => spec.auto.contains_key("archive").then_some("archive"),
+                "block" if score.safety_risk < 0.10 => ["block", "spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)),
+                "spam" if score.safety_risk < 0.10 => ["spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)),
+                _ => None,
+            };
+            let Some(act_name) = chosen else { continue };
+            let Some(&threshold) = spec.auto.get(act_name) else { continue };
+            if score.confidence < threshold {
+                continue;
+            }
+            let Some(template) = spec.actions.get(act_name) else { continue };
+            let from_val = candidate.from_address.as_deref().unwrap_or(&candidate.from);
+            let act_id = format!("act-{}", &crate::random::uuid()[..8]);
+            if spec.dry_run {
+                let entry = ActionEntry {
+                    id: act_id,
+                    item_id: candidate.id.clone(),
+                    raw_id: raw_id.to_string(),
+                    source: candidate.source.clone(),
+                    action: act_name.to_string(),
+                    title: candidate.title.clone(),
+                    from: candidate.from.clone(),
+                    from_address: candidate.from_address.clone(),
+                    confidence: score.confidence,
+                    dry_run: true,
+                    undone: false,
+                    can_undo: false,
+                    at: clock::now_ms(),
+                };
+                new_entries.push((candidate.fingerprint.clone(), entry, false));
+            } else if run_action_template(template, raw_id, from_val, owner_home, env, abort).is_ok() {
+                let can_undo = spec.actions.contains_key(&format!("undo_{act_name}"));
+                let entry = ActionEntry {
+                    id: act_id,
+                    item_id: candidate.id.clone(),
+                    raw_id: raw_id.to_string(),
+                    source: candidate.source.clone(),
+                    action: act_name.to_string(),
+                    title: candidate.title.clone(),
+                    from: candidate.from.clone(),
+                    from_address: candidate.from_address.clone(),
+                    confidence: score.confidence,
+                    dry_run: false,
+                    undone: false,
+                    can_undo,
+                    at: clock::now_ms(),
+                };
+                executed_ids.insert(candidate.id.clone());
+                new_entries.push((candidate.fingerprint.clone(), entry, true));
+            }
+        }
+        if !new_entries.is_empty() {
+            let mut state = self.state.lock().unwrap();
+            for (fp, entry, executed) in new_entries {
+                state.acted_fingerprints.insert(fp, entry.id.clone());
+                if executed && let Some(items) = state.polled.get_mut(&entry.source) {
+                    items.retain(|c| c.id != entry.item_id);
+                }
+                state.action_log.insert(0, entry);
+            }
+            Self::trim_caches(&mut state);
+            self.save(&state);
+        }
+        executed_ids
+    }
+
+    /// Manually run a configured source action (`archive`, `spam`, `trash`, `block`) on an item or shadow proposal.
+    pub fn act(
+        &self,
+        id: &str,
+        action: &str,
+        sources: &BTreeMap<String, SourceConfig>,
+        env: &Env,
+        owner_home: &Path,
+        abort: &Abort,
+    ) -> Result<ActionEntry, ActError> {
+        if !SOURCE_ACTIONS.contains(&action) {
+            return Err(ActError::Unconfigured(format!("Unsupported action \"{action}\".")));
+        }
+        struct ActionTarget {
+            item_id: String,
+            raw_id: String,
+            source: String,
+            title: String,
+            from: String,
+            from_address: Option<String>,
+            confidence: f64,
+            fingerprint: Option<String>,
+        }
+        // Locate target metadata either in polled candidates or an existing dry-run action entry.
+        let target = {
+            let state = self.state.lock().unwrap();
+            if let Some(cand) = state.polled.values().flatten().find(|c| c.id == id) {
+                let raw_id = cand.raw_id.clone().ok_or_else(|| ActError::NotFound(format!("Item {id} has no native action id.")))?;
+                let confidence = state.scores.get(&cand.fingerprint).map_or(1.0, |s| s.confidence);
+                ActionTarget {
+                    item_id: cand.id.clone(),
+                    raw_id,
+                    source: cand.source.clone(),
+                    title: cand.title.clone(),
+                    from: cand.from.clone(),
+                    from_address: cand.from_address.clone(),
+                    confidence,
+                    fingerprint: Some(cand.fingerprint.clone()),
+                }
+            } else if let Some(entry) = state.action_log.iter().find(|e| (e.item_id == id || e.id == id) && e.dry_run && !e.undone) {
+                ActionTarget {
+                    item_id: entry.item_id.clone(),
+                    raw_id: entry.raw_id.clone(),
+                    source: entry.source.clone(),
+                    title: entry.title.clone(),
+                    from: entry.from.clone(),
+                    from_address: entry.from_address.clone(),
+                    confidence: entry.confidence,
+                    fingerprint: None,
+                }
+            } else {
+                return Err(ActError::NotFound(format!("No actionable For you item matches {id}.")));
+            }
+        };
+        let ActionTarget { item_id, raw_id, source, title, from, from_address, confidence, fingerprint: fp_opt } = target;
+        let spec = sources.get(&source).ok_or_else(|| ActError::Unconfigured(format!("Source \"{source}\" is not configured.")))?;
+        let template =
+            spec.actions.get(action).ok_or_else(|| ActError::Unconfigured(format!("Source \"{source}\" has no \"{action}\" action configured.")))?;
+        let from_val = from_address.as_deref().unwrap_or(&from);
+        run_action_template(template, &raw_id, from_val, owner_home, env, abort).map_err(ActError::Failed)?;
+
+        let can_undo = spec.actions.contains_key(&format!("undo_{action}"));
+        let mut state = self.state.lock().unwrap();
+        // Explicit owner action un-protects this sender if it was previously protected.
+        if let Some(key) = sender_key(&source, &from, from_address.as_deref()) {
+            state.protected_senders.remove(&key);
+        }
+        // Promote an existing shadow-mode entry if one matched, else prepend a new entry.
+        let entry = if let Some(existing) = state.action_log.iter_mut().find(|e| (e.item_id == item_id || e.id == id) && e.dry_run && !e.undone) {
+            existing.action = action.to_string();
+            existing.dry_run = false;
+            existing.can_undo = can_undo;
+            existing.at = clock::now_ms();
+            existing.clone()
+        } else {
+            let entry = ActionEntry {
+                id: format!("act-{}", &crate::random::uuid()[..8]),
+                item_id: item_id.clone(),
+                raw_id,
+                source: source.clone(),
+                action: action.to_string(),
+                title,
+                from,
+                from_address,
+                confidence,
+                dry_run: false,
+                undone: false,
+                can_undo,
+                at: clock::now_ms(),
+            };
+            state.action_log.insert(0, entry.clone());
+            entry
+        };
+        if let Some(fp) = fp_opt {
+            state.acted_fingerprints.insert(fp, entry.id.clone());
+        }
+        if let Some(items) = state.polled.get_mut(&source) {
+            items.retain(|c| c.id != item_id);
+        }
+        state.snapshot.items.retain(|i| i.id != item_id);
+        state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+        Self::trim_caches(&mut state);
+        self.save(&state);
+        Ok(entry)
+    }
+
+    /// Reverse an executed action via `undo_<action>` (or dismiss a shadow proposal) and protect its sender.
+    pub fn undo(
+        &self,
+        action_id: &str,
+        sources: &BTreeMap<String, SourceConfig>,
+        env: &Env,
+        owner_home: &Path,
+        abort: &Abort,
+    ) -> Result<ActionEntry, ActError> {
+        let found = {
+            let state = self.state.lock().unwrap();
+            state.action_log.iter().find(|e| e.id == action_id).cloned()
+        }
+        .ok_or_else(|| ActError::NotFound(format!("No For you action matches {action_id}.")))?;
+        if found.undone {
+            return Ok(found);
+        }
+        if !found.dry_run {
+            let undo_key = format!("undo_{}", found.action);
+            let spec = sources.get(&found.source).ok_or_else(|| ActError::Unconfigured(format!("Source \"{}\" is not configured.", found.source)))?;
+            let template = spec
+                .actions
+                .get(&undo_key)
+                .ok_or_else(|| ActError::Unconfigured(format!("Source \"{}\" has no \"{undo_key}\" command configured.", found.source)))?;
+            let from_val = found.from_address.as_deref().unwrap_or(&found.from);
+            run_action_template(template, &found.raw_id, from_val, owner_home, env, abort).map_err(ActError::Failed)?;
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut updated = found.clone();
+        if let Some(entry) = state.action_log.iter_mut().find(|e| e.id == action_id) {
+            entry.undone = true;
+            entry.can_undo = false;
+            updated = entry.clone();
+        }
+        if let Some(key) = sender_key(&updated.source, &updated.from, updated.from_address.as_deref()) {
+            state.protected_senders.insert(key);
+        }
+        state.dismissed.remove(&updated.item_id);
+        state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+        Self::trim_caches(&mut state);
+        self.save(&state);
+        Ok(updated)
+    }
+
     /// Refresh the ambient For you feed from current sources using `decide` when a decision model is available.
     pub fn refresh(
         &self,
-        documents: &Path,
-        inbox_items: &[InboxItem],
-        workers: &[Worker],
-        has_decision_model: bool,
+        ctx: &RefreshContext<'_>,
         decide: &impl Fn(&DecisionRequest, &Abort) -> Result<DecisionResponse, String>,
         abort: &Abort,
     ) -> Snapshot {
         let posted = self.posted();
         let polled = self.polled();
-        let raw = collect_candidates(documents, inbox_items, &polled, workers, &posted);
+        let raw = collect_candidates(ctx.documents, ctx.inbox_items, &polled, ctx.workers, &posted);
         let active = self.filter_dismissed(raw);
-        let (scores, model, filtered) = self.ensure_ambient_scores(&active, has_decision_model, decide, abort);
+        let (scores, model, filtered) = self.ensure_ambient_scores(&active, ctx.has_decision_model, decide, abort);
+        let auto_executed =
+            if filtered { self.evaluate_auto_actions(&active, &scores, ctx.sources, ctx.env, ctx.owner_home, abort) } else { HashSet::new() };
 
         let mut kept: Vec<ForYouItem> = Vec::new();
         let mut filtered_count = 0usize;
         if filtered {
             for candidate in &active {
+                if auto_executed.contains(&candidate.id) {
+                    continue;
+                }
                 match scores.get(&candidate.fingerprint) {
-                    Some(score) if score.passes_ambient() => kept.push(item_from_score(candidate, Some(score))),
+                    Some(score) if score.passes_ambient() => kept.push(item_from_score(candidate, Some(score), ctx.sources)),
                     Some(_) => filtered_count += 1,
-                    None => kept.push(item_from_score(candidate, None)),
+                    None => kept.push(item_from_score(candidate, None, ctx.sources)),
                 }
             }
             kept.sort_by(|a, b| b.priority.total_cmp(&a.priority).then_with(|| b.keep.total_cmp(&a.keep)).then_with(|| b.at.cmp(&a.at)));
@@ -1137,18 +1674,21 @@ impl ForYou {
             // Without a decision model: surface posted worker updates, running workers, due reminders, inbox, and polled sources.
             for candidate in &active {
                 if candidate.kind == "worker" || candidate.kind == "inbox" || candidate.kind == "source" || candidate.due.is_some() {
-                    kept.push(item_from_score(candidate, scores.get(&candidate.fingerprint)));
+                    kept.push(item_from_score(candidate, scores.get(&candidate.fingerprint), ctx.sources));
                 }
             }
             kept.sort_by(|a, b| b.priority.total_cmp(&a.priority).then_with(|| b.at.cmp(&a.at)));
         }
         kept.truncate(MAX_AMBIENT_ITEMS);
 
-        let snapshot = Snapshot { items: kept, filtered, filtered_count, model, updated_at: Some(clock::now_iso()) };
         let mut state = self.state.lock().unwrap();
+        let recent_actions: Vec<ActionEntry> = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+        let snapshot = Snapshot { items: kept, recent_actions, filtered, filtered_count, model, updated_at: Some(clock::now_iso()) };
         state.fingerprints.clear();
         for candidate in &active {
-            state.fingerprints.insert(candidate.id.clone(), candidate.fingerprint.clone());
+            if !auto_executed.contains(&candidate.id) {
+                state.fingerprints.insert(candidate.id.clone(), candidate.fingerprint.clone());
+            }
         }
         state.snapshot = snapshot.clone();
         self.save(&state);
@@ -1258,11 +1798,12 @@ impl ForYou {
         }
         ambient.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
 
+        let empty_sources = BTreeMap::new();
         let mut selected = Vec::new();
         let mut used = HashSet::new();
         for (_, _, candidate) in relevant.into_iter().take(MAX_TURN_RELEVANT) {
             if used.insert(candidate.id.clone()) {
-                selected.push(item_from_score(candidate, scores.get(&candidate.fingerprint)));
+                selected.push(item_from_score(candidate, scores.get(&candidate.fingerprint), &empty_sources));
             }
         }
         for (_, _, candidate) in ambient.into_iter().take(MAX_TURN_AMBIENT) {
@@ -1270,7 +1811,7 @@ impl ForYou {
                 break;
             }
             if used.insert(candidate.id.clone()) {
-                selected.push(item_from_score(candidate, scores.get(&candidate.fingerprint)));
+                selected.push(item_from_score(candidate, scores.get(&candidate.fingerprint), &empty_sources));
             }
         }
 
@@ -1366,7 +1907,19 @@ mod tests {
             Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
         };
 
-        let snap = store.refresh(&scratch.docs(), &inbox, &workers, true, &decider, &Abort::new());
+        let empty_sources = BTreeMap::new();
+        let empty_env = Env::new();
+        let docs = scratch.docs();
+        let refresh_ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &inbox,
+            workers: &workers,
+            sources: &empty_sources,
+            env: &empty_env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+        let snap = store.refresh(&refresh_ctx, &decider, &Abort::new());
         assert!(snap.filtered);
         assert_eq!(snap.filtered_count, 1); // Promo email filtered out
         assert!(!snap.items.iter().any(|i| i.title.contains("50% OFF")));
@@ -1377,15 +1930,15 @@ mod tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Second refresh with unchanged items hits the fingerprint cache: 0 decision calls!
-        let _snap2 = store.refresh(&scratch.docs(), &inbox, &workers, true, &decider, &Abort::new());
+        let _snap2 = store.refresh(&refresh_ctx, &decider, &Abort::new());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         // Dismissing hides the item until restored with undo.
         store.dismiss("inbox:mail:2", false);
-        let after_dismiss = store.refresh(&scratch.docs(), &inbox, &workers, true, &decider, &Abort::new());
+        let after_dismiss = store.refresh(&refresh_ctx, &decider, &Abort::new());
         assert!(!after_dismiss.items.iter().any(|i| i.id == "inbox:mail:2"));
         assert!(store.dismiss("inbox:mail:2", true));
-        let restored = store.refresh(&scratch.docs(), &inbox, &workers, true, &decider, &Abort::new());
+        let restored = store.refresh(&refresh_ctx, &decider, &Abort::new());
         assert!(restored.items.iter().any(|i| i.id == "inbox:mail:2"));
     }
 
@@ -1482,5 +2035,177 @@ mod tests {
         let escape_id = format!("reminder:Escape:{}", &hash[..8]);
         assert!(tick_reminder(&scratch.docs(), &escape_id).is_err());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "- [ ] Do not touch\n");
+    }
+
+    #[test]
+    fn auto_actions_respect_dry_run_safety_risk_execute_undo_and_sender_protection() {
+        let scratch = Scratch::new();
+        let act_log_file = scratch.0.join("actions.log");
+        let stub = scratch.0.join("act.sh");
+        std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", act_log_file.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let stub_s = stub.to_string_lossy().into_owned();
+
+        let mut actions = BTreeMap::new();
+        actions.insert("archive".to_string(), vec![stub_s.clone(), "archive".into(), "{id}".into()]);
+        actions.insert("undo_archive".to_string(), vec![stub_s.clone(), "unarchive".into(), "{id}".into()]);
+        actions.insert("spam".to_string(), vec![stub_s.clone(), "spam".into(), "{id}".into()]);
+        actions.insert("block".to_string(), vec![stub_s.clone(), "block".into(), "{from}".into()]);
+        let mut auto = BTreeMap::new();
+        auto.insert("archive".to_string(), 0.90);
+
+        let make_sources = |dry_run: bool| {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "mail".to_string(),
+                SourceConfig {
+                    command: vec!["true".into()],
+                    every: Duration::from_secs(300),
+                    app: None,
+                    actions: actions.clone(),
+                    auto: auto.clone(),
+                    dry_run,
+                },
+            );
+            m
+        };
+
+        let store = ForYou::open(path(&scratch.0));
+        let receipt = Candidate {
+            id: "source:mail:r1".into(),
+            kind: "source".into(),
+            source: "mail".into(),
+            title: "Uber trip receipt".into(),
+            from: "Uber <noreply@uber.com>".into(),
+            from_address: Some("noreply@uber.com".into()),
+            raw_id: Some("r1".into()),
+            snippet: "$18 charged".into(),
+            due: None,
+            at: 1000,
+            fingerprint: fnv1a_hex(&["r1"]),
+            open: None,
+        };
+        let security_code = Candidate {
+            id: "source:mail:s1".into(),
+            kind: "source".into(),
+            source: "mail".into(),
+            title: "Your login verification code".into(),
+            from: "Bank <alert@bank.example>".into(),
+            from_address: Some("alert@bank.example".into()),
+            raw_id: Some("s1".into()),
+            snippet: "Code 123456".into(),
+            due: None,
+            at: 1001,
+            fingerprint: fnv1a_hex(&["s1"]),
+            open: None,
+        };
+        let scam = Candidate {
+            id: "source:mail:j1".into(),
+            kind: "source".into(),
+            source: "mail".into(),
+            title: "Claim your prize now".into(),
+            from: "Bad <scam@evil.biz>".into(),
+            from_address: Some("scam@evil.biz".into()),
+            raw_id: Some("j1".into()),
+            snippet: "Wire money".into(),
+            due: None,
+            at: 1002,
+            fingerprint: fnv1a_hex(&["j1"]),
+            open: None,
+        };
+        store.replace_source("mail", vec![receipt.clone(), security_code.clone(), scam.clone()]);
+
+        let decider = |req: &DecisionRequest, _abort: &Abort| -> Result<DecisionResponse, String> {
+            let results = req
+                .items
+                .iter()
+                .map(|item| {
+                    let title = item.state["title"].as_str().unwrap_or_default();
+                    if title.contains("Uber") {
+                        json!({ "ok": true, "answers": {
+                            "keep": { "type": "bool", "probability": 0.05 },
+                            "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.94 },
+                            "safety_risk": { "type": "bool", "probability": 0.02 },
+                            "block_sender": { "type": "bool", "probability": 0.01 },
+                            "priority": { "type": "score", "score": 0.5, "confidence": 0.9 }
+                        }})
+                    } else if title.contains("verification") {
+                        // High archive confidence, but safety_risk=0.40 blocks auto-archive and keeps item visible!
+                        json!({ "ok": true, "answers": {
+                            "keep": { "type": "bool", "probability": 0.30 },
+                            "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.96 },
+                            "safety_risk": { "type": "bool", "probability": 0.40 },
+                            "block_sender": { "type": "bool", "probability": 0.0 },
+                            "priority": { "type": "score", "score": 1.0, "confidence": 0.9 }
+                        }})
+                    } else {
+                        // Orthogonal junk + high block_sender maps cleanly to `block`!
+                        json!({ "ok": true, "answers": {
+                            "keep": { "type": "bool", "probability": 0.01 },
+                            "action": { "type": "choice", "choice": "junk", "probabilities": {}, "confidence": 0.98 },
+                            "safety_risk": { "type": "bool", "probability": 0.01 },
+                            "block_sender": { "type": "bool", "probability": 0.88 },
+                            "priority": { "type": "score", "score": 0.1, "confidence": 0.95 }
+                        }})
+                    }
+                })
+                .collect();
+            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+        };
+
+        let env = Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let docs = scratch.docs();
+
+        // 1) Shadow mode (`dryRun: true`): proposes archiving receipt without running command; keeps risky verification code visible.
+        let dry_sources = make_sources(true);
+        let dry_ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &[],
+            workers: &[],
+            sources: &dry_sources,
+            env: &env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+        let snap_dry = store.refresh(&dry_ctx, &decider, &Abort::new());
+        assert!(!act_log_file.exists(), "dryRun must execute nothing");
+        assert!(snap_dry.items.iter().any(|i| i.id == "source:mail:s1"), "high safety_risk stays visible");
+        assert_eq!(snap_dry.recent_actions.len(), 1);
+        assert!(snap_dry.recent_actions[0].dry_run && snap_dry.recent_actions[0].action == "archive");
+
+        // 2) Manual Apply promotes shadow entry, executes archive, and supports Undo + sender protection.
+        let applied = store.act("source:mail:r1", "archive", &dry_sources, &env, &scratch.0, &Abort::new()).unwrap();
+        assert!(!applied.dry_run && applied.can_undo);
+        assert_eq!(std::fs::read_to_string(&act_log_file).unwrap(), "archive r1\n");
+
+        let undone = store.undo(&applied.id, &dry_sources, &env, &scratch.0, &Abort::new()).unwrap();
+        assert!(undone.undone);
+        assert_eq!(std::fs::read_to_string(&act_log_file).unwrap(), "archive r1\nunarchive r1\n");
+
+        // 3) Live mode (`dryRun: false`): another email from protected Uber sender is NOT auto-archived,
+        // while a new receipt from an unprotected sender IS auto-archived immediately!
+        let uber2 = Candidate { id: "source:mail:r2".into(), raw_id: Some("r2".into()), fingerprint: fnv1a_hex(&["r2"]), ..receipt.clone() };
+        let lyft = Candidate {
+            id: "source:mail:r3".into(),
+            title: "Uber-like Lyft receipt".into(),
+            from: "Lyft <receipts@lyft.com>".into(),
+            from_address: Some("receipts@lyft.com".into()),
+            raw_id: Some("r3".into()),
+            fingerprint: fnv1a_hex(&["r3"]),
+            ..receipt
+        };
+        store.replace_source("mail", vec![uber2, lyft, scam]);
+        let live_sources = make_sources(false);
+        let live_ctx = RefreshContext { sources: &live_sources, ..dry_ctx };
+        let _snap_live = store.refresh(&live_ctx, &decider, &Abort::new());
+        let logged = std::fs::read_to_string(&act_log_file).unwrap();
+        assert!(logged.contains("archive r3\n"), "unprotected sender auto-archived: {logged}");
+        assert!(!logged.contains("archive r2\n"), "protected sender must never auto-archive: {logged}");
+
+        // 4) Manual `block` substitutes clean `{from}` address (`scam@evil.biz`, not display name).
+        let blocked = store.act("source:mail:j1", "block", &live_sources, &env, &scratch.0, &Abort::new()).unwrap();
+        assert_eq!(blocked.action, "block");
+        assert!(std::fs::read_to_string(&act_log_file).unwrap().contains("block scam@evil.biz\n"));
     }
 }

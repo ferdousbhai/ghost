@@ -565,10 +565,68 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == reminder_id));
     assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": reminder_id })).status, 404);
 
+    // End-to-end declarative action + undo via HTTP against a configured source in config.json.
+    let act_script = daemon.root.join("act.sh");
+    let act_log = daemon.root.join("act.log");
+    std::fs::write(&act_script, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", act_log.display())).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&act_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg_path = daemon.root.join(".config/ghost/config.json");
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg_path,
+        json!({
+            "decisionModel": "google/gemini-decision-1",
+            "sources": {
+                "mail": {
+                    "command": ["true"],
+                    "actions": {
+                        "archive": [act_script.to_string_lossy(), "archive", "{id}"],
+                        "undo_archive": [act_script.to_string_lossy(), "unarchive", "{id}"]
+                    },
+                    "auto": { "archive": 0.90 },
+                    "dryRun": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    daemon.host.for_you_store().replace_source(
+        "mail",
+        vec![crate::for_you::Candidate {
+            id: "source:mail:m1".into(),
+            kind: "source".into(),
+            source: "mail".into(),
+            title: "Receipt #1".into(),
+            from: "Shop <noreply@shop.example>".into(),
+            from_address: Some("noreply@shop.example".into()),
+            raw_id: Some("m1".into()),
+            snippet: "Paid".into(),
+            due: None,
+            at: 1000,
+            fingerprint: "fp-m1".into(),
+            open: None,
+        }],
+    );
+    let acted = daemon.post("/api/for-you/act", &json!({ "id": "source:mail:m1", "action": "archive" }));
+    assert_eq!(acted.status, 200, "{}", acted.text());
+    let act_id = acted.json()["entry"]["id"].as_str().unwrap().to_string();
+    assert_eq!(acted.json()["entry"]["canUndo"], true);
+    let actions = daemon.get("/api/for-you/actions");
+    assert_eq!(actions.status, 200);
+    assert!(actions.json()["actions"].as_array().unwrap().iter().any(|e| e["id"] == act_id));
+    let undone = daemon.post("/api/for-you/undo", &json!({ "id": act_id }));
+    assert_eq!((undone.status, undone.json()["entry"]["undone"].clone()), (200, json!(true)));
+    assert_eq!(std::fs::read_to_string(&act_log).unwrap(), "archive m1\nunarchive m1\n");
+
     // Invalid payloads return 400.
     assert_eq!(daemon.post("/api/for-you", &json!({ "title": "   " })).status, 400);
     assert_eq!(daemon.post("/api/for-you", &json!({ "title": "Bad link", "url": "javascript:alert(1)" })).status, 400);
     assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": "-bad" })).status, 400);
+    assert_eq!(daemon.post("/api/for-you/act", &json!({ "id": "x", "action": "nuke" })).status, 400);
+    assert_eq!(daemon.post("/api/for-you/act", &json!({ "id": "missing", "action": "archive" })).status, 404);
+    assert_eq!(daemon.post("/api/for-you/undo", &json!({ "id": "missing" })).status, 404);
     assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "-bad" })).status, 400);
 }
 
@@ -1093,6 +1151,9 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/for-you", &["GET", "POST"]),
     ("/api/for-you/refresh", &["POST"]),
     ("/api/for-you/done", &["POST"]),
+    ("/api/for-you/act", &["POST"]),
+    ("/api/for-you/undo", &["POST"]),
+    ("/api/for-you/actions", &["GET"]),
     ("/api/for-you/dismiss", &["POST"]),
     ("/api/remote/whoami", &["GET"]),
     ("/api/remote/machines", &["GET"]),

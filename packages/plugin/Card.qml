@@ -62,6 +62,14 @@ Column {
 
   spacing: Style.space(12)
 
+  function actionLabel(name) {
+    if (name === "archive") return card.words.t("action.archive")
+    if (name === "spam") return card.words.t("action.spam")
+    if (name === "trash") return card.words.t("action.trash")
+    if (name === "block") return card.words.t("action.block")
+    return ""
+  }
+
   component Plain: Text {
     textFormat: Text.PlainText
     color: card.ink
@@ -159,6 +167,31 @@ Column {
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(8)
 
+      Rectangle {
+        visible: fyRow.item.recommendedAction !== ""
+        height: fyActLabel.implicitHeight + Style.space(4)
+        width: fyActLabel.implicitWidth + Style.space(10)
+        anchors.verticalCenter: parent.verticalCenter
+        radius: Style.cornerRadius
+        color: fyActMouse.containsMouse ? Style.hoverFill : "transparent"
+        border.width: 1
+        border.color: Qt.alpha(card.ink, fyActMouse.containsMouse ? 0.6 : 0.25)
+
+        Plain {
+          id: fyActLabel
+          anchors.centerIn: parent
+          text: card.actionLabel(fyRow.item.recommendedAction)
+          font.pixelSize: Style.font.caption
+          opacity: fyActMouse.containsMouse ? 1 : 0.85
+        }
+        MouseArea {
+          id: fyActMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: card.widget.actForYou(fyRow.item.id, fyRow.item.recommendedAction)
+        }
+      }
       Plain {
         text: "󰊠"
         font.pixelSize: Style.font.body
@@ -403,9 +436,9 @@ Column {
   }
 
   // Consolidated decision-filtered For you hub: grouped into Needs you and FYI & Workers,
-  // with direct Open, Reminder checkboxes, Ask Ghost, Refresh, and Dismiss.
+  // with direct Open, Reminder checkboxes, 1-click configured actions, Ask Ghost, Refresh, Dismiss, and Undo ledger.
   Column {
-    visible: card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0
+    visible: card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0 || card.widget.forYouActions.length > 0
     width: parent.width
     spacing: Style.space(6)
 
@@ -488,6 +521,130 @@ Column {
       text: card.words.tn("card.foryou.more", card.widget.forYouMore).arg(card.widget.forYouMore)
       font.pixelSize: Style.font.bodySmall
       opacity: card.faint
+    }
+    // Collapsible Handled by Ghost drawer: recent auto-executed and shadow-mode (dryRun) actions with Apply/Undo.
+    Column {
+      visible: card.widget.forYouActions.length > 0
+      width: parent.width
+      spacing: Style.space(4)
+
+      Rectangle {
+        width: parent.width
+        height: handledHeader.implicitHeight + Style.space(8)
+        radius: Style.cornerRadius
+        color: handledMouse.containsMouse ? Style.hoverFill : "transparent"
+
+        Plain {
+          id: handledHeader
+          anchors.left: parent.left
+          anchors.right: handledArrow.left
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.words.tn("card.foryou.handled", card.widget.forYouActions.length).arg(Commons.I18n.formatNumber(card.widget.forYouActions.length))
+          font.pixelSize: Style.font.bodySmall
+          opacity: card.faint
+        }
+        Plain {
+          id: handledArrow
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.widget.forYouActionsOpen ? "▴" : "▾"
+          font.pixelSize: Style.font.caption
+          opacity: card.faint
+        }
+        MouseArea {
+          id: handledMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: card.widget.forYouActionsOpen = !card.widget.forYouActionsOpen
+        }
+      }
+      Repeater {
+        model: card.widget.forYouActionsOpen ? card.widget.forYouActions : []
+
+        delegate: Item {
+          id: actRow
+          required property var modelData
+          width: card.width
+          height: actTextCol.implicitHeight + Style.space(6)
+
+          Column {
+            id: actTextCol
+            anchors.left: parent.left
+            anchors.right: actBtns.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
+            Plain {
+              width: parent.width
+              text: actRow.modelData.title
+              font.pixelSize: Style.font.bodySmall
+              opacity: actRow.modelData.undone ? 0.45 : 0.9
+            }
+            Plain {
+              width: parent.width
+              text: actRow.modelData.undone
+                ? card.words.t("card.foryou.undone").arg(actRow.modelData.source)
+                : actRow.modelData.dryRun
+                  ? card.words.t("card.foryou.would").arg(actRow.modelData.action).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
+                  : card.words.t("card.foryou.acted").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
+              font.pixelSize: Style.font.caption
+              opacity: card.faint
+            }
+          }
+          Row {
+            id: actBtns
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(6)
+
+            Plain {
+              visible: actRow.modelData.dryRun && !actRow.modelData.undone
+              text: card.words.t("card.foryou.apply")
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              opacity: applyMouse.containsMouse ? 1 : 0.85
+              MouseArea {
+                id: applyMouse
+                anchors.fill: parent
+                anchors.margins: -Style.space(4)
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: card.widget.actForYou(actRow.modelData.itemId, actRow.modelData.action)
+              }
+            }
+            Plain {
+              visible: actRow.modelData.dryRun && !actRow.modelData.undone
+              text: card.words.t("card.foryou.keep")
+              font.pixelSize: Style.font.caption
+              opacity: keepMouse.containsMouse ? 1 : card.faint
+              MouseArea {
+                id: keepMouse
+                anchors.fill: parent
+                anchors.margins: -Style.space(4)
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: card.widget.undoForYou(actRow.modelData.id)
+              }
+            }
+            Plain {
+              visible: !actRow.modelData.dryRun && actRow.modelData.canUndo && !actRow.modelData.undone
+              text: card.words.t("card.foryou.undo")
+              font.pixelSize: Style.font.caption
+              opacity: undoMouse.containsMouse ? 1 : card.faint
+              MouseArea {
+                id: undoMouse
+                anchors.fill: parent
+                anchors.margins: -Style.space(4)
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: card.widget.undoForYou(actRow.modelData.id)
+              }
+            }
+          }
+        }
+      }
     }
   }
 

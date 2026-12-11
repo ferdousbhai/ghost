@@ -549,14 +549,15 @@ async function loadForYou(host, signal, force) {
 function renderForYou(host, data) {
   const box = $("for-you"), list = $("for-you-list"), title = $("for-you-title");
   const items = Array.isArray(data?.items) ? data.items : [];
-  if (!owner() || !items.length) {
+  const recentActions = Array.isArray(data?.recentActions) ? data.recentActions : [];
+  if (!owner() || (!items.length && !recentActions.length)) {
     box.hidden = true;
     list.replaceChildren();
     return;
   }
   const filtered = Number(data?.filteredCount) || 0;
   title.textContent = `For you · ${items.length}` + (filtered > 0 ? ` (${filtered} filtered)` : "");
-  list.replaceChildren(...items.slice(0, 12).map((item) => {
+  const nodes = items.slice(0, 12).map((item) => {
     const row = el("div", "fy-item");
     const body = el("button", "fy-body");
     body.type = "button";
@@ -588,6 +589,20 @@ function renderForYou(host, data) {
       };
       actions.append(done);
     }
+    const rec = typeof item.recommendedAction === "string" ? item.recommendedAction : "";
+    if (["archive", "spam", "trash", "block"].includes(rec)) {
+      const actBtn = el("button", "fy-pill", rec[0].toUpperCase() + rec.slice(1));
+      actBtn.type = "button";
+      actBtn.onclick = () => {
+        row.remove();
+        api(host, "/for-you/act", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: item.id, action: rec }),
+        }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
+      };
+      actions.append(actBtn);
+    }
     if (item.open?.kind === "url" && typeof item.open.url === "string" && /^https:\/\/[^\s]+$/.test(item.open.url)) {
       const link = el("a", "fy-btn", "↗");
       link.href = item.open.url;
@@ -610,7 +625,49 @@ function renderForYou(host, data) {
     actions.append(dismiss);
     row.append(body, actions);
     return row;
-  }));
+  });
+  if (recentActions.length) {
+    const handled = el("details", "fy-handled");
+    handled.append(el("summary", "", `Handled by Ghost · ${recentActions.length}`));
+    for (const act of recentActions.slice(0, 8)) {
+      const row = el("div", "fy-act-row");
+      const info = el("div", "fy-body");
+      const pct = Math.round((Number(act.confidence) || 0) * 100);
+      const status = act.undone ? `Undone · ${act.source}` : act.dryRun ? `Would ${act.action} · ${act.source} · ${pct}%` : `${act.action} · ${act.source} · ${pct}%`;
+      info.append(el("span", "fy-title", act.title || ""), el("span", "fy-sub", status));
+      const btns = el("div", "fy-actions");
+      if (act.dryRun && !act.undone) {
+        const apply = el("button", "fy-pill", "Apply");
+        apply.type = "button";
+        apply.onclick = () => api(host, "/for-you/act", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: act.itemId, action: act.action }),
+        }).then(() => loadForYou(host, null, false), () => {});
+        const keep = el("button", "fy-pill", "Keep");
+        keep.type = "button";
+        keep.onclick = () => api(host, "/for-you/undo", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: act.id }),
+        }).then(() => loadForYou(host, null, false), () => {});
+        btns.append(apply, keep);
+      } else if (!act.dryRun && act.canUndo && !act.undone) {
+        const undo = el("button", "fy-pill", "Undo");
+        undo.type = "button";
+        undo.onclick = () => api(host, "/for-you/undo", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: act.id }),
+        }).then(() => loadForYou(host, null, false), () => {});
+        btns.append(undo);
+      }
+      row.append(info, btns);
+      handled.append(row);
+    }
+    nodes.push(handled);
+  }
+  list.replaceChildren(...nodes);
   box.hidden = false;
 }
 

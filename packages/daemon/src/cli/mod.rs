@@ -249,8 +249,8 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "for-you",
-            "for-you [add <title>|open <id>|done <id>|dismiss <id>] [--refresh] [--undo] [--json] [-q]",
-            "Show, refresh, post to, open, tick off, or dismiss items in For you.",
+            "for-you [add <title>|open <id>|done <id>|act <id> <action>|undo <action-id>|log|dismiss <id>] [--refresh] [--undo] [--json] [-q]",
+            "Show, refresh, post to, open, act on, undo, log, tick off, or dismiss items in For you.",
             "ghost for-you --refresh",
             (0, usize::MAX),
             &["refresh", "undo"],
