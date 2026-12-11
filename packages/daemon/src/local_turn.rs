@@ -207,7 +207,6 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "bash",
-                "description": "Run bash.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -222,7 +221,6 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read file lines (1-based).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -238,7 +236,7 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "edit_file",
-                "description": "Replace unique text in a file.",
+                "description": "Unique match.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -254,7 +252,6 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Write/append file.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -270,7 +267,7 @@ pub(crate) fn local_tools() -> Value {
             "type": "function",
             "function": {
                 "name": "ask_question",
-                "description": "Ask owner; recommended option first.",
+                "description": "Recommended option first.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -1481,7 +1478,7 @@ mod tests {
     fn local_tool_schemas_stay_within_token_budget() {
         let encoded = local_tools().to_string();
         // Exact ratchet on the 5 local tool schemas (paid on every local request).
-        assert_eq!(encoded.len(), 1_263, "local_tools schema size changed: {encoded}");
+        assert_eq!(encoded.len(), 1_131, "local_tools schema size changed: {encoded}");
     }
 
     #[test]
