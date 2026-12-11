@@ -103,8 +103,8 @@ Column {
     }
   }
 
-  // One curated For you row: full-width clickable body (opens in app/browser/editor or asks Ghost),
-  // optional 1-click action pill, and a hover-revealed rounded-square done (`󰄬`) button on the right.
+  // One curated For you row: full-width clickable body (left-click opens in app/browser/editor or asks Ghost;
+  // right-click always asks Ghost), optional 1-click action pill, and a hover-revealed done (`󰄬`) button on the right.
   component ForYouRow: Item {
     id: fyRow
     required property var item
@@ -165,11 +165,12 @@ Column {
       anchors.right: fyActions.width > 0 ? fyActions.left : parent.right
       anchors.top: parent.top
       anchors.bottom: parent.bottom
+      acceptedButtons: Qt.LeftButton | Qt.RightButton
       cursorShape: Qt.PointingHandCursor
-      onClicked: {
+      onClicked: function(mouse) {
         if (!fyRow.entry.id) return
-        if (fyRow.entry.canOpen) card.widget.openForYou(fyRow.entry.id)
-        else card.widget.askForYou(fyRow.entry.id)
+        if (mouse.button === Qt.RightButton || !fyRow.entry.canOpen) card.widget.askForYou(fyRow.entry.id)
+        else card.widget.openForYou(fyRow.entry.id)
       }
     }
     Row {

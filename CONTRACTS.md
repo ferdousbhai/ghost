@@ -298,8 +298,9 @@ unread answer, and turns `accent` when curated [For you](#for-you) items wait
 curated items, an open question, or a pending update wait opens the **For you**
 hover popover (via `PopupCard`'s native hover mode, without stealing another
 open popout): full-width lined items backed by `ghost for-you --json` with
-inline Refresh, one-click Open (`ghost for-you open`, or `ghost say` passing
-only the validated item id when an item has no opener), 1-click configured
+inline Refresh, one-click Open on left-click (`ghost for-you open`, or `ghost say`
+passing only the validated item id when an item has no opener), Ask Ghost on
+right-click (`ghost say` with the validated item id), 1-click configured
 actions (`ghost for-you act`), a hover-revealed rounded-square done button on
 the right (`ghost for-you done` for reminders, `ghost for-you dismiss` for
 other items), and a collapsible **Handled by Ghost** drawer with 1-click
