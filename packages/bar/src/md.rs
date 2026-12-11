@@ -185,6 +185,7 @@ fn widget_for(block: &Block) -> gtk::Widget {
     } else {
         label.set_text(markup); // half-written markup mid-stream: shown as text until it closes
     }
+    label.set_wrap(true);
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     label.set_selectable(true);
     label.set_hexpand(true);
