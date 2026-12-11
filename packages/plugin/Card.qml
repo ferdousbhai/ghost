@@ -130,7 +130,7 @@ Column {
   }
 
   // One curated For you row: full-width clickable body (left-click opens in app/browser/editor or asks Ghost;
-  // right-click always asks Ghost), optional 1-click action pill, and hover-revealed Snooze (24h) + Done buttons.
+  // right-click always asks Ghost), and hover-revealed Snooze (24h) + Done buttons on the right.
   component ForYouRow: Item {
     id: fyRow
     required property var item
@@ -206,12 +206,6 @@ Column {
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(4)
 
-      PillButton {
-        visible: !!fyRow.entry.recommendedAction
-        anchors.verticalCenter: parent.verticalCenter
-        text: card.actionLabel(fyRow.entry.recommendedAction || "")
-        onClicked: if (fyRow.entry.id) card.widget.actForYou(fyRow.entry.id, fyRow.entry.recommendedAction)
-      }
       // Snooze for 24h: hides the item until tomorrow, then automatically resurfaces it.
       IconTile {
         visible: fyHover.hovered
@@ -219,12 +213,12 @@ Column {
         glyph: "󰒲"
         onClicked: if (fyRow.entry.id) card.widget.snoozeForYou(fyRow.entry.id)
       }
-      // Done: ticks off reminders in place and clears any other item so Ghost won't resurface it.
+      // Done: ticks off reminders, archives sources with a configured archive action, or clears everything else.
       IconTile {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
         glyph: "󰄬"
-        onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind)
+        onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind, fyRow.entry.canArchive === true)
       }
     }
   }

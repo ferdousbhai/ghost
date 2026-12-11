@@ -590,29 +590,21 @@ function renderForYou(host, data) {
     const done = el("button", "fy-btn", "✓");
     done.type = "button";
     done.setAttribute("aria-label", "Mark done");
+    const canArchive = Array.isArray(item.actions) && item.actions.includes("archive");
     done.onclick = () => {
       row.remove();
-      api(host, item.kind === "reminder" ? "/for-you/done" : "/for-you/dismiss", {
+      const [path, payload] = item.kind === "reminder"
+        ? ["/for-you/done", { id: item.id }]
+        : canArchive
+          ? ["/for-you/act", { id: item.id, action: "archive" }]
+          : ["/for-you/dismiss", { id: item.id }];
+      api(host, path, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: item.id }),
+        body: JSON.stringify(payload),
       }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
     };
     actions.append(done);
-    const rec = typeof item.recommendedAction === "string" ? item.recommendedAction : "";
-    if (["archive", "spam", "trash", "block"].includes(rec)) {
-      const actBtn = el("button", "fy-pill", rec[0].toUpperCase() + rec.slice(1));
-      actBtn.type = "button";
-      actBtn.onclick = () => {
-        row.remove();
-        api(host, "/for-you/act", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: item.id, action: rec }),
-        }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
-      };
-      actions.append(actBtn);
-    }
     if (item.open?.kind === "url" && typeof item.open.url === "string" && /^https:\/\/[^\s]+$/.test(item.open.url)) {
       const link = el("a", "fy-btn", "↗");
       link.href = item.open.url;
