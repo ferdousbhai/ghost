@@ -402,7 +402,19 @@ impl AcpClient {
         }
         cmd.current_dir(cwd).env_clear().envs(&child_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
 
-        let mut child = cmd.spawn().map_err(|e| format!("Could not start `{} acp`: {e}", agent.display()))?;
+        let mut child = {
+            let mut attempt = 0;
+            loop {
+                match cmd.spawn() {
+                    Ok(child) => break child,
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                        attempt += 1;
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => return Err(format!("Could not start `{} acp`: {e}", agent.display())),
+                }
+            }
+        };
         let pid = child.id();
         let stdin = child.stdin.take().ok_or_else(|| "ACP stdin unavailable.".to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| "ACP stdout unavailable.".to_string())?;
