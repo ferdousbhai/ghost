@@ -293,7 +293,7 @@ BarWidget {
     }
   }
   // Curated For you items (`ghost for-you --json`), loaded when the card opens, ranked by freshness × importance,
-  // with uniform done checkboxes, direct Open, 1-click source actions, Ask Ghost, Refresh, and Undo ledger.
+  // with direct Open, Ask Ghost on right-click, 24h Snooze, honest capability icons (complete / archive / clear), Refresh, and Undo ledger.
   property var forYouItems: []
   property var forYouActions: []
   property bool forYouActionsOpen: false

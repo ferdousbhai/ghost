@@ -808,6 +808,123 @@ fn collect_recent_notes(documents: &Path) -> Vec<Candidate> {
     out
 }
 
+/// Extract `<account>/<thread>` from a messaging CLI's `open_id` (`<account>/<thread>#<msg_id>`).
+fn chat_thread_key(item: &InboxItem) -> Option<&str> {
+    let app = item.app.as_deref()?;
+    if !matches!(app, "wacli" | "tgcli" | "sigcli") {
+        return None;
+    }
+    let open_id = item.open_id.as_deref()?;
+    let (thread_key, msg_id) = open_id.rsplit_once('#')?;
+    (!thread_key.is_empty() && !msg_id.is_empty() && thread_key.contains('/')).then_some(thread_key)
+}
+
+/// Stable candidate id for an inbox item: chat messages group by thread (`inbox:<source>:<account>/<thread>`)
+/// so bursts become one row and dismiss/snooze scope cleanly to the chat.
+fn inbox_candidate_id(item: &InboxItem) -> String {
+    if let Some(thread_key) = chat_thread_key(item) {
+        let full = format!("inbox:{}:{thread_key}", item.source);
+        if valid_id(&full) {
+            return full;
+        }
+        return format!("inbox:{}:{}", item.source, fnv1a_hex(&[thread_key]));
+    }
+    format!("inbox:{}:{}", item.source, item.id)
+}
+
+fn split_sender_chat(from: &str) -> (&str, Option<&str>) {
+    if let Some(without_close) = from.strip_suffix(')')
+        && let Some((speaker, chat)) = without_close.rsplit_once(" (")
+        && !speaker.is_empty()
+        && !chat.is_empty()
+    {
+        return (speaker, Some(chat));
+    }
+    (from, None)
+}
+
+/// Append a short count suffix (such as `" · 4 msgs"` or `" · 2 in thread"`) while keeping `from` within 60 chars
+/// so the bar card never slices off the count.
+pub(crate) fn append_count_tag(base: &str, suffix: &str) -> String {
+    let clean_base = base.trim();
+    if clean_base.is_empty() {
+        return suffix.trim_start_matches(" · ").to_string();
+    }
+    let limit = 60usize.saturating_sub(text::len(suffix)).max(12);
+    format!("{}{suffix}", clean_line(clean_base, limit))
+}
+
+/// Format a grouped chat's `from` line within 60 chars, highlighting the chat name first for multi-speaker groups.
+fn format_grouped_chat_from(group: &[&InboxItem]) -> String {
+    let newest = group.last().expect("non-empty chat group");
+    if group.len() <= 1 {
+        return clean_line(&newest.from, MAX_FROM);
+    }
+    let suffix = format!(" · {} msgs", group.len());
+    if group.iter().all(|item| item.from == newest.from) {
+        return append_count_tag(&newest.from, &suffix);
+    }
+    let (newest_speaker, newest_chat) = split_sender_chat(&newest.from);
+    let newest_speaker_key = newest_speaker.to_ascii_lowercase();
+    let mut other_speakers: HashSet<String> = HashSet::new();
+    let mut shared_chat = false;
+    for item in &group[..group.len() - 1] {
+        let (speaker, chat) = split_sender_chat(&item.from);
+        let key = speaker.to_ascii_lowercase();
+        if !key.is_empty() && key != newest_speaker_key {
+            other_speakers.insert(key);
+        }
+        if newest_chat.is_some() && chat == newest_chat {
+            shared_chat = true;
+        }
+    }
+    let others = other_speakers.len();
+    let tail = if others > 0 { format!(" +{others}{suffix}") } else { suffix.clone() };
+    if shared_chat && let Some(chat) = newest_chat {
+        let chat_short = clean_line(chat, 24);
+        let speaker_budget = 60usize.saturating_sub(text::len(&chat_short) + 3 + text::len(&tail)).clamp(8, 20);
+        let speaker_short = clean_line(newest_speaker, speaker_budget);
+        return if speaker_short.is_empty() { append_count_tag(&chat_short, &tail) } else { format!("{chat_short} · {speaker_short}{tail}") };
+    }
+    append_count_tag(&newest.from, &tail)
+}
+
+/// Summarize up to the 4 most recent prior messages in a chat burst for decision scoring and turn context.
+fn format_grouped_chat_snippet(group: &[&InboxItem]) -> String {
+    if group.len() <= 1 {
+        return String::new();
+    }
+    let prior = &group[group.len().saturating_sub(5)..group.len() - 1];
+    let first_speaker = split_sender_chat(&group[0].from).0.to_ascii_lowercase();
+    let multi_speaker = group.iter().any(|item| split_sender_chat(&item.from).0.to_ascii_lowercase() != first_speaker);
+    let parts: Vec<String> = prior
+        .iter()
+        .filter_map(|item| {
+            let body = clean_line(&item.line, 80);
+            if body.is_empty() {
+                return None;
+            }
+            if multi_speaker {
+                let speaker = clean_line(split_sender_chat(&item.from).0, 20);
+                if !speaker.is_empty() {
+                    return Some(format!("{speaker}: {body}"));
+                }
+            }
+            Some(body)
+        })
+        .collect();
+    clean_line(&parts.join(" / "), MAX_SNIPPET)
+}
+
+fn inbox_open_target(item: &InboxItem) -> Option<OpenTarget> {
+    match (&item.app, &item.open_id) {
+        (Some(app), Some(open_id)) if OPEN_APPS.contains(&app.as_str()) && valid_open_arg(open_id) => {
+            Some(OpenTarget::App { app: app.clone(), id: open_id.clone() })
+        }
+        _ => item.url.as_ref().filter(|u| valid_https_url(u)).cloned().map(OpenTarget::Url),
+    }
+}
+
 /// Gather all current candidates across posted items, polled sources, inbox, Reminders, and recent Notes.
 pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &[Candidate], posted: &[PostedItem]) -> Vec<Candidate> {
     let mut all = Vec::new();
@@ -870,14 +987,10 @@ pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &
         }
     }
 
+    let mut inbox_groups: Vec<(String, Vec<&InboxItem>)> = Vec::new();
+    let mut inbox_group_idx: HashMap<String, usize> = HashMap::new();
     for item in inbox_items {
-        let id = format!("inbox:{}:{}", item.source, item.id);
-        let open = match (&item.app, &item.open_id) {
-            (Some(app), Some(open_id)) if OPEN_APPS.contains(&app.as_str()) && valid_open_arg(open_id) => {
-                Some(OpenTarget::App { app: app.clone(), id: open_id.clone() })
-            }
-            _ => item.url.as_ref().filter(|u| valid_https_url(u)).cloned().map(OpenTarget::Url),
-        };
+        let open = inbox_open_target(item);
         let open_key = open.as_ref().map(|o| match o {
             OpenTarget::App { app, id } => format!("app:{app}:{id}"),
             OpenTarget::Url(u) => format!("url:{u}"),
@@ -896,23 +1009,45 @@ pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &
         if dup_polled || dup_reminder {
             continue;
         }
-        let fp = fnv1a_hex(&["inbox", &item.source, &item.id, &item.from, &item.line]);
-        if seen_ids.insert(id.clone()) {
-            all.push(Candidate {
-                id,
-                kind: "inbox".to_string(),
-                source: item.source.clone(),
-                title,
-                from,
-                from_address: extract_email_addr(&item.from),
-                raw_id: Some(item.id.clone()),
-                snippet: String::new(),
-                due: None,
-                at: item.at,
-                fingerprint: fp,
-                open,
-            });
+        let id = inbox_candidate_id(item);
+        if let Some(&slot) = inbox_group_idx.get(&id) {
+            inbox_groups[slot].1.push(item);
+        } else {
+            inbox_group_idx.insert(id.clone(), inbox_groups.len());
+            inbox_groups.push((id, vec![item]));
         }
+    }
+
+    for (id, mut group) in inbox_groups {
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        group.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+        let newest = group.last().expect("non-empty inbox group");
+        let title = clean_line(&newest.line, MAX_TITLE);
+        let from = format_grouped_chat_from(&group);
+        let snippet = format_grouped_chat_snippet(&group);
+        let open = inbox_open_target(newest);
+        let count_str = group.len().to_string();
+        let fp = if group.len() == 1 {
+            fnv1a_hex(&["inbox", &newest.source, &newest.id, &newest.from, &newest.line])
+        } else {
+            fnv1a_hex(&["inbox-thread", &newest.source, &id, &newest.id, &count_str, &title, &from, &snippet])
+        };
+        all.push(Candidate {
+            id,
+            kind: "inbox".to_string(),
+            source: newest.source.clone(),
+            title,
+            from,
+            from_address: extract_email_addr(&newest.from),
+            raw_id: Some(newest.id.clone()),
+            snippet,
+            due: None,
+            at: newest.at,
+            fingerprint: fp,
+            open,
+        });
     }
 
     for note in collect_recent_notes(documents) {
@@ -1213,11 +1348,30 @@ fn rank_ambient_items(items: Vec<ForYouItem>, now_ms: i64, today: &str) -> Vec<F
     out
 }
 
-/// Collapse repeated identical-series notifications within the same `(kind, source, from)` into the newest/top
-/// item with a `(+N older)` note in its snippet, preserving distinct items untouched.
+/// Normalize an email subject for collapsing split threads sharing the same subject across separate
+/// thread ids (`Re:`, `Fwd:`, `Fw:`, `Sv:`, `Aw:` prefixes stripped).
+fn thread_subject_key(title: &str) -> Option<String> {
+    let mut rest = title.trim();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let stripped =
+            ["re:", "fwd:", "fw:", "sv:", "aw:"].iter().find_map(|prefix| lower.starts_with(prefix).then(|| rest[prefix.len()..].trim_start()));
+        match stripped {
+            Some(next) => rest = next,
+            None => break,
+        }
+    }
+    let norm: String = rest.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    (norm.len() >= 8).then_some(norm)
+}
+
+/// Collapse repeated identical-series notifications within the same `(kind, source, from)` and split
+/// email threads sharing the same normalized subject within `(kind, source)` onto the newest item,
+/// preserving distinct items untouched.
 fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
     let mut kept: Vec<ForYouItem> = Vec::with_capacity(items.len());
     let mut index_by_series: HashMap<(String, String, String, String), (usize, usize)> = HashMap::new();
+    let mut index_by_subject: HashMap<(String, String, String), (usize, usize)> = HashMap::new();
     for item in items {
         if matches!(item.kind.as_str(), "source" | "inbox")
             && !item.from.is_empty()
@@ -1226,22 +1380,59 @@ fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
             let key = (item.kind.clone(), item.source.clone(), item.from.to_ascii_lowercase(), base);
             if let Some((slot, extra)) = index_by_series.get_mut(&key) {
                 *extra += 1;
-                // Keep the newer timestamp/title if this duplicate is more recent than the representative.
                 if item.at > kept[*slot].at {
                     kept[*slot].id = item.id;
                     kept[*slot].title = item.title;
                     kept[*slot].at = item.at;
                     kept[*slot].open = item.open;
+                    kept[*slot].actions = item.actions;
+                    kept[*slot].recommended_action = item.recommended_action;
                 }
                 continue;
             }
             index_by_series.insert(key, (kept.len(), 0));
+        } else if matches!(item.kind.as_str(), "source" | "inbox")
+            && !is_live_chat_item(&item)
+            && let Some(subject) = thread_subject_key(&item.title)
+        {
+            let key = (item.kind.clone(), item.source.clone(), subject);
+            if let Some((slot, extra)) = index_by_subject.get_mut(&key) {
+                *extra += 1;
+                if item.at > kept[*slot].at {
+                    kept[*slot].id = item.id;
+                    kept[*slot].title = item.title;
+                    kept[*slot].from = item.from;
+                    if !item.snippet.is_empty() {
+                        kept[*slot].snippet = item.snippet;
+                    }
+                    kept[*slot].at = item.at;
+                    kept[*slot].open = item.open;
+                    kept[*slot].actions = item.actions;
+                    kept[*slot].recommended_action = item.recommended_action;
+                }
+                continue;
+            }
+            index_by_subject.insert(key, (kept.len(), 0));
         }
         kept.push(item);
     }
     for (slot, extra) in index_by_series.into_values() {
         if extra > 0 {
             let note = format!("+{extra} older");
+            if kept[slot].snippet.is_empty() {
+                kept[slot].snippet = note;
+            } else {
+                kept[slot].snippet = clean_line(&format!("{} ({note})", kept[slot].snippet), MAX_SNIPPET);
+            }
+        }
+    }
+    for (slot, extra) in index_by_subject.into_values() {
+        if extra > 0 {
+            let total = extra + 1;
+            if !kept[slot].from.contains(" msgs") && !kept[slot].from.contains(" in thread") {
+                kept[slot].from = append_count_tag(&kept[slot].from, &format!(" · {total} in thread"));
+            }
+            let note = format!("+{extra} in thread");
             if kept[slot].snippet.is_empty() {
                 kept[slot].snippet = note;
             } else {
@@ -2062,6 +2253,18 @@ impl ForYou {
 
         let mut state = self.state.lock().unwrap();
         state.snoozed.retain(|_, until| *until > now_ms);
+        // Drop stale un-executed shadow proposals whose source no longer configures that action.
+        let mut pruned_ids = HashSet::new();
+        state.action_log.retain(|entry| {
+            let keep = !entry.dry_run || entry.undone || ctx.sources.get(&entry.source).is_some_and(|spec| spec.actions.contains_key(&entry.action));
+            if !keep {
+                pruned_ids.insert(entry.id.clone());
+            }
+            keep
+        });
+        if !pruned_ids.is_empty() {
+            state.acted_fingerprints.retain(|_, act_id| !pruned_ids.contains(act_id));
+        }
         let recent_actions: Vec<ActionEntry> = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
         let snoozed = active_snoozes(&state.snoozed, now_ms);
         let snapshot = Snapshot { items: kept, recent_actions, snoozed, filtered, filtered_count, model, updated_at: Some(clock::now_iso()) };
@@ -2176,7 +2379,7 @@ impl ForYou {
         }
         relevant.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
 
-        let taken_ids: HashSet<String> = taken_inbox.iter().map(|i| format!("inbox:{}:{}", i.source, i.id)).collect();
+        let taken_ids: HashSet<String> = taken_inbox.iter().map(inbox_candidate_id).collect();
         let mut ambient: Vec<(f64, f64, &Candidate)> = Vec::new();
         for candidate in &active {
             let Some(score) = scores.get(&candidate.fingerprint) else { continue };
@@ -2975,5 +3178,196 @@ mod tests {
         let (woke_snap, _) = reopened2.refresh(&ctx, &no_decide, &Abort::new());
         assert_eq!(woke_snap.items.len(), 1);
         assert!(woke_snap.snoozed.is_empty());
+    }
+
+    #[test]
+    fn groups_chat_bursts_by_thread_collapses_email_threads_and_prunes_stale_shadow_proposals() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let store = ForYou::open(path(&scratch.0));
+
+        // 1) Multiple messages in the same WhatsApp DM + Telegram group chat group into 1 candidate per thread.
+        let wa_msg = |id: &str, at: i64, line: &str| InboxItem {
+            source: "whatsapp".into(),
+            id: id.into(),
+            at,
+            from: "Sara🌹 (Sara Adolfsen)".into(),
+            line: line.into(),
+            app: Some("wacli".into()),
+            open_id: Some(format!("+62821/3584@s.whatsapp.net#{id}")),
+            url: None,
+        };
+        let tg_msg = |id: &str, at: i64, from: &str, line: &str| InboxItem {
+            source: "telegram".into(),
+            id: id.into(),
+            at,
+            from: from.into(),
+            line: line.into(),
+            app: Some("tgcli".into()),
+            open_id: Some(format!("+62821/channel2359#{id}")),
+            url: None,
+        };
+        let mut inbox = vec![
+            wa_msg("m1", 1_000, "K"),
+            wa_msg("m2", 2_000, "Tukan carried the chair"),
+            wa_msg("m3", 3_000, "So we order the rest from toko"),
+            tg_msg("781", 1_500, "Eric Y (Wonderfruit 24)", "Watch out for scams"),
+            tg_msg("782", 2_500, "Zoombae (Wonderfruit 24)", "Any police checks?"),
+            tg_msg("783", 3_500, "Dave flights Ask me about Hotels (Wonderfruit 24)", "So far nothing yet"),
+        ];
+
+        let cands = collect_candidates(&docs, &inbox, &[], &[]);
+        assert_eq!(cands.len(), 2);
+        let sara = cands.iter().find(|c| c.source == "whatsapp").unwrap();
+        assert_eq!(sara.id, "inbox:whatsapp:+62821/3584@s.whatsapp.net");
+        assert_eq!(sara.title, "So we order the rest from toko");
+        assert_eq!(sara.from, "Sara🌹 (Sara Adolfsen) · 3 msgs");
+        assert!(text::len(&sara.from) <= 60);
+        assert_eq!(sara.snippet, "K / Tukan carried the chair");
+        assert_eq!(sara.open, Some(OpenTarget::App { app: "wacli".into(), id: "+62821/3584@s.whatsapp.net#m3".into() }));
+
+        let wf = cands.iter().find(|c| c.source == "telegram").unwrap();
+        assert_eq!(wf.id, "inbox:telegram:+62821/channel2359");
+        assert_eq!(wf.title, "So far nothing yet");
+        assert!(wf.from.starts_with("Wonderfruit 24 · ") && wf.from.ends_with(" +2 · 3 msgs"), "{}", wf.from);
+        assert!(text::len(&wf.from) <= 60, "{}", wf.from);
+        assert!(wf.snippet.contains("Eric Y: Watch out for scams") && wf.snippet.contains("Zoombae: Any police checks?"), "{}", wf.snippet);
+
+        // 1-click dismiss clears all 3 WhatsApp messages, and a 4th message changes the fingerprint and resurfaces it.
+        let env = Env::new();
+        let sources = BTreeMap::new();
+        let no_decide = |_: &DecisionRequest, _: &Abort| Err("unused".into());
+        let refresh_with = |target: &ForYou, items: &[InboxItem]| {
+            let ctx = RefreshContext {
+                documents: &docs,
+                inbox_items: items,
+                sources: &sources,
+                env: &env,
+                owner_home: &scratch.0,
+                has_decision_model: false,
+            };
+            target.refresh(&ctx, &no_decide, &Abort::new()).0
+        };
+        let snap1 = refresh_with(&store, &inbox);
+        assert_eq!(snap1.items.len(), 2);
+
+        store.dismiss(&sara.id, false);
+        let snap_dismissed = refresh_with(&store, &inbox);
+        assert!(!snap_dismissed.items.iter().any(|i| i.id == sara.id));
+
+        inbox.push(wa_msg("m4", 4_000, "Actually buy it tomorrow"));
+        let snap_resurfaced = refresh_with(&store, &inbox);
+        let sara2 = snap_resurfaced.items.iter().find(|i| i.id == sara.id).expect("new message resurfaces dismissed chat");
+        assert_eq!(sara2.title, "Actually buy it tomorrow");
+        assert_eq!(sara2.from, "Sara🌹 (Sara Adolfsen) · 4 msgs");
+
+        // Snoozing a group chat keeps it hidden even if another message arrives before the timer expires.
+        store.snooze(&wf.id, Some(clock::now_ms() + 86_400_000));
+        inbox.push(tg_msg("784", 4_500, "Eric Y (Wonderfruit 24)", "Still quiet"));
+        let snap_snoozed = refresh_with(&store, &inbox);
+        assert!(!snap_snoozed.items.iter().any(|i| i.id == wf.id));
+
+        // Turn-time `select_for_turn` matches grouped chat ids in `taken_ids`.
+        let turn_decider = |req: &DecisionRequest, _: &Abort| -> Result<DecisionResponse, String> {
+            let is_rel = req.questions.contains_key("relevant");
+            let results = req
+                .items
+                .iter()
+                .map(|_| {
+                    if is_rel {
+                        json!({ "ok": true, "answers": {
+                            "relevant": { "type": "bool", "probability": 0.1 },
+                            "fit": { "type": "score", "score": 0.2, "confidence": 0.9 }
+                        }})
+                    } else {
+                        json!({ "ok": true, "answers": {
+                            "keep": { "type": "bool", "probability": 0.85 },
+                            "action": { "type": "choice", "choice": "fyi", "probabilities": {}, "confidence": 0.8 },
+                            "priority": { "type": "score", "score": 1.2, "confidence": 0.8 }
+                        }})
+                    }
+                })
+                .collect();
+            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+        };
+        let taken_wa = vec![wa_msg("m1", 1_000, "K"), wa_msg("m4", 4_000, "Actually buy it tomorrow")];
+        let block = store.select_for_turn("anything", &docs, &taken_wa, &[], true, &turn_decider, &Abort::new()).unwrap();
+        assert!(block.contains("Sara🌹 (Sara Adolfsen) · 2 msgs: Actually buy it tomorrow"), "{block}");
+
+        // 2) Split email threads sharing a normalized subject (`Re:` / `Fwd:`) collapse onto the newest item.
+        let email = |id: &str, at: i64, from: &str, title: &str| ForYouItem {
+            id: format!("source:gmail:{id}"),
+            kind: "source".into(),
+            source: "gmail".into(),
+            title: title.into(),
+            from: from.into(),
+            snippet: "Details".into(),
+            due: None,
+            at,
+            scored: true,
+            action: "handle".into(),
+            priority: 2.0,
+            keep: 0.9,
+            confidence: 0.9,
+            safety_risk: 0.5,
+            open: Some(OpenTarget::Url(format!("https://mail.google.com/mail/u/0/#inbox/{id}"))),
+            actions: vec!["archive".into()],
+            recommended_action: None,
+        };
+        let collapsed = collapse_series(vec![
+            email("t1", 1_000, "Accountant", "Quarterly tax invoice"),
+            email("t2", 2_000, "Accountant", "Re: Quarterly tax invoice"),
+            email("t3", 3_000, "Partner", "Fwd: Re: Quarterly tax invoice"),
+            email("t4", 2_500, "Bank", "Monthly account statement"),
+        ]);
+        assert_eq!(collapsed.len(), 2);
+        let thread = collapsed.iter().find(|i| i.title.contains("Quarterly tax invoice")).unwrap();
+        assert_eq!(thread.id, "source:gmail:t3");
+        assert_eq!(thread.from, "Partner · 3 in thread");
+        assert!(thread.snippet.contains("+2 in thread"), "{}", thread.snippet);
+
+        // 3) Stale un-executed `dryRun: true` proposals are pruned once a source removes that action,
+        // while executed `dryRun: false` entries remain in the audit ledger.
+        let stale_store = ForYou::open(path(&scratch.0));
+        {
+            let mut st = stale_store.state.lock().unwrap();
+            st.action_log = vec![
+                ActionEntry {
+                    id: "act-exec".into(),
+                    item_id: "source:github:1".into(),
+                    raw_id: "1".into(),
+                    source: "github".into(),
+                    action: "archive".into(),
+                    title: "Done PR".into(),
+                    from: "org/repo".into(),
+                    from_address: None,
+                    confidence: 0.9,
+                    dry_run: false,
+                    undone: false,
+                    can_undo: false,
+                    at: 2_000,
+                },
+                ActionEntry {
+                    id: "act-stale".into(),
+                    item_id: "source:gmail:old".into(),
+                    raw_id: "old".into(),
+                    source: "gmail".into(),
+                    action: "archive".into(),
+                    title: "Old CI failure".into(),
+                    from: "notifications@github.com".into(),
+                    from_address: Some("notifications@github.com".into()),
+                    confidence: 0.95,
+                    dry_run: true,
+                    undone: false,
+                    can_undo: false,
+                    at: 1_000,
+                },
+            ];
+            st.acted_fingerprints.insert("fp-stale".into(), "act-stale".into());
+        }
+        let pruned_snap = refresh_with(&stale_store, &[]);
+        assert_eq!(pruned_snap.recent_actions.len(), 1);
+        assert_eq!(pruned_snap.recent_actions[0].id, "act-exec");
+        assert!(!stale_store.state.lock().unwrap().acted_fingerprints.contains_key("fp-stale"));
     }
 }

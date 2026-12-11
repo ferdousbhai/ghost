@@ -587,10 +587,15 @@ function renderForYou(host, data) {
       }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
     };
     actions.append(snooze);
-    const done = el("button", "fy-btn", "✓");
-    done.type = "button";
-    done.setAttribute("aria-label", "Mark done");
     const canArchive = Array.isArray(item.actions) && item.actions.includes("archive");
+    const [primaryLabel, primaryAria] = item.kind === "reminder"
+      ? ["✓", "Mark reminder done"]
+      : canArchive
+        ? ["Archive", "Archive in app"]
+        : ["×", "Clear from For you"];
+    const done = el("button", "fy-btn", primaryLabel);
+    done.type = "button";
+    done.setAttribute("aria-label", primaryAria);
     done.onclick = () => {
       row.remove();
       const [path, payload] = item.kind === "reminder"

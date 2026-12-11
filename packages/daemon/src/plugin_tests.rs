@@ -85,6 +85,7 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"["ghost", "for-you", "done", "-q", "--", next.id]"#));
     assert!(widget.contains(r#"["ghost", "for-you", "act", "-q", "--", next.id, "archive"]"#));
     assert!(widget.contains(r#"["ghost", "for-you", "dismiss", "-q", "--", next.id]"#));
+    assert!(card.contains(r#"glyph: fyRow.entry.kind === "reminder" ? "󰄬" : fyRow.entry.canArchive === true ? "󱉚" : "󰅖""#));
     assert!(widget.contains(r#"actingForYou.command = ["ghost", "for-you", "act", "-q", "--", cleanId, cleanAction]"#));
     assert!(widget.contains(r#"undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]"#));
     assert!(widget.contains(r#"saying.command = ["ghost", "say", "-q", "--", "Handle For you item: " + cleanId]"#));
