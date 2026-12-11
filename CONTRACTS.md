@@ -217,8 +217,8 @@ When a [decision model](#decision-model) is available, Ghost curates a
 decision-filtered **For you** feed ([`for_you.rs`](packages/daemon/src/for_you.rs))
 across five lightweight sources without injecting raw bulk data into the LLM:
 
-- **Inbox items** waiting in [`inbox.rs`](packages/daemon/src/inbox.rs) (`events` watchers for mail, messages, and alerts);
-- **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "on"?: "<event>" | ["<event>", ...], "app"?: "name", "openUrl"?: "https://.../{id}", "actions"?: { ... }, "auto"?: { ... }, "dryRun"?: true }` (`every` defaults to `5m`, bounded `30s`–`24h`; `on` optionally names `events` watchers that immediately trigger a refresh of this source; `app` defaults to the command basename; `openUrl` supplies a validated `https://` template with optional `{id}` when a CLI omits browser links). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Whenever an `events` watcher emits an arrival or state-change line (`updated`, `deleted`, `resync`), ghostd automatically wakes every matching `sources` poller (matched by explicit `on`, identical source name, or identical CLI app and subcommand) after a ~1 s coalesce window and resets its fallback `every` timer — allowing watch-backed sources to use a long fallback interval (such as `30m`) while still getting instant snapshot updates and action pills. Unlike `events`, each snapshot replaces that source's current view so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache; polled items take precedence over duplicate `events` inbox items for the same service. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), skipping `from_me: true`, `done: true`, and error objects;
+- **Inbox items** waiting in [`inbox.rs`](packages/daemon/src/inbox.rs) (`events` watchers for mail, messages, and alerts); multiple waiting messages in the same chat thread (`<account>/<thread>#<msg_id>` from `wacli`/`tgcli`/`sigcli`) group into one candidate (`inbox:<source>:<account>/<thread>`) showing the newest message, a `· N msgs` sender/chat summary, and up to four prior messages in `snippet`, so one dismiss clears the burst (and resurfaces on new arrival) while snooze quiets the whole chat;
+- **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "on"?: "<event>" | ["<event>", ...], "app"?: "name", "openUrl"?: "https://.../{id}", "actions"?: { ... }, "auto"?: { ... }, "dryRun"?: true }` (`every` defaults to `5m`, bounded `30s`–`24h`; `on` optionally names `events` watchers that immediately trigger a refresh of this source; `app` defaults to the command basename; `openUrl` supplies a validated `https://` template with optional `{id}` when a CLI omits browser links). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Whenever an `events` watcher emits an arrival or state-change line (`updated`, `deleted`, `resync`), ghostd automatically wakes every matching `sources` poller (matched by explicit `on`, identical source name, or identical CLI app and subcommand) after a ~1 s coalesce window and resets its fallback `every` timer — allowing watch-backed sources to use a long fallback interval (such as `30m`) while still getting instant snapshot updates and action pills. Unlike `events`, each snapshot replaces that source's current view so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache; polled items take precedence over duplicate `events` inbox items for the same service. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, `messageCount`/`message_count`/`visible_entry_count`/`messages`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), merging duplicate thread IDs onto the newest message with a `· N msgs` count and skipping `from_me: true`, `done: true`, and error objects;
 - **Reminders** (`- [ ]` tasks from `Reminders/*.md`, watched live via `inotify` for immediate updates, scoped to overdue and due-soon within 2 days in the ambient feed while undated reminders remain available for turn-time relevance; reminder items take precedence over duplicate `events` reminder alerts);
 - **Recent notes** (at most 25 recently modified `Notes/*.md` titles and opening lines, never whole files);
 - **Posted items** (structured outcomes posted via `POST /api/for-you` or `ghost for-you add`).
@@ -234,8 +234,9 @@ invoice, or travel confirmation), `block_sender` (`bool`), and `priority`
 `filteredCount`, never deleted from their source apps or `ghost inbox` unless
 explicitly configured in `actions` and `auto`); items with high `safety_risk`
 stay visible, and repeated identical-series notifications within a source (such
-as multiple CI-run failures for the same workflow) collapse onto the newest
-item. Kept items are ordered by a freshness-weighted gravity score combining
+as multiple CI-run failures for the same workflow) as well as split email
+threads sharing the same normalized subject (`Re:`/`Fwd:` stripped) collapse
+onto the newest item. Kept items are ordered by a freshness-weighted gravity score combining
 importance (`priority`, `keep`, and `handle` action) with time decay (using
 `due` vs today for reminders, time-until-start for upcoming events, and
 source-appropriate half-lives for chats, mail, notes, and workers, with a
@@ -261,7 +262,9 @@ is below `< 0.15` for `archive` (`< 0.10` for `spam`/`trash`/`block`), and the
 sender has not been protected by a prior Undo. Every executed or shadow-mode
 action is recorded in the action ledger inside `for-you.json` (up to 200 recent
 entries, exposed by `GET /api/for-you/actions`, `recentActions` on
-`GET /api/for-you`, and `ghost for-you log`). Owners can trigger any configured
+`GET /api/for-you`, and `ghost for-you log`); pending `dryRun` proposals whose
+source no longer configures that action are pruned on refresh while executed
+actions stay in the ledger. Owners can trigger any configured
 action on demand (`POST /api/for-you/act`, `ghost for-you act <id> <action>`)
 or reverse an action (`POST /api/for-you/undo`, `ghost for-you undo <action-id>`),
 which runs the matching `undo_<action>` command, triggers an immediate refresh
@@ -304,10 +307,11 @@ open popout): full-width lined items backed by `ghost for-you --json` with
 inline Refresh, one-click Open on left-click (`ghost for-you open`, or `ghost say`
 passing only the validated item id when an item has no opener), Ask Ghost on
 right-click (`ghost say` with the validated item id), hover-revealed
-rounded-square Snooze 24h (`ghost for-you snooze`) and Done (`ghost for-you done`
-for reminders, `ghost for-you act <id> archive` for sources with a configured
-`archive` action, or `ghost for-you dismiss` for everything else) buttons on the
-right, inline error feedback when an action/undo fails, and a collapsible
+rounded-square Snooze 24h (`ghost for-you snooze`) and capability-matched
+primary action buttons on the right (`󰄬` `ghost for-you done` for reminders,
+`󱉚` `ghost for-you act <id> archive` for sources with a configured `archive`
+action, or `󰅖` `ghost for-you dismiss` to clear from For you only), inline error
+feedback when an action/undo fails, and a collapsible
 **Handled by Ghost** drawer with 1-click Apply/Undo (`ghost for-you act`/`undo`);
 when idle, hovering shows a quiet
 tooltip. Right-clicking opens the pinned settings card showing what answers,

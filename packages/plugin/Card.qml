@@ -213,11 +213,11 @@ Column {
         glyph: "󰒲"
         onClicked: if (fyRow.entry.id) card.widget.snoozeForYou(fyRow.entry.id)
       }
-      // Done: ticks off reminders, archives sources with a configured archive action, or clears everything else.
+      // Honest capability icon: ✓ completes a reminder, 󱉚 archives in the app, × clears from For you only.
       IconTile {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
-        glyph: "󰄬"
+        glyph: fyRow.entry.kind === "reminder" ? "󰄬" : fyRow.entry.canArchive === true ? "󱉚" : "󰅖"
         onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind, fyRow.entry.canArchive === true)
       }
     }

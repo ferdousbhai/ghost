@@ -9,12 +9,12 @@ use crate::abort::Abort;
 use crate::config::SourceConfig;
 use crate::env::Env;
 use crate::for_you::{
-    Candidate, ForYou, OpenTarget, clean_line, command_app_parts, derive_app_open_id, extract_email_addr, extract_https_url, fnv1a_hex,
-    valid_https_url, valid_open_arg,
+    Candidate, ForYou, OpenTarget, append_count_tag, clean_line, command_app_parts, derive_app_open_id, extract_email_addr, extract_https_url,
+    fnv1a_hex, valid_https_url, valid_open_arg,
 };
 use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -147,6 +147,15 @@ fn expand_open_url(template: &str, raw_id: Option<&str>) -> Option<String> {
     valid_https_url(&url).then_some(url)
 }
 
+fn thread_message_count(object: &Value) -> usize {
+    let explicit = ["messageCount", "message_count", "messages_count", "visible_entry_count"]
+        .iter()
+        .find_map(|k| object.get(*k).and_then(Value::as_u64))
+        .unwrap_or(0) as usize;
+    let arr_len = object.get("messages").and_then(Value::as_array).map_or(0, Vec::len);
+    explicit.max(arr_len)
+}
+
 fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candidate, bool)> {
     let map = object.as_object()?;
     if map.get("event").is_some_and(|v| v == "error")
@@ -178,6 +187,8 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
         .find_map(|k| object.get(*k).and_then(email_of))
         .or_else(|| latest_message_field(object, &["sender", "from"]).and_then(email_of))
         .or_else(|| extract_email_addr(&from));
+    let msg_count = thread_message_count(object);
+    let from = if msg_count > 1 { append_count_tag(&from, &format!(" · {msg_count} msgs")) } else { from };
     let snippet = SNIPPET_KEYS
         .iter()
         .filter_map(|k| object.get(*k).and_then(words_of))
@@ -234,7 +245,20 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
     Some((cand, has_detail))
 }
 
-fn collect_value(value: &Value, ctx: &ExtractCtx<'_>, depth: usize, seen: &mut HashSet<String>, out: &mut Vec<Candidate>) {
+fn record_candidate(cand: Candidate, seen: &mut HashMap<String, (usize, usize)>, out: &mut Vec<Candidate>) {
+    if let Some((slot, merged)) = seen.get_mut(&cand.id) {
+        *merged += 1;
+        // Keep the newest message when a polled source returns multiple flat messages sharing one thread id.
+        if cand.at > out[*slot].at {
+            out[*slot] = cand;
+        }
+    } else {
+        seen.insert(cand.id.clone(), (out.len(), 1));
+        out.push(cand);
+    }
+}
+
+fn collect_value(value: &Value, ctx: &ExtractCtx<'_>, depth: usize, seen: &mut HashMap<String, (usize, usize)>, out: &mut Vec<Candidate>) {
     if depth > MAX_DEPTH || out.len() >= MAX_POLL_ITEMS {
         return;
     }
@@ -266,9 +290,7 @@ fn collect_value(value: &Value, ctx: &ExtractCtx<'_>, depth: usize, seen: &mut H
             }
             let parsed = candidate_from_object(value, ctx);
             if let Some((cand, true)) = parsed {
-                if seen.insert(cand.id.clone()) {
-                    out.push(cand);
-                }
+                record_candidate(cand, seen, out);
                 return;
             }
             let before = out.len();
@@ -277,9 +299,8 @@ fn collect_value(value: &Value, ctx: &ExtractCtx<'_>, depth: usize, seen: &mut H
             }
             if out.len() == before
                 && let Some((cand, _)) = parsed
-                && seen.insert(cand.id.clone())
             {
-                out.push(cand);
+                record_candidate(cand, seen, out);
             }
         }
         _ => {}
@@ -296,11 +317,22 @@ pub fn extract_polled_items(source: &str, command: &[String], app_override: Opti
     let (app, subcommand) = command_app_parts(command, app_override);
     let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url };
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     for value in serde_json::Deserializer::from_str(bounded).into_iter::<Value>().map_while(Result::ok).take(MAX_POLL_ITEMS * 2) {
         collect_value(&value, &ctx, 0, &mut seen, &mut out);
         if out.len() >= MAX_POLL_ITEMS {
             break;
+        }
+    }
+    for (slot, merged) in seen.into_values() {
+        if merged > 1 {
+            let cand = &mut out[slot];
+            if !cand.from.contains(" msgs") {
+                cand.from = append_count_tag(&cand.from, &format!(" · {merged} msgs"));
+                let due_str = cand.due.as_deref().unwrap_or("");
+                let clean_key = cand.id.strip_prefix(&format!("source:{source}:")).unwrap_or(&cand.id);
+                cand.fingerprint = fnv1a_hex(&["source", source, clean_key, &cand.title, &cand.from, &cand.snippet, due_str]);
+            }
         }
     }
     out
@@ -853,9 +885,22 @@ mod tests {
         assert_eq!(gmail_real_items.len(), 1);
         assert_eq!(gmail_real_items[0].raw_id.as_deref(), Some("19abc"));
         assert_eq!(gmail_real_items[0].title, "Re: Budget");
+        assert_eq!(gmail_real_items[0].from, "Bob <bob@example.com> · 2 msgs");
         assert_eq!(gmail_real_items[0].at, 0);
         assert_eq!(gmail_real_items[0].from_address.as_deref(), Some("bob@example.com"));
         assert_eq!(gmail_real_items[0].open, Some(OpenTarget::Url("https://mail.google.com/mail/u/0/#inbox/19abc".into())));
+
+        // Multiple flat messages sharing the same `threadId` merge onto the newest message with a count suffix.
+        let flat_msgs = json!([
+            { "id": "m1", "threadId": "th_flat", "subject": "Draft", "from": "Alice <a@example.com>", "at": 1_765_000_001_000_i64 },
+            { "id": "m2", "threadId": "th_flat", "subject": "Re: Draft", "from": "Bob <b@example.com>", "at": 1_765_000_002_000_i64 }
+        ])
+        .to_string();
+        let flat_items = extract_polled_items("gmail", &gmail_cmd, None, None, &flat_msgs);
+        assert_eq!(flat_items.len(), 1);
+        assert_eq!(flat_items[0].title, "Re: Draft");
+        assert_eq!(flat_items[0].from, "Bob <b@example.com> · 2 msgs");
+        assert_eq!(flat_items[0].at, 1_765_000_002_000);
 
         // Unsafe ids with path traversal or query injection are refused for openUrl templates.
         let bad_id = json!({ "threads": [{ "id": "19abc/../../evil", "subject": "Bad", "from": "a@b.com" }] }).to_string();
