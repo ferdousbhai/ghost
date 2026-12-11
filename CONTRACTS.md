@@ -278,7 +278,10 @@ be ticked off in place via `POST /api/for-you/done` (`ghost for-you done <id>`),
 atomically updating `- [ ]` to `- [x]` in `Reminders/<List>.md` (refusing
 symlinks outside `Reminders/`). Items dismissed with `POST /api/for-you/dismiss`
 (`ghost for-you dismiss <id>`) stay hidden until their content changes or they
-are restored (`undo: true`).
+are restored (`undo: true`). Items snoozed with `POST /api/for-you/snooze`
+(`ghost for-you snooze <id> [--hours 24]`) stay hidden from both the ambient
+feed and turn context until their timer expires (re-surfacing automatically on
+the daemon's 30 s heartbeat) or they are restored (`undo: true`).
 
 At the start of an owner turn (never for follow-ups), Ghost runs a bounded
 relevance pass (~3 s limit) against the owner's message over current
@@ -301,10 +304,11 @@ open popout): full-width lined items backed by `ghost for-you --json` with
 inline Refresh, one-click Open on left-click (`ghost for-you open`, or `ghost say`
 passing only the validated item id when an item has no opener), Ask Ghost on
 right-click (`ghost say` with the validated item id), 1-click configured
-actions (`ghost for-you act`), a hover-revealed rounded-square done button on
-the right (`ghost for-you done` for reminders, `ghost for-you dismiss` for
-other items), and a collapsible **Handled by Ghost** drawer with 1-click
-Apply/Undo (`ghost for-you act`/`undo`); when idle, hovering shows a quiet
+actions (`ghost for-you act`), hover-revealed rounded-square Snooze 24h
+(`ghost for-you snooze`) and Done (`ghost for-you done` for reminders,
+`ghost for-you dismiss` for other items) buttons on the right, inline error
+feedback when an action/undo fails, and a collapsible **Handled by Ghost**
+drawer with 1-click Apply/Undo (`ghost for-you act`/`undo`); when idle, hovering shows a quiet
 tooltip. Right-clicking opens the pinned settings card showing what answers,
 any open question, running turn status with Stop, a `restartNeeded` notice with
 Restart (`systemctl --user restart ghostd.service` when idle), a Model selector
@@ -604,13 +608,14 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `POST /api/decide` | `{ state, images?, questions, temperature? }` or `{ items, questions, temperature? }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs directly in Rust on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/inbox` | What arrived and waits for the owner's next message ([Inbox](#inbox)): `{ watching, items, dropped }`. Read only. |
-| `GET\|POST /api/for-you` | GET returns the decision-filtered [For you](#for-you) feed (`{ items, recentActions, filtered, filteredCount, model, updatedAt }`, each item carrying optional `open`, `actions`, and `recommendedAction`; `?refresh=1` forces rescoring). POST adds a structured item (`{ title, source?, from?, snippet?, url?, id?, kind? }` → `201 { item }`). |
-| `POST /api/for-you/refresh` | Force a fresh candidate scan and decision-model filter for [For you](#for-you) → `{ items, recentActions, filtered, filteredCount, model, updatedAt }`. |
+| `GET\|POST /api/for-you` | GET returns the decision-filtered [For you](#for-you) feed (`{ items, recentActions, snoozed, filtered, filteredCount, model, updatedAt }`, each item carrying optional `open`, `actions`, and `recommendedAction`; `?refresh=1` forces rescoring). POST adds a structured item (`{ title, source?, from?, snippet?, url?, id?, kind? }` → `201 { item }`). |
+| `POST /api/for-you/refresh` | Force a fresh candidate scan and decision-model filter for [For you](#for-you) → `{ items, recentActions, snoozed, filtered, filteredCount, model, updatedAt }`. |
 | `POST /api/for-you/done` | `{ id }` → ticks an open Reminder item (`- [ ]` → `- [x]`) atomically inside `Reminders/` and refreshes [For you](#for-you) → `{ ok: true, id }` (`404` when not an open reminder). |
 | `POST /api/for-you/act` | `{ id, action }` → runs a configured source action (`archive`, `spam`, `trash`, `block`) on an item, logs it to the action ledger, and removes it from For you → `{ ok: true, entry }` (`404` unknown item, `409` action unconfigured, `502` command failed). |
 | `POST /api/for-you/undo` | `{ id }` → reverses an action ledger entry via its configured `undo_<action>` command (or dismisses a shadow-mode suggestion) and protects that sender from future automatic actions → `{ ok: true, entry }` (`404` unknown entry, `409` no undo configured, `502` command failed). |
 | `GET /api/for-you/actions` | Recent auto-executed and shadow-mode action ledger entries → `{ actions }`. |
 | `POST /api/for-you/dismiss` | `{ id, undo? }` → dismisses an item from [For you](#for-you) until its content changes (or restores it when `undo: true`) → `{ ok, dismissed }`. |
+| `POST /api/for-you/snooze` | `{ id, hours?, undo? }` → snoozes an item from [For you](#for-you) and turn context for `hours` (default `24`, range `1`–`720`), or restores it immediately when `undo: true` → `{ ok, id, snoozed, until, changed }`. |
 | `GET /api/events` | Conversation invalidation SSE, each event `{ type: "conversation-updated", updatedAt }`; a client that stops reading is dropped. Clients reconnect and refetch state to cover missed invalidations. |
 | `GET /api/conversation` | The conversation, `{ preview, updatedAt, messageCount, unread, running, question }`: `preview` and `updatedAt` are null until a message lands (an owner `!command` the transcript shows counts); `updatedAt` is the last owner or ghost entry; `unread` is true when that is later than the read mark; `running` marks a turn or `!command` in progress, whichever client started it, and a turn's start, each later pass, and its end announce on `/api/events`; `question` is the ghost's open question, or null. |
 | `PUT /api/conversation/read` | `{ readThrough? }` (a timestamp as the transcript gave it, `YYYY-MM-DDTHH:MM:SS[.fff]Z`, no later than now, else `400`; now when absent) → `{ ok, readAt }`: the read mark, which never moves back. `404` before there is a conversation. |

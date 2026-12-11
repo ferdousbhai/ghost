@@ -479,6 +479,22 @@ impl ConversationHost {
         changed
     }
 
+    /// Snooze an item from For you for `hours` (or unsnooze with `undo: true`).
+    pub fn snooze_for_you(&self, id: &str, hours: f64, undo: bool) -> (bool, Option<i64>) {
+        if undo {
+            let changed = self.inner.for_you.snooze(id, None);
+            let _ = self.refresh_for_you_cached(&Abort::new());
+            self.announce();
+            (changed, None)
+        } else {
+            let until = crate::clock::now_ms().saturating_add((hours * 3_600_000.0).round() as i64);
+            let changed = self.inner.for_you.snooze(id, Some(until));
+            self.publish();
+            self.announce();
+            (changed, Some(until))
+        }
+    }
+
     /// Tick off an open Reminder item in `<Documents>/Reminders/<List>.md` and refresh For you.
     pub fn complete_for_you_reminder(&self, id: &str) -> Result<bool> {
         let ticked = crate::for_you::tick_reminder(&self.documents_dir(), id).map_err(GhostError::internal)?;
@@ -674,6 +690,9 @@ impl ConversationHost {
         let host = self.clone();
         std::thread::spawn(move || {
             loop {
+                if host.inner.for_you.has_expired_snoozes() {
+                    host.schedule_for_you_refresh();
+                }
                 host.publish();
                 let state = host.inner.state.lock().unwrap();
                 let (state, _) = host.inner.wake.wait_timeout_while(state, Duration::from_secs(30), |state| !state.shutting_down).unwrap();

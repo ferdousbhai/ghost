@@ -43,9 +43,10 @@ pub fn for_you_command(ctx: &mut Context) -> Result<i32, CliError> {
         Some("undo") => undo_for_you(ctx),
         Some("log") => log_for_you(ctx),
         Some("dismiss") => dismiss_for_you(ctx),
-        Some(other) => {
-            Err(CliError::usage(format!("ghost for-you does not know \"{other}\"; use no subcommand, add, open, done, act, undo, log, or dismiss.")))
-        }
+        Some("snooze") => snooze_for_you(ctx),
+        Some(other) => Err(CliError::usage(format!(
+            "ghost for-you does not know \"{other}\"; use no subcommand, add, open, done, act, undo, log, dismiss, or snooze."
+        ))),
     }
 }
 
@@ -59,7 +60,7 @@ fn reject_flags(ctx: &Context, flags: &[&str], where_used: &str) -> Result<(), C
 }
 
 fn list_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you")?;
+    reject_flags(ctx, &["undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you")?;
     let refresh = ctx.parsed.boolean("refresh");
     let body = if refresh {
         let timeout = if ctx.timeout == crate::client::CONTROL_TIMEOUT { REFRESH_TIMEOUT } else { ctx.timeout };
@@ -68,14 +69,22 @@ fn list_for_you(ctx: &mut Context) -> Result<i32, CliError> {
         ctx.request("GET", "/api/for-you", None)?
     };
     let items = body["items"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let snoozed = body["snoozed"].as_array().map(Vec::as_slice).unwrap_or_default();
     let filtered = body["filtered"].as_bool().unwrap_or(false);
     let filtered_count = body["filteredCount"].as_u64().unwrap_or(0);
     ctx.emit(&body, || {
         if items.is_empty() {
-            let human = if !filtered {
+            let mut notes = Vec::new();
+            if filtered_count > 0 {
+                notes.push(format!("{filtered_count} lower-priority items filtered"));
+            }
+            if !snoozed.is_empty() {
+                notes.push(format!("{} snoozed", snoozed.len()));
+            }
+            let human = if !filtered && notes.is_empty() {
                 "Nothing in For you. Set a decision model (`ghost decide model list`) to filter incoming mail, messages, reminders, notes, and workers.\n".to_string()
-            } else if filtered_count > 0 {
-                format!("Nothing urgent in For you ({filtered_count} lower-priority items filtered).\n")
+            } else if !notes.is_empty() {
+                format!("Nothing urgent in For you ({}).\n", notes.join(", "))
             } else {
                 "Nothing in For you.\n".to_string()
             };
@@ -86,13 +95,16 @@ fn list_for_you(ctx: &mut Context) -> Result<i32, CliError> {
         if filtered_count > 0 {
             lines.push(format!("and {filtered_count} lower-priority items filtered"));
         }
+        if !snoozed.is_empty() {
+            lines.push(format!("and {} snoozed (`ghost for-you snooze --undo <id>`)", snoozed.len()));
+        }
         Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet }
     });
     Ok(EXIT_SUCCESS)
 }
 
 fn add_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo"], "ghost for-you add")?;
+    reject_flags(ctx, &["refresh", "undo", "hours"], "ghost for-you add")?;
     let title = ctx.parsed.positionals[1..].join(" ").trim().to_string();
     if title.is_empty() {
         return Err(CliError::usage(
@@ -113,7 +125,7 @@ fn add_for_you(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn done_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you done")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you done")?;
     if ctx.parsed.positionals.len() != 2 {
         return Err(CliError::usage("ghost for-you done <id>"));
     }
@@ -124,7 +136,7 @@ fn done_for_you(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn act_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you act")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you act")?;
     if ctx.parsed.positionals.len() != 3 {
         return Err(CliError::usage("ghost for-you act <id> <archive|spam|trash|block>"));
     }
@@ -140,7 +152,7 @@ fn act_for_you(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn undo_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you undo")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you undo")?;
     if ctx.parsed.positionals.len() != 2 {
         return Err(CliError::usage("ghost for-you undo <action-id>"));
     }
@@ -171,7 +183,7 @@ fn format_action_line(entry: &Value) -> String {
 }
 
 fn log_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you log")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you log")?;
     if ctx.parsed.positionals.len() != 1 {
         return Err(CliError::usage("ghost for-you log [--json] [-q]"));
     }
@@ -189,7 +201,7 @@ fn log_for_you(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn open_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you open")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you open")?;
     if ctx.parsed.positionals.len() != 2 {
         return Err(CliError::usage("ghost for-you open <id>"));
     }
@@ -235,7 +247,7 @@ fn open_for_you(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn dismiss_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you dismiss")?;
+    reject_flags(ctx, &["refresh", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you dismiss")?;
     if ctx.parsed.positionals.len() != 2 {
         return Err(CliError::usage("ghost for-you dismiss <id> [--undo]"));
     }
@@ -243,6 +255,33 @@ fn dismiss_for_you(ctx: &mut Context) -> Result<i32, CliError> {
     let undo = ctx.parsed.boolean("undo");
     let body = ctx.request("POST", "/api/for-you/dismiss", Some(&json!({ "id": id, "undo": undo })))?;
     let sentence = if undo { format!("Restored {id}.\n") } else { format!("Dismissed {id}.\n") };
+    ctx.emit(&body, || Rendered::Secondary(sentence));
+    Ok(EXIT_SUCCESS)
+}
+
+fn snooze_for_you(ctx: &mut Context) -> Result<i32, CliError> {
+    reject_flags(ctx, &["refresh", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you snooze")?;
+    if ctx.parsed.positionals.len() != 2 {
+        return Err(CliError::usage("ghost for-you snooze <id> [--hours <n>] [--undo]"));
+    }
+    let id = ctx.parsed.positionals[1].clone();
+    let undo = ctx.parsed.boolean("undo");
+    let hours = match ctx.parsed.string("hours") {
+        None => crate::for_you::DEFAULT_SNOOZE_HOURS,
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(h) if h.is_finite() && (1.0..=crate::for_you::MAX_SNOOZE_HOURS).contains(&h) => h,
+            _ => return Err(CliError::usage("--hours must be a number between 1 and 720.")),
+        },
+    };
+    let payload = if undo { json!({ "id": id, "undo": true }) } else { json!({ "id": id, "hours": hours }) };
+    let body = ctx.request("POST", "/api/for-you/snooze", Some(&payload))?;
+    let sentence = if undo {
+        format!("Unsnoozed {id}.\n")
+    } else if hours.fract() == 0.0 {
+        format!("Snoozed {id} for {}h.\n", hours as u64)
+    } else {
+        format!("Snoozed {id} for {hours}h.\n")
+    };
     ctx.emit(&body, || Rendered::Secondary(sentence));
     Ok(EXIT_SUCCESS)
 }

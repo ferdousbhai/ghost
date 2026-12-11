@@ -457,11 +457,25 @@ impl ForYouItem {
     }
 }
 
+/// Active snooze record surfaced in `GET /api/for-you`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnoozedEntry {
+    pub id: String,
+    pub until: i64,
+}
+
+impl SnoozedEntry {
+    pub fn to_json(&self) -> Value {
+        json!({ "id": self.id, "until": self.until })
+    }
+}
+
 /// Snapshot returned by `GET /api/for-you` and `POST /api/for-you/refresh`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     pub items: Vec<ForYouItem>,
     pub recent_actions: Vec<ActionEntry>,
+    pub snoozed: Vec<SnoozedEntry>,
     pub filtered: bool,
     pub filtered_count: usize,
     pub model: Option<String>,
@@ -473,6 +487,7 @@ impl Snapshot {
         json!({
             "items": self.items.iter().map(ForYouItem::to_json).collect::<Vec<_>>(),
             "recentActions": self.recent_actions.iter().map(ActionEntry::to_json).collect::<Vec<_>>(),
+            "snoozed": self.snoozed.iter().map(SnoozedEntry::to_json).collect::<Vec<_>>(),
             "filtered": self.filtered,
             "filteredCount": self.filtered_count,
             "model": self.model,
@@ -485,6 +500,7 @@ impl Snapshot {
 struct State {
     scores: HashMap<String, CachedScore>,
     dismissed: HashMap<String, String>,
+    snoozed: HashMap<String, i64>,
     first_seen: HashMap<String, i64>,
     fingerprints: HashMap<String, String>,
     posted: Vec<PostedItem>,
@@ -518,6 +534,17 @@ pub(crate) fn fnv1a_hex(parts: &[&str]) -> String {
 pub(crate) fn clean_line(raw: &str, max: usize) -> String {
     let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     if text::len(&single) > max { format!("{}…", text::prefix(&single, max - 1).trim_end()) } else { single }
+}
+
+/// Default and maximum snooze durations (hours) for `POST /api/for-you/snooze`.
+pub const DEFAULT_SNOOZE_HOURS: f64 = 24.0;
+pub const MAX_SNOOZE_HOURS: f64 = 24.0 * 30.0;
+
+fn active_snoozes(snoozed: &HashMap<String, i64>, now: i64) -> Vec<SnoozedEntry> {
+    let mut entries: Vec<SnoozedEntry> =
+        snoozed.iter().filter(|(_, until)| **until > now).map(|(id, until)| SnoozedEntry { id: id.clone(), until: *until }).collect();
+    entries.sort_by(|a, b| a.until.cmp(&b.until).then_with(|| a.id.cmp(&b.id)));
+    entries
 }
 
 /// Validate a caller-supplied item id for `POST /api/for-you` or `dismiss`.
@@ -1406,6 +1433,13 @@ impl ForYou {
                     }
                 }
             }
+            if let Some(snoozed) = saved["snoozed"].as_object() {
+                for (id, until) in snoozed {
+                    if let Some(until) = until.as_i64().filter(|t| *t > 0) {
+                        state.snoozed.insert(id.clone(), until);
+                    }
+                }
+            }
             if let Some(first_seen) = saved["firstSeen"].as_object() {
                 for (id, ts) in first_seen {
                     if let Some(ts) = ts.as_i64().filter(|t| *t > 0) {
@@ -1435,6 +1469,7 @@ impl ForYou {
                 state.snapshot.items = items.iter().filter_map(ForYouItem::from_json).collect();
             }
             state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+            state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
             state.snapshot.filtered = saved["filtered"].as_bool().unwrap_or(false);
             state.snapshot.filtered_count = saved["filteredCount"].as_u64().unwrap_or(0) as usize;
             state.snapshot.model = saved["model"].as_str().map(str::to_string);
@@ -1444,8 +1479,11 @@ impl ForYou {
     }
 
     fn save(&self, state: &State) {
+        let now = clock::now_ms();
         let scores: Map<String, Value> = state.scores.iter().map(|(fp, score)| (fp.clone(), score.to_json())).collect();
         let dismissed: Map<String, Value> = state.dismissed.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
+        let snoozed: Map<String, Value> =
+            state.snoozed.iter().filter(|(_, until)| **until > now).map(|(id, until)| (id.clone(), json!(until))).collect();
         let first_seen: Map<String, Value> = state.first_seen.iter().map(|(id, ts)| (id.clone(), json!(ts))).collect();
         let acted: Map<String, Value> = state.acted_fingerprints.iter().map(|(fp, id)| (fp.clone(), Value::String(id.clone()))).collect();
         let mut protected: Vec<&String> = state.protected_senders.iter().collect();
@@ -1453,6 +1491,7 @@ impl ForYou {
         let body = json!({
             "scores": scores,
             "dismissed": dismissed,
+            "snoozed": snoozed,
             "firstSeen": first_seen,
             "posted": state.posted.iter().map(PostedItem::to_json).collect::<Vec<_>>(),
             "actionLog": state.action_log.iter().map(ActionEntry::to_json).collect::<Vec<_>>(),
@@ -1480,6 +1519,15 @@ impl ForYou {
             let keys: Vec<String> = state.dismissed.keys().take(extra).cloned().collect();
             for key in keys {
                 state.dismissed.remove(&key);
+            }
+        }
+        let now = clock::now_ms();
+        state.snoozed.retain(|_, until| *until > now);
+        if state.snoozed.len() > MAX_DISMISSED {
+            let mut entries: Vec<(String, i64)> = state.snoozed.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            entries.sort_by_key(|(_, until)| *until);
+            for (key, _) in entries.into_iter().take(state.snoozed.len() - MAX_DISMISSED) {
+                state.snoozed.remove(&key);
             }
         }
         if state.first_seen.len() > MAX_CACHED_SCORES {
@@ -1553,10 +1601,36 @@ impl ForYou {
         state.posted.retain(|existing| existing.id != item.id);
         state.posted.insert(0, item.clone());
         state.posted.truncate(MAX_POSTED);
-        // Re-posting an updated item un-dismisses it so the new update shows up.
+        // Re-posting an updated item un-dismisses and un-snoozes it so the new update shows up.
         state.dismissed.remove(&item.id);
+        state.snoozed.remove(&item.id);
+        state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
         self.save(&state);
         item
+    }
+
+    /// Snooze an item until `until_ms` (`Some`) or unsnooze it (`None`).
+    pub fn snooze(&self, id: &str, until_ms: Option<i64>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let now = clock::now_ms();
+        let changed = match until_ms {
+            None => state.snoozed.remove(id).is_some(),
+            Some(until) => {
+                state.snoozed.insert(id.to_string(), until);
+                state.snapshot.items.retain(|item| item.id != id);
+                true
+            }
+        };
+        Self::trim_caches(&mut state);
+        state.snapshot.snoozed = active_snoozes(&state.snoozed, now);
+        self.save(&state);
+        changed
+    }
+
+    /// True when at least one snoozed item's timer has expired and is ready to resurface.
+    pub fn has_expired_snoozes(&self) -> bool {
+        let now = clock::now_ms();
+        self.state.lock().unwrap().snoozed.values().any(|&until| until <= now)
     }
 
     /// Dismiss an item (hides it until its content changes) or undo dismissal.
@@ -1585,12 +1659,17 @@ impl ForYou {
     }
 
     fn filter_dismissed(&self, candidates: Vec<Candidate>) -> Vec<Candidate> {
+        let now = clock::now_ms();
         let state = self.state.lock().unwrap();
         candidates
             .into_iter()
-            .filter(|c| match state.dismissed.get(&c.id) {
-                None => true,
-                Some(fp) => fp != "*" && fp != &c.fingerprint,
+            .filter(|c| {
+                let snoozed = state.snoozed.get(&c.id).is_some_and(|&until| until > now);
+                !snoozed
+                    && match state.dismissed.get(&c.id) {
+                        None => true,
+                        Some(fp) => fp != "*" && fp != &c.fingerprint,
+                    }
             })
             .collect()
     }
@@ -1982,8 +2061,10 @@ impl ForYou {
         kept.truncate(MAX_AMBIENT_ITEMS);
 
         let mut state = self.state.lock().unwrap();
+        state.snoozed.retain(|_, until| *until > now_ms);
         let recent_actions: Vec<ActionEntry> = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
-        let snapshot = Snapshot { items: kept, recent_actions, filtered, filtered_count, model, updated_at: Some(clock::now_iso()) };
+        let snoozed = active_snoozes(&state.snoozed, now_ms);
+        let snapshot = Snapshot { items: kept, recent_actions, snoozed, filtered, filtered_count, model, updated_at: Some(clock::now_iso()) };
         state.fingerprints.clear();
         for candidate in &active {
             if !auto_executed.contains(&candidate.id) {
@@ -2856,5 +2937,43 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let (snap2, _) = reopened.refresh(&ctx, &no_decide, &Abort::new());
         assert_eq!(snap2.items[0].at, ts1);
+
+        // 4. Snoozing hides an item across refreshes & restarts until `until` passes, then resurfaces automatically.
+        let future = clock::now_ms() + 86_400_000;
+        assert!(reopened.snooze("source:gmail:g1", Some(future)));
+        assert!(!reopened.has_expired_snoozes());
+        let (snoozed_snap, _) = reopened.refresh(&ctx, &no_decide, &Abort::new());
+        assert!(snoozed_snap.items.is_empty());
+        assert_eq!(snoozed_snap.snoozed.len(), 1);
+        assert_eq!(snoozed_snap.snoozed[0].id, "source:gmail:g1");
+        // Persisted across reopen.
+        let reopened2 = ForYou::open(path(&scratch.0));
+        assert_eq!(reopened2.snapshot().snoozed.len(), 1);
+        // Once `until` is in the past, `has_expired_snoozes` triggers and refresh brings the item back.
+        reopened2.replace_source(
+            "gmail",
+            vec![Candidate {
+                id: "source:gmail:g1".into(),
+                kind: "source".into(),
+                source: "gmail".into(),
+                title: "Invoice #9".into(),
+                from: "billing@example.com".into(),
+                from_address: Some("billing@example.com".into()),
+                raw_id: Some("g1".into()),
+                snippet: "Attached".into(),
+                due: None,
+                at: 0,
+                fingerprint: fnv1a_hex(&["g1"]),
+                open: None,
+            }],
+        );
+        {
+            let mut st = reopened2.state.lock().unwrap();
+            st.snoozed.insert("source:gmail:g1".into(), clock::now_ms() - 1_000);
+        }
+        assert!(reopened2.has_expired_snoozes());
+        let (woke_snap, _) = reopened2.refresh(&ctx, &no_decide, &Abort::new());
+        assert_eq!(woke_snap.items.len(), 1);
+        assert!(woke_snap.snoozed.is_empty());
     }
 }
