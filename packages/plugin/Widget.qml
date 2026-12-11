@@ -396,32 +396,41 @@ BarWidget {
     openingForYou.command = ["ghost", "for-you", "open", "-q", "--", clean]
     openingForYou.running = true
   }
-  property var doneQueue: []
+  property var itemQueue: []
   Process {
-    id: markingDone
+    id: updatingItem
     onExited: {
-      if (root.doneQueue.length > 0) {
-        root.drainDoneQueue()
+      if (root.itemQueue.length > 0) {
+        root.drainItemQueue()
       } else if (root.popupOpen) {
         loadingForYou.running = true
       }
     }
   }
-  function drainDoneQueue() {
-    if (markingDone.running || doneQueue.length === 0) return
-    var next = doneQueue[0]
-    doneQueue = doneQueue.slice(1)
-    markingDone.command = next.kind === "reminder"
-      ? ["ghost", "for-you", "done", "-q", "--", next.id]
-      : ["ghost", "for-you", "dismiss", "-q", "--", next.id]
-    markingDone.running = true
+  function drainItemQueue() {
+    if (updatingItem.running || itemQueue.length === 0) return
+    var next = itemQueue[0]
+    itemQueue = itemQueue.slice(1)
+    updatingItem.command = next.op === "snooze"
+      ? ["ghost", "for-you", "snooze", "-q", "--", next.id]
+      : next.op === "done"
+        ? ["ghost", "for-you", "done", "-q", "--", next.id]
+        : ["ghost", "for-you", "dismiss", "-q", "--", next.id]
+    updatingItem.running = true
   }
   function doneForYou(id, kind) {
     var clean = cleanForYouId(id)
     if (clean === "") return
     root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
-    doneQueue = doneQueue.concat([{ id: clean, kind: String(kind || "") }])
-    drainDoneQueue()
+    itemQueue = itemQueue.concat([{ id: clean, op: kind === "reminder" ? "done" : "dismiss" }])
+    drainItemQueue()
+  }
+  function snoozeForYou(id) {
+    var clean = cleanForYouId(id)
+    if (clean === "") return
+    root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
+    itemQueue = itemQueue.concat([{ id: clean, op: "snooze" }])
+    drainItemQueue()
   }
   Process {
     id: actingForYou

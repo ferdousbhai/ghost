@@ -527,6 +527,17 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     assert_eq!((restored.status, restored.json()["dismissed"].clone()), (200, json!(false)));
     assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
 
+    // Snoozing hides an item for the requested hours, exposes it in `snoozed`, and `undo: true` restores it.
+    let snoozed = daemon.post("/api/for-you/snooze", &json!({ "id": "note:Ferry.md", "hours": 24 }));
+    assert_eq!((snoozed.status, snoozed.json()["snoozed"].clone()), (200, json!(true)));
+    assert!(snoozed.json()["until"].as_i64().is_some());
+    let after_snooze = daemon.get("/api/for-you").json();
+    assert!(!after_snooze["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+    assert!(after_snooze["snoozed"].as_array().unwrap().iter().any(|s| s["id"] == "note:Ferry.md"));
+    let unsnoozed = daemon.post("/api/for-you/snooze", &json!({ "id": "note:Ferry.md", "undo": true }));
+    assert_eq!((unsnoozed.status, unsnoozed.json()["snoozed"].clone()), (200, json!(false)));
+    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+
     // Sending an owner turn injects the curated `<for-you>` block ahead of the prompt and logs it under role `inbox`.
     let turn = daemon.post("/api/messages", &json!({ "prompt": "What is ready for the ferry trip?" }));
     assert_eq!(turn.status, 200);
@@ -619,6 +630,9 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     assert_eq!(daemon.post("/api/for-you/act", &json!({ "id": "missing", "action": "archive" })).status, 404);
     assert_eq!(daemon.post("/api/for-you/undo", &json!({ "id": "missing" })).status, 404);
     assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "-bad" })).status, 400);
+    assert_eq!(daemon.post("/api/for-you/snooze", &json!({ "id": "-bad" })).status, 400);
+    assert_eq!(daemon.post("/api/for-you/snooze", &json!({ "id": "note:Ferry.md", "hours": 0 })).status, 400);
+    assert_eq!(daemon.post("/api/for-you/snooze", &json!({ "id": "note:Ferry.md", "hours": 9999 })).status, 400);
 }
 
 #[test]
@@ -1099,6 +1113,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/for-you/undo", &["POST"]),
     ("/api/for-you/actions", &["GET"]),
     ("/api/for-you/dismiss", &["POST"]),
+    ("/api/for-you/snooze", &["POST"]),
     ("/api/remote/whoami", &["GET"]),
     ("/api/remote/machines", &["GET"]),
     ("/api/remote", &["GET"]),

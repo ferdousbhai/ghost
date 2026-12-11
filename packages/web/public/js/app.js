@@ -575,6 +575,18 @@ function renderForYou(host, data) {
       prompt.focus();
     };
     const actions = el("div", "fy-actions");
+    const snooze = el("button", "fy-btn", "Zz");
+    snooze.type = "button";
+    snooze.setAttribute("aria-label", "Snooze 24h");
+    snooze.onclick = () => {
+      row.remove();
+      api(host, "/for-you/snooze", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: item.id, hours: 24 }),
+      }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
+    };
+    actions.append(snooze);
     const done = el("button", "fy-btn", "✓");
     done.type = "button";
     done.setAttribute("aria-label", "Mark done");

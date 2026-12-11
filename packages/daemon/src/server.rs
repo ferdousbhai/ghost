@@ -121,6 +121,7 @@ enum Route {
     ForYouUndo,
     ForYouActions,
     ForYouDismiss,
+    ForYouSnooze,
     Conversation,
     ConversationDelete,
     PushPut,
@@ -190,6 +191,7 @@ routes! {
     ["api", "for-you", "undo"] => { "POST" => Matched::Found(Route::ForYouUndo) },
     ["api", "for-you", "actions"] => { "GET" => Matched::Found(Route::ForYouActions) },
     ["api", "for-you", "dismiss"] => { "POST" => Matched::Found(Route::ForYouDismiss) },
+    ["api", "for-you", "snooze"] => { "POST" => Matched::Found(Route::ForYouSnooze) },
     ["api", "conversation"] => { "GET" => Matched::Found(Route::Conversation), "DELETE" => Matched::Found(Route::ConversationDelete) },
     ["api", "conversation", "read"] => { "PUT" => Matched::Found(Route::Read) },
     ["api", "conversation", "attachments"] => { "POST" => Matched::Found(Route::AttachmentSave) },
@@ -561,6 +563,23 @@ impl Shared {
                 let undo = body.get("undo").and_then(Value::as_bool).unwrap_or(false);
                 let changed = host.dismiss_for_you(id.trim(), undo);
                 ok(json!({ "ok": true, "dismissed": !undo, "changed": changed }))
+            }
+            Route::ForYouSnooze => {
+                let body = context.body()?;
+                let id = string_field(&body, "id")?;
+                if !crate::for_you::valid_id(id) {
+                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
+                }
+                let undo = body.get("undo").and_then(Value::as_bool).unwrap_or(false);
+                let hours = match body.get("hours") {
+                    None | Some(Value::Null) => crate::for_you::DEFAULT_SNOOZE_HOURS,
+                    Some(v) => match v.as_f64() {
+                        Some(h) if h.is_finite() && (1.0..=crate::for_you::MAX_SNOOZE_HOURS).contains(&h) => h,
+                        _ => return Err(GhostError::invalid("\"hours\" must be a number between 1 and 720.")),
+                    },
+                };
+                let (changed, until) = host.snooze_for_you(id.trim(), hours, undo);
+                ok(json!({ "ok": true, "id": id.trim(), "snoozed": !undo, "until": until, "changed": changed }))
             }
             Route::Events => {
                 let shared = self.clone();

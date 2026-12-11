@@ -247,12 +247,12 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "for-you",
-            "for-you [add <title>|open <id>|done <id>|act <id> <action>|undo <action-id>|log|dismiss <id>] [--refresh] [--undo] [--json] [-q]",
-            "Show, refresh, post to, open, act on, undo, log, tick off, or dismiss items in For you.",
+            "for-you [add <title>|open <id>|done <id>|act <id> <action>|undo <action-id>|log|dismiss <id>|snooze <id>] [--refresh] [--hours <n>] [--undo] [--json] [-q]",
+            "Show, refresh, post to, open, act on, undo, log, tick off, dismiss, or snooze items in For you.",
             "ghost for-you --refresh",
             (0, usize::MAX),
             &["refresh", "undo"],
-            &["source", "from", "snippet", "kind", "id", "url"],
+            &["hours", "source", "from", "snippet", "kind", "id", "url"],
             for_you::for_you_command,
         ),
         command(

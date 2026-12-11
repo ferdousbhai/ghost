@@ -1770,6 +1770,11 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
             let undo = request.body.as_ref().and_then(|b| b["undo"].as_bool()).unwrap_or(false);
             responder.json(200, &json!({ "ok": true, "dismissed": !undo, "changed": true }))
         }
+        "POST /api/for-you/snooze" => {
+            let undo = request.body.as_ref().and_then(|b| b["undo"].as_bool()).unwrap_or(false);
+            let until = (!undo).then_some(1_800_000_000_000_i64);
+            responder.json(200, &json!({ "ok": true, "snoozed": !undo, "until": until, "changed": true }))
+        }
         _ => unexpected(responder),
     }
     });
@@ -1829,6 +1834,15 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     assert_eq!((dismissed.code, dismissed.stdout.as_str()), (0, "Dismissed worker:deploy.\n"));
     let restored = daemon.run(&["for-you", "dismiss", "worker:deploy", "--undo"]);
     assert_eq!((restored.code, restored.stdout.as_str()), (0, "Restored worker:deploy.\n"));
+
+    let snoozed = daemon.run(&["for-you", "snooze", "worker:deploy"]);
+    assert_eq!((snoozed.code, snoozed.stdout.as_str()), (0, "Snoozed worker:deploy for 24h.\n"));
+    assert_eq!(daemon.requests().last(), Some(&sent("POST /api/for-you/snooze", json!({ "id": "worker:deploy", "hours": 24.0 }))));
+    let snoozed_48 = daemon.run(&["for-you", "snooze", "worker:deploy", "--hours", "48"]);
+    assert_eq!((snoozed_48.code, snoozed_48.stdout.as_str()), (0, "Snoozed worker:deploy for 48h.\n"));
+    let unsnoozed = daemon.run(&["for-you", "snooze", "worker:deploy", "--undo"]);
+    assert_eq!((unsnoozed.code, unsnoozed.stdout.as_str()), (0, "Unsnoozed worker:deploy.\n"));
+    assert_eq!(daemon.requests().last(), Some(&sent("POST /api/for-you/snooze", json!({ "id": "worker:deploy", "undo": true }))));
 
     // Local `ghost for-you open` launches `<app> open <id>` or `xdg-open` safely, and refuses files outside Documents or remote ghosts.
     let mut env = daemon.env.clone();

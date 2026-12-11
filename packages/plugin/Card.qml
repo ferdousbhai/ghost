@@ -103,8 +103,34 @@ Column {
     }
   }
 
+  // Rounded-square icon action button shown on For you row hover (Snooze 24h, Mark done).
+  component IconTile: Rectangle {
+    id: tile
+    required property string glyph
+    signal clicked()
+
+    width: Style.space(26)
+    height: width
+    radius: Math.max(Style.cornerRadius, Style.space(6))
+    color: Qt.alpha(card.ink, tileMouse.containsMouse ? 0.22 : 0.12)
+
+    Plain {
+      anchors.centerIn: parent
+      text: tile.glyph
+      font.pixelSize: Style.font.body
+      opacity: tileMouse.containsMouse ? 1 : 0.8
+    }
+    MouseArea {
+      id: tileMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: tile.clicked()
+    }
+  }
+
   // One curated For you row: full-width clickable body (left-click opens in app/browser/editor or asks Ghost;
-  // right-click always asks Ghost), optional 1-click action pill, and a hover-revealed done (`󰄬`) button on the right.
+  // right-click always asks Ghost), optional 1-click action pill, and hover-revealed Snooze (24h) + Done buttons.
   component ForYouRow: Item {
     id: fyRow
     required property var item
@@ -178,7 +204,7 @@ Column {
       anchors.right: parent.right
       anchors.rightMargin: Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(6)
+      spacing: Style.space(4)
 
       PillButton {
         visible: !!fyRow.entry.recommendedAction
@@ -186,29 +212,19 @@ Column {
         text: card.actionLabel(fyRow.entry.recommendedAction || "")
         onClicked: if (fyRow.entry.id) card.widget.actForYou(fyRow.entry.id, fyRow.entry.recommendedAction)
       }
-      // Hover-revealed rounded-square done button: ticks off reminders in place and clears any other item.
-      Rectangle {
-        id: fyDone
+      // Snooze for 24h: hides the item until tomorrow, then automatically resurfaces it.
+      IconTile {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
-        width: Style.space(26)
-        height: width
-        radius: Math.max(Style.cornerRadius, Style.space(6))
-        color: Qt.alpha(card.ink, fyDoneMouse.containsMouse ? 0.22 : 0.12)
-
-        Plain {
-          anchors.centerIn: parent
-          text: "󰄬"
-          font.pixelSize: Style.font.body
-          opacity: fyDoneMouse.containsMouse ? 1 : 0.8
-        }
-        MouseArea {
-          id: fyDoneMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind)
-        }
+        glyph: "󰒲"
+        onClicked: if (fyRow.entry.id) card.widget.snoozeForYou(fyRow.entry.id)
+      }
+      // Done: ticks off reminders in place and clears any other item so Ghost won't resurface it.
+      IconTile {
+        visible: fyHover.hovered
+        anchors.verticalCenter: parent.verticalCenter
+        glyph: "󰄬"
+        onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind)
       }
     }
   }
