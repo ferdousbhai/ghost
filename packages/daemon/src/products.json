@@ -67,15 +67,6 @@
       "site": "/recall"
     },
     {
-      "id": "keep-going",
-      "need": "Keeps your coding agents working until the job is done",
-      "name": "keep-going",
-      "source": "https://github.com/ferdousbhai/keep-going",
-      "cli": "keep-going",
-      "install": "curl -fsSL https://ferdousbhai.com/keep-going/install.sh | sudo bash",
-      "section": "keep-going"
-    },
-    {
       "id": "lastbook",
       "need": "An offline survival library: manuals, videos, encyclopedias and a world map, which agents search and cite",
       "name": "Lastbook",
