@@ -213,20 +213,8 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     // The widget in the desktop's bar reads how the ghost stands from a file of its own.
     host.keep_saying();
     // The owner's apps say what arrives; the ghost is handed it with the owner's next message (`inbox.rs`).
-    // `events` in the config names them, and ghostd follows the file: a change needs no restart.
+    // `events` in the config names them, and `sources` pollers wake immediately when a matching watcher fires.
     let watching = crate::abort::Abort::new();
-    let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
-    host.set_inbox(inbox.clone());
-    let told = host.clone();
-    let watchers = crate::inbox::Watchers {
-        inbox,
-        env: env.clone(),
-        home: home.to_path_buf(),
-        changed: Arc::new(move || told.arrived()),
-        logger: logger.child(json!({ "part": "inbox" })),
-    };
-    crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
-    // Periodic read-only snapshot sources (`sources` in config.json) feed For you (`sources_poll.rs`).
     let polled_host = host.clone();
     let pollers = crate::sources_poll::Pollers {
         for_you: host.for_you_store(),
@@ -235,7 +223,33 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         changed: Arc::new(move || polled_host.sources_changed()),
         logger: logger.child(json!({ "part": "sources" })),
     };
-    crate::sources_poll::watch(pollers, config.config_path.clone(), watching.clone());
+    let poll_control = crate::sources_poll::watch(pollers, config.config_path.clone(), watching.clone());
+    host.set_poll_control(poll_control.clone());
+    let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
+    host.set_inbox(inbox.clone());
+    let told = host.clone();
+    let event_polls = poll_control.clone();
+    let watchers = crate::inbox::Watchers {
+        inbox,
+        env: env.clone(),
+        home: home.to_path_buf(),
+        on_event: Arc::new(move |sig| {
+            if sig.inbox_changed {
+                told.arrived();
+            }
+            if sig.activity {
+                event_polls.notify_event(&sig.source, sig.app.as_deref(), sig.subcommand.as_deref());
+            }
+        }),
+        logger: logger.child(json!({ "part": "inbox" })),
+    };
+    crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
+    let reminders_host = host.clone();
+    crate::sources_poll::watch_reminders_dir(
+        crate::xdg::documents_dir(&env, home),
+        Arc::new(move || reminders_host.sources_changed()),
+        watching.clone(),
+    );
     let summary = json!({
         "url": format!("http://127.0.0.1:{}", config.port),
         "home": config.home.to_string_lossy(),

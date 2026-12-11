@@ -129,6 +129,8 @@ struct Inner {
     watch: Mutex<Option<crate::changes::Watch>>,
     /// What arrived for the owner while they were away (`inbox.rs`); None, this ghost watches nothing.
     inbox: Mutex<Option<Arc<crate::inbox::Inbox>>>,
+    /// Wake handle for background `sources` pollers (`sources_poll.rs`), used for on-demand refresh and post-undo sync.
+    poll_control: Mutex<Option<crate::sources_poll::PollControl>>,
     /// Decision-filtered For you feed (`for_you.rs`), kept in `for-you.json` inside the ghost home.
     for_you: Arc<crate::for_you::ForYou>,
 }
@@ -255,6 +257,7 @@ impl ConversationHost {
                 wake: std::sync::Condvar::new(),
                 watch: Mutex::new(None),
                 inbox: Mutex::new(None),
+                poll_control: Mutex::new(None),
                 for_you,
             }),
         }
@@ -335,6 +338,15 @@ impl ConversationHost {
         self.inner.for_you.clone()
     }
 
+    /// Connect the wakeable `sources` poller controller (`sources_poll.rs`).
+    pub fn set_poll_control(&self, control: crate::sources_poll::PollControl) {
+        *self.inner.poll_control.lock().unwrap() = Some(control);
+    }
+
+    fn poll_control(&self) -> Option<crate::sources_poll::PollControl> {
+        self.inner.poll_control.lock().unwrap().clone()
+    }
+
     /// A polled source's snapshot changed (`sources_poll.rs`): refresh For you and notify clients.
     pub fn sources_changed(&self) {
         self.schedule_for_you_refresh();
@@ -391,7 +403,7 @@ impl ConversationHost {
                     }
                     state.for_you_dirty = false;
                 }
-                let _ = host.refresh_for_you(&Abort::new());
+                let _ = host.refresh_for_you_cached(&Abort::new());
                 host.announce();
                 let mut state = host.inner.state.lock().unwrap();
                 if !state.for_you_dirty || state.shutting_down {
@@ -402,8 +414,8 @@ impl ConversationHost {
         });
     }
 
-    /// Force a fresh For you candidate scan, decision-model pass, and auto-action evaluation.
-    pub fn refresh_for_you(&self, abort: &Abort) -> crate::for_you::Snapshot {
+    /// Refresh For you over the current in-memory snapshots (no external source re-poll).
+    fn refresh_for_you_cached(&self, abort: &Abort) -> crate::for_you::Snapshot {
         let documents = self.documents_dir();
         let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
         let sources = self.configured_sources();
@@ -424,10 +436,23 @@ impl ConversationHost {
         snapshot
     }
 
-    /// Current For you snapshot; refreshes once on first read or when `force_refresh` is set.
+    /// Force a fresh snapshot fetch across configured `sources` (bounded in parallel), then re-score For you.
+    pub fn refresh_for_you(&self, abort: &Abort) -> crate::for_you::Snapshot {
+        if let Some(control) = self.poll_control() {
+            control.refresh_all(abort, Duration::from_secs(15));
+        }
+        let snapshot = self.refresh_for_you_cached(abort);
+        self.announce();
+        snapshot
+    }
+
+    /// Current For you snapshot; refreshes once on first read or runs a full source refresh when `force_refresh` is set.
     pub fn for_you(&self, force_refresh: bool, abort: &Abort) -> crate::for_you::Snapshot {
+        if force_refresh {
+            return self.refresh_for_you(abort);
+        }
         let current = self.inner.for_you.snapshot();
-        if force_refresh || current.updated_at.is_none() { self.refresh_for_you(abort) } else { current }
+        if current.updated_at.is_none() { self.refresh_for_you_cached(abort) } else { current }
     }
 
     /// Post a structured sub-agent, worker, or owner item into For you.
@@ -436,7 +461,7 @@ impl ConversationHost {
         if self.deciding().is_some() {
             self.schedule_for_you_refresh();
         } else {
-            let _ = self.refresh_for_you(&Abort::new());
+            let _ = self.refresh_for_you_cached(&Abort::new());
         }
         self.announce();
         saved
@@ -446,7 +471,7 @@ impl ConversationHost {
     pub fn dismiss_for_you(&self, id: &str, undo: bool) -> bool {
         let changed = self.inner.for_you.dismiss(id, undo);
         if undo {
-            let _ = self.refresh_for_you(&Abort::new());
+            let _ = self.refresh_for_you_cached(&Abort::new());
         } else {
             self.publish();
         }
@@ -458,7 +483,7 @@ impl ConversationHost {
     pub fn complete_for_you_reminder(&self, id: &str) -> Result<bool> {
         let ticked = crate::for_you::tick_reminder(&self.documents_dir(), id).map_err(GhostError::internal)?;
         if ticked {
-            let _ = self.refresh_for_you(&Abort::new());
+            let _ = self.refresh_for_you_cached(&Abort::new());
             self.announce();
         }
         Ok(ticked)
@@ -490,6 +515,11 @@ impl ConversationHost {
             crate::for_you::ActError::Unconfigured(msg) => GhostError::new("undo_unavailable", msg, 409),
             crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
         })?;
+        if !entry.dry_run
+            && let Some(control) = self.poll_control()
+        {
+            control.trigger(&entry.source);
+        }
         self.publish();
         self.announce();
         Ok(entry)

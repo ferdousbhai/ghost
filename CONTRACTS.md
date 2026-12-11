@@ -183,8 +183,8 @@ the fields programs already use, at the top of the object or one object down.
 | its time | `at`, else `last_at`, in Unix milliseconds or as RFC 3339; else when it was read |
 | its id | `posting_id`, else `recording_id`, `id`; an item with an id seen before is not kept twice |
 
-An error line, the owner's own message (`from_me`) and a line with no words
-are not kept. That is all of an item that is stored or handed on: the rest
+An error line, the owner's own message (`from_me`), lifecycle notices (`change: "ready" | "disconnected"`), and a line with no words
+are not kept. Watcher update/removal events reconcile waiting items in place: `kind: "edit"` (`<id>:edit-<ms>`) updates the waiting item's line, `kind: "delete"` (`<id>:delete-<ms>`) or `change: "deleted" | "recording_deleted"` removes the waiting item, `kind: "gone"` removes waiting items for that chat, and `change: "resync" | "calendar_resync"` or `change: "updated"` with `new: false` skips adding an arrival while still waking linked snapshot sources. That is all of an item that is stored or handed on: the rest
 of a mail or a message stays with its app, for the ghost to read with that
 app's command when it matters. While a cloud model answers, that sender and
 first line are what leaves the computer.
@@ -218,8 +218,8 @@ decision-filtered **For you** feed ([`for_you.rs`](packages/daemon/src/for_you.r
 across five lightweight sources without injecting raw bulk data into the LLM:
 
 - **Inbox items** waiting in [`inbox.rs`](packages/daemon/src/inbox.rs) (`events` watchers for mail, messages, and alerts);
-- **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): periodic read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "app"?: "name", "openUrl"?: "https://.../{id}", "actions"?: { ... }, "auto"?: { ... }, "dryRun"?: true }` (`every` defaults to `5m`, bounded `30s`–`24h`; `app` defaults to the command basename; `openUrl` supplies a validated `https://` template with optional `{id}` when a CLI omits browser links). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Unlike `events`, each poll replaces that source's current snapshot so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache; polled items take precedence over duplicate `events` inbox items for the same service. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), skipping `from_me: true`, `done: true`, and error objects;
-- **Reminders** (`- [ ]` tasks from `Reminders/*.md`, scoped to overdue and due-soon within 2 days in the ambient feed while undated reminders remain available for turn-time relevance);
+- **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "on"?: "<event>" | ["<event>", ...], "app"?: "name", "openUrl"?: "https://.../{id}", "actions"?: { ... }, "auto"?: { ... }, "dryRun"?: true }` (`every` defaults to `5m`, bounded `30s`–`24h`; `on` optionally names `events` watchers that immediately trigger a refresh of this source; `app` defaults to the command basename; `openUrl` supplies a validated `https://` template with optional `{id}` when a CLI omits browser links). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Whenever an `events` watcher emits an arrival or state-change line (`updated`, `deleted`, `resync`), ghostd automatically wakes every matching `sources` poller (matched by explicit `on`, identical source name, or identical CLI app and subcommand) after a ~1 s coalesce window and resets its fallback `every` timer — allowing watch-backed sources to use a long fallback interval (such as `30m`) while still getting instant snapshot updates and action pills. Unlike `events`, each snapshot replaces that source's current view so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache; polled items take precedence over duplicate `events` inbox items for the same service. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), skipping `from_me: true`, `done: true`, and error objects;
+- **Reminders** (`- [ ]` tasks from `Reminders/*.md`, watched live via `inotify` for immediate updates, scoped to overdue and due-soon within 2 days in the ambient feed while undated reminders remain available for turn-time relevance; reminder items take precedence over duplicate `events` reminder alerts);
 - **Recent notes** (at most 25 recently modified `Notes/*.md` titles and opening lines, never whole files);
 - **Posted items** (structured outcomes posted via `POST /api/for-you` or `ghost for-you add`).
 
@@ -235,8 +235,10 @@ invoice, or travel confirmation), `block_sender` (`bool`), and `priority`
 explicitly configured in `actions` and `auto`); items with high `safety_risk`
 stay visible, and repeated identical-series notifications within a source (such
 as multiple CI-run failures for the same workflow) collapse onto the newest
-item. Ambient scoring runs debounced when new inbox, polled-source, or
-posted items arrive and on demand (`POST /api/for-you/refresh`). Without
+item. Ambient scoring runs debounced when new inbox, polled-source, reminder, or
+posted items change and on demand (`POST /api/for-you/refresh`, which also
+re-runs configured `sources` pollers in parallel up to a bounded wait before
+re-scoring). Without
 a decision model, For you still surfaces polled-source items, inbox arrivals,
 due reminders, and posted items unscored.
 
@@ -256,7 +258,8 @@ entries, exposed by `GET /api/for-you/actions`, `recentActions` on
 `GET /api/for-you`, and `ghost for-you log`). Owners can trigger any configured
 action on demand (`POST /api/for-you/act`, `ghost for-you act <id> <action>`)
 or reverse an action (`POST /api/for-you/undo`, `ghost for-you undo <action-id>`),
-which runs the matching `undo_<action>` command and protects that sender from
+which runs the matching `undo_<action>` command, triggers an immediate refresh
+of that source so restored items reappear, and protects that sender from
 future automatic actions.
 
 Each curated item carries an optional `open` target (`{ kind: "app", app, id }`

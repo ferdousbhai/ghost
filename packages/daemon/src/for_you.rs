@@ -829,6 +829,19 @@ pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &
         }
     }
 
+    // Open Reminders come before `events` inbox items so tickable `Reminders/*.md` entries win over
+    // duplicate due-time alerts emitted by `icloud reminders watch`.
+    let mut reminder_titles: HashSet<String> = HashSet::new();
+    let mut reminder_list_titles: HashSet<(String, String)> = HashSet::new();
+    for reminder in collect_reminders(documents) {
+        if seen_ids.insert(reminder.id.clone()) {
+            let norm_title = reminder.title.to_ascii_lowercase();
+            reminder_list_titles.insert((reminder.source.to_ascii_lowercase(), norm_title.clone()));
+            reminder_titles.insert(norm_title);
+            all.push(reminder);
+        }
+    }
+
     for item in inbox_items {
         let id = format!("inbox:{}:{}", item.source, item.id);
         let open = match (&item.app, &item.open_id) {
@@ -844,10 +857,15 @@ pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &
         });
         let title = clean_line(&item.line, MAX_TITLE);
         let from = clean_line(&item.from, MAX_FROM);
+        let norm_title = title.to_ascii_lowercase();
+        let norm_from = from.to_ascii_lowercase();
         let dup_polled = open_key.as_ref().is_some_and(|k| polled_open.contains(k))
             || polled_raw_ids.contains(&item.id)
-            || (!from.is_empty() && !title.is_empty() && polled_title_from.contains(&(title.to_ascii_lowercase(), from.to_ascii_lowercase())));
-        if dup_polled {
+            || (!from.is_empty() && !title.is_empty() && polled_title_from.contains(&(norm_title.clone(), norm_from.clone())));
+        let dup_reminder = !title.is_empty()
+            && (reminder_list_titles.contains(&(norm_from, norm_title.clone()))
+                || (item.source == "reminders" && reminder_titles.contains(&norm_title)));
+        if dup_polled || dup_reminder {
             continue;
         }
         let fp = fnv1a_hex(&["inbox", &item.source, &item.id, &item.from, &item.line]);
@@ -866,12 +884,6 @@ pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &
                 fingerprint: fp,
                 open,
             });
-        }
-    }
-
-    for reminder in collect_reminders(documents) {
-        if seen_ids.insert(reminder.id.clone()) {
-            all.push(reminder);
         }
     }
 
@@ -2207,6 +2219,7 @@ mod tests {
                 SourceConfig {
                     command: vec!["true".into()],
                     every: Duration::from_secs(300),
+                    on: Vec::new(),
                     app: None,
                     open_url: None,
                     actions: actions.clone(),
@@ -2500,6 +2513,7 @@ mod tests {
             SourceConfig {
                 command: vec!["true".into()],
                 every: Duration::from_secs(300),
+                on: Vec::new(),
                 app: None,
                 open_url: Some("https://mail.google.com/mail/u/0/#inbox/{id}".into()),
                 actions: BTreeMap::from([("archive".to_string(), vec!["true".into(), "{id}".into()])]),
@@ -2574,5 +2588,22 @@ mod tests {
         // Undated reminder IS still surfaced on demand when the owner asks about it in a turn!
         let block = store.select_for_turn("What is our status on Bitgames?", &docs, &[], &[], true, &decider, &Abort::new()).expect("turn block");
         assert!(block.contains("Undated backlog idea about Bitgames"), "{block}");
+
+        // Cross-dedupe: a due-time `icloud reminders watch` inbox alert matching an open `Reminders/*.md` item
+        // keeps the tickable `reminder:` item instead of duplicating it as `inbox:reminders:...`.
+        let rem_inbox = vec![InboxItem {
+            source: "reminders".into(),
+            id: "icloud-rem-1".into(),
+            at: 2_000,
+            from: "Work".into(),
+            line: "Due today task".into(),
+            app: Some("icloud".into()),
+            open_id: Some("reminders:icloud-rem-1".into()),
+            url: None,
+        }];
+        let cands = collect_candidates(&docs, &rem_inbox, &[], &[]);
+        let due_matches: Vec<&Candidate> = cands.iter().filter(|c| c.title == "Due today task").collect();
+        assert_eq!(due_matches.len(), 1);
+        assert_eq!(due_matches[0].kind, "reminder");
     }
 }

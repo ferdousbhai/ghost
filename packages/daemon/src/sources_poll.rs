@@ -15,16 +15,19 @@ use crate::for_you::{
 use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::CString;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_POLL_BYTES: usize = 512 * 1024;
 const MAX_POLL_ITEMS: usize = 50;
 const MAX_DEPTH: usize = 6;
 const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 const RELOAD: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(2) };
+const EVENT_COALESCE: Duration = if cfg!(test) { Duration::from_millis(80) } else { Duration::from_secs(1) };
 const MAX_TITLE: usize = 160;
 const MAX_FROM: usize = 80;
 const MAX_SNIPPET: usize = 200;
@@ -321,8 +324,160 @@ pub struct Pollers {
     pub logger: crate::log::Logger,
 }
 
+struct PollerSlot {
+    requested_gen: u64,
+    started_gen: u64,
+    completed_gen: u64,
+    coalesce_until: Option<Instant>,
+    stopped: bool,
+}
+
+struct PollerHandle {
+    app: Option<String>,
+    subcommand: Option<String>,
+    on: Vec<String>,
+    state: Mutex<PollerSlot>,
+    wake: Condvar,
+}
+
+impl PollerHandle {
+    fn new(spec: &SourceConfig) -> Self {
+        let (app, subcommand) = command_app_parts(&spec.command, spec.app.as_deref());
+        Self {
+            app,
+            subcommand,
+            on: spec.on.clone(),
+            state: Mutex::new(PollerSlot { requested_gen: 0, started_gen: 0, completed_gen: 0, coalesce_until: None, stopped: false }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn matches_event(&self, source_name: &str, event_source: &str, event_app: Option<&str>, event_subcommand: Option<&str>) -> bool {
+        if !self.on.is_empty() {
+            return self.on.iter().any(|name| name == event_source);
+        }
+        if source_name == event_source {
+            return true;
+        }
+        let (Some(src_app), Some(ev_app)) = (self.app.as_deref(), event_app) else {
+            return false;
+        };
+        if src_app != ev_app {
+            return false;
+        }
+        // Single-service watch CLIs (`cloudmail watch`, `hey watch`) wake any source using that CLI;
+        // multi-service CLIs (`icloud mail watch`, `icloud calendar watch`) require matching subcommands.
+        match event_subcommand {
+            None | Some("watch") => true,
+            Some(ev_sub) => self.subcommand.as_deref() == Some(ev_sub),
+        }
+    }
+
+    fn request(&self, coalesce: Option<Duration>) -> u64 {
+        let mut slot = self.state.lock().unwrap();
+        let target = slot.started_gen + 1;
+        if target > slot.requested_gen {
+            slot.requested_gen = target;
+            slot.coalesce_until = coalesce.map(|d| Instant::now() + d);
+        } else if coalesce.is_none() {
+            slot.coalesce_until = None;
+        }
+        self.wake.notify_all();
+        target
+    }
+
+    fn mark_stopped(&self) {
+        let mut slot = self.state.lock().unwrap();
+        slot.stopped = true;
+        self.wake.notify_all();
+    }
+}
+
+/// Shared wake handle for active `sources` pollers: lets live `events` watchers, post-undo hooks,
+/// and `POST /api/for-you/refresh` trigger targeted or parallel snapshot updates immediately.
+#[derive(Clone, Default)]
+pub struct PollControl {
+    handles: Arc<Mutex<BTreeMap<String, Arc<PollerHandle>>>>,
+}
+
+impl PollControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn register(&self, name: &str, handle: Arc<PollerHandle>) {
+        self.handles.lock().unwrap().insert(name.to_string(), handle);
+    }
+
+    fn unregister(&self, name: &str) {
+        if let Some(handle) = self.handles.lock().unwrap().remove(name) {
+            handle.mark_stopped();
+        }
+    }
+
+    /// Wake every poller linked to an `events` watcher signal (by explicit `on`, matching source name,
+    /// or matching CLI app/subcommand), coalescing rapid bursts into a single snapshot fetch.
+    pub fn notify_event(&self, event_source: &str, event_app: Option<&str>, event_subcommand: Option<&str>) -> usize {
+        let matching: Vec<Arc<PollerHandle>> = self
+            .handles
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, handle)| handle.matches_event(name, event_source, event_app, event_subcommand))
+            .map(|(_, handle)| handle.clone())
+            .collect();
+        for handle in &matching {
+            handle.request(Some(EVENT_COALESCE));
+        }
+        matching.len()
+    }
+
+    /// Immediately wake one named poller (for example after `ghost for-you undo` restores an email).
+    pub fn trigger(&self, source: &str) -> bool {
+        let handle = self.handles.lock().unwrap().get(source).cloned();
+        if let Some(handle) = handle {
+            handle.request(None);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Trigger all active pollers in parallel and wait up to `timeout` (or `abort`) for fresh snapshots.
+    pub fn refresh_all(&self, abort: &Abort, timeout: Duration) {
+        let targets: Vec<(Arc<PollerHandle>, u64)> = self
+            .handles
+            .lock()
+            .unwrap()
+            .values()
+            .map(|handle| {
+                let target = handle.request(None);
+                (handle.clone(), target)
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + timeout;
+        for (handle, target) in targets {
+            let mut slot = handle.state.lock().unwrap();
+            while slot.completed_gen < target && !slot.stopped && !abort.is_aborted() {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return;
+                };
+                let step = left.min(Duration::from_millis(100));
+                let (guard, _) = handle.wake.wait_timeout(slot, step).unwrap();
+                slot = guard;
+            }
+        }
+    }
+}
+
 /// Watch `config.json` for `"sources"` and run each source's periodic snapshot command until `stop`.
-pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) {
+/// Returns a `PollControl` handle so watchers and explicit refreshes can wake pollers immediately.
+pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) -> PollControl {
+    let control = PollControl::new();
+    let thread_control = control.clone();
     std::thread::spawn(move || {
         let mut running: BTreeMap<String, (SourceConfig, Abort, crate::abort::AbortGuard)> = BTreeMap::new();
         let mut seen = None;
@@ -336,6 +491,7 @@ pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) {
                         running.retain(|name, (spec, one, _)| {
                             let kept = sources.get(name) == Some(spec);
                             if !kept {
+                                thread_control.unregister(name);
                                 one.abort();
                                 if !sources.contains_key(name) {
                                     removed.push(name.clone());
@@ -353,7 +509,9 @@ pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) {
                         for (name, spec) in sources {
                             if let std::collections::btree_map::Entry::Vacant(free) = running.entry(name) {
                                 let (one, guard) = stop.child();
-                                run_poller(&pollers, free.key().clone(), spec.clone(), one.clone());
+                                let handle = Arc::new(PollerHandle::new(&spec));
+                                thread_control.register(free.key(), handle.clone());
+                                run_poller(&pollers, free.key().clone(), spec.clone(), handle, one.clone());
                                 free.insert((spec, one, guard));
                             }
                         }
@@ -364,13 +522,25 @@ pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) {
             }
             stop.wait(RELOAD);
         }
+        for name in running.keys() {
+            thread_control.unregister(name);
+        }
     });
+    control
 }
 
-fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, stop: Abort) {
+fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc<PollerHandle>, stop: Abort) {
     let Pollers { for_you, env, home, changed, logger } = pollers.clone();
     std::thread::spawn(move || {
+        let on_stop = handle.clone();
+        let _wake_on_abort = stop.on_abort(move || on_stop.mark_stopped());
         while !stop.is_aborted() {
+            let run_gen = {
+                let mut slot = handle.state.lock().unwrap();
+                slot.started_gen = slot.started_gen.max(slot.requested_gen).max(slot.completed_gen + 1);
+                slot.coalesce_until = None;
+                slot.started_gen
+            };
             let argv: Vec<&str> = spec.command.iter().map(String::as_str).collect();
             let mut stdout = String::new();
             let outcome = run_process(
@@ -397,22 +567,157 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, stop: Abort
                     }
                 },
             );
-            if stop.is_aborted() {
+            if !stop.is_aborted() {
+                if outcome.code == Some(0) && outcome.signal.is_none() && outcome.spawn_error.is_none() && !outcome.timed_out {
+                    let items =
+                        extract_polled_items(&source, &spec.command, spec.app.as_deref(), spec.open_url.as_deref(), &stdout, crate::clock::now_ms());
+                    if for_you.replace_source(&source, items) {
+                        changed();
+                    }
+                } else {
+                    logger.warn(
+                        "source poll failed; keeping previous snapshot",
+                        json!({ "source": source, "exitCode": outcome.code, "timedOut": outcome.timed_out }),
+                    );
+                }
+            }
+            let mut slot = handle.state.lock().unwrap();
+            slot.completed_gen = slot.completed_gen.max(run_gen);
+            handle.wake.notify_all();
+            if stop.is_aborted() || slot.stopped {
                 break;
             }
-            if outcome.code == Some(0) && outcome.signal.is_none() && outcome.spawn_error.is_none() && !outcome.timed_out {
-                let items =
-                    extract_polled_items(&source, &spec.command, spec.app.as_deref(), spec.open_url.as_deref(), &stdout, crate::clock::now_ms());
-                if for_you.replace_source(&source, items) {
-                    changed();
+            let next_periodic = Instant::now() + spec.every;
+            loop {
+                if stop.is_aborted() || slot.stopped {
+                    break;
                 }
-            } else {
-                logger.warn(
-                    "source poll failed; keeping previous snapshot",
-                    json!({ "source": source, "exitCode": outcome.code, "timedOut": outcome.timed_out }),
-                );
+                if slot.requested_gen > slot.completed_gen {
+                    if let Some(until) = slot.coalesce_until {
+                        let now = Instant::now();
+                        if now < until {
+                            let (guard, _) = handle.wake.wait_timeout(slot, until - now).unwrap();
+                            slot = guard;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let now = Instant::now();
+                if now >= next_periodic {
+                    break;
+                }
+                let (guard, _) = handle.wake.wait_timeout(slot, next_periodic - now).unwrap();
+                slot = guard;
             }
-            stop.wait(spec.every);
+        }
+        handle.mark_stopped();
+    });
+}
+
+struct InotifyFd(libc::c_int);
+
+impl Drop for InotifyFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            // SAFETY: owns a valid file descriptor returned by `inotify_init1`.
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+fn add_inotify_watch(fd: libc::c_int, path: &Path, mask: u32) -> Option<libc::c_int> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `fd` is a valid inotify fd and `c_path` is NUL-terminated.
+    let wd = unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), mask) };
+    (wd >= 0).then_some(wd)
+}
+
+/// Watch `Documents/Reminders/` via Linux `inotify` (zero idle CPU, no external crates) so edits
+/// or Apple Reminders syncs refresh **For you** immediately.
+pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
+    std::thread::spawn(move || {
+        // SAFETY: syscall with standard flags; returns -1 on error.
+        let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw_fd < 0 {
+            return;
+        }
+        let fd = InotifyFd(raw_fd);
+        let reminders = documents.join("Reminders");
+        let file_mask = libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_MOVED_FROM
+            | libc::IN_DELETE
+            | libc::IN_CREATE
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF;
+        let dir_mask = libc::IN_CREATE | libc::IN_MOVED_TO;
+        let mut watching_reminders = false;
+        let mut wd: Option<libc::c_int> = None;
+        let mut buf = [0u8; 4096];
+
+        while !stop.is_aborted() {
+            if wd.is_none() {
+                if reminders.is_dir() {
+                    wd = add_inotify_watch(fd.0, &reminders, file_mask);
+                    watching_reminders = wd.is_some();
+                } else if documents.is_dir() {
+                    wd = add_inotify_watch(fd.0, &documents, dir_mask);
+                    watching_reminders = false;
+                } else {
+                    stop.wait(Duration::from_secs(2));
+                    continue;
+                }
+            }
+            let mut pfd = libc::pollfd { fd: fd.0, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `pfd` points to a single valid `pollfd` struct.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+            if ready <= 0 || stop.is_aborted() {
+                continue;
+            }
+            let mut notify = false;
+            let mut rearm = false;
+            loop {
+                // SAFETY: reads into stack buffer from valid non-blocking inotify fd.
+                let n = unsafe { libc::read(fd.0, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                let bytes = &buf[..(n as usize)];
+                let header_len = std::mem::size_of::<libc::inotify_event>();
+                let mut offset = 0;
+                while offset + header_len <= bytes.len() {
+                    // SAFETY: `inotify_event` is read unaligned from kernel event buffer within bounds.
+                    let ev = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::inotify_event>()) };
+                    let name_start = offset + header_len;
+                    let name_len = (ev.len as usize).min(bytes.len().saturating_sub(name_start));
+                    let name_slice = &bytes[name_start..name_start + name_len];
+                    let nul = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+                    let name = std::str::from_utf8(&name_slice[..nul]).unwrap_or("");
+                    if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED)) != 0 {
+                        rearm = true;
+                        notify = true;
+                    } else if watching_reminders {
+                        if name.ends_with(".md") || name.is_empty() {
+                            notify = true;
+                        }
+                    } else if name == "Reminders" && reminders.is_dir() {
+                        rearm = true;
+                        notify = true;
+                    }
+                    offset = name_start + name_len;
+                }
+            }
+            if rearm {
+                if let Some(old_wd) = wd.take() {
+                    // SAFETY: removes previously registered watch descriptor.
+                    unsafe { libc::inotify_rm_watch(fd.0, old_wd) };
+                }
+                watching_reminders = false;
+            }
+            if notify && !stop.is_aborted() {
+                changed();
+            }
         }
     });
 }
@@ -624,5 +929,108 @@ mod tests {
         assert!(until(&|| for_you.polled().is_empty()));
 
         stop.abort();
+    }
+
+    #[test]
+    fn poll_control_matches_events_wakes_pollers_and_refreshes_on_demand() {
+        let make = |cmd: &[&str], on: &[&str]| {
+            PollerHandle::new(&SourceConfig {
+                command: cmd.iter().map(|s| (*s).to_string()).collect(),
+                every: Duration::from_secs(1800),
+                on: on.iter().map(|s| (*s).to_string()).collect(),
+                app: None,
+                open_url: None,
+                actions: BTreeMap::new(),
+                auto: BTreeMap::new(),
+                dry_run: true,
+            })
+        };
+        let cm = make(&["cloudmail", "inbox", "--unread"], &[]);
+        assert!(cm.matches_event("cloudmail", "mail", Some("cloudmail"), Some("watch")));
+        assert!(!cm.matches_event("cloudmail", "hey", Some("hey"), Some("watch")));
+
+        let ic_mail = make(&["icloud", "mail", "list", "--unread"], &[]);
+        let ic_cal = make(&["icloud", "calendar", "list", "--range", "today"], &[]);
+        assert!(ic_mail.matches_event("icloud-mail", "icloud-mail", Some("icloud"), Some("mail")));
+        assert!(!ic_cal.matches_event("icloud-cal", "icloud-mail", Some("icloud"), Some("mail")));
+        assert!(ic_cal.matches_event("icloud-cal", "calendar", Some("icloud"), Some("calendar")));
+        assert!(!ic_mail.matches_event("icloud-mail", "reminders", Some("icloud"), Some("reminders")));
+
+        let pinned = make(&["gh", "api", "notifications"], &["custom-hook"]);
+        assert!(pinned.matches_event("github", "custom-hook", None, None));
+        assert!(!pinned.matches_event("github", "github", Some("gh"), Some("watch")));
+
+        // End-to-end: a 1-hour poller wakes in < 1s on `notify_event` and on `refresh_all`.
+        let scratch = Scratch::new();
+        let for_you = Arc::new(ForYou::open(crate::for_you::path(&scratch.0)));
+        let script = scratch.0.join("poll.sh");
+        let payload = scratch.0.join("payload.json");
+        let runs = scratch.0.join("runs");
+        std::fs::write(&payload, json!([{ "id": "1", "title": "First", "from": "a@b.com" }]).to_string()).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\necho x >> '{}'\ncat '{}'\n", runs.display(), payload.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config = scratch.0.join("config.json");
+        std::fs::write(
+            &config,
+            json!({ "sources": { "cloudmail": { "command": [script.to_string_lossy()], "every": "1h", "on": "mail" } } }).to_string(),
+        )
+        .unwrap();
+        let stop = Abort::new();
+        let pollers = Pollers {
+            for_you: for_you.clone(),
+            env: Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+            home: scratch.0.clone(),
+            changed: Arc::new(|| {}),
+            logger: crate::log::Logger::silent(),
+        };
+        let control = watch(pollers, config, stop.clone());
+        let until = |pred: &dyn Fn() -> bool| (0..60).any(|_| pred() || (std::thread::sleep(Duration::from_millis(50)), false).1);
+        assert!(until(&|| for_you.polled().iter().any(|c| c.title == "First")));
+
+        // Update payload, fire a burst of 4 matching events -> coalesces into ONE immediate re-poll.
+        std::fs::write(&payload, json!([{ "id": "2", "title": "After watch event", "from": "a@b.com" }]).to_string()).unwrap();
+        for _ in 0..4 {
+            assert_eq!(control.notify_event("mail", Some("cloudmail"), Some("watch")), 1);
+        }
+        assert!(until(&|| for_you.polled().iter().any(|c| c.title == "After watch event")));
+        assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 2);
+
+        // Explicit `refresh_all` fetches the latest snapshot synchronously before returning.
+        std::fs::write(&payload, json!([{ "id": "3", "title": "After manual refresh", "from": "a@b.com" }]).to_string()).unwrap();
+        control.refresh_all(&Abort::new(), Duration::from_secs(5));
+        assert!(for_you.polled().iter().any(|c| c.title == "After manual refresh"));
+        stop.abort();
+    }
+
+    #[test]
+    fn watches_reminders_directory_for_live_markdown_edits() {
+        let scratch = Scratch::new();
+        let docs = scratch.0.join("Documents");
+        let reminders = docs.join("Reminders");
+        std::fs::create_dir_all(&reminders).unwrap();
+        let stop = Abort::new();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cb = hits.clone();
+        watch_reminders_dir(
+            docs,
+            Arc::new(move || {
+                hits_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            stop.clone(),
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        std::fs::write(reminders.join("Work.md"), "- [ ] Ship event sync 📅 2026-12-12\n").unwrap();
+        let fired = (0..40).any(|_| {
+            if hits.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+                false
+            }
+        });
+        stop.abort();
+        assert!(fired, "inotify reminder watcher did not fire after writing Work.md");
     }
 }

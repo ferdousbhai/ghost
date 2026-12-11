@@ -110,10 +110,50 @@ pub struct Inbox {
     watching: std::sync::atomic::AtomicBool,
 }
 
+/// Result of processing one JSON line emitted by a watcher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TakeOutcome {
+    /// Waiting items in `inbox.json` were added, updated, or removed.
+    pub inbox_changed: bool,
+    /// The watcher reported source activity (arrival, reply on seen thread, edit, delete, resync, or state change)
+    /// that linked `sources` pollers should reconcile.
+    pub activity: bool,
+}
+
+/// Signal emitted when a watcher line changes inbox state or reports source activity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchSignal {
+    pub source: String,
+    pub app: Option<String>,
+    pub subcommand: Option<String>,
+    pub inbox_changed: bool,
+    pub activity: bool,
+}
+
 /// A field of an event line, where the app put it: at the top, or one object down (`thread`, `message`).
 fn field<'a>(line: &'a Value, names: &[&str]) -> Option<&'a Value> {
     let at = |object: &'a Value| names.iter().find_map(|name| object.get(name).filter(|value| !value.is_null()));
     at(line).or_else(|| line.as_object()?.values().filter(|value| value.is_object()).find_map(at))
+}
+
+fn line_at_ms(line: &Value) -> Option<i64> {
+    field(line, &["at", "last_at"]).and_then(|at| at.as_i64().or_else(|| crate::clock::parse_rfc3339(at.as_str()?))).filter(|at| *at > 0)
+}
+
+fn line_id(line: &Value) -> Option<String> {
+    match field(line, &["posting_id", "recording_id", "id"]) {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(Value::Number(id)) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+fn bump_since(state: &mut State, source: &str, at: Option<i64>, now: i64) -> bool {
+    let Some(at) = at else { return false };
+    let since = state.since.entry(source.to_string()).or_insert(0);
+    let prev = *since;
+    *since = prev.max(at.min(now));
+    *since != prev
 }
 
 /// One line of text: the first with anything in it, without control characters, cut to `max`.
@@ -148,13 +188,8 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
     };
     let said = words(&["subject", "text", "snippet", "title", "summary"])?;
     // The line's own id, where it names one apart from those of the objects it holds.
-    let id = match field(line, &["posting_id", "recording_id", "id"]) {
-        Some(Value::String(id)) if !id.is_empty() => id.clone(),
-        Some(Value::Number(id)) => id.to_string(),
-        _ => crate::random::uuid(),
-    };
-    let at = field(line, &["at", "last_at"]).and_then(|at| at.as_i64().or_else(|| crate::clock::parse_rfc3339(at.as_str()?)));
-    let at = at.filter(|at| *at > 0).unwrap_or(now_ms);
+    let id = line_id(line).unwrap_or_else(crate::random::uuid);
+    let at = line_at_ms(line).unwrap_or(now_ms);
     let open_id = app.and_then(|a| crate::for_you::derive_app_open_id(a, subcommand, &id, line));
     let app = open_id.as_ref().and(app).map(str::to_string);
     let url = crate::for_you::extract_https_url(line);
@@ -225,29 +260,140 @@ impl Inbox {
         let _ = crate::private_file::write_json_atomic(&self.path, &stored);
     }
 
-    /// Take in one line a source's watcher printed; true when it was kept.
+    /// Take in one line a source's watcher printed; true when waiting items changed.
     #[cfg(test)]
     pub fn take_in(&self, source: &str, line: &str) -> bool {
-        self.take_in_from(source, line, None, None)
+        self.take_in_from(source, line, None, None).inbox_changed
     }
 
-    /// Take in one line from a watcher command (`app`, optional `subcommand`); true when kept.
-    pub fn take_in_from(&self, source: &str, line: &str, app: Option<&str>, subcommand: Option<&str>) -> bool {
-        let Ok(line) = serde_json::from_str::<Value>(line.trim()) else { return false };
+    /// Take in one line from a watcher command (`app`, optional `subcommand`).
+    pub fn take_in_from(&self, source: &str, line: &str, app: Option<&str>, subcommand: Option<&str>) -> TakeOutcome {
+        let Ok(line) = serde_json::from_str::<Value>(line.trim()) else { return TakeOutcome::default() };
+        if !line.is_object() || line.get("event").is_some_and(|event| event == "error") || field(&line, &["from_me"]) == Some(&json!(true)) {
+            return TakeOutcome::default();
+        }
         let now = crate::clock::now_ms();
-        let Some(item) = item(source, &line, now, app, subcommand) else { return false };
+        let at_opt = line_at_ms(&line);
+
+        // Lifecycle & state-reconciliation notices from `hey watch` (and similar push watchers).
+        if let Some(change) = line.get("change").and_then(Value::as_str) {
+            match change {
+                "ready" | "disconnected" => return TakeOutcome::default(),
+                "resync" | "calendar_resync" => {
+                    let mut state = self.state.lock().unwrap();
+                    if bump_since(&mut state, source, at_opt, now) {
+                        self.save(&state);
+                    }
+                    return TakeOutcome { inbox_changed: false, activity: true };
+                }
+                "deleted" | "recording_deleted" | "updated" if change != "updated" || line.get("new") == Some(&Value::Bool(false)) => {
+                    let mut state = self.state.lock().unwrap();
+                    let since_changed = bump_since(&mut state, source, at_opt, now);
+                    let removed = line_id(&line).is_some_and(|id| {
+                        let before = state.waiting.len();
+                        state.waiting.retain(|w| !(w.source == source && w.id == id));
+                        state.waiting.len() != before
+                    });
+                    if removed || since_changed {
+                        self.save(&state);
+                    }
+                    return TakeOutcome { inbox_changed: removed, activity: true };
+                }
+                _ => {}
+            }
+        }
+
+        // Message edit / delete / gone-chat events from chat watchers (`wacli`, `tgcli`, `sigcli`).
+        if let Some(kind) = field(&line, &["kind"]).and_then(Value::as_str) {
+            match kind {
+                "delete" => {
+                    let mut state = self.state.lock().unwrap();
+                    let since_changed = bump_since(&mut state, source, at_opt, now);
+                    let removed = line_id(&line).is_some_and(|raw| {
+                        let base = raw.split_once(":delete-").map_or(raw.as_str(), |(b, _)| b);
+                        let before = state.waiting.len();
+                        state.waiting.retain(|w| !(w.source == source && w.id == base));
+                        state.waiting.len() != before
+                    });
+                    if removed || since_changed {
+                        self.save(&state);
+                    }
+                    return TakeOutcome { inbox_changed: removed, activity: true };
+                }
+                "gone" => {
+                    let mut state = self.state.lock().unwrap();
+                    let since_changed = bump_since(&mut state, source, at_opt, now);
+                    let chat = field(&line, &["chat"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let thread = field(&line, &["thread"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let before = state.waiting.len();
+                    if chat.is_some() || thread.is_some() {
+                        let suffix = chat.map(|c| format!(" ({c})"));
+                        state.waiting.retain(|w| {
+                            if w.source != source {
+                                return true;
+                            }
+                            let match_chat = chat.is_some_and(|c| w.from == c) || suffix.as_deref().is_some_and(|s| w.from.ends_with(s));
+                            let match_thread = thread.is_some_and(|t| {
+                                w.open_id.as_deref().is_some_and(|oid| oid == t || oid.ends_with(&format!("/{t}")) || oid.contains(&format!("/{t}#")))
+                            });
+                            !(match_chat || match_thread)
+                        });
+                    }
+                    let removed = state.waiting.len() != before;
+                    if removed || since_changed {
+                        self.save(&state);
+                    }
+                    return TakeOutcome { inbox_changed: removed, activity: true };
+                }
+                "edit" => {
+                    let mut state = self.state.lock().unwrap();
+                    let since_changed = bump_since(&mut state, source, at_opt, now);
+                    let edited_text = field(&line, &["subject", "text", "snippet", "title", "summary"])
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| one_line(s, MAX_LINE));
+                    let updated = match (line_id(&line), edited_text) {
+                        (Some(raw), Some(new_line)) => {
+                            let base = raw.split_once(":edit-").map_or(raw.as_str(), |(b, _)| b);
+                            if let Some(existing) = state.waiting.iter_mut().find(|w| w.source == source && w.id == base) {
+                                existing.line = new_line;
+                                if let Some(at) = at_opt {
+                                    existing.at = at;
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if updated || since_changed {
+                        self.save(&state);
+                    }
+                    return TakeOutcome { inbox_changed: updated, activity: true };
+                }
+                _ => {}
+            }
+        }
+
+        let Some(item) = item(source, &line, now, app, subcommand) else { return TakeOutcome::default() };
         let mut state = self.state.lock().unwrap();
         // Where its watcher starts again: no later than now, whatever the line says.
-        let since = state.since.entry(source.to_string()).or_insert(0);
-        let prev_since = *since;
-        *since = prev_since.max(item.at.min(now));
-        let since_changed = *since != prev_since;
+        let since_changed = bump_since(&mut state, source, Some(item.at), now);
         let seen = format!("{source}/{}", item.id);
         if state.seen_set.contains(&seen) {
-            if since_changed {
+            let mut updated_waiting = false;
+            if since_changed && let Some(existing) = state.waiting.iter_mut().find(|w| w.source == source && w.id == item.id) {
+                existing.line = item.line;
+                existing.from = item.from;
+                existing.at = item.at;
+                updated_waiting = true;
+            }
+            if since_changed || updated_waiting {
                 self.save(&state);
             }
-            return false;
+            return TakeOutcome { inbox_changed: updated_waiting, activity: since_changed };
         }
         state.seen_set.insert(seen.clone());
         state.seen.push_back(seen);
@@ -263,7 +409,7 @@ impl Inbox {
             state.dropped += extra;
         }
         self.save(&state);
-        true
+        TakeOutcome { inbox_changed: true, activity: true }
     }
 
     /// What waits, oldest first, and how many went unread for want of room.
@@ -321,13 +467,13 @@ fn run_of(command: &[String], since: Option<i64>) -> Vec<String> {
     argv
 }
 
-/// What starts a watcher: where it runs, and who is told an item was kept.
+/// What starts a watcher: where it runs, and who is told when an item or source activity arrives.
 #[derive(Clone)]
 pub struct Watchers {
     pub inbox: Arc<Inbox>,
     pub env: Env,
     pub home: PathBuf,
-    pub changed: Arc<dyn Fn() + Send + Sync>,
+    pub on_event: Arc<dyn Fn(WatchSignal) + Send + Sync>,
     pub logger: crate::log::Logger,
 }
 
@@ -374,7 +520,7 @@ pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) {
 /// is one (`run_of`), read a line at a time into the inbox, and started again when it ends. `changed` is told each
 /// time an item was kept. The watcher is a process ghostd started, and ends with it.
 fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: Abort) {
-    let Watchers { inbox, env, home, changed, .. } = watchers.clone();
+    let Watchers { inbox, env, home, on_event, .. } = watchers.clone();
     let (app, subcommand) = crate::for_you::command_app_parts(&command, None);
     std::thread::spawn(move || {
         let mut quick = 0;
@@ -401,8 +547,15 @@ fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: 
                     let mut pos = 0;
                     while let Some(rel) = partial[pos..].find('\n') {
                         let line = &partial[pos..pos + rel];
-                        if inbox.take_in_from(&source, line, app.as_deref(), subcommand.as_deref()) {
-                            changed();
+                        let outcome = inbox.take_in_from(&source, line, app.as_deref(), subcommand.as_deref());
+                        if outcome.inbox_changed || outcome.activity {
+                            on_event(WatchSignal {
+                                source: source.clone(),
+                                app: app.clone(),
+                                subcommand: subcommand.clone(),
+                                inbox_changed: outcome.inbox_changed,
+                                activity: outcome.activity,
+                            });
                         }
                         pos += rel + 1;
                     }
@@ -582,9 +735,9 @@ mod tests {
         assert_eq!(inbox.count(), MAX_WAITING - MAX_HANDED);
     }
 
-    fn watchers(scratch: &Scratch, inbox: &Arc<Inbox>, changed: Arc<dyn Fn() + Send + Sync>) -> Watchers {
+    fn watchers(scratch: &Scratch, inbox: &Arc<Inbox>, on_event: Arc<dyn Fn(WatchSignal) + Send + Sync>) -> Watchers {
         let env = Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
-        Watchers { inbox: inbox.clone(), env, home: scratch.0.clone(), changed, logger: crate::log::Logger::silent() }
+        Watchers { inbox: inbox.clone(), env, home: scratch.0.clone(), on_event, logger: crate::log::Logger::silent() }
     }
 
     /// Wait up to eight seconds for `done`.
@@ -614,7 +767,7 @@ mod tests {
         // Nothing named, nothing watched.
         write(json!({}));
         let stop = Abort::new();
-        watch(watchers(&scratch, &inbox, Arc::new(|| {})), config.clone(), stop.clone());
+        watch(watchers(&scratch, &inbox, Arc::new(|_| {})), config.clone(), stop.clone());
         std::thread::sleep(RELOAD * 3);
         assert!(!inbox.watching());
         // A source named while ghostd runs is watched, with no restart.
@@ -657,8 +810,10 @@ mod tests {
         let counted = kept.clone();
         let config = scratch.0.join("config.json");
         std::fs::write(&config, json!({ "events": { "chat": [script.to_string_lossy(), "watch"] } }).to_string()).unwrap();
-        let changed = Arc::new(move || {
-            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let changed = Arc::new(move |sig: WatchSignal| {
+            if sig.inbox_changed {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
         });
         watch(watchers(&scratch, &inbox, changed), config, stop.clone());
         // It ends at once each time, so it is started again after the first wait.
@@ -679,5 +834,72 @@ mod tests {
         let command: Vec<String> = ["hey", "watch", "--since", "{since}", "--json"].map(str::to_string).to_vec();
         assert_eq!(run_of(&command, Some(1_761_280_800_000)), ["hey", "watch", "--since", "2025-10-24T04:40:00.000Z", "--json"]);
         assert!(crate::clock::parse_iso(&run_of(&command, None)[3]).is_some());
+    }
+
+    #[test]
+    fn handles_edits_deletes_gone_chats_resyncs_and_seen_thread_replies() {
+        let scratch = Scratch::new();
+        let inbox = Inbox::open(path(&scratch.0));
+
+        // 1. Chat arrival -> edit updates in place -> delete removes it -> gone removes remaining chat items.
+        assert_eq!(inbox.take_in_from("whatsapp", CHAT, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        let edited = json!({
+            "source": "whatsapp", "account": "Personal", "id": "3EB0:edit-1761280810000",
+            "chat": "Book club", "at": 1_761_280_810_000i64, "from": "Sara", "from_me": false,
+            "kind": "edit", "text": "Actually on time!"
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("whatsapp", &edited, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 1);
+        assert_eq!(inbox.waiting().0[0].line, "Actually on time!");
+
+        let deleted = json!({
+            "source": "whatsapp", "id": "3EB0:delete-1761280820000",
+            "at": 1_761_280_820_000i64, "kind": "delete"
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("whatsapp", &deleted, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 0);
+
+        let other = json!({
+            "source": "whatsapp", "account": "Personal", "id": "MSG2", "thread": "chat_99",
+            "chat": "Book club", "at": 1_761_280_830_000i64, "from": "Ana", "from_me": false, "kind": "text", "text": "See you"
+        })
+        .to_string();
+        assert!(inbox.take_in_from("whatsapp", &other, Some("wacli"), Some("watch")).inbox_changed);
+        let gone = json!({
+            "source": "whatsapp", "chat": "Book club", "thread": "chat_99", "at": 1_761_280_840_000i64, "kind": "gone"
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("whatsapp", &gone, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 0);
+
+        // 2. HEY lifecycle notices (`ready`/`disconnected`) are ignored; `resync`, `deleted`, and `updated` (`new: false`)
+        // reconcile waiting items and signal activity for linked snapshot sources.
+        assert_eq!(
+            inbox.take_in_from("hey", r#"{"change":"ready","at":"2025-10-24T04:39:33Z"}"#, Some("hey"), Some("watch")),
+            TakeOutcome { inbox_changed: false, activity: false }
+        );
+        assert_eq!(
+            inbox.take_in_from("hey", r#"{"change":"resync","at":"2025-10-24T04:39:34Z"}"#, Some("hey"), Some("watch")),
+            TakeOutcome { inbox_changed: false, activity: true }
+        );
+        let hey_new = json!({
+            "change": "added", "at": "2025-10-24T04:40:00Z", "posting_id": 71, "new": true,
+            "posting": { "id": 71, "name": "Lunch?", "creator": { "name": "Dana" }, "summary": "Noon?" }
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("hey", &hey_new, Some("hey"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        let hey_read = json!({ "change": "updated", "at": "2025-10-24T04:41:00Z", "posting_id": 71, "new": false }).to_string();
+        assert_eq!(inbox.take_in_from("hey", &hey_read, Some("hey"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 0);
+
+        // 3. A newer reply on an already-seen mail thread updates waiting text and signals activity,
+        // while replaying the exact same timestamp signals neither.
+        assert_eq!(inbox.take_in_from("mail", MAIL, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("mail", MAIL, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: false, activity: false });
+        let mail_reply = r#"{"event":"thread","thread":{"id":"t_1","folder":"inbox","from":{"name":"Dana Putri"},"subject":"Re: Lunch tomorrow?","last_at":1761280999000}}"#;
+        assert_eq!(inbox.take_in_from("mail", mail_reply, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.waiting().0[0].line, "Re: Lunch tomorrow?");
     }
 }
