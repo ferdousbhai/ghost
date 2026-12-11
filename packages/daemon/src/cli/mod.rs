@@ -302,7 +302,7 @@ fn commands() -> Vec<Command> {
             "ghost decide model google/gemini-decision-1",
             (0, usize::MAX),
             &["batch", "bool"],
-            &["spec", "question", "choice", "score", "true", "false", "state", "temperature"],
+            &["spec", "question", "choice", "score", "true", "false", "state"],
             decide::decide_command,
         ),
         command(

@@ -16,7 +16,7 @@ Local Omarchy-native AI daemon and assistant: one ghost per machine, with an alw
 | `ghost` | The machine's one assistant, with no name of its own ("the ghost of dous on alarm"), reached from elsewhere over Tailscale. |
 | `ghost home` | `~/.local/share/ghost/` (layout in `CONTRACTS.md`). Contains `instructions.md` (how the ghost writes and shows things, plus the owner's standing instructions) and `conversation/`. |
 | `agent` (`local` / `agy`) | Conversational passes run either on a pure-Rust local five-tool agent (`local_turn.rs` + `omarchy_engine.rs`: `bash`, `read_file`, `edit_file`, `write_file`, `ask_question` over `omarchy-local-ai` or standalone `llama.cpp`) or on Omarchy's installed `agy` over ACP (`agy_turn.rs`, resuming via `conversation/.agy-session`). Default prefers local and falls back to `agy`; `ghost model` pins either. |
-| `decision model` | Pure-Rust classifier engine (`decision_client.rs` over `libcurl`) running local `llama.cpp` (`/v1/systemone` or logprob classification) or `google/gemini-decision-1` (`v1beta/decisions`) for `ghost decide` and ambient **For you** triage. |
+| `decision model` | Pure-Rust classifier engine (`decision_client.rs` over `libcurl`) running local native `llama.cpp` decision models (`/v1/systemone`) or `google/gemini-decision-1` (`v1beta/decisions`) for `ghost decide` and ambient **For you** triage. |
 | `daemon` (`ghostd`) | The HTTP API that owns the conversation, inbox watchers, source pollers, and **For you** triage. |
 | `bar` (`ghost-bar`) | The prompt near the bottom of the screen with the answer above it, a client of `ghostd`. Ghost has no window. |
 | `page` | summonghost.com (`packages/web`), the phone client. |

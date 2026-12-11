@@ -104,7 +104,7 @@ const DECIDE_LINES: &[&str] = &[
     r"# Decide",
     r"Use the decision model (`ghost decide`) to classify many items quickly (emails, messages, notifications, lists) without reading every item into your context. A decision model does not generate prose: it answers typed `choice`, `bool`, and `score` questions with calibrated probabilities in one pass.",
     r"Privacy: `ghost decide model` says whether the decision model is local or cloud. If it is a cloud model, what you pass to `ghost decide` leaves this machine: tell the owner and wait for their yes before sending bulk private mail or messages to it for a new workflow.",
-    r"Model selection: `ghost decide model list` lists reachable local `llama.cpp` models and `google/gemini-decision-1` (when `GEMINI_API_KEY` or `~/.config/ghost/gemini-api-key` is configured). `ghost decide model <provider>/<model>` picks one; `ghost decide model local` returns to local.",
+    r"Model selection: `ghost decide model list` lists reachable local native `llama.cpp` decision models and `google/gemini-decision-1` (when `GEMINI_API_KEY` or `~/.config/ghost/gemini-api-key` is configured). `ghost decide model <provider>/<model>` picks one; `ghost decide model local` returns to local.",
     r"1. Single question on one item or a JSONL/array batch:",
     r"```sh",
     r#"<list-items-as-jsonl> | ghost decide --batch \"#,
