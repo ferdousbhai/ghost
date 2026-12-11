@@ -287,9 +287,9 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "model",
-            "model [default|<model>|list] [--json] [-q]",
-            "Say or choose which agy model answers, or list available models.",
-            "ghost model gemini-4-neon-high",
+            "model [default|local|agy|<model>|list] [--json] [-q]",
+            "Say or choose which local or agy model answers, or list available models.",
+            "ghost model local",
             (0, usize::MAX),
             none,
             none,

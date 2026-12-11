@@ -1,6 +1,5 @@
 //! Official Agent Client Protocol (ACP) adapter for Omarchy's installed `agy`
-//! binary + pure-Rust decision-model engine (CONTRACTS.md "What answers",
-//! "Decision model"):
+//! binary (CONTRACTS.md "What answers"):
 //!
 //! - Conversational turns speak ACP (JSON-RPC 2.0 NDJSON over stdio) to the
 //!   unmodified `agy acp` subprocess, persisting `agy`'s `sessionId` in
@@ -15,13 +14,8 @@
 //! - Interactive owner questions flow through ACP's native `elicitation/create`
 //!   form requests (`ask_question`), pausing mid-turn and resuming in-place
 //!   across `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost`.
-//! - Decision-model classification (`POST /api/decide` and ambient For you)
-//!   runs directly in Rust via [`DecisionClient`].
-use crate::abort::Abort;
-use crate::decision::{DecisionRequest, DecisionResponse};
-use crate::decision_client::DecisionClient;
 use crate::env::{Env, var, which};
-use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage};
+use crate::turn::{Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard};
 use crate::xdg::documents_dir;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -123,23 +117,6 @@ fn write_session_id(conversation_dir: &Path, id: &str) {
 
 fn remove_session_id(conversation_dir: &Path) {
     let _ = std::fs::remove_file(conversation_dir.join(SESSION_FILE));
-}
-
-/// Standard padded RFC 4648 base64 for ACP `image` prompt blocks.
-fn b64_standard(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = u32::from(chunk[0]);
-        let b = u32::from(*chunk.get(1).unwrap_or(&0));
-        let c = u32::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (a << 16) | (b << 8) | c;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
-    }
-    out
 }
 
 /// Build ACP `session/prompt` content blocks: native `image` blocks for any validated
@@ -860,20 +837,17 @@ impl Drop for AcpClient {
     }
 }
 
-/// Answers Ghost turns via Omarchy's `agy acp` binary and decision requests via pure-Rust [`DecisionClient`].
-pub struct AgyAnswerer {
+/// Persistent `agy acp` stdio JSON-RPC backend owned by [`crate::answerer::GhostAnswerer`].
+pub struct AgyBackend {
     env: Env,
     owner_home: PathBuf,
-    pub named: Mutex<Option<String>>,
     meta: Arc<Mutex<AcpMeta>>,
     client: Mutex<Option<AcpClient>>,
-    decisions: DecisionClient,
 }
 
-impl AgyAnswerer {
-    pub fn new(env: Env, owner_home: PathBuf, model: Option<String>, decision_model: Option<String>) -> Self {
-        let decisions = DecisionClient::new(env.clone(), owner_home.clone(), decision_model);
-        Self { env, owner_home, named: Mutex::new(model), meta: Arc::new(Mutex::new(AcpMeta::default())), client: Mutex::new(None), decisions }
+impl AgyBackend {
+    pub fn new(env: Env, owner_home: PathBuf) -> Self {
+        Self { env, owner_home, meta: Arc::new(Mutex::new(AcpMeta::default())), client: Mutex::new(None) }
     }
 
     fn display_name_for(&self, id: &str) -> String {
@@ -905,28 +879,23 @@ impl AgyAnswerer {
         }
         Ok(guard.as_mut().expect("just connected"))
     }
-}
 
-impl Answerer for AgyAnswerer {
-    fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+    pub fn turn(&self, model_id: Option<&str>, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
         let Some(agent) = find_agent(&self.env) else {
             return Err(NO_MODEL.to_string());
         };
-        let chosen = self.named.lock().unwrap().clone();
         let documents = documents_dir(&input.env, &self.owner_home);
         let mut guard = self.client.lock().unwrap();
 
         let client = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
-        let session_id = match client.ensure_session(&input.persona, chosen.as_deref(), true, &self.meta) {
+        let session_id = match client.ensure_session(&input.persona, model_id, true, &self.meta) {
             Ok(Some(sid)) => sid,
             Ok(None) => return Err("Could not open an ACP session.".to_string()),
             Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
                 // Transparently respawn once if an idle ACP subprocess died before handling this pass.
                 *guard = None;
                 let fresh = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
-                fresh
-                    .ensure_session(&input.persona, chosen.as_deref(), true, &self.meta)?
-                    .ok_or_else(|| "Could not open an ACP session.".to_string())?
+                fresh.ensure_session(&input.persona, model_id, true, &self.meta)?.ok_or_else(|| "Could not open an ACP session.".to_string())?
             }
             Err(err) => return Err(err),
         };
@@ -948,38 +917,32 @@ impl Answerer for AgyAnswerer {
         }
     }
 
-    fn answering(&self) -> Option<Answering> {
+    pub fn answering(&self, model_id: Option<&str>, chosen: Option<String>) -> Option<Answering> {
         find_agent(&self.env)?;
-        let chosen = self.named.lock().unwrap().clone();
         let (default_id, context, tier) = {
             let meta = self.meta.lock().unwrap();
             (meta.default_model_id.clone(), meta.context, meta.tier.clone())
         };
-        let name = match chosen.as_deref().or(default_id.as_deref()) {
+        let name = match model_id.or(default_id.as_deref()) {
             Some(id) => self.display_name_for(id),
             None => "agy".to_string(),
         };
         Some(Answering { cloud: true, name: Some(name), context, tier, chosen })
     }
 
-    fn choose_model(&self, named: Option<String>) {
-        *self.named.lock().unwrap() = named;
-    }
-
-    fn warm_session(&self, cwd: &Path, persona: &str) {
+    pub fn warm_session(&self, cwd: &Path, persona: &str, model_id: Option<&str>) {
         let Some(agent) = find_agent(&self.env) else { return };
         if read_session_id(cwd).is_none() || !cwd.is_dir() {
             return;
         }
-        let chosen = self.named.lock().unwrap().clone();
         let documents = documents_dir(&self.env, &self.owner_home);
         let mut guard = self.client.lock().unwrap();
         if let Ok(client) = Self::ensure_connected(&mut guard, &agent, cwd, &documents, &self.env, &self.meta) {
-            let _ = client.ensure_session(persona, chosen.as_deref(), false, &self.meta);
+            let _ = client.ensure_session(persona, model_id, false, &self.meta);
         }
     }
 
-    fn reset_session(&self) {
+    pub fn reset_session(&self) {
         let mut guard = self.client.lock().unwrap();
         if let Some(client) = guard.as_mut() {
             client.close_session(&self.meta);
@@ -988,27 +951,16 @@ impl Answerer for AgyAnswerer {
         *guard = None;
     }
 
-    fn shut_down(&self) {
+    pub fn shut_down(&self) {
         let mut guard = self.client.lock().unwrap();
         *guard = None;
-    }
-
-    fn deciding(&self) -> Option<Answering> {
-        self.decisions.deciding()
-    }
-
-    fn choose_decision(&self, named: Option<String>) {
-        self.decisions.choose(named);
-    }
-
-    fn decide(&self, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
-        self.decisions.decide(request, abort)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::abort::Abort;
     use std::os::unix::fs::PermissionsExt;
 
     struct Scratch(PathBuf);
@@ -1192,7 +1144,7 @@ for raw in sys.stdin:
             ("XDG_DOCUMENTS_DIR".into(), docs.to_string_lossy().into_owned()),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]);
-        let answerer = AgyAnswerer::new(env.clone(), scratch.0.clone(), Some("gemini-4-neon-high".into()), None);
+        let backend = AgyBackend::new(env.clone(), scratch.0.clone());
         let conv = scratch.0.join("conversation");
         std::fs::create_dir_all(&conv).unwrap();
 
@@ -1202,17 +1154,18 @@ for raw in sys.stdin:
         let mut events = Vec::new();
         let input = PassInput {
             prompt: format!("![image]({att_rel})\nNEED_PERM FAIL_TOOL"),
+            history: Vec::new(),
             persona: "Be concise.".into(),
             cwd: conv.clone(),
             env: env.clone(),
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
-        answerer.turn(&input, &mut |ev| events.push(ev)).unwrap();
+        backend.turn(Some("gemini-4-neon-high"), &input, &mut |ev| events.push(ev)).unwrap();
 
         // Session id persisted, subscription tier + 1M context captured in `answering()`.
         assert_eq!(read_session_id(&conv).as_deref(), Some("acp-sess-1"));
-        let ans = answerer.answering().unwrap();
+        let ans = backend.answering(Some("gemini-4-neon-high"), Some("gemini-4-neon-high".into())).unwrap();
         assert!(ans.cloud);
         assert_eq!(ans.name.as_deref(), Some("Gemini 4 Neon (High)"));
         assert_eq!(ans.tier.as_deref(), Some("Google AI Ultra"));
@@ -1229,12 +1182,11 @@ for raw in sys.stdin:
 
         // Second turn with updated persona closes and re-resumes the SAME session with new systemPrompt.append!
         let input2 = PassInput { prompt: "Second turn".into(), persona: "Be extra brief.".into(), ..input };
-        answerer.turn(&input2, &mut |_| {}).unwrap();
+        backend.turn(Some("gemini-4-neon-high"), &input2, &mut |_| {}).unwrap();
 
         // Model switch calls `session/set_model` on the live warm session without respawning `agy acp`.
-        answerer.choose_model(Some("gemini-4-hydrogen-low".into()));
         let input3 = PassInput { prompt: "Third turn".into(), ..input2 };
-        answerer.turn(&input3, &mut |_| {}).unwrap();
+        backend.turn(Some("gemini-4-hydrogen-low"), &input3, &mut |_| {}).unwrap();
 
         let logged: Vec<Value> = std::fs::read_to_string(&log_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         // Spawned only ONCE across all 3 passes, with `--add-dir <Documents>`.
@@ -1251,7 +1203,7 @@ for raw in sys.stdin:
         // Model switch sent `session/set_model` for the new model.
         assert!(logged.iter().any(|e| { e["recv"]["method"] == "session/set_model" && e["recv"]["params"]["modelId"] == "gemini-4-hydrogen-low" }));
 
-        answerer.shut_down();
+        backend.shut_down();
     }
 
     #[test]
@@ -1260,7 +1212,7 @@ for raw in sys.stdin:
         let log_path = scratch.0.join("acp-ask.jsonl");
         let stub = write_fake_acp(&scratch.0, &log_path);
         let env = Env::from([("GHOST_AGENT".into(), stub.to_string_lossy().into_owned()), ("PATH".into(), "/usr/bin:/bin".into())]);
-        let answerer = AgyAnswerer::new(env.clone(), scratch.0.clone(), None, None);
+        let backend = AgyBackend::new(env.clone(), scratch.0.clone());
         let conv = scratch.0.join("conversation");
         std::fs::create_dir_all(&conv).unwrap();
 
@@ -1269,6 +1221,7 @@ for raw in sys.stdin:
         let mut events = Vec::new();
         let input = PassInput {
             prompt: "ASK_PIER".into(),
+            history: Vec::new(),
             persona: String::new(),
             cwd: conv.clone(),
             env: env.clone(),
@@ -1278,7 +1231,7 @@ for raw in sys.stdin:
                 question.resolve_answer(json!({ "text": "2" }).as_object().unwrap()).unwrap()
             }),
         };
-        answerer.turn(&input, &mut |ev| events.push(ev)).unwrap();
+        backend.turn(None, &input, &mut |ev| events.push(ev)).unwrap();
 
         let q = asked.lock().unwrap().clone().expect("elicitation received");
         assert_eq!(q.text, "Which pier?");
@@ -1289,7 +1242,7 @@ for raw in sys.stdin:
 
         // Follow-up turn still runs on the same warm ACP process, and `initialize` advertised `elicitation.form`.
         let input2 = PassInput { prompt: "Next turn".into(), ..input };
-        answerer.turn(&input2, &mut |_| {}).unwrap();
+        backend.turn(None, &input2, &mut |_| {}).unwrap();
 
         let logged: Vec<Value> = std::fs::read_to_string(&log_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert!(
@@ -1303,7 +1256,7 @@ for raw in sys.stdin:
                 && e["elicit_reply"]["result"]["content"]["q1"] == "2"
         }));
         assert_eq!(logged.iter().filter(|e| e.get("argv").is_some()).count(), 1);
-        answerer.shut_down();
+        backend.shut_down();
     }
 
     #[test]
@@ -1312,7 +1265,7 @@ for raw in sys.stdin:
         let log_path = scratch.0.join("acp-err.jsonl");
         let stub = write_fake_acp(&scratch.0, &log_path);
         let env = Env::from([("GHOST_AGENT".into(), stub.to_string_lossy().into_owned()), ("PATH".into(), "/usr/bin:/bin".into())]);
-        let answerer = AgyAnswerer::new(env.clone(), scratch.0.clone(), None, None);
+        let backend = AgyBackend::new(env.clone(), scratch.0.clone());
         let conv = scratch.0.join("conversation");
         std::fs::create_dir_all(&conv).unwrap();
 
@@ -1320,21 +1273,22 @@ for raw in sys.stdin:
         write_session_id(&conv, "stale-session");
         let input = PassInput {
             prompt: "Hi".into(),
+            history: Vec::new(),
             persona: String::new(),
             cwd: conv.clone(),
             env: env.clone(),
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
-        answerer.turn(&input, &mut |_| {}).unwrap();
+        backend.turn(None, &input, &mut |_| {}).unwrap();
         assert_eq!(read_session_id(&conv).as_deref(), Some("acp-sess-1"));
 
         // ACP -32000 Authentication required produces actionable login guidance.
-        answerer.reset_session();
+        backend.reset_session();
         write_session_id(&conv, "unauth-session");
-        let err = answerer.turn(&input, &mut |_| {}).unwrap_err();
+        let err = backend.turn(None, &input, &mut |_| {}).unwrap_err();
         assert!(err.contains("agy login") && err.contains("agy acp --login"), "{err}");
-        answerer.shut_down();
+        backend.shut_down();
     }
 
     #[test]

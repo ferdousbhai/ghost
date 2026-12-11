@@ -9,11 +9,12 @@ What the pieces are, and why Ghost stops where it does, is in
 
 - Omarchy. Ghost depends on that desktop; there is no generic Arch/Hyprland
   support promise.
-- `agy` (`antigravity-cli`, signed in) for conversational turns, and optionally a
-  local `llama.cpp` server (`llama serve`) or `GEMINI_API_KEY` for the decision
-  model that powers **For you** triage ([section 5](#5-the-model)). Without
-  `agy`, this machine's bar offers any ghost running on your other tailnet
-  machines.
+- A local model (`omarchy models use best text` or a standalone `llama.cpp`
+  server on `127.0.0.1:9931`) and/or `agy` (`antigravity-cli`, signed in) for
+  conversational turns, plus optionally a local `llama.cpp` server or
+  `GEMINI_API_KEY` for the decision model that powers **For you** triage
+  ([section 5](#5-the-agent--decision-model)). Without either, this machine's
+  bar offers any ghost running on your other tailnet machines.
 
 ## 1. Install the package
 
@@ -160,12 +161,17 @@ waiting for that.
 
 ## 5. The agent & decision model
 
-Conversational turns run through Omarchy's installed `agy` binary over the
-official Agent Client Protocol (`agy acp`), using `agy`'s own Google sign-in,
-skills, and tools. `ghost model list` lists the models `agy` offers,
-`ghost model <id>` pins one, and `ghost model default` returns to `agy`'s
-default. Right-clicking the ghost icon in Omarchy's bar offers the same model
-picker.
+Conversational turns run either on a **local model** (Omarchy's `omarchy models`
+engine — including paired tailnet models — or a standalone `llama.cpp` server on
+`127.0.0.1:9931`, with Ghost's pure-Rust five-tool agent: `bash`, `read_file`,
+`edit_file`, `write_file`, `ask_question`) or through Omarchy's installed `agy`
+binary over the official Agent Client Protocol (`agy acp`). By default Ghost
+prefers a configured local model and automatically falls back to `agy` when no
+local model is set up. `ghost model list` lists all available local and `agy`
+models; `ghost model local`, `ghost model local/<recipe>`,
+`ghost model llama.cpp/<id>`, `ghost model agy`, or `ghost model <agy-id>` pins
+one, and `ghost model default` returns to automatic selection. Right-clicking
+the ghost icon in Omarchy's bar offers the same model picker.
 
 Ambient **For you** triage and `ghost decide` use a separate, fast pure-Rust
 decision-model engine:
@@ -220,7 +226,7 @@ on at home. Then summon the bar on the laptop. With no model of its own, it
 looks for your ghost on your other machines and offers it:
 
 ```text
-No agent on this machine. Use the ghost on:
+No model on this machine. Use the ghost on:
   beelink
 ```
 

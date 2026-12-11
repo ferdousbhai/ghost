@@ -516,9 +516,9 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
             format!("{shown}{detail} answers, a cloud model: every turn leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
-            format!("No agent answers on {place}: install `agy`.")
+            format!("No model answers on {place}: set up a local model (`omarchy models use best text`) or install `agy`.")
         }
-        (_, name) => format!("{}{detail} answers, on {place}.", name.unwrap_or("agy")),
+        (_, name) => format!("{}{detail} answers, on {place}.", name.unwrap_or("A local model")),
     }
 }
 
@@ -532,21 +532,39 @@ pub(crate) fn format_context(tokens: Option<u64>) -> String {
     }
 }
 
-/// `ghost model list [search...]`: available `agy` models on this machine.
+/// `ghost model list [search...]`: available local (`omarchy-local-ai`, `llama.cpp`) and `agy` models on this machine.
 fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
     if let Some(machine) = ctx.client()?.machine() {
         return Err(CliError::usage(format!("The models are on {machine}: run this there.")));
     }
     let search = ctx.parsed.positionals[1..].to_vec();
-    let listed = crate::agy_turn::list_agent_models(ctx.runtime.env, &search).map_err(CliError::failure)?;
-    let models: Vec<Value> = listed.iter().map(|entry| json!({ "id": entry.id, "name": entry.name })).collect();
+    let listed = crate::answerer::list_all_models(ctx.runtime.env, ctx.runtime.home, &search).map_err(CliError::failure)?;
+    let models: Vec<Value> = listed
+        .iter()
+        .map(|entry| {
+            let mut obj = Map::new();
+            obj.insert("id".to_string(), json!(entry.id));
+            obj.insert("name".to_string(), json!(entry.name));
+            obj.insert("where".to_string(), json!(if entry.cloud { "cloud" } else { "local" }));
+            if let Some(ctx_tokens) = entry.context {
+                obj.insert("context".to_string(), json!(ctx_tokens));
+            }
+            Value::Object(obj)
+        })
+        .collect();
     ctx.emit(&json!({ "models": models }), || {
         if listed.is_empty() {
-            return Rendered::Both { human: "No agy models found. Run `agy models` to check your agy setup.\n".to_string(), quiet: String::new() };
+            return Rendered::Both {
+                human: "No models found. Set up a local model (`omarchy models use best text`) or sign in to `agy` (`agy login`).\n".to_string(),
+                quiet: String::new(),
+            };
         }
-        let rows: Vec<Vec<String>> = listed.iter().map(|entry| vec![entry.id.clone(), entry.name.clone()]).collect();
+        let rows: Vec<Vec<String>> = listed
+            .iter()
+            .map(|entry| vec![entry.id.clone(), if entry.cloud { "cloud".to_string() } else { "local".to_string() }, entry.name.clone()])
+            .collect();
         let quiet: String = listed.iter().map(|entry| format!("{}\n", entry.id)).collect();
-        Rendered::Both { human: format!("{}\n", table(&rows, Some(&["MODEL", "NAME"]))), quiet }
+        Rendered::Both { human: format!("{}\n", table(&rows, Some(&["MODEL", "WHERE", "NAME"]))), quiet }
     });
     Ok(EXIT_SUCCESS)
 }
@@ -598,14 +616,14 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
     let body = match chosen.as_deref() {
         None => json!({ "model": ctx.request("GET", "/api/ghost", None)?.get("model").cloned().unwrap_or(Value::Bool(false)) }),
-        Some("default" | "local") => ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "default" })))?,
+        Some("default") => ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": "default" })))?,
         Some("list") => return listed_models(ctx),
         Some(said) if crate::config::model_choice(said).is_some_and(|named| named.is_some()) => {
             ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": said })))?
         }
         Some(other) => {
             return Err(CliError::usage(format!(
-                "ghost model does not know \"{other}\"; use default, a model id as `ghost model list` names it, or list."
+                "ghost model does not know \"{other}\"; use default, local, agy, a model id as `ghost model list` names it, or list."
             )));
         }
     };

@@ -3,6 +3,7 @@
 //! two binaries, the bar and the tests beside this crate use.
 pub mod abort;
 mod agy_turn;
+mod answerer;
 mod attachments;
 mod changes;
 pub mod cli;
@@ -25,8 +26,10 @@ mod home;
 pub mod http;
 mod identity;
 mod inbox;
+mod local_turn;
 mod log;
 mod notes;
+mod omarchy_engine;
 mod persona;
 mod private_file;
 mod process;

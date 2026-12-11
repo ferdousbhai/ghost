@@ -34,8 +34,8 @@ const ASK: &str = "Chat with your ghost";
 const ANSWER: &str = "Type something";
 /// What a machine with no model of its own is told: while its owner's other machines are asked for a ghost, over
 /// the ones found, and, with none, what is missing and how to get one.
-const NO_MODEL: &str = "No agent on this machine";
-const HOW: &str = "Install `agy` here, or turn Tailscale Serve on where your ghost is (`ghost status` there says how).";
+const NO_MODEL: &str = "No model on this machine";
+const HOW: &str = "Set up a local model (`omarchy models use best text`), install `agy`, or turn Tailscale Serve on where your ghost is (`ghost status` there says how).";
 
 /// The one line over what the tailnet came to: the ghosts to choose from, or why there is none.
 fn offering(found: &Result<Vec<Ghost>, Tailnet>) -> String {
@@ -2023,14 +2023,14 @@ mod tests {
     #[test]
     fn a_machine_with_no_model_is_told_which_ghosts_it_can_use_or_what_is_missing() {
         let alarm = Ghost { machine: "alarm".into(), address: GhostAddress::parse("alarm.tailnet.ts.net"), in_use: false };
-        assert_eq!(offering(&Ok(vec![alarm])), "No agent on this machine. Use the ghost on:");
+        assert_eq!(offering(&Ok(vec![alarm])), "No model on this machine. Use the ghost on:");
         assert_eq!(
             offering(&Ok(Vec::new())),
-            "No agent on this machine, and no ghost found on your tailnet. Install `agy` here, or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
+            "No model on this machine, and no ghost found on your tailnet. Set up a local model (`omarchy models use best text`), install `agy`, or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
         );
         assert_eq!(
             offering(&Err(Tailnet::Missing)),
-            "No agent on this machine, and Tailscale is not installed here, so no ghost on another can be looked for. Install `agy` here, or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
+            "No model on this machine, and Tailscale is not installed here, so no ghost on another can be looked for. Set up a local model (`omarchy models use best text`), install `agy`, or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
         );
     }
 

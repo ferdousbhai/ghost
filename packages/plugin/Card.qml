@@ -787,8 +787,18 @@ Column {
           active: card.widget.chosen === ""
           onClicked: { card.widget.chooseDefault(); card.picking = false }
         }
+        PillButton {
+          text: card.words.t("card.model.local")
+          active: card.widget.chosen === "local"
+          onClicked: { card.widget.chooseLocal(); card.picking = false }
+        }
+        PillButton {
+          text: card.words.t("card.model.agy")
+          active: card.widget.chosen === "agy"
+          onClicked: { card.widget.chooseAgy(); card.picking = false }
+        }
       }
-      // Available `agy` models, a few rows high: the list scrolls.
+      // Available local and `agy` models, a few rows high: the list scrolls.
       ListView {
         id: list
         visible: card.widget.models.length > 0
@@ -813,13 +823,22 @@ Column {
 
           Plain {
             anchors.left: parent.left
-            anchors.right: parent.right
+            anchors.right: rowWhere.left
             anchors.leftMargin: Style.spacing.controlPaddingX
-            anchors.rightMargin: Style.spacing.controlPaddingX
+            anchors.rightMargin: Style.space(6)
             anchors.verticalCenter: parent.verticalCenter
             text: row.modelData.name
             font.pixelSize: Style.font.bodySmall
             font.bold: row.inUse
+          }
+          Plain {
+            id: rowWhere
+            anchors.right: parent.right
+            anchors.rightMargin: Style.spacing.controlPaddingX
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.words.t(row.modelData.cloud ? "card.model.cloud" : "card.model.local")
+            font.pixelSize: Style.font.caption
+            opacity: card.faint
           }
           MouseArea {
             id: rowMouse

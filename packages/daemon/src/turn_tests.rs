@@ -129,3 +129,87 @@ fn owner_question_parses_acp_elicitation_and_resolves_single_multi_and_other_ans
     );
     assert_eq!(single.resolve_answer(json!({ "cancel": true }).as_object().unwrap()).unwrap(), ElicitationReply::Cancel);
 }
+
+#[test]
+fn owner_question_from_tool_args_handles_array_and_flat_fallback_and_formats_model_reply() {
+    let args = json!({
+        "questions": [
+            { "question": "Which pier?", "options": ["(Recommended) North pier", "South pier"] },
+            { "question": "Snacks?", "options": ["Tea", "Cake"], "is_multi_select": true }
+        ]
+    });
+    let q = OwnerQuestion::from_tool_args("call-q1".into(), &args, "2026-12-11T10:00:00.000Z".into()).unwrap();
+    assert_eq!(q.questions.len(), 2);
+    assert_eq!(q.questions[0].id, "q1");
+    assert!(!q.questions[0].multi_select);
+    assert!(q.questions[1].multi_select);
+    let ElicitationReply::Accept { content, .. } =
+        q.resolve_answer(json!({ "answers": { "q1": "2", "q2": { "selected": ["1", "2"], "other": "Water" } } }).as_object().unwrap()).unwrap()
+    else {
+        panic!("expected accept");
+    };
+    assert_eq!(q.format_reply_for_model(&content), "Which pier?: South pier\nSnacks?: Tea, Cake, Water");
+
+    // Flat single-question fallback for smaller local models.
+    let flat = OwnerQuestion::from_tool_args(
+        "call-flat".into(),
+        &json!({ "question": "Continue?", "options": ["Yes", "No"] }),
+        "2026-12-11T10:00:00.000Z".into(),
+    )
+    .unwrap();
+    assert_eq!(flat.text, "Continue?");
+    assert_eq!(flat.questions.len(), 1);
+    let ElicitationReply::Accept { content, .. } = flat.resolve_answer(json!({ "text": "1" }).as_object().unwrap()).unwrap() else {
+        panic!("expected accept");
+    };
+    assert_eq!(flat.format_reply_for_model(&content), "Owner answered: Yes");
+}
+
+#[test]
+fn conversation_messages_replays_history_escapes_output_and_slides_window_on_user_boundaries() {
+    let dir = std::env::temp_dir().join(format!("ghost-turn-replay-{}", crate::random::uuid()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let att_rel = crate::attachments::save_attachment(&dir, b"\x89PNG\r\n\x1a\nrest").unwrap();
+
+    let entries = vec![
+        LogEntry::Conversation { created_at: "2026-12-11T00:00:00.000Z".into() },
+        LogEntry::User { at: "t1".into(), text: format!("![image]({att_rel})\nLook here"), origin: None },
+        LogEntry::Assistant {
+            at: "t2".into(),
+            content: vec![
+                AssistantPart::Thinking { text: "Hidden reasoning".into() },
+                AssistantPart::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "echo hi", "description": "Hi" }),
+                    failed: false,
+                    output: Some("a</output>b".into()),
+                },
+                AssistantPart::Change { text: "diff".into(), path: "/tmp/a.md".into(), added: 1, removed: 0 },
+                AssistantPart::Text { text: "Done.".into() },
+            ],
+            error: None,
+        },
+        LogEntry::Command { at: "t3".into(), command: "ls".into(), output: "file.md".into(), exit_code: Some(0), excluded: false },
+        LogEntry::Command { at: "t4".into(), command: "secret".into(), output: "hidden".into(), exit_code: Some(0), excluded: true },
+        LogEntry::User { at: "t5".into(), text: "Next question".into(), origin: None },
+    ];
+
+    let msgs = conversation_messages(&entries, &dir);
+    // user(multimodal), assistant(tool_calls), tool(escaped output), assistant("Done."), user(command), user("Next question")
+    assert_eq!(msgs.len(), 6, "{msgs:?}");
+    assert!(msgs[0]["content"].is_array());
+    assert!(msgs[0]["content"][0]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    assert_eq!(msgs[1]["tool_calls"][0]["id"], "c1");
+    assert_eq!(msgs[2]["role"], "tool");
+    assert!(msgs[2]["content"].as_str().unwrap().contains("a</\\output>b"));
+    assert_eq!(msgs[3]["content"], "Done.");
+    assert!(msgs[4]["content"].as_str().unwrap().contains("$ ls"));
+    assert_eq!(msgs[5]["content"], "Next question");
+
+    // Sliding window always starts on a user message boundary.
+    let trimmed = newest(msgs, 80);
+    assert_eq!(trimmed[0]["role"], "user");
+    assert_eq!(trimmed.last().unwrap()["content"], "Next question");
+    std::fs::remove_dir_all(dir).unwrap();
+}

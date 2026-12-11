@@ -1,8 +1,10 @@
 //! What a turn is made of, whatever answers it (CONTRACTS.md "What answers"):
-//! a pass's input and events, live ACP `ask_question` elicitations, and
-//! human-readable formatting for all 15 default `agy` tools shared by `ghostd`,
-//! `ghost-bar`, and the `ghost` CLI.
+//! a pass's input and events, live `ask_question` elicitations (shared by both
+//! the pure-Rust local agent and `agy acp`), OpenAI message replay / sliding
+//! window helpers, and human-readable formatting for all 15 tools shared by
+//! `ghostd`, `ghost-bar`, and the `ghost` CLI.
 use crate::abort::Abort;
+use crate::conversation_log::{AssistantPart, LogEntry};
 use crate::env::Env;
 use crate::text;
 use serde_json::{Map, Value, json};
@@ -173,6 +175,93 @@ impl OwnerQuestion {
         let text = text.into();
         let item = QuestionItem { id: "q1".to_string(), text: text.clone(), multi_select: false, options, other_key: Some("q1_other".to_string()) };
         Self { id: id.into(), text, questions: vec![item], asked_at: asked_at.into() }
+    }
+
+    /// Build an [`OwnerQuestion`] from local-agent `ask_question` tool arguments:
+    /// `{ questions: [{ question, options, is_multi_select? }] }` (also forgivingly
+    /// accepts a flat single-question `{ question, options?, is_multi_select? }`).
+    pub fn from_tool_args(id: String, args: &Value, asked_at: String) -> Option<Self> {
+        let raw_list: Vec<&Value> = match args.get("questions").and_then(Value::as_array) {
+            Some(list) if !list.is_empty() => list.iter().collect(),
+            _ if args.get("question").and_then(Value::as_str).is_some() => vec![args],
+            _ => return None,
+        };
+        let mut questions = Vec::new();
+        for raw in raw_list {
+            let text = raw.get("question").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+            let multi_select = raw
+                .get("is_multi_select")
+                .or_else(|| raw.get("multi_select"))
+                .or_else(|| raw.get("multiSelect"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut options = Vec::new();
+            if let Some(opt_list) = raw.get("options").and_then(Value::as_array) {
+                for opt in opt_list {
+                    let (label, description) = match opt {
+                        Value::String(s) => (s.trim().to_string(), None),
+                        Value::Object(obj) => {
+                            let l =
+                                obj.get("label").or_else(|| obj.get("title")).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
+                            let d = obj.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                            (l, d)
+                        }
+                        _ => continue,
+                    };
+                    if label.is_empty() {
+                        continue;
+                    }
+                    let value = (options.len() + 1).to_string();
+                    options.push(QuestionOption { value, label, description });
+                }
+            }
+            let qid = format!("q{}", questions.len() + 1);
+            let other_key = Some(format!("{qid}_other"));
+            questions.push(QuestionItem { id: qid, text, multi_select, options, other_key });
+        }
+        if questions.is_empty() {
+            return None;
+        }
+        let text = questions[0].text.clone();
+        Some(Self { id, text, questions, asked_at })
+    }
+
+    /// Format an accepted elicitation reply cleanly for a local model's `tool` message.
+    pub fn format_reply_for_model(&self, content: &Map<String, Value>) -> String {
+        let mut lines = Vec::new();
+        for item in &self.questions {
+            let mut answers = Vec::new();
+            if let Some(val) = content.get(&item.id) {
+                match val {
+                    Value::String(s) => {
+                        let label = item.match_option(s).map_or(s.as_str(), |opt| opt.label.as_str());
+                        answers.push(label.to_string());
+                    }
+                    Value::Array(arr) => {
+                        for v in arr {
+                            if let Some(s) = v.as_str() {
+                                let label = item.match_option(s).map_or(s, |opt| opt.label.as_str());
+                                answers.push(label.to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(other_key) = &item.other_key
+                && let Some(other) = content.get(other_key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            {
+                answers.push(other.to_string());
+            }
+            if !answers.is_empty() {
+                if self.questions.len() == 1 {
+                    lines.push(format!("Owner answered: {}", answers.join(", ")));
+                } else {
+                    lines.push(format!("{}: {}", item.text, answers.join(", ")));
+                }
+            }
+        }
+        if lines.is_empty() { "Owner answered.".to_string() } else { lines.join("\n") }
     }
 
     /// Parse an ACP `elicitation/create` params object into an [`OwnerQuestion`].
@@ -474,13 +563,15 @@ pub struct Usage {
 pub struct PassInput {
     /// What this pass answers: the owner's message (with optional `<for-you>` / `<inbox>` context).
     pub prompt: String,
-    /// The ghost's whole system prompt (prepended on the first pass of a new conversation).
+    /// Prior conversation messages in OpenAI chat format (for local turns; `agy` uses its ACP session).
+    pub history: Vec<Value>,
+    /// The ghost's whole system prompt.
     pub persona: String,
     /// The conversation's directory, where commands run and `.agy-session` lives.
     pub cwd: PathBuf,
     pub env: Env,
     pub abort: Abort,
-    /// Live mid-turn owner elicitation (`ask_question` via ACP `elicitation/create`).
+    /// Live mid-turn owner elicitation (`ask_question` across local and `agy` paths).
     pub elicit: Elicit,
 }
 
@@ -519,9 +610,190 @@ pub fn model_json(chosen: Option<Answering>) -> Value {
     }
 }
 
-/// What a turn ends in when no agent is installed on this machine.
-pub const NO_MODEL: &str =
-    "No agent answers on this machine: install and sign in to `agy` (`agy login`), or connect to a ghost on another machine (`ghost use`).";
+/// What a turn ends in when neither a local model nor `agy` can answer on this machine.
+pub const NO_MODEL: &str = "No model answers on this machine: set up a local model (`omarchy models use best text` or `llama serve`), install and sign in to `agy` (`agy login`), or connect to a ghost on another machine (`ghost use`).";
+
+/// How a context-length refusal starts.
+pub const NO_FIT: &str = "The conversation no longer fits the model's context";
+
+/// Standard padded RFC 4648 base64 (for ACP image blocks and OpenAI `image_url` data URLs).
+pub(crate) fn b64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = u32::from(chunk[0]);
+        let b = u32::from(*chunk.get(1).unwrap_or(&0));
+        let c = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (a << 16) | (b << 8) | c;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Wrap untrusted tool/command output in `<output>…</output>` data tags, neutralizing any closing tag inside it.
+pub(crate) fn printed(output: &str) -> String {
+    let mut escaped = String::with_capacity(output.len());
+    let mut rest = output;
+    while !rest.is_empty() {
+        let lower = rest.to_ascii_lowercase();
+        match lower.find("</output>") {
+            Some(at) => {
+                escaped.push_str(&rest[..at]);
+                escaped.push_str("</\\output>");
+                rest = &rest[at + "</output>".len()..];
+            }
+            None => {
+                escaped.push_str(rest);
+                break;
+            }
+        }
+    }
+    format!("<output>\n{escaped}\n</output>")
+}
+
+/// Build an OpenAI `user` message: plain string when no valid image attachments are referenced,
+/// else multimodal content array with base64 `image_url` data URLs followed by the text.
+pub(crate) fn openai_user_message(cwd: &Path, text: &str) -> Value {
+    let mut parts = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("](attachments/") {
+        rest = &rest[at + "](attachments/".len()..];
+        let Some(end) = rest.find(')') else { break };
+        let name = &rest[..end];
+        rest = &rest[end + 1..];
+        if seen.insert(name.to_string())
+            && let Ok(att) = crate::attachments::read_attachment(cwd, name)
+        {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{};base64,{}", att.content_type, b64_standard(&att.bytes)) },
+            }));
+        }
+    }
+    if parts.is_empty() {
+        json!({ "role": "user", "content": text })
+    } else {
+        parts.push(json!({ "type": "text", "text": text }));
+        json!({ "role": "user", "content": parts })
+    }
+}
+
+/// Project Ghost's conversation log into OpenAI chat messages for local-model replay.
+/// Thinking, document-change diffs, source cards, and handoff parts are omitted so KV caches stay hot.
+pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Value> {
+    let mut messages = Vec::new();
+    for entry in entries {
+        match entry {
+            LogEntry::User { text, .. } => {
+                messages.push(openai_user_message(cwd, text));
+            }
+            LogEntry::Command { command, output, excluded: false, .. } => {
+                let body = format!("I ran this myself:\n$ {command}\n{}", printed(output));
+                messages.push(json!({ "role": "user", "content": body }));
+            }
+            LogEntry::Assistant { content, .. } => {
+                let mut text = String::new();
+                let mut calls: Vec<(&str, &str, &Value, Option<&str>)> = Vec::new();
+                let flush = |messages: &mut Vec<Value>, text: &mut String, calls: &mut Vec<(&str, &str, &Value, Option<&str>)>| {
+                    if calls.is_empty() {
+                        if !text.is_empty() {
+                            messages.push(json!({ "role": "assistant", "content": std::mem::take(text) }));
+                        }
+                        return;
+                    }
+                    let made: Vec<Value> = calls
+                        .iter()
+                        .map(|(id, name, arguments, _)| {
+                            json!({
+                                "id": id,
+                                "type": "function",
+                                "function": { "name": name, "arguments": arguments.to_string() },
+                            })
+                        })
+                        .collect();
+                    let said = std::mem::take(text);
+                    let content_val = if said.is_empty() { Value::Null } else { Value::String(said) };
+                    messages.push(json!({ "role": "assistant", "content": content_val, "tool_calls": made }));
+                    for (id, name, _, output) in calls.drain(..) {
+                        let raw = output.unwrap_or("(no output)");
+                        let content = if matches!(name, "bash" | "read_file" | "ask_question" | "question") { printed(raw) } else { raw.to_string() };
+                        messages.push(json!({ "role": "tool", "tool_call_id": id, "content": content }));
+                    }
+                };
+                for part in content {
+                    match part {
+                        AssistantPart::Text { text: said } => {
+                            if !calls.is_empty() {
+                                flush(&mut messages, &mut text, &mut calls);
+                            }
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(said);
+                        }
+                        AssistantPart::ToolCall { id, name, arguments, output, .. } => {
+                            calls.push((id.as_str(), name.as_str(), arguments, output.as_deref()));
+                        }
+                        AssistantPart::Thinking { .. }
+                        | AssistantPart::Handoff { .. }
+                        | AssistantPart::Change { .. }
+                        | AssistantPart::Sources { .. } => {}
+                    }
+                }
+                flush(&mut messages, &mut text, &mut calls);
+            }
+            LogEntry::Conversation { .. } | LogEntry::Command { excluded: true, .. } => {}
+        }
+    }
+    messages
+}
+
+fn message_chars(message: &Value) -> usize {
+    let content = match &message["content"] {
+        Value::String(s) => s.len(),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|p| {
+                if let Some(t) = p["text"].as_str() {
+                    t.len()
+                } else if p["type"] == "image_url" {
+                    // Approximate image token footprint (~1,000 tokens ≈ 3,000 chars) rather than raw base64 size.
+                    3_000
+                } else {
+                    0
+                }
+            })
+            .sum(),
+        _ => 0,
+    };
+    content + message.get("tool_calls").map_or(0, |calls| calls.to_string().len())
+}
+
+/// Approximate character size of a message slice.
+pub(crate) fn characters(messages: &[Value]) -> usize {
+    messages.iter().map(message_chars).sum()
+}
+
+/// Keep the newest messages fitting within `budget` characters, always starting on a `user` turn boundary
+/// so assistant/tool_call sequences are never orphaned.
+pub(crate) fn newest(mut messages: Vec<Value>, budget: usize) -> Vec<Value> {
+    if messages.is_empty() {
+        return messages;
+    }
+    let sizes: Vec<usize> = messages.iter().map(message_chars).collect();
+    let mut kept: usize = sizes.iter().sum();
+    let mut from = 0;
+    while from + 1 < messages.len() && (kept > budget || messages[from]["role"] != "user") {
+        kept -= sizes[from];
+        from += 1;
+    }
+    messages.drain(..from);
+    messages
+}
 
 /// What answers a ghost's turns and decision-model requests.
 pub trait Answerer: Send + Sync {
@@ -674,7 +946,8 @@ pub fn call_shown(name: &str, args: &Value) -> String {
             None => "Reading file".to_string(),
         },
         "write_file" => {
-            let verb = if args.get("Append").and_then(Value::as_bool) == Some(true) { "Appending to" } else { "Writing" };
+            let verb =
+                if args.get("Append").or_else(|| args.get("append")).and_then(Value::as_bool) == Some(true) { "Appending to" } else { "Writing" };
             match first_line(args, &["Path", "path"]) {
                 Some(path) => format!("{verb} {}", short_path(&path)),
                 None => format!("{verb} file"),

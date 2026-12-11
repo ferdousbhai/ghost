@@ -59,25 +59,26 @@ pub struct ListedDecisionModel {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct LlamaModel {
-    id: String,
-    name: String,
-    api: String,
-    root: String,
-    context: Option<u64>,
-    native_decision: bool,
+pub(crate) struct LlamaModel {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) api: String,
+    pub(crate) root: String,
+    pub(crate) context: Option<u64>,
+    pub(crate) native_decision: bool,
+    pub(crate) chat_capable: bool,
 }
 
 #[derive(Clone, Debug)]
-struct ParsedUrl {
-    tls: bool,
-    host: String,
-    port: u16,
-    base_path: String,
+pub(crate) struct ParsedUrl {
+    pub(crate) tls: bool,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) base_path: String,
 }
 
 impl ParsedUrl {
-    fn parse(raw: &str) -> Result<Self, String> {
+    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim().trim_end_matches('/');
         let (tls, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
             (true, rest)
@@ -111,19 +112,19 @@ impl ParsedUrl {
         Ok(Self { tls, host, port, base_path: path.trim_end_matches('/').to_string() })
     }
 
-    fn target(&self, suffix: &str) -> String {
+    pub(crate) fn target(&self, suffix: &str) -> String {
         let clean = suffix.trim_start_matches('/');
         if self.base_path.is_empty() { format!("/{clean}") } else { format!("{}/{clean}", self.base_path) }
     }
 }
 
-fn llama_root(env: &Env) -> String {
+pub(crate) fn llama_root(env: &Env) -> String {
     let raw = var(env, "LLAMA_BASE_URL").unwrap_or(DEFAULT_LLAMA_BASE_URL).trim();
     let trimmed = raw.trim_end_matches('/');
     trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
 }
 
-fn llama_api_key(env: &Env) -> Option<String> {
+pub(crate) fn llama_api_key(env: &Env) -> Option<String> {
     var(env, "LLAMA_API_KEY").map(str::to_string)
 }
 
@@ -221,7 +222,7 @@ fn is_retryable_status(status: u16) -> bool {
 }
 
 /// Probe a local `llama.cpp` server/router (`/v1/models`) for native decision and chat models.
-fn discover_llama_models(env: &Env) -> Vec<LlamaModel> {
+pub(crate) fn discover_llama_models(env: &Env) -> Vec<LlamaModel> {
     let root = llama_root(env);
     let Ok(parsed) = ParsedUrl::parse(&root) else { return Vec::new() };
     if !port_reachable(&parsed) {
@@ -249,9 +250,14 @@ fn discover_llama_models(env: &Env) -> Vec<LlamaModel> {
         }
         let modalities = entry["architecture"]["output_modalities"].as_array().or_else(|| entry["meta"]["output_modalities"].as_array());
         let native_decision = modalities.is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("decisions")));
-        let context = entry["meta"]["n_ctx_train"]
+        let chat_capable = match modalities {
+            Some(arr) if !arr.is_empty() => arr.iter().any(|v| v.as_str() == Some("text")) || !native_decision,
+            _ => true,
+        };
+        let context = entry["n_ctx"]
             .as_u64()
             .or_else(|| entry["contextWindow"].as_u64())
+            .or_else(|| entry["meta"]["n_ctx_train"].as_u64())
             .or_else(|| entry["n_ctx_train"].as_u64())
             .filter(|n| *n > 0);
         let name = entry["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id).to_string();
@@ -262,10 +268,16 @@ fn discover_llama_models(env: &Env) -> Vec<LlamaModel> {
             root: root.clone(),
             context,
             native_decision,
+            chat_capable,
         });
     }
     found.sort_by_key(|m| std::cmp::Reverse(m.native_decision));
     found
+}
+
+/// Reachable local `llama.cpp` chat-capable models (excluding decision-only models like `Julia-1`).
+pub(crate) fn discover_llama_chat_models(env: &Env) -> Vec<LlamaModel> {
+    discover_llama_models(env).into_iter().filter(|m| m.chat_capable).collect()
 }
 
 /// List reachable local `llama.cpp` models plus `google/gemini-decision-1` (when a Google key is configured).

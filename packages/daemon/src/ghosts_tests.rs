@@ -224,7 +224,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     assert_eq!(
         use_it(&empty),
         Err(Refusal::Failed(
-            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `omarchy models use best text` there, or `ghost model <provider>/<model>` there."
+            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or install `agy` there."
                 .to_string()
         ))
     );
@@ -346,9 +346,22 @@ fn only_a_machine_with_no_model_and_no_ghost_set_is_wanting_and_is_offered_the_g
     let (run, _) = tailscale(status("laptop.tail.ts.net", &[machine(&address)]));
     let wants = |env: &Env| wanting(env, &scratch.dir);
 
-    // No config and no agent installed: nothing here could answer, whether or not a daemon runs.
+    // No config, no local model, and no agent installed: nothing here could answer, whether or not a daemon runs.
+    scratch.env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
     assert!(wants(&scratch.env));
     scratch.write_config(json!({ "port": 7000, "remote": { "owner": "me@example.com" } }));
+    assert!(wants(&scratch.env));
+    // A machine with an Omarchy local model configured is not wanting, even without `agy`.
+    let status_dir = scratch.dir.join(".local/state/omarchy/agent-local");
+    std::fs::create_dir_all(&status_dir).unwrap();
+    std::fs::write(
+        status_dir.join("status.json"),
+        json!({ "models": { "qwen": { "kind": "text", "name": "Qwen", "ctx": 65536, "unit": "inactive", "endpoint": "http://127.0.0.1:11436/v1" } }, "last": "qwen" })
+            .to_string(),
+    )
+    .unwrap();
+    assert!(!wants(&scratch.env));
+    std::fs::remove_file(status_dir.join("status.json")).unwrap();
     assert!(wants(&scratch.env));
     // A machine whose ghost is set has that one.
     scratch.write_config(json!({ "ghost": address }));

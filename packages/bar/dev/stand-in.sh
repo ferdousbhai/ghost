@@ -68,8 +68,8 @@ EOF
   mkdir -p "$XDG_CONFIG_HOME/ghost"
   # `stand_in_events`, when the caller sets it, is the config's `events`: the watch commands this ghostd runs.
   printf '{"model":"stand-in","remote":{"owner":"%s"},"events":%s}\n' "$stand_in_owner" "${stand_in_events:-{\}}" > "$XDG_CONFIG_HOME/ghost/config.json"
-  # No session bus: nothing ghostd might announce reaches the desktop this runs from.
-  PATH=$root/bin:$tools DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
+  # No session bus or host llama.cpp leakage: nothing ghostd might announce reaches the desktop this runs from.
+  PATH=$root/bin:$tools LLAMA_BASE_URL=http://127.0.0.1:1 DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent \
     "$stand_in_ghostd_binary" > "$root/ghostd.log" 2>&1 &
   daemon_pid=$!
   local token_file=$XDG_STATE_HOME/ghost/api-token ready=0
