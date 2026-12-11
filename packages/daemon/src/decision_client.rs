@@ -449,6 +449,29 @@ fn classify_google_item(parsed_url: &ParsedUrl, api_key: &str, item: &DecisionIt
     (json!({ "ok": false, "error": last_err }), Usage::default())
 }
 
+fn system_one_wire_questions(questions: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (id, q) in questions {
+        if q["type"].as_str() == Some("bool") {
+            let mut criteria = Map::new();
+            if let Some(t) = q["criteria"]["true"].as_str().filter(|s| !s.trim().is_empty()) {
+                criteria.insert("true".to_string(), json!(t));
+            }
+            if let Some(f) = q["criteria"]["false"].as_str().filter(|s| !s.trim().is_empty()) {
+                criteria.insert("false".to_string(), json!(f));
+            }
+            let mut entry = json!({ "type": "noul", "instructions": q["instructions"] });
+            if !criteria.is_empty() {
+                entry["criteria"] = Value::Object(criteria);
+            }
+            out.insert(id.clone(), entry);
+        } else {
+            out.insert(id.clone(), q.clone());
+        }
+    }
+    out
+}
+
 fn classify_system_one_item(
     parsed_url: &ParsedUrl,
     model_id: &str,
@@ -457,22 +480,25 @@ fn classify_system_one_item(
     questions: &Map<String, Value>,
     abort: &Abort,
 ) -> (Value, Usage) {
-    if !item.images.is_empty() {
-        return (json!({ "ok": false, "error": format!("System One API does not support image input for {model_id}.") }), Usage::default());
-    }
-    let mut wire_questions = Map::new();
-    for (id, q) in questions {
-        let mut entry = q.clone();
-        if entry["type"].as_str() == Some("bool") {
-            entry["type"] = Value::String("noul".to_string());
-        }
-        wire_questions.insert(id.clone(), entry);
-    }
-    let payload = json!({
+    let mut payload = json!({
         "model": model_id,
         "state": item.state,
-        "questions": wire_questions,
+        "questions": system_one_wire_questions(questions),
     });
+    if !item.images.is_empty() {
+        let images: Vec<Value> = item
+            .images
+            .iter()
+            .filter_map(|img| {
+                let mime = img["mimeType"].as_str().filter(|s| !s.is_empty())?;
+                let data = img["data"].as_str().filter(|s| !s.is_empty())?;
+                Some(Value::String(format!("data:{mime};base64,{data}")))
+            })
+            .collect();
+        if !images.is_empty() {
+            payload["images"] = Value::Array(images);
+        }
+    }
     let auth_header = api_key.map(|k| format!("Bearer {k}"));
     let mut headers: Vec<(&str, &str)> = vec![("content-type", "application/json"), ("accept", "application/json")];
     if let Some(auth) = auth_header.as_deref() {
@@ -761,11 +787,15 @@ mod tests {
                 let body: Value = serde_json::from_slice(&req.read_body(1 << 20).unwrap()).unwrap();
                 assert_eq!(body["model"], "julia-1");
                 assert_eq!(body["questions"]["keep"]["type"], "noul");
+                assert_eq!(body["questions"]["keep"]["criteria"], json!({ "true": "Important", "false": "Noise" }));
+                assert!(body["questions"]["bare_bool"].get("criteria").is_none());
+                assert_eq!(body["images"], json!(["data:image/png;base64,AAAA"]));
                 resp.json(
                     200,
                     &json!({
                         "answers": {
                             "keep": { "type": "noul", "noul": 0.95 },
+                            "bare_bool": { "type": "noul", "noul": 0.25 },
                             "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.9, "archive": 0.1 }, "confidence": 0.9 },
                             "priority": { "type": "score", "score": 0.9, "confidence": 0.9 }
                         }
@@ -785,14 +815,17 @@ mod tests {
         assert_eq!(auto.chosen.as_deref(), Some("llama.cpp/julia-1"));
         assert_eq!(auto.name.as_deref(), Some("Julia 1"));
 
+        let mut questions = sample_questions();
+        questions.insert("bare_bool".into(), json!({ "type": "bool", "instructions": "Bare?", "criteria": { "true": "", "false": "" } }));
         let req = DecisionRequest {
-            items: vec![DecisionItem { state: json!({ "title": "Invoice" }), images: Vec::new() }],
-            questions: sample_questions(),
+            items: vec![DecisionItem { state: json!({ "title": "Invoice" }), images: vec![json!({ "data": "AAAA", "mimeType": "image/png" })] }],
+            questions,
             batch: false,
         };
         let native = client.decide(&req, &Abort::new()).unwrap();
         assert_eq!(native.model, "llama.cpp/julia-1");
         assert_eq!(native.results[0]["answers"]["keep"]["probability"], 0.95);
+        assert_eq!(native.results[0]["answers"]["bare_bool"]["probability"], 0.25);
         assert_eq!(native.results[0]["answers"]["action"]["choice"], "handle");
         assert_eq!(native.results[0]["answers"]["priority"]["score"], 0.9);
 
