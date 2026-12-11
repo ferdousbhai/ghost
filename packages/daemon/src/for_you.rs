@@ -204,7 +204,7 @@ pub struct Candidate {
     pub open: Option<OpenTarget>,
 }
 
-const CURRENT_SCORE_VERSION: u8 = 2;
+const CURRENT_SCORE_VERSION: u8 = 3;
 
 /// Cached ambient triage score for one candidate fingerprint.
 #[derive(Clone, Debug, PartialEq)]
@@ -926,16 +926,16 @@ fn ambient_questions() -> Map<String, Value> {
             "instructions": "Does this item deserve the owner's or Ghost's attention right now?",
             "criteria": {
                 "true": "Actionable right now: direct human message, finished sub-agent result, overdue or due-soon reminder (within 2 days of today), today's calendar event, or urgent active work",
-                "false": "Newsletter, receipt, promo, spam, idle chatter, reminder due more than 2 days after today, or background reference note"
+                "false": "Newsletter, receipt, promo, spam, automated CI/build/workflow run alert or bot notification (coding agents handle CI directly), idle chatter, reminder due more than 2 days after today, or background reference note"
             }
         },
         "action": {
             "type": "choice",
             "instructions": "What disposition best fits this item?",
             "criteria": {
-                "handle": "Needs reply, review, decision, or action",
+                "handle": "Needs reply, review, decision, or action from a human",
                 "fyi": "Useful context to keep in view, no immediate action needed",
-                "archive": "Routine notice, receipt, or newsletter to archive",
+                "archive": "Routine notice, automated CI/build/workflow alert, bot notification, receipt, or newsletter to archive",
                 "junk": "Unsolicited bulk marketing, spam, scam, or phishing"
             }
         },
@@ -943,7 +943,7 @@ fn ambient_questions() -> Map<String, Value> {
             "type": "bool",
             "instructions": "Is this clearly routine noise safe to archive automatically out of the inbox without the owner reading it?",
             "criteria": {
-                "true": "Routine newsletter, marketing promo, or automated low-value notice clearly safe to archive automatically",
+                "true": "Routine newsletter, marketing promo, automated CI/build/workflow run email, bot alert, or low-value notice clearly safe to archive automatically",
                 "false": "Human message, action needed, security/2FA code, bank or payment notice, tax invoice, legal notice, or travel confirmation"
             }
         },
@@ -952,7 +952,7 @@ fn ambient_questions() -> Map<String, Value> {
             "instructions": "Could hiding, archiving, or trashing this lose a real human message, 2FA/security code, bank or legal notice, tax invoice, or travel confirmation?",
             "criteria": {
                 "true": "Potentially important, security-sensitive, financial/legal, or personal human message",
-                "false": "Clearly routine automated noise, promo, marketing, or low-stakes newsletter safe to clear"
+                "false": "Clearly routine automated noise, CI/build/workflow run alert, bot notification, promo, marketing, or low-stakes newsletter safe to clear"
             }
         },
         "block_sender": {
