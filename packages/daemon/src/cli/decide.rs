@@ -25,7 +25,7 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
         }
         _ if *model == Value::Bool(false) => {
             format!(
-                "No decision model on {place}: start a local native decision model (`llama serve`), or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1`."
+                "No decision model on {place}: start a local llama.cpp native decision server (port 9932/9931), or configure `GEMINI_API_KEY` and run `ghost decide model google/gemini-decision-1`."
             )
         }
         (_, name) => {
@@ -57,7 +57,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
     ctx.emit(&json!({ "models": models, "latest": latest }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No decision models found. Start a local native decision model (`llama serve`), or set `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for `google/gemini-decision-1`.\n".to_string(),
+                human: "No decision models found. Start a local llama.cpp native decision server (port 9932/9931 or `LLAMA_DECISION_BASE_URL`), or set `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for `google/gemini-decision-1`.\n".to_string(),
                 quiet: String::new(),
             };
         }

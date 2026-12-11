@@ -930,9 +930,6 @@ impl ConversationHost {
         let Some(answerer) = self.inner.answerer.as_ref() else {
             return Err(GhostError::new("no_decision_model", crate::decision::NO_DECISION_MODEL, 409));
         };
-        if answerer.deciding().is_none() {
-            return Err(GhostError::new("no_decision_model", crate::decision::NO_DECISION_MODEL, 409));
-        }
         let response = answerer.decide(request, abort).map_err(|error| {
             if error == crate::decision::NO_DECISION_MODEL {
                 GhostError::new("no_decision_model", error, 409)
