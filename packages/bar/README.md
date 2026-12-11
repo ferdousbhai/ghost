@@ -40,8 +40,8 @@ a click on the microphone does the same as the key.
 Summoning the bar (`ghost-bar` again, which is what a key binding runs) shows
 it with its prompt and gives it the keyboard. The conversation is read again
 each time it is summoned and when a turn ends, so it shows what was said from
-the terminal or the page. A launch of another version replaces the running
-bar; a build of the same version needs `Ctrl+Q` first.
+the terminal or the page. A launch of another version or rebuilt binary
+replaces the running bar automatically.
 
 It reaches the daemon through the CLI's own client (`ghostd::client`), found
 afresh for each request, which gives up after 5 s. A port, config or token
