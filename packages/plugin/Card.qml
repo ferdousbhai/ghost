@@ -20,6 +20,7 @@ Column {
 
   readonly property color ink: Commons.Color.popups.text
   readonly property real faint: 0.6
+  readonly property bool compact: card.widget.hoverPreview === true
   // The decision models of the provider picked, whether each list is open, and how many rows show at once.
   readonly property var listedDecisions: widget.decisionModelsOf(widget.decisionShowing)
   property bool picking: false
@@ -293,6 +294,7 @@ Column {
   }
 
   PanelHero {
+    visible: !card.compact
     width: parent.width
     title: "Ghost"
     meta: card.widget.state_ === "away" ? card.words.t("card.away") : card.widget.answers
@@ -314,7 +316,7 @@ Column {
     width: parent.width
     spacing: Style.space(4)
 
-    PanelSeparator { foreground: card.ink }
+    PanelSeparator { visible: !card.compact; foreground: card.ink }
     Item {
       width: parent.width
       height: Math.max(questionTitle.implicitHeight, typeBtn.implicitHeight)
@@ -399,7 +401,7 @@ Column {
     width: parent.width
     spacing: Style.space(4)
 
-    PanelSeparator { foreground: card.ink }
+    PanelSeparator { visible: !card.compact || card.widget.questionText !== ""; foreground: card.ink }
     Item {
       visible: card.widget.running
       width: parent.width
@@ -458,7 +460,10 @@ Column {
     width: parent.width
     spacing: Style.space(4)
 
-    PanelSeparator { foreground: card.ink }
+    PanelSeparator {
+      visible: !card.compact || card.widget.questionText !== "" || card.widget.running || card.widget.restartNeeded
+      foreground: card.ink
+    }
     Item {
       width: parent.width
       height: forYouTitle.implicitHeight
@@ -648,7 +653,7 @@ Column {
   // What arrived and waits: the ghost is handed it with your next message. A click on the line shows who each is
   // from and its first line, and another hides them.
   Column {
-    visible: card.widget.waiting > 0
+    visible: !card.compact && card.widget.waiting > 0
     width: parent.width
     spacing: Style.space(2)
 
@@ -715,7 +720,7 @@ Column {
 
   // Compact footer: `agy` model, decision model, and remote reach under one divider.
   Column {
-    visible: card.widget.state_ !== "away"
+    visible: !card.compact && card.widget.state_ !== "away"
     width: parent.width
     spacing: Style.space(2)
 
