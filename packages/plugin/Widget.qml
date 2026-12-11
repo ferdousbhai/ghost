@@ -5,11 +5,12 @@
 // the file: nothing here asks the daemon, and nothing here polls. A file
 // gone old means the daemon is gone.
 //
-// A click on the ghost summons the bar's prompt (ghost-bar). Right-clicking
-// drops a card (Card.qml): what answers, what it is doing with Stop, its
-// question with the answers to pick from, the ranked For you list (uniform
-// done checkboxes, Open, 1-click actions, Ask Ghost, Undo ledger), choosing an
-// agy model or decision model, and whether a phone can reach it.
+// A click on the ghost summons the bar's prompt (ghost-bar). Hovering when
+// items, a question, or an update wait opens a lean checklist popover
+// (uniform done checkboxes, Open, 1-click actions, Ask Ghost, Refresh).
+// Right-clicking opens the full pinned card (Card.qml): what answers, what it
+// is doing with Stop, its question, For you, choosing an agy model or decision
+// model, and whether a phone can reach it.
 // It shows no word of the conversation but an open question.
 import QtQuick
 import Quickshell
@@ -138,20 +139,85 @@ BarWidget {
   }
 
   // The card, open or not; the shell closes it by close() on a click
-  // anywhere else.
+  // anywhere else. `hoverPreview` is true when opened passively by hovering
+  // the bar icon (shows only waiting items/question/update, no settings chrome).
   property bool popupOpen: false
-  function close() { popupOpen = false }
-  // Whether a phone can reach the ghost is asked of it when the card opens,
-  // never on a timer: it means asking Tailscale.
+  property bool hoverPreview: false
+  readonly property bool hasHoverContent: fresh && (forYouCount > 0 || questionText !== "" || restartNeeded)
+  function close() {
+    hoverOpenTimer.stop()
+    hoverCloseTimer.stop()
+    popupOpen = false
+    hoverPreview = false
+  }
+  // Whether a phone can reach the ghost is asked of it when the full card
+  // opens, never on a timer or hover: it means asking Tailscale.
   property var reach: null
   onPopupOpenChanged: {
     if (popupOpen && fresh) {
-      reach = null
-      reaching.running = true
-      loadingForYou.running = true
+      if (!hoverPreview) {
+        reach = null
+        reaching.running = true
+      }
+      if (!loadingForYou.running) loadingForYou.running = true
     } else if (!popupOpen) {
+      hoverOpenTimer.stop()
+      hoverCloseTimer.stop()
+      hoverPreview = false
       arrivedOpen = false
       forYouActionsOpen = false
+    }
+  }
+  onHoverPreviewChanged: {
+    if (popupOpen && !hoverPreview && fresh) {
+      reach = null
+      reaching.running = true
+    }
+  }
+  Timer {
+    id: hoverOpenTimer
+    interval: 180
+    onTriggered: {
+      if (!root.hasHoverContent || !button.tooltipHovered || root.popupOpen) return
+      if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
+      if (root.bar) root.bar.hideTooltip(button)
+      root.hoverPreview = true
+      root.popupOpen = true
+    }
+  }
+  Timer {
+    id: hoverCloseTimer
+    interval: 280
+    onTriggered: {
+      if (root.popupOpen && root.hoverPreview && !button.tooltipHovered && !popup.containsMouse) {
+        root.close()
+      }
+    }
+  }
+  function updateHoverState() {
+    if (button.tooltipHovered) {
+      hoverCloseTimer.stop()
+      if (!root.popupOpen && root.hasHoverContent) {
+        if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
+        if (!loadingForYou.running) loadingForYou.running = true
+        hoverOpenTimer.restart()
+      }
+    } else {
+      hoverOpenTimer.stop()
+      if (root.popupOpen && root.hoverPreview && !popup.containsMouse) {
+        hoverCloseTimer.restart()
+      }
+    }
+  }
+  Connections {
+    target: button
+    function onTooltipHoveredChanged() { root.updateHoverState() }
+  }
+  Connections {
+    target: popup
+    function onContainsMouseChanged() {
+      if (popup.containsMouse) hoverCloseTimer.stop()
+      else if (root.popupOpen && root.hoverPreview && !button.tooltipHovered) hoverCloseTimer.restart()
     }
   }
   function loadModels() {
@@ -279,6 +345,9 @@ BarWidget {
     root.forYouItems = kept
     root.forYouActions = logged
     root.forYouMore = Math.max(0, all - kept.length)
+    if (root.popupOpen && root.hoverPreview && !root.hasHoverContent && kept.length === 0 && logged.length === 0) {
+      root.close()
+    }
   }
   function cleanForYouId(id) {
     var clean = String(id || "").trim()
@@ -289,6 +358,7 @@ BarWidget {
     if (forYouCount === 0) {
       forYouItems = []
       forYouMore = 0
+      if (popupOpen && hoverPreview && !hasHoverContent && forYouActions.length === 0) close()
     } else if (popupOpen) {
       loadingForYou.running = true
     }
@@ -518,15 +588,25 @@ BarWidget {
         ? (root.bar ? root.bar.urgent : Commons.Color.urgent)
         : Commons.Color.accent
     dimmed: root.state_ === "away"
-    tooltipText: [
+    tooltipText: root.hasHoverContent || root.popupOpen ? "" : [
       root.restartNeeded ? strings.t("tooltip.restart") : "",
       root.forYouCount > 0 ? strings.tn("card.foryou", root.forYouCount).arg(Commons.I18n.formatNumber(root.forYouCount)) : "",
       root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
         : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing)
     ].filter(function(line) { return line !== "" }).join("\n")
     onPressed: function(mouseButton) {
-      if (mouseButton === Qt.RightButton) root.popupOpen = !root.popupOpen
-      else if (mouseButton === Qt.LeftButton) root.summon()
+      hoverOpenTimer.stop()
+      hoverCloseTimer.stop()
+      if (mouseButton === Qt.RightButton) {
+        if (root.popupOpen && root.hoverPreview) {
+          root.hoverPreview = false
+        } else {
+          root.hoverPreview = false
+          root.popupOpen = !root.popupOpen
+        }
+      } else if (mouseButton === Qt.LeftButton) {
+        root.summon()
+      }
     }
   }
 
@@ -539,6 +619,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
+    triggerMode: root.hoverPreview ? "hover" : "click"
     contentWidth: popup.fittedContentWidth(Style.space(400))
     contentHeight: popup.fittedContentHeight(card.implicitHeight)
 

@@ -294,21 +294,22 @@ The ghost has one icon in Omarchy's bar (`packages/plugin`, id
 `ferdousbhai.ghost`) and a completion glow (`Glow.qml`). The icon breathes in
 `warning` while a turn runs, turns `urgent` when the ghost has a question or
 unread answer, and turns `accent` when curated [For you](#for-you) items wait
-(`forYou > 0`, with the count shown in the bar tooltip). Left-clicking the ghost
-summons `ghost-bar`; right-clicking opens the card. The card shows what answers,
-an open question with its options, running turn status with Stop, a
-`restartNeeded` notice with Restart (`systemctl --user restart ghostd.service`
-when idle), a ranked **For you** list (backed by `ghost for-you --json` with
-inline Refresh, uniform done checkboxes via `ghost for-you done` for reminders
-and `ghost for-you dismiss` for other items, one-click Open via
-`ghost for-you open`, 1-click configured actions via `ghost for-you act`, Ask
-Ghost via `ghost say` passing only the validated item id, and a collapsible
-**Handled by Ghost** drawer showing recent auto/shadow actions with 1-click
-Apply/Undo via `ghost for-you act`/`undo`), Tailscale reach with its copyable
+(`forYou > 0`). Left-clicking the ghost summons `ghost-bar`. Hovering when
+curated items, an open question, or a pending update wait opens a lean hover
+popover (via `PopupCard`'s native hover mode, without stealing another open
+popout) showing just the waiting checklist/question/update; when idle, hovering
+shows a quiet tooltip. Right-clicking opens (or pins from hover) the full card,
+which adds what answers, the inbox drawer, Tailscale reach with its copyable
 link, a Model selector (`Default` and available `agy` models from
 `ghost model list --json`), and a Decision model selector (`Local`, reachable
 `llama.cpp` models, and `google/gemini-decision-1` from
-`ghost decide model list --json`).
+`ghost decide model list --json`). Inside the **For you** section (backed by
+`ghost for-you --json`), every row has inline Refresh, a uniform done checkbox
+(`ghost for-you done` for reminders, `ghost for-you dismiss` for other items),
+one-click Open (`ghost for-you open`), 1-click configured actions
+(`ghost for-you act`), Ask Ghost on hover (`ghost say` passing only the
+validated item id), and a collapsible **Handled by Ghost** drawer with 1-click
+Apply/Undo (`ghost for-you act`/`undo`).
 The card shows no conversation text beyond an open question; text placed in the
 bar tooltip strips angle brackets so markup cannot be injected.
 
