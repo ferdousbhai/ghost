@@ -204,12 +204,16 @@ pub struct Candidate {
     pub open: Option<OpenTarget>,
 }
 
+const CURRENT_SCORE_VERSION: u8 = 2;
+
 /// Cached ambient triage score for one candidate fingerprint.
 #[derive(Clone, Debug, PartialEq)]
 struct CachedScore {
+    version: u8,
     keep: f64,
     action: String,
     confidence: f64,
+    auto_clear: Option<f64>,
     priority: f64,
     safety_risk: f64,
     block_prob: f64,
@@ -218,7 +222,8 @@ struct CachedScore {
 
 impl CachedScore {
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
+            "v": self.version,
             "keep": self.keep,
             "action": self.action,
             "confidence": self.confidence,
@@ -226,14 +231,20 @@ impl CachedScore {
             "safetyRisk": self.safety_risk,
             "blockProb": self.block_prob,
             "scoredAt": self.scored_at,
-        })
+        });
+        if let Some(clear) = self.auto_clear {
+            obj["autoClear"] = json!(clear);
+        }
+        obj
     }
 
     fn from_json(value: &Value) -> Option<Self> {
         Some(Self {
+            version: value["v"].as_u64().and_then(|v| u8::try_from(v).ok()).unwrap_or(1),
             keep: value["keep"].as_f64()?,
             action: value["action"].as_str()?.to_string(),
             confidence: value["confidence"].as_f64().unwrap_or(0.0),
+            auto_clear: value["autoClear"].as_f64(),
             priority: value["priority"].as_f64()?,
             safety_risk: value["safetyRisk"].as_f64().unwrap_or(0.0),
             block_prob: value["blockProb"].as_f64().unwrap_or(0.0),
@@ -244,7 +255,7 @@ impl CachedScore {
     fn passes_ambient(&self, candidate: &Candidate) -> bool {
         match candidate.kind.as_str() {
             "reminder" => {
-                if candidate.due.is_some() && !is_due_soon(candidate.due.as_deref()) {
+                if !is_due_soon(candidate.due.as_deref()) {
                     return false;
                 }
                 self.keep >= 0.40 || self.priority >= 2.0 || self.action == "handle"
@@ -800,22 +811,59 @@ pub fn collect_candidates(
         }
     }
 
+    // Polled sources come before `events` inbox items so live snapshot items (with actions & automatic removal)
+    // win whenever both a `watch` stream and a `sources` poll cover the same mailbox or service.
+    let mut polled_open: HashSet<String> = HashSet::new();
+    let mut polled_raw_ids: HashSet<String> = HashSet::new();
+    let mut polled_title_from: HashSet<(String, String)> = HashSet::new();
+    for item in polled {
+        if seen_ids.insert(item.id.clone()) {
+            if let Some(open) = &item.open {
+                polled_open.insert(match open {
+                    OpenTarget::App { app, id } => format!("app:{app}:{id}"),
+                    OpenTarget::Url(u) => format!("url:{u}"),
+                    OpenTarget::File(p) => format!("file:{p}"),
+                });
+            }
+            if let Some(rid) = &item.raw_id {
+                polled_raw_ids.insert(rid.clone());
+            }
+            if !item.from.is_empty() && !item.title.is_empty() {
+                polled_title_from.insert((item.title.to_ascii_lowercase(), item.from.to_ascii_lowercase()));
+            }
+            all.push(item.clone());
+        }
+    }
+
     for item in inbox_items {
         let id = format!("inbox:{}:{}", item.source, item.id);
+        let open = match (&item.app, &item.open_id) {
+            (Some(app), Some(open_id)) if OPEN_APPS.contains(&app.as_str()) && valid_open_arg(open_id) => {
+                Some(OpenTarget::App { app: app.clone(), id: open_id.clone() })
+            }
+            _ => item.url.as_ref().filter(|u| valid_https_url(u)).cloned().map(OpenTarget::Url),
+        };
+        let open_key = open.as_ref().map(|o| match o {
+            OpenTarget::App { app, id } => format!("app:{app}:{id}"),
+            OpenTarget::Url(u) => format!("url:{u}"),
+            OpenTarget::File(p) => format!("file:{p}"),
+        });
+        let title = clean_line(&item.line, MAX_TITLE);
+        let from = clean_line(&item.from, MAX_FROM);
+        let dup_polled = open_key.as_ref().is_some_and(|k| polled_open.contains(k))
+            || polled_raw_ids.contains(&item.id)
+            || (!from.is_empty() && !title.is_empty() && polled_title_from.contains(&(title.to_ascii_lowercase(), from.to_ascii_lowercase())));
+        if dup_polled {
+            continue;
+        }
         let fp = fnv1a_hex(&["inbox", &item.source, &item.id, &item.from, &item.line]);
         if seen_ids.insert(id.clone()) {
-            let open = match (&item.app, &item.open_id) {
-                (Some(app), Some(open_id)) if OPEN_APPS.contains(&app.as_str()) && valid_open_arg(open_id) => {
-                    Some(OpenTarget::App { app: app.clone(), id: open_id.clone() })
-                }
-                _ => item.url.as_ref().filter(|u| valid_https_url(u)).cloned().map(OpenTarget::Url),
-            };
             all.push(Candidate {
                 id,
                 kind: "inbox".to_string(),
                 source: item.source.clone(),
-                title: clean_line(&item.line, MAX_TITLE),
-                from: clean_line(&item.from, MAX_FROM),
+                title,
+                from,
                 from_address: extract_email_addr(&item.from),
                 raw_id: Some(item.id.clone()),
                 snippet: String::new(),
@@ -824,12 +872,6 @@ pub fn collect_candidates(
                 fingerprint: fp,
                 open,
             });
-        }
-    }
-
-    for item in polled {
-        if seen_ids.insert(item.id.clone()) {
-            all.push(item.clone());
         }
     }
 
@@ -911,6 +953,14 @@ fn ambient_questions() -> Map<String, Value> {
                 "junk": "Unsolicited bulk marketing, spam, scam, or phishing"
             }
         },
+        "auto_clear": {
+            "type": "bool",
+            "instructions": "Is this clearly routine noise safe to archive automatically out of the inbox without the owner reading it?",
+            "criteria": {
+                "true": "Routine newsletter, marketing promo, or automated low-value notice clearly safe to archive automatically",
+                "false": "Human message, action needed, security/2FA code, bank or payment notice, tax invoice, legal notice, or travel confirmation"
+            }
+        },
         "safety_risk": {
             "type": "bool",
             "instructions": "Could hiding, archiving, or trashing this lose a real human message, 2FA/security code, bank or legal notice, tax invoice, or travel confirmation?",
@@ -984,6 +1034,7 @@ fn parse_ambient_score(result: &Value, now: i64) -> Option<CachedScore> {
     let keep = answers.get("keep").and_then(|v| v["probability"].as_f64()).unwrap_or(0.5);
     let raw_action = answers.get("action").and_then(|v| v["choice"].as_str()).unwrap_or("fyi");
     let confidence = answers.get("action").and_then(|v| v["confidence"].as_f64()).unwrap_or(keep);
+    let auto_clear = answers.get("auto_clear").and_then(|v| v["probability"].as_f64());
     let priority = answers.get("priority").and_then(|v| v["score"].as_f64()).unwrap_or(1.0);
     let safety_risk = answers.get("safety_risk").and_then(|v| v["probability"].as_f64()).unwrap_or(0.0);
     let block_prob = answers.get("block_sender").and_then(|v| v["probability"].as_f64()).unwrap_or(0.0);
@@ -997,7 +1048,7 @@ fn parse_ambient_score(result: &Value, now: i64) -> Option<CachedScore> {
         }
         other => other.to_string(),
     };
-    Some(CachedScore { keep, action, confidence, priority, safety_risk, block_prob, scored_at: now })
+    Some(CachedScore { version: CURRENT_SCORE_VERSION, keep, action, confidence, auto_clear, priority, safety_risk, block_prob, scored_at: now })
 }
 
 fn available_actions(source: &str, sources: &BTreeMap<String, SourceConfig>) -> Vec<String> {
@@ -1010,10 +1061,65 @@ fn recommend_action(score: Option<&CachedScore>, configured: &[String]) -> Optio
     let pick = |wanted: &[&str]| wanted.iter().find(|w| configured.iter().any(|c| c == **w)).map(|s| (*s).to_string());
     match score.action.as_str() {
         "archive" => pick(&["archive"]),
+        "fyi" if score.keep <= 0.15 && score.safety_risk < 0.15 && score.auto_clear.is_some_and(|p| p >= 0.80) => pick(&["archive"]),
         "spam" => pick(&["spam", "trash", "archive"]),
         "block" => pick(&["block", "spam", "trash"]),
         _ => None,
     }
+}
+
+/// Normalize a notification title for collapsing bursty identical-series runs (e.g. multiple CI failure emails
+/// for the same repo/branch differing only in a trailing commit SHA or run number like `(587c1be)` or `(#42)`).
+fn series_base_title(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    let without_paren = trimmed.strip_suffix(')')?;
+    let (prefix, inside) = without_paren.rsplit_once(" (")?;
+    let token = inside.trim();
+    let looks_like_run_id = !token.is_empty()
+        && token.len() <= 16
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'#' | b'-' | b'_'))
+        && token.bytes().any(|b| b.is_ascii_digit());
+    let base = prefix.trim();
+    (looks_like_run_id && base.len() >= 12).then(|| base.to_ascii_lowercase())
+}
+
+/// Collapse repeated identical-series notifications within the same `(kind, source, from)` into the newest/top
+/// item with a `(+N older)` note in its snippet, preserving distinct items untouched.
+fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
+    let mut kept: Vec<ForYouItem> = Vec::with_capacity(items.len());
+    let mut index_by_series: HashMap<(String, String, String, String), (usize, usize)> = HashMap::new();
+    for item in items {
+        if matches!(item.kind.as_str(), "source" | "inbox")
+            && !item.from.is_empty()
+            && let Some(base) = series_base_title(&item.title)
+        {
+            let key = (item.kind.clone(), item.source.clone(), item.from.to_ascii_lowercase(), base);
+            if let Some((slot, extra)) = index_by_series.get_mut(&key) {
+                *extra += 1;
+                // Keep the newer timestamp/title if this duplicate is more recent than the representative.
+                if item.at > kept[*slot].at {
+                    kept[*slot].id = item.id;
+                    kept[*slot].title = item.title;
+                    kept[*slot].at = item.at;
+                    kept[*slot].open = item.open;
+                }
+                continue;
+            }
+            index_by_series.insert(key, (kept.len(), 0));
+        }
+        kept.push(item);
+    }
+    for (slot, extra) in index_by_series.into_values() {
+        if extra > 0 {
+            let note = format!("+{extra} older");
+            if kept[slot].snippet.is_empty() {
+                kept[slot].snippet = note;
+            } else {
+                kept[slot].snippet = clean_line(&format!("{} ({note})", kept[slot].snippet), MAX_SNIPPET);
+            }
+        }
+    }
+    kept
 }
 
 fn item_from_score(candidate: &Candidate, score: Option<&CachedScore>, sources: &BTreeMap<String, SourceConfig>) -> ForYouItem {
@@ -1384,7 +1490,9 @@ impl ForYou {
             let state = self.state.lock().unwrap();
             let mut map = HashMap::new();
             for c in candidates {
-                if let Some(score) = state.scores.get(&c.fingerprint) {
+                if let Some(score) = state.scores.get(&c.fingerprint)
+                    && score.version >= CURRENT_SCORE_VERSION
+                {
                     map.insert(c.fingerprint.clone(), score.clone());
                 }
             }
@@ -1464,15 +1572,24 @@ impl ForYou {
                 continue;
             }
             let Some(score) = scores.get(&candidate.fingerprint) else { continue };
-            let chosen: Option<&str> = match score.action.as_str() {
-                "archive" if score.safety_risk < 0.15 => spec.auto.contains_key("archive").then_some("archive"),
-                "block" if score.safety_risk < 0.10 => ["block", "spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)),
-                "spam" if score.safety_risk < 0.10 => ["spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)),
+            let chosen: Option<(&str, f64)> = match score.action.as_str() {
+                "block" if score.safety_risk < 0.10 && score.auto_clear.is_none_or(|p| p >= 0.50) => {
+                    ["block", "spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)).map(|a| (a, score.confidence))
+                }
+                "spam" if score.safety_risk < 0.10 && score.auto_clear.is_none_or(|p| p >= 0.50) => {
+                    ["spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)).map(|a| (a, score.confidence))
+                }
+                "archive" if score.safety_risk < 0.15 => {
+                    spec.auto.contains_key("archive").then(|| ("archive", score.auto_clear.unwrap_or(score.confidence)))
+                }
+                "fyi" if score.safety_risk < 0.15 && score.keep <= 0.15 && score.auto_clear.is_some() => {
+                    spec.auto.contains_key("archive").then(|| ("archive", score.auto_clear.unwrap()))
+                }
                 _ => None,
             };
-            let Some(act_name) = chosen else { continue };
+            let Some((act_name, eff_confidence)) = chosen else { continue };
             let Some(&threshold) = spec.auto.get(act_name) else { continue };
-            if score.confidence < threshold {
+            if eff_confidence < threshold {
                 continue;
             }
             let Some(template) = spec.actions.get(act_name) else { continue };
@@ -1488,7 +1605,7 @@ impl ForYou {
                     title: candidate.title.clone(),
                     from: candidate.from.clone(),
                     from_address: candidate.from_address.clone(),
-                    confidence: score.confidence,
+                    confidence: eff_confidence,
                     dry_run: true,
                     undone: false,
                     can_undo: false,
@@ -1506,7 +1623,7 @@ impl ForYou {
                     title: candidate.title.clone(),
                     from: candidate.from.clone(),
                     from_address: candidate.from_address.clone(),
-                    confidence: score.confidence,
+                    confidence: eff_confidence,
                     dry_run: false,
                     undone: false,
                     can_undo,
@@ -1692,7 +1809,8 @@ impl ForYou {
         let posted = self.posted();
         let polled = self.polled();
         let raw = collect_candidates(ctx.documents, ctx.inbox_items, &polled, ctx.workers, &posted);
-        let active = self.filter_dismissed(raw);
+        let active: Vec<Candidate> =
+            self.filter_dismissed(raw).into_iter().filter(|c| c.kind != "reminder" || is_due_soon(c.due.as_deref())).collect();
         let (scores, model, filtered, decision_err) = self.ensure_ambient_scores(&active, ctx.has_decision_model, decide, abort);
         let auto_executed =
             if filtered { self.evaluate_auto_actions(&active, &scores, ctx.sources, ctx.env, ctx.owner_home, abort) } else { HashSet::new() };
@@ -1727,6 +1845,7 @@ impl ForYou {
             }
             kept.sort_by(|a, b| b.priority.total_cmp(&a.priority).then_with(|| b.at.cmp(&a.at)));
         }
+        kept = collapse_series(kept);
         kept.truncate(MAX_AMBIENT_ITEMS);
 
         let mut state = self.state.lock().unwrap();
@@ -2122,6 +2241,7 @@ mod tests {
                     command: vec!["true".into()],
                     every: Duration::from_secs(300),
                     app: None,
+                    open_url: None,
                     actions: actions.clone(),
                     auto: auto.clone(),
                     dry_run,
@@ -2329,5 +2449,179 @@ mod tests {
 
         // Turn selection also falls back to None (raw inbox) when all decision results fail.
         assert!(store.select_for_turn("anything", &docs, &[], &[], &[], true, &failing_decider, &Abort::new()).is_none());
+    }
+
+    #[test]
+    fn skips_undated_reminders_in_ambient_cross_dedupes_polled_inbox_collapses_ci_series_and_calibrates_auto_clear() {
+        let scratch = Scratch::new();
+        let today = today_ymd();
+        std::fs::write(
+            scratch.docs().join("Reminders/Work.md"),
+            format!("- [ ] Due today task 📅 {today}\n- [ ] Undated backlog idea about Bitgames\n"),
+        )
+        .unwrap();
+
+        let store = ForYou::open(path(&scratch.0));
+        let polled = [
+            Candidate {
+                id: "source:gmail:ci1".into(),
+                kind: "source".into(),
+                source: "gmail".into(),
+                title: "[ferdousbhai/messages-for-omarchy] Run failed: CI - main (587c1be)".into(),
+                from: "notifications@github.com".into(),
+                from_address: Some("notifications@github.com".into()),
+                raw_id: Some("ci1".into()),
+                snippet: "Workflow failed".into(),
+                due: None,
+                at: 2_000,
+                fingerprint: fnv1a_hex(&["ci1"]),
+                open: Some(OpenTarget::Url("https://mail.google.com/mail/u/0/#inbox/ci1".into())),
+            },
+            Candidate {
+                id: "source:gmail:ci2".into(),
+                kind: "source".into(),
+                source: "gmail".into(),
+                title: "[ferdousbhai/messages-for-omarchy] Run failed: CI - main (d3a2033)".into(),
+                from: "notifications@github.com".into(),
+                from_address: Some("notifications@github.com".into()),
+                raw_id: Some("ci2".into()),
+                snippet: "Workflow failed".into(),
+                due: None,
+                at: 3_000,
+                fingerprint: fnv1a_hex(&["ci2"]),
+                open: Some(OpenTarget::Url("https://mail.google.com/mail/u/0/#inbox/ci2".into())),
+            },
+            Candidate {
+                id: "source:gmail:promo1".into(),
+                kind: "source".into(),
+                source: "gmail".into(),
+                title: "Top 10 AI tools this week".into(),
+                from: "Substack <digest@substack.com>".into(),
+                from_address: Some("digest@substack.com".into()),
+                raw_id: Some("promo1".into()),
+                snippet: "Weekly roundup".into(),
+                due: None,
+                at: 1_500,
+                fingerprint: fnv1a_hex(&["promo1"]),
+                open: Some(OpenTarget::Url("https://mail.google.com/mail/u/0/#inbox/promo1".into())),
+            },
+            Candidate {
+                id: "source:cloudmail:cm1".into(),
+                kind: "source".into(),
+                source: "cloudmail".into(),
+                title: "Contract draft".into(),
+                from: "Dana <dana@example.com>".into(),
+                from_address: Some("dana@example.com".into()),
+                raw_id: Some("cm1".into()),
+                snippet: "Please review".into(),
+                due: None,
+                at: 4_000,
+                fingerprint: fnv1a_hex(&["cm1"]),
+                open: Some(OpenTarget::App { app: "cloudmail".into(), id: "cm1".into() }),
+            },
+        ];
+        store.replace_source("gmail", polled[..3].to_vec());
+        store.replace_source("cloudmail", polled[3..].to_vec());
+
+        // Duplicate inbox watcher item for the same cloudmail thread must be dropped in favour of the polled item.
+        let inbox = vec![InboxItem {
+            source: "mail".into(),
+            id: "cm1".into(),
+            at: 4_000,
+            from: "Dana <dana@example.com>".into(),
+            line: "Contract draft".into(),
+            app: Some("cloudmail".into()),
+            open_id: Some("cm1".into()),
+            url: None,
+        }];
+
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "gmail".to_string(),
+            SourceConfig {
+                command: vec!["true".into()],
+                every: Duration::from_secs(300),
+                app: None,
+                open_url: Some("https://mail.google.com/mail/u/0/#inbox/{id}".into()),
+                actions: BTreeMap::from([("archive".to_string(), vec!["true".into(), "{id}".into()])]),
+                auto: BTreeMap::from([("archive".to_string(), 0.90)]),
+                dry_run: true,
+            },
+        );
+
+        let decider = |req: &DecisionRequest, _abort: &Abort| -> Result<DecisionResponse, String> {
+            let is_rel = req.questions.contains_key("relevant");
+            let results = req
+                .items
+                .iter()
+                .map(|item| {
+                    if is_rel {
+                        let title = item.state["item"]["title"].as_str().unwrap_or_default();
+                        let relevant = title.contains("Bitgames");
+                        json!({ "ok": true, "answers": {
+                            "relevant": { "type": "bool", "probability": if relevant { 0.95 } else { 0.05 } },
+                            "fit": { "type": "score", "score": if relevant { 2.9 } else { 0.1 }, "confidence": 0.9 }
+                        }})
+                    } else {
+                        let title = item.state["title"].as_str().unwrap_or_default();
+                        if title.contains("Top 10 AI tools") {
+                            // Mirrors live google/gemini-decision-1: 4-way action conf=0.67, orthogonal auto_clear=0.98!
+                            json!({ "ok": true, "answers": {
+                                "keep": { "type": "bool", "probability": 0.02 },
+                                "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.67 },
+                                "auto_clear": { "type": "bool", "probability": 0.98 },
+                                "safety_risk": { "type": "bool", "probability": 0.01 },
+                                "block_sender": { "type": "bool", "probability": 0.0 },
+                                "priority": { "type": "score", "score": 0.4, "confidence": 0.9 }
+                            }})
+                        } else {
+                            json!({ "ok": true, "answers": {
+                                "keep": { "type": "bool", "probability": 0.90 },
+                                "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.85 },
+                                "auto_clear": { "type": "bool", "probability": 0.05 },
+                                "safety_risk": { "type": "bool", "probability": 0.60 },
+                                "block_sender": { "type": "bool", "probability": 0.0 },
+                                "priority": { "type": "score", "score": 2.5, "confidence": 0.9 }
+                            }})
+                        }
+                    }
+                })
+                .collect();
+            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+        };
+
+        let docs = scratch.docs();
+        let env = Env::new();
+        let ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &inbox,
+            workers: &[],
+            sources: &sources,
+            env: &env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+        let (snap, err) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(err.is_none());
+        // Undated backlog reminder stays out of ambient For you; due-today reminder stays in.
+        assert!(snap.items.iter().any(|i| i.title == "Due today task"));
+        assert!(!snap.items.iter().any(|i| i.title.contains("Bitgames")));
+        // Cross-dedupe: cloudmail appears once (as polled `source:cloudmail:cm1`, not duplicated by `inbox:mail:cm1`).
+        assert_eq!(snap.items.iter().filter(|i| i.title == "Contract draft").count(), 1);
+        assert!(snap.items.iter().any(|i| i.id == "source:cloudmail:cm1"));
+        // CI series collapse: 2 identical-series CI failures collapse to 1 item keeping the newest (`ci2`, `+1 older`).
+        let ci: Vec<&ForYouItem> = snap.items.iter().filter(|i| i.title.contains("messages-for-omarchy")).collect();
+        assert_eq!(ci.len(), 1);
+        assert_eq!(ci[0].id, "source:gmail:ci2");
+        assert!(ci[0].snippet.contains("+1 older"), "{}", ci[0].snippet);
+        // Orthogonal `auto_clear` (0.98) fires shadow-mode proposal even when 4-way `action` confidence is 0.67.
+        assert_eq!(snap.recent_actions.len(), 1);
+        assert!(snap.recent_actions[0].dry_run && snap.recent_actions[0].item_id == "source:gmail:promo1");
+        assert!((snap.recent_actions[0].confidence - 0.98).abs() < 0.001);
+
+        // Undated reminder IS still surfaced on demand when the owner asks about it in a turn!
+        let block =
+            store.select_for_turn("What is our status on Bitgames?", &docs, &[], &[], &[], true, &decider, &Abort::new()).expect("turn block");
+        assert!(block.contains("Undated backlog idea about Bitgames"), "{block}");
     }
 }

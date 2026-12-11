@@ -219,21 +219,24 @@ decision-filtered **For you** feed ([`for_you.rs`](packages/daemon/src/for_you.r
 across five lightweight sources without injecting raw bulk data into the LLM:
 
 - **Inbox items** waiting in [`inbox.rs`](packages/daemon/src/inbox.rs) (`events` watchers for mail, messages, and alerts);
-- **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): periodic read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "app"?: "name", "actions"?: { ... }, "auto"?: { ... }, "dryRun"?: true }` (`every` defaults to `5m`, bounded `30s`–`24h`; `app` defaults to the command basename). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Unlike `events`, each poll replaces that source's current snapshot so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), skipping `from_me: true`, `done: true`, and error objects;
-- **Reminders** (`- [ ]` tasks from `Reminders/*.md`, prioritising overdue and due soon);
+- **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): periodic read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "app"?: "name", "openUrl"?: "https://.../{id}", "actions"?: { ... }, "auto"?: { ... }, "dryRun"?: true }` (`every` defaults to `5m`, bounded `30s`–`24h`; `app` defaults to the command basename; `openUrl` supplies a validated `https://` template with optional `{id}` when a CLI omits browser links). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Unlike `events`, each poll replaces that source's current snapshot so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache; polled items take precedence over duplicate `events` inbox items for the same service. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), skipping `from_me: true`, `done: true`, and error objects;
+- **Reminders** (`- [ ]` tasks from `Reminders/*.md`, scoped to overdue and due-soon within 2 days in the ambient feed while undated reminders remain available for turn-time relevance);
 - **Recent notes** (at most 25 recently modified `Notes/*.md` titles and opening lines, never whole files);
 - **Sub-agents / workers** (running `ghost-job-*` units plus structured outcomes posted via `POST /api/for-you` or `ghost for-you add`).
 
 Each candidate is fingerprinted by content so the decision model scores each
 new or changed item once (cached in `for-you.json` inside the ghost home, mode
 `0600`), asking orthogonal questions in one pass: `keep` (`bool`), `action`
-(`handle` / `fyi` / `archive` / `junk`), `safety_risk` (`bool`: whether hiding
-or trashing could lose a human message, security code, bank/legal notice,
+(`handle` / `fyi` / `archive` / `junk`), `auto_clear` (`bool`: whether routine
+noise is clearly safe to archive automatically), `safety_risk` (`bool`: whether
+hiding or trashing could lose a human message, security code, bank/legal notice,
 invoice, or travel confirmation), `block_sender` (`bool`), and `priority`
 (`score`, 0–4). Low-signal items are filtered out of the feed (counted as
 `filteredCount`, never deleted from their source apps or `ghost inbox` unless
 explicitly configured in `actions` and `auto`); items with high `safety_risk`
-stay visible. Ambient scoring runs debounced when new inbox, polled-source, or
+stay visible, and repeated identical-series notifications within a source (such
+as multiple CI-run failures for the same workflow) collapse onto the newest
+item. Ambient scoring runs debounced when new inbox, polled-source, or
 posted worker items arrive and on demand (`POST /api/for-you/refresh`). Without
 a decision model, For you still surfaces polled-source items, inbox arrivals,
 due reminders, and workers unscored.

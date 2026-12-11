@@ -157,6 +157,8 @@ pub struct SourceConfig {
     pub command: Vec<String>,
     pub every: Duration,
     pub app: Option<String>,
+    /// Optional `https://` URL template with `{id}` placeholder for sources whose CLI omits browser links.
+    pub open_url: Option<String>,
     /// Declarative CLI argv templates (`archive`, `spam`, `trash`, `block`, `undo_*`) using `{id}` / `{from}`.
     pub actions: BTreeMap<String, Vec<String>>,
     /// Confidence thresholds (`0.50..=1.00`) for automatic triage per action name.
@@ -207,7 +209,7 @@ fn parse_source_every(raw: &Value, path: &str) -> Result<Duration, String> {
 fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfig>, String> {
     let wrong = || {
         format!(
-            "{path}: \"sources\" must map a source's name (lowercase letters, digits and hyphens) to {{ \"command\": [...], \"every\"?: \"5m\", \"app\"?: \"...\", \"actions\"?: {{...}}, \"auto\"?: {{...}}, \"dryRun\"?: true }}."
+            "{path}: \"sources\" must map a source's name (lowercase letters, digits and hyphens) to {{ \"command\": [...], \"every\"?: \"5m\", \"app\"?: \"...\", \"openUrl\"?: \"https://...\", \"actions\"?: {{...}}, \"auto\"?: {{...}}, \"dryRun\"?: true }}."
         )
     };
     let entries = raw.as_object().ok_or_else(wrong)?;
@@ -218,7 +220,7 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
         }
         let obj = spec.as_object().ok_or_else(wrong)?;
         let within = format!("sources.{name}.");
-        only_keys(obj, &["command", "every", "app", "actions", "auto", "dryRun"], &within, path)?;
+        only_keys(obj, &["command", "every", "app", "openUrl", "actions", "auto", "dryRun"], &within, path)?;
         let command: Vec<String> = obj
             .get("command")
             .and_then(Value::as_array)
@@ -236,6 +238,17 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && s.len() <= 40 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
                     .ok_or_else(|| format!("{path}: \"sources.{name}.app\" must be an app command name."))?;
+                Some(text.to_string())
+            }
+            None => None,
+        };
+        let open_url = match obj.get("openUrl") {
+            Some(raw_url) => {
+                let text = raw_url
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| crate::for_you::valid_https_url(s))
+                    .ok_or_else(|| format!("{path}: \"sources.{name}.openUrl\" must be an https:// URL template."))?;
                 Some(text.to_string())
             }
             None => None,
@@ -272,7 +285,7 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
             Some(raw_dry) => raw_dry.as_bool().ok_or_else(|| format!("{path}: \"sources.{name}.dryRun\" must be a boolean."))?,
             None => true,
         };
-        parsed.insert(name.clone(), SourceConfig { command, every, app, actions, auto, dry_run });
+        parsed.insert(name.clone(), SourceConfig { command, every, app, open_url, actions, auto, dry_run });
     }
     Ok(parsed)
 }
@@ -837,6 +850,7 @@ mod tests {
                 "icloud-cal": { "command": ["icloud", "calendar", "list", "--range", "today", "--quiet"], "every": "15m", "app": "icloud" },
                 "mail": {
                     "command": ["cloudmail", "inbox", "--unread", "--quiet"],
+                    "openUrl": "https://mail.example.com/threads/{id}",
                     "actions": {
                         "archive": ["cloudmail", "thread", "archive", "{id}"],
                         "undo_archive": ["cloudmail", "thread", "unarchive", "{id}"]
@@ -848,9 +862,11 @@ mod tests {
         let sources = read_sources(&load(&dir, &env).unwrap().config_path).unwrap();
         assert_eq!(sources["github"].every, Duration::from_secs(300));
         assert_eq!(sources["github"].app, None);
+        assert_eq!(sources["github"].open_url, None);
         assert!(sources["github"].dry_run);
         assert_eq!(sources["icloud-cal"].every, Duration::from_secs(900));
         assert_eq!(sources["icloud-cal"].app.as_deref(), Some("icloud"));
+        assert_eq!(sources["mail"].open_url.as_deref(), Some("https://mail.example.com/threads/{id}"));
         assert_eq!(sources["mail"].actions["archive"], ["cloudmail", "thread", "archive", "{id}"]);
         assert_eq!(sources["mail"].auto["archive"], 0.90);
         assert!(sources["mail"].dry_run);
@@ -863,6 +879,8 @@ mod tests {
             json!({ "gh": { "command": ["gh"], "every": "25h" } }),
             json!({ "gh": { "command": ["gh"], "every": "5d" } }),
             json!({ "gh": { "command": ["gh"], "app": "-bad" } }),
+            json!({ "gh": { "command": ["gh"], "openUrl": "http://insecure.example/{id}" } }),
+            json!({ "gh": { "command": ["gh"], "openUrl": "https://bad url/{id}" } }),
             json!({ "gh": { "command": ["gh"], "extra": 1 } }),
             json!({ "gh": { "command": ["gh"], "actions": { "delete": ["rm", "{id}"] } } }),
             json!({ "gh": { "command": ["gh"], "actions": { "archive": [] } } }),
