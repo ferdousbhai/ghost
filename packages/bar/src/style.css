@@ -18,16 +18,30 @@
 .bar-panel.failed .bar-said { color: mix(@om_text, @om_danger, 0.35); }
 .bar-asked { color: @om_dim_text; }
 .bar-said { font-size: 1.08em; }
-/* The keys that do something now, at the prompt's end: quiet beside what is typed, and gone once anything is. */
-.bar-hints { color: alpha(@om_text, 0.42); font-size: 0.6em; margin: 0 6px; }
+/* Quiet metadata row under the answer: turn counter on the left, copy icon on the right. */
+.bar-panel-footer { margin-top: 2px; }
+.bar-panel-meta { color: alpha(@om_text, 0.45); font-size: 0.82em; }
+.bar-panel-action, .bar-microphone {
+  background: none;
+  border: none;
+  box-shadow: none;
+  border-radius: 6px;
+  color: alpha(@om_text, 0.48);
+  min-height: 0;
+  min-width: 0;
+  transition: color 140ms ease-out, background-color 140ms ease-out;
+}
+.bar-panel-action { padding: 3px 5px; margin-right: -5px; }
+.bar-microphone { padding: 2px 4px; margin-right: -4px; }
+.bar-panel-action:hover, .bar-microphone:hover { color: @om_text; background: alpha(@om_text, 0.08); }
+.bar-panel-action.copied { color: @om_success; }
 .bar-status { color: @om_dim_text; font-family: monospace; font-size: 0.92em; }
-/* The prompt: a pill, as the dictation's indicator is, with the ghost at its head and the accent's light round it. */
+/* The prompt: a two-row composer card matching the answer panel, with the input row over a quiet meta footer. */
 .bar-entry {
   background: alpha(@om_bg, 0.95);
   border: 1px solid alpha(@om_accent, 0.45);
-  border-radius: 999px;
-  padding: 12px 22px;
-  font-size: 1.3em;
+  border-radius: 22px;
+  padding: 14px 24px 11px 24px;
   box-shadow: 0 0 0 1px alpha(@om_accent, 0.10), 0 0 22px alpha(@om_accent, 0.22), 0 14px 40px alpha(black, 0.42);
   transition: box-shadow 160ms ease-out, border-color 160ms ease-out;
 }
@@ -35,16 +49,20 @@
   border-color: alpha(@om_accent, 0.85);
   box-shadow: 0 0 0 1px alpha(@om_accent, 0.22), 0 0 34px alpha(@om_accent, 0.38), 0 14px 40px alpha(black, 0.42);
 }
+/* Full-width input line: ghost glyph and text entry alone, never crowded by hints or metadata. */
+.bar-input { font-size: 1.3em; }
 /* The ghost, at the prompt's head: whose prompt this is. */
-.bar-ghost { color: @om_accent; font-size: 1.1em; margin-right: 4px; transition: color 200ms ease-out; }
+.bar-ghost { color: @om_accent; font-size: 1.1em; margin-right: 2px; transition: color 200ms ease-out; }
 /* As the desktop's widget shows it: yellow and breathing while it works, red while its question waits. */
 .bar-ghost.working { color: @om_warning; animation: bar-breath 1100ms ease-in-out infinite alternate; }
 .bar-ghost.asking { color: @om_danger; }
 @keyframes bar-breath { from { opacity: 1; } to { opacity: 0.35; } }
-/* The model that answers, at the prompt's end: small print, as the keys are. */
-.bar-model { color: alpha(@om_text, 0.42); font-size: 0.6em; margin: 0 4px; }
+/* Quiet footer inside the prompt: active model on the left, contextual cue and dictation mic on the right. */
+.bar-meta { font-size: 0.82em; }
+.bar-model { color: alpha(@om_text, 0.48); }
+.bar-hints { color: alpha(@om_text, 0.45); }
 /* The field is the prompt's own box: it draws none of its own. */
-.bar-entry > entry {
+.bar-input > entry {
   background: none;
   border: none;
   box-shadow: none;
@@ -52,17 +70,6 @@
   min-height: 0;
   padding: 0;
 }
-/* The microphone: there to be found, quieter than what is typed. The key that starts it is one of the hints. */
-.bar-microphone {
-  background: none;
-  border: none;
-  box-shadow: none;
-  color: alpha(@om_text, 0.42);
-  min-height: 0;
-  min-width: 0;
-  padding: 0 2px;
-}
-.bar-microphone:hover { color: @om_text; }
 
 .md-p, .md-li { line-height: 1.35; }
 .md-h { font-weight: 700; font-size: 1.08em; margin-top: 6px; }
