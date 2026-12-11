@@ -188,7 +188,7 @@ fn stops_on_sigint_too_and_serves_the_ghost_home_it_is_pointed_at() {
     daemon.signal(libc::SIGINT);
     assert_eq!(daemon.exit_code(), Some(0), "{}", daemon.seen.join("\n"));
     assert!(daemon.seen.iter().any(|line| line.contains("shutting down {\"signal\":\"SIGINT\"}")));
-    assert!(daemon.seen.last().unwrap().ends_with(" ghostd: stopped"));
+    assert!(daemon.seen.last().unwrap().ends_with(" ghostd: stopped"), "{}", daemon.seen.join("\n"));
 }
 
 #[test]

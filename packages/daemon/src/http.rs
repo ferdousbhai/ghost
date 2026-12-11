@@ -659,6 +659,127 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
     })
 }
 
+/// A reusable HTTP/1.1 keep-alive connection to one `(host, port, tls)` peer.
+/// Reuses the underlying TCP/TLS socket across sequential requests (eliminating
+/// per-item TLS handshakes in decision batches) and reconnects once if a pooled
+/// connection was closed by the peer while idle.
+pub(crate) struct KeepAlive {
+    host: String,
+    port: u16,
+    tls: bool,
+    host_header: String,
+    conn: Option<BufReader<Connection>>,
+}
+
+impl KeepAlive {
+    pub(crate) fn new(host: &str, port: u16, tls: bool) -> Self {
+        let default = if tls { 443 } else { 80 };
+        let host_header = if port == default { host.to_string() } else { format!("{host}:{port}") };
+        Self { host: host.to_string(), port, tls, host_header, conn: None }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    fn open(&self, timeout: Option<Duration>, abort: Option<&Abort>) -> io::Result<BufReader<Connection>> {
+        let stream = if self.tls {
+            Connection::Tls(crate::curl::connect(&self.host, self.port, timeout, abort, None)?)
+        } else {
+            let addresses: Vec<SocketAddr> = (self.host.as_str(), self.port).to_socket_addrs()?.collect();
+            let socket = connect(&addresses, timeout)?;
+            socket.set_nodelay(true)?;
+            socket.set_read_timeout(timeout)?;
+            socket.set_write_timeout(timeout)?;
+            Connection::Plain(socket)
+        };
+        Ok(BufReader::new(stream))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_text(
+        &mut self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+        abort: Option<&Abort>,
+        max_bytes: u64,
+    ) -> io::Result<(u16, String)> {
+        let mut head = format!("{method} {target} HTTP/1.1\r\nhost: {}\r\nconnection: keep-alive\r\n", self.host_header);
+        for (name, value) in headers {
+            let _ = write!(head, "{name}: {value}\r\n");
+        }
+        if let Some(body) = body {
+            let _ = write!(head, "content-length: {}\r\n", body.len());
+        }
+        head.push_str("\r\n");
+
+        let mut attempt = 0;
+        loop {
+            let reused = self.conn.is_some();
+            let mut reader = match self.conn.take() {
+                Some(existing) => existing,
+                None => self.open(timeout, abort)?,
+            };
+            let _ = reader.get_ref().set_read_timeout(timeout);
+            if let Connection::Plain(socket) = reader.get_ref() {
+                let _ = socket.set_write_timeout(timeout);
+            }
+            let guard = match abort {
+                Some(abort) => {
+                    let handle = reader.get_ref().socket().try_clone()?;
+                    Some(abort.on_abort(move || {
+                        let _ = handle.shutdown(Shutdown::Both);
+                    }))
+                }
+                None => None,
+            };
+            let write_res = match (reader.get_mut(), body) {
+                (Connection::Plain(socket), Some(body)) => write_both(socket, head.as_bytes(), body),
+                (Connection::Plain(socket), None) => socket.write_all(head.as_bytes()),
+                (Connection::Tls(tls), Some(body)) if body.len() <= 16_384 => {
+                    let mut message = Vec::with_capacity(head.len() + body.len());
+                    message.extend_from_slice(head.as_bytes());
+                    message.extend_from_slice(body);
+                    tls.write_all(&message)
+                }
+                (Connection::Tls(tls), Some(body)) => tls.write_all(head.as_bytes()).and_then(|()| tls.write_all(body)),
+                (Connection::Tls(tls), None) => tls.write_all(head.as_bytes()),
+            };
+            let head_bytes = match write_res.and_then(|()| read_head(&mut reader)) {
+                Ok(bytes) => bytes,
+                Err(_) if reused && attempt == 0 && !abort.is_some_and(Abort::is_aborted) => {
+                    drop(guard);
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let mut slots = [httparse::EMPTY_HEADER; 96];
+            let mut parsed = httparse::Response::new(&mut slots);
+            if !parsed.parse(&head_bytes).map_err(|_| bad("malformed response"))?.is_complete() {
+                return Err(bad("incomplete response"));
+            }
+            let status = parsed.code.unwrap_or(0);
+            let resp_headers = lowercase_headers(parsed.headers);
+            let framing = framing(&resp_headers, Framing::UntilClose)?;
+            let peer_closes = resp_headers.iter().any(|(k, v)| k == "connection" && v.to_ascii_lowercase().contains("close"));
+            let reusable_framing = !matches!(framing, Framing::UntilClose);
+            let mut body_reader = Body { reader, framing };
+            let mut bytes = Vec::new();
+            (&mut body_reader).take(max_bytes).read_to_end(&mut bytes)?;
+            let complete = matches!(&body_reader.framing, Framing::Length(0) | Framing::Chunked { done: true, .. });
+            drop(guard);
+            if reusable_framing && !peer_closes && complete && !abort.is_some_and(Abort::is_aborted) {
+                self.conn = Some(body_reader.reader);
+            }
+            return Ok((status, String::from_utf8_lossy(&bytes).into_owned()));
+        }
+    }
+}
+
 /// Server-sent events off a body: each frame's joined `data:` lines.
 pub(crate) struct EventReader<R: Read> {
     reader: BufReader<R>,
@@ -1126,5 +1247,54 @@ mod tests {
         assert_eq!(percent_decode("a%20b%2F%C3%BC").as_deref(), Some("a b/ü"));
         assert_eq!(percent_decode("%zz"), None);
         assert_eq!(percent_decode("%ff"), None);
+    }
+
+    #[test]
+    fn keep_alive_reuses_one_connection_and_reconnects_after_peer_close() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let server = std::thread::spawn(move || {
+            // Connection 1: serve two keep-alive requests, then close cleanly so the 3rd forces reconnect.
+            if let Ok((mut stream, _)) = listener.accept() {
+                accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                for reply in ["first", "second"] {
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if line == "\r\n" || line == "\n" {
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{reply}", reply.len());
+                    stream.write_all(resp.as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+            }
+            // Connection 2: serve one chunked response and close.
+            if let Ok((mut stream, _)) = listener.accept() {
+                accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nthird\r\n0\r\n\r\n").unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let mut client = KeepAlive::new("127.0.0.1", port, false);
+        assert_eq!(client.send_text("GET", "/1", &[], None, Some(Duration::from_secs(5)), None, 4096).unwrap(), (200, "first".to_string()));
+        assert_eq!(client.send_text("GET", "/2", &[], None, Some(Duration::from_secs(5)), None, 4096).unwrap(), (200, "second".to_string()));
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1, "first two requests must reuse one socket");
+        assert_eq!(client.send_text("GET", "/3", &[], None, Some(Duration::from_secs(5)), None, 4096).unwrap(), (200, "third".to_string()));
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2, "third request reconnects after peer close");
+        server.join().unwrap();
     }
 }

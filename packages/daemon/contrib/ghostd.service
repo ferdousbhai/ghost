@@ -29,7 +29,7 @@ KillMode=mixed
 # user manager imports arrives only after the graphical session is up. The CLIs
 # a ghost runs install into ~/.local/bin and the like, so name the
 # owner's tool directories here rather than depend on start-up order.
-Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/local/bin:/usr/bin
+Environment=PATH=%h/.local/state/omarchy/agent-accounts/bin:%h/.local/bin:%h/.local/share/mise/shims:/usr/share/omarchy/bin:/usr/local/bin:/usr/bin
 
 # Local-only service; nothing here should reach outside the user's own files.
 # %h is ONE writable bind mount, not per-directory carve-outs: deleting a

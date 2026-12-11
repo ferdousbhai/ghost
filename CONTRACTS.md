@@ -1009,10 +1009,11 @@ In order, decided anew for each request:
    posts directly to `https://generativelanguage.googleapis.com/v1beta/decisions`
    (override via `GOOGLE_DECISIONS_BASE_URL` in tests) using `GEMINI_API_KEY`,
    `GOOGLE_API_KEY`, `~/.config/ghost/gemini-api-key`, or read-only
-   `~/.pi/agent/auth.json` fallback. Runs up to 4 items concurrently with 2
-   retries on HTTP 429/5xx. Data sent to `POST /api/decide` or ambient triage
-   leaves the machine when this cloud decision model is chosen; Ghost never
-   falls back to cloud silently.
+   `~/.pi/agent/auth.json` fallback. Runs up to 12 items concurrently over
+   reused HTTP/1.1 keep-alive TLS connections with 2 retries on HTTP 429/5xx.
+   Data sent to `POST /api/decide` or ambient triage leaves the machine when
+   this cloud decision model is chosen; Ghost never falls back to cloud
+   silently.
 2. **An explicit local `llama.cpp` native decision model (`"decisionModel": "llama.cpp/<model>"`)**:
    pins a native decision model served by a local `llama.cpp` server/router.
    Ghost probes `LLAMA_DECISION_BASE_URL` (optional `LLAMA_DECISION_API_KEY`,
@@ -1033,10 +1034,11 @@ In order, decided anew for each request:
    `POST /api/decide` returns `409 no_decision_model` (probing live so a newly
    started local server is picked up immediately).
 
-Batch requests run up to four items concurrently against cloud decision models
-and sequentially against local `llama-server` instances so prompt caches stay
-effective. Token counts and costs returned by decision models are added to
-`ghostd`'s `usage` totals alongside `agy` turns.
+Batch requests run up to twelve items concurrently over keep-alive connections
+against cloud decision models and sequentially over one keep-alive connection
+against local `llama-server` instances so prompt caches stay effective. Token
+counts and costs returned by decision models are added to `ghostd`'s `usage`
+totals alongside `agy` turns.
 
 ## Lifecycle invariants
 
