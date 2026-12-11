@@ -315,15 +315,16 @@ BarWidget {
         var id = root.clipped(entry.id, 200)
         if (id === "") continue
         var hasOpen = !!(entry.open && typeof entry.open === "object" && typeof entry.open.kind === "string")
+        var canArchive = Array.isArray(entry.actions) && entry.actions.indexOf("archive") !== -1
         kept.push({
           id: id,
           kind: root.clipped(entry.kind, 24),
           source: root.clipped(entry.source, 32),
-          recommendedAction: root.validForYouAction(entry.recommendedAction),
           from: root.clipped(entry.from, 60),
           title: root.clipped(entry.title, 160),
           due: root.clipped(entry.due, 16),
-          canOpen: hasOpen
+          canOpen: hasOpen,
+          canArchive: canArchive
         })
       }
       var actions = parsed.recentActions
@@ -400,7 +401,19 @@ BarWidget {
   property var itemQueue: []
   Process {
     id: updatingItem
-    onExited: {
+    property bool failed: false
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        updatingItem.lastErr = root.clipped(String(text).replace(/\s+/g, " ").trim(), 160)
+        if (updatingItem.failed && updatingItem.lastErr !== "") root.forYouError = updatingItem.lastErr
+      }
+    }
+    onExited: function(code) {
+      updatingItem.failed = code !== 0
+      if (code !== 0) {
+        root.forYouError = updatingItem.lastErr || ("Action failed (exit " + code + ")")
+      }
       if (root.itemQueue.length > 0) {
         root.drainItemQueue()
       } else if (root.popupOpen) {
@@ -412,23 +425,30 @@ BarWidget {
     if (updatingItem.running || itemQueue.length === 0) return
     var next = itemQueue[0]
     itemQueue = itemQueue.slice(1)
+    updatingItem.failed = false
+    updatingItem.lastErr = ""
     updatingItem.command = next.op === "snooze"
       ? ["ghost", "for-you", "snooze", "-q", "--", next.id]
       : next.op === "done"
         ? ["ghost", "for-you", "done", "-q", "--", next.id]
-        : ["ghost", "for-you", "dismiss", "-q", "--", next.id]
+        : next.op === "archive"
+          ? ["ghost", "for-you", "act", "-q", "--", next.id, "archive"]
+          : ["ghost", "for-you", "dismiss", "-q", "--", next.id]
     updatingItem.running = true
   }
-  function doneForYou(id, kind) {
+  function doneForYou(id, kind, canArchive) {
     var clean = cleanForYouId(id)
     if (clean === "") return
+    forYouError = ""
     root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
-    itemQueue = itemQueue.concat([{ id: clean, op: kind === "reminder" ? "done" : "dismiss" }])
+    var op = kind === "reminder" ? "done" : canArchive ? "archive" : "dismiss"
+    itemQueue = itemQueue.concat([{ id: clean, op: op }])
     drainItemQueue()
   }
   function snoozeForYou(id) {
     var clean = cleanForYouId(id)
     if (clean === "") return
+    forYouError = ""
     root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
     itemQueue = itemQueue.concat([{ id: clean, op: "snooze" }])
     drainItemQueue()

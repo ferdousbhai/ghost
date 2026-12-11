@@ -303,12 +303,13 @@ hover popover (via `PopupCard`'s native hover mode, without stealing another
 open popout): full-width lined items backed by `ghost for-you --json` with
 inline Refresh, one-click Open on left-click (`ghost for-you open`, or `ghost say`
 passing only the validated item id when an item has no opener), Ask Ghost on
-right-click (`ghost say` with the validated item id), 1-click configured
-actions (`ghost for-you act`), hover-revealed rounded-square Snooze 24h
-(`ghost for-you snooze`) and Done (`ghost for-you done` for reminders,
-`ghost for-you dismiss` for other items) buttons on the right, inline error
-feedback when an action/undo fails, and a collapsible **Handled by Ghost**
-drawer with 1-click Apply/Undo (`ghost for-you act`/`undo`); when idle, hovering shows a quiet
+right-click (`ghost say` with the validated item id), hover-revealed
+rounded-square Snooze 24h (`ghost for-you snooze`) and Done (`ghost for-you done`
+for reminders, `ghost for-you act <id> archive` for sources with a configured
+`archive` action, or `ghost for-you dismiss` for everything else) buttons on the
+right, inline error feedback when an action/undo fails, and a collapsible
+**Handled by Ghost** drawer with 1-click Apply/Undo (`ghost for-you act`/`undo`);
+when idle, hovering shows a quiet
 tooltip. Right-clicking opens the pinned settings card showing what answers,
 any open question, running turn status with Stop, a `restartNeeded` notice with
 Restart (`systemctl --user restart ghostd.service` when idle), a Model selector
