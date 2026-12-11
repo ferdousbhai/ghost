@@ -1,5 +1,6 @@
-// Ghost in the bar: at rest, working, lit in accent when curated For you items
-// wait, or lit in urgent when it has a question or unread answer for you.
+// Ghost in the bar: neutral at rest, breathing yellow while working, or red
+// when it needs your attention (a question, an unread answer, or curated For
+// you items waiting) — following herdr's status-colour convention.
 // ghostd says how it stands in one small file in the session's runtime
 // directory, whenever that changes and every half minute, and this watches
 // the file: nothing here asks the daemon, and nothing here polls. A file
@@ -630,13 +631,12 @@ BarWidget {
     bar: root.bar
     // The ghost; in outline while it works; struck through when there is none.
     text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
-    // Breathing yellow while working, urgent red when asking or unread, theme accent when curated For you items wait.
+    // Following herdr's convention: breathing yellow while working, urgent red whenever Ghost needs your attention
+    // (asking, unread answer, or curated For you items waiting).
     active: root.state_ === "working" || root.state_ === "asking" || root.state_ === "unread" || root.forYouCount > 0
     activeColor: root.state_ === "working"
       ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
-      : (root.state_ === "asking" || root.state_ === "unread")
-        ? (root.bar ? root.bar.urgent : Commons.Color.urgent)
-        : Commons.Color.accent
+      : (root.bar ? root.bar.urgent : Commons.Color.urgent)
     dimmed: root.state_ === "away"
     tooltipText: root.hasHoverContent || root.popupOpen ? "" : [
       root.restartNeeded ? strings.t("tooltip.restart") : "",
