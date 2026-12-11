@@ -1136,6 +1136,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/conversation/attachments/:file", &["GET"]),
     ("/api/conversation/transcript", &["GET"]),
     ("/api/conversation/stop", &["POST"]),
+    ("/api/conversation/answer", &["POST"]),
     ("/api/conversation/queue", &["GET", "POST"]),
 ];
 
@@ -1157,6 +1158,41 @@ fn it_404s_anything_outside_the_contract_and_405s_the_wrong_method() {
     assert_eq!(daemon.get("/api/messages").status, 405);
     // A trailing slash and a query name the same route.
     assert_eq!(daemon.get("/api/ghost/?x=1").json()["machine"], "testbox");
+}
+
+#[test]
+fn conversation_answer_route_replies_to_live_elicitation_and_rejects_when_idle() {
+    let question = crate::turn::OwnerQuestion::single(
+        "q-http",
+        "Which pier?",
+        vec![
+            crate::turn::QuestionOption { value: "1".into(), label: "North".into(), description: None },
+            crate::turn::QuestionOption { value: "2".into(), label: "South".into(), description: None },
+        ],
+        "2026-12-11T10:00:00.000Z",
+    );
+    let daemon = Daemon::answering(vec![FakeTurn { elicit: Some(question), ..says("Confirmed.") }]);
+    let idle = daemon.post("/api/conversation/answer", &json!({ "text": "North" }));
+    assert_eq!((idle.status, idle.json()["error"]["code"].as_str()), (409, Some("no_open_question")));
+
+    let stream = daemon.open("POST", "/api/messages", &[JSON], Some(br#"{"prompt":"book"}"#));
+    assert_eq!(stream.status, 200);
+    // Wait until the daemon advertises the live question.
+    for _ in 0..100 {
+        if daemon.conversation()["question"]["id"] == "q-http" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(daemon.conversation()["question"]["id"], "q-http");
+    let bad = daemon.post("/api/conversation/answer", &json!({ "text": "" }));
+    assert_eq!(bad.status, 400);
+    let ok = daemon.post("/api/conversation/answer", &json!({ "id": "q-http", "text": "2" }));
+    assert_eq!((ok.status, ok.json()), (200, json!({ "ok": true, "id": "q-http", "summary": "South" })));
+    let events = finish(stream).events();
+    assert!(events.iter().any(|e| e["type"] == "question" && e["question"]["id"] == "q-http"));
+    assert!(events.iter().any(|e| e["type"] == "question_answered" && e["summary"] == "South"));
+    assert!(events.iter().any(|e| e["type"] == "done"));
 }
 
 #[test]

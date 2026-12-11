@@ -40,8 +40,8 @@ BarWidget {
 
   // What ghostd last said: { at, inbox, forYou, model: false | { where, name, chosen },
   // decisionModel: false | { where, name, chosen },
-  // running, doing, question: null | { text, options: [{ label,
-  // description? }] }, unread, restartNeeded }.
+  // running, doing, question: null | { id, text, multiSelect, allowOther,
+  // options: [{ value, label, description? }], questions: [...] }, unread, restartNeeded }.
   property var said: ({})
   property bool fresh: false
 
@@ -63,14 +63,18 @@ BarWidget {
   // The ghostd binary on disk is newer than the running daemon.
   readonly property bool restartNeeded: fresh && said.restartNeeded === true
   readonly property var question: fresh && said.question && typeof said.question === "object" ? said.question : null
+  readonly property string questionId: question ? clipped(question.id, 128) : ""
   readonly property string questionText: question ? clipped(question.text, questionLength) : ""
-  // The answers offered: { label, description }.
+  readonly property bool questionMultiSelect: question ? question.multiSelect === true : false
+  readonly property int questionCount: question && Array.isArray(question.questions) ? question.questions.length : (questionText !== "" ? 1 : 0)
+  // The answers offered: { value, label, description }.
   readonly property var options: {
     var out = []
     var offered = question && Array.isArray(question.options) ? question.options : []
     for (let i = 0; i < offered.length && out.length < optionsShown; i++) {
       const label = offered[i] ? clipped(offered[i].label, lineLength) : ""
-      if (label !== "") out.push({ label: label, description: clipped(offered[i].description, lineLength) })
+      const value = offered[i] && typeof offered[i].value === "string" && offered[i].value !== "" ? clipped(offered[i].value, lineLength) : label
+      if (label !== "") out.push({ value: value, label: label, description: clipped(offered[i].description, lineLength) })
     }
     return out
   }
@@ -613,11 +617,38 @@ BarWidget {
     if (root.bar) root.bar.run("ghost-bar")
   }
   Process { id: saying }
-  function answer(label) {
-    if (saying.running) return
+  Process { id: answering }
+  function cleanAnswerArg(raw) {
+    var value = String(raw || "").trim()
+    return value !== "" && value.length <= 160 && !/[\x00-\x1f\x7f]/.test(value) ? value : ""
+  }
+  function answer(value) {
+    var cleanVal = cleanAnswerArg(value)
+    if (cleanVal === "" || answering.running) return
+    var cleanId = cleanAnswerArg(root.questionId)
     popupOpen = false
-    saying.command = ["ghost", "say", "-q", "--", String(label)]
-    saying.running = true
+    answering.command = cleanId !== "" && !cleanId.startsWith("-")
+      ? ["ghost", "answer", "-q", "--id", cleanId, "--", cleanVal]
+      : ["ghost", "answer", "-q", "--", cleanVal]
+    answering.running = true
+  }
+  function answerMulti(values) {
+    if (!Array.isArray(values) || answering.running) return
+    var cmd = ["ghost", "answer", "-q"]
+    var cleanId = cleanAnswerArg(root.questionId)
+    if (cleanId !== "" && !cleanId.startsWith("-")) cmd.push("--id", cleanId)
+    var count = 0
+    for (var i = 0; i < values.length; i++) {
+      var cleanVal = cleanAnswerArg(values[i])
+      if (cleanVal !== "" && !cleanVal.startsWith("-")) {
+        cmd.push("--pick", cleanVal)
+        count++
+      }
+    }
+    if (count === 0) return
+    popupOpen = false
+    answering.command = cmd
+    answering.running = true
   }
   Process { id: stopping; command: ["ghost", "stop", "-q"] }
   function stop() { stopping.running = true }

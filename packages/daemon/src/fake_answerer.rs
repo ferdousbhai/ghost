@@ -80,8 +80,10 @@ pub(crate) struct FakeTurn {
     pub(crate) fail: Option<String>,
     /// Hold the turn until this is released, or the turn is stopped.
     pub(crate) gate: Option<Gate>,
-    /// Put this question and its answers to the owner, as `ghost ask` does.
-    pub(crate) ask: Option<(String, Vec<String>)>,
+    /// Put this live ACP `ask_question` elicitation to the owner mid-turn and wait for their reply.
+    pub(crate) elicit: Option<crate::turn::OwnerQuestion>,
+    /// Optional sink capturing the [`ElicitationReply`] returned to this pass.
+    pub(crate) elicit_reply: Option<Arc<Mutex<Option<crate::turn::ElicitationReply>>>>,
     /// What a command of the turn says it showed, as an app does: a line of the file `GHOST_SOURCES` names.
     pub(crate) shows: Option<String>,
 }
@@ -159,9 +161,11 @@ impl Answerer for Fake {
     fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
         let call = FakeCall { prompt: input.prompt.clone(), cwd: input.cwd.clone(), env: input.env.clone(), persona: input.persona.clone() };
         let turn = self.enter(call, &input.abort)?;
-        if let Some((question, options)) = &turn.ask {
-            let options: Vec<crate::sidecars::QuestionOption> = options.iter().map(|option| option.as_str().into()).collect();
-            (input.ask)(question, &options)?;
+        if let Some(question) = &turn.elicit {
+            let reply = (input.elicit)(question.clone());
+            if let Some(sink) = &turn.elicit_reply {
+                *sink.lock().unwrap() = Some(reply);
+            }
         }
         if let (Some(line), Some(file)) = (&turn.shows, input.env.get(crate::sources::VARIABLE)) {
             std::fs::write(file, line).map_err(|error| error.to_string())?;

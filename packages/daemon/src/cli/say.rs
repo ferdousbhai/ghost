@@ -1,11 +1,12 @@
 //! `ghost say`: send a turn and print it as it streams, or queue a follow-up
 //! into a running one.
-use super::common::stdin_text;
+use super::common::{stdin_text, typed_line};
 use super::output::{Rendered, dim};
 use super::{CliError, Context, EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_SUCCESS};
 use crate::abort::Abort;
-use crate::client::ClientError;
-use serde_json::{Value, json};
+use crate::client::{Client, ClientError};
+use crate::turn::{OwnerQuestion, call_shown, format_steps_lines, steps_of};
+use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -98,17 +99,62 @@ fn tool_name(event: &Value) -> &str {
     event.get("toolName").and_then(Value::as_str).unwrap_or("tool")
 }
 
-/// A call as it is shown: a command whole, as a shell would echo it; anything else by name and arguments.
+/// A call as it is shown: a shell command whole as a shell echoes it, or the shared 15-tool label.
 fn tool_description(event: &Value) -> String {
-    // The question and its answers are the reply itself.
-    if tool_name(event) == "question" {
-        return "⚙ question".to_string();
+    let name = tool_name(event);
+    let args = event.get("arguments").unwrap_or(&Value::Null);
+    if name == "bash"
+        && let Some(command) = args.get("command").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty())
+    {
+        return format!("$ {command}");
     }
-    let arguments = event.get("arguments").filter(|arguments| !arguments.is_null());
-    match arguments.filter(|arguments| arguments.is_object()).and_then(|arguments| arguments.get("command")).and_then(Value::as_str) {
-        Some(command) => format!("$ {}", command.trim()),
-        None => format!("⚙ {}: {}", tool_name(event), arguments.map_or_else(|| "{}".to_string(), Value::to_string)),
+    format!("⚙ {}", call_shown(name, args))
+}
+
+fn prompt_question_tty(ctx: &mut Context, answer_client: &mut Client, timeout: Option<Duration>, question: &OwnerQuestion) {
+    let multi_q = question.questions.len() > 1;
+    let mut answers = Map::new();
+    for (q_idx, item) in question.questions.iter().enumerate() {
+        if multi_q {
+            ctx.err(&format!("\n[{}/{}] {}\n", q_idx + 1, question.questions.len(), item.text));
+        } else {
+            ctx.err(&format!("\n{}\n", item.text));
+        }
+        for (i, opt) in item.options.iter().enumerate() {
+            match &opt.description {
+                Some(desc) => ctx.err(&format!("  {}. {} — {desc}\n", i + 1, opt.label)),
+                None => ctx.err(&format!("  {}. {}\n", i + 1, opt.label)),
+            }
+        }
+        let cue = if item.multi_select {
+            "Answer (comma-separated numbers or text, Enter to cancel): "
+        } else {
+            "Answer (number or text, Enter to cancel): "
+        };
+        ctx.err(cue);
+        let typed = typed_line(&mut ctx.runtime.stdin.reader);
+        if typed.is_empty() {
+            let _ = answer_client.request("POST", "/api/conversation/answer", Some(&json!({ "id": question.id, "cancel": true })), timeout);
+            return;
+        }
+        if !multi_q {
+            let body = json!({ "id": question.id, "text": typed });
+            let _ = answer_client.request("POST", "/api/conversation/answer", Some(&body), timeout);
+            return;
+        }
+        if item.multi_select {
+            let tokens: Vec<&str> = typed.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if tokens.len() > 1 {
+                answers.insert(item.id.clone(), json!(tokens));
+            } else {
+                answers.insert(item.id.clone(), json!(typed));
+            }
+        } else {
+            answers.insert(item.id.clone(), json!(typed));
+        }
     }
+    let body = json!({ "id": question.id, "answers": answers });
+    let _ = answer_client.request("POST", "/api/conversation/answer", Some(&body), timeout);
 }
 
 /// What one turn's events add up to.
@@ -127,7 +173,7 @@ struct Turn {
 }
 
 impl Turn {
-    fn on_event(&mut self, ctx: &mut Context, event: &Value) {
+    fn on_event(&mut self, ctx: &mut Context, answer_client: &mut Client, timeout: Option<Duration>, event: &Value) {
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
         let text = |key: &str| event.get(key).and_then(Value::as_str);
         if kind == "pass" {
@@ -187,15 +233,42 @@ impl Turn {
             ctx.err(&format!("{}\n", dim(thought.trim(), tty)));
         }
         if kind == "tool_execution_start" {
+            let name = tool_name(event);
+            let args = event.get("arguments").unwrap_or(&Value::Null);
             ctx.err(&format!("{}\n", dim(&tool_description(event), tty)));
+            if let Some(steps) = steps_of(name, args) {
+                let body = format_steps_lines(&steps).lines().map(|l| format!("  {l}")).collect::<Vec<_>>().join("\n");
+                ctx.err(&format!("{}\n", dim(&body, tty)));
+            }
+        } else if kind == "question" {
+            if let Some(q) = OwnerQuestion::from_json(&event["question"]) {
+                if ctx.runtime.stdin.is_tty && ctx.runtime.stdout_is_tty {
+                    prompt_question_tty(ctx, answer_client, timeout, &q);
+                } else {
+                    ctx.err(&format!("\n{}\n", q.text));
+                    for (i, opt) in q.questions.first().map(|item| item.options.as_slice()).unwrap_or_default().iter().enumerate() {
+                        ctx.err(&format!("  {}. {}\n", i + 1, opt.label));
+                    }
+                    ctx.err(&format!("{}\n", dim("(waiting for answer: run `ghost answer <choice>`)", tty)));
+                }
+            }
+        } else if kind == "question_answered" {
+            let note = if event["cancelled"] == true {
+                "✗ Question cancelled".to_string()
+            } else if let Some(summary) = text("summary").filter(|s| !s.is_empty()) {
+                format!("✓ Answered: {summary}")
+            } else {
+                "✓ Answered".to_string()
+            };
+            ctx.err(&format!("{}\n", dim(&note, tty)));
         } else if kind == "tool_execution_end" && !self.owner_command {
-            // A question returns nothing worth reading until the owner answers it.
-            let asked = tool_name(event) == "question" && event.get("isError") != Some(&Value::Bool(true));
-            if let Some(output) = text("output").map(str::trim_end).filter(|output| !output.is_empty() && !asked) {
+            let name = tool_name(event);
+            let quiet_tool = matches!(name, "question" | "ask_question" | "update_steps") && event.get("isError") != Some(&Value::Bool(true));
+            if let Some(output) = text("output").map(str::trim_end).filter(|output| !output.is_empty() && !quiet_tool) {
                 ctx.err(&format!("{}\n", dim(output, tty)));
             }
             if event.get("isError") == Some(&Value::Bool(true)) {
-                ctx.err(&format!("{}\n", dim(&format!("✗ {}", tool_name(event)), tty)));
+                ctx.err(&format!("{}\n", dim(&format!("✗ {name}"), tty)));
             }
         }
     }
@@ -221,6 +294,7 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     let patient = |error: &ClientError| follow_up && busy(error) && waited.elapsed() < FOLLOW_UP_PATIENCE;
 
     let mut stopper = client.clone();
+    let mut answer_client = client.clone();
     let watch = InterruptWatch::install(move || {
         let _ = stopper.request("POST", "/api/conversation/stop", Some(&json!({})), timeout);
     });
@@ -242,7 +316,9 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
                 Err(error) => return Err(error.into()),
             }
         }
-        match client.stream("/api/messages", Some(&json!({ "prompt": text })), None, &mut |event| turn.on_event(ctx, event)) {
+        match client
+            .stream("/api/messages", Some(&json!({ "prompt": text })), None, &mut |event| turn.on_event(ctx, &mut answer_client, timeout, event))
+        {
             Err(error) if patient(&error) && !watch.interrupted() => std::thread::sleep(FOLLOW_UP_RETRY),
             sent => break sent?,
         }

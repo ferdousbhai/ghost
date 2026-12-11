@@ -2,8 +2,8 @@
 //! (persona, cwd, env), what it streams back, and what the conversation log keeps.
 use super::fake_answerer::{Fake, FakeTurn, Gate, Seen, replies, said, says};
 use super::*;
-use crate::sidecars::{question_path, read_path};
-use crate::turn::Answerer;
+use crate::sidecars::read_path;
+use crate::turn::{Answerer, ElicitationReply, OwnerQuestion, PassEvent, QuestionItem, QuestionOption};
 use std::thread::JoinHandle;
 
 // ── Helpers ────────────────────────────────────────────────────────────
@@ -662,46 +662,130 @@ fn starting_over_leaves_the_notes_and_a_new_conversation_is_handed_only_the_owne
     assert!(home.notes_dir().join("boat-trip.md").is_file());
 }
 
-// A pass puts its question to the owner (`ghost ask`), and the owner's next message removes it and expands the selected option.
+// A pass puts a live mid-turn `ask_question` elicitation to the owner; answering it unblocks the turn in-place.
 #[test]
-fn a_pass_puts_its_question_to_the_owner_and_the_owners_next_message_removes_it() {
+fn a_live_elicitation_pauses_the_turn_and_answering_it_resumes_in_place() {
     let home = Scratch::new();
-    let options = vec!["North pier".to_string(), "South pier".to_string()];
-    let asking = FakeTurn { ask: Some(("Which pier?".to_string(), options.clone())), ..says("Which pier?") };
-    let fake = Fake::new([vec![asking], replies(&["booked"])].concat());
+    let reply_sink = Arc::new(Mutex::new(None::<ElicitationReply>));
+    let question = OwnerQuestion::single(
+        "q-pier",
+        "Which pier?",
+        vec![
+            QuestionOption { value: "1".into(), label: "(Recommended) North pier".into(), description: None },
+            QuestionOption { value: "2".into(), label: "South pier".into(), description: None },
+        ],
+        "2026-12-11T10:00:00.000Z",
+    );
+    let asking = FakeTurn {
+        elicit: Some(question.clone()),
+        elicit_reply: Some(reply_sink.clone()),
+        events: vec![PassEvent::Text { block: "a".into(), delta: "Booked.".into() }],
+        ..Default::default()
+    };
+    let fake = Fake::new(vec![asking]);
     let host = home.host(&fake);
-    turn(&host, "book the boat");
-    let asked = conversation(&host)["question"].clone();
-    assert_carries(&asked, json!({ "text": "Which pier?", "options": [{ "label": "North pier" }, { "label": "South pier" }] }));
-    assert!(clock::parse_iso(asked["askedAt"].as_str().unwrap()).is_some(), "{asked}");
-    // It is kept beside the log, as the conversation gives it.
-    let file = question_path(&home.conversation_dir());
-    assert_eq!(file, home.conversation_dir().join(".question.json"));
-    assert_eq!(stored(&file), Some(asked));
-    turn(&host, "North pier");
+
+    // No open question before a turn runs.
+    assert_eq!(code(host.answer_question(json!({ "text": "1" }).as_object().unwrap())), "no_open_question");
+
+    let (events, running) = start(&host, "book the boat");
+    events.wait("question event", |evs| evs.iter().any(|e| e["type"] == "question"));
+
+    // While paused mid-turn, `GET /api/conversation` exposes `running: true` and the live question.
+    let mid = conversation(&host);
+    assert_eq!(mid["running"], true);
+    assert_carries(&mid["question"], json!({ "id": "q-pier", "text": "Which pier?", "multiSelect": false, "allowOther": true }));
+
+    // Stale id is refused cleanly without unblocking the real question.
+    assert_eq!(code(host.answer_question(json!({ "id": "wrong", "text": "1" }).as_object().unwrap())), "no_open_question");
+    // Empty answer is invalid.
+    assert_eq!(code(host.answer_question(json!({ "text": "   " }).as_object().unwrap())), "invalid_request");
+
+    // Answering unblocks the turn and emits `question_answered` before the continuation reply.
+    let answered = host.answer_question(json!({ "id": "q-pier", "text": "South pier" }).as_object().unwrap()).unwrap();
+    assert_eq!(answered, json!({ "ok": true, "id": "q-pier", "summary": "South pier" }));
+
+    running.join().unwrap();
     assert_eq!(conversation(&host)["question"], Value::Null);
-    assert!(!file.exists());
-    // The answer's pass receives the expanded option choice.
-    assert_eq!(fake.calls()[1].prompt, "User selected: 1. North pier");
+    assert_eq!(conversation(&host)["running"], false);
+    assert_eq!(
+        *reply_sink.lock().unwrap(),
+        Some(ElicitationReply::Accept { content: json!({ "q1": "2" }).as_object().unwrap().clone(), summary: "South pier".to_string() })
+    );
+    let seen = events.all();
+    assert!(seen.iter().any(|e| e["type"] == "question_answered" && e["summary"] == "South pier"), "{seen:?}");
+    assert_eq!(text(&seen), "Booked.");
 }
 
-// The owner's answer expands numbered or labelled choices while preserving their raw words in the transcript.
+// Stopping a turn while a question waits immediately cancels the elicitation so the turn exits cleanly.
 #[test]
-fn the_owners_answer_is_expanded_for_the_agent_and_recorded_in_the_transcript() {
+fn stopping_a_turn_cancels_any_waiting_elicitation_and_supports_multi_question_answers() {
     let home = Scratch::new();
-    let asking = FakeTurn {
-        ask: Some(("Which pier?".to_string(), vec!["North pier".to_string(), "South pier".to_string()])),
-        events: vec![PassEvent::Text { block: "q".into(), delta: "Which pier?\n\n1. North pier\n2. South pier".into() }],
-        ..FakeTurn::default()
+    let reply_sink = Arc::new(Mutex::new(None::<ElicitationReply>));
+    let multi = OwnerQuestion {
+        id: "q-multi".into(),
+        text: "Which pier?".into(),
+        questions: vec![
+            QuestionItem {
+                id: "q1".into(),
+                text: "Which pier?".into(),
+                multi_select: false,
+                options: vec![QuestionOption { value: "1".into(), label: "North".into(), description: None }],
+                other_key: Some("q1_other".into()),
+            },
+            QuestionItem {
+                id: "q2".into(),
+                text: "Which snacks?".into(),
+                multi_select: true,
+                options: vec![
+                    QuestionOption { value: "1".into(), label: "Tea".into(), description: None },
+                    QuestionOption { value: "2".into(), label: "Cake".into(), description: None },
+                ],
+                other_key: Some("q2_other".into()),
+            },
+        ],
+        asked_at: "2026-12-11T10:00:00.000Z".into(),
     };
-    let fake = Fake::new([vec![asking], replies(&["booked", "noted"])].concat());
+    let cancel_sink = Arc::new(Mutex::new(None::<ElicitationReply>));
+    let fake = Fake::new(vec![
+        FakeTurn { elicit: Some(multi.clone()), elicit_reply: Some(reply_sink.clone()), ..says("Packed.") },
+        FakeTurn { elicit: Some(multi), elicit_reply: Some(cancel_sink.clone()), ..Default::default() },
+    ]);
     let host = home.host(&fake);
-    turn(&host, "book the boat");
-    turn(&host, "South pier");
-    assert_eq!(fake.calls()[1].prompt, "User selected: 2. South pier");
-    assert_eq!(conversation(&host)["messageCount"], 4);
-    turn(&host, "thanks");
-    assert_eq!(fake.calls()[2].prompt, "thanks");
+
+    // First turn: multi-question + multi-select + free-form Other answered cleanly.
+    let (events, running) = start(&host, "picnic");
+    events.wait("question event", |evs| evs.iter().any(|e| e["type"] == "question"));
+    let res = host
+        .answer_question(
+            json!({
+                "id": "q-multi",
+                "answers": {
+                    "q1": { "other": "East dock" },
+                    "q2": { "selected": ["1", "2"] }
+                }
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(res["summary"], "East dock; Tea, Cake");
+    running.join().unwrap();
+    assert_eq!(
+        *reply_sink.lock().unwrap(),
+        Some(ElicitationReply::Accept {
+            content: json!({ "q1_other": "East dock", "q2": ["1", "2"] }).as_object().unwrap().clone(),
+            summary: "East dock; Tea, Cake".to_string(),
+        })
+    );
+
+    // Second turn: stopping cancels the waiting elicitation immediately.
+    let (events2, running2) = start(&host, "picnic again");
+    events2.wait("question event", |evs| evs.iter().any(|e| e["type"] == "question"));
+    host.stop_turn().unwrap();
+    running2.join().unwrap();
+    assert_eq!(*cancel_sink.lock().unwrap(), Some(ElicitationReply::Cancel));
+    assert_eq!(conversation(&host)["question"], Value::Null);
 }
 
 // A document a command changed is shown in the reply where it happened, and never handed back to the model.
@@ -814,9 +898,18 @@ fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
     let runtime = home.root.join("run");
     std::fs::create_dir_all(&runtime).unwrap();
     let gate = Gate::default();
+    let question = OwnerQuestion::single(
+        "q-state",
+        "Which pier?",
+        vec![
+            QuestionOption { value: "1".into(), label: "North".into(), description: None },
+            QuestionOption { value: "2".into(), label: "South".into(), description: None },
+        ],
+        "2026-12-11T10:00:00.000Z",
+    );
     let working = FakeTurn {
         gate: Some(gate.clone()),
-        ask: Some(("Which pier?".to_string(), vec!["North".to_string(), "South".to_string()])),
+        elicit: Some(question),
         events: vec![PassEvent::ToolStart { id: "c1".into(), name: "bash".into(), args: json!({ "command": "cat trip.md\nrm it" }) }],
         ..FakeTurn::default()
     };
@@ -826,17 +919,25 @@ fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
     let host = ConversationHost::new(ConversationHostOptions { env, ..home.options(Some(fake.clone())) });
     let file = runtime.join("ghost").join("state.json");
     let said = || stored(&file).unwrap_or(Value::Null);
-    let (_, running) = start(&host, "book the boat");
+    let (events, running) = start(&host, "book the boat");
     fake.wait_for_calls(1);
-    // While the turn runs.
+    // While the turn runs before asking.
     assert_carries(&said(), json!({ "running": true, "doing": null, "question": null }));
     assert_eq!(said()["model"], json!({ "where": "cloud", "name": "agy", "chosen": null }));
     gate.release();
+    events.wait("question event", |evs| evs.iter().any(|e| e["type"] == "question"));
+    // While the live mid-turn question waits: state.json exposes both `running: true` and `question`.
+    let asking = said();
+    assert_carries(&asking, json!({ "running": true, "doing": "Asking you" }));
+    assert_carries(
+        &asking["question"],
+        json!({ "id": "q-state", "text": "Which pier?", "options": [{ "value": "1", "label": "North" }, { "value": "2", "label": "South" }] }),
+    );
+    host.answer_question(json!({ "id": "q-state", "text": "1" }).as_object().unwrap()).unwrap();
     running.join().unwrap();
-    // The turn over, it is doing nothing; the question waits.
+    // The turn over, it is doing nothing and the question is cleared.
     let after = said();
-    assert_carries(&after, json!({ "running": false, "doing": null, "unread": true }));
-    assert_carries(&after["question"], json!({ "text": "Which pier?", "options": [{ "label": "North" }, { "label": "South" }] }));
+    assert_carries(&after, json!({ "running": false, "doing": null, "question": null, "unread": true }));
     assert!(clock::now_ms() / 1000 - after["at"].as_i64().unwrap() < 60, "{after}");
     {
         use std::os::unix::fs::PermissionsExt;
@@ -880,18 +981,9 @@ fn state_file_reports_when_a_newer_binary_is_on_disk() {
 
 // What arrived while the owner was away is handed to the ghost with their next message, once, as data.
 #[test]
-fn what_arrived_is_handed_to_the_ghost_with_the_owners_next_message_and_answers_no_question() {
+fn what_arrived_is_handed_to_the_ghost_with_the_owners_next_message() {
     let home = Scratch::new();
-    let question = json!({ "question": "Which pier?", "options": [{ "label": "North" }, { "label": "South" }] });
-    let asking = FakeTurn {
-        ask: Some(("Which pier?".to_string(), vec!["North".to_string(), "South".to_string()])),
-        events: vec![
-            PassEvent::ToolStart { id: "q1".into(), name: "question".into(), args: question },
-            PassEvent::ToolEnd { id: "q1".into(), is_error: false, output: "Asked.".into() },
-        ],
-        ..FakeTurn::default()
-    };
-    let fake = Fake::new([replies(&["Hello."]), vec![asking], replies(&["Booked.", "Nothing new."])].concat());
+    let fake = Fake::new(replies(&["Hello.", "Booked.", "Nothing new."]));
     let host = home.host(&fake);
     let inbox = Arc::new(crate::inbox::Inbox::open(home.root.join("inbox.json")));
     host.set_inbox(inbox.clone());
@@ -910,19 +1002,9 @@ fn what_arrived_is_handed_to_the_ghost_with_the_owners_next_message_and_answers_
     assert_eq!(roles, ["user", "assistant", "inbox", "user", "assistant"]);
     assert_eq!(conversation(&host)["preview"], "hello");
 
-    // Something arrives while the ghost's question waits: the owner's answer is still expanded as that question's choice.
-    inbox.take_in("whatsapp", r#"{"id":"3EB0","chat":"Book club","from":"Sara","text":"Running late","at":1761280800000}"#);
-    turn(&host, "South");
-    let answer = &fake.calls()[2];
-    assert!(
-        answer.prompt.contains("whatsapp · 2025-10-24T04:40:00.000Z · Sara (Book club): Running late")
-            && answer.prompt.ends_with("\n\nUser selected: 2. South"),
-        "{}",
-        answer.prompt
-    );
     // Handed once: the next turn has only the owner's words.
     turn(&host, "anything new?");
-    assert_eq!(fake.calls()[3].prompt, "anything new?");
+    assert_eq!(fake.calls()[2].prompt, "anything new?");
 }
 
 // ── The conversation's state ───────────────────────────────────────────
@@ -957,10 +1039,9 @@ fn starting_over_moves_the_whole_conversation_directory_to_trash() {
     }
     turn(&host, "Plan the zine");
     let photo = host.save_attachment(b"\x89PNG\r\n\x1a\nrest").unwrap();
-    host.set_question("Which paper?", &["Newsprint".into(), "Cotton".into()]).unwrap();
     host.mark_read(clock::now_ms()).unwrap();
     let dir = home.conversation_dir();
-    let kept = [log_path(&dir), dir.join(&photo), question_path(&dir), read_path(&dir)];
+    let kept = [log_path(&dir), dir.join(&photo), read_path(&dir)];
     for path in &kept {
         assert!(path.exists(), "{}", path.display());
     }
@@ -988,34 +1069,14 @@ fn starting_over_moves_the_whole_conversation_directory_to_trash() {
 }
 
 #[test]
-fn nothing_is_marked_asked_or_trashed_before_there_is_a_conversation() {
+fn nothing_is_marked_or_trashed_before_there_is_a_conversation() {
     let home = Scratch::new();
     let host = home.host(&Fake::new(replies(&["hi"])));
-    let two: [QuestionOption; 2] = ["Yes".into(), "No".into()];
-    for refusal in [host.mark_read(0).unwrap_err(), host.set_question("Well?", &two).unwrap_err(), host.delete_conversation().unwrap_err()] {
+    for refusal in [host.mark_read(0).unwrap_err(), host.delete_conversation().unwrap_err()] {
         assert_eq!((refusal.code.as_str(), refusal.status, refusal.message.as_str()), ("not_found", 404, "There is no conversation yet."));
     }
     // A sidecar is written beside a log, never into a directory that has none.
     assert!(!home.conversation_dir().exists());
-    turn(&host, "hello");
-    assert_eq!(code(host.set_question("  ", &two)), "invalid_request");
-    // A question is trimmed, and its answers deduplicated.
-    let answers = |list: &[&str]| list.iter().map(|answer| QuestionOption::from(*answer)).collect::<Vec<_>>();
-    host.set_question(" Shall I? ", &answers(&[" Yes ", "Yes", "", "No"])).unwrap();
-    assert_carries(&conversation(&host)["question"], json!({ "text": "Shall I?", "options": [{ "label": "Yes" }, { "label": "No" }] }));
-    // It offers at least one answer: none is refused in pi's words, and the open question stays.
-    for refused in [answers(&[]), answers(&["", " "])] {
-        let refusal = host.set_question("Again?", &refused).unwrap_err();
-        assert_eq!((refusal.code.as_str(), refusal.message.as_str()), ("invalid_request", "No options provided."), "{refused:?}");
-    }
-    // Any number of them, each with what it means or without.
-    let mut many = answers(&["a", "b", "c", "d", "e", "f"]);
-    many[1].description = Some(" The second ".to_string());
-    host.set_question("Which?", &many).unwrap();
-    assert_carries(
-        &conversation(&host)["question"],
-        json!({ "text": "Which?", "options": [{ "label": "a" }, { "label": "b", "description": "The second" }, { "label": "c" }, { "label": "d" }, { "label": "e" }, { "label": "f" }] }),
-    );
 }
 
 #[test]

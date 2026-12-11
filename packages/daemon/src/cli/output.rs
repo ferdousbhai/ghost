@@ -46,14 +46,6 @@ pub fn primary(text: String) -> Rendered {
     Rendered::Both { human: text.clone(), quiet: text }
 }
 
-/// `text` cut to `limit` units, the last one an ellipsis when anything was cut.
-pub fn truncate(value: &str, limit: usize) -> String {
-    if width(value) <= limit {
-        return value.to_string();
-    }
-    format!("{}…", crate::text::prefix(value, limit.saturating_sub(1)))
-}
-
 /// Columns padded to their widest cell and joined by two spaces; no trailing spaces.
 pub fn table(rows: &[Vec<String>], headers: Option<&[&str]>) -> String {
     let mut all: Vec<Vec<String>> = headers.map(|headers| headers.iter().map(|cell| cell.to_string()).collect()).into_iter().collect();

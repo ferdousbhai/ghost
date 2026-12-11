@@ -124,6 +124,7 @@ enum Route {
     AttachmentRead(String),
     Transcript,
     Stop,
+    Answer,
     QueueGet,
     QueuePost,
 }
@@ -190,6 +191,7 @@ routes! {
     ["api", "conversation", "attachments", :file] => { "GET" => Matched::Attachment(file) },
     ["api", "conversation", "transcript"] => { "GET" => Matched::Found(Route::Transcript) },
     ["api", "conversation", "stop"] => { "POST" => Matched::Found(Route::Stop) },
+    ["api", "conversation", "answer"] => { "POST" => Matched::Found(Route::Answer) },
     ["api", "conversation", "queue"] => { "GET" => Matched::Found(Route::QueueGet), "POST" => Matched::Found(Route::QueuePost) },
 }
 
@@ -635,6 +637,10 @@ impl Shared {
             Route::Stop => {
                 host.stop_turn()?;
                 ok(json!({ "stopped": true }))
+            }
+            Route::Answer => {
+                let body = context.body()?;
+                ok(host.answer_question(&body)?)
             }
             Route::QueueGet => ok(host.queued_messages()),
             Route::QueuePost => {

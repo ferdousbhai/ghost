@@ -1,12 +1,434 @@
 //! What a turn is made of, whatever answers it (CONTRACTS.md "What answers"):
-//! a pass's input and events, tool summary formatting, and option-answer expansion.
-//! Ghost delegates passes to `agy acp` (`agy_turn.rs`) and decision classification
-//! to pure Rust (`decision_client.rs`).
+//! a pass's input and events, live ACP `ask_question` elicitations, and
+//! human-readable formatting for all 15 default `agy` tools shared by `ghostd`,
+//! `ghost-bar`, and the `ghost` CLI.
 use crate::abort::Abort;
 use crate::env::Env;
-use crate::sidecars::QuestionOption;
+use crate::text;
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// One selectable option in an interactive `ask_question` elicitation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionOption {
+    /// Schema `const` value returned to `agy acp` (e.g. `"1"`).
+    pub value: String,
+    /// Human-readable label shown to the owner.
+    pub label: String,
+    /// Optional clarifying subtitle.
+    pub description: Option<String>,
+}
+
+impl QuestionOption {
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let clean = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let label = clean(value.get("label")?)?;
+        let val = clean(&value["value"]).unwrap_or_else(|| label.clone());
+        let description = clean(&value["description"]);
+        Some(Self { value: val, label, description })
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("value".to_string(), json!(self.value));
+        obj.insert("label".to_string(), json!(self.label));
+        if let Some(description) = &self.description {
+            obj.insert("description".to_string(), json!(description));
+        }
+        Value::Object(obj)
+    }
+
+    /// Label without a leading `"(Recommended) "` tag, for forgiving matching when the owner types an answer.
+    fn bare_label(&self) -> &str {
+        self.label.strip_prefix("(Recommended) ").or_else(|| self.label.strip_prefix("(recommended) ")).unwrap_or(&self.label).trim()
+    }
+}
+
+impl From<&str> for QuestionOption {
+    fn from(label: &str) -> Self {
+        Self { value: label.to_string(), label: label.to_string(), description: None }
+    }
+}
+
+/// One question within an `ask_question` elicitation (single or multi-select, optional free-form Other).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionItem {
+    /// Schema property key (e.g. `"q1"`).
+    pub id: String,
+    pub text: String,
+    pub multi_select: bool,
+    pub options: Vec<QuestionOption>,
+    /// Schema property key for free-form "Other" text (e.g. `Some("q1_other")`).
+    pub other_key: Option<String>,
+}
+
+impl QuestionItem {
+    pub fn allow_other(&self) -> bool {
+        self.other_key.is_some() || self.options.is_empty()
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "text": self.text,
+            "multiSelect": self.multi_select,
+            "allowOther": self.allow_other(),
+            "options": self.options.iter().map(QuestionOption::to_json).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let id = value.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+        let text = value.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+        let multi_select = value.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+        let options: Vec<QuestionOption> = value
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().filter_map(QuestionOption::from_json).collect())
+            .unwrap_or_default();
+        let allow_other = value.get("allowOther").and_then(Value::as_bool).unwrap_or(true);
+        let other_key = (allow_other && !options.is_empty()).then(|| format!("{id}_other"));
+        Some(Self { id, text, multi_select, options, other_key })
+    }
+
+    fn match_option(&self, raw: &str) -> Option<&QuestionOption> {
+        let needle = raw.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(opt) = self.options.iter().find(|opt| opt.value == needle) {
+            return Some(opt);
+        }
+        if let Some(opt) = self.options.iter().find(|opt| opt.label.eq_ignore_ascii_case(needle) || opt.bare_label().eq_ignore_ascii_case(needle)) {
+            return Some(opt);
+        }
+        if let Ok(index) = needle.parse::<usize>()
+            && index >= 1
+            && index <= self.options.len()
+        {
+            return Some(&self.options[index - 1]);
+        }
+        None
+    }
+
+    /// Write a free-form "Other" answer into the appropriate schema slot (`other_key`, or `id` when no options exist).
+    fn insert_other(&self, text: &str, content: &mut Map<String, Value>) -> Result<(), String> {
+        if let Some(other_key) = &self.other_key {
+            content.insert(other_key.clone(), json!(text));
+            Ok(())
+        } else if self.options.is_empty() {
+            content.insert(self.id.clone(), if self.multi_select { json!([text]) } else { json!(text) });
+            Ok(())
+        } else {
+            Err(format!("Question \"{}\" does not accept free-form answers.", self.id))
+        }
+    }
+}
+
+/// Live in-flight ACP `elicitation/create` prompt waiting on the owner's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerQuestion {
+    pub id: String,
+    pub text: String,
+    pub questions: Vec<QuestionItem>,
+    pub asked_at: String,
+}
+
+fn parse_schema_options(list: &[Value]) -> Vec<QuestionOption> {
+    let mut out = Vec::new();
+    for entry in list {
+        let val = match entry.get("const") {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => continue,
+        };
+        if val.is_empty() {
+            continue;
+        }
+        let label = entry.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&val).to_string();
+        let description = entry.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        out.push(QuestionOption { value: val, label, description });
+    }
+    out
+}
+
+fn parse_enum_options(prop: &Value) -> Vec<QuestionOption> {
+    let Some(values) = prop.get("enum").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let names = prop.get("enumNames").and_then(Value::as_array);
+    let mut out = Vec::new();
+    for (i, v) in values.iter().enumerate() {
+        let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let label = names.and_then(|arr| arr.get(i)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(val);
+        out.push(QuestionOption { value: val.to_string(), label: label.to_string(), description: None });
+    }
+    out
+}
+
+impl OwnerQuestion {
+    /// Convenience constructor for a single-question single-select prompt (used in tests and helpers).
+    pub fn single(id: impl Into<String>, text: impl Into<String>, options: Vec<QuestionOption>, asked_at: impl Into<String>) -> Self {
+        let text = text.into();
+        let item = QuestionItem { id: "q1".to_string(), text: text.clone(), multi_select: false, options, other_key: Some("q1_other".to_string()) };
+        Self { id: id.into(), text, questions: vec![item], asked_at: asked_at.into() }
+    }
+
+    /// Parse an ACP `elicitation/create` params object into an [`OwnerQuestion`].
+    pub fn from_elicitation(id: String, params: &Value, asked_at: String) -> Option<Self> {
+        let props = params.get("requestedSchema").and_then(|s| s.get("properties")).and_then(Value::as_object)?;
+        let message = params.get("message").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let mut questions = Vec::new();
+        for (key, prop) in props {
+            if let Some(base) = key.strip_suffix("_other")
+                && props.contains_key(base)
+            {
+                continue;
+            }
+            let other_candidate = format!("{key}_other");
+            let other_key = props.contains_key(&other_candidate).then_some(other_candidate);
+            let text = prop
+                .get("title")
+                .and_then(Value::as_str)
+                .or_else(|| prop.get("description").and_then(Value::as_str))
+                .or(message)
+                .unwrap_or(key)
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let kind = prop.get("type").and_then(Value::as_str).unwrap_or("string");
+            let (multi_select, options) = if kind == "array" {
+                let items = &prop["items"];
+                let opts = items
+                    .get("anyOf")
+                    .or_else(|| items.get("oneOf"))
+                    .and_then(Value::as_array)
+                    .map(|list| parse_schema_options(list))
+                    .filter(|list| !list.is_empty())
+                    .unwrap_or_else(|| parse_enum_options(items));
+                (true, opts)
+            } else {
+                let opts = prop
+                    .get("oneOf")
+                    .or_else(|| prop.get("anyOf"))
+                    .and_then(Value::as_array)
+                    .map(|list| parse_schema_options(list))
+                    .filter(|list| !list.is_empty())
+                    .unwrap_or_else(|| parse_enum_options(prop));
+                (false, opts)
+            };
+            questions.push(QuestionItem { id: key.clone(), text, multi_select, options, other_key });
+        }
+        if questions.is_empty() {
+            return None;
+        }
+        let text = questions[0].text.clone();
+        Some(Self { id, text, questions, asked_at })
+    }
+
+    /// Parse from Ghost's wire JSON (`GET /api/conversation`, `state.json`, or SSE `question` event).
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let id = obj.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+        let asked_at = obj.get("askedAt").and_then(Value::as_str).unwrap_or_default().to_string();
+        let mut questions: Vec<QuestionItem> =
+            obj.get("questions").and_then(Value::as_array).map(|list| list.iter().filter_map(QuestionItem::from_json).collect()).unwrap_or_default();
+        if questions.is_empty() {
+            let text = obj.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+            let options: Vec<QuestionOption> = obj
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(QuestionOption::from_json).collect())
+                .unwrap_or_default();
+            let multi_select = obj.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+            let allow_other = obj.get("allowOther").and_then(Value::as_bool).unwrap_or(true);
+            let other_key = (allow_other && !options.is_empty()).then(|| "q1_other".to_string());
+            questions.push(QuestionItem { id: "q1".to_string(), text, multi_select, options, other_key });
+        }
+        let text = obj.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&questions[0].text).to_string();
+        Some(Self { id, text, questions, asked_at })
+    }
+
+    /// Wire representation for `GET /api/conversation`, `state.json`, and turn SSE `question` events.
+    pub fn to_json(&self) -> Value {
+        let first = self.questions.first();
+        json!({
+            "id": self.id,
+            "text": self.text,
+            "options": first.map(|q| q.options.iter().map(QuestionOption::to_json).collect::<Vec<_>>()).unwrap_or_default(),
+            "multiSelect": first.is_some_and(|q| q.multi_select),
+            "allowOther": first.is_none_or(QuestionItem::allow_other),
+            "questions": self.questions.iter().map(QuestionItem::to_json).collect::<Vec<_>>(),
+            "askedAt": self.asked_at,
+        })
+    }
+
+    /// Translate an HTTP `POST /api/conversation/answer` JSON body into an ACP [`ElicitationReply`].
+    pub fn resolve_answer(&self, body: &Map<String, Value>) -> Result<ElicitationReply, String> {
+        if body.get("cancel") == Some(&Value::Bool(true)) {
+            return Ok(ElicitationReply::Cancel);
+        }
+        if let Some(answers_val) = body.get("answers") {
+            let Some(answers) = answers_val.as_object() else {
+                return Err("\"answers\" must be a JSON object.".to_string());
+            };
+            let mut content = Map::new();
+            let mut summary_parts = Vec::new();
+            for item in &self.questions {
+                let Some(entry) = answers.get(&item.id) else { continue };
+                let (selected_raw, other_raw): (Vec<String>, Option<String>) = match entry {
+                    Value::String(s) => {
+                        let t = s.trim();
+                        if t.is_empty() { (Vec::new(), None) } else { (vec![t.to_string()], None) }
+                    }
+                    Value::Array(arr) => {
+                        let list = arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                        (list, None)
+                    }
+                    Value::Object(obj) => {
+                        let selected = match obj.get("selected") {
+                            Some(Value::Array(arr)) => {
+                                arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+                            }
+                            Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+                            _ => Vec::new(),
+                        };
+                        let other = obj.get("other").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                        (selected, other)
+                    }
+                    _ => return Err(format!("Answer for \"{}\" must be a string, array, or object.", item.id)),
+                };
+                if selected_raw.is_empty() && other_raw.is_none() {
+                    continue;
+                }
+                let mut item_summary = Vec::new();
+                if item.multi_select {
+                    let mut values = Vec::new();
+                    let mut seen = HashSet::new();
+                    let mut fallback_other = other_raw;
+                    for raw in &selected_raw {
+                        if let Some(opt) = item.match_option(raw) {
+                            if seen.insert(opt.value.clone()) {
+                                values.push(json!(opt.value));
+                                item_summary.push(opt.label.clone());
+                            }
+                        } else if entry.is_string() && fallback_other.is_none() && item.allow_other() {
+                            fallback_other = Some(raw.clone());
+                        } else {
+                            return Err(format!("Unknown option \"{raw}\" for question \"{}\".", item.id));
+                        }
+                    }
+                    if !values.is_empty() {
+                        content.insert(item.id.clone(), Value::Array(values));
+                    }
+                    if let Some(other) = fallback_other {
+                        item.insert_other(&other, &mut content)?;
+                        item_summary.push(other);
+                    }
+                } else if let Some(other) = other_raw {
+                    item.insert_other(&other, &mut content)?;
+                    item_summary.push(other);
+                } else if let Some(first) = selected_raw.first() {
+                    if let Some(opt) = item.match_option(first) {
+                        content.insert(item.id.clone(), json!(opt.value));
+                        item_summary.push(opt.label.clone());
+                    } else if entry.is_string() && item.allow_other() {
+                        item.insert_other(first, &mut content)?;
+                        item_summary.push(first.clone());
+                    } else {
+                        return Err(format!("Unknown option \"{first}\" for question \"{}\".", item.id));
+                    }
+                }
+                if !item_summary.is_empty() {
+                    summary_parts.push(item_summary.join(", "));
+                }
+            }
+            if content.is_empty() {
+                return Err("Answer cannot be empty.".to_string());
+            }
+            return Ok(ElicitationReply::Accept { content, summary: summary_parts.join("; ") });
+        }
+        if let Some(selected_val) = body.get("selected") {
+            if self.questions.len() > 1 {
+                return Err("Multiple questions are open; provide \"answers\" keyed by question id.".to_string());
+            }
+            let item = &self.questions[0];
+            let mut single = Map::new();
+            single.insert("selected".to_string(), selected_val.clone());
+            if let Some(other) = body.get("other") {
+                single.insert("other".to_string(), other.clone());
+            }
+            let mut answers = Map::new();
+            answers.insert(item.id.clone(), Value::Object(single));
+            let mut wrapped = Map::new();
+            wrapped.insert("answers".to_string(), Value::Object(answers));
+            return self.resolve_answer(&wrapped);
+        }
+        if let Some(raw) = body.get("text").and_then(Value::as_str) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("Answer cannot be empty.".to_string());
+            }
+            if self.questions.len() > 1 {
+                return Err("Multiple questions are open; provide \"answers\" keyed by question id.".to_string());
+            }
+            let item = &self.questions[0];
+            let mut content = Map::new();
+            let summary = if item.multi_select {
+                if let Some(opt) = item.match_option(trimmed) {
+                    content.insert(item.id.clone(), json!([opt.value]));
+                    opt.label.clone()
+                } else {
+                    let tokens: Vec<&str> = trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+                    let matched: Option<Vec<&QuestionOption>> =
+                        (tokens.len() > 1).then(|| tokens.iter().map(|t| item.match_option(t)).collect()).flatten();
+                    if let Some(opts) = matched {
+                        let mut seen = HashSet::new();
+                        let mut vals = Vec::new();
+                        let mut labels = Vec::new();
+                        for opt in opts {
+                            if seen.insert(opt.value.clone()) {
+                                vals.push(json!(opt.value));
+                                labels.push(opt.label.clone());
+                            }
+                        }
+                        content.insert(item.id.clone(), Value::Array(vals));
+                        labels.join(", ")
+                    } else {
+                        item.insert_other(trimmed, &mut content)?;
+                        trimmed.to_string()
+                    }
+                }
+            } else if let Some(opt) = item.match_option(trimmed) {
+                content.insert(item.id.clone(), json!(opt.value));
+                opt.label.clone()
+            } else {
+                item.insert_other(trimmed, &mut content)?;
+                trimmed.to_string()
+            };
+            return Ok(ElicitationReply::Accept { content, summary });
+        }
+        Err("Provide \"answers\", \"text\", or \"cancel\": true.".to_string())
+    }
+}
+
+/// Reply returned to ACP `elicitation/create`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ElicitationReply {
+    Accept {
+        /// Schema-keyed response payload sent in `result.content`.
+        content: Map<String, Value>,
+        /// Concise human-readable summary of what the owner answered.
+        summary: String,
+    },
+    Cancel,
+}
+
+/// Puts a live ACP `ask_question` elicitation to the owner and blocks until answered or cancelled.
+pub type Elicit = std::sync::Arc<dyn Fn(OwnerQuestion) -> ElicitationReply + Send + Sync>;
 
 /// What a pass says and does, as it happens.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,7 +447,6 @@ pub enum PassEvent {
         args: Value,
     },
     /// The latest of what a still-running tool has printed.
-    #[allow(dead_code)]
     ToolUpdate {
         id: String,
         output: String,
@@ -59,12 +480,9 @@ pub struct PassInput {
     pub cwd: PathBuf,
     pub env: Env,
     pub abort: Abort,
-    /// Puts a question to the owner in this conversation (`ghost ask`).
-    pub ask: Ask,
+    /// Live mid-turn owner elicitation (`ask_question` via ACP `elicitation/create`).
+    pub elicit: Elicit,
 }
-
-/// The question and the answers offered; an error is reported back to the pass.
-pub type Ask = std::sync::Arc<dyn Fn(&str, &[QuestionOption]) -> Result<(), String> + Send + Sync>;
 
 /// What a turn or decision request would be answered by, for clients to display.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -133,25 +551,248 @@ pub trait Answerer: Send + Sync {
     }
 }
 
-/// A call as the owner is shown it while it runs: a `bash` call's
-/// description, or else `$` and its command's first line; any other by name.
-pub(crate) fn call_shown(name: &str, args: &Value) -> String {
-    let line = |key: &str| args.get(key).and_then(Value::as_str).and_then(|text| text.trim().lines().next()).filter(|line| !line.trim().is_empty());
-    match (line("description"), line("command")) {
-        (Some(description), _) => description.trim().to_string(),
-        (None, Some(command)) => format!("$ {command}"),
-        (None, None) => name.to_string(),
+// ── Shared 15-tool formatting (`agy` tools) ──────────────────────────────
+
+/// Status of one checklist item from `update_steps`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+impl StepStatus {
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "in_progress" => Self::InProgress,
+            "done" => Self::Done,
+            "skipped" => Self::Skipped,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Self::Done => "✓",
+            Self::InProgress => "▸",
+            Self::Pending => "○",
+            Self::Failed => "✗",
+            Self::Skipped => "–",
+        }
+    }
+
+    pub fn css_class(self) -> &'static str {
+        match self {
+            Self::Done => "step-done",
+            Self::InProgress => "step-active",
+            Self::Pending => "step-pending",
+            Self::Failed => "step-failed",
+            Self::Skipped => "step-skipped",
+        }
     }
 }
 
-/// Expand the owner's reply to an open question: clicking a button or typing its number
-/// sends `"User selected: <n>. <label>"`; any other reply sends `"User wrote: <answer>"`.
-pub(crate) fn answered_option(options: &[QuestionOption], answer: &str) -> String {
-    let answer = answer.trim();
-    let numbered = answer.parse::<usize>().ok();
-    match options.iter().enumerate().find(|(index, option)| option.label == answer || numbered == Some(index + 1)) {
-        Some((index, option)) => format!("User selected: {}. {}", index + 1, option.label),
-        None => format!("User wrote: {answer}"),
+/// One checklist item from `update_steps`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepItem {
+    pub title: String,
+    pub status: StepStatus,
+}
+
+/// Extract the structured checklist from an `update_steps` tool call, if present.
+pub fn steps_of(name: &str, args: &Value) -> Option<Vec<StepItem>> {
+    if name != "update_steps" {
+        return None;
+    }
+    let items: Vec<StepItem> = args
+        .get("steps")?
+        .as_array()?
+        .iter()
+        .filter_map(|step| {
+            let title = step.get("title").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+            let status = StepStatus::parse(step.get("status").and_then(Value::as_str).unwrap_or("pending"));
+            Some(StepItem { title, status })
+        })
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// Format checklist items as multi-line plain text for terminal / Markdown surfaces.
+pub fn format_steps_lines(steps: &[StepItem]) -> String {
+    steps.iter().map(|s| format!("{} {}", s.status.glyph(), s.title)).collect::<Vec<_>>().join("\n")
+}
+
+fn first_line(args: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(raw) = args.get(*key).and_then(Value::as_str)
+            && let Some(line) = raw.trim().lines().next().map(str::trim).filter(|s| !s.is_empty())
+        {
+            let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+            return Some(collapsed);
+        }
+    }
+    None
+}
+
+fn short_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    Path::new(trimmed).file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty()).unwrap_or(trimmed).to_string()
+}
+
+fn clip(s: String, max: usize) -> String {
+    if text::len(&s) > max { format!("{}…", text::prefix(&s, max.saturating_sub(1))) } else { s }
+}
+
+/// Concise human-readable status line for any of the 15 default `agy` tools (or unknown future tools).
+/// Shared across `ghostd` (`state.json` `doing`), `ghost-bar`, `ghost say`, and `ghost show`.
+pub fn call_shown(name: &str, args: &Value) -> String {
+    match name {
+        "bash" | "run_command" => {
+            if let Some(desc) = first_line(args, &["description", "toolSummary"]) {
+                clip(desc, 200)
+            } else if let Some(cmd) = first_line(args, &["command", "CommandLine"]) {
+                clip(format!("$ {cmd}"), 200)
+            } else {
+                "Running…".to_string()
+            }
+        }
+        "ask_question" | "question" => "Asking you".to_string(),
+        "read_file" => match first_line(args, &["Path", "path", "file_path"]) {
+            Some(path) => {
+                let base = short_path(&path);
+                let start = args.get("StartLine").or_else(|| args.get("start_line")).and_then(Value::as_u64);
+                let end = args.get("EndLine").or_else(|| args.get("end_line")).and_then(Value::as_u64);
+                match (start, end) {
+                    (Some(s), Some(e)) => format!("Reading {base}:{s}-{e}"),
+                    (Some(s), None) => format!("Reading {base}:{s}+"),
+                    _ => format!("Reading {base}"),
+                }
+            }
+            None => "Reading file".to_string(),
+        },
+        "write_file" => {
+            let verb = if args.get("Append").and_then(Value::as_bool) == Some(true) { "Appending to" } else { "Writing" };
+            match first_line(args, &["Path", "path"]) {
+                Some(path) => format!("{verb} {}", short_path(&path)),
+                None => format!("{verb} file"),
+            }
+        }
+        "edit_file" => match first_line(args, &["Path", "path"]) {
+            Some(path) => {
+                let base = short_path(&path);
+                match args.get("Edits").and_then(Value::as_array).map(Vec::len) {
+                    Some(n) if n > 1 => format!("Editing {base} ({n} edits)"),
+                    _ => format!("Editing {base}"),
+                }
+            }
+            None => "Editing file".to_string(),
+        },
+        "search_web" => match (first_line(args, &["query", "Query"]), first_line(args, &["domain", "Domain"])) {
+            (Some(q), Some(d)) => clip(format!("Searching web: {q} ({d})"), 200),
+            (Some(q), None) => clip(format!("Searching web: {q}"), 200),
+            _ => "Searching web".to_string(),
+        },
+        "update_steps" => match steps_of(name, args) {
+            Some(steps) => {
+                let total = steps.len();
+                let done = steps.iter().filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped)).count();
+                if let Some(active) = steps.iter().find(|s| s.status == StepStatus::InProgress) {
+                    clip(format!("Steps ({done}/{total}): {}", active.title), 200)
+                } else if done == total {
+                    format!("Steps ({done}/{total}): Done")
+                } else {
+                    format!("Steps ({done}/{total})")
+                }
+            }
+            None => "Updating steps".to_string(),
+        },
+        "manage_task" => {
+            let action = first_line(args, &["Action", "action"]).unwrap_or_default();
+            let id = first_line(args, &["TaskId", "task_id"]);
+            match (action.as_str(), id) {
+                ("list", _) => "Listing background tasks".to_string(),
+                ("status", Some(id)) => format!("Checking task {id}"),
+                ("status", None) => "Checking background task".to_string(),
+                ("send_input", Some(id)) => format!("Sending input to task {id}"),
+                ("send_input", None) => "Sending task input".to_string(),
+                ("kill", Some(id)) => format!("Stopping task {id}"),
+                ("kill", None) => "Stopping background task".to_string(),
+                (a, _) if !a.is_empty() => format!("Task: {a}"),
+                _ => "Managing task".to_string(),
+            }
+        }
+        "define_subagent" => match first_line(args, &["Name", "name"]) {
+            Some(n) => format!("Defining subagent: {n}"),
+            None => "Defining subagent".to_string(),
+        },
+        "invoke_subagent" => match first_line(args, &["Role", "role", "TypeName", "type_name"]) {
+            Some(role) => clip(format!("Subagent: {role}"), 200),
+            None => "Running subagent".to_string(),
+        },
+        "manage_subagents" => match first_line(args, &["Action", "action"]).as_deref() {
+            Some("list") => "Listing subagents".to_string(),
+            Some("kill") => "Stopping subagent".to_string(),
+            Some("kill_all") => "Stopping all subagents".to_string(),
+            Some(a) => format!("Subagents: {a}"),
+            None => "Managing subagents".to_string(),
+        },
+        "send_message" => match first_line(args, &["Recipient", "recipient"]) {
+            Some(to) => clip(format!("Messaging {to}"), 200),
+            None => "Sending message".to_string(),
+        },
+        "schedule" => {
+            let cron = first_line(args, &["CronExpression", "cron_expression"]);
+            let dur = args.get("DurationSeconds").or_else(|| args.get("duration_seconds")).and_then(Value::as_u64);
+            let prompt = first_line(args, &["Prompt", "prompt"]);
+            let when = match (cron, dur) {
+                (Some(c), _) => Some(c),
+                (None, Some(s)) => Some(format!("{s}s")),
+                (None, None) => None,
+            };
+            match (when, prompt) {
+                (Some(w), Some(p)) => clip(format!("Scheduling ({w}): {p}"), 200),
+                (Some(w), None) => format!("Scheduling ({w})"),
+                (None, Some(p)) => clip(format!("Scheduling: {p}"), 200),
+                (None, None) => "Scheduling task".to_string(),
+            }
+        }
+        "run_workflow" => match first_line(args, &["Description", "description"]) {
+            Some(desc) => clip(format!("Workflow: {desc}"), 200),
+            None => match first_line(args, &["ScriptPath", "script_path"]) {
+                Some(path) => format!("Workflow: {}", short_path(&path)),
+                None => "Running workflow".to_string(),
+            },
+        },
+        "swarm" => {
+            let action = first_line(args, &["action", "Action"]).unwrap_or_default();
+            let name = first_line(args, &["name", "Name"]);
+            let title = first_line(args, &["title", "Title"]);
+            match (action.as_str(), name, title) {
+                ("status", _, _) => "Swarm: status".to_string(),
+                ("models", _, _) => "Swarm: models".to_string(),
+                ("title", _, Some(t)) => clip(format!("Swarm: {t}"), 200),
+                ("add", Some(n), _) => format!("Swarm: add {n}"),
+                ("add", None, _) => "Swarm: add worker".to_string(),
+                ("model", Some(n), _) => format!("Swarm: switch model ({n})"),
+                ("model", None, _) => "Swarm: switch model".to_string(),
+                ("kill", Some(n), _) => format!("Swarm: stop {n}"),
+                ("kill", None, _) => "Swarm: stop worker".to_string(),
+                (a, _, _) if !a.is_empty() => format!("Swarm: {a}"),
+                _ => "Swarm".to_string(),
+            }
+        }
+        other => {
+            if let Some(desc) = first_line(args, &["description", "toolSummary"]) {
+                clip(desc, 200)
+            } else if !other.is_empty() {
+                other.to_string()
+            } else {
+                "Running…".to_string()
+            }
+        }
     }
 }
 

@@ -5,7 +5,7 @@
  * running turn folded into the same shape, the pages of a long transcript, and
  * the time on a machine's row.
  */
-import { toolCall } from "./tool-call.js";
+import { stepsOf, toolCall, toolKind } from "./tool-call.js";
 
 /** The machine a hash names, `#/<host>`; null for the machine list. */
 export function routeHost(hash) {
@@ -52,7 +52,17 @@ const cards = (list, locale) => (Array.isArray(list) ? list : []).map((source) =
 function stepOf(part) {
   if (part.type === "thinking" || part.type === "handoff") return part.text?.trim() ? { type: part.type, text: part.text.trim() } : null;
   if (part.type !== "toolCall") return null;
-  const step = { type: "call", asks: part.name === "question", line: toolCall(part.name, part.arguments), output: (part.output || "").trimEnd() };
+  const kind = toolKind(part.name);
+  if (kind === "steps") {
+    const items = stepsOf(part.name, part.arguments);
+    if (items) {
+      const step = { type: "steps", line: toolCall(part.name, part.arguments), items };
+      if (part.failed) step.failed = true;
+      if (part.running) step.running = true;
+      return step;
+    }
+  }
+  const step = { type: "call", kind, asks: kind === "ask", line: toolCall(part.name, part.arguments), output: (part.output || "").trimEnd() };
   if (part.failed) step.failed = true;
   if (part.running) step.running = true;
   return step;
@@ -129,13 +139,21 @@ export function asking(items, question) {
   return items.slice(0, -1).concat({ ...last, text: withoutAnswers(last.text, question.options) });
 }
 
-/** The folded line over a bubble's working: "Thought, ran 3 commands, 1 failed". */
+/** The folded line over a bubble's working: "Thought, read 2 files, ran 3 commands, 1 failed". */
 export function worked(steps) {
-  const calls = steps.filter((s) => s.type === "call" && !s.asks), failed = calls.filter((s) => s.failed).length;
+  const calls = steps.filter((s) => s.type === "call" && !s.asks);
+  const failed = steps.filter((s) => (s.type === "call" || s.type === "steps") && s.failed).length;
+  const count = (kind) => calls.filter((s) => (s.kind || "bash") === kind).length;
+  const bash = count("bash"), read = count("read"), edit = count("edit"), search = count("search"), other = count("tool");
   const did = [];
   if (steps.some((s) => s.type === "handoff")) did.push("wrote a handoff note");
   if (steps.some((s) => s.type === "thinking")) did.push("thought");
-  if (calls.length) did.push(calls.length === 1 ? "ran 1 command" : `ran ${calls.length} commands`);
+  if (steps.some((s) => s.type === "steps")) did.push("planned steps");
+  if (read) did.push(read === 1 ? "read 1 file" : `read ${read} files`);
+  if (edit) did.push(edit === 1 ? "edited 1 file" : `edited ${edit} files`);
+  if (search) did.push(search === 1 ? "searched the web" : `searched the web ${search} times`);
+  if (bash) did.push(bash === 1 ? "ran 1 command" : `ran ${bash} commands`);
+  if (other) did.push(other === 1 ? "used 1 tool" : `used ${other} tools`);
   if (failed) did.push(`${failed} failed`);
   if (steps.some((s) => s.asks)) did.push("asked you");
   const line = did.join(", ");

@@ -9,6 +9,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     ffi::OsStr,
     rc::Rc,
     sync::mpsc::TryRecvError,
@@ -18,6 +19,7 @@ use std::{
 use ghostd::{
     abort::Abort,
     ghosts::{Ghost, GhostAddress, Tailnet},
+    turn::{OwnerQuestion, StepItem, steps_of},
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use omui::gtk::{self, accessible::Property, gdk, gio, glib, prelude::*};
@@ -222,6 +224,14 @@ fn glyph(card: &Card) -> &'static str {
     }
 }
 
+/// Active mid-turn `ask_question` elicitation state (supports single-select, multi-select, and multi-question).
+struct LiveQuestion {
+    question: OwnerQuestion,
+    step: usize,
+    answers: serde_json::Map<String, Value>,
+    checked: HashSet<usize>,
+}
+
 pub struct Bar {
     window: gtk::ApplicationWindow,
     layout: fixed_width::FixedWidthLayout,
@@ -232,10 +242,16 @@ pub struct Bar {
     said: gtk::Box,
     /// Rendered Markdown blocks currently in `said`, for incremental updates during streaming.
     blocks: RefCell<Vec<md::Block>>,
+    /// Compact live checklist rendered from `update_steps` while a turn runs.
+    steps_box: gtk::Box,
     status: gtk::Label,
     /// The cards under the answer: what the ghost looked at for it.
     sources_scroll: gtk::ScrolledWindow,
     sources: gtk::Box,
+    /// Active question header (`1 / N` badge + question text) above the option chips.
+    question_header: gtk::Box,
+    question_step: gtk::Label,
+    question_label: gtk::Label,
     options_scroll: gtk::ScrolledWindow,
     options: gtk::Box,
     /// Quiet bottom row of the answer panel: turn counter on the left, copy button on the right.
@@ -254,6 +270,8 @@ pub struct Bar {
     /// ghost's open question offers, or the machines whose ghost this one can use.
     offered: RefCell<Vec<String>>,
     choice: Cell<usize>,
+    /// Active live `ask_question` elicitation waiting on the owner's reply.
+    active_question: RefCell<Option<LiveQuestion>>,
     /// Where each row's ghost is, while the rows are machines; empty while they are a question's answers.
     machines: RefCell<Vec<GhostAddress>>,
     /// The machine the configured ghost lives on (`None` for this machine), cached off the GTK main thread.
@@ -279,6 +297,7 @@ pub struct Bar {
     /// In-flight guards against rapid double-click / double-Enter on async actions.
     busy_use: Cell<bool>,
     busy_follow_up: Cell<bool>,
+    busy_answer: Cell<bool>,
     /// The ghost at the prompt's head, which takes the colour of what it is doing.
     ghost: gtk::Label,
     /// The model that answers, in the prompt footer.
@@ -302,10 +321,14 @@ const DONE_FOR: Duration = Duration::from_secs(4);
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
 /// The one contextual key cue in the prompt footer: only what is non-obvious and applies right now.
-fn prompt_hint(live: bool, options_visible: bool, turns: usize, at: Option<usize>) -> &'static str {
-    if live {
+fn prompt_hint(live: bool, options_visible: bool, multi_select: bool, turns: usize, at: Option<usize>) -> &'static str {
+    if multi_select {
+        "Space toggle · Enter confirm"
+    } else if options_visible {
+        ""
+    } else if live {
         "Ctrl+C stop"
-    } else if !options_visible && at.is_none() && turns > 0 {
+    } else if at.is_none() && turns > 0 {
         "↑ earlier"
     } else {
         ""
@@ -373,43 +396,14 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
     exchanges
 }
 
-/// What the ghost said in asking, without the answers it offers: the daemon writes them under the question, numbered,
-/// for the clients that have nothing else to show them with, and the bar shows them as buttons.
-fn without_answers<'a>(said: &'a str, offered: &[Offered]) -> &'a str {
-    let numbered: Vec<String> = offered
-        .iter()
-        .enumerate()
-        .map(|(index, (label, description))| match description {
-            Some(description) => format!("{}. {label}: {description}", index + 1),
-            None => format!("{}. {label}", index + 1),
-        })
-        .collect();
-    said.trim_end().strip_suffix(&numbered.join("\n")).map_or(said, str::trim_end)
-}
-
-/// An answer the ghost's question offers (`question.options` of `GET /api/conversation`): its label, which is what
-/// choosing it says, and what choosing it means.
+/// One row offered under the panel (machine picker rows).
 type Offered = (String, Option<String>);
 
-/// A running call as the bar shows it: its description (what the model says
-/// it does, in plain words), or else `$` and its command's first line.
+/// A running call as the bar shows it: shared across all 15 default `agy` tools in `ghostd::turn::call_shown`.
 fn call_shown(event: &Value) -> String {
-    let line =
-        |key: &str| event["arguments"][key].as_str().and_then(|text| text.trim().lines().next()).map(str::trim).filter(|line| !line.is_empty());
-    match (line("description"), line("command")) {
-        (Some(description), _) => description.to_string(),
-        (None, Some(command)) => format!("$ {command}"),
-        (None, None) if event["toolName"] == "question" => "Asking you".to_string(),
-        (None, None) => "Running…".to_string(),
-    }
-}
-
-fn offered_by(conversation: &Value) -> Vec<Offered> {
-    let text = |value: &Value| value.as_str().map(str::trim).filter(|text| !text.is_empty()).map(String::from);
-    conversation["question"]["options"]
-        .as_array()
-        .map(|options| options.iter().filter_map(|option| Some((text(&option["label"])?, text(&option["description"])))).collect())
-        .unwrap_or_default()
+    let name = event["toolName"].as_str().unwrap_or_default();
+    let args = event.get("arguments").unwrap_or(&Value::Null);
+    ghostd::turn::call_shown(name, args)
 }
 
 fn line(class: &str) -> gtk::Label {
@@ -567,6 +561,16 @@ impl Bar {
         let said = gtk::Box::new(gtk::Orientation::Vertical, 6);
         said.add_css_class("bar-said");
         let scroll = scrolled(&said, false);
+        let steps_box = gtk::Box::new(gtk::Orientation::Vertical, 3);
+        steps_box.add_css_class("bar-steps");
+        steps_box.set_visible(false);
+        let question_header = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        question_header.add_css_class("bar-question-head");
+        question_header.set_visible(false);
+        let question_step = line("bar-question-step");
+        let question_label = line("bar-question-text");
+        question_header.append(&question_step);
+        question_header.append(&question_label);
         let options = gtk::Box::new(gtk::Orientation::Vertical, 4);
         options.add_css_class("bar-options");
         options.set_visible(false);
@@ -578,7 +582,9 @@ impl Bar {
         sources.set_visible(false);
         let sources_scroll = scrolled(&sources, true);
         panel.append(&sources_scroll);
+        panel.append(&steps_box);
         panel.append(&status);
+        panel.append(&question_header);
         panel.append(&options_scroll);
         // Quiet panel footer: turn counter on the left while stepping through history, copy button on the right.
         let panel_footer = gtk::CenterBox::builder().css_classes(["bar-panel-footer"]).visible(false).build();
@@ -676,9 +682,13 @@ impl Bar {
             scroll,
             said,
             blocks: RefCell::new(Vec::new()),
+            steps_box,
             status,
             sources_scroll,
             sources,
+            question_header,
+            question_step,
+            question_label,
             options_scroll,
             options,
             panel_footer,
@@ -692,6 +702,7 @@ impl Bar {
             hints,
             offered: RefCell::new(Vec::new()),
             choice: Cell::new(0),
+            active_question: RefCell::new(None),
             machines: RefCell::new(Vec::new()),
             machine: RefCell::new(initial_machine),
             exchanges: RefCell::new(Vec::new()),
@@ -705,6 +716,7 @@ impl Bar {
             settle_gen: Cell::new(0),
             busy_use: Cell::new(false),
             busy_follow_up: Cell::new(false),
+            busy_answer: Cell::new(false),
             ghost,
             model,
             capsule,
@@ -748,12 +760,16 @@ impl Bar {
             let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
             let other = modifiers.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK);
-            // A question's answers are numbered: while an option row is active and nothing is typed, its number picks it.
+            // A question's answers are numbered: while an option row is active and nothing is typed, its number picks (or toggles) it.
             // Once moved onto the prompt row (Down past the last option, or clicking the prompt), digits type normally.
             let numbered = key.to_unicode().and_then(|key| key.to_digit(10)).and_then(|digit| (digit as usize).checked_sub(1));
             let on_option = this.choosing() && this.machines.borrow().is_empty() && this.choice.get() < this.offered.borrow().len();
             if let Some(index) = numbered.filter(|index| !control && !other && on_option && *index < this.offered.borrow().len().min(NUMBERED)) {
                 this.pick(index);
+                return glib::Propagation::Stop;
+            }
+            if key == gdk::Key::space && !control && !other && on_option && this.is_multi_select() {
+                this.toggle_checked(this.choice.get());
                 return glib::Propagation::Stop;
             }
             match key {
@@ -838,7 +854,9 @@ impl Bar {
         let asked_h = asked_natural.min(ASKED_MAX);
         self.asked_scroll.set_min_content_height(asked_h);
         let sources_natural = if self.sources.get_visible() { self.sources.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
+        let steps_h = if self.steps_box.get_visible() { self.steps_box.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let status_h = if self.status.get_visible() { self.status.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
+        let qhead_h = if self.question_header.get_visible() { self.question_header.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let options_natural = if self.options.get_visible() { self.options.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let footer_h = if self.panel_footer.get_visible() { self.panel_footer.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let scroll_visible = self.scroll.get_visible();
@@ -846,14 +864,16 @@ impl Bar {
             self.asked.get_visible(),
             scroll_visible,
             self.sources.get_visible(),
+            self.steps_box.get_visible(),
             self.status.get_visible(),
+            self.question_header.get_visible(),
             self.options.get_visible(),
             self.panel_footer.get_visible(),
         ]
         .into_iter()
         .filter(|visible| *visible)
         .count() as i32;
-        let fixed_h = PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + asked_h + status_h + footer_h;
+        let fixed_h = PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + asked_h + steps_h + status_h + qhead_h + footer_h;
         let (sources_cap, options_cap, scroll_cap) =
             panel_heights(high, self.window.is_layer_window(), prompt_h, fixed_h, sources_natural, options_natural, scroll_visible);
         self.sources_scroll.set_max_content_height(sources_cap);
@@ -997,20 +1017,72 @@ impl Bar {
         self.failed.get() || self.status.has_css_class("error")
     }
 
-    /// What the capsule says: what the ghost is doing while the turn runs, in the widget's yellow, and how the turn
-    /// ended, in its red.
+    fn has_question(&self) -> bool {
+        self.active_question.borrow().is_some()
+    }
+
+    fn is_multi_select(&self) -> bool {
+        self.active_question.borrow().as_ref().and_then(|lq| lq.question.questions.get(lq.step)).is_some_and(|item| item.multi_select)
+    }
+
+    /// Render the live `update_steps` checklist inside the panel while a turn runs.
+    fn set_steps(&self, steps: &[StepItem]) {
+        omui::clear(&self.steps_box);
+        if steps.is_empty() {
+            self.steps_box.set_visible(false);
+            return;
+        }
+        for step in steps {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.add_css_class("bar-step-row");
+            let glyph = gtk::Label::builder()
+                .label(step.status.glyph())
+                .valign(gtk::Align::Start)
+                .css_classes(["bar-step-glyph", step.status.css_class()])
+                .build();
+            glyph.set_accessible_role(gtk::AccessibleRole::Presentation);
+            let title = gtk::Label::builder()
+                .label(&step.title)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .css_classes(["bar-step-title", step.status.css_class()])
+                .build();
+            row.append(&glyph);
+            row.append(&title);
+            self.steps_box.append(&row);
+        }
+        self.steps_box.set_visible(true);
+    }
+
+    fn clear_question(&self) {
+        *self.active_question.borrow_mut() = None;
+        self.busy_answer.set(false);
+        self.question_header.set_visible(false);
+        self.set_label(&self.question_step, "");
+        self.set_label(&self.question_label, "");
+        if self.machines.borrow().is_empty() {
+            omui::clear(&self.options);
+            self.options.set_visible(false);
+            self.offered.borrow_mut().clear();
+        }
+        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+    }
+
+    /// What the capsule says: urgent red when asking or stuck, yellow while working.
     fn tell(&self) {
         if !self.away.get() {
             return;
         }
-        let working = self.live.borrow().is_some();
+        let asking = self.has_question();
+        let working = self.live.borrow().is_some() && !asking;
         let said = self.status.text();
-        let words = if working {
+        let words = if asking {
+            "Asking you".to_string()
+        } else if working {
             if said.is_empty() { "Writing…".to_string() } else { said.to_string() }
         } else if self.is_failed() {
             "Stuck".to_string()
-        } else if self.options.get_visible() {
-            "Asking you".to_string()
         } else {
             "Stopped".to_string()
         };
@@ -1024,14 +1096,13 @@ impl Bar {
         self.at.set(None);
         self.failed.set(false);
         self.set_cards(&[], &[]);
+        self.set_steps(&[]);
         self.text.borrow_mut().clear();
         self.set_label(&self.asked, "");
         self.set_said("");
         self.set_note("", false);
-        self.options.set_visible(false);
-        self.offered.borrow_mut().clear();
         self.machines.borrow_mut().clear();
-        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+        self.clear_question();
         self.shape();
     }
 
@@ -1161,12 +1232,14 @@ impl Bar {
     /// The panel is there while anything is in it; both footers reflect the current state.
     fn shape(&self) {
         let live = self.live.borrow().is_some();
+        let asking = self.has_question();
         let options_visible = self.options.get_visible();
+        let multi_select = self.is_multi_select();
         let turns = self.exchanges.borrow().len();
         let at = self.at.get();
 
         // Prompt footer: active model on the left, one non-obvious cue + dictation mic on the right.
-        let hint = prompt_hint(live, options_visible, turns, at);
+        let hint = prompt_hint(live, options_visible, multi_select, turns, at);
         self.set_label(&self.hints, hint);
         self.model.set_visible(!self.model.text().is_empty());
         self.prompt_meta.set_visible(self.model.get_visible() || self.hints.get_visible() || self.microphone.is_some());
@@ -1174,21 +1247,22 @@ impl Bar {
         // Answer panel footer: turn counter on the left while stepping, Copy button on the right on settled answers.
         let counter = turn_counter(at, turns);
         self.set_label(&self.turn_counter, &counter);
-        let can_copy = !live && !options_visible && !self.copyable.borrow().trim().is_empty();
+        let can_copy = !live && !asking && !options_visible && !self.copyable.borrow().trim().is_empty();
         self.copy_button.set_visible(can_copy);
         self.panel_footer.set_visible(self.turn_counter.get_visible() || can_copy);
 
-        // The ghost is the widget's colours: yellow and breathing while it works, red while its question waits.
-        let asking = options_visible && self.machines.borrow().is_empty();
-        omui::set_class(&self.ghost, "working", live);
-        omui::set_class(&self.ghost, "asking", asking && !live);
+        // The ghost is the widget's colours: urgent red while asking, yellow and breathing while working.
+        omui::set_class(&self.ghost, "asking", asking);
+        omui::set_class(&self.ghost, "working", live && !asking);
         // A failure looks like one: what went wrong, on screen now or as the turn left it.
         omui::set_class(&self.panel, "failed", self.is_failed());
         let any = [
             self.asked.upcast_ref::<gtk::Widget>(),
             self.scroll.upcast_ref(),
+            self.steps_box.upcast_ref(),
             self.status.upcast_ref(),
             self.sources.upcast_ref(),
+            self.question_header.upcast_ref(),
             self.options.upcast_ref(),
         ]
         .iter()
@@ -1303,15 +1377,12 @@ impl Bar {
         };
         let read_through = transcript["readThrough"].as_str().map(str::to_string);
         *self.exchanges.borrow_mut() = exchanges_of(&transcript);
-        let offered = settled.conversation.as_ref().map(offered_by).unwrap_or_default();
-        if settled.conversation.is_some() {
-            self.rows(&offered, Vec::new());
-        }
+        let live_question = settled.conversation.as_ref().and_then(|c| OwnerQuestion::from_json(&c["question"]));
         let unread = self.window.is_visible() && !self.away.get() && settled.conversation.as_ref().is_some_and(|c| c["unread"] == true);
         let mut shown_latest = !self.text.borrow().trim().is_empty() || self.status.has_css_class("error");
         // Summoned to an answer not read yet, with nothing of it on screen (this bar did not carry the turn): it is shown.
         if unread
-            && offered.is_empty()
+            && live_question.is_none()
             && self.at.get().is_none()
             && !shown_latest
             && let Some(exchange) = self.exchanges.borrow().last()
@@ -1322,20 +1393,12 @@ impl Bar {
             self.seen.set(true);
             shown_latest = true;
         }
-        // A question waits on screen for its answer: what the ghost said, without the answers it numbered there (they
-        // are the buttons), and the prompt, for an answer of the owner's own.
-        if !offered.is_empty() && self.at.get().is_none() {
-            if let Some(exchange) = self.exchanges.borrow().last() {
-                self.present(exchange, without_answers(&exchange.said, &offered));
-                shown_latest = true;
-            }
-            if !self.away.get() {
-                self.entry.set_visible(true);
-                self.entry.grab_focus();
-            }
+        // A live mid-turn `ask_question` waiting from another client: present it right in the bar.
+        if let Some(question) = live_question {
+            self.show_question(question);
+        } else {
+            self.clear_question();
         }
-        let ask = asking(settled.machine.as_deref());
-        self.entry.set_placeholder_text(Some(if offered.is_empty() { &ask } else { ANSWER }));
         self.shape();
         self.tell();
         // What is on screen has been looked at: acknowledge through the displayed transcript's readThrough so a newer
@@ -1356,7 +1419,7 @@ impl Bar {
     /// news lit until it is read. One that asks or failed stays, since it waits on the owner. A turn sent since, or
     /// the bar summoned or sent away since, overtakes it.
     fn fade_when_done(self: &Rc<Self>) {
-        if !self.away.get() || self.live.borrow().is_some() || self.is_failed() || self.options.get_visible() {
+        if !self.away.get() || self.live.borrow().is_some() || self.is_failed() || self.has_question() || self.options.get_visible() {
             return;
         }
         let (this, shown) = (Rc::downgrade(self), self.shown.get());
@@ -1368,8 +1431,236 @@ impl Bar {
         });
     }
 
-    /// The rows under what is on screen, each a button: a question's answers, or, with `machines`, the machines
-    /// whose ghost can be used. The first is where the arrows start (the ghost's recommendation is its first).
+    /// Show an active mid-turn `ask_question` elicitation (single-select, multi-select, or multi-question).
+    fn show_question(self: &Rc<Self>, question: OwnerQuestion) {
+        if self.active_question.borrow().as_ref().is_some_and(|lq| lq.question.id == question.id) {
+            return;
+        }
+        *self.active_question.borrow_mut() = Some(LiveQuestion { question, step: 0, answers: serde_json::Map::new(), checked: HashSet::new() });
+        self.render_question_step();
+    }
+
+    fn render_question_step(self: &Rc<Self>) {
+        let Some((step_label, q_text, multi_select, options, checked, is_last)) = self.active_question.borrow().as_ref().and_then(|lq| {
+            let item = lq.question.questions.get(lq.step)?;
+            let total = lq.question.questions.len();
+            let badge = if total > 1 { format!("{} / {total}", lq.step + 1) } else { String::new() };
+            Some((badge, item.text.clone(), item.multi_select, item.options.clone(), lq.checked.clone(), lq.step + 1 >= total))
+        }) else {
+            self.clear_question();
+            return;
+        };
+        self.machines.borrow_mut().clear();
+        self.set_note("", false);
+        self.set_label(&self.question_step, &step_label);
+        self.set_label(&self.question_label, &q_text);
+        self.question_header.set_visible(true);
+
+        omui::clear(&self.options);
+        let mut labels = Vec::with_capacity(options.len());
+        for (index, opt) in options.iter().enumerate() {
+            labels.push(opt.label.clone());
+            let make_line = |text: &str| gtk::Label::builder().label(text).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build();
+            let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            words.append(&make_line(&opt.label));
+            if let Some(description) = &opt.description {
+                let meaning = make_line(description);
+                meaning.add_css_class("bar-option-meaning");
+                words.append(&meaning);
+            }
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            if multi_select {
+                let is_checked = checked.contains(&index);
+                let box_mark = gtk::Label::builder()
+                    .label(if is_checked { "✓" } else { "" })
+                    .valign(gtk::Align::Center)
+                    .halign(gtk::Align::Center)
+                    .css_classes(["bar-option-check"])
+                    .build();
+                if is_checked {
+                    box_mark.add_css_class("checked");
+                }
+                box_mark.set_accessible_role(gtk::AccessibleRole::Presentation);
+                row.append(&box_mark);
+            }
+            if index < NUMBERED {
+                let number = gtk::Label::builder().label((index + 1).to_string()).valign(gtk::Align::Start).css_classes(["bar-option-key"]).build();
+                number.set_accessible_role(gtk::AccessibleRole::Presentation);
+                row.append(&number);
+            }
+            row.append(&words);
+            let button = gtk::Button::builder().child(&row).css_classes(["chip"]).focus_on_click(false).build();
+            if checked.contains(&index) {
+                button.add_css_class("selected");
+            }
+            button.update_property(&[Property::Label(&opt.label)]);
+            let this = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.pick(index);
+                }
+            });
+            self.options.append(&button);
+        }
+        if multi_select {
+            let label = if is_last { "Confirm" } else { "Next" };
+            let submit = gtk::Button::builder().label(label).css_classes(["chip", "bar-question-submit"]).focus_on_click(false).build();
+            submit.update_property(&[Property::Label(label)]);
+            let this = Rc::downgrade(self);
+            submit.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.confirm_multi_step();
+                }
+            });
+            self.options.append(&submit);
+        }
+        self.options.set_visible(!labels.is_empty() || multi_select);
+        *self.offered.borrow_mut() = labels;
+        self.choice.set(0);
+        self.choose(0);
+        self.entry.set_text("");
+        self.entry.set_placeholder_text(Some(ANSWER));
+        if !self.away.get() {
+            self.entry.set_visible(true);
+            self.entry.grab_focus();
+        }
+        self.shape();
+        self.tell();
+    }
+
+    /// Toggle an option checkbox on a multi-select question without submitting yet.
+    fn toggle_checked(self: &Rc<Self>, index: usize) {
+        let is_selected = {
+            let mut active = self.active_question.borrow_mut();
+            let Some(lq) = active.as_mut() else { return };
+            let Some(item) = lq.question.questions.get(lq.step) else { return };
+            if !item.multi_select || index >= item.options.len() {
+                return;
+            }
+            if lq.checked.contains(&index) {
+                lq.checked.remove(&index);
+                false
+            } else {
+                lq.checked.insert(index);
+                true
+            }
+        };
+        // Update chip visual class and checkbox glyph in-place.
+        let mut child = self.options.first_child();
+        let mut i = 0;
+        while let Some(widget) = child {
+            if i == index {
+                omui::set_class(&widget, "selected", is_selected);
+                if let Some(button) = widget.downcast_ref::<gtk::Button>()
+                    && let Some(row) = button.child().and_then(|c| c.downcast::<gtk::Box>().ok())
+                    && let Some(mark) = row.first_child().and_then(|c| c.downcast::<gtk::Label>().ok())
+                {
+                    mark.set_text(if is_selected { "✓" } else { "" });
+                    omui::set_class(&mark, "checked", is_selected);
+                }
+                break;
+            }
+            child = widget.next_sibling();
+            i += 1;
+        }
+    }
+
+    fn confirm_multi_step(self: &Rc<Self>) {
+        let typed = self.entry.text().trim().to_string();
+        let (values, other) = {
+            let active = self.active_question.borrow();
+            let Some(lq) = active.as_ref() else { return };
+            let Some(item) = lq.question.questions.get(lq.step) else { return };
+            let mut vals: Vec<String> =
+                item.options.iter().enumerate().filter(|(idx, _)| lq.checked.contains(idx)).map(|(_, opt)| opt.value.clone()).collect();
+            if vals.is_empty()
+                && typed.is_empty()
+                && let Some(opt) = item.options.get(self.choice.get())
+            {
+                vals.push(opt.value.clone());
+            }
+            (vals, (!typed.is_empty()).then_some(typed))
+        };
+        if values.is_empty() && other.is_none() {
+            return;
+        }
+        self.record_step_answer(values, other);
+    }
+
+    /// Record the answer for the current question step and either advance to the next question or submit all answers.
+    fn record_step_answer(self: &Rc<Self>, selected: Vec<String>, other: Option<String>) {
+        let submission = {
+            let mut active = self.active_question.borrow_mut();
+            let Some(lq) = active.as_mut() else { return };
+            let Some(item) = lq.question.questions.get(lq.step) else { return };
+            let mut entry = serde_json::Map::new();
+            if !selected.is_empty() {
+                entry.insert("selected".to_string(), json!(selected));
+            }
+            if let Some(text) = other.filter(|s| !s.is_empty()) {
+                entry.insert("other".to_string(), json!(text));
+            }
+            lq.answers.insert(item.id.clone(), Value::Object(entry));
+            lq.checked.clear();
+            if lq.step + 1 < lq.question.questions.len() {
+                lq.step += 1;
+                None
+            } else {
+                Some(json!({ "id": lq.question.id, "answers": lq.answers }))
+            }
+        };
+        match submission {
+            Some(payload) => self.submit_answer(payload),
+            None => self.render_question_step(),
+        }
+    }
+
+    fn submit_answer(self: &Rc<Self>, payload: Value) {
+        if self.busy_answer.replace(true) {
+            return;
+        }
+        let answered_id = payload["id"].as_str().unwrap_or_default().to_string();
+        let owned_turn = self.live.borrow().is_some();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let result = api::call("POST", "/api/conversation/answer".to_string(), Some(payload)).await;
+            this.busy_answer.set(false);
+            match result {
+                Ok(body) => {
+                    // If the live turn's SSE stream already delivered `question_answered` (or ended),
+                    // do not wipe the streamed reply or re-settle over the echoed answer.
+                    let still_waiting = this.active_question.borrow().as_ref().is_some_and(|lq| lq.question.id == answered_id);
+                    if still_waiting {
+                        let summary = body["summary"].as_str().unwrap_or_default().to_string();
+                        this.finish_answered(&summary);
+                        if !owned_turn && this.live.borrow().is_none() {
+                            this.settle().await;
+                        }
+                    }
+                }
+                Err(error) => this.note(&error, true),
+            }
+        });
+    }
+
+    fn finish_answered(&self, summary: &str) {
+        self.clear_question();
+        if !summary.is_empty() {
+            self.set_label(&self.asked, summary);
+        }
+        self.text.borrow_mut().clear();
+        self.set_said("");
+        if self.live.borrow().is_some() {
+            self.set_note("Thinking…", false);
+            self.sent();
+        } else {
+            self.set_note("", false);
+        }
+        self.shape();
+        self.tell();
+    }
+
+    /// The rows under what is on screen, each a button: the machines whose ghost can be used.
     fn rows(self: &Rc<Self>, offered: &[Offered], machines: Vec<GhostAddress>) {
         omui::clear(&self.options);
         let labels: Vec<String> = offered.iter().map(|(label, _)| label.clone()).collect();
@@ -1383,13 +1674,7 @@ impl Bar {
                 meaning.add_css_class("bar-option-meaning");
                 words.append(&meaning);
             }
-            // The key that gives it, before it: a question's answers only, and as many as there are number keys.
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            if machines.is_empty() && index < NUMBERED {
-                let number = gtk::Label::builder().label((index + 1).to_string()).valign(gtk::Align::Start).css_classes(["bar-option-key"]).build();
-                number.set_accessible_role(gtk::AccessibleRole::Presentation);
-                row.append(&number);
-            }
             row.append(&words);
             let button = gtk::Button::builder().child(&row).css_classes(["chip"]).focus_on_click(false).build();
             button.update_property(&[Property::Label(text)]);
@@ -1408,15 +1693,24 @@ impl Bar {
         self.choose(0);
     }
 
-    /// The row at `index` is chosen: that machine's ghost is the one to use, or that answer is given. The prompt's
-    /// own row, under the last, is neither.
+    /// The row at `index` is chosen: that machine's ghost is the one to use, or that question answer is picked/toggled.
     fn pick(self: &Rc<Self>, index: usize) {
-        let machine = self.machines.borrow().get(index).cloned();
-        let answer = self.offered.borrow().get(index).cloned();
-        match (machine, answer) {
-            (Some(address), _) => self.use_ghost(address),
-            (None, Some(answer)) if self.machines.borrow().is_empty() => self.send(answer),
-            _ => {}
+        if let Some(address) = self.machines.borrow().get(index).cloned() {
+            return self.use_ghost(address);
+        }
+        if self.is_multi_select() {
+            self.toggle_checked(index);
+            return;
+        }
+        let value = self
+            .active_question
+            .borrow()
+            .as_ref()
+            .and_then(|lq| lq.question.questions.get(lq.step))
+            .and_then(|item| item.options.get(index))
+            .map(|opt| opt.value.clone());
+        if let Some(val) = value {
+            self.record_step_answer(vec![val], None);
         }
     }
 
@@ -1453,9 +1747,9 @@ impl Bar {
         });
     }
 
-    /// Whether the arrows and Enter are for the open question's answers: they are on screen and nothing is typed.
+    /// Whether the arrows and Enter are for the open question's answers (or machine picker): visible and nothing typed.
     fn choosing(&self) -> bool {
-        self.options.get_visible() && self.live.borrow().is_none() && self.entry.text().is_empty()
+        self.options.get_visible() && self.entry.text().is_empty() && (self.has_question() || self.live.borrow().is_none())
     }
 
     /// Move `by` from the answer the arrows are on, and mark where they land. Under the last answer is the prompt,
@@ -1490,13 +1784,20 @@ impl Bar {
     }
 
     fn ask(self: &Rc<Self>) {
-        let mut prompt = self.entry.text().trim().to_string();
-        // Enter on the open question with nothing typed gives the answer the arrows are on.
-        if prompt.is_empty() && self.choosing() {
-            if !self.machines.borrow().is_empty() {
-                return self.pick(self.choice.get());
+        let prompt = self.entry.text().trim().to_string();
+        if self.has_question() {
+            if self.is_multi_select() {
+                self.confirm_multi_step();
+            } else if !prompt.is_empty() {
+                self.record_step_answer(Vec::new(), Some(prompt));
+            } else if self.choice.get() < self.offered.borrow().len() {
+                self.pick(self.choice.get());
             }
-            prompt = self.offered.borrow().get(self.choice.get()).cloned().unwrap_or_default();
+            return;
+        }
+        // Enter on the machine picker with nothing typed picks the highlighted machine.
+        if prompt.is_empty() && self.choosing() && !self.machines.borrow().is_empty() {
+            return self.pick(self.choice.get());
         }
         if prompt.is_empty() {
             // Nothing to send: Enter opens the document the answer on screen changed, in the owner's program for it,
@@ -1520,11 +1821,11 @@ impl Bar {
         self.at.set(None);
         self.failed.set(false);
         self.set_cards(&[], &[]);
+        self.set_steps(&[]);
         self.text.borrow_mut().clear();
         self.set_said("");
-        self.options.set_visible(false);
-        self.offered.borrow_mut().clear();
         self.machines.borrow_mut().clear();
+        self.clear_question();
         self.seen.set(false);
         self.set_label(&self.asked, &prompt);
         self.set_note("Thinking…", false);
@@ -1607,6 +1908,8 @@ impl Bar {
     /// The turn's stream has ended: all it said is drawn, and the conversation read again.
     fn ended(self: &Rc<Self>) {
         *self.live.borrow_mut() = None;
+        self.clear_question();
+        self.set_steps(&[]);
         self.dirty.set(false);
         self.say(&self.text.borrow());
         if !self.status.has_css_class("error") {
@@ -1624,6 +1927,7 @@ impl Bar {
             // A follow-up is an exchange of its own, as it is in the transcript.
             "owner_message" => {
                 self.set_cards(&[], &[]);
+                self.set_steps(&[]);
                 self.set_label(&self.asked, event["text"].as_str().unwrap_or_default());
                 self.text.borrow_mut().clear();
                 self.dirty.set(true);
@@ -1637,7 +1941,27 @@ impl Bar {
                     self.note(text.trim(), false);
                 }
             }
-            "tool_execution_start" => self.note(&call_shown(event), false),
+            "tool_execution_start" => {
+                let name = event["toolName"].as_str().unwrap_or_default();
+                let args = event.get("arguments").unwrap_or(&Value::Null);
+                if let Some(steps) = steps_of(name, args) {
+                    self.set_steps(&steps);
+                }
+                if !self.has_question() {
+                    self.note(&call_shown(event), false);
+                }
+            }
+            "question" => {
+                if let Some(question) = OwnerQuestion::from_json(&event["question"]) {
+                    self.show_question(question);
+                }
+            }
+            "question_answered" => {
+                if self.has_question() {
+                    let summary = event["summary"].as_str().unwrap_or_default();
+                    self.finish_answered(summary);
+                }
+            }
             // Each thing the ghost says is a paragraph of its own under the one before.
             "text_start" => {
                 let mut text = self.text.borrow_mut();
@@ -1648,7 +1972,9 @@ impl Bar {
             "text_delta" => {
                 self.text.borrow_mut().push_str(event["delta"].as_str().unwrap_or_default());
                 self.dirty.set(true);
-                self.note("", false);
+                if !self.has_question() {
+                    self.note("", false);
+                }
             }
             // What the ghost looked at, once the pass has ended: the cards under what it said.
             "sources" => {
@@ -1709,25 +2035,17 @@ mod tests {
     }
 
     #[test]
-    fn a_question_is_shown_without_the_answers_numbered_under_it() {
-        let conversation = json!({ "question": { "options": [{ "label": "The north pier", "description": "Ten minutes' walk" }, { "label": "The south pier" }, { "description": "no label" }] } });
-        let offered = offered_by(&conversation);
-        assert_eq!(offered, [("The north pier".to_string(), Some("Ten minutes' walk".to_string())), ("The south pier".to_string(), None)]);
-        // The answers are listed as the daemon lists them, each with what it means.
-        let said = "I found two.\n\nWhich pier?\n\n1. The north pier: Ten minutes' walk\n2. The south pier";
-        assert_eq!(without_answers(said, &offered), "I found two.\n\nWhich pier?");
-        // Anything else the ghost said is left as it is.
-        assert_eq!(without_answers("Which pier?", &offered), "Which pier?");
-        assert_eq!(without_answers("1. The north pier\n2. The south pier\n\nWhich?", &offered), "1. The north pier\n2. The south pier\n\nWhich?");
-        assert_eq!(offered_by(&json!({ "question": null })), []);
-    }
-
-    #[test]
-    fn a_running_call_is_shown_by_its_description() {
-        let start = |arguments: Value| json!({ "type": "tool_execution_start", "toolName": "bash", "arguments": arguments });
-        assert_eq!(call_shown(&start(json!({ "command": "gcalcli agenda", "description": "Reading your calendar" }))), "Reading your calendar");
-        assert_eq!(call_shown(&start(json!({ "command": "gcalcli agenda\n--tsv" }))), "$ gcalcli agenda");
-        assert_eq!(call_shown(&json!({ "toolName": "question", "arguments": { "question": "Which?" } })), "Asking you");
+    fn a_running_call_is_shown_across_all_agy_tools() {
+        let start = |name: &str, arguments: Value| json!({ "type": "tool_execution_start", "toolName": name, "arguments": arguments });
+        assert_eq!(
+            call_shown(&start("bash", json!({ "command": "gcalcli agenda", "description": "Reading your calendar" }))),
+            "Reading your calendar"
+        );
+        assert_eq!(call_shown(&start("bash", json!({ "command": "gcalcli agenda\n--tsv" }))), "$ gcalcli agenda");
+        assert_eq!(call_shown(&start("ask_question", json!({ "questions": [{ "question": "Which?" }] }))), "Asking you");
+        assert_eq!(call_shown(&start("read_file", json!({ "Path": "/home/x/Documents/Notes/Ferry.md" }))), "Reading Ferry.md");
+        assert_eq!(call_shown(&start("search_web", json!({ "query": "ferry times" }))), "Searching web: ferry times");
+        assert_eq!(call_shown(&start("update_steps", json!({ "steps": [{ "title": "Check", "status": "in_progress" }] }))), "Steps (0/1): Check");
         assert_eq!(call_shown(&json!({ "toolName": "bash" })), "Running…");
     }
 
@@ -1812,16 +2130,18 @@ mod tests {
     #[test]
     fn prompt_and_panel_footers_surface_only_contextual_cues() {
         // Fresh empty prompt: no inline key noise.
-        assert_eq!(prompt_hint(false, false, 0, None), "");
+        assert_eq!(prompt_hint(false, false, false, 0, None), "");
         // Idle prompt with prior turns: only the non-obvious history cue.
-        assert_eq!(prompt_hint(false, false, 3, None), "↑ earlier");
+        assert_eq!(prompt_hint(false, false, false, 3, None), "↑ earlier");
         // While stepping through turns, the panel owns the counter so the prompt stays quiet.
-        assert_eq!(prompt_hint(false, false, 3, Some(1)), "");
-        // Open question / machine picker: option chips carry their own keycaps, even after typing begins.
-        assert_eq!(prompt_hint(false, true, 3, None), "");
+        assert_eq!(prompt_hint(false, false, false, 3, Some(1)), "");
+        // Single-select question / machine picker: option chips carry their own keycaps, even mid-turn.
+        assert_eq!(prompt_hint(false, true, false, 3, None), "");
+        assert_eq!(prompt_hint(true, true, false, 3, None), "");
+        // Multi-select question: surface the Space toggle + Enter confirm cue.
+        assert_eq!(prompt_hint(true, true, true, 3, None), "Space toggle · Enter confirm");
         // Mid-turn prompt (follow-up): only Ctrl+C stop.
-        assert_eq!(prompt_hint(true, false, 3, None), "Ctrl+C stop");
-        assert_eq!(prompt_hint(true, true, 3, Some(0)), "Ctrl+C stop");
+        assert_eq!(prompt_hint(true, false, false, 3, None), "Ctrl+C stop");
 
         // Panel turn counter appears only while stepping through history.
         assert_eq!(turn_counter(None, 3), "");

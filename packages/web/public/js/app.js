@@ -9,7 +9,7 @@ import { api, base, label, normalizeHost, request, seg, shortName, tailnetOf } f
 import * as push from "./push.js";
 import { load, save } from "./store.js";
 import { asking, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, worked } from "./thread.js";
-import { toolCall } from "./tool-call.js";
+import { stepsOf, toolCall } from "./tool-call.js";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, className, text) => {
@@ -361,7 +361,7 @@ window.addEventListener("hashchange", () => {
 
 // ── A machine's chat ────────────────────────────────────────────────────────
 
-const log = $("log"), prompt = $("prompt"), earlier = $("earlier"), typing = $("typing");
+const log = $("log"), prompt = $("prompt"), earlier = $("earlier"), liveSteps = $("live-steps"), typing = $("typing");
 let events = null;
 /** The transcript read so far: the messages from `offset` (counted from the oldest) to the newest. */
 let page = { loaded: false, offset: 0, messages: [] };
@@ -386,8 +386,10 @@ const turnHere = () => !!turn && turn.host === route;
 /** This page's turn is here and its bubbles are on screen. */
 const liveHere = () => turnHere() && turn.shown;
 const runningHere = () => turnHere() || !!conv()?.running;
-/** The ghost's question, while it waits for the owner's answer. */
-const openQuestion = () => (owner() && !turnHere() ? conv()?.question : null) || null;
+/** The ghost's live mid-turn question, while it waits for the owner's answer. */
+const openQuestion = () => (owner() ? (turnHere() ? turn.question : conv()?.question) : null) || null;
+/** Draft selections/inputs for the active question, keyed by question.id so redraws never reset taps. */
+let questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
 /** The reader is at the newest message, so the thread follows what arrives; scrolled up, it stays put. */
 let following = true;
 const atBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 80;
@@ -424,8 +426,11 @@ function openChat() {
   unreadable = false;
   nodes.clear();
   following = true;
-  log.replaceChildren(earlier, typing);
+  log.replaceChildren(earlier, liveSteps, typing);
   earlier.hidden = true;
+  liveSteps.hidden = true;
+  liveSteps.replaceChildren();
+  questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
   show("");
   clearTray();
   $("chat-tools").open = false;
@@ -730,15 +735,32 @@ function fillHook(node, item) {
   node.replaceChildren(note);
 }
 
-/** One part of a ghost's working, drawn into `node`: its reasoning, a handoff note, or a command with all it printed. */
+function renderStepList(items) {
+  const list = el("ul", "step-list");
+  for (const item of items) {
+    const li = el("li", "step-item step-" + (item.status === "in_progress" ? "active" : item.status));
+    li.append(el("span", "step-glyph", item.glyph), el("span", "", item.title));
+    list.append(li);
+  }
+  return list;
+}
+
+/** One part of a ghost's working, drawn into `node`: its reasoning, a handoff note, a checklist, or a tool call with output. */
 function fillStep(node, step) {
-  if (step.type !== "call") {
+  if (step.type === "thinking" || step.type === "handoff") {
     node.className = "thinking";
     node.textContent = (step.type === "handoff" ? "Handoff note\n\n" : "") + step.text;
     return;
   }
+  if (step.type === "steps") {
+    node.className = "tool tool-steps" + (step.failed ? " failed-call" : "");
+    node.replaceChildren(el("pre", "tool-command", step.line), renderStepList(step.items));
+    return;
+  }
   node.className = "tool" + (step.failed ? " failed-call" : "");
-  if (!node.firstChild) node.append(el("pre", "tool-command"), el("pre", "tool-output"));
+  if (node.children.length !== 2 || !node.firstChild?.classList?.contains("tool-command") || !node.lastChild?.classList?.contains("tool-output")) {
+    node.replaceChildren(el("pre", "tool-command"), el("pre", "tool-output"));
+  }
   const [command, output] = node.children;
   command.textContent = step.line;
   // Only new output touches the element, so a reader's place in a long one holds.
@@ -900,16 +922,28 @@ function draw() {
   } else if (!emptyNode) {
     const empty = $("empty-log").content.firstElementChild.cloneNode(true);
     empty.querySelector("span").textContent = owner() ? "Say something to your ghost." : "Nothing here yet.";
-    typing.before(empty);
+    liveSteps.before(empty);
   }
   drawTyping();
   if (stick) toBottom();
 }
 
-/** The ghost at work, as a messaging app shows someone typing: the command running now and for how long. */
+/** The ghost at work, as a messaging app shows someone typing: the live checklist, active tool, and elapsed time. */
 let clock = 0, clockSince = 0;
 function drawTyping() {
   const mine = liveHere() ? turn : null;
+  const steps = mine?.steps;
+  if (Array.isArray(steps) && steps.length) {
+    const sig = JSON.stringify(steps);
+    if (liveSteps.drawn !== sig) {
+      liveSteps.drawn = sig;
+      liveSteps.replaceChildren(renderStepList(steps));
+    }
+    liveSteps.hidden = false;
+  } else {
+    liveSteps.drawn = "";
+    liveSteps.hidden = true;
+  }
   typing.hidden = mine ? mine.quiet : !conv()?.running;
   if (typing.hidden) {
     if (clock) { clearInterval(clock); clock = 0; clockSince = 0; }
@@ -932,6 +966,151 @@ function drawTyping() {
   }
 }
 
+function questionItemsOf(question) {
+  if (Array.isArray(question?.questions) && question.questions.length) return question.questions;
+  return [{
+    id: "q1",
+    text: question?.text || "",
+    multiSelect: !!question?.multiSelect,
+    allowOther: question?.allowOther !== false,
+    options: Array.isArray(question?.options) ? question.options : [],
+  }];
+}
+
+async function sendAnswer(host, payload) {
+  if (questionDraft.submitting) return;
+  questionDraft.submitting = true;
+  show("");
+  try {
+    await api(host, "/conversation/answer", { method: "POST", body: payload });
+    if (route === host) {
+      prompt.value = "";
+      grow();
+      if (turnHere()) turn.question = null;
+      if (conv()) conv().question = null;
+      questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
+      drawMeta();
+    }
+  } catch (error) {
+    questionDraft.submitting = false;
+    throw error;
+  }
+}
+
+function renderQuestion(question) {
+  const box = $("question"), textEl = $("question-text"), options = $("question-options");
+  box.hidden = !question;
+  if (!question) {
+    questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
+    options.replaceChildren();
+    return;
+  }
+  const qid = question.id || question.text;
+  if (questionDraft.id !== qid) {
+    questionDraft = { id: qid, selections: new Map(), others: new Map(), submitting: false };
+  }
+  const items = questionItemsOf(question);
+  const host = route;
+  const makeChip = (q, opt, index, multi, selectedSet, onPick) => {
+    const value = typeof opt.value === "string" && opt.value ? opt.value : opt.label;
+    const isSelected = selectedSet.has(value);
+    const labelText = (multi ? (isSelected ? "✓ " : "○ ") : "") + opt.label;
+    const cls = isSelected ? "selected" : index === 0 ? "recommended" : "";
+    const button = el("button", cls, labelText);
+    if (opt.description) button.append(el("small", "", opt.description));
+    button.type = "button";
+    if (multi) button.setAttribute("aria-pressed", String(isSelected));
+    button.onclick = () => onPick(value, button, opt);
+    return button;
+  };
+
+  options.replaceChildren();
+  if (items.length === 1) {
+    const q = items[0];
+    options.className = "question-options";
+    textEl.textContent = q.text;
+    textEl.hidden = !q.text;
+    const selectedSet = questionDraft.selections.get(q.id) || new Set();
+    questionDraft.selections.set(q.id, selectedSet);
+    for (const [index, opt] of (q.options || []).entries()) {
+      const btn = makeChip(q, opt, index, !!q.multiSelect, selectedSet, (value) => {
+        if (q.multiSelect) {
+          if (selectedSet.has(value)) selectedSet.delete(value);
+          else selectedSet.add(value);
+          renderQuestion(question);
+        } else {
+          sendAnswer(host, { id: question.id, answers: { [q.id]: { selected: [value] } } }).catch(show);
+        }
+      });
+      options.append(btn);
+    }
+    if (q.multiSelect) {
+      const sendBtn = el("button", "question-submit", "Send answer");
+      sendBtn.type = "button";
+      sendBtn.onclick = () => {
+        const entry = {};
+        if (selectedSet.size) entry.selected = [...selectedSet];
+        const typed = prompt.value.trim();
+        if (typed) entry.other = typed;
+        if (!entry.selected && !entry.other) return;
+        sendAnswer(host, { id: question.id, answers: { [q.id]: entry } }).catch(show);
+      };
+      options.append(sendBtn);
+    }
+    return;
+  }
+
+  // Multiple questions in one `ask_question` call: stacked cards with one Submit button.
+  textEl.hidden = true;
+  options.className = "";
+  for (const [qIndex, q] of items.entries()) {
+    const group = el("div", "question-group");
+    group.append(el("div", "question-group-title", `${qIndex + 1}. ${q.text}`));
+    const chips = el("div", "question-options");
+    const selectedSet = questionDraft.selections.get(q.id) || new Set();
+    questionDraft.selections.set(q.id, selectedSet);
+    for (const [index, opt] of (q.options || []).entries()) {
+      const btn = makeChip(q, opt, index, !!q.multiSelect, selectedSet, (value) => {
+        if (q.multiSelect) {
+          if (selectedSet.has(value)) selectedSet.delete(value);
+          else selectedSet.add(value);
+        } else {
+          selectedSet.clear();
+          selectedSet.add(value);
+        }
+        renderQuestion(question);
+      });
+      chips.append(btn);
+    }
+    group.append(chips);
+    if (q.allowOther !== false) {
+      const otherInput = el("input", "question-other");
+      otherInput.type = "text";
+      otherInput.placeholder = "Other…";
+      otherInput.value = questionDraft.others.get(q.id) || "";
+      otherInput.oninput = () => questionDraft.others.set(q.id, otherInput.value);
+      group.append(otherInput);
+    }
+    options.append(group);
+  }
+  const submitAll = el("button", "question-submit", "Send answers");
+  submitAll.type = "button";
+  submitAll.onclick = () => {
+    const answers = {};
+    for (const q of items) {
+      const entry = {};
+      const sel = questionDraft.selections.get(q.id);
+      if (sel?.size) entry.selected = [...sel];
+      const other = (questionDraft.others.get(q.id) || "").trim();
+      if (other) entry.other = other;
+      if (entry.selected || entry.other) answers[q.id] = entry;
+    }
+    if (!Object.keys(answers).length) return;
+    sendAnswer(host, { id: question.id, answers }).catch(show);
+  };
+  options.append(submitAll);
+}
+
 /** The header, the ghost's open question, and what the composer offers. */
 function drawMeta() {
   const m = machineOf(route);
@@ -942,23 +1121,7 @@ function drawMeta() {
   document.title = machineName() + " · SummonGhost";
   $("chat-tools").hidden = !owner() || !c?.messageCount;
   const question = openQuestion();
-  $("question").hidden = !question;
-  if (question) {
-    // The ghost's reply says its question; the panel does not repeat the last bubble.
-    $("question-text").textContent = question.text;
-    $("question-text").hidden = !!pageThread().at(-1)?.text?.includes(question.text);
-    const options = $("question-options");
-    options.replaceChildren();
-    for (const option of question.options || []) {
-      // The ghost lists the answer it recommends first.
-      const button = el("button", options.childElementCount ? "" : "recommended", option.label);
-      // What choosing it means, under its label.
-      if (option.description) button.append(el("small", "", option.description));
-      button.type = "button";
-      button.onclick = () => { prompt.value = option.label; grow(); submit().catch(show); };
-      options.append(button);
-    }
-  }
+  renderQuestion(question);
   prompt.placeholder = question ? "Type something" : runningHere() ? "Add to this turn" : m.cloud ? "Message (cloud model)" : "Message";
   if (!turnHere()) {
     if (c?.running) readQueue().catch(() => {});
@@ -1126,6 +1289,17 @@ async function submit() {
   refresh();
   const host = route;
   try {
+    const activeQuestion = openQuestion();
+    if (activeQuestion && questionItemsOf(activeQuestion).length === 1 && !pending.length) {
+      const q = questionItemsOf(activeQuestion)[0];
+      const typedText = prompt.value.trim();
+      const selectedSet = questionDraft.selections.get(q.id);
+      const payload = q.multiSelect && selectedSet?.size
+        ? { id: activeQuestion.id, answers: { [q.id]: { selected: [...selectedSet], ...(typedText ? { other: typedText } : {}) } } }
+        : { id: activeQuestion.id, text: typedText };
+      await sendAnswer(host, payload);
+      return;
+    }
     const message = await compose(host);
     if (route !== host) return;
     if (runningHere() && (await queue(host, message))) return;
@@ -1194,7 +1368,7 @@ async function stop() {
 }
 
 async function send(host, message, unlock) {
-  const mine = { host, shown: route === host, messages: [], now: null, quiet: false };
+  const mine = { host, shown: route === host, messages: [], now: null, quiet: false, question: null, steps: null };
   fold(mine.messages, { type: "owner_message", text: message });
   // The turn is this page's before the machine hears of it: a transcript read crossing the request would show the message twice.
   turn = mine;
@@ -1226,13 +1400,25 @@ async function send(host, message, unlock) {
     for await (const ev of turnEvents(response)) {
       const notice = fold(mine.messages, ev);
       if (notice) mine.now = { text: notice, since: Date.now() };
-      else if (ev.type === "tool_execution_start") mine.now = { text: toolCall(ev.toolName, ev.arguments), since: Date.now() };
-      else if (ev.type === "tool_execution_end" || ev.type === "pass") mine.now = null;
+      else if (ev.type === "tool_execution_start") {
+        const checklist = stepsOf(ev.toolName, ev.arguments);
+        if (checklist) mine.steps = checklist;
+        mine.now = { text: toolCall(ev.toolName, ev.arguments), since: Date.now() };
+      } else if (ev.type === "tool_execution_end" || ev.type === "pass") mine.now = null;
+      else if (ev.type === "question") {
+        mine.question = ev.question || null;
+        mine.now = { text: "Asking you", since: Date.now() };
+        mine.quiet = false;
+      } else if (ev.type === "question_answered") {
+        mine.question = null;
+        mine.now = null;
+      }
       // Words mean the ghost is answering, and a stop hook runs once the reply is complete: neither needs a busy line.
       if (ev.type === "text_start" || ev.type === "text_delta" || (ev.type === "hook_start" && ev.event === "session_stop")) mine.quiet = true;
-      else if (["pass", "thinking", "tool_execution_start", "owner_message"].includes(ev.type)) mine.quiet = false;
+      else if (["pass", "thinking", "tool_execution_start", "owner_message", "question"].includes(ev.type)) mine.quiet = false;
       if (!mine.shown) continue; // Drained off screen: the transcript shows it when read again.
       if (ev.type === "queue") showQueue(ev.followUp || []);
+      else if (ev.type === "question" || ev.type === "question_answered") { drawMeta(); scheduleDraw(); }
       else scheduleDraw();
     }
   } finally {

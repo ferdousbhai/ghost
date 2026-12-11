@@ -10,14 +10,16 @@ this page is how it behaves.
 
 Nothing of it stays on screen. The prompt goes when a question is sent. The
 answer stays until the owner puts the bar away: all of it, as Markdown,
-scrolling past about half the screen's height, with the command that is
-running as one status line. Reasoning, commands and what they printed are not
-in it: `ghost show` lists them. The ghost's open question is shown with the
-answers it offers as buttons under it, each with what it means under its
-label, and not also written out. The arrow keys move among them while nothing is typed, and
-`Enter` or a click gives one. Any other answer is typed into the prompt,
-which is there under them as their last row and says "Type something";
-what is typed is what `Enter` gives.
+scrolling past about half the screen's height, with the active `agy` tool as one
+status line and live `update_steps` progress as a compact checklist. Reasoning,
+commands and what they printed are not in it: `ghost show` lists them. A live
+mid-turn `ask_question` elicitation is shown with its question header and option
+chips under it (single-select, multi-select checkboxes, or multi-question steps).
+The arrow keys move among them while nothing is typed; `Enter`, a click, or
+`1`–`9` picks an option (or toggles a multi-select option, with `Space`/`1`–`9`
+toggling and `Enter` confirming). Any other answer is typed into the prompt,
+which stays under them as their last row and says "Type something";
+what is typed is submitted when `Enter` is pressed.
 
 The prompt sits just above where Omarchy's dictation shows what it hears, so
 neither covers the other. It is a two-row composer card matching the answer
@@ -39,7 +41,8 @@ with the turn counter (`N / M`) while stepping through history and a Copy button
 | `Ctrl+C` | As in a terminal: stops the running turn; with none, empties the prompt; with nothing to empty, puts the bar away. |
 | `Up`, `Down` (`Page Up`, `Page Down`) | Back and forth through the conversation's newest messages, an exchange at a time. With a question open and nothing typed, the arrows (`Left` and `Right` too) are on its answers, and the page keys still go through the conversation. |
 | A click on the capsule | When put away mid-turn, the bar shrinks to a capsule with no keyboard: a click on it, or the key that summons the bar, makes it whole again. Its × sends it off the screen. |
-| `1` to `9` | With a question open and nothing typed, gives the answer of that number. |
+| `1` to `9` | With a question open and nothing typed, gives (single-select) or toggles (multi-select) the answer of that number. |
+| `Space` | With a multi-select question open and nothing typed, toggles the highlighted answer. |
 | `Ctrl+Shift+C` | Copies the answer on screen, as the ghost wrote it. |
 | `Ctrl+Q` | Ends the bar. |
 

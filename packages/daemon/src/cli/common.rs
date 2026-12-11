@@ -14,6 +14,15 @@ pub(crate) fn stdin_text(stdin: &mut Stdin, cap: Option<u64>) -> Result<String, 
     }
 }
 
+/// One trimmed line typed at an interactive terminal prompt (empty on EOF or blank line).
+pub(crate) fn typed_line(reader: &mut dyn Read) -> String {
+    let (mut line, mut byte) = (Vec::new(), [0u8; 1]);
+    while reader.read(&mut byte).is_ok_and(|read| read == 1) && byte[0] != b'\n' {
+        line.push(byte[0]);
+    }
+    String::from_utf8_lossy(&line).trim().to_string()
+}
+
 /// A file named on the command line, read before ghostd is asked: one that
 /// cannot be read is a usage error.
 pub(crate) fn read_argument_file(path: &str) -> Result<String, CliError> {
