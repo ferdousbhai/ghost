@@ -11,8 +11,6 @@ use std::time::Duration;
 /// The web apps admitted to call this daemon with a tailnet identity (CONTRACTS.md "Daemon HTTP API").
 const DEFAULT_REMOTE_APPS: &[&str] = &["https://summonghost.com"];
 pub const DEFAULT_PORT: u16 = 7717;
-/// The context a conversation is bounded by while what answers has not said its own.
-pub const DEFAULT_CONTEXT: u64 = 32_768;
 
 /// Who may reach the daemon through `tailscale serve`: `owner` is the login
 /// that owns the ghost (default: the login this node belongs to), the only
@@ -83,11 +81,10 @@ pub struct DaemonConfig {
     pub remote: RemoteConfig,
     /// The config file read; it need not exist.
     pub config_path: PathBuf,
-    pub hooks_path: PathBuf,
-    /// The cloud model the owner named (`"model": "<provider>/<model>"`); None means a model on this machine answers.
-    pub cloud_model: Option<String>,
+    /// The `agy` model id the owner named (`"model": "<model-id>"`); None uses `agy`'s default model.
+    pub model: Option<String>,
     /// The decision model the owner named (`"decisionModel": "<provider>/<model>"`, including `"llama.cpp/<model>"`);
-    /// None means local automatic resolution (`llama.cpp` router, else Omarchy's local engine).
+    /// None means local automatic resolution (`llama.cpp` router).
     pub decision_model: Option<String>,
     /// Where the `ghost` command and the bar find the ghost when it is not
     /// this machine's: `$GHOST_AT`, else the file's `ghost`. ghostd reads
@@ -177,7 +174,7 @@ struct ConfigFile {
     home: Option<String>,
     owner: Option<String>,
     apps: Option<Vec<String>>,
-    cloud_model: Option<String>,
+    model: Option<String>,
     decision_model: Option<String>,
     ghost: Option<GhostAddress>,
     events: BTreeMap<String, Vec<String>>,
@@ -337,15 +334,12 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
         }
     }
     if let Some(model) = file.get("model") {
-        config.cloud_model = model
-            .as_str()
-            .and_then(model_choice)
-            .ok_or_else(|| format!("{shown}: \"model\" must be \"local\" or a cloud model, \"<provider>/<model>\"."))?;
+        config.model = model.as_str().and_then(model_choice).ok_or_else(|| format!("{shown}: \"model\" must be \"default\" or a valid model id."))?;
     }
     if let Some(model) = file.get("decisionModel") {
         config.decision_model = model
             .as_str()
-            .and_then(model_choice)
+            .and_then(decision_model_choice)
             .ok_or_else(|| format!("{shown}: \"decisionModel\" must be \"local\" or \"<provider>/<model>\"."))?;
     }
     if let Some(events) = file.get("events") {
@@ -398,9 +392,8 @@ pub fn save_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Res
     save_key(env, home, "ghost", address.map(|address| Value::String(address.written())))
 }
 
-/// Set the file's `model` to the cloud model named, or remove it: a model on this machine is what
-/// answers unless the owner says otherwise.
-pub fn save_cloud(env: &Env, home: &Path, named: Option<&str>) -> Result<(), String> {
+/// Set the file's `model` to the `agy` model id named, or remove it (`default`).
+pub fn save_model(env: &Env, home: &Path, named: Option<&str>) -> Result<(), String> {
     save_key(env, home, "model", named.map(|name| Value::String(name.to_string())))
 }
 
@@ -409,9 +402,25 @@ pub fn save_decision_model(env: &Env, home: &Path, named: Option<&str>) -> Resul
     save_key(env, home, "decisionModel", named.map(|name| Value::String(name.to_string())))
 }
 
-/// The owner's choice as the file and the API say it: `local` (`Ok(None)`), or a cloud model `<provider>/<model>`
-/// (`Ok(Some(named))`). Bare `"cloud"` and anything else is refused (`None`).
+/// The owner's agent model choice: `default` or `local` (`Some(None)`), or a model id like `gemini-4-neon-high`
+/// (`Some(Some(id))`). Bare `"cloud"` and invalid characters are refused (`None`).
 pub fn model_choice(said: &str) -> Option<Option<String>> {
+    match said {
+        "default" | "local" => Some(None),
+        "cloud" => None,
+        named => {
+            let valid = !named.is_empty()
+                && named.len() <= 160
+                && !named.starts_with(['-', '/'])
+                && !named.ends_with('/')
+                && named.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@~".contains(c));
+            valid.then(|| Some(named.to_string()))
+        }
+    }
+}
+
+/// The owner's decision model choice: `local` (`Some(None)`), or `<provider>/<model>` (`Some(Some(named))`).
+pub fn decision_model_choice(said: &str) -> Option<Option<String>> {
     match said {
         "local" => Some(None),
         named => {
@@ -468,10 +477,6 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         .or_else(|| var(env, "GHOST_HOME").map(str::to_string))
         .or(file.home)
         .unwrap_or_else(|| default_ghost_home(env, home).to_string_lossy().into_owned());
-    let hooks = match var(env, "GHOSTD_HOOKS") {
-        Some(path) => expand_home(path, home),
-        None => config_path.parent().unwrap_or(Path::new("/")).join("hooks.json"),
-    };
     // `local` is this machine's own ghost, whatever the file says: an empty variable is not set, so it cannot say so.
     let ghost = match var(env, "GHOST_AT") {
         Some("local") => None,
@@ -483,9 +488,8 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         port,
         home: resolve(&cwd, &expand_home(&raw_home, home)),
         remote: RemoteConfig { owner: file.owner, apps: file.apps.unwrap_or_else(|| RemoteConfig::default().apps) },
-        hooks_path: resolve(&cwd, &hooks),
         config_path,
-        cloud_model: file.cloud_model,
+        model: file.model,
         decision_model: file.decision_model,
         ghost,
     })
@@ -515,7 +519,6 @@ mod tests {
         let config = load(&dir, &env).unwrap();
         assert_eq!(config.port, 7717);
         assert_eq!(config.home, dir.join(".local/share/ghost"));
-        assert_eq!(config.hooks_path, dir.join(".config/ghost/hooks.json"));
         assert_eq!(config.remote, RemoteConfig::default());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -631,36 +634,31 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    // What answers is a model on the machine unless the file says the owner chose a cloud model.
     #[test]
-    fn the_owners_choice_of_a_cloud_model_is_one_key_saved_and_removed_like_any_other() {
+    fn the_owners_choice_of_a_model_is_one_key_saved_and_removed_like_any_other() {
         let (dir, env) = scratch(Some(json!({ "port": 7000 })));
         let path = dir.join(".config/ghost/config.json");
-        let chosen = |dir: &Path| load(dir, &env).map(|config| config.cloud_model);
+        let chosen = |dir: &Path| load(dir, &env).map(|config| config.model);
         assert_eq!(chosen(&dir), Ok(None));
-        assert_eq!(save_cloud(&env, &dir, Some("anthropic/claude-opus-5-5")), Ok(()));
+        assert_eq!(save_model(&env, &dir, Some("gemini-4-neon-high")), Ok(()));
         assert_eq!(
             serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(),
-            json!({ "port": 7000, "model": "anthropic/claude-opus-5-5" })
+            json!({ "port": 7000, "model": "gemini-4-neon-high" })
         );
-        assert_eq!(chosen(&dir), Ok(Some("anthropic/claude-opus-5-5".to_string())));
-        assert_eq!(save_cloud(&env, &dir, None), Ok(()));
-        assert_eq!(model_choice("openrouter/meta/llama-4:free"), Some(Some("openrouter/meta/llama-4:free".to_string())));
+        assert_eq!(chosen(&dir), Ok(Some("gemini-4-neon-high".to_string())));
+        assert_eq!(save_model(&env, &dir, None), Ok(()));
+        assert_eq!(model_choice("claude-opus-5-5-high"), Some(Some("claude-opus-5-5-high".to_string())));
+        assert_eq!(model_choice("default"), Some(None));
         assert_eq!(model_choice("local"), Some(None));
-        for refused in ["", "cloud", "opus", "/opus", "anthropic/", "--model/x", "a b/c", "a/b c", "a/-x; rm"] {
+        for refused in ["", "cloud", "/opus", "anthropic/", "--model", "a b", "a/-x; rm"] {
             assert_eq!(model_choice(refused), None, "{refused:?}");
         }
         assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap(), json!({ "port": 7000 }));
-        // Written by hand, `local` says the same as no key; anything else (including bare "cloud") is refused by name.
-        std::fs::write(&path, json!({ "model": "local" }).to_string()).unwrap();
+        std::fs::write(&path, json!({ "model": "default" }).to_string()).unwrap();
         assert_eq!(chosen(&dir), Ok(None));
-        for refused in [json!("cloud"), json!("fast"), json!(true), json!(null)] {
+        for refused in [json!("cloud"), json!(true), json!(null)] {
             std::fs::write(&path, json!({ "model": refused }).to_string()).unwrap();
-            assert_eq!(
-                chosen(&dir),
-                Err(format!("{}: \"model\" must be \"local\" or a cloud model, \"<provider>/<model>\".", path.display())),
-                "{refused}"
-            );
+            assert_eq!(chosen(&dir), Err(format!("{}: \"model\" must be \"default\" or a valid model id.", path.display())), "{refused}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -733,7 +731,7 @@ mod tests {
         env.insert("XDG_CONFIG_HOME".into(), xdg.display().to_string());
         assert_eq!(default_config_path(&env, &dir), xdg.join("ghost/config.json"));
         let config = load(&dir, &env).unwrap();
-        assert_eq!((config.port, config.hooks_path), (9001, xdg.join("ghost/hooks.json")));
+        assert_eq!(config.port, 9001);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -747,27 +745,26 @@ mod tests {
         // An explicit override beats the environment.
         let flagged = load_config(&Overrides { port: Some(7788), home: Some("/flagged".into()), config_path: None }, &env, &dir).unwrap();
         assert_eq!((flagged.port, flagged.home), (7788, PathBuf::from("/flagged")));
-        // Empty variables fall back: the default config path, the file's port and root, hooks beside the config.
-        for name in ["GHOSTD_CONFIG", "GHOSTD_PORT", "GHOST_HOME", "GHOSTD_HOOKS"] {
+        // Empty variables fall back: the default config path, the file's port and root.
+        for name in ["GHOSTD_CONFIG", "GHOSTD_PORT", "GHOST_HOME"] {
             env.insert(name.into(), "  ".into());
         }
         let config = load(&dir, &env).unwrap();
         assert_eq!(config.config_path, dir.join(".config/ghost/config.json"));
-        assert_eq!((config.port, config.home, config.hooks_path), (8123, PathBuf::from("/from-file"), dir.join(".config/ghost/hooks.json")));
-        // A named config file is the one read, and hooks.json is beside it.
+        assert_eq!((config.port, config.home), (8123, PathBuf::from("/from-file")));
+        // A named config file is the one read.
         let elsewhere = dir.join("elsewhere");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("c.json"), json!({ "port": 9100 }).to_string()).unwrap();
         env.insert("GHOSTD_CONFIG".into(), elsewhere.join("c.json").display().to_string());
         let config = load(&dir, &env).unwrap();
-        assert_eq!((config.port, config.hooks_path), (9100, elsewhere.join("hooks.json")));
+        assert_eq!(config.port, 9100);
         let flagged = load_config(&Overrides { config_path: Some(dir.join("none.json")), ..Default::default() }, &env, &dir).unwrap();
-        assert_eq!((flagged.port, flagged.config_path, flagged.hooks_path), (DEFAULT_PORT, dir.join("none.json"), dir.join("hooks.json")));
+        assert_eq!((flagged.port, flagged.config_path), (DEFAULT_PORT, dir.join("none.json")));
         // A path from the environment may start at the home directory.
         env.insert("GHOSTD_CONFIG".into(), "~/elsewhere/c.json".into());
-        env.insert("GHOSTD_HOOKS".into(), "~/h.json".into());
         let config = load(&dir, &env).unwrap();
-        assert_eq!((config.port, config.config_path, config.hooks_path), (9100, elsewhere.join("c.json"), dir.join("h.json")));
+        assert_eq!((config.port, config.config_path), (9100, elsewhere.join("c.json")));
         env.insert("GHOSTD_PORT".into(), "70000".into());
         assert_eq!(load(&dir, &env).unwrap_err(), "Invalid port from GHOSTD_PORT: \"70000\"");
         env.insert("GHOSTD_PORT".into(), "not-a-port".into());

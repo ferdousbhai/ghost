@@ -16,8 +16,8 @@ ExecStart=/usr/bin/ghostd
 SyslogIdentifier=ghostd
 Restart=on-failure
 RestartSec=2
-# On SIGTERM ghostd aborts the running turn, which stops the provider bridge
-# and the command it ran, and closes. This deadline is reached only by a stop that hangs. A
+# On SIGTERM ghostd aborts the running turn, which stops the running `agy`
+# process group and closes. This deadline is reached only by a stop that hangs. A
 # command that ignores the turn's cancellation is killed with the unit.
 TimeoutStopSec=30s
 KillMode=mixed

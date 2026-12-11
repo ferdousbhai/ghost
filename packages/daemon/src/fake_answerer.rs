@@ -1,11 +1,7 @@
-//! Test support: a scripted answerer that stands where the local model does,
-//! for the conversation host's tests and the HTTP API's. No test loads a
-//! model: each pass plays the next turn of a script and records what it was
-//! given, so assertions are made against what a pass receives.
+//! Test support: a scripted answerer for the conversation host's and HTTP API's tests.
 use crate::abort::Abort;
 use crate::env::Env;
 use crate::turn::{Answerer, PassEvent, PassInput};
-use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -84,18 +80,16 @@ pub(crate) struct FakeTurn {
     pub(crate) fail: Option<String>,
     /// Hold the turn until this is released, or the turn is stopped.
     pub(crate) gate: Option<Gate>,
-    /// Put this question and its answers to the owner, as the `question` tool does.
+    /// Put this question and its answers to the owner, as `ghost ask` does.
     pub(crate) ask: Option<(String, Vec<String>)>,
     /// What a command of the turn says it showed, as an app does: a line of the file `GHOST_SOURCES` names.
     pub(crate) shows: Option<String>,
 }
 
-/// What a pass was given; a completion has only its prompt.
+/// What a pass was given.
 #[derive(Clone, Debug)]
 pub(crate) struct FakeCall {
     pub(crate) prompt: String,
-    /// The conversation before it, as the chat messages the pass was handed.
-    pub(crate) history: Vec<Value>,
     pub(crate) cwd: PathBuf,
     /// The environment its commands run with.
     pub(crate) env: Env,
@@ -106,9 +100,7 @@ pub(crate) struct FakeCall {
 pub(crate) struct Fake {
     script: Mutex<Vec<FakeTurn>>,
     calls: Arc<Seen<FakeCall>>,
-    /// One for each held call that ended because its caller stopped it.
-    stops: Arc<Seen<()>>,
-    /// The cloud model the owner named (`<provider>/<model>`), or None for local.
+    /// The model the owner named (`<model>`), or None for default.
     named: Mutex<Option<String>>,
     /// The decision model the owner named (`<provider>/<model>`), or None for local.
     decision_named: Mutex<Option<String>>,
@@ -121,7 +113,6 @@ impl Fake {
         Arc::new(Self {
             script: Mutex::new(turns),
             calls: Seen::new(),
-            stops: Seen::new(),
             named: Mutex::new(None),
             decision_named: Mutex::new(None),
             decision_reply: Mutex::new(None),
@@ -150,11 +141,6 @@ impl Fake {
         self.calls.wait(&format!("call {count} of the answerer"), |calls| calls.len() >= count);
     }
 
-    /// Wait until a held call has been stopped.
-    pub(crate) fn wait_for_a_stop(&self) {
-        self.stops.wait("a call to be stopped", |stops| !stops.is_empty());
-    }
-
     /// Record a call and take its turn, held while its gate is.
     fn enter(&self, call: FakeCall, abort: &Abort) -> Result<FakeTurn, String> {
         let n = self.calls.push(call);
@@ -163,11 +149,7 @@ impl Fake {
             script.get(n.min(script.len().saturating_sub(1))).cloned().unwrap_or_default()
         };
         if let Some(gate) = &turn.gate {
-            gate.hold(abort).inspect_err(|_| {
-                if abort.is_aborted() {
-                    self.stops.push(());
-                }
-            })?;
+            gate.hold(abort)?;
         }
         Ok(turn)
     }
@@ -175,13 +157,7 @@ impl Fake {
 
 impl Answerer for Fake {
     fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
-        let call = FakeCall {
-            prompt: input.prompt.clone(),
-            history: input.history.clone(),
-            cwd: input.cwd.clone(),
-            env: input.env.clone(),
-            persona: input.persona.clone(),
-        };
+        let call = FakeCall { prompt: input.prompt.clone(), cwd: input.cwd.clone(), env: input.env.clone(), persona: input.persona.clone() };
         let turn = self.enter(call, &input.abort)?;
         if let Some((question, options)) = &turn.ask {
             let options: Vec<crate::sidecars::QuestionOption> = options.iter().map(|option| option.as_str().into()).collect();
@@ -196,29 +172,20 @@ impl Answerer for Fake {
         turn.fail.map_or(Ok(()), Err)
     }
 
-    fn complete(&self, prompt: &str, abort: &Abort) -> Result<String, String> {
-        let call = FakeCall { prompt: prompt.to_string(), history: Vec::new(), cwd: PathBuf::new(), env: Env::new(), persona: String::new() };
-        let turn = self.enter(call, abort)?;
-        if let Some(failure) = turn.fail {
-            return Err(failure);
-        }
-        Ok(turn.events.iter().filter_map(|event| if let PassEvent::Text { delta, .. } = event { Some(delta.as_str()) } else { None }).collect())
-    }
-
     fn answering(&self) -> Option<crate::turn::Answering> {
         let chosen = self.named.lock().unwrap().clone();
-        let cloud = chosen.is_some();
-        Some(crate::turn::Answering { cloud, name: cloud.then(|| "Cloud Nine".to_string()), context: None, chosen })
+        let name = chosen.clone().unwrap_or_else(|| "agy".to_string());
+        Some(crate::turn::Answering { cloud: true, name: Some(name), context: None, chosen })
     }
 
-    fn choose_cloud(&self, named: Option<String>) {
+    fn choose_model(&self, named: Option<String>) {
         *self.named.lock().unwrap() = named;
     }
 
     fn deciding(&self) -> Option<crate::turn::Answering> {
         let chosen = self.decision_named.lock().unwrap().clone();
         if let Some(spec) = chosen {
-            let cloud = !crate::decision::is_local_decision_spec(&spec);
+            let cloud = !spec.starts_with("llama.cpp/");
             return Some(crate::turn::Answering {
                 cloud,
                 name: Some(if cloud { "Gemini Decision 1".to_string() } else { spec.strip_prefix("llama.cpp/").unwrap_or(&spec).to_string() }),

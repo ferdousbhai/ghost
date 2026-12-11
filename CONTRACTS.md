@@ -19,20 +19,19 @@ machinery rather than adding a parallel backend. Weigh dependencies by
 installed size as well as code saved; Omarchy-shipped facilities are available
 to reuse. Ask the owner before breaking these rules.
 
-Ghost owns persona and history. The owner's data stays in the products that
-hold it, each with its own app; the ghost reaches it from its shell, through
-each product's command line and skill, and Ghost keeps no second view of it.
-What an answer does show is what the ghost looked at for it, as cards under
-it ([Sources](#sources)).
-A model on the machine answers every turn, so the owner's data stays there,
-unless the owner chooses a cloud model (`<provider>/<model>`) for a machine
-that cannot run one; Ghost never falls back to one by itself ([What
-answers](#what-answers)). Ghost runs its own Rust turn loop and tools over a
-bundled `@earendil-works/pi-ai` provider bridge (`packages/provider`, run by
-system `nodejs`), sharing cloud credentials with `pi` in
-`~/.pi/agent/auth.json`. A coding agent the owner has, whichever it is, is a
-command the model runs from its shell, with that agent's own sign-in, tools,
-and limits.
+Ghost owns the always-on local daemon, persona, conversation transcript, and
+decision-filtered **For you** triage over local-first personal data. The owner's
+data stays in the products that hold it, each with its own app; the ghost
+reaches it through each product's command line and skill, and Ghost keeps no
+second view of it. What an answer shows is what the ghost looked at for it, as
+cards under it ([Sources](#sources)). Conversational turns delegate to `agy`
+(`agy --output-format stream-json --mode auto`, resuming the conversation via
+`conversation/.agy-session` so `agy` owns history, caching, compaction, auth,
+skills, subagents, and tools; [What answers](#what-answers)). Decision-model
+classification (`POST /api/decide`, `ghost decide`, and ambient **For you**)
+runs directly in Rust (`decision_client.rs`) over `libcurl`, talking to local
+`llama.cpp` servers or `google/gemini-decision-1` with zero Node.js dependency
+([Decision model](#decision-model)).
 `ghostd` owns the conversation and its state transitions; the bar and CLI are
 clients. The daemon binds `127.0.0.1` only (no setting moves it) and serves no
 web page; remote access is over an explicit Tailscale Serve address, to the
@@ -207,10 +206,10 @@ and 12 more: `ghost inbox`
 </inbox>
 ```
 
-A closing tag in a line cannot end the block early. A follow-up and a stop
-hook's continuation are handed nothing, and an item answers no open question:
-the owner's own words still do. The page shows the entry folded; the bar,
-which shows what was said, does not show it.
+A closing tag in a line cannot end the block early. A follow-up is handed
+nothing, and an item answers no open question: the owner's own words still do.
+The page shows the entry folded; the bar, which shows what was said, does not
+show it.
 
 ### For you
 
@@ -222,7 +221,7 @@ across five lightweight sources without injecting raw bulk data into the LLM:
 - **Polled sources** (`sources` in `~/.config/ghost/config.json`, [`sources_poll.rs`](packages/daemon/src/sources_poll.rs)): periodic read-only snapshot commands for services with or without a `watch` stream (for example GitHub notifications/PRs via `gh`, Gmail and Google Calendar via `gwscli`, HEY via `hey`, iCloud via `icloud`, Cloudmail via `cloudmail`, or chats via `wacli`/`tgcli`/`sigcli`). Each entry maps a source name (lowercase letters, digits, and hyphens, up to 32 chars) to `{ "command": ["cmd", ...], "every"?: "5m", "app"?: "name", "openUrl"?: "https://.../{id}", "actions"?: { ... }, "auto"?: { ... }, "dryRun"?: true }` (`every` defaults to `5m`, bounded `30s`–`24h`; `app` defaults to the command basename; `openUrl` supplies a validated `https://` template with optional `{id}` when a CLI omits browser links). None is configured by default; ghostd follows `config.json` and adds, updates, or stops pollers without restart. Unlike `events`, each poll replaces that source's current snapshot so read, archived, or closed items disappear automatically, while unchanged items hit the fingerprint cache; polled items take precedence over duplicate `events` inbox items for the same service. Ghost has no app-specific code: stdout JSON (arrays, envelopes, or JSONL, up to 512 KiB, 30 s timeout) is parsed generically by common field names (`id`/`posting_id`/`recording_id`/`thread_id`, `subject`/`title`/`name`/`summary`, `from`/`sender`/`creator`/`author`/`organizer`/`repository`/`chat`, `snippet`/`preview`/`text`/`reason`, `due`/`start`, `at`/`last_at`/`updated_at`/`date`, and `html_url`/`viewUrl`/`htmlLink`/`app_url`/`web_url`/`url`), skipping `from_me: true`, `done: true`, and error objects;
 - **Reminders** (`- [ ]` tasks from `Reminders/*.md`, scoped to overdue and due-soon within 2 days in the ambient feed while undated reminders remain available for turn-time relevance);
 - **Recent notes** (at most 25 recently modified `Notes/*.md` titles and opening lines, never whole files);
-- **Sub-agents / workers** (running `ghost-job-*` units plus structured outcomes posted via `POST /api/for-you` or `ghost for-you add`).
+- **Posted items** (structured outcomes posted via `POST /api/for-you` or `ghost for-you add`).
 
 Each candidate is fingerprinted by content so the decision model scores each
 new or changed item once (cached in `for-you.json` inside the ghost home, mode
@@ -237,9 +236,9 @@ explicitly configured in `actions` and `auto`); items with high `safety_risk`
 stay visible, and repeated identical-series notifications within a source (such
 as multiple CI-run failures for the same workflow) collapse onto the newest
 item. Ambient scoring runs debounced when new inbox, polled-source, or
-posted worker items arrive and on demand (`POST /api/for-you/refresh`). Without
+posted items arrive and on demand (`POST /api/for-you/refresh`). Without
 a decision model, For you still surfaces polled-source items, inbox arrivals,
-due reminders, and workers unscored.
+due reminders, and posted items unscored.
 
 **Declarative actions & autonomous triage:** A polled source may declare
 command templates under `actions` (`archive`, `spam`, `trash`, `block`, plus
@@ -272,13 +271,13 @@ symlinks outside `Reminders/`). Items dismissed with `POST /api/for-you/dismiss`
 (`ghost for-you dismiss <id>`) stay hidden until their content changes or they
 are restored (`undo: true`).
 
-At the start of an owner turn (never for follow-ups or stop-hook
-continuations), Ghost runs a bounded relevance pass (~3 s limit) against the
-owner's message over current candidates, handing the LLM a `<for-you>` block
-combining prompt-relevant items and urgent/actionable ambient items (with
-closing tags escaped as data, logged under `origin: "inbox"` so clients fold
-it cleanly). Without a decision model (or if the turn-time pass times out or
-fails), Ghost falls back to the raw `<inbox>` hand-over with no error.
+At the start of an owner turn (never for follow-ups), Ghost runs a bounded
+relevance pass (~3 s limit) against the owner's message over current
+candidates, handing the agent a `<for-you>` block combining prompt-relevant
+items and urgent/actionable ambient items (with closing tags escaped as data,
+logged under `origin: "inbox"` so clients fold it cleanly). Without a decision
+model (or if the turn-time pass times out or fails), Ghost falls back to the
+raw `<inbox>` hand-over with no error.
 
 ### The widget
 
@@ -289,22 +288,17 @@ beside the ghost icon. Left-clicking the ghost summons `ghost-bar`; clicking the
 count badge or right-clicking opens the card. The card shows what answers, an
 open question with its options, running turn status with Stop, a `restartNeeded`
 notice with Restart (`systemctl --user restart ghostd.service` when idle), a
-grouped **For you** hub (**Needs you** and **FYI & Workers**, backed by
+grouped **For you** hub (**Needs you** and **FYI**, backed by
 `ghost for-you --json` with inline Refresh, one-click Open via
 `ghost for-you open`, in-place Reminder checkboxes via `ghost for-you done`,
 1-click configured actions via `ghost for-you act`, Ask Ghost via `ghost say`
 passing only the validated item id, Dismiss via `ghost for-you dismiss`, and a
 collapsible **Handled by Ghost** drawer showing recent auto/shadow actions with
-1-click Apply/Undo via `ghost for-you act`/`undo`), Tailscale reach with its copyable link, a
-Model selector (`Local`, signed-in providers from `ghost model list --json`
-showing each model's `latest` version in catalog order plus Sign out via
-`ghost model logout <provider>`, and `+ Add provider` from
-`ghost model providers --json`, launching
-`omarchy-launch-floating-terminal-with-presentation ghost model login <provider>`
-with strictly validated provider names so secrets stay out of QML and `ghostd`),
-and a Decision model selector (`Local`, reachable `llama.cpp` models and
-signed-in classifier providers from `ghost decide model list --json`, plus
-`+ Add provider`).
+1-click Apply/Undo via `ghost for-you act`/`undo`), Tailscale reach with its
+copyable link, a Model selector (`Default` and available `agy` models from
+`ghost model list --json`), and a Decision model selector (`Local`, reachable
+`llama.cpp` models, and `google/gemini-decision-1` from
+`ghost decide model list --json`).
 The card shows no conversation text beyond an open question; text placed in the
 bar tooltip strips angle brackets so markup cannot be injected.
 
@@ -313,21 +307,18 @@ ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
 file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
-`{ at, model, decisionModel, running, doing, question, unread, inbox, forYou, workers, restartNeeded }`: `at` in seconds,
-`model` and `decisionModel` as in `GET /api/ghost`, `doing` what a turn is on (the description of the command it
-runs, or `$` and its first line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
-so far, 200 characters at most, told about once a second; or a notice
-as it stands, `Loading the local model…` or `Retrying, 2 of 3: 529
-overloaded`), `question` as in `GET /api/conversation`, `inbox` how many things
-wait in the [inbox](#inbox), `forYou` how many curated items are in [For you](#for-you), `workers` how many of the ghost's
-[workers](#background-work-and-hooks) run (asked of systemd each half
-minute and as each turn ends), and `restartNeeded` as in `GET /api/status`
-(checked on each write). A daemon given no runtime
-directory writes none. What the card's buttons do, they do through the
-`ghost` command line (`say`, `stop`, `model`, `decide`, `for-you`, and `status --json` for reach, asked
-only when the card opens), `omarchy-launch-floating-terminal-with-presentation`
-for provider sign-in, and `systemctl --user restart ghostd.service` for
-Restart, each word of the model's or a file's its own
+`{ at, model, decisionModel, running, doing, question, unread, inbox, forYou, restartNeeded }`:
+`at` in seconds, `model` and `decisionModel` as in `GET /api/ghost`, `doing`
+what a turn is on (the description of the command it runs, or `$` and its first
+line when it has none, or `Thinking: ` or `Writing: ` and the last line of that
+so far, 200 characters at most, told about once a second), `question` as in
+`GET /api/conversation`, `inbox` how many things wait in the [inbox](#inbox),
+`forYou` how many curated items are in [For you](#for-you), and `restartNeeded`
+as in `GET /api/status` (checked on each write). A daemon given no runtime
+directory writes none. What the card's buttons do, they do through the `ghost`
+command line (`say`, `stop`, `model`, `decide`, `for-you`, and `status --json`
+for reach, asked only when the card opens) and
+`systemctl --user restart ghostd.service` for Restart, each word its own
 argument and never part of a shell's line.
 
 ### Sources
@@ -449,8 +440,7 @@ directory ([`notes.rs`](packages/daemon/src/notes.rs)): Markdown the owner
 and the ghost both read and write. There is no ghost-private memory store and
 no second copy: what the ghost knows once a conversation is gone is there,
 where the owner reads it too. The ghost keeps it current and tidy unasked in
-a turn, and a handoff ([Local model](#local-model)) brings it up to date from
-the whole conversation. Starting over clears the conversation, not the notes.
+a turn. Starting over clears the conversation, not the notes.
 Ghost keeps no index of them and tells a conversation nothing of them as it
 starts: the ghost finds a note when it needs one (`ghost help memory`).
 `ghost status` says where they are.
@@ -465,40 +455,39 @@ to-do list, one Markdown checklist per list (`Reminders/<List>.md`:
 the ghost adds what now waits on the owner. Both are kept whether or not
 iCloud is connected, and are the folders and formats `icloud notes` and
 `icloud reminders` sync, so connecting iCloud later syncs what is already
-there. The ghost's own later work is a systemd user timer, never a reminder.
-How the ghost keeps all of this is the Owner context section of its prompt
-and `ghost help memory`.
+there. How the ghost keeps all of this is the Owner context section of its
+prompt and `ghost help memory`.
 
 ### The conversation
 
 A ghost has exactly one conversation: no threads, no ids, no titles, on any
-surface. It is one directory, `conversation/`: the directory the model's
-commands run in, holding Ghost's log, `.conversation.jsonl`
+surface. It is one directory, `conversation/`: the directory `agy` runs in,
+holding Ghost's log, `.conversation.jsonl`
 ([`conversation_log.rs`](packages/daemon/src/conversation_log.rs)), the
-images the owner attached (`attachments/`), and two sidecars
+images the owner attached (`attachments/`), `agy`'s conversation-resume id
+(`.agy-session`), and two sidecars
 ([`sidecars.rs`](packages/daemon/src/sidecars.rs)). The log is one JSON
-object per line — the conversation header, owner and follow-up and hook
+object per line — the conversation header, owner and follow-up and inbox
 messages, the assistant's parts in the order they happened (`thinking`, its
-reasoning; `handoff`, the note that stands for the conversation before it,
-with `covers`, how many of the log's entries that is, and `notes`, which
-notes its handoff wrote, after the parts of the pass that wrote it;
-`text`; `toolCall` with its `arguments`, `output`, the whole of
-what it returned as the model was given it, and `failed` on one that
-failed; a failed turn carries `error`), and the owner's `!` commands. A torn
-last line is skipped, and so is any record or part ghostd does not write; logs are never rewritten. Until 1.0 the log's shape may change without a way to read an earlier one. ghostd is the log's
-only writer and only appends; an in-place edit by anything else is unsupported.
+reasoning; `text`; `toolCall` with its `arguments`, `output`, and `failed` on
+one that failed; `sources`; a failed turn carries `error`), and the owner's
+`!` commands. A torn last line is skipped, and so is any record or part ghostd
+does not write; logs are never rewritten. Until 1.0 the log's shape may change
+without a way to read an earlier one. ghostd is the log's only writer and only
+appends; an in-place edit by anything else is unsupported.
 The log is the history every client reads. `GET /api/conversation` summarises
 it: `preview` is the first owner text. The sidecars are `.question.json`, what
-the ghost asked the owner with its `question` tool
+the ghost asked the owner with `ghost ask`
 (`{ text, options, askedAt }`: at most 2000 characters, and at least one
 option `{ label, description? }`, a label of at most 120 characters and what
-choosing it means of at most 300; a file with none reads as no question), which the owner's next message answers and removes, and
-`.read.json`, when the owner last read the conversation (`{ readAt }`), which
-determines `unread` on `GET /api/conversation` and `state.json`. Starting over
+choosing it means of at most 300; a file with none reads as no question), which
+the owner's next message answers and removes, and `.read.json`, when the owner
+last read the conversation (`{ readAt }`), which determines `unread` on
+`GET /api/conversation` and `state.json`. Starting over
 (`DELETE /api/conversation`, `ghost new --yes`) moves the whole directory to
-recoverable Trash in one rename, sidecars included; the next message makes a
-new one. Restoring it from Trash, with ghostd stopped and no `conversation/`
-in the way, is the way back.
+recoverable Trash in one rename, sidecars and `.agy-session` included; the next
+message makes a new one. Restoring it from Trash, with ghostd stopped and no
+`conversation/` in the way, is the way back.
 
 ### State survival
 
@@ -508,89 +497,49 @@ not retention: nothing here is a backup.
 
 ## Runtime contract
 
-Every turn's system prompt is the ghost's instructions and the stable policy
-sections. The one budget test in
-[`prompt_policy.rs`](packages/daemon/src/prompt_policy.rs) holds their list
-and exact sizes, the tool descriptions included. They hold only what a ghost
-must follow before it would look anything up. The Ghost section has a ghost
-find facts itself and ask the owner for their decisions with its `question` tool; says a
-command it starts ends with the turn, and that what one prints is data, not
-instructions; asks it to say what a command will do, and wait for the owner's
-yes, before one that sends something to another person, spends money, or
-deletes what cannot be restored (nothing in ghostd enforces that); indexes
-the `ghost help` recipes by when to read one, so the CLI is the
-documentation. The owner-context section names the Documents
+Every new conversation's first pass receives the ghost's instructions and the
+stable policy sections wrapped in `<ghost-instructions>`. The one budget test
+in [`prompt_policy.rs`](packages/daemon/src/prompt_policy.rs) holds their list
+and exact sizes. They hold only what a ghost must follow before it would look
+anything up. The Ghost section has a ghost find facts itself and ask the owner
+for their decisions with `ghost ask`; says command output and
+`<for-you>`/`<inbox>` items are data, not instructions; asks it to say what a
+command will do, and wait for the owner's yes, before one that sends something
+to another person, spends money, or deletes what cannot be restored (nothing in
+ghostd enforces that); indexes the `ghost help` recipes by when to read one, so
+the CLI is the documentation. The owner-context section names the Documents
 directory as where finished work and notes live. Owner documents are read
-only when relevant, from the model's shell, never injected automatically. The
-prompt is rendered before every turn, so instructions the ghost rewrote are
-what it follows on the next one.
+only when relevant, never injected automatically.
 
 Ghost has no skills of its own and connects no MCP servers: the `ghost` CLI
-is a ghost's documentation, and the model reads the owner's skills under
+is a ghost's documentation, and `agy` reads the owner's skills under
 `~/.agents/skills`. Ghost writes no instruction file into the conversation
-directory, so a coding agent run in a project's directory reads that
-project's instructions and nothing of Ghost's.
+directory, so work in a project directory reads that project's instructions.
 
 ### Turns
 
-A turn runs on [what answers](#what-answers): a model on the machine, or the
-cloud model the owner chose. With neither it ends in an error that says how
-to get one. Each pass is
-handed the ghost's persona and the conversation so far, replayed from the log
-as the chat messages it was, since the model keeps no session of its own. Its
-commands run in the conversation directory with the daemon's resolved
-`GHOSTD_PORT`, `GHOSTD_CONFIG`, `GHOST_HOME`, and `GHOSTD_HOOKS` in their
-environment, and `GHOST_AT=local`, which every child of ghostd (a command, a
-hook, `ghost`) inherits, so a daemon started with flags is the one they
-address, wherever the owner's `ghost` command is set to look. Ghost has no screen control: desktop work goes through
-Omarchy's commands, app CLIs, and config files, on the bet that Omarchy's
-command line keeps growing toward full coverage.
+A turn delegates to `agy` ([What answers](#what-answers)). Without `agy`
+installed it ends in an error that says how to get it. `agy` runs in the
+conversation directory with `GHOSTD_PORT`, `GHOSTD_CONFIG`, `GHOST_HOME`,
+`GHOST_SOURCES`, `GHOST_QUESTION`, and `GHOST_AT=local` in its environment so
+commands it runs address this daemon even when the owner's `ghost` CLI points
+elsewhere. Ghost has no screen control: desktop work goes through Omarchy's
+commands, app CLIs, and config files.
 
-The owner's `!command` runs in the owner home and is logged; `!!command` is
-logged but never handed on. A message
-that opens with an attached photo, `![image](…)`, is a prompt, not a command.
+The owner's `!command` runs in the owner home and is logged; its output is
+prepended to the next agent turn so `agy` knows what the owner ran. `!!command`
+runs and streams without logging or handing output on. A message that opens
+with an attached photo, `![image](…)`, is a prompt, not a command.
 
 A turn takes no input mid-run: text queued while it runs
-(`POST /api/conversation/queue`, `ghost say --follow-up`) runs as the next pass in the same stream. How a
-follow-up and the ghost's open question rank against a stop hook is in
-[`docs/hooks.md`](docs/hooks.md).
-A turn outlives its client: a dropped stream stops only the listening, and
-`POST /api/conversation/stop` or daemon shutdown cancels it; an internal runtime
-failure ends it in error.
-Aborting a turn ends the model's request and signals the process group of
-its running command, SIGTERM then SIGKILL, and nothing else. Ghost only
-stores an attached image; reading one is up to the model's commands.
+(`POST /api/conversation/queue`, `ghost say --follow-up`) runs as the next pass
+in the same stream. A turn outlives its client: a dropped stream stops only the
+listening, and `POST /api/conversation/stop` or daemon shutdown cancels it; an
+internal runtime failure ends it in error. Aborting a turn signals the spawned
+`agy` process group, SIGTERM then SIGKILL, and nothing else. Ghost only stores
+an attached image; reading one is up to `agy`.
 
-### Background work and hooks
-
-Background work is shell work, and a ghost hands any task longer than a
-minute to it and ends its turn, so the owner can go on. A **worker** is a
-command the ghost detaches into its own low-priority transient unit
-(`systemd-run --user --scope -p CPUWeight=20 setsid -f`), named
-`ghost-job-<name>-<epoch>` and described by its task, so it yields to the
-owner's apps, outlives a daemon restart, and stops by unit name; it logs to
-a file under `$XDG_RUNTIME_DIR`, outside the daemon's private `/tmp`, and
-ends with `ghost say --follow-up`, which queues after a live turn or, when
-none is running, starts the next turn. Work that needs judgment runs a
-coding agent the owner has, in its unattended auto mode: `claude -p
---permission-mode auto`, `codex exec --approve-for-me` or `agy -p --mode
-auto`, on a brief that carries the ghost's rules for sending, spending and
-deleting. Workers see each other: each, and the ghost, lists the running
-units (`systemctl --user list-units 'ghost-job-*'`) and leaves their tasks
-alone, and a worker reaches another through its agent's own messaging to
-other sessions where it has one, otherwise through the ghost. The owner
-sees them in the widget, the bar's capsule ("Stopped · 2 running") and
-`ghost status`, all from systemd's list (`workers.rs`): Ghost keeps no job
-table, no jobs API, and cannot cancel what it did not start;
-the Ghost section points at the recipe,
-`ghost help background`.
-
-Ghost's one hook is `session_stop`, a command of the owner's that ghostd runs
-and awaits after each pass, and that may continue the turn. Its protocol,
-continuation rules, failure behavior, settings, and the `ghostd hook-complete`
-bridge are in [`docs/hooks.md`](docs/hooks.md), and nowhere else. ghostd
-starts no turn of its own: only the owner's messages, the owner's hooks and
-the timers of the owner's session initiate work.
+### Daily review
 
 The daily review is an optional systemd user timer shipped disabled by default
 (`ghost-review.timer` with `ghost-review.service` in
@@ -598,7 +547,8 @@ The daily review is an optional systemd user timer shipped disabled by default
 one follow-up (`Daily review: follow \`ghost help review\`.`) at 09:00 or next
 login while this machine's `ghostd.service` runs. Ghost has no code for it
 beyond the two units and the `ghost help review` recipe: no schedule of its own,
-no setting, no API.
+no setting, no API. Background sub-tasks and hooks belong to `agy` directly;
+ghostd starts no turn of its own except when woken by owner messages or timers.
 
 ## Daemon HTTP API
 
@@ -633,17 +583,15 @@ Route parsing, validation, status codes, and reverse states are executable in
 
 | Route | Contract |
 |---|---|
-| `GET\|PUT /api/hooks/config` | Read or atomically replace the admitted `hooks.json`. |
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost }, workers: [{ name, task, since }] }` (`workers` the ghost's [workers](#background-work-and-hooks) running now, asked of systemd afresh, oldest first, `since` in seconds or null; `usage` is what the models were asked since ghostd started, in tokens and dollars; `model` is `false` when nothing can answer a turn, or `{ where, name, chosen }` where `where` is `local` or `cloud`, `name` is the display name when known or null, and `chosen` is the cloud `<provider>/<model>` the owner named or null for local; `decisionModel` has the same shape for [Decision model](#decision-model), where `chosen` may also name a local `llama.cpp/<model>`). |
-| `PUT /api/ghost/model` | `{ model: "local" \| "<provider>/<model>" }` → `{ model }` as above: the owner's choice between a model on the machine and a named cloud model, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
-| `PUT /api/ghost/decision-model` | `{ model: "local" \| "<provider>/<model>" }` → `{ decisionModel }` as above: the owner's choice of [decision model](#decision-model) (local auto, `llama.cpp/<model>`, or a cloud classifier `<provider>/<model>`), saved in the config's `decisionModel` key before it takes effect. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
+| `GET /api/ghost` | `{ owner, machine, model, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what `agy` and decision models were asked since ghostd started, in tokens and dollars; `model` is `false` when `agy` is not installed, or `{ where, name, chosen }` where `name` is the display name when known or `"agy"` and `chosen` is the pinned `agy` model id or null for default; `decisionModel` has the same shape for [Decision model](#decision-model), where `where` is `local` or `cloud` and `chosen` may name `llama.cpp/<model>` or `google/gemini-decision-1`). |
+| `PUT /api/ghost/model` | `{ model: "default" \| "<model>" }` → `{ model }` as above: the owner's choice between `agy`'s default model and a pinned model id from `agy models`, saved in the config's `model` key before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
+| `PUT /api/ghost/decision-model` | `{ model: "local" \| "<provider>/<model>" }` → `{ decisionModel }` as above: the owner's choice of [decision model](#decision-model) (local auto, `llama.cpp/<model>`, or `google/gemini-decision-1`), saved in the config's `decisionModel` key before it takes effect. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
-| `POST /api/complete` | `{ prompt }` → `{ text }`: one completion for a command hook (`ghostd hook-complete`) on what answers turns, with no persona, conversation, or tools (`409 no_model` with none configured; `502 completion_failed` for an empty answer). It takes no admission, since the turn awaiting the `session_stop` hook that asks holds its own. |
-| `POST /api/decide` | `{ state, images?, questions, temperature? }` or `{ items, questions, temperature? }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
+| `POST /api/decide` | `{ state, images?, questions, temperature? }` or `{ items, questions, temperature? }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs directly in Rust on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
 | `POST /api/messages` | `{ prompt }` → one turn of the conversation as the turn wire below; `409 conversation_busy` while another runs. |
 | `GET /api/inbox` | What arrived and waits for the owner's next message ([Inbox](#inbox)): `{ watching, items, dropped }`. Read only. |
-| `GET\|POST /api/for-you` | GET returns the decision-filtered [For you](#for-you) feed (`{ items, recentActions, filtered, filteredCount, model, updatedAt }`, each item carrying optional `open`, `actions`, and `recommendedAction`; `?refresh=1` forces rescoring). POST adds a structured sub-agent/worker or owner item (`{ title, source?, from?, snippet?, url?, id?, kind? }` → `201 { item }`). |
+| `GET\|POST /api/for-you` | GET returns the decision-filtered [For you](#for-you) feed (`{ items, recentActions, filtered, filteredCount, model, updatedAt }`, each item carrying optional `open`, `actions`, and `recommendedAction`; `?refresh=1` forces rescoring). POST adds a structured item (`{ title, source?, from?, snippet?, url?, id?, kind? }` → `201 { item }`). |
 | `POST /api/for-you/refresh` | Force a fresh candidate scan and decision-model filter for [For you](#for-you) → `{ items, recentActions, filtered, filteredCount, model, updatedAt }`. |
 | `POST /api/for-you/done` | `{ id }` → ticks an open Reminder item (`- [ ]` → `- [x]`) atomically inside `Reminders/` and refreshes [For you](#for-you) → `{ ok: true, id }` (`404` when not an open reminder). |
 | `POST /api/for-you/act` | `{ id, action }` → runs a configured source action (`archive`, `spam`, `trash`, `block`) on an item, logs it to the action ledger, and removes it from For you → `{ ok: true, entry }` (`404` unknown item, `409` action unconfigured, `502` command failed). |
@@ -655,11 +603,10 @@ Route parsing, validation, status codes, and reverse states are executable in
 | `PUT /api/conversation/read` | `{ readThrough? }` (a timestamp as the transcript gave it, `YYYY-MM-DDTHH:MM:SS[.fff]Z`, no later than now, else `400`; now when absent) → `{ ok, readAt }`: the read mark, which never moves back. `404` before there is a conversation. |
 | `PUT\|DELETE /api/push/subscription` | PUT `{ endpoint, p256dh, auth, vapidKey }` (base64url: the browser's 65-byte public key, its 16-byte secret, and the 32-byte private scalar of the signing key it made) subscribes a device to [push alerts](#push-alerts), replacing what was kept for that endpoint → `{ ok }`; `400 invalid_request` for an endpoint that is not a browser's push service or keys of the wrong kind. DELETE `{ endpoint }` → `{ ok, removed }`. |
 | `POST /api/push/test` | `{ endpoint }` → `{ ok, delivered, reason? }`: one alert to that subscribed device, waited for. |
-| `GET /api/conversation/transcript` | Paged renderable history projected from the conversation log, `{ messages, total, truncated, readThrough }`: `?limit=` messages (default 1000, at most 2000) from `?offset=` (counted from the oldest, default 0), both whole numbers of zero or more, else `400`, out of `total` (0, not a 404, with no log yet), `truncated` when the page is not all of them. Each message is `{ role, content, entryId }`: `role` is `user`, `assistant`, `hook`, or `inbox`, `content` a part list, and `entryId` unique per message (`e<n>` for log entry n, counting every entry from 0; `e<n>o` for a `!command`'s output). An owner or hook message's optional `contentTruncated: true` marks text cut to the log bound, an assistant message's `errorMessage` a failed turn. An owner `!command` reads as the owner's `!command` followed by its output. |
-| `POST /api/conversation/attachments` | An image body (PNG, JPEG, GIF, or WebP by its bytes, at most 20 MiB) → `201 { path }`, `attachments/<file>` relative to the conversation directory, which need not hold a turn yet. A message names it on its own line as `![image](attachments/<file>)`; the model opens it from its shell and clients show it as a picture. |
+| `GET /api/conversation/transcript` | Paged renderable history projected from the conversation log, `{ messages, total, truncated, readThrough }`: `?limit=` messages (default 1000, at most 2000) from `?offset=` (counted from the oldest, default 0), both whole numbers of zero or more, else `400`, out of `total` (0, not a 404, with no log yet), `truncated` when the page is not all of them. Each message is `{ role, content, entryId }`: `role` is `user`, `assistant`, or `inbox`, `content` a part list, and `entryId` unique per message (`e<n>` for log entry n, counting every entry from 0; `e<n>o` for a `!command`'s output). An owner message's optional `contentTruncated: true` marks text cut to the log bound, an assistant message's `errorMessage` a failed turn. An owner `!command` reads as the owner's `!command` followed by its output. |
+| `POST /api/conversation/attachments` | An image body (PNG, JPEG, GIF, or WebP by its bytes, at most 20 MiB) → `201 { path }`, `attachments/<file>` relative to the conversation directory, which need not hold a turn yet. A message names it on its own line as `![image](attachments/<file>)`; `agy` reads it and clients show it as a picture. |
 | `GET /api/conversation/attachments/:file` | The stored image. |
-| `POST /api/conversation/handoff` | Ask for a [handoff](#local-model), with no body: `{ handoff: "started" }` when no turn is running and it is written at once in the background, `{ handoff: "after_turn" }` when one is and it is written as that turn ends. `404` with no conversation, `409 conversation_busy` while a handoff is being written. |
-| `POST /api/conversation/stop` | Abort the running turn or `!command`; its stream ends `aborted`. A handoff under way is stopped too, with the turn waiting for it or on its own. With none of them running, `409 conversation_not_streaming`. |
+| `POST /api/conversation/stop` | Abort the running turn or `!command`; its stream ends `aborted`. With none running, `409 conversation_not_streaming`. |
 | `GET\|POST /api/conversation/queue` | Inspect (`{ streaming, followUp }`) or enqueue `{ text }` into a live turn; it runs as the next pass of the same stream, even after a pass that failed. A stop ends the turn without running it. With none running, `409 conversation_not_streaming`; `ghost say --follow-up` then posts the text as a new turn instead. A running `!command` answers `409 conversation_busy`, which `ghost say --follow-up` waits out (for up to ten minutes) before it sends. |
 | `DELETE /api/conversation` | Start over: move the conversation directory to Trash. A running turn refuses it with `409 conversation_busy`; `404` when there is no conversation. |
 | `GET /api/remote/whoami` | `{ role: "owner" }`: anyone admitted is the owner. |
@@ -669,20 +616,20 @@ Route parsing, validation, status codes, and reverse states are executable in
 ### Turn wire
 
 The event union is the contract; clients must ignore unknown future event
-types. See [`conversation_host.rs`](packages/daemon/src/conversation_host.rs), which builds the events, and [`server.rs`](packages/daemon/src/server.rs), which encodes them. A turn
-emits `start`, then ordered `pass` (the model starting on a prompt), `text_*`, `thinking` (the model's reasoning, as
-far as it shows it), `tool_execution_*` (`start`, `end`, and between them `update` with the latest of what a running owner `!command` or model command has printed), `queue` (the follow-ups still
-waiting, on every change), `owner_message` (a queued follow-up starting its pass), `sources` (what a pass looked at, [once it has ended](#sources)), `hook_start`/`hook_end` (a `session_stop` command hook
-running, by its `name` and `event`; clients show it as a settled turn), and `session_stop_continued` events, and exactly one
-terminal `done` or `error`. Tool events carry the call id; a start names the
-tool and the directory it runs in, an update carries a bounded output
-summary, and an end names the tool and carries `isError`, the summary, and
-`output`, the whole of what the call returned as the model was given it.
-Nothing of a turn is held back from the owner: the log keeps the reasoning,
-each call whole, and all it printed (below), `ghost show` and the page show
-them, and the bar shows what was said and the command
-running. An owner `!command` is
-one `bash` tool card, then `done`.
+types. See [`conversation_host.rs`](packages/daemon/src/conversation_host.rs),
+which builds the events, and [`server.rs`](packages/daemon/src/server.rs), which
+encodes them. A turn emits `start`, then ordered `pass` (`agy` starting on a
+prompt), `text_*`, `thinking` (reasoning deltas where emitted),
+`tool_execution_*` (`start`, `end`, and `update` for running owner `!command`),
+`queue` (the follow-ups still waiting, on every change), `owner_message` (a
+queued follow-up starting its pass), `sources` (what a pass looked at,
+[once it has ended](#sources)), and exactly one terminal `done` or `error`.
+Tool events carry the call id; a start names the tool and the directory it runs
+in, an update carries a bounded output summary, and an end names the tool and
+carries `isError`, the summary, and `output`. `agy`'s `run_command` tool is
+normalized to `bash` with `command` and `description` so the bar, widget, CLI,
+and phone page show every shell step cleanly. An owner `!command` is one `bash`
+tool card, then `done`.
 
 One response carries the whole turn. The turn runs on its own thread and
 never waits on its reader: a reader more than 8 MiB behind, or whose socket
@@ -736,9 +683,9 @@ Without Tailscale installed, signed in and running it is one sentence (exit
 ghosts but this command and the bar's offer, when they are run; none of it
 needs a daemon on this machine.
 
-The bar offers the same on a machine with no `ghost` address, no cloud model
-chosen, and no model set up with Omarchy's engine, choosing and saving through
-`ghostd::ghosts` (see [`packages/bar/README.md`](packages/bar/README.md)).
+The bar offers the same on a machine with no `ghost` address and no `agy`
+installed, choosing and saving through `ghostd::ghosts` (see
+[`packages/bar/README.md`](packages/bar/README.md)).
 
 With it set, every request of both clients goes to that address and none to
 this machine: no daemon port, no token file (which is not read), and no ghost
@@ -751,15 +698,13 @@ for, and nothing turns that off. A `401` or `403` from there is one sentence
 owner, and the ghost's machine must have Serve on. Nothing answering is exit
 3, naming the address; this machine's daemon is never asked instead.
 
-The ghost acts on its own machine: its commands, an owner `!command`, hooks,
-Trash and files are all there. A file a verb is given (`instructions set`,
-`hooks set`) is read on this machine and sent. `ghost status` leads with
-`ghost at <address>`, has no token file, marks each line about the other
-machine `(on <machine>)` (`machine` under `--json`), and a change that lands
-in a place there names it. `<machine>` is the address's first label, or a
-numeric address whole. `ghostd hook-complete` always asks this machine's
-daemon. The package's `ghostd.service` on a machine that only reaches
-another's ghost runs unused.
+The ghost acts on its own machine: its commands, an owner `!command`, Trash and
+files are all there. A file a verb is given (`instructions set`) is read on
+this machine and sent. `ghost status` leads with `ghost at <address>`, has no
+token file, marks each line about the other machine `(on <machine>)` (`machine`
+under `--json`), and a change that lands in a place there names it. `<machine>`
+is the address's first label, or a numeric address whole. The package's
+`ghostd.service` on a machine that only reaches another's ghost runs unused.
 
 ### `ghost` CLI
 
@@ -770,60 +715,51 @@ this machine's clients find one, in this machine's config
 [`cli/mod.rs`](packages/daemon/src/cli/mod.rs). `ghost model` says or
 chooses [what answers](#what-answers), `ghost decide` says or chooses the
 [decision model](#decision-model) (`ghost decide model ...`) or classifies one
-item or a batch against typed questions (`POST /api/decide`), and `ghost for-you`
-views, refreshes, posts to, opens locally (`open <id>`), ticks reminders in
-place (`done <id>`), runs or reverses configured source actions (`act <id> <action>`,
-`undo <action-id>`, `log`), or dismisses items from [For you](#for-you). What a ghost needs to drive
-and verify itself is a named verb there (instructions, the conversation's say,
-show, stop, handoff and starting over, the inbox, hooks, and status, which also says what answers, where the
-notes are, and what the conversation is doing),
-so it needs no raw HTTP. Attaching a photo, push subscriptions and the machine
-list are the page's alone. The page and the bar mark the conversation read
-(the bar when an ended answer is on screen), which is what ends the
-widget's `unread`. `-q` keeps only
-a verb's primary output: what a read prints (a transcript without its paging
-note, the instructions, names, `ok` for status), and nothing for a change.
-A change acknowledges in one capitalised sentence ending in a full stop; an
-empty list prints a sentence saying so (`No hooks configured.`), and nothing under `-q`.
+item or a batch against typed questions (`POST /api/decide`), `ghost ask`
+records an interactive owner question inside a turn (`$GHOST_QUESTION`), and
+`ghost for-you` views, refreshes, posts to, opens locally (`open <id>`), ticks
+reminders in place (`done <id>`), runs or reverses configured source actions
+(`act <id> <action>`, `undo <action-id>`, `log`), or dismisses items from
+[For you](#for-you). What a ghost needs to drive and verify itself is a named
+verb there (instructions, `say`, `show`, `stop`, `new`, `ask`, `inbox`,
+`for-you`, `model`, `decide`, and `status`), so it needs no raw HTTP. Attaching
+a photo, push subscriptions and the machine list are the page's alone. The page
+and the bar mark the conversation read (the bar when an ended answer is on
+screen), which is what ends the widget's `unread`. `-q` keeps only a verb's
+primary output: what a read prints (a transcript without its paging note, the
+instructions, names, `ok` for status), and nothing for a change. A change
+acknowledges in one capitalised sentence ending in a full stop; an empty list
+prints a sentence saying so, and nothing under `-q`.
 `ghost help <topic>` prints the recipes the Ghost section indexes, every one
 of them ([`help_topics.rs`](packages/daemon/src/help_topics.rs)), needing no
 daemon; they are prompt-visible contract text like the policy sections.
 
 ## Limits and credentials
 
-Cloud provider credentials are stored in the shared `~/.pi/agent/auth.json`
-file (overridden by `PI_CODING_AGENT_DIR`), mode `0600`, serialized with a
-lockfile so Ghost and `pi` share sign-ins and OAuth token refreshes. A coding
-agent the model runs reads its sign-in from its own configuration exactly as
-when the owner runs it by hand, and its environment is the daemon's own,
-unscrubbed. Credential values never enter logs or API responses. What the model
-hands a coding agent goes wherever that agent sends it. With a model on the
-machine nothing else of a turn leaves it but an encrypted
-[push alert](#push-alerts); with a cloud model every turn does
-([What answers](#what-answers)).
+`agy` manages its own sign-in and session credentials. For the optional cloud
+decision model `google/gemini-decision-1`, Ghost resolves a Google API key in
+pure Rust from `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
+`~/.config/ghost/gemini-api-key` (mode `0600`), or a read-only fallback on
+`~/.pi/agent/auth.json` (`google.key`). Local `llama.cpp` servers require no
+cloud credentials (optional `LLAMA_API_KEY`). Credential values never enter
+logs or API responses.
 
 The ghost runs unthrottled: Ghost adds no turn, concurrency, or spend cap.
 
 ## Package boundaries
 
 The seam between the packages is the authenticated HTTP/SSE API. The Arch
-install is one package, `ghost`: the daemon,
-CLI, user unit, docs and licenses, and the bar with its launcher entry and
-icons. Removing it preserves owner data.
+install is one package, `ghost`: the daemon, CLI, user unit, docs and licenses,
+and the bar with its launcher entry and icons, with zero `nodejs` or `npm`
+runtime dependency. Removing it preserves owner data.
 
 - [`packages/daemon`](packages/daemon/src/daemon.rs) owns the ghost home and the
-  persona prompt, configuration, authentication, the conversation, the Rust turn
-  loop and tools, Omarchy local-model lifecycle, hooks, HTTP, and the `ghost`
-  CLI. It is a native Rust binary.
-- [`packages/provider`](packages/provider/src/index.mjs) is Ghost's bundled
-  `@earendil-works/pi-ai` provider bridge (`provider.mjs`, installed under
-  `/usr/share/ghost/provider.mjs` and run by system `nodejs`). It handles LLM
-  wire streaming, decision-model classification (`@earendil-works/pi-ai`
-  classifiers, direct Google `gemini-decision-1`, and local `llama.cpp`
-  `/v1/systemone` and `llama-cpp-classify`), retries, context-overflow
-  classification, model catalog lookup, and interactive OAuth/API-key sign-in
-  against `~/.pi/agent/auth.json`; it owns no conversation state, tools, or
-  agent loop.
+  persona prompt, configuration, authentication, the conversation transcript,
+  the `agy` turn adapter ([`agy_turn.rs`](packages/daemon/src/agy_turn.rs)),
+  the pure-Rust decision-model engine
+  ([`decision_client.rs`](packages/daemon/src/decision_client.rs)), inbox
+  watchers, periodic source pollers, **For you** triage + action ledger, HTTP,
+  and the `ghost` CLI. It is a native Rust binary.
 - [`packages/bar`](packages/bar/README.md) is Ghost's bar (`ghost-bar`, app
   id `io.github.ferdousbhai.Ghost`), Ghost's only desktop surface: a native
   Rust/GTK 4 layer-shell client (`gtk4-layer-shell`, falling back to an
@@ -853,308 +789,86 @@ icons. Removing it preserves owner data.
   [`packaging/release/README.md`](packaging/release/README.md).
 
 Browser automation belongs to the installed `agent-browser` CLI and its skill,
-invoked from the model's shell. One owner-wide session (`owner`) shares the
-signed-in Chromium over loopback CDP, each task in its own tab under one
-owner-wide `flock`; tabs survive Ghost restarts. The conventions, setup and
-recovery are `ghost help browser`.
+invoked from the shell. One owner-wide session (`owner`) shares the signed-in
+Chromium over loopback CDP, each task in its own tab under one owner-wide
+`flock`; tabs survive Ghost restarts. The conventions, setup and recovery are
+`ghost help browser`.
 
 ### What answers
 
-Every pass is run by Ghost's Rust tool loop over its bundled
-`@earendil-works/pi-ai` provider bridge ([Local model](#local-model)); what
-differs is the model asked. In order
-([`provider_turn.rs`](packages/daemon/src/provider_turn.rs)), decided anew for
-each pass:
+Every conversational pass delegates to `agy`
+([`agy_turn.rs`](packages/daemon/src/agy_turn.rs)):
 
-1. **The cloud model the owner chose**: `"model": "<provider>/<model>"` at the
-   top of `~/.config/ghost/config.json`. The provider bridge streams through
-   `@earendil-works/pi-ai` using the owner's credentials in
-   `~/.pi/agent/auth.json` (or ambient provider environment variables); Ghost's
-   prompt and two tools are all the model is sent. Bare `"cloud"` is not
-   accepted.
-2. **A text model set up with Omarchy's engine** (`omarchy models use …`,
-   [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)): the model the
-   owner pinned as their default (`~/.config/omarchy/defaults/local-model`), a
-   recipe on this machine or `<host>/<recipe>` on a paired one; else the last
-   one started, else one that is running, else the first set up, as the
-   engine's `status.json` records them. Ghost neither names nor downloads it: a
-   pass starts it when it is not running (`omarchy-local-ai start`), reads its
-   OpenAI-compatible endpoint and private key from the engine's documented
-   files (`status.json` + `~/.config/omarchy/agent-local/key`, or
-   `network.json` + `~/.config/omarchy/agent-local/remotes/<host>.{json,key}`),
-   routes it through the same `@earendil-works/pi-ai` `openai-completions`
-   stream, and holds the model as in use while the pass runs (`omarchy-local-ai
-   hold`). A paired machine's model is that machine's to start and hold.
+```sh
+agy --output-format stream-json --mode auto [--model <id>] [--conversation <id>] --print=<prompt>
+```
 
-With neither nothing answers, and a turn ends in an error that names
-the two ways to get one. A cloud model is never fallen back to: not when no
-model is set up, and not when one fails.
-
-Provider discovery, model listing, and sign-in run Ghost's bundled
-`@earendil-works/pi-ai` CLI (`provider.mjs`) against `~/.pi/agent/auth.json`
-and `~/.pi/agent/models-store.json`: `ghost model list [search]` lists the
-models of signed-in providers, `ghost model providers [--json]` lists every
-known provider and which are signed in (`{ providers: [{ provider, signedIn }] }`
-under `--json`), `ghost model login [provider] [--api-key] [--no-browser]` runs
-interactive OAuth or API-key sign-in (with no provider at a terminal, it lists
-providers, lets the owner pick one and a sign-in method unless flags were
-given, signs in, and offers to switch to one of that provider's models), and
-`ghost model logout <provider>` removes stored credentials for that provider.
-All four run for the owner on the machine the command is typed on.
-
-The choice is the owner's, made with `ghost model <provider>/<model>` and
-undone with `ghost model local` (`PUT /api/ghost/model`, which saves the key
-and takes effect from the next pass); `ghost model` says what answers, and says
-of a cloud model that every turn leaves the machine: each one sends its
-provider the ghost's whole prompt, the conversation, and everything the ghost's
-commands print. The choice is taken at the owner's word, with no confirmation
-prompt. The widget's card offers it too. The ghost acts as its owner and could
-make the same request from its shell; nothing but its instructions stops that.
-
-What answers is named wherever the ghost is: `model` in `GET /api/ghost`,
-the `model` line of `ghost status`, the bar (which prefixes cloud models with
-a cloud glyph), and the page (which marks cloud models in the prompt
-placeholder). A cloud model's display name and context come from
-`@earendil-works/pi-ai`'s catalog via the persistent provider bridge (cached
-per `<provider>/<model>`).
-
-The conversation is bound by the context of the model that answers: the
-engine's `ctx` or the cloud model's context window, and 32768 when unknown. A
-conversation is whole across a change of model: the next pass is handed it as
-it is handed any other.
+- **Session continuity:** `agy`'s `conversation_id` is stored in
+  `conversation/.agy-session` (automatically moved to Trash by `ghost new --yes`).
+  The first pass of a new conversation prepends `<ghost-instructions>` with the
+  ghost's rendered instructions and policy sections; subsequent passes resume
+  via `--conversation <id>` (transparently starting fresh once if `agy` reports
+  the stored session no longer exists).
+- **Model selection:** `"model": "<id>"` in `~/.config/ghost/config.json`
+  (changed via `ghost model <id>`, `ghost model default`, `PUT /api/ghost/model`,
+  or the widget card) pins an `agy` model from `agy models` (`ghost model list`);
+  absent or `"default"` uses `agy`'s own default model. Bare `"cloud"` is
+  refused. Without `agy` installed (or `$GHOST_AGENT` in tests), `GET /api/ghost`
+  reports `model: false` and turns fail with `NO_MODEL`.
+- **Interactive owner questions:** Each pass exports `GHOST_QUESTION` pointing
+  to a private temporary file in `conversation/`. Running
+  `ghost ask <question> --option <label[=description]> [--preview <text>]`
+  writes the structured question there; `agy_turn.rs` picks it up, stores
+  `.question.json`, streams the preview, question, and numbered options
+  (`QuestionOption::line`), and ends the turn cleanly. `ghost-bar` strips the
+  numbered lines while rendering 1-click / arrow-key / number-key buttons; the
+  owner's reply expands via `answered_option` (`User selected: <n>. <label>` or
+  `User wrote: <text>`).
+- **Usage totals:** `ghostd` accumulates token and cost totals reported by
+  `agy` and decision models since daemon start (`usage` in `GET /api/ghost`,
+  one line in `ghost status`; reset on restart).
 
 ### Decision model
 
-Alongside the LLM that answers turns, Ghost supports a separate **decision
-model** (classifier) that answers typed `choice`, `bool`, and `score` questions
-about structured JSON items (and optional images on models that support them)
-in a single forward pass with calibrated probabilities and zero generated
-prose. The ghost invokes it from its shell (`ghost decide`, backed by
-`POST /api/decide`) to triage mail, messages, and lists quickly during turns
-and daily reviews (`ghost help decide`, `ghost help review`) without pulling
-every item into LLM context; `ghostd` runs no background triage loop and holds
-no app-specific triage code.
+Alongside `agy` for conversational turns, Ghost runs a pure-Rust **decision
+model** engine ([`decision_client.rs`](packages/daemon/src/decision_client.rs))
+over `http::send` (`libcurl`) that answers typed `choice`, `bool`, and `score`
+questions about structured JSON items in a single forward pass with calibrated
+probabilities and zero generated prose. Both `POST /api/decide` (`ghost decide`)
+and ambient [For you](#for-you) triage use it.
 
 Which decision model runs is configured independently from `model` by the
 optional `"decisionModel"` key in `~/.config/ghost/config.json` (changed via
 `PUT /api/ghost/decision-model`, `ghost decide model …`, or the widget card).
 In order, decided anew for each request:
 
-1. **An explicit cloud decision model**: `"decisionModel": "<provider>/<model>"`
-   where `<provider>` is not `llama.cpp` (for example `google/gemini-decision-1`,
-   `openrouter/google/gemini-decision-1`, `typesafe/jev-latest`,
-   `openai/gpt-6-luna`, or `cloudflare-workers-ai/@cf/cloudflare/clef-flash`).
-   Direct `google/gemini-decision-1` posts to Google's `v1beta/decisions`
-   endpoint using the shared `google` API key in `~/.pi/agent/auth.json` (or
-   `GEMINI_API_KEY`); every other provider runs through `@earendil-works/pi-ai`'s
-   built-in classifier APIs (`typesafe-system-one`,
-   `cloudflare-workers-ai-system-one`, `openai-decisions`, `pi-decision`).
-   Data sent to `POST /api/decide` leaves the machine when a cloud decision
-   model is chosen; Ghost never falls back to cloud silently.
-2. **An explicit local `llama.cpp` model**: `"decisionModel": "llama.cpp/<model>"`
-   pins a model served by a local `llama.cpp` server/router (`LLAMA_BASE_URL`,
-   default `http://127.0.0.1:9931`, optional `LLAMA_API_KEY`). Models whose
-   `/v1/models` metadata lists `"decisions"` in `architecture.output_modalities`
-   (such as `ggml-org`'s `Julia-1`, `Laya`, `Kev`, `lev`, and `OpenJev`) answer
-   natively over `/v1/systemone` (`typesafe-system-one`); chat models on
+1. **Google Gemini Decision (`"decisionModel": "google/gemini-decision-1"`)**:
+   posts directly to `https://generativelanguage.googleapis.com/v1beta/decisions`
+   (override via `GHOST_GOOGLE_BASE_URL` in tests) using `GEMINI_API_KEY`,
+   `GOOGLE_API_KEY`, `~/.config/ghost/gemini-api-key`, or read-only
+   `~/.pi/agent/auth.json` fallback. Runs up to 4 items concurrently with 2
+   retries on HTTP 429/5xx. Data sent to `POST /api/decide` or ambient triage
+   leaves the machine when this cloud decision model is chosen; Ghost never
+   falls back to cloud silently.
+2. **An explicit local `llama.cpp` model (`"decisionModel": "llama.cpp/<model>"`)**:
+   pins a model served by a local `llama.cpp` server/router (`LLAMA_BASE_URL` /
+   `GHOST_LLAMA_URL`, default `http://127.0.0.1:9931`, optional `LLAMA_API_KEY`).
+   Models whose `/v1/models` metadata lists `"decisions"` in
+   `architecture.output_modalities` (such as `Julia-1`, `Laya`, `Kev`, `OpenJev`)
+   answer natively over `/v1/systemone` (`typesafe-system-one`); chat models on
    `llama-server` answer via next-token label log-probabilities
-   (`llama-cpp-classify`).
+   (`/tokenize`, `/apply-template` with `<think></think>`, `/completion` with
+   `n_probs` escalation and `cache_prompt: true`).
 3. **Automatic local (`"decisionModel"` absent or `"local"`)**: probes the
-   local `llama.cpp` router first (preferring a native decision model over a
-   chat model), and otherwise uses the local text model set up with Omarchy's
-   engine (`omarchy_engine.rs`) via `llama-cpp-classify` while holding it in
-   use. With neither available, `GET /api/ghost` reports `decisionModel: false`
-   and `POST /api/decide` returns `409 no_decision_model`.
+   local `llama.cpp` router (600 ms timeout, 5 s cache), preferring a native
+   decision model over a chat model. With none reachable, `GET /api/ghost`
+   reports `decisionModel: false` and `POST /api/decide` returns
+   `409 no_decision_model`.
 
 Batch requests run up to four items concurrently against cloud decision models
 and sequentially against local `llama-server` instances so prompt caches stay
-effective. Token counts and catalog costs returned by decision models are added
-to `ghostd`'s `usage` totals alongside LLM requests.
-
-### Local model
-
-A model on this machine is one Omarchy's engine has set up
-([What answers](#what-answers)); ghostd runs no model server of its own.
-
-A pass runs in Ghost's own Rust loop
-([`provider_turn.rs`](packages/daemon/src/provider_turn.rs)), talking over
-JSONL stdin/stdout to one lazily-spawned, persistent `node provider.mjs serve`
-child (`packages/provider`) for LLM streaming only. Ghost sends the model its
-whole system prompt and its declared tools and nothing else. For a model on the
-machine Ghost strips `max_tokens`/`max_completion_tokens` (so the local server
-decides output length), sets no short request timeout (a long conversation can
-be read for minutes before the first token), disables retries, and strips
-prior reasoning blocks between rounds so replayed history matches byte for
-byte. On a cloud model, reasoning blocks stay intact within a pass for
-providers that require them.
-
-The model is sent the ghost's whole system prompt as the system message, the same bytes every turn; then the
-conversation so far as the messages it was (`conversation_messages` in
-[`turn.rs`](packages/daemon/src/turn.rs): what
-each side said, and each earlier call with what it returned, whole;
-reasoning is not handed on);
-then the prompt. Nothing in it changes between turns, the time included (the
-model runs `date`), so a model's server reuses what it has already read and only
-the new message costs time. Nothing is searched ahead of the model.
-
-The conversation grows as long as the context permits, by the server's own
-count of each request. When a turn ends past three quarters of the context,
-a handoff starts in the background: a copy of the ghost is asked, as the
-conversation's own next message (`handoff_prompt`), first to bring the
-[notes](#notes-and-reminders) up to date, and then to reply with only a short
-handoff note of where things stand: what it was in the middle of and what the
-owner is waiting for.
-
-A conversation that a cloud model answers is also handed off once it has sat
-idle. A provider keeps what it has read of a conversation cached for a few
-minutes (five on Claude, from the last request's start), and a turn that
-comes later pays for all of it again. So three minutes after a turn's end,
-if no turn has come and the conversation is 20,000 tokens or more, the same
-handoff starts, while reading the conversation for the note is still
-cheap, and the turn that comes later starts from the note. A turn that
-comes while that note is being written stops it and runs on the
-conversation as it was: an idle handoff is never waited for. A shorter
-conversation is left whole, since sending it costs little, and so is one a
-model on the machine answers, where nothing is paid by the token.
-
-ghostd adds up what the model was asked since it started, a handoff's
-requests among them: the requests, the tokens read new, read from the
-provider's cache and written to it, the tokens the model wrote, and their
-cost in dollars where `@earendil-works/pi-ai`'s catalog knows the model's
-prices. `GET /api/ghost` gives
-the sums as `usage`, `ghost status` says them in one line, and each request
-is a line of ghostd's log. Nothing of it is kept across a restart.
-
-That pass is not a turn's. Its tools are `read`, `edit` and `write` (implemented
-in Rust inside [`provider_turn.rs`](packages/daemon/src/provider_turn.rs)) and
-no others: no shell and no `question`. They are declared with no
-description and no described parameter, since their names say what they are
-and every declared word is sent with every request, and they work on the
-files of the notes folder alone (a path or symlink outside it is refused, said
-to the model). A file written empty is deleted, there being no shell to remove
-it with. It cannot list the folder either, so its instruction lists the notes
-there are, by their path in the folder, 400 at most with the rest counted.
-Nobody is shown the pass, and its note is what it said after its last call.
-
-It is logged as one assistant entry: the pass's reasoning, words and calls,
-each note it changed as any [document change](#document-changes) is, and then
-the `handoff` part, which says how many of the log's entries the note covers
-and which notes the handoff wrote. From then on a turn is handed the note,
-with that list after it, in place of those entries and of the handoff's own
-pass. The note opens by saying that `ghost show` prints the whole
-conversation, so the ghost can look up what a note left out.
-
-A handoff covers the whole conversation before it and keeps none of it
-word for word: a tail of recent turns is compaction's, and Ghost does not
-compact. What is said after the note follows it. The log and every client still hold the whole conversation. A handoff
-that ends without a note, or is stopped, logs nothing and is tried again
-after the next turn (from the newest part that fits, when it was the handoff
-that outgrew the context); what it had already written to the notes stays.
-
-A turn that arrives during a handoff waits for it, saying so,
-and then runs from the note. It waits rather than running beside it because
-the note is written from the conversation the turn would add to: beside it,
-a model on this machine would share its GPU between the two and read the
-whole conversation a second time. So the wait is the handoff's own length, and
-nothing is cancelled or done twice, unless the owner stops it: a stop ends
-the handoff and its running command with the turn.
-
-A turn the conversation no longer fits (the context is full, or the server
-refuses the request for length before anything is said) is handed off inside
-the turn, which waits saying so, and the turn runs once more from the note.
-That handoff covers everything before the message being answered and is written
-from the newest of it that fits. If no note is written, or the request is
-refused again, the turn fails saying so. A conversation is never sent with
-its older part cut away and nothing in its place.
-
-It offers two tools, declared in [`turn.rs`](packages/daemon/src/turn.rs): `bash` with no
-description, which its name and `command` make unnecessary, and a required
-`description`, `What it does, in a few plain words`: what the bar, the
-widget and the page show the owner while it runs and in the page's working,
-in place of the command, which the `ghost` command line still shows whole; and
-`question`, in the familiar `question(question, options, preview?)` shape.
-Its two descriptions are on its options, `Your recommendation first`, and on
-`preview`, `The exact text or change to approve`.
-Every declared word is sent with every request, so a tool or a parameter
-whose name says what it is has no description.
-The Ghost section tells the model to find facts itself and to ask the owner
-for a decision that is theirs, one question at a time, first the one the
-others depend on. The model's recommendation comes first, which is where the
-bar's arrows start.
-`question(question, options, preview?)` puts a question to the owner with any number of
-options, each `{ label, description? }` (none is refused, said to the model).
-The question is shown once its call is whole. `preview` holds
-what the owner must read to decide, the
-exact words of a mail or the change to a file, which a question's one line
-has no room for. It is shown above the question, in the reply, so the bar, the page and the
-transcript show it with no code of their own. Written before the question
-it is shown as it is written, and the question after it; a question written
-first waits for its call to be whole, since a preview may follow and goes
-above it. It is not part
-of the open question that `GET /api/conversation` and the widget carry. The call records the conversation's open question (`question` in
-`GET /api/conversation`), lists the answers under it in the reply, numbered
-and each with what it means, so the transcript keeps them, and ends the turn.
-The bar and the page also show the answers as buttons, the first marked, each
-with its description under its label, and under them the prompt as a "Type
-something" row for an answer of the owner's own. While the question is open
-both show it without the numbered answers under it; the bar gives one by the
-arrow keys and Enter as by a click.
-
-A question may wait hours on a phone, so the turn ends when `question` is
-called. The owner's next message is replayed as that call's result, `User
-selected: 2. South pier` for an option (by its label, as a button gives it,
-or by its number) and `User wrote: …` for anything else, and the pass that
-follows goes on directly from that result with no synthetic prompt beside it.
-A stop hook's words answer nothing. The log keeps the owner's message as
-theirs, which is what every client shows.
-A handoff has no tool: a tool is declared on every request, and a handoff is
-rare. The ghost asks for one from its shell, with `ghost handoff`
-(`POST /api/conversation/handoff`), and so can the owner from a terminal. The
-command takes no words and no options, and returns at once. Asked from
-inside a turn, the handoff is written in the background once that turn ends;
-with no turn running, at once. It is the same pass that ghostd starts on its
-own when a turn ends past three quarters of the context (above).
-
-A model cannot see how full its context is, and is told of `ghost handoff`
-nowhere else, so past three quarters `provider_turn.rs` appends a hint to the
-last user message for that request alone (without mutating history):
-``Your context is 78% full. Consider a handoff: `ghost handoff`.`` It is a
-suggestion: when to hand off is the model's to judge.
-
-`bash(command, description)` is a command line run as the owner in the conversation's
-directory, with the conversation's environment, no sandbox and no
-confirmation. The owner's products are command lines with a skill each under
-`~/.agents/skills`, so the shell is how the model searches, reads, writes and
-acts, and how it runs a coding agent, by that agent's own command. The
-Ghost section names no agent and no command. Which agents the owner has,
-which is the default, their accounts and limits, and the models on the
-machine are Omarchy's to say (`omarchy default agent`, `omarchy agent`), and
-the section already sends the model to Omarchy's commands and skill. Ghost
-keeps no list of agents.
-
-Transient request failures on a cloud model (overloaded, a rate limit, a
-server error, a dropped connection) are retried via `@earendil-works/pi-ai`'s
-`retryAssistantCall`, three times at most, starting at 2 seconds with
-exponential backoff; each retry emits a notice, `Retrying, 2 of 3: 529
-overloaded`, which the widget's tooltip, the bar's status line and the page
-show. A failure that cannot pass by waiting (no credit, a usage limit, a bad
-request, no sign in) is not retried: the turn ends with the provider's own
-words, and after them the way out: `ghost model <provider>/<model>`
-(`ghost model list` shows signed-in models) for another model, and `ghost model
-login <provider>` to sign in. On a model on this machine retries are disabled,
-since a request its own server failed is not worth asking again.
-
-Ghost's Rust loop runs the model's commands until it answers without one. There
-is no cap on rounds, no final round without the tool, and no trimming of the
-conversation: a turn that runs on is the owner's to stop, which aborts the
-in-flight model request and signals the running command's process group
-(SIGTERM then SIGKILL). A command cannot be typed into.
-One `bash` result is bounded to the last 2000 lines or 50 KB of what was
-printed, whichever is less, with the whole of a longer output in a private
-mode-0600 file under `/tmp` that the result names, and a status other than 0
-said after it. It reaches the model inside a bare `<output>` block. A call to
-any other tool, or `bash` with no `command`, is answered with what was wrong,
-and nothing runs.
+effective. Token counts and costs returned by decision models are added to
+`ghostd`'s `usage` totals alongside `agy` turns.
 
 ## Lifecycle invariants
 

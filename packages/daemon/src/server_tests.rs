@@ -3,7 +3,6 @@
 //! test touches lives in one scratch directory: the ghost home, the owner
 //! home, and the XDG directories `gio trash` and the token file resolve from.
 use super::*;
-use crate::abort::Abort;
 use crate::config::RemoteConfig;
 use crate::conversation_host::ConversationHostOptions;
 use crate::conversation_host::fake_answerer::{Fake, FakeTurn, Gate, WAIT, replies, said, says};
@@ -158,7 +157,6 @@ struct Daemon {
     root: PathBuf,
     ghost_dir: PathBuf,
     conversation_dir: PathBuf,
-    hooks_path: PathBuf,
     env: Env,
     fake: Arc<Fake>,
     host: ConversationHost,
@@ -203,15 +201,12 @@ impl Daemon {
         let ghost = Home { dir: ghost_dir.clone() };
         let pushed: Pushed = Arc::default();
         let app_url: Arc<Mutex<Option<String>>> = Arc::default();
-        let hooks_path = root.join(".hooks.json");
-        let hooks = Arc::new(HookRunner::from_config(&hooks_path, Logger::silent(), env.clone()).unwrap());
         let gates = turns.iter().filter_map(|turn| turn.gate.clone()).collect();
         let fake = Fake::new(turns);
         let host = ConversationHost::new(ConversationHostOptions {
             ghost: ghost.clone(),
             owner_home: owner_home.clone(),
             logger: Logger::silent(),
-            hooks: hooks.clone(),
             app_url: Some(Box::new({
                 let app_url = app_url.clone();
                 move || app_url.lock().unwrap().clone()
@@ -252,7 +247,6 @@ impl Daemon {
                 entry: std::env::current_exe().unwrap_or_default(),
                 started_at: crate::clock::now_ms(),
             },
-            hooks,
             logger: Logger::silent(),
             api_token: ApiToken::Off,
             remote: None,
@@ -265,7 +259,7 @@ impl Daemon {
         configure(&mut options);
         let listening = start_daemon_server(options).unwrap();
         let conversation_dir = ghost_dir.join("conversation");
-        Self { root, ghost_dir, conversation_dir, hooks_path, env, fake, host, listening, updates, gates, pushed, app_url }
+        Self { root, ghost_dir, conversation_dir, env, fake, host, listening, updates, gates, pushed, app_url }
     }
 
     /// Whether `DELETE /api/conversation` can work here; it moves the conversation to the scratch Trash with `gio`.
@@ -367,7 +361,7 @@ fn nothing_said() -> Value {
     json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "question": null })
 }
 
-// ── GET /api/ghost, hooks, instructions ────────────────────────────────────
+// ── GET /api/ghost, instructions ────────────────────────────────────────
 
 #[test]
 fn names_the_machines_one_ghost() {
@@ -376,14 +370,11 @@ fn names_the_machines_one_ghost() {
     assert_eq!(response.status, 200);
     // With whether it has a model to answer on, and where its notes are, the owner's to read, edit and delete.
     let notes = daemon.ghost_dir.parent().unwrap().join(".owner").join("Documents").join("Notes");
-    let model = json!({ "where": "local", "name": null, "chosen": null });
+    let model = json!({ "where": "cloud", "name": "agy", "chosen": null });
     // And what the model was asked since ghostd started: nothing yet.
     let usage = json!({ "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 });
     let body = json!({ "owner": "dous", "machine": "testbox", "model": model, "decisionModel": false, "notes": { "path": notes.to_string_lossy() }, "usage": usage });
-    // And the workers that run, which are this user's systemd's to say (`workers.rs` is tested on its list).
-    let mut said = response.json();
-    assert!(said.as_object_mut().unwrap().remove("workers").is_some_and(|workers| workers.is_array()));
-    assert_eq!(said, body);
+    assert_eq!(response.json(), body);
     assert_eq!(response.header("content-type"), Some("application/json; charset=utf-8"));
     assert_eq!(response.header("cache-control"), Some("no-store"));
     assert_eq!(response.header("connection"), Some("close"));
@@ -392,33 +383,33 @@ fn names_the_machines_one_ghost() {
 
 // What answers is the owner's to choose: saved in the config before it takes effect, and undone the same way.
 #[test]
-fn the_owner_chooses_a_cloud_model_or_one_on_the_machine_and_the_choice_is_saved() {
+fn the_owner_chooses_a_model_or_default_and_the_choice_is_saved() {
     let daemon = Daemon::start();
     let route = "/api/ghost/model";
     let config = daemon.root.join(".config/ghost/config.json");
     let saved = || std::fs::read_to_string(&config).ok().map(|text| serde_json::from_str::<Value>(&text).unwrap());
     assert_eq!(saved(), None);
 
-    let cloud = json!({ "where": "cloud", "name": "Cloud Nine", "chosen": "anthropic/claude-opus-5-5" });
-    let chosen = daemon.put(route, &json!({ "model": "anthropic/claude-opus-5-5" }));
+    let cloud = json!({ "where": "cloud", "name": "gemini-4-neon-high", "chosen": "gemini-4-neon-high" });
+    let chosen = daemon.put(route, &json!({ "model": "gemini-4-neon-high" }));
     assert_eq!((chosen.status, chosen.json()), (200, json!({ "model": cloud })));
-    assert_eq!(saved(), Some(json!({ "model": "anthropic/claude-opus-5-5" })));
+    assert_eq!(saved(), Some(json!({ "model": "gemini-4-neon-high" })));
     assert_eq!(daemon.get("/api/ghost").json()["model"], cloud);
 
-    // Back to a model on the machine: the key goes, and every other key of the file stays.
-    std::fs::write(&config, json!({ "port": 7000, "model": "anthropic/claude-opus-5-5" }).to_string()).unwrap();
-    let back = daemon.put(route, &json!({ "model": "local" }));
-    assert_eq!((back.status, back.json()), (200, json!({ "model": { "where": "local", "name": null, "chosen": null } })));
+    // Back to default: the key goes, and every other key of the file stays.
+    std::fs::write(&config, json!({ "port": 7000, "model": "gemini-4-neon-high" }).to_string()).unwrap();
+    let back = daemon.put(route, &json!({ "model": "default" }));
+    assert_eq!((back.status, back.json()), (200, json!({ "model": { "where": "cloud", "name": "agy", "chosen": null } })));
     assert_eq!(saved(), Some(json!({ "port": 7000 })));
 
-    // Anything else (including bare "cloud") is no choice, and a config that cannot be kept changes nothing.
-    for refused in [json!({ "model": "cloud" }), json!({ "model": "fast" }), json!({ "model": true }), json!({})] {
+    // Anything else (including bare "cloud" or flag-like/whitespace ids) is no choice, and a config that cannot be kept changes nothing.
+    for refused in [json!({ "model": "cloud" }), json!({ "model": "-flag" }), json!({ "model": "bad space" }), json!({ "model": true }), json!({})] {
         assert_eq!(daemon.put(route, &refused).status, 400, "{refused}");
     }
     std::fs::write(&config, "not json").unwrap();
-    let unkept = daemon.put(route, &json!({ "model": "anthropic/claude-opus-5-5" }));
+    let unkept = daemon.put(route, &json!({ "model": "gemini-4-neon-high" }));
     assert_eq!((unkept.status, unkept.json()["error"]["code"].clone()), (500, json!("config_unwritable")));
-    assert_eq!(daemon.get("/api/ghost").json()["model"]["where"], "local");
+    assert_eq!(daemon.get("/api/ghost").json()["model"], json!({ "where": "cloud", "name": "agy", "chosen": null }));
 }
 
 #[test]
@@ -631,35 +622,6 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
 }
 
 #[test]
-fn hooks_config_reads_and_replaces_the_whole_document_through_the_runner() {
-    let daemon = Daemon::start();
-    let path = daemon.hooks_path.to_string_lossy().into_owned();
-    let route = "/api/hooks/config";
-
-    // A missing file is the empty document.
-    assert_eq!(daemon.get(route).json(), json!({ "path": path, "document": {} }));
-
-    let next = json!({ "hooks": { "session_stop": [{ "hooks": [{ "type": "command", "command": "/bin/true" }] }] } });
-    let written = daemon.put(route, &next);
-    assert_eq!(written.status, 200);
-    assert_eq!(written.json(), json!({ "path": path, "document": next }));
-    assert_eq!(read_json(&daemon.hooks_path), next);
-
-    // The runner's own admission, so the route's 400s are the loader's messages.
-    let rejected = daemon.call("PUT", route, &[JSON], Some(b"[]"));
-    assert_eq!(rejected.status, 400);
-    assert_eq!(rejected.json(), json!({ "error": { "message": format!("{path} must contain a JSON object."), "code": "invalid_request" } }));
-
-    let wrapped = daemon.put(route, &json!({ "path": path, "document": next, "hooks": {} }));
-    assert_eq!(wrapped.status, 400);
-    assert_eq!(wrapped.json()["error"]["message"], json!(format!("{path} has no top-level \"path\", \"document\"; send the document itself.")));
-    assert_eq!(daemon.get(route).json(), json!({ "path": path, "document": next }));
-    assert_eq!(read_json(&daemon.hooks_path), next);
-
-    assert_eq!(daemon.call("POST", route, &[], None).status, 405);
-}
-
-#[test]
 fn instructions_round_trips_the_persona_file_and_refuses_an_oversize_write() {
     let daemon = Daemon::start();
     let file = daemon.ghost_dir.join("instructions.md");
@@ -845,24 +807,6 @@ fn a_stopped_turn_ends_its_stream_aborted() {
     let events = finish(response).events();
     assert_eq!(terminals(&events), [&json!({ "type": "error", "reason": "aborted", "errorMessage": "Turn aborted." })]);
     assert_eq!(events.last().unwrap()["reason"], "aborted");
-}
-
-#[test]
-fn a_handoff_is_asked_for_over_the_api_and_written_when_the_running_turn_ends() {
-    let (turns, gate) = held(&["Waiting on the pier."]);
-    let daemon = Daemon::answering(turns);
-    // Nothing to hand off before anything was said.
-    assert_eq!(daemon.post("/api/conversation/handoff", &json!({})).status, 404);
-    let response = daemon.open_turn(&turn_body("hold"));
-    daemon.fake.wait_for_calls(1);
-    let asked = daemon.post("/api/conversation/handoff", &json!({}));
-    assert_eq!((asked.status, asked.json()), (200, json!({ "handoff": "after_turn" })));
-    gate.release();
-    finish(response);
-    // The handoff's own pass: the notes first, then the note.
-    daemon.fake.wait_for_calls(2);
-    let prompt = &daemon.fake.calls()[1].prompt;
-    assert!(prompt.starts_with("This conversation is being handed off.") && prompt.contains("First, update your notes"), "{prompt}");
 }
 
 // ── GET /api/events ─────────────────────────────────────────────────────
@@ -1158,7 +1102,6 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/remote/whoami", &["GET"]),
     ("/api/remote/machines", &["GET"]),
     ("/api/remote", &["GET"]),
-    ("/api/hooks/config", &["GET", "PUT"]),
     ("/api/status", &["GET"]),
     ("/api/push/subscription", &["PUT", "DELETE"]),
     ("/api/push/test", &["POST"]),
@@ -1166,7 +1109,6 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/instructions", &["GET", "PUT"]),
     ("/api/ghost/model", &["PUT"]),
     ("/api/ghost/decision-model", &["PUT"]),
-    ("/api/complete", &["POST"]),
     ("/api/decide", &["POST"]),
     ("/api/messages", &["POST"]),
     ("/api/events", &["GET"]),
@@ -1176,7 +1118,6 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/conversation/attachments/:file", &["GET"]),
     ("/api/conversation/transcript", &["GET"]),
     ("/api/conversation/stop", &["POST"]),
-    ("/api/conversation/handoff", &["POST"]),
     ("/api/conversation/queue", &["GET", "POST"]),
 ];
 
@@ -1300,45 +1241,6 @@ fn reports_the_running_source() {
     let started = body.as_object_mut().unwrap().remove("startedAt").expect("a startedAt");
     assert!(crate::clock::parse_iso(started.as_str().unwrap()).is_some());
     assert_eq!(body, json!({ "version": "0.0.0-test", "source": { "commit": null, "root": null }, "restartNeeded": false }));
-}
-
-#[test]
-fn completes_a_prompt_for_a_hook() {
-    let daemon = Daemon::answering(replies(&["  a completion\n"]));
-    let done = daemon.post("/api/complete", &json!({ "prompt": "Summarise." }));
-    assert_eq!((done.status, done.json()), (200, json!({ "text": "a completion" })));
-    assert_eq!(daemon.fake.calls()[0].prompt, "Summarise.");
-    for body in [json!({}), json!({ "prompt": 1 }), json!({ "prompt": "  " })] {
-        let refused = daemon.post("/api/complete", &body);
-        assert_eq!((refused.status, refused.code().as_str()), (400, "invalid_request"), "{body}");
-    }
-}
-
-#[test]
-fn a_completion_stops_when_its_caller_goes_away() {
-    let (turns, _gate) = held(&[]);
-    let daemon = Daemon::answering(turns);
-    let address = SocketAddr::from(([127, 0, 0, 1], daemon.listening.address.port()));
-    let body = json!({ "prompt": "Summarise." }).to_string();
-    let leaving = Abort::new();
-    std::thread::scope(|scope| {
-        let request = scope.spawn(|| {
-            let request = ClientRequest {
-                address: address.into(),
-                method: "POST",
-                target: "/api/complete",
-                headers: &[JSON],
-                body: Some(body.as_bytes()),
-                timeout: Some(WAIT),
-                abort: Some(&leaving),
-            };
-            send(request).map(|response| response.status)
-        });
-        daemon.fake.wait_for_calls(1);
-        leaving.abort();
-        assert!(request.join().unwrap().is_err());
-    });
-    daemon.fake.wait_for_a_stop();
 }
 
 #[test]
@@ -1478,7 +1380,7 @@ fn accepts_the_scheme_case_insensitively_as_rfc_7235_requires() {
 #[test]
 fn guards_every_route_not_just_the_mutating_ones() {
     let daemon = guarded();
-    for path in ["/api/ghost", "/api/conversation", "/api/hooks/config", "/api/nonsense", "/api", "/api/events", "/api/status"] {
+    for path in ["/api/ghost", "/api/conversation", "/api/instructions", "/api/nonsense", "/api", "/api/events", "/api/status"] {
         assert_eq!(daemon.get(path).status, 401, "{path}");
     }
     let turn = daemon.post("/api/messages", &first_turn());

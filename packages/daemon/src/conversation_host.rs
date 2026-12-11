@@ -1,9 +1,7 @@
-//! The ghost's one conversation, as ghostd hosts it: each turn is answered
-//! through Ghost's turn loop (`provider_turn.rs`) in the conversation directory with the ghost's
-//! persona, its output streamed to the client and recorded in the conversation
-//! log. ghostd owns the persona, the log, the owner's hooks, and the ghost's
-//! lifecycle; nothing of a turn leaves the machine unless a command the model
-//! runs sends it, or the owner chose a cloud model (CONTRACTS.md "What answers").
+//! The ghost's one conversation, as ghostd hosts it: each turn is delegated
+//! to `agy` (`agy_turn.rs`) in the conversation directory with the ghost's
+//! persona and curated `<for-you>` context, its output streamed to clients and
+//! recorded in the conversation log.
 use crate::abort::Abort;
 use crate::attachments::{Attachment, read_attachment, save_attachment};
 use crate::clock;
@@ -13,14 +11,13 @@ use crate::conversation_log::{
 use crate::env::Env;
 use crate::error::{GhostError, Result};
 use crate::home::{Home, is_seeded_instructions};
-use crate::hooks::{HookEvent, HookRunner, SESSION_STOP};
 use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
 use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::stable_policy_sections;
 use crate::sidecars::{OwnerQuestion, QuestionOption, read_question, read_read_at, remove_question, write_question, write_read_at};
 use crate::text;
-use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, PassTools, conversation_messages};
+use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, answered_option};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -44,10 +41,9 @@ pub struct ConversationHostOptions {
     pub ghost: Home,
     pub owner_home: PathBuf,
     pub logger: Logger,
-    pub hooks: Arc<HookRunner>,
     /// The app's link to this machine, for an alert's `url`.
     pub app_url: Option<AppUrl>,
-    /// What answers turns (`provider_turn.rs`; a test supplies a script); without one no turn can run.
+    /// What answers turns (`agy_turn.rs`; a test supplies a script); without one no turn can run.
     pub answerer: Option<Arc<dyn Answerer>>,
     /// The environment commands run with.
     pub env: Env,
@@ -78,34 +74,16 @@ struct State {
     live: Option<LiveTurn>,
     /// The admitted turn's stop: the turn outlives its client, so only `stop_turn` or shutdown ends it early.
     admission: Option<Abort>,
-    /// While it is being trashed the conversation admits no turn, no second trashing, and no handoff.
+    /// While it is being trashed the conversation admits no turn and no second trashing.
     reserved: bool,
     listeners: Vec<Listener>,
     next_listener: u64,
     shutting_down: bool,
-    /// How much of the model's context the conversation filled at its last
-    /// round, in tokens as the server counted them, and in characters.
-    context: Option<(u64, usize)>,
-    /// A handoff's own request outgrew the context: the next is written from the newest part that fits.
-    outgrown: bool,
-    /// The handoff note being written in the background, with its own stop.
-    handoff: Option<(u64, Abort)>,
-    /// That handoff was started because the conversation sat idle: a turn that arrives stops it and does not wait.
-    handoff_idle: bool,
-    /// Counts the turns, so that a wait for the conversation to sit idle knows another has come.
-    turns: u64,
-    /// How long the conversation sits idle before it is handed off; None, `IDLE_HANDOFF_AFTER`.
-    idle_after: Option<std::time::Duration>,
-    /// The requests to the model since ghostd started, and their tokens added up.
+    /// The requests to the model/decision models since ghostd started, and their tokens added up.
     spent: (u64, crate::turn::Usage),
-    next_handoff: u64,
-    /// A handoff was asked for (`ghost handoff`) while a turn ran: written when the turn ends.
-    asked_handoff: bool,
     /// What the running turn is doing now, for the desktop's widget: the command it runs, or that it is asking.
     doing: Option<String>,
-    /// How many of the ghost's workers ran when systemd was last asked: at each half minute and as each turn ends.
-    workers: usize,
-    /// Pending debounced ambient For you refresh triggered by arriving inbox/worker items.
+    /// Pending debounced ambient For you refresh triggered by arriving inbox/polled/posted items.
     for_you_dirty: bool,
     for_you_refreshing: bool,
 }
@@ -132,7 +110,6 @@ struct Inner {
     ghost: Home,
     owner_home: PathBuf,
     logger: Logger,
-    hooks: Arc<HookRunner>,
     app_url: Option<AppUrl>,
     notifier: Option<PathBuf>,
     running_source: Option<crate::running_source::RunningSource>,
@@ -146,7 +123,7 @@ struct Inner {
     state_file: Mutex<()>,
     /// Cached parsed `.conversation.jsonl` and its summary, validated against file metadata on read.
     log_cache: Mutex<LogCache>,
-    /// Signalled when a handoff finishes, a new turn starts, or the daemon shuts down.
+    /// Signalled when the daemon shuts down.
     wake: std::sync::Condvar,
     /// The owner's documents, the ghost's notes among them, as last seen (`changes.rs`): made at the first pass.
     watch: Mutex<Option<crate::changes::Watch>>,
@@ -193,14 +170,6 @@ const FAILURE_NOTICE: &str = "771700";
 
 /// The least time between two tellings of what the ghost is thinking or writing.
 const DOING_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
-/// How long after a turn's end a conversation that a cloud model answers is handed off, if no turn has come. A
-/// provider's cache of it lasts five minutes from the last request's start, and the note is written while it lasts.
-const IDLE_HANDOFF_AFTER: std::time::Duration = std::time::Duration::from_secs(180);
-/// The size, in tokens, from which an idle conversation is handed off: a shorter one costs little to send whole.
-const IDLE_HANDOFF_FROM: u64 = 20_000;
-
-/// What a turn fails with when the conversation no longer fits and could not be handed off.
-const NO_NOTE: &str = "The conversation no longer fits the model's context, and no handoff note could be written. Try again, or start over.";
 
 struct PassResult {
     content: Vec<AssistantPart>,
@@ -233,10 +202,6 @@ fn owner_command(prompt: &str) -> Option<OwnerCommand> {
 
 fn error_event(reason: &str, message: &str) -> Value {
     json!({ "type": "error", "reason": reason, "errorMessage": message })
-}
-
-fn internal(error: impl std::fmt::Display) -> GhostError {
-    GhostError::internal(error.to_string())
 }
 
 /// A question as asked: trimmed, bounded, its options deduplicated by label in order, at least one.
@@ -277,7 +242,6 @@ impl ConversationHost {
                 ghost: options.ghost,
                 owner_home: options.owner_home,
                 logger: options.logger,
-                hooks: options.hooks,
                 app_url: options.app_url,
                 notifier: options.notifier,
                 running_source: options.running_source,
@@ -442,13 +406,11 @@ impl ConversationHost {
     pub fn refresh_for_you(&self, abort: &Abort) -> crate::for_you::Snapshot {
         let documents = self.documents_dir();
         let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
-        let workers = self.workers();
         let sources = self.configured_sources();
         let has_decision = self.deciding().is_some();
         let ctx = crate::for_you::RefreshContext {
             documents: &documents,
             inbox_items: &inbox_items,
-            workers: &workers,
             sources: &sources,
             env: &self.inner.env,
             owner_home: &self.inner.owner_home,
@@ -606,10 +568,7 @@ impl ConversationHost {
         };
         let model = encode(self.answering());
         let decision_model = encode(self.deciding());
-        let (doing, workers) = {
-            let state = self.inner.state.lock().unwrap();
-            (state.doing.clone(), state.workers)
-        };
+        let doing = self.inner.state.lock().unwrap().doing.clone();
         let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
         let said = json!({
             "at": clock::now_ms() / 1000,
@@ -621,7 +580,6 @@ impl ConversationHost {
             "unread": conversation["unread"] == true,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
             "forYou": self.inner.for_you.count(),
-            "workers": workers,
             "restartNeeded": restart_needed,
         });
         let _file = self.inner.state_file.lock().unwrap();
@@ -632,20 +590,6 @@ impl ConversationHost {
             let _ = crate::private_file::ensure_private_dir(dir);
         }
         let _ = crate::private_file::write_json_atomic(&path, &said);
-    }
-
-    /// The ghost's workers running now, asked of systemd afresh (`workers.rs`).
-    pub fn workers(&self) -> Vec<crate::workers::Worker> {
-        crate::workers::running(&self.inner.env)
-    }
-
-    /// Ask systemd how many workers run, and say it if that changed.
-    fn count_workers(&self) {
-        let count = self.workers().len();
-        let changed = std::mem::replace(&mut self.inner.state.lock().unwrap().workers, count) != count;
-        if changed {
-            self.publish();
-        }
     }
 
     /// What the running turn is doing, said at once.
@@ -700,8 +644,6 @@ impl ConversationHost {
         let host = self.clone();
         std::thread::spawn(move || {
             loop {
-                let count = host.workers().len();
-                host.inner.state.lock().unwrap().workers = count;
                 host.publish();
                 let state = host.inner.state.lock().unwrap();
                 let (state, _) = host.inner.wake.wait_timeout_while(state, Duration::from_secs(30), |state| !state.shutting_down).unwrap();
@@ -762,9 +704,7 @@ impl ConversationHost {
             return self.run_owner_command(command, emit, abort);
         }
         self.inner.state.lock().unwrap().live = Some(LiveTurn { follow_ups: Vec::new(), emit: emit.clone() });
-        // The id of the owner request a pass answers, which `session_stop` reports.
-        let mut turn_id = crate::random::uuid();
-        let outcome = self.run_passes(prompt, emit, abort, &mut turn_id);
+        let outcome = self.run_passes(prompt, emit, abort);
         self.inner.state.lock().unwrap().live = None;
         let terminal = outcome.unwrap_or_else(|error| {
             self.inner.logger.error("turn failed", json!({ "error": error.message }));
@@ -777,25 +717,34 @@ impl ConversationHost {
         self.inner.state.lock().unwrap().live.as_ref().map_or(0, |turn| turn.follow_ups.len())
     }
 
-    /// The passes of one turn: the prompt, then each stop-hook continuation and queued follow-up.
-    fn run_passes(&self, prompt: &str, emit: &Emit, abort: &Abort, turn_id: &mut String) -> Result<Value> {
+    /// Collect any owner `!command` outputs recorded since the previous assistant reply so `agy` sees them.
+    fn pending_owner_commands(&self) -> String {
+        let Ok((entries, _)) = self.cached_log() else { return String::new() };
+        let start = entries.iter().rposition(|e| matches!(e, LogEntry::Assistant { .. })).map_or(0, |at| at + 1);
+        let mut parts = Vec::new();
+        for entry in &entries[start..] {
+            if let LogEntry::Command { command, output, excluded: false, .. } = entry {
+                parts.push(format!("I ran this myself:\n$ {command}\n{output}"));
+            }
+        }
+        parts.join("\n\n")
+    }
+
+    /// The passes of one turn: the prompt, then each queued follow-up.
+    fn run_passes(&self, prompt: &str, emit: &Emit, abort: &Abort) -> Result<Value> {
         let dir = self.dir();
         let mut blocks = 0usize;
         let mut terminal = json!({ "type": "done" });
         let mut next: Option<(String, Option<Origin>)> = Some((prompt.to_string(), None));
-        let mut owner_prompt = prompt.to_string();
         while let Some((text, origin)) = next.take() {
             if abort.is_aborted() {
                 break;
             }
-            let from_hook = matches!(origin, Some(Origin::Hook));
-            if matches!(origin, Some(Origin::FollowUp)) {
-                *turn_id = crate::random::uuid();
-                owner_prompt = text.clone();
-            }
+            let commands_prefix = self.pending_owner_commands();
             // With the owner's own message the ghost is handed curated For you context when a decision model is
-            // active (filtering inbox arrivals, due Reminders, recent Notes snippets, and workers against the prompt),
+            // active (filtering inbox arrivals, polled sources, Reminders, recent Notes snippets, and posted items),
             // falling back to raw `<inbox>` when no decision model is available or the filter fails.
+            let mut arrived_prefix: Option<String> = None;
             if origin.is_none() {
                 let (taken_inbox, more_inbox) = self.inbox().map(|inbox| inbox.take_items()).unwrap_or_default();
                 let remaining_inbox = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
@@ -804,7 +753,6 @@ impl ConversationHost {
                     &self.documents_dir(),
                     &taken_inbox,
                     &remaining_inbox,
-                    &self.workers(),
                     self.deciding().is_some(),
                     &|req, a| self.decide_internal(req, a),
                     abort,
@@ -815,39 +763,38 @@ impl ConversationHost {
                     None => crate::inbox::Inbox::format_handed(&taken_inbox, more_inbox),
                 };
                 if let Some(arrived) = arrived {
-                    self.append_entries(&[LogEntry::user(arrived, Some(Origin::Inbox))])?;
+                    self.append_entries(&[LogEntry::user(arrived.clone(), Some(Origin::Inbox))])?;
+                    arrived_prefix = Some(arrived);
                 }
             }
+            let open_question = read_question(&dir);
             self.append_entries(&[LogEntry::user(text.clone(), origin)])?;
             // The owner's message answers what the ghost was waiting on.
-            if !from_hook {
-                remove_question(&dir)?;
-            }
+            remove_question(&dir)?;
             // Other clients learn the turn is running with its prompt already readable.
             self.announce();
-            let failure = self.run_turn_on_model(&text, emit, &mut blocks, abort)?;
+
+            let mut pass_parts = Vec::new();
+            if !commands_prefix.is_empty() {
+                pass_parts.push(commands_prefix);
+            }
+            if let Some(arrived) = arrived_prefix {
+                pass_parts.push(arrived);
+            }
+            let owner_msg = match open_question {
+                Some(q) => answered_option(&q.options, &text),
+                None => text.clone(),
+            };
+            pass_parts.push(owner_msg);
+            let pass_prompt = pass_parts.join("\n\n");
+
+            let failure = self.run_turn_on_model(&pass_prompt, emit, &mut blocks, abort)?;
             // A failed pass ends the turn only when nothing is queued behind it:
             // the owner's follow-ups were accepted and still run.
             let failed = failure.is_some();
             terminal = failure.unwrap_or_else(|| json!({ "type": "done" }));
             if failed && (abort.is_aborted() || self.queued() == 0) {
                 break;
-            }
-            // The owner's own queued message is the next instruction: a stop hook
-            // is not asked while one waits, and loses to one sent while it ran.
-            // Nor while the ghost's own question waits (its `question` tool): the turn is
-            // waiting on the owner, and a hook's "keep going" is not their answer.
-            let continued = if failed || self.queued() > 0 || read_question(&dir).is_some() {
-                None
-            } else {
-                self.session_stop(&owner_prompt, turn_id, from_hook, abort, emit)?
-            };
-            if let Some(reason) = continued
-                && self.queued() == 0
-            {
-                emit(json!({ "type": "session_stop_continued", "reason": reason }));
-                next = Some((reason, Some(Origin::Hook)));
-                continue;
             }
             let follow_up = {
                 let mut state = self.inner.state.lock().unwrap();
@@ -899,233 +846,15 @@ impl ConversationHost {
         content.push(part);
     }
 
-    /// The context of the model that answers, in tokens: what the conversation may grow to.
-    fn context_size(&self) -> u64 {
-        self.answering().and_then(|answering| answering.context).unwrap_or(crate::config::DEFAULT_CONTEXT)
-    }
-
-    /// How much of the context the conversation fills: what the server
-    /// counted at its last round, else a third of its characters, a guess
-    /// that the first count replaces.
-    fn context_used(&self, messages: &[Value]) -> u64 {
-        let counted = self.inner.state.lock().unwrap().context.map(|(tokens, _)| tokens);
-        counted.unwrap_or((crate::turn::characters(messages) / 3) as u64)
-    }
-
-    /// The newest of `messages` that fit in half the context, by how many
-    /// characters a token has been in this conversation.
-    fn fitting(&self, messages: Vec<Value>) -> Vec<Value> {
-        crate::turn::newest(messages, (self.context_size() as f64 / 2.0 * self.characters_per_token()) as usize)
-    }
-
-    /// How many characters a token has been in this conversation.
-    fn characters_per_token(&self) -> f64 {
-        match self.inner.state.lock().unwrap().context {
-            Some((tokens, characters)) if tokens > 0 => (characters as f64 / tokens as f64).max(1.0),
-            _ => 2.0,
-        }
-    }
-
-    /// The conversation grows as long as the model's context permits. Once a
-    /// turn ends past three quarters of it, the ghost hands off in the
-    /// background, asked as the conversation's own next message: it brings
-    /// its notes up to date, then writes a handoff note. The model answers
-    /// one request at a time, so a turn that arrives meanwhile waits for it
-    /// (`wait_for_handoff`) and then runs from the note. A note replaces, for
-    /// later turns, the entries it was written from. The log keeps all of it.
-    ///
-    /// A provider keeps a conversation's start cached for a few minutes, and after that a turn pays for all of
-    /// it again. So a conversation of some size that a cloud model answers is also handed off once it has sat
-    /// idle (`idle`), while reading it for the note is still cheap: the turn that comes later starts from the
-    /// note. One that comes while that note is being written stops it, and runs on the conversation as it was.
-    fn start_handoff_if_due(&self) {
-        self.start_handoff(false);
-    }
-
-    /// Hand the conversation off once it has sat idle since this turn ended.
-    fn hand_off_when_idle(&self) {
-        let (after, turn) = {
-            let state = self.inner.state.lock().unwrap();
-            (state.idle_after.unwrap_or(IDLE_HANDOFF_AFTER), state.turns)
-        };
-        let host = self.clone();
-        std::thread::spawn(move || {
-            let state = host.inner.state.lock().unwrap();
-            let (state, _) = host.inner.wake.wait_timeout_while(state, after, |state| state.turns == turn && !state.shutting_down).unwrap();
-            let idle = state.turns == turn && state.admission.is_none() && !state.shutting_down;
-            drop(state);
-            if idle {
-                host.start_handoff(true);
-            }
-        });
-    }
-
-    fn start_handoff(&self, idle: bool) {
-        let Some(answering) = self.answering() else {
-            if !idle {
-                self.inner.state.lock().unwrap().asked_handoff = false;
-            }
-            return;
-        };
-        let Ok((entries, _)) = self.cached_log() else {
-            if !idle {
-                self.inner.state.lock().unwrap().asked_handoff = false;
-            }
-            return;
-        };
-        if entries.is_empty() {
-            if !idle {
-                self.inner.state.lock().unwrap().asked_handoff = false;
-            }
-            return;
-        }
-        let context_size = answering.context.unwrap_or(crate::config::DEFAULT_CONTEXT);
-        let mut history = conversation_messages(&entries);
-        let used = self.context_used(&history);
-        let covers = entries.len();
-        let (abort, generation, outgrown) = {
-            let mut state = self.inner.state.lock().unwrap();
-            let outgrown = state.outgrown;
-            let due = state.asked_handoff || outgrown || used >= context_size * 3 / 4 || (idle && answering.cloud && used >= IDLE_HANDOFF_FROM);
-            if history.is_empty() || !due || state.shutting_down || state.reserved || state.handoff.is_some() || (idle && state.admission.is_some()) {
-                return;
-            }
-            state.asked_handoff = false;
-            state.next_handoff += 1;
-            let (generation, abort) = (state.next_handoff, Abort::new());
-            state.handoff = Some((generation, abort.clone()));
-            state.handoff_idle = idle;
-            (abort, generation, outgrown)
-        };
-        if idle {
-            self.inner.logger.info("handing off an idle conversation", json!({ "tokens": used }));
-        }
-        // Already too long for the note's own request to fit: the note is written from the newest of it that does.
-        if outgrown || used >= context_size * 9 / 10 {
-            history = self.fitting(history);
-        }
-        let host = self.clone();
-        std::thread::spawn(move || {
-            host.write_handoff(history, covers, &abort);
-            let mut state = host.inner.state.lock().unwrap();
-            if state.handoff.as_ref().is_some_and(|(running, _)| *running == generation) {
-                state.handoff = None;
-                state.handoff_idle = false;
-            }
-            host.inner.wake.notify_all();
-        });
-    }
-
-    fn write_handoff(&self, history: Vec<Value>, covers: usize, abort: &Abort) {
-        let counted = self.inner.state.lock().unwrap().context;
-        let notes = self.notes_dir();
-        // Made for the ghost, private as the conversation is, so its first document needs no `mkdir`.
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            if let Err(error) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&notes) {
-                self.inner.logger.warn("no handoff note was written", json!({ "reason": error.to_string() }));
-                return;
-            }
-        }
-        let prompt = crate::turn::handoff_prompt(&notes, crate::notes::listing(&notes).as_deref());
-        // Nobody is watching a handoff, and the owner is not there to be asked.
-        let quiet: Emit = Arc::new(|_| {});
-        let ask: crate::turn::Ask = Arc::new(|_, _| Err("a handoff asks the owner nothing.".to_string()));
-        // Its tools are the three that read and write the notes, and nothing else.
-        let tools = PassTools::Notes(notes.clone());
-        let written = self.run_pass(prompt, history, &quiet, &mut 0, abort, ask, tools);
-        // The handoff's own requests are not the conversation: what the last turn counted still stands.
-        self.inner.state.lock().unwrap().context = counted;
-        let Ok(written) = written else { return };
-        if abort.is_aborted() {
-            return;
-        }
-        // The note is what the ghost said once its last command had ended; all before that is the keeping of the documents.
-        let said_from = written.content.iter().rposition(|part| matches!(part, AssistantPart::ToolCall { .. })).map_or(0, |last| last + 1);
-        let mut content = written.content;
-        let mut note: Vec<String> = Vec::new();
-        for part in content.split_off(said_from) {
-            match part {
-                AssistantPart::Text { text } => note.push(text),
-                // What the last call changed is the handoff's doing, not its note.
-                change @ AssistantPart::Change { .. } => content.push(change),
-                _ => {}
-            }
-        }
-        let note = note.join("\n\n");
-        if written.error.is_some() || note.trim().is_empty() {
-            // The handoff itself outgrew the context: the next is written from the newest of the conversation that fits.
-            if written.error.as_deref().is_some_and(|error| error.starts_with(crate::turn::NO_FIT)) {
-                self.inner.state.lock().unwrap().outgrown = true;
-            }
-            self.inner.logger.warn("no handoff note was written", json!({ "reason": written.error }));
-            return;
-        }
-        // The log keeps what the handoff did to the documents; later turns are handed only the note and the index (`conversation_messages`).
-        // Later turns are told which notes this handoff wrote, so they know where what it knew now is.
-        let wrote: Vec<String> = content
-            .iter()
-            .filter_map(|part| {
-                if let AssistantPart::Change { path, .. } = part {
-                    Path::new(path).strip_prefix(&notes).ok().map(|under| format!("- {}", under.display()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let wrote = (!wrote.is_empty())
-            .then(|| format!("Your notes are in {}. This handoff wrote:\n{}", crate::persona::quoted_path(&notes), wrote.join("\n")));
-        content.push(AssistantPart::Handoff { text: note, covers, notes: wrote });
-        let logged = LogEntry::Assistant { at: clock::now_iso(), content, error: None };
-        if self.require_conversation().is_err() || self.append_entries(&[logged]).is_err() {
-            return;
-        }
-        {
-            let mut state = self.inner.state.lock().unwrap();
-            state.context = None;
-            state.outgrown = false;
-        }
-        self.announce();
-    }
-
-    /// Stop a handoff still under way, and the command it is running: the
-    /// owner stopped it, or the conversation is going away. Whether one was.
-    fn cancel_handoff(&self) -> bool {
-        let writing = {
-            let mut state = self.inner.state.lock().unwrap();
-            state.handoff_idle = false;
-            state.handoff.take()
-        };
-        if let Some((_, abort)) = &writing {
-            abort.abort();
-        }
-        self.inner.wake.notify_all();
-        writing.is_some()
-    }
-
-    /// A turn that arrives while the conversation is being handed off waits
-    /// for it, saying why, and then runs from the note. Stopping the turn
-    /// stops the handoff too (`stop_turn`).
-    fn wait_for_handoff(&self, emit: &Emit, abort: &Abort) {
-        let mut state = self.inner.state.lock().unwrap();
-        if state.handoff.is_none() {
-            return;
-        }
-        emit(json!({ "type": "thinking", "delta": "Handing off: updating the notes and writing a handoff note…\n" }));
-        while state.handoff.is_some() && !abort.is_aborted() && !state.shutting_down {
-            state = self.inner.wake.wait_timeout(state, std::time::Duration::from_millis(100)).unwrap().0;
-        }
-    }
-
     /// What a turn would be answered by now; None, nothing here can answer one.
     pub fn answering(&self) -> Option<Answering> {
         self.inner.answerer.as_ref()?.answering()
     }
 
-    /// The owner's choice between a model on this machine and a named cloud model, from the next pass on.
-    pub fn choose_cloud(&self, named: Option<String>) {
+    /// The owner's choice of `agy` model id (`None` for default), from the next pass on.
+    pub fn choose_model(&self, named: Option<String>) {
         if let Some(answerer) = &self.inner.answerer {
-            answerer.choose_cloud(named);
+            answerer.choose_model(named);
         }
         self.announce();
     }
@@ -1179,107 +908,23 @@ impl ConversationHost {
         Ok(response)
     }
 
-    /// The conversation no longer fits, mid-turn: hand it off now, as pi compacts
-    /// and tries again, with the turn waiting. The note is written from the
-    /// newest of the conversation that fits, up to the message the turn is
-    /// answering, which stays after it. Whether a note was written.
-    fn hand_off_within_turn(&self, entries: &[LogEntry], emit: &Emit, abort: &Abort) -> bool {
-        let covers = entries.len().saturating_sub(1);
-        let history = self.fitting(conversation_messages(&entries[..covers]));
-        if history.is_empty() {
-            return false;
-        }
-        emit(json!({ "type": "thinking", "delta": "Handing off: updating the notes and writing a handoff note…\n" }));
-        // Stopping the turn stops it: it runs on the turn's own stop.
-        self.write_handoff(history, covers, abort);
-        let handed = |entry: &LogEntry| matches!(entry, LogEntry::Assistant { content, .. } if content.iter().any(|part| matches!(part, AssistantPart::Handoff { .. })));
-        self.cached_log().is_ok_and(|(after, _)| after.len() > entries.len() && after.last().is_some_and(handed))
-    }
-
-    /// Run one prompt on the local model, handed the conversation so far as
-    /// the messages it was: the model keeps no session of its own. Returns the terminal error, or None on success.
+    /// Run one prompt on the `agy` backend, streaming events to `emit` and logging the reply.
     fn run_turn_on_model(&self, prompt: &str, emit: &Emit, blocks: &mut usize, abort: &Abort) -> Result<Option<Value>> {
         if self.answering().is_none() {
             return Ok(Some(error_event("error", NO_MODEL)));
         }
         emit(json!({ "type": "pass" }));
-        // The conversation was handed off inside this turn, for want of room.
-        let mut handed_off = false;
-        let result = loop {
-            // Every pass's prompt is already the log's last entry: the owner's message, a follow-up, or a hook's feedback.
-            let (entries, _) = self.cached_log()?;
-            let mut history = conversation_messages(&entries);
-            // The context is full, or the server has just said so: the conversation is handed off and the
-            // turn runs once more, from the note. It is never sent with its older part missing and nothing in its place.
-            if !handed_off && self.context_used(&history) >= self.context_size() {
-                handed_off = true;
-                if self.hand_off_within_turn(&entries, emit, abort) {
-                    continue;
-                }
-                break PassResult { content: Vec::new(), error: Some(NO_NOTE.to_string()), aborted: abort.is_aborted() };
-            }
-            let pass_prompt = match history.pop() {
-                Some(last) if last["role"] == "user" => last["content"].as_str().unwrap_or(prompt).to_string(),
-                // The owner's message answered the ghost's question: it is that call's result, and the pass goes on from it.
-                Some(last) if last["role"] == "tool" => {
-                    history.push(last);
-                    String::new()
-                }
-                other => {
-                    history.extend(other);
-                    prompt.to_string()
-                }
-            };
-            let host = self.clone();
-            let ask: crate::turn::Ask =
-                Arc::new(move |question, options| host.set_question(question, options).map(|_| ()).map_err(|error| error.to_string()));
-            let mut result = self.run_pass(pass_prompt, history, emit, blocks, abort, ask, PassTools::Turn)?;
-            self.add_sources(&mut result.content, emit);
-            // Refused for length before anything was said or done.
-            let refused = result.content.is_empty() && result.error.as_deref().is_some_and(|error| error.starts_with(crate::turn::NO_FIT));
-            if !refused || handed_off {
-                break result;
-            }
-            handed_off = true;
-            if !self.hand_off_within_turn(&entries, emit, abort) {
-                break PassResult { content: Vec::new(), error: Some(NO_NOTE.to_string()), aborted: abort.is_aborted() };
-            }
-        };
+        let host = self.clone();
+        let ask: crate::turn::Ask =
+            Arc::new(move |question, options| host.set_question(question, options).map(|_| ()).map_err(|error| error.to_string()));
+        let mut result = self.run_pass(prompt.to_string(), emit, blocks, abort, ask)?;
+        self.add_sources(&mut result.content, emit);
         self.append_entries(&[LogEntry::Assistant { at: clock::now_iso(), content: result.content, error: result.error.clone() }])?;
         Ok(result.error.map(|message| error_event(if result.aborted { "aborted" } else { "error" }, &message)))
     }
 
-    /// One completion for a trusted command hook (`ghostd hook-complete`), on the
-    /// local model with no persona, conversation, or tools. It takes no
-    /// admission: the turn awaiting the `session_stop` hook that asks holds
-    /// the conversation, and waiting for it would deadlock.
-    pub fn complete(&self, prompt: &str, abort: &Abort) -> Result<String> {
-        if prompt.trim().is_empty() {
-            return Err(GhostError::invalid("prompt must be a non-empty string."));
-        }
-        let Some(answerer) = self.inner.answerer.as_ref().filter(|answerer| answerer.answering().is_some()) else {
-            return Err(GhostError::new("no_model", NO_MODEL, 409));
-        };
-        let text = answerer.complete(prompt, abort).map_err(internal)?;
-        let text = text.trim();
-        if text.is_empty() {
-            return Err(GhostError::new("completion_failed", "The model returned no text for the prompt.", 502));
-        }
-        Ok(text.to_string())
-    }
-
-    /// One pass on what answers turns, streamed to `emit`; `ask` is what its `question` tool does.
-    #[allow(clippy::too_many_arguments)]
-    fn run_pass(
-        &self,
-        prompt: String,
-        history: Vec<Value>,
-        emit: &Emit,
-        blocks: &mut usize,
-        abort: &Abort,
-        ask: crate::turn::Ask,
-        pass_tools: PassTools,
-    ) -> Result<PassResult> {
+    /// One pass on what answers turns, streamed to `emit`; `ask` is what `ghost ask` invokes.
+    fn run_pass(&self, prompt: String, emit: &Emit, blocks: &mut usize, abort: &Abort, ask: crate::turn::Ask) -> Result<PassResult> {
         let Some(answerer) = self.inner.answerer.as_ref() else { return Err(GhostError::new("no_model", NO_MODEL, 409)) };
         let dir = self.dir();
         let persona = self.render_persona()?;
@@ -1407,9 +1052,6 @@ impl ConversationHost {
                     });
                 }
             }
-            PassEvent::Context { tokens, characters } => {
-                self.inner.state.lock().unwrap().context = Some((tokens, characters));
-            }
             PassEvent::Usage(usage) => {
                 let mut state = self.inner.state.lock().unwrap();
                 let (passes, spent) = &mut state.spent;
@@ -1439,12 +1081,10 @@ impl ConversationHost {
             }
         }
         let mut env = self.inner.env.clone();
-        // A turn's commands are told where to say what they showed (`sources.rs`); a handoff has no command.
-        if pass_tools == PassTools::Turn {
-            crate::sources::start(&dir);
-            env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(&dir).to_string_lossy().into_owned());
-        }
-        let input = PassInput { prompt, history, persona, cwd: dir.clone(), env, abort: abort.clone(), ask, tools: pass_tools };
+        // A turn's commands are told where to say what they showed (`sources.rs`).
+        crate::sources::start(&dir);
+        env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(&dir).to_string_lossy().into_owned());
+        let input = PassInput { prompt, persona, cwd: dir.clone(), env, abort: abort.clone(), ask };
         let outcome = answerer.turn(&input, &mut on_event);
         if let Err(failure) = outcome
             && !abort.is_aborted()
@@ -1496,36 +1136,6 @@ impl ConversationHost {
             let body = if failed { format!("Failed: {}", text::prefix(&excerpt, 280)) } else { text::prefix(&excerpt, 280).to_string() };
             json!({ "title": self.alert_title(), "body": body, "url": url })
         });
-    }
-
-    fn session_stop(&self, owner_prompt: &str, turn_id: &str, active: bool, abort: &Abort, emit: &Emit) -> Result<Option<String>> {
-        let hooks = &self.inner.hooks;
-        if !hooks.has_handlers() || abort.is_aborted() {
-            return Ok(None);
-        }
-        let (entries, _) = self.cached_log()?;
-        let Some(LogEntry::Assistant { content, .. }) = entries.iter().rev().find(|entry| matches!(entry, LogEntry::Assistant { .. })) else {
-            return Ok(None);
-        };
-        let message = json!({ "role": "assistant", "content": content.iter().map(AssistantPart::to_json).collect::<Vec<_>>() });
-        let (ghost, cwd) = (&self.inner.ghost, self.dir());
-        // The event as a handler reads it on stdin (docs/hooks.md), in this order.
-        let payload = json!({
-            "type": SESSION_STOP,
-            "messages": [message],
-            "turn_id": turn_id,
-            "last_assistant_message": message,
-            "transcript_path": log_path(&cwd).to_string_lossy(),
-            "ghost_home": ghost.dir().to_string_lossy(),
-            "cwd": cwd.to_string_lossy(),
-            "stop_hook_active": active,
-            "owner_prompt": owner_prompt,
-        });
-        let event = HookEvent { payload, cwd, abort: abort.clone() };
-        let observe = |name: &str, running: bool| {
-            emit(json!({ "type": if running { "hook_start" } else { "hook_end" }, "name": name, "event": SESSION_STOP }));
-        };
-        Ok(hooks.emit_session_stop(&event, Some(&observe)))
     }
 
     /// The owner's `!command` (or `!!command`, kept from the ghost), run in the
@@ -1600,36 +1210,14 @@ impl ConversationHost {
         json!({ "streaming": turn.is_some(), "followUp": turn.map(|turn| turn.follow_ups.clone()).unwrap_or_default() })
     }
 
-    /// Hand the conversation off now (`ghost handoff`): at once in the
-    /// background when no turn is running, else when the running one ends,
-    /// since the ghost asks from inside its own turn.
-    pub fn request_handoff(&self) -> Result<Value> {
-        self.require_conversation()?;
-        let running = {
-            let mut state = self.inner.state.lock().unwrap();
-            if state.handoff.is_some() {
-                return Err(GhostError::new("conversation_busy", "A handoff is already being written.", 409));
-            }
-            state.asked_handoff = true;
-            state.admission.is_some()
-        };
-        if !running {
-            self.start_handoff_if_due();
-        }
-        Ok(json!({ "handoff": if running { "after_turn" } else { "started" } }))
-    }
-
-    /// Abort the running turn or owner command (its stream ends `aborted`), and a handoff under way.
+    /// Abort the running turn or owner command (its stream ends `aborted`).
     pub fn stop_turn(&self) -> Result<()> {
         let abort = self.inner.state.lock().unwrap().admission.clone();
-        // A handoff runs commands as a turn does, so stopping reaches it too: on its own, or with the turn waiting for it.
-        let handing_off = self.cancel_handoff();
         match abort {
             Some(abort) => {
                 abort.abort();
                 Ok(())
             }
-            None if handing_off => Ok(()),
             None => Err(GhostError::new("conversation_not_streaming", "No turn is running.", 409)),
         }
     }
@@ -1751,18 +1339,11 @@ impl ConversationHost {
             }
         }
         let _reserved = ResetReserved(&self.inner.state);
-        self.cancel_handoff();
         // The environment `gio trash` resolves the owner's Trash from.
         let mut env = self.inner.env.clone();
         env.insert("HOME".to_string(), self.inner.owner_home.to_string_lossy().into_owned());
         crate::trash::trash_path(&self.dir(), &env)?;
         *self.inner.log_cache.lock().unwrap() = LogCache::default();
-        {
-            let mut state = self.inner.state.lock().unwrap();
-            state.context = None;
-            state.outgrown = false;
-            state.asked_handoff = false;
-        }
         self.inner.logger.info("trashed the conversation", json!({}));
         self.announce();
         Ok(())
@@ -1770,14 +1351,13 @@ impl ConversationHost {
 
     // ── Shutdown ──────────────────────────────────────────────────────
 
-    /// Refuse new turns, abort the running one, end the event streams, stop the model.
+    /// Refuse new turns, abort the running one, and end the event streams.
     pub fn shut_down(&self) {
-        let (aborts, closers) = {
+        let (abort, closers) = {
             let mut state = self.inner.state.lock().unwrap();
             state.shutting_down = true;
             let closers: Vec<_> = state.listeners.drain(..).map(|listener| listener.close).collect();
-            let writing = state.handoff.take().map(|(_, abort)| abort);
-            (state.admission.iter().cloned().chain(writing).collect::<Vec<_>>(), closers)
+            (state.admission.clone(), closers)
         };
         self.inner.wake.notify_all();
         // The ghost says nothing more of how it stands: its file goes with it.
@@ -1787,7 +1367,7 @@ impl ConversationHost {
                 let _ = std::fs::remove_file(path);
             }
         }
-        for abort in aborts {
+        if let Some(abort) = abort {
             abort.abort();
         }
         for close in closers {
@@ -1800,17 +1380,6 @@ impl TurnAdmission {
     /// Run the turn on this thread: every event but the last through `emit`,
     /// then exactly one terminal `done` or `error`.
     pub fn run(mut self, emit: Emit) {
-        // A note being written because the conversation sat idle is not waited for: the owner is back.
-        let idle = {
-            let mut state = self.host.inner.state.lock().unwrap();
-            state.turns += 1;
-            state.handoff_idle
-        };
-        self.host.inner.wake.notify_all();
-        if idle {
-            self.host.cancel_handoff();
-        }
-        self.host.wait_for_handoff(&emit, &self.abort);
         let outcome = self.host.run_admitted(&self.prompt, self.command.as_ref(), &emit, &self.abort);
         // A turn that failed outside its passes (its log could not be written) is still a turn that ended.
         let terminal = outcome.unwrap_or_else(|error| error_event(if self.abort.is_aborted() { "aborted" } else { "error" }, &error.message));
@@ -1825,12 +1394,8 @@ impl TurnAdmission {
         let host = self.host.clone();
         let abort = self.abort.clone();
         host.announce();
-        host.start_handoff_if_due();
-        host.hand_off_when_idle();
         // An alert observes a settled turn; a slow push service never holds the conversation busy.
-        // A worker the turn started is counted as it ends, not half a minute later.
         std::thread::spawn(move || {
-            host.count_workers();
             host.alert(&terminal, &abort);
         });
     }

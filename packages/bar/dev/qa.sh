@@ -52,7 +52,6 @@ omui_qa=$(dirname -- "$omui")/dev/qa.sh
 
 parent_root=$(mktemp -d "${TMPDIR:-/tmp}/ghost-bar-qa.XXXXXX")
 root=$parent_root
-model_pid=""
 worker_pids=()
 # shellcheck disable=SC2329
 cleanup() {
@@ -60,10 +59,10 @@ cleanup() {
   trap - EXIT INT TERM
   local pid
   # Only the PIDs this script started; each worker stops its own ghostd, serve, bar, and broadway display.
-  for pid in "${worker_pids[@]}" "$model_pid"; do
+  for pid in "${worker_pids[@]}"; do
     [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || true
   done
-  for pid in "${worker_pids[@]}" "$model_pid"; do
+  for pid in "${worker_pids[@]}"; do
     [[ -z $pid ]] || wait "$pid" 2>/dev/null || true
   done
   [[ -z $parent_root || $parent_root != */ghost-bar-qa.* ]] || rm -rf -- "$parent_root"
@@ -76,18 +75,6 @@ chmod 700 "$parent_root"
 mkdir -p "$parent_root/shots"
 shots=${GHOST_BAR_QA_SHOTS:-$parent_root/shots}
 mkdir -p "$shots"
-
-# One shared stateless model server whenever at least one script needs a scratch daemon.
-needs_model=0
-for script in "${scripts[@]}"; do
-  if [[ ${script##*/} != offer-none.jsonl ]]; then
-    needs_model=1
-    break
-  fi
-done
-if (( needs_model == 1 )); then
-  stand_in_model
-fi
 
 jobs=${GHOST_BAR_QA_JOBS:-}
 if [[ -z $jobs ]]; then
@@ -108,8 +95,6 @@ run_script() {
   # Subshell-global so the EXIT trap always sees them, even on early set -e exits.
   daemon_pid="" serve_pid="" qa_pid=""
   local status=0
-  # model_pid belongs to the parent; each worker owns only its own ghostd, serve, and omui runner.
-  model_pid=""
   # shellcheck disable=SC2329
   worker_cleanup() {
     local code=$?
@@ -130,9 +115,9 @@ run_script() {
 
   echo "qa: ${script#"$here/"}"
   local elsewhere=() qa_root=$root machine=$root/machine
-  local no_model=(GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
-  stand_in_model_prefix=""
-  [[ $name != fade.jsonl ]] || stand_in_model_prefix=/slow
+  local no_model=(GHOST_AGENT=/nonexistent GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
+  stand_in_slow=0
+  [[ $name != fade.jsonl ]] || stand_in_slow=1
 
   case $name in
     offer-none.jsonl)

@@ -119,16 +119,14 @@ not the version, is what says an update is live.
 
 ## Canary before adopting
 
-Never prove a build against the owner's ghost, port, hooks or desktop. For a
+Never prove a build against the owner's ghost, port, or desktop. For a
 checkout canary, use a private root and configuration and a free non-live
 port (7799 below):
 
 ```sh
 task_canary_dir=$(mktemp -d /tmp/ghost-canary.XXXXXX)
-printf '{}\n' > "$task_canary_dir/hooks.json"
 GHOST_HOME="$task_canary_dir/ghost" \
 GHOSTD_CONFIG="$task_canary_dir/config.json" \
-GHOSTD_HOOKS="$task_canary_dir/hooks.json" \
 XDG_STATE_HOME="$task_canary_dir/state" \
 XDG_CACHE_HOME="$task_canary_dir/cache" \
   target/release/ghostd --port 7799
@@ -140,10 +138,7 @@ with `GHOSTD_PORT=7799` and
 before deleting the scratch directory. Functional verification of the bar
 uses `packages/bar/dev/qa.sh`, never the owner's session.
 
-The scratch `GHOSTD_HOOKS` is what keeps the owner's live hooks from running.
-A scratch `HOME` keeps a canary from the model Omarchy's engine set up for
-the owner.
-Every canary uses its own ghost home.
+Every canary uses its own ghost home and config directory.
 
 ## Rollback
 

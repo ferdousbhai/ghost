@@ -69,16 +69,6 @@ cat "$aux_dir/pkg.log"
 
 (( web_rc == 0 && pkg_rc == 0 )) || exit 1
 
-# Ensure Ghost's bundled provider bridge is built before tests and bar QA.
-if [[ ! -f packages/provider/dist/provider.mjs \
-   || packages/provider/src/index.mjs -nt packages/provider/dist/provider.mjs \
-   || packages/provider/package-lock.json -nt packages/provider/dist/provider.mjs ]]; then
-  if [[ ! -d packages/provider/node_modules ]]; then
-    npm --prefix packages/provider ci --ignore-scripts --no-audit --no-fund
-  fi
-  bash packages/provider/build.sh
-fi
-
 # Build the shipped release binaries, run every unit and integration test
 # (with debug assertions enabled; PKGBUILD check() also runs them under
 # --release in CI), then run the bar's scripted QA against the release ghostd.

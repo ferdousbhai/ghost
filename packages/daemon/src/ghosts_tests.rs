@@ -346,25 +346,20 @@ fn only_a_machine_with_no_model_and_no_ghost_set_is_wanting_and_is_offered_the_g
     let (run, _) = tailscale(status("laptop.tail.ts.net", &[machine(&address)]));
     let wants = |env: &Env| wanting(env, &scratch.dir);
 
-    // No config at all: nothing here could answer, whether or not a daemon runs.
+    // No config and no agent installed: nothing here could answer, whether or not a daemon runs.
     assert!(wants(&scratch.env));
     scratch.write_config(json!({ "port": 7000, "remote": { "owner": "me@example.com" } }));
     assert!(wants(&scratch.env));
     // A machine whose ghost is set has that one.
     scratch.write_config(json!({ "ghost": address }));
     assert!(!wants(&scratch.env));
-    // Nor is one whose owner chose a cloud model, or set a model up with Omarchy's engine.
-    scratch.write_config(json!({ "model": "anthropic/claude-opus-5-5" }));
-    assert!(!wants(&scratch.env));
-    scratch.write_config(json!({ "model": "local" }));
-    assert!(wants(&scratch.env));
-    let engine = scratch.dir.join(".local/state/omarchy/agent-local");
-    std::fs::create_dir_all(&engine).unwrap();
-    let set_up = json!({ "kind": "text", "name": "Inkling", "ctx": 65536, "endpoint": "http://127.0.0.1:11435/v1", "unit": "inactive" });
-    std::fs::write(engine.join("status.json"), json!({ "models": { "inkling": set_up }, "last": null }).to_string()).unwrap();
-    assert!(!wants(&scratch.env));
-    std::fs::remove_dir_all(&engine).unwrap();
+    // Nor is one where `agy` is installed.
     scratch.write_config(json!({}));
+    let fake_agy = scratch.dir.join("fake-agy");
+    std::fs::write(&fake_agy, "#!/bin/sh\n").unwrap();
+    let mut env_with_agent = scratch.env.clone();
+    env_with_agent.insert("GHOST_AGENT".into(), fake_agy.to_string_lossy().into_owned());
+    assert!(!wants(&env_with_agent));
     let mut env = scratch.env.clone();
     env.insert("GHOST_AT".into(), address.clone());
     assert!(!wants(&env));

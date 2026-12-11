@@ -1,12 +1,9 @@
 //! The conversation host over a scripted answerer: what a turn hands a pass
-//! (persona, cwd, env), what it streams back, what the conversation log keeps,
-//! and what the owner's hooks are told.
+//! (persona, cwd, env), what it streams back, and what the conversation log keeps.
 use super::fake_answerer::{Fake, FakeTurn, Gate, Seen, replies, said, says};
 use super::*;
-use crate::hooks::HookCommandResult;
 use crate::sidecars::{question_path, read_path};
 use crate::turn::Answerer;
-use std::sync::OnceLock;
 use std::thread::JoinHandle;
 
 // ── Helpers ────────────────────────────────────────────────────────────
@@ -66,13 +63,12 @@ impl Scratch {
         ])
     }
 
-    /// The options of a host over this home: no hooks, no coding agent, and `answerer` in place of the model.
+    /// The options of a host over this home with `answerer` in place of `agy`.
     fn options(&self, answerer: Option<Arc<Fake>>) -> ConversationHostOptions {
         ConversationHostOptions {
             ghost: self.ghost(),
             owner_home: self.owner_home(),
             logger: Logger::silent(),
-            hooks: Arc::new(HookRunner::from_config(&self.root.join("hooks.json"), Logger::silent(), self.env()).unwrap()),
             app_url: None,
             answerer: answerer.map(|fake| fake as Arc<dyn Answerer>),
             env: self.env(),
@@ -86,10 +82,6 @@ impl Scratch {
 
     fn host(&self, fake: &Arc<Fake>) -> ConversationHost {
         ConversationHost::new(self.options(Some(fake.clone())))
-    }
-
-    fn host_with_hooks(&self, fake: &Arc<Fake>, hooks: HookRunner) -> ConversationHost {
-        ConversationHost::new(ConversationHostOptions { hooks: Arc::new(hooks), ..self.options(Some(fake.clone())) })
     }
 }
 
@@ -153,17 +145,8 @@ fn assert_has(events: &[Value], expected: Value) {
     assert!(events.iter().any(|event| carries(event, &expected)), "no event carries {expected} in {events:?}");
 }
 
-/// What a handoff asks while the ghost has no notes yet.
-fn handoff_prompt(home: &Scratch) -> String {
-    crate::turn::handoff_prompt(&home.notes_dir(), None)
-}
-
 fn messages(host: &ConversationHost) -> Vec<Value> {
     host.read_transcript(None, None).unwrap()["messages"].as_array().unwrap().clone()
-}
-
-fn roles(host: &ConversationHost) -> Vec<String> {
-    messages(host).iter().map(|message| message["role"].as_str().unwrap().to_string()).collect()
 }
 
 /// The conversation as `GET /api/conversation` gives it.
@@ -183,54 +166,6 @@ fn stored(path: &std::path::Path) -> Option<Value> {
 
 fn code<T>(result: Result<T>) -> String {
     result.err().map(|error| error.code).unwrap_or_else(|| "no error".to_string())
-}
-
-/// A hook runner whose handlers "run" through `run`, for the events `document` names.
-fn hooks_run_by(document: Value, run: impl Fn(&HookEvent) -> HookCommandResult + Send + Sync + 'static) -> HookRunner {
-    HookRunner::with_runner(document, Logger::silent(), Box::new(move |_hook, event| run(event)))
-}
-
-fn succeeded(stdout: &str) -> HookCommandResult {
-    HookCommandResult { exit_code: Some(0), stdout: stdout.to_string(), ..Default::default() }
-}
-
-/// A real `session_stop` command hook, run by bash, which keeps each event it
-/// is handed. It asks for one more pass ("verify it"): ungated, whenever the
-/// event is not itself a continuation; gated, the first time it runs, and
-/// only once `go` exists.
-struct StopHook {
-    dir: PathBuf,
-}
-
-impl StopHook {
-    fn new(home: &Scratch, gated: bool) -> (Self, HookRunner) {
-        let dir = home.root.join(".stop-hook");
-        std::fs::create_dir_all(&dir).unwrap();
-        let at = |name: &str| format!("'{}'", dir.join(name).display());
-        let wait = if gated { format!("while [ ! -e {} ]; do sleep 0.02; done", at("go")) } else { String::new() };
-        let block =
-            if gated { format!("[ ! -e {} ]", at("seen")) } else { "case \"$input\" in *'\"stop_hook_active\":true'*) false ;; esac".to_string() };
-        let command = format!(
-            "input=$(cat)\nprintf '%s\\n' \"$input\" >> {inputs}\n{wait}\nif {block}; then answer='{{\"decision\":\"block\",\"reason\":\"verify it\"}}'; else answer='{{}}'; fi\n: > {seen}\nprintf '%s' \"$answer\"\n",
-            inputs = at("inputs.jsonl"),
-            seen = at("seen"),
-        );
-        let document = json!({ "hooks": { "session_stop": [{ "hooks": [{ "type": "command", "command": command, "name": "Review" }] }] } });
-        let file = dir.join("hooks.json");
-        std::fs::write(&file, document.to_string()).unwrap();
-        (Self { dir }, HookRunner::from_config(&file, Logger::silent(), home.env()).unwrap())
-    }
-
-    /// Let a gated hook answer.
-    fn go(&self) {
-        std::fs::write(self.dir.join("go"), "").unwrap();
-    }
-
-    /// The events the hook was handed, in order.
-    fn inputs(&self) -> Vec<Value> {
-        let text = std::fs::read_to_string(self.dir.join("inputs.jsonl")).unwrap_or_default();
-        text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
-    }
 }
 
 // ── A turn ─────────────────────────────────────────────────────────────
@@ -285,17 +220,14 @@ fn the_persona_is_rendered_again_every_turn_so_a_rewritten_instructions_is_who_t
 }
 
 #[test]
-fn a_later_turn_is_handed_the_conversation_so_far_and_both_are_in_the_log() {
+fn multiple_turns_are_recorded_in_the_log() {
     let home = Scratch::new();
     let fake = Fake::new(replies(&["pong", "pong again"]));
     let host = home.host(&fake);
     turn(&host, "ping");
     turn(&host, "again");
 
-    // The second turn answers "again", handed the first as the messages it was.
     assert_eq!(fake.prompts(), ["ping", "again"]);
-    assert_eq!(fake.calls()[0].history, Vec::<Value>::new());
-    assert_eq!(fake.calls()[1].history, vec![json!({ "role": "user", "content": "ping" }), json!({ "role": "assistant", "content": "pong" })]);
     let transcript: Vec<Value> = messages(&host).iter().map(|message| json!([message["role"], message["content"]])).collect();
     assert_eq!(
         transcript,
@@ -435,9 +367,7 @@ fn a_turn_fails_plainly_when_nothing_can_answer_it() {
     let last = events.last().unwrap();
     assert_eq!(last["type"], "error");
     assert_eq!(last["errorMessage"], crate::turn::NO_MODEL);
-    assert!(crate::turn::NO_MODEL.contains("`omarchy models use best text`") && crate::turn::NO_MODEL.contains("`ghost model <provider>/<model>`"));
-    let refusal = host.complete("Review this.", &Abort::new()).unwrap_err();
-    assert_eq!((refusal.code.as_str(), refusal.status), ("no_model", 409));
+    assert!(crate::turn::NO_MODEL.contains("`agy`") && crate::turn::NO_MODEL.contains("`ghost use`"));
 }
 
 // ── Queued follow-ups and aborts ───────────────────────────────────────
@@ -708,350 +638,7 @@ fn the_output_of_an_excluded_command_is_kept_from_the_ghost() {
     turn(&host, "next");
     let call = &fake.calls()[1];
     assert_eq!(call.prompt, "next");
-    assert!(!json!(call.history).to_string().contains("secret"), "{:?}", call.history);
-}
-
-// ── session_stop hooks ─────────────────────────────────────────────────
-
-#[test]
-fn the_turn_continues_while_a_session_stop_hook_asks_it_to() {
-    let home = Scratch::new();
-    let (stop, hooks) = StopHook::new(&home, false);
-    let fake = Fake::new(replies(&["done", "verified"]));
-    let host = home.host_with_hooks(&fake, hooks);
-    let events = turn(&host, "do it");
-
-    // Each run of the hook is bracketed by its name and event, so a client can
-    // tell a stop hook, which runs after the reply is complete, from one the
-    // reply waits on.
-    assert_eq!(
-        of_type(&events, &["hook_start", "hook_end", "session_stop_continued", "done"]),
-        vec![
-            json!({ "type": "hook_start", "name": "Review", "event": "session_stop" }),
-            json!({ "type": "hook_end", "name": "Review", "event": "session_stop" }),
-            json!({ "type": "session_stop_continued", "reason": "verify it" }),
-            json!({ "type": "hook_start", "name": "Review", "event": "session_stop" }),
-            json!({ "type": "hook_end", "name": "Review", "event": "session_stop" }),
-            json!({ "type": "done" }),
-        ]
-    );
-    assert_eq!(fake.calls()[1].prompt, "Stop hook feedback:\nverify it");
-    assert_eq!(roles(&host), ["user", "assistant", "hook", "assistant"]);
-    let inputs = stop.inputs();
-    let [first, continued] = inputs.as_slice() else { panic!("the hook ran {} times", inputs.len()) };
-    assert!(first["turn_id"].is_string());
-    assert_carries(first, json!({ "type": "session_stop", "owner_prompt": "do it", "stop_hook_active": false }));
-    assert_carries(continued, json!({ "type": "session_stop", "owner_prompt": "do it", "turn_id": first["turn_id"], "stop_hook_active": true }));
-    // What every hook event carries (docs/hooks.md), and what the ghost just said.
-    let said = json!({ "role": "assistant", "content": [{ "type": "text", "text": "done" }] });
-    assert_carries(
-        first,
-        json!({
-            "ghost_home": home.ghost().dir().to_string_lossy(),
-            "cwd": home.conversation_dir().to_string_lossy(),
-            "transcript_path": log_path(&home.conversation_dir()).to_string_lossy(),
-            "messages": [said],
-            "last_assistant_message": said,
-        }),
-    );
-}
-
-// A question ends the turn on the owner: a stop hook's "keep going" must
-// not carry the ghost past its own question.
-#[test]
-fn no_session_stop_hook_runs_while_the_ghosts_question_waits_on_the_owner() {
-    let home = Scratch::new();
-    let (stop, hooks) = StopHook::new(&home, false);
-    let gate = Gate::default();
-    let asking = FakeTurn { gate: Some(gate.clone()), ..says("Write this as my instructions file?") };
-    let fake = Fake::new([vec![asking], replies(&["written"])].concat());
-    let host = home.host_with_hooks(&fake, hooks);
-    let (events, running) = start(&host, "draft your instructions");
-    fake.wait_for_calls(1);
-    // The ghost asks during its pass.
-    let options: [QuestionOption; 2] = ["Write it".into(), "Change something first".into()];
-    let asked = host.set_question("Write this as my instructions file?", &options).unwrap();
-    gate.release();
-    running.join().unwrap();
-    let events = events.all();
-    assert_eq!(fake.calls().len(), 1);
-    assert!(of_type(&events, &["hook_start"]).is_empty());
-    assert!(stop.inputs().is_empty());
-    assert_eq!(events.last().unwrap(), &json!({ "type": "done" }));
-    // The question is the conversation's until the owner's next message answers it.
-    assert_eq!(conversation(&host)["question"], asked);
-    assert_carries(
-        &asked,
-        json!({ "text": "Write this as my instructions file?", "options": [{ "label": "Write it" }, { "label": "Change something first" }] }),
-    );
-    turn(&host, "Write it");
-    assert_eq!(conversation(&host)["question"], Value::Null);
-}
-
-// A hook's feedback is not the owner's answer: the question it finds open stays
-// open, and ends the turn on the owner as any question does.
-#[test]
-fn a_hook_continuation_leaves_the_open_question_for_the_owners_next_message_to_answer() {
-    let home = Scratch::new();
-    let (stop, hooks) = StopHook::new(&home, true);
-    let fake = Fake::new(replies(&["done", "verified", "noted"]));
-    let host = home.host_with_hooks(&fake, hooks);
-    let (events, running) = start(&host, "do it");
-    // The hook is running, and answers only once it is let go: the question is asked before its continuation.
-    wait_for_event(&events, "hook_start");
-    let asked = host.set_question("Ship it?", &["Yes".into(), "Not yet".into()]).unwrap();
-    stop.go();
-    running.join().unwrap();
-
-    assert_eq!(fake.prompts(), ["do it", "Stop hook feedback:\nverify it"]);
-    assert_eq!(roles(&host), ["user", "assistant", "hook", "assistant"]);
-    assert_eq!(conversation(&host)["question"], asked);
-    assert_eq!(stored(&question_path(&home.conversation_dir())), Some(asked));
-    // The continuation's own pass is not reviewed while the question waits.
-    assert_eq!(stop.inputs().len(), 1);
-
-    turn(&host, "Yes");
-    assert_eq!(conversation(&host)["question"], Value::Null);
-    assert!(!question_path(&home.conversation_dir()).exists());
-}
-
-// A conversation grows as long as the model's context permits; past the
-// threshold, the ghost writes a note in the background once the turn has ended.
-#[test]
-fn a_conversation_near_the_models_context_is_handed_off_in_the_background_and_a_turn_waits_for_the_note() {
-    let home = Scratch::new();
-    // Past three quarters of the default context, at three characters to a token.
-    let long = "x".repeat(80_000);
-    let gate = Gate::default();
-    let writing = FakeTurn { gate: Some(gate.clone()), ..says("The owner said hello; I answered at length.") };
-    let fake = Fake::new([replies(&[&long]), vec![writing], replies(&["Still here.", "Good."])].concat());
-    let host = home.host(&fake);
-    // The turn itself is not held up: the note is asked for after it has ended.
-    let first = turn(&host, "hello");
-    assert!(of_type(&first, &["thinking"]).is_empty());
-    fake.wait_for_calls(2);
-    let calls = fake.calls();
-    // It is asked as the conversation's own next message, so the server has read all before it.
-    assert_eq!(calls[1].prompt, handoff_prompt(&home));
-    assert_eq!(calls[1].history, vec![json!({ "role": "user", "content": "hello" }), json!({ "role": "assistant", "content": long })]);
-
-    // The model answers one request at a time: a turn that arrives meanwhile waits, saying why.
-    let (events, running) = start(&host, "are you there?");
-    wait_for_event(&events, "thinking");
-    assert_eq!(fake.calls().len(), 2);
-    gate.release();
-    running.join().unwrap();
-    assert_has(&events.all(), json!({ "type": "thinking", "delta": "Handing off: updating the notes and writing a handoff note…\n" }));
-    // It then runs from the note, with the owner's words.
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls[2].history, Vec::<Value>::new());
-    assert_eq!(
-        calls[2].prompt,
-        "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nThe owner said hello; I answered at length.\n\nare you there?"
-    );
-    // The log keeps everything, the note among it and saying what it covers, and the owner reads it all.
-    let logged = messages(&host);
-    let contents: Vec<&Value> = logged.iter().map(|message| &message["content"][0]).collect();
-    assert_eq!(contents[2], &json!({ "type": "handoff", "text": "The owner said hello; I answered at length.", "covers": 3 }));
-    assert_eq!(contents[3], &json!({ "type": "text", "text": "are you there?" }));
-    assert_eq!(contents[4], &json!({ "type": "text", "text": "Still here." }));
-
-    // Short again, the next turn hands off nothing and waits for nothing.
-    let last = turn(&host, "good");
-    assert!(of_type(&last, &["thinking"]).is_empty());
-    assert_eq!(fake.calls().len(), 4);
-    assert_eq!(fake.calls()[3].prompt, "good");
-}
-
-// What the server counted is what decides, when it has said.
-#[test]
-fn the_servers_own_count_of_the_context_decides_when_it_is_known() {
-    let home = Scratch::new();
-    let counted = FakeTurn { events: vec![PassEvent::Context { tokens: 30_000, characters: 90_000 }, said("a", "short")], ..Default::default() };
-    let fake = Fake::new([vec![counted], replies(&["a note", "after"])].concat());
-    let host = home.host(&fake);
-    turn(&host, "hello");
-    turn(&host, "again");
-    assert_eq!(fake.calls()[1].prompt, handoff_prompt(&home));
-    assert!(fake.calls()[2].prompt.ends_with("a note\n\nagain"));
-}
-
-// One long output can overflow the context inside a turn. The turn fails saying
-// so, and the next one is not stuck: the note is written from what still fits.
-#[test]
-fn a_conversation_that_outgrew_the_context_mid_turn_is_handed_off_from_what_still_fits() {
-    let home = Scratch::new();
-    let outgrown = FakeTurn {
-        events: vec![said("a", &"y".repeat(30_000)), PassEvent::Context { tokens: 40_000, characters: 90_000 }],
-        fail: Some("The conversation no longer fits the model's context (40000 of 32768 tokens).".to_string()),
-        ..Default::default()
-    };
-    let fake = Fake::new([vec![says(&"x".repeat(60_000)), outgrown], replies(&["a note of what fits", "carrying on"])].concat());
-    let host = home.host(&fake);
-    turn(&host, "first");
-    turn(&host, "second");
-    turn(&host, "third");
-    let calls = fake.calls();
-    assert_eq!(calls[2].prompt, handoff_prompt(&home));
-    // Not the whole conversation, which no longer fits, but its newest turn, from the owner's message on.
-    assert_eq!(calls[2].history.len(), 2);
-    assert_eq!(calls[2].history[0], json!({ "role": "user", "content": "second" }));
-    assert!(calls[3].prompt.ends_with("a note of what fits\n\nthird"), "{}", &calls[3].prompt[..80]);
-}
-
-// A request the server refuses for length is not sent again with its older part cut away: the
-// conversation is handed off inside the turn, as pi compacts and retries, and the turn runs once more from the note.
-#[test]
-fn a_turn_refused_for_length_is_handed_off_and_run_once_more_from_the_note() {
-    let home = Scratch::new();
-    let refused =
-        || FakeTurn { fail: Some("The conversation no longer fits the model's context (40000 of 32768 tokens).".to_string()), ..Default::default() };
-    let fake = Fake::new([replies(&["Sure."]), vec![refused()], replies(&["a note of it", "carrying on"])].concat());
-    let host = home.host(&fake);
-    turn(&host, "first");
-    let events = turn(&host, "second");
-    let calls = fake.calls();
-    assert_eq!(calls.len(), 4);
-    // The note is written from the conversation before the message being answered, which stays after it.
-    assert_eq!(calls[2].prompt, handoff_prompt(&home));
-    assert_eq!(calls[2].history, vec![json!({ "role": "user", "content": "first" }), json!({ "role": "assistant", "content": "Sure." })]);
-    assert!(calls[3].prompt.ends_with("a note of it\n\nsecond") && calls[3].history.is_empty(), "{:?}", calls[3]);
-    assert!(events.iter().any(|event| event["type"] == "thinking" && event["delta"].as_str().unwrap().starts_with("Handing off")), "{events:?}");
-    assert_eq!(events.last().unwrap()["type"], "done", "{events:?}");
-
-    // Refused again after the note: the turn fails saying so, and is not tried a third time.
-    let fake = Fake::new([replies(&["Sure."]), vec![refused()], replies(&["a note"]), vec![refused()]].concat());
-    let home = Scratch::new();
-    let host = home.host(&fake);
-    turn(&host, "first");
-    let events = turn(&host, "second");
-    assert_eq!(fake.calls().len(), 4);
-    assert!(events.last().unwrap()["errorMessage"].as_str().unwrap().starts_with("The conversation no longer fits"), "{events:?}");
-}
-
-// No note could be written: the turn fails, rather than answering from a conversation with a part missing.
-#[test]
-fn a_turn_refused_for_length_fails_when_no_handoff_note_can_be_written() {
-    let home = Scratch::new();
-    let refused =
-        FakeTurn { fail: Some("The conversation no longer fits the model's context (40000 of 32768 tokens).".to_string()), ..Default::default() };
-    let no_note = FakeTurn { fail: Some("the model stopped".to_string()), ..Default::default() };
-    let fake = Fake::new([replies(&["Sure."]), vec![refused, no_note], replies(&["Here."])].concat());
-    let host = home.host(&fake);
-    turn(&host, "first");
-    let events = turn(&host, "second");
-    // The refused request and the handoff, and nothing after: no request with only the newest part.
-    assert_eq!(fake.calls().len(), 3);
-    let last = events.last().unwrap();
-    assert_eq!(
-        (last["type"].as_str(), last["errorMessage"].as_str()),
-        (Some("error"), Some("The conversation no longer fits the model's context, and no handoff note could be written. Try again, or start over."))
-    );
-    // Nothing was lost: the next turn is handed the whole conversation again.
-    turn(&host, "third");
-    assert_eq!(fake.calls()[3].history[0], json!({ "role": "user", "content": "first" }));
-}
-
-// A handoff keeps the ghost's notes: it works as a turn does, and only what
-// it says after the last of its calls is the handoff note.
-#[test]
-fn a_handoff_brings_the_notes_up_to_date_and_the_next_turn_is_handed_its_note_and_what_it_wrote() {
-    let home = Scratch::new();
-    let long = "x".repeat(80_000);
-    let gate = Gate::default();
-    let written = json!({ "path": "Travel/boat-trip.md", "content": "The Heron leaves the north pier at nine.\n" });
-    let handing_off = FakeTurn {
-        gate: Some(gate.clone()),
-        events: vec![
-            PassEvent::Thinking { block: "r1".into(), delta: "One subject: the boat.".into() },
-            said("r1", "Writing it down."),
-            PassEvent::ToolStart { id: "c1".into(), name: "write".into(), args: written.clone() },
-            PassEvent::ToolEnd { id: "c1".into(), is_error: false, output: "Wrote 41 bytes.".into() },
-            said("r2", "Waiting on the owner to pick a pier."),
-        ],
-        ..Default::default()
-    };
-    let fake = Fake::new([replies(&[&long]), vec![handing_off], replies(&["North.", "Still nine."])].concat());
-    let host = home.host(&fake);
-    turn(&host, "when does the boat leave?");
-    fake.wait_for_calls(2);
-    // The folder is there for the ghost's first note.
-    assert!(home.notes_dir().is_dir());
-    assert_eq!(fake.calls()[1].prompt, handoff_prompt(&home));
-    // What the scripted call stands for.
-    let note = home.notes_dir().join("Travel/boat-trip.md");
-    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
-    std::fs::write(&note, "The Heron leaves the north pier at nine.\n").unwrap();
-    gate.release();
-
-    turn(&host, "which pier?");
-    let wrote = format!("Your notes are in \"{}\". This handoff wrote:\n- Travel/boat-trip.md", home.notes_dir().display());
-    let opening = format!(
-        "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nWaiting on the owner to pick a pier.\n\n{wrote}"
-    );
-    // The next turn is handed the note and which notes the handoff wrote, and none of the handoff's own calls.
-    let calls = fake.calls();
-    assert_eq!((calls[2].prompt.as_str(), &calls[2].history), (format!("{opening}\n\nwhich pier?").as_str(), &Vec::new()));
-    // The log keeps what the handoff did, in order, the note it changed shown as any change is.
-    let handoff = messages(&host)[2]["content"].clone();
-    let shown = format!("[Notes/Travel/boat-trip.md](file://{}) new, +1\n```diff\n+The Heron leaves the north pier at nine.\n```", note.display());
-    assert_eq!(
-        handoff,
-        json!([
-            { "type": "thinking", "text": "One subject: the boat." },
-            { "type": "text", "text": "Writing it down." },
-            { "type": "toolCall", "id": "c1", "name": "write", "arguments": written, "output": "Wrote 41 bytes." },
-            { "type": "text", "text": shown, "change": { "path": note, "added": 1, "removed": 0 } },
-            { "type": "handoff", "text": "Waiting on the owner to pick a pier.", "covers": 3, "notes": wrote },
-        ])
-    );
-
-    // Nothing a turn is handed changes between turns: the owner's edit and a new note change no word of it.
-    std::fs::write(&note, "Cancelled.\n").unwrap();
-    std::fs::write(home.notes_dir().join("taxes.md"), "Filed.\n").unwrap();
-    turn(&host, "and when?");
-    assert_eq!(fake.calls()[3].history[0], json!({ "role": "user", "content": format!("{opening}\n\nwhich pier?") }));
-}
-
-// The owner is not there to be asked, and a question is not a note.
-#[test]
-fn a_handoff_asks_the_owner_nothing() {
-    let home = Scratch::new();
-    let asking = FakeTurn { ask: Some(("Which pier?".to_string(), vec!["North".to_string(), "South".to_string()])), ..says("Which pier?") };
-    // The handoff tried again after the next turn is held, so the log is read as that turn left it.
-    let held = FakeTurn { gate: Some(Gate::default()), ..Default::default() };
-    let fake = Fake::new([replies(&[&"x".repeat(80_000)]), vec![asking], replies(&["after"]), vec![held]].concat());
-    let host = home.host(&fake);
-    turn(&host, "hello");
-    fake.wait_for_calls(2);
-    turn(&host, "again");
-    assert_eq!(conversation(&host)["question"], Value::Null);
-    assert_eq!(fake.calls()[2].prompt, "again");
-    assert_eq!(roles(&host), ["user", "assistant", "user", "assistant"]);
-    host.shut_down();
-}
-
-// A handoff runs commands, so the owner can stop one as they stop a turn.
-#[test]
-fn a_stop_stops_a_handoff_and_the_conversation_carries_on_whole() {
-    let home = Scratch::new();
-    let long = "x".repeat(80_000);
-    let stuck = FakeTurn { gate: Some(Gate::default()), ..says("never said") };
-    let fake = Fake::new([replies(&[&long]), vec![stuck], replies(&["Here."])].concat());
-    let host = home.host(&fake);
-    turn(&host, "hello");
-    fake.wait_for_calls(2);
-    host.stop_turn().unwrap();
-    // No note: the next turn waits for nothing and is handed the conversation as it was.
-    let events = turn(&host, "are you there?");
-    assert!(of_type(&events, &["thinking"]).is_empty());
-    let calls = fake.calls();
-    assert_eq!(calls[2].history, vec![json!({ "role": "user", "content": "hello" }), json!({ "role": "assistant", "content": long })]);
-    assert_eq!(calls[2].prompt, "are you there?");
-    // With nothing left to stop, a stop is refused again.
-    host.shut_down();
-    assert_eq!(host.stop_turn().unwrap_err().code, "conversation_not_streaming");
+    assert!(!call.prompt.contains("secret"));
 }
 
 // Starting over clears the conversation, not what the ghost knows: its notes stay where they are, and a new
@@ -1064,18 +651,18 @@ fn starting_over_leaves_the_notes_and_a_new_conversation_is_handed_only_the_owne
     let fake = Fake::new(replies(&["Hello.", "Hello again."]));
     let host = home.host(&fake);
     turn(&host, "hello");
-    assert_eq!((fake.calls()[0].prompt.as_str(), &fake.calls()[0].history), ("hello", &Vec::new()));
+    assert_eq!(fake.calls()[0].prompt, "hello");
     if crate::env::which("gio", &home.env()).is_none() {
         eprintln!("skipped: gio is not installed");
         return;
     }
     host.delete_conversation().unwrap();
     turn(&host, "hello");
-    assert_eq!((fake.calls()[1].prompt.as_str(), fake.calls()[1].history.len()), ("hello", 0));
+    assert_eq!(fake.calls()[1].prompt, "hello");
     assert!(home.notes_dir().join("boat-trip.md").is_file());
 }
 
-// The model's `question` tool reaches the same open question a pass is handed the way to set.
+// A pass puts its question to the owner (`ghost ask`), and the owner's next message removes it and expands the selected option.
 #[test]
 fn a_pass_puts_its_question_to_the_owner_and_the_owners_next_message_removes_it() {
     let home = Scratch::new();
@@ -1094,75 +681,27 @@ fn a_pass_puts_its_question_to_the_owner_and_the_owners_next_message_removes_it(
     turn(&host, "North pier");
     assert_eq!(conversation(&host)["question"], Value::Null);
     assert!(!file.exists());
-    // The answer's pass is handed the question, as the reply said it.
-    assert!(json!(fake.calls()[1].history).to_string().contains("Which pier?"));
+    // The answer's pass receives the expanded option choice.
+    assert_eq!(fake.calls()[1].prompt, "User selected: 1. North pier");
 }
 
-// The owner's answer is the question call's result, so the pass that follows has no prompt of its own.
+// The owner's answer expands numbered or labelled choices while preserving their raw words in the transcript.
 #[test]
-fn the_owners_answer_is_handed_on_as_the_questions_result_and_the_pass_goes_on_from_it() {
+fn the_owners_answer_is_expanded_for_the_agent_and_recorded_in_the_transcript() {
     let home = Scratch::new();
-    let arguments = json!({ "question": "Which pier?", "options": [{ "label": "North pier" }, { "label": "South pier" }] });
     let asking = FakeTurn {
         ask: Some(("Which pier?".to_string(), vec!["North pier".to_string(), "South pier".to_string()])),
-        events: vec![
-            PassEvent::ToolStart { id: "q1".into(), name: "question".into(), args: arguments.clone() },
-            PassEvent::ToolEnd { id: "q1".into(), is_error: false, output: "Asked.".into() },
-            PassEvent::Text { block: "q".into(), delta: "Which pier?\n\n1. North pier\n2. South pier".into() },
-        ],
+        events: vec![PassEvent::Text { block: "q".into(), delta: "Which pier?\n\n1. North pier\n2. South pier".into() }],
         ..FakeTurn::default()
     };
     let fake = Fake::new([vec![asking], replies(&["booked", "noted"])].concat());
     let host = home.host(&fake);
     turn(&host, "book the boat");
     turn(&host, "South pier");
-    let answer = &fake.calls()[1];
-    assert_eq!(answer.prompt, "");
-    assert_eq!(answer.history.last(), Some(&json!({ "role": "tool", "tool_call_id": "q1", "content": "User selected: 2. South pier" })));
-    assert_eq!(answer.history.len(), 3);
-    // The transcript still shows what the owner said, and a later turn is handed the same result again.
+    assert_eq!(fake.calls()[1].prompt, "User selected: 2. South pier");
     assert_eq!(conversation(&host)["messageCount"], 4);
     turn(&host, "thanks");
-    let later = &fake.calls()[2];
-    assert_eq!((later.prompt.as_str(), &later.history[2]["content"]), ("thanks", &json!("User selected: 2. South pier")));
-}
-
-// `ghost handoff`: a handoff is written in the background, when the running turn ends or at once.
-#[test]
-fn a_handoff_asked_for_is_written_when_the_running_turn_ends_or_at_once() {
-    let home = Scratch::new();
-    let gate = Gate::default();
-    let fake = Fake::new(
-        [vec![FakeTurn { gate: Some(gate.clone()), ..says("Done.") }], replies(&["Boat booked.", "Yes.", "Taxi booked.", "All set."])].concat(),
-    );
-    let host = home.host(&fake);
-    // With no conversation there is nothing to hand off.
-    assert_eq!(host.request_handoff().unwrap_err().status, 404);
-    // Asked from inside a turn, as the ghost does from its shell: written when that turn ends.
-    let (_events, running) = start(&host, "book the boat");
-    fake.wait_for_calls(1);
-    assert_eq!(host.request_handoff().unwrap(), json!({ "handoff": "after_turn" }));
-    gate.release();
-    running.join().unwrap();
-    fake.wait_for_calls(2);
-    // The conversation is nowhere near its context: the handoff was written because it was asked for.
-    assert_eq!(fake.calls()[1].prompt, handoff_prompt(&home));
-    // The note stands for everything before it: it and the owner's words are all the next pass is handed.
-    turn(&host, "and the taxi");
-    let next = &fake.calls()[2];
-    assert_eq!(
-        (next.prompt.as_str(), next.history.len()),
-        ("The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nBoat booked.\n\nand the taxi", 0)
-    );
-    // Asked with no turn running, as the owner does from a terminal: written at once.
-    assert_eq!(host.request_handoff().unwrap(), json!({ "handoff": "started" }));
-    fake.wait_for_calls(4);
-    assert_eq!(fake.calls()[3].prompt, handoff_prompt(&home));
-    turn(&host, "all set?");
-    assert_eq!(
-        fake.calls()[4].prompt,
-        "The conversation before this was handed off; `ghost show` prints all of it. Its note:\n\nTaxi booked.\n\nall set?"
-    );
+    assert_eq!(fake.calls()[2].prompt, "thanks");
 }
 
 // A document a command changed is shown in the reply where it happened, and never handed back to the model.
@@ -1201,8 +740,7 @@ fn a_document_the_ghost_changes_is_shown_in_the_reply_with_its_lines_and_a_link(
     assert_eq!(parts[2]["text"], "Moved to ten.");
     // The model wrote it and is not told again.
     turn(&host, "done?");
-    let history = json!(fake.calls()[1].history).to_string();
-    assert!(history.contains("Moved to ten.") && !history.contains("```diff"), "{history}");
+    assert_eq!(fake.calls()[1].prompt, "done?");
 }
 
 // A turn that failed is something to act on: the desktop is told what went wrong, in a notice that stays.
@@ -1292,7 +830,7 @@ fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
     fake.wait_for_calls(1);
     // While the turn runs.
     assert_carries(&said(), json!({ "running": true, "doing": null, "question": null }));
-    assert_eq!(said()["model"], json!({ "where": "local", "name": null, "chosen": null }));
+    assert_eq!(said()["model"], json!({ "where": "cloud", "name": "agy", "chosen": null }));
     gate.release();
     running.join().unwrap();
     // The turn over, it is doing nothing; the question waits.
@@ -1372,88 +910,19 @@ fn what_arrived_is_handed_to_the_ghost_with_the_owners_next_message_and_answers_
     assert_eq!(roles, ["user", "assistant", "inbox", "user", "assistant"]);
     assert_eq!(conversation(&host)["preview"], "hello");
 
-    // Something arrives while the ghost's question waits: the owner's answer is still that question's result.
+    // Something arrives while the ghost's question waits: the owner's answer is still expanded as that question's choice.
     inbox.take_in("whatsapp", r#"{"id":"3EB0","chat":"Book club","from":"Sara","text":"Running late","at":1761280800000}"#);
     turn(&host, "South");
     let answer = &fake.calls()[2];
     assert!(
-        answer.history.iter().any(|message| message["role"] == "tool" && message["content"] == "User selected: 2. South"),
-        "{:?}",
-        answer.history
-    );
-    assert!(
-        answer.prompt.contains("whatsapp · 2025-10-24T04:40:00.000Z · Sara (Book club): Running late") && !answer.prompt.contains("South"),
+        answer.prompt.contains("whatsapp · 2025-10-24T04:40:00.000Z · Sara (Book club): Running late")
+            && answer.prompt.ends_with("\n\nUser selected: 2. South"),
         "{}",
         answer.prompt
     );
     // Handed once: the next turn has only the owner's words.
     turn(&host, "anything new?");
     assert_eq!(fake.calls()[3].prompt, "anything new?");
-}
-
-#[test]
-fn repeated_identical_owner_requests_have_distinct_hook_identities() {
-    let home = Scratch::new();
-    let (stop, hooks) = StopHook::new(&home, false);
-    let fake = Fake::new(replies(&["done", "verified", "done again", "verified again"]));
-    let host = home.host_with_hooks(&fake, hooks);
-    turn(&host, "do it");
-    turn(&host, "do it");
-    let ids: Vec<Value> = stop.inputs().iter().map(|input| input["turn_id"].clone()).collect();
-    assert_eq!(ids.len(), 4);
-    assert_eq!(ids, [ids[0].clone(), ids[0].clone(), ids[2].clone(), ids[2].clone()]);
-    assert_ne!(ids[2], ids[0]);
-}
-
-#[test]
-fn the_stop_hook_is_not_asked_while_the_owners_follow_up_waits() {
-    let home = Scratch::new();
-    let (stop, hooks) = StopHook::new(&home, true);
-    stop.go();
-    let gate = Gate::default();
-    let fake = Fake::new([vec![FakeTurn { gate: Some(gate.clone()), ..says("first") }], replies(&["second", "verified"])].concat());
-    let host = home.host_with_hooks(&fake, hooks);
-    let (events, running) = start(&host, "one");
-    fake.wait_for_calls(1);
-    host.queue_message("two").unwrap();
-    gate.release();
-    running.join().unwrap();
-    let events = events.all();
-
-    // The first pass is not reviewed; the follow-up's own pass is.
-    assert_eq!(fake.prompts(), ["one", "two", "Stop hook feedback:\nverify it"]);
-    let position = |kind: &str| events.iter().position(|event| event["type"] == kind).unwrap_or_else(|| panic!("no {kind} event"));
-    assert!(position("owner_message") < position("session_stop_continued"));
-    let inputs = stop.inputs();
-    let [reviewed, continued] = inputs.as_slice() else { panic!("the hook ran {} times", inputs.len()) };
-    assert!(reviewed["turn_id"].is_string());
-    assert_carries(reviewed, json!({ "type": "session_stop", "owner_prompt": "two", "stop_hook_active": false }));
-    assert_carries(continued, json!({ "type": "session_stop", "owner_prompt": "two", "turn_id": reviewed["turn_id"], "stop_hook_active": true }));
-}
-
-#[test]
-fn a_follow_up_sent_while_the_stop_hook_runs_wins_over_its_continuation() {
-    let home = Scratch::new();
-    let (stop, hooks) = StopHook::new(&home, true);
-    let fake = Fake::new(replies(&["first", "second"]));
-    let host = home.host_with_hooks(&fake, hooks);
-    let (events, running) = start(&host, "one");
-    // The hook is running, and answers only once it is let go.
-    wait_for_event(&events, "hook_start");
-    host.queue_message("two").unwrap();
-    stop.go();
-    running.join().unwrap();
-    let events = events.all();
-
-    assert_eq!(fake.prompts(), ["one", "two"]);
-    assert_has(&events, json!({ "type": "owner_message", "text": "two" }));
-    assert!(of_type(&events, &["session_stop_continued"]).is_empty());
-    let inputs = stop.inputs();
-    let [first, reviewed] = inputs.as_slice() else { panic!("the hook ran {} times", inputs.len()) };
-    assert!(first["turn_id"].is_string());
-    assert_carries(first, json!({ "owner_prompt": "one" }));
-    assert_carries(reviewed, json!({ "owner_prompt": "two", "stop_hook_active": false }));
-    assert_ne!(reviewed["turn_id"], first["turn_id"]);
 }
 
 // ── The conversation's state ───────────────────────────────────────────
@@ -1514,7 +983,7 @@ fn starting_over_moves_the_whole_conversation_directory_to_trash() {
 
     // The next message makes a new one, handed nothing of the old.
     turn(&host, "Start again");
-    assert_eq!(fake.calls()[1].history, Vec::<Value>::new());
+    assert_eq!(fake.calls()[1].prompt, "Start again");
     assert_carries(&conversation(&host), json!({ "preview": "Start again", "messageCount": 2, "unread": true, "question": null }));
 }
 
@@ -1755,120 +1224,6 @@ fn a_cancelled_turn_is_kept_quiet() {
     assert_carries(&sent[0], json!({ "body": "after" }));
 }
 
-// ── One completion for a hook ──────────────────────────────────────────
-
-#[test]
-fn complete_returns_the_trimmed_text_and_refuses_an_empty_prompt_or_an_empty_answer() {
-    let home = Scratch::new();
-    let fake = Fake::new(vec![says("  APPROVE\n"), FakeTurn::default()]);
-    let host = home.host(&fake);
-
-    let refusal = host.complete("   ", &Abort::new()).unwrap_err();
-    assert_eq!(refusal.code, "invalid_request");
-    assert!(refusal.message.contains("non-empty"), "{}", refusal.message);
-    assert_eq!(host.complete("Review this.", &Abort::new()).unwrap(), "APPROVE");
-    assert_eq!(fake.prompts(), ["Review this."]);
-    let refusal = host.complete("Classify.", &Abort::new()).unwrap_err();
-    assert_eq!((refusal.code.as_str(), refusal.status), ("completion_failed", 502));
-}
-
-#[test]
-fn complete_answers_a_session_stop_hook_while_the_turn_awaiting_it_holds_its_admission() {
-    let home = Scratch::new();
-    let asked: Arc<OnceLock<ConversationHost>> = Arc::new(OnceLock::new());
-    let reviews = Seen::new();
-    let (asking, kept) = (asked.clone(), reviews.clone());
-    let hooks = hooks_run_by(json!({ "hooks": { "session_stop": [{ "hooks": [{ "type": "command", "command": "review" }] }] } }), move |_event| {
-        let host = asking.get().expect("the host exists before its first turn");
-        kept.push(host.complete("Is the turn done?", &Abort::new()).expect("a completion"));
-        succeeded("")
-    });
-    let fake = Fake::new(replies(&["the answer", "APPROVE"]));
-    let host = home.host_with_hooks(&fake, hooks);
-    assert!(asked.set(host.clone()).is_ok());
-
-    turn(&host, "work");
-    assert_eq!(reviews.all(), ["APPROVE"]);
-}
-
-fn counted(tokens: u64, text: &str) -> FakeTurn {
-    FakeTurn { events: vec![PassEvent::Context { tokens, characters: 90_000 }, said("a", text)], ..Default::default() }
-}
-
-fn idle_after(host: &ConversationHost, milliseconds: u64) {
-    host.inner.state.lock().unwrap().idle_after = Some(std::time::Duration::from_millis(milliseconds));
-}
-
-// (22,000 tokens: past where an idle conversation is handed off, short of three quarters of the context, where
-// any is.)
-// A provider's cache of the conversation lasts minutes, and a turn that comes after it pays for all of it again.
-// So once a conversation of some size has sat idle, it is handed off, and the next turn starts from the note.
-#[test]
-fn a_long_conversation_a_cloud_model_answers_is_handed_off_once_it_sits_idle() {
-    let home = Scratch::new();
-    let fake = Fake::new([vec![counted(22_000, "long")], replies(&["a note", "after"])].concat());
-    let host = home.host(&fake);
-    host.choose_cloud(Some("anthropic/claude-opus-5-5".into()));
-    idle_after(&host, 20);
-    turn(&host, "hello");
-    fake.wait_for_calls(2);
-    assert_eq!(fake.calls()[1].prompt, handoff_prompt(&home));
-    // The note is written before the owner is back: a turn that came sooner would stop it (the test below).
-    let written = || messages(&host).iter().any(|message| message["content"][0]["type"] == "handoff");
-    let start = std::time::Instant::now();
-    while !written() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(10), "the idle handoff was never written");
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    turn(&host, "again");
-    assert!(fake.calls()[2].prompt.ends_with("a note\n\nagain"));
-    // Short again: it sits idle and nothing more is asked of the model.
-    std::thread::sleep(std::time::Duration::from_millis(120));
-    assert_eq!(fake.calls().len(), 3);
-}
-
-#[test]
-fn a_short_conversation_and_one_on_this_machine_are_left_whole_when_idle() {
-    let home = Scratch::new();
-    // Short, on a cloud model: sending it whole costs little.
-    let fake = Fake::new(vec![counted(5_000, "short")]);
-    let host = home.host(&fake);
-    host.choose_cloud(Some("anthropic/claude-opus-5-5".into()));
-    idle_after(&host, 20);
-    turn(&host, "hello");
-    // Long, on a model on this machine: nothing is paid for by the token.
-    let other = Scratch::new();
-    let local = Fake::new(vec![counted(22_000, "long")]);
-    let here = other.host(&local);
-    idle_after(&here, 20);
-    turn(&here, "hello");
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    assert_eq!((fake.calls().len(), local.calls().len()), (1, 1));
-}
-
-// The owner is back while the idle note is being written: it is stopped, not waited for, and the turn runs on
-// the conversation as it was.
-#[test]
-fn a_turn_that_comes_while_an_idle_handoff_is_written_stops_it_and_runs_on_the_whole_conversation() {
-    let home = Scratch::new();
-    let gate = Gate::default();
-    let note = FakeTurn { gate: Some(gate.clone()), ..says("a note") };
-    let fake = Fake::new([vec![counted(22_000, "long"), note], replies(&["back"])].concat());
-    let host = home.host(&fake);
-    host.choose_cloud(Some("anthropic/claude-opus-5-5".into()));
-    idle_after(&host, 20);
-    turn(&host, "hello");
-    fake.wait_for_calls(2);
-    // A long wait for the next idle check, so only this turn is looked at.
-    idle_after(&host, 60_000);
-    let events = turn(&host, "again");
-    assert!(of_type(&events, &["thinking"]).is_empty(), "{events:?}");
-    let calls = fake.calls();
-    assert_eq!(calls[2].prompt, "again");
-    assert_eq!(calls[2].history.len(), 2);
-    assert!(!messages(&host).iter().any(|message| message["content"][0]["type"] == "handoff"));
-}
-
 #[test]
 fn the_requests_to_the_model_and_their_tokens_are_added_up() {
     let home = Scratch::new();
@@ -1924,7 +1279,7 @@ fn what_a_turns_commands_showed_is_logged_with_the_answer_as_its_sources() {
     // A turn that looked at nothing has none, and the earlier turn's are not handed to the model.
     let events = turn(&host, "Sure?");
     assert!(of_type(&events, &["sources"]).is_empty());
-    assert!(!serde_json::to_string(&fake.calls()[1].history).unwrap().contains("Ferry tickets"));
+    assert_eq!(fake.calls()[1].prompt, "Sure?");
 }
 
 #[test]
@@ -1939,9 +1294,6 @@ fn a_retry_notice_after_reasoning_keeps_its_doing_status_in_state_json() {
             self.0.wait(Duration::from_secs(5));
             on_event(PassEvent::Text { block: "t1".into(), delta: "Done.".into() });
             Ok(())
-        }
-        fn complete(&self, _prompt: &str, _abort: &Abort) -> std::result::Result<String, String> {
-            Ok("ok".into())
         }
     }
     let home = Scratch::new();
@@ -1983,22 +1335,4 @@ fn a_dropped_admission_releases_the_conversation_and_log_cache_follows_external_
     append_log(&home.ghost().conversation_dir(), &[LogEntry::user("from outside", None)]).unwrap();
     assert_eq!(host.conversation().unwrap()["messageCount"], 3);
     assert_eq!(messages(&host).len(), 3);
-}
-
-#[test]
-fn an_idle_handoff_check_during_a_running_turn_does_not_discard_an_asked_handoff() {
-    let home = Scratch::new();
-    let gate = Gate::default();
-    let fake = Fake::new(vec![says("first"), FakeTurn { gate: Some(gate.clone()), ..says("second") }, says("handoff note")]);
-    let host = home.host(&fake);
-    turn(&host, "one");
-    let (_events, running) = start(&host, "two");
-    fake.wait_for_calls(2);
-    assert_eq!(host.request_handoff().unwrap(), json!({ "handoff": "after_turn" }));
-    // Simulate a racing idle handoff firing while the turn is active: must not clear `asked_handoff`.
-    host.start_handoff(true);
-    gate.release();
-    running.join().unwrap();
-    fake.wait_for_calls(3);
-    assert_eq!(fake.calls()[2].prompt, handoff_prompt(&home));
 }

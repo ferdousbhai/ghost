@@ -7,10 +7,10 @@
 {"do":"shot","path":"qa-bar-empty.png"}
 # The empty prompt ends in the keys and the model that answers; what is typed has the field, and they step aside.
 {"do":"wait","role":"label","name":"Esc close","visible":true}
-{"do":"wait","role":"label","name":"Stand-in","visible":true,"timeout_ms":15000}
+{"do":"wait","role":"label","name":"󰅣 Stand-in","visible":true,"timeout_ms":15000}
 {"do":"type","text":"When does the boat leave?"}
 {"do":"wait","role":"label","name":"Esc close","visible":false}
-{"do":"wait","role":"label","name":"Stand-in","visible":false}
+{"do":"wait","role":"label","name":"󰅣 Stand-in","visible":false}
 {"do":"key","keys":"Return"}
 # The prompt goes once the question is sent; what was asked stays above the answer.
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":true}

@@ -36,7 +36,6 @@ impl Scratch {
             ("PATH", self.path("bin")),
             ("GHOST_HOME", self.path("ghost")),
             ("GHOSTD_CONFIG", self.path("config/config.json")),
-            ("GHOSTD_HOOKS", self.path("config/hooks.json")),
             ("GHOSTD_API_TOKEN_FILE", self.path("state/api-token")),
             ("XDG_CONFIG_HOME", self.path("config")),
             ("XDG_STATE_HOME", self.path("state")),
@@ -146,13 +145,8 @@ fn starts_serves_the_ghost_and_stops_cleanly_on_sigterm() {
     assert!(port != 0 && port != 7717);
     // A first start makes the ghost home, and the summary says what was resolved, the environment's paths included.
     assert_eq!(
-        (&listening["home"], &listening["config"], &listening["hooks"], &listening["version"]),
-        (
-            &json!(scratch.path("ghost")),
-            &json!(scratch.path("config/config.json")),
-            &json!(scratch.path("config/hooks.json")),
-            &json!(ghostd::VERSION)
-        )
+        (&listening["home"], &listening["config"], &listening["version"]),
+        (&json!(scratch.path("ghost")), &json!(scratch.path("config/config.json")), &json!(ghostd::VERSION))
     );
     assert!(Path::new(&scratch.path("ghost/instructions.md")).is_file());
     // Outside systemd, a line carries its own time and level.
@@ -206,9 +200,7 @@ fn help_and_version_print_and_exit_without_starting_anything() {
         assert_eq!(text(&help.stdout), ghostd::daemon::USAGE);
     }
     // Every subcommand is advertised.
-    for command in ["api-token", "hook-complete"] {
-        assert!(ghostd::daemon::USAGE.contains(&format!("ghostd {command}")));
-    }
+    assert!(ghostd::daemon::USAGE.contains("ghostd api-token"));
     for flag in ["--version", "-v"] {
         let version = scratch.run(&[flag]);
         assert_eq!((version.status.code(), text(&version.stdout)), (Some(0), format!("{}\n", ghostd::VERSION)));
@@ -232,15 +224,6 @@ fn refuses_arguments_and_configuration_it_cannot_read_and_says_why() {
     assert_eq!(invalid.status.code(), Some(1));
     assert!(text(&invalid.stderr).contains("error ghostd: configuration is invalid {\"error\":\""), "{}", text(&invalid.stderr));
     assert!(text(&invalid.stderr).contains("is not valid JSON"));
-
-    // So is a hooks.json that names an event Ghost does not have; warnings are quieter than `--log-level error`.
-    std::fs::write(scratch.path("config/config.json"), "{}").unwrap();
-    std::fs::write(scratch.path("config/hooks.json"), json!({ "hooks": { "conversation_idle": [] } }).to_string()).unwrap();
-    let hooks = scratch.run(&["--port", "0", "--log-level", "error"]);
-    assert_eq!(hooks.status.code(), Some(1));
-    let said = text(&hooks.stderr);
-    assert_eq!(said.lines().count(), 1, "{said}");
-    assert!(said.contains("ghostd: hook configuration is invalid") && said.contains("unsupported hook event"), "{said}");
     // None of them got as far as a ghost home or a token.
     assert!(!Path::new(&scratch.path("ghost")).exists() && !Path::new(&scratch.path("state")).exists());
 }

@@ -20,27 +20,20 @@ Column {
 
   readonly property color ink: Commons.Color.popups.text
   readonly property real faint: 0.6
-  // The models of the provider picked, whether the list of them is open, and how many rows of it show at once.
-  readonly property var listed: widget.modelsOf(widget.showing)
+  // The decision models of the provider picked, whether each list is open, and how many rows show at once.
   readonly property var listedDecisions: widget.decisionModelsOf(widget.decisionShowing)
   property bool picking: false
-  property bool addingProvider: false
   property bool pickingDecision: false
-  property bool addingDecisionProvider: false
   onPickingChanged: {
     if (picking) {
       pickingDecision = false
       card.widget.loadModels()
-    } else {
-      addingProvider = false
     }
   }
   onPickingDecisionChanged: {
     if (pickingDecision) {
       picking = false
       card.widget.loadDecisionModels()
-    } else {
-      addingDecisionProvider = false
     }
   }
   Connections {
@@ -48,9 +41,7 @@ Column {
     function onPopupOpenChanged() {
       if (!card.widget.popupOpen) {
         card.picking = false
-        card.addingProvider = false
         card.pickingDecision = false
-        card.addingDecisionProvider = false
       }
     }
   }
@@ -235,70 +226,6 @@ Column {
     }
   }
 
-  component ProviderLoginPicker: Column {
-    property bool active: false
-    signal picked(string provider)
-    visible: active
-    width: parent.width
-    spacing: Style.space(4)
-
-    ListView {
-      id: providerLoginList
-      visible: card.widget.allProviders.length > 0
-      width: parent.width
-      height: card.listHeight(count, spacing)
-      spacing: Style.space(4)
-      clip: true
-      boundsBehavior: Flickable.StopAtBounds
-      model: card.widget.allProviders
-
-      delegate: Rectangle {
-        id: providerLoginRow
-        required property var modelData
-
-        width: providerLoginList.width
-        height: card.rowHeight
-        radius: Style.cornerRadius
-        color: providerLoginMouse.containsMouse ? Style.hoverFill : "transparent"
-        border.width: 1
-        border.color: Qt.alpha(card.ink, providerLoginRow.modelData.signedIn ? 0.4 : 0.18)
-
-        Plain {
-          anchors.left: parent.left
-          anchors.right: providerLoginMark.visible ? providerLoginMark.left : parent.right
-          anchors.leftMargin: Style.spacing.controlPaddingX
-          anchors.rightMargin: Style.spacing.controlPaddingX
-          anchors.verticalCenter: parent.verticalCenter
-          text: providerLoginRow.modelData.provider
-        }
-        Plain {
-          id: providerLoginMark
-          visible: providerLoginRow.modelData.signedIn
-          anchors.right: parent.right
-          anchors.rightMargin: Style.spacing.controlPaddingX
-          anchors.verticalCenter: parent.verticalCenter
-          text: card.words.t("card.provider.signedin")
-          font.pixelSize: Style.font.bodySmall
-          opacity: card.faint
-        }
-        MouseArea {
-          id: providerLoginMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: picked(providerLoginRow.modelData.provider)
-        }
-      }
-    }
-    Plain {
-      visible: card.widget.allProviders.length === 0
-      width: parent.width
-      text: card.words.t(card.widget.loadingProviders ? "reach.checking" : "card.provider.none")
-      font.pixelSize: Style.font.bodySmall
-      opacity: card.faint
-    }
-  }
-
   PanelHero {
     width: parent.width
     title: "Ghost"
@@ -426,16 +353,7 @@ Column {
     }
   }
 
-  // The workers the ghost started, running on in the background: `ghost status` lists each.
-  Plain {
-    visible: card.widget.workers > 0
-    width: parent.width
-    text: card.words.tn("card.workers", card.widget.workers).arg(card.widget.workers)
-    opacity: card.faint
-    wrapMode: Text.WordWrap
-  }
-
-  // Consolidated decision-filtered For you hub: grouped into Needs you and FYI & Workers,
+  // Consolidated decision-filtered For you hub: grouped into Needs you and FYI,
   // with direct Open, Reminder checkboxes, 1-click configured actions, Ask Ghost, Refresh, Dismiss, and Undo ledger.
   Column {
     visible: card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0 || card.widget.forYouActions.length > 0
@@ -702,8 +620,7 @@ Column {
     }
   }
 
-  // What answers, and the choice of it: always shown while ghostd runs. Opens on Local, signed-in providers
-  // (with their models and sign-out), and "+ Add provider" to sign in via a floating terminal.
+  // What answers, and the choice of `agy` model: always shown while ghostd runs.
   Column {
     visible: card.widget.state_ !== "away"
     width: parent.width
@@ -725,9 +642,9 @@ Column {
         anchors.right: arrow.left
         anchors.leftMargin: Style.spacing.controlPaddingX
         anchors.verticalCenter: parent.verticalCenter
-        // The model in use: the cloud model named, else the local model by name, else none.
-        text: card.widget.chosen !== "" ? card.widget.chosen
-          : card.widget.answering !== "" ? card.widget.answering
+        // The model in use: the display name as ghostd knows it, else the chosen id, else none.
+        text: card.widget.answering !== "" ? card.widget.answering
+          : card.widget.chosen !== "" ? card.widget.chosen
           : card.words.t("model.none")
       }
       Plain {
@@ -752,50 +669,28 @@ Column {
       spacing: Style.space(6)
 
       Button {
-        text: card.words.t("card.model.local")
+        text: card.words.t("card.model.default")
         bordered: true
         foreground: card.ink
-        opacity: card.widget.isLocal && !card.addingProvider ? 1 : card.faint
-        onClicked: { card.widget.chooseLocal(); card.picking = false }
-      }
-      Repeater {
-        model: card.widget.providers
-
-        delegate: Button {
-          required property string modelData
-          text: modelData
-          bordered: true
-          foreground: card.ink
-          opacity: !card.addingProvider && modelData === card.widget.showing ? 1 : card.faint
-          onClicked: { card.widget.provider = modelData; card.addingProvider = false }
-        }
-      }
-      Button {
-        text: card.words.t("card.provider.add")
-        bordered: true
-        foreground: card.ink
-        opacity: card.addingProvider ? 1 : card.faint
-        onClicked: {
-          card.addingProvider = !card.addingProvider
-          if (card.addingProvider && card.widget.allProviders.length === 0) card.widget.loadProviders()
-        }
+        opacity: card.widget.chosen === "" ? 1 : card.faint
+        onClicked: { card.widget.chooseDefault(); card.picking = false }
       }
     }
-    // Every model of the provider, a few rows high: the list scrolls.
+    // Available `agy` models, a few rows high: the list scrolls.
     ListView {
       id: list
-      visible: card.picking && !card.addingProvider && card.listed.length > 0
+      visible: card.picking && card.widget.models.length > 0
       width: parent.width
       height: card.listHeight(count, spacing)
       spacing: Style.space(4)
       clip: true
       boundsBehavior: Flickable.StopAtBounds
-      model: card.listed
+      model: card.widget.models
 
       delegate: Rectangle {
         id: row
-        required property string modelData
-        readonly property bool inUse: card.widget.chosen === card.widget.showing + "/" + modelData
+        required property var modelData
+        readonly property bool inUse: card.widget.chosen === modelData.id
 
         width: list.width
         height: card.rowHeight
@@ -810,7 +705,7 @@ Column {
           anchors.leftMargin: Style.spacing.controlPaddingX
           anchors.rightMargin: Style.spacing.controlPaddingX
           anchors.verticalCenter: parent.verticalCenter
-          text: row.modelData
+          text: row.modelData.name
           font.bold: row.inUse
         }
         MouseArea {
@@ -818,31 +713,14 @@ Column {
           anchors.fill: parent
           hoverEnabled: true
           cursorShape: Qt.PointingHandCursor
-          onClicked: { card.widget.choose(card.widget.showing, row.modelData); card.picking = false }
+          onClicked: { card.widget.choose(row.modelData.id); card.picking = false }
         }
-      }
-    }
-    Button {
-      visible: card.picking && !card.addingProvider && card.widget.showing !== ""
-      text: card.words.t("card.signout").arg(card.widget.showing)
-      bordered: true
-      foreground: card.ink
-      opacity: card.faint
-      onClicked: card.widget.logoutProvider(card.widget.showing)
-    }
-    // Every provider Ghost knows: clicking one opens a floating terminal to sign in.
-    ProviderLoginPicker {
-      active: card.picking && card.addingProvider
-      onPicked: function(provider) {
-        card.widget.loginProvider(provider)
-        card.picking = false
-        card.addingProvider = false
       }
     }
   }
 
-  // The decision model (`ghost decide`): local (llama.cpp / Omarchy) or a cloud classifier such as
-  // google/gemini-decision-1, chosen independently from the main LLM.
+  // The decision model (`ghost decide`): local `llama.cpp` or `google/gemini-decision-1`,
+  // chosen independently from `agy`.
   Column {
     visible: card.widget.state_ !== "away"
     width: parent.width
@@ -893,7 +771,7 @@ Column {
         text: card.words.t("card.model.local")
         bordered: true
         foreground: card.ink
-        opacity: card.widget.decisionIsLocal && card.widget.decisionChosen === "" && !card.addingDecisionProvider ? 1 : card.faint
+        opacity: card.widget.decisionIsLocal && card.widget.decisionChosen === "" ? 1 : card.faint
         onClicked: { card.widget.chooseDecisionLocal(); card.pickingDecision = false }
       }
       Repeater {
@@ -904,24 +782,14 @@ Column {
           text: modelData
           bordered: true
           foreground: card.ink
-          opacity: !card.addingDecisionProvider && modelData === card.widget.decisionShowing ? 1 : card.faint
-          onClicked: { card.widget.decisionProvider = modelData; card.addingDecisionProvider = false }
-        }
-      }
-      Button {
-        text: card.words.t("card.provider.add")
-        bordered: true
-        foreground: card.ink
-        opacity: card.addingDecisionProvider ? 1 : card.faint
-        onClicked: {
-          card.addingDecisionProvider = !card.addingDecisionProvider
-          if (card.addingDecisionProvider && card.widget.allProviders.length === 0) card.widget.loadProviders()
+          opacity: modelData === card.widget.decisionShowing ? 1 : card.faint
+          onClicked: { card.widget.decisionProvider = modelData }
         }
       }
     }
     ListView {
       id: decisionList
-      visible: card.pickingDecision && !card.addingDecisionProvider && card.listedDecisions.length > 0
+      visible: card.pickingDecision && card.listedDecisions.length > 0
       width: parent.width
       height: card.listHeight(count, spacing)
       spacing: Style.space(4)
@@ -957,22 +825,6 @@ Column {
           cursorShape: Qt.PointingHandCursor
           onClicked: { card.widget.chooseDecision(card.widget.decisionShowing, decisionRow.modelData); card.pickingDecision = false }
         }
-      }
-    }
-    Button {
-      visible: card.pickingDecision && !card.addingDecisionProvider && card.widget.decisionShowing !== "" && card.widget.decisionShowing !== "llama.cpp"
-      text: card.words.t("card.signout").arg(card.widget.decisionShowing)
-      bordered: true
-      foreground: card.ink
-      opacity: card.faint
-      onClicked: card.widget.logoutProvider(card.widget.decisionShowing)
-    }
-    ProviderLoginPicker {
-      active: card.pickingDecision && card.addingDecisionProvider
-      onPicked: function(provider) {
-        card.widget.loginProvider(provider)
-        card.pickingDecision = false
-        card.addingDecisionProvider = false
       }
     }
   }

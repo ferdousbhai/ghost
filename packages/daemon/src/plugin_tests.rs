@@ -76,7 +76,8 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     // No dynamic word is ever passed to a shell or interpreted as a CLI flag: `--` separates positional arguments.
     assert!(!widget.contains("sh\", \"-c"));
     assert!(widget.contains(r#"saying.command = ["ghost", "say", "-q", "--", String(label)]"#));
-    assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
+    assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "--", cleanId]"#));
+    assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "default"]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]"#));
     assert!(widget.contains(r#"openingForYou.command = ["ghost", "for-you", "open", "-q", "--", clean]"#));
@@ -85,10 +86,8 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]"#));
     assert!(widget.contains(r#"dismissingForYou.command = ["ghost", "for-you", "dismiss", "-q", "--", clean]"#));
     assert!(widget.contains(r#"saying.command = ["ghost", "say", "-q", "--", "Handle For you item: " + cleanId]"#));
-    assert!(widget.contains(r#"loggingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost", "model", "login", "--", clean]"#));
-    assert!(widget.contains(r#"loggingOut.command = ["ghost", "model", "logout", "-q", "--", clean]"#));
+    assert!(widget.contains(r#"/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider)"#));
-    assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(clean)"#));
     // What arrived is read with one fixed command, and no word of an item is ever part of one.
     assert!(!widget.contains("item.line]") && !widget.contains("item.from]") && !widget.contains("arrived[") && !widget.contains("entry.title]"));
     // What the ghost is doing reaches the bar's own tooltip, which the widget cannot make plain: angle brackets are neutralized.
