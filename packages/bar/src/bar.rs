@@ -4,8 +4,8 @@
 //!
 //! It is a layer-shell surface where the compositor has them, and a plain undecorated window where it has not
 //! (scripted QA's broadway display). Text is typed into it by whatever types into the focused field, so Omarchy's
-//! dictation fills it as it fills any other; where the machine has dictation, the prompt shows a microphone and
-//! the key that starts it.
+//! dictation fills it as it fills any other; where the machine has dictation, the prompt footer shows a microphone
+//! whose tooltip names the key that starts it.
 
 use std::{
     cell::{Cell, RefCell},
@@ -48,7 +48,7 @@ fn offering(found: &Result<Vec<Ghost>, Tailnet>) -> String {
 fn asking(machine: Option<&str>) -> String {
     machine.map_or_else(|| ASK.to_string(), |machine| format!("{ASK} on {machine}"))
 }
-/// The model that answers (`GET /api/ghost`), as the prompt's end names it: its name without its provider, and a
+/// The model that answers (`GET /api/ghost`), as the prompt footer names it: its name without its provider, and a
 /// cloud before one that is not on the machine, since what is typed then leaves it.
 fn model_named(ghost: &Value) -> String {
     let name = ghost["model"]["name"].as_str().unwrap_or_default();
@@ -105,8 +105,10 @@ fn panel_heights(
     let panel_budget = (screen_h - margin_bottom - ROOT_PAD_Y - TOP_GAP - prompt_space).max(200);
     let tallest = ((f64::from(screen_h) * TALLEST) as i32).max(MIN_SCROLL);
     let remaining = (panel_budget - fixed_h).max(MIN_SCROLL);
-    let sources_cap = if options_natural_h > 0 { ((panel_budget * 26) / 100).max(96) } else { ((panel_budget * 40) / 100).max(140) }
-        .min((remaining - if scroll_visible { MIN_SCROLL } else { 0 }).max(96));
+    let scroll_min = if scroll_visible { MIN_SCROLL } else { 0 };
+    let options_min = if options_natural_h > 0 { MIN_SCROLL.min(options_natural_h) } else { 0 };
+    let sources_max = (remaining - scroll_min - options_min).max(64);
+    let sources_cap = if options_natural_h > 0 { ((panel_budget * 26) / 100).max(64) } else { ((panel_budget * 40) / 100).max(140) }.min(sources_max);
     let sources_h = sources_natural_h.min(sources_cap);
     let after_sources = (remaining - sources_h).max(MIN_SCROLL);
     let options_cap = if scroll_visible {
@@ -236,11 +238,17 @@ pub struct Bar {
     sources: gtk::Box,
     options_scroll: gtk::ScrolledWindow,
     options: gtk::Box,
+    /// Quiet bottom row of the answer panel: turn counter on the left, copy button on the right.
+    panel_footer: gtk::CenterBox,
+    turn_counter: gtk::Label,
+    copy_button: gtk::Button,
+    copied_gen: Cell<u64>,
     prompt: gtk::Box,
+    prompt_meta: gtk::CenterBox,
     entry: gtk::Entry,
-    /// The key that starts dictation, before the prompt's microphone, when dictation is installed.
-    dictate: Option<gtk::Label>,
-    /// The keys that do something now, under the prompt.
+    /// The dictation button in the prompt footer, when dictation is installed (its tooltip holds the Hyprland key).
+    microphone: Option<gtk::Button>,
+    /// The one contextual key cue in the prompt footer, when something non-obvious applies.
     hints: gtk::Label,
     /// The rows under what is on screen, and the one the arrow keys are on, which Enter gives: the answers the
     /// ghost's open question offers, or the machines whose ghost this one can use.
@@ -273,7 +281,7 @@ pub struct Bar {
     busy_follow_up: Cell<bool>,
     /// The ghost at the prompt's head, which takes the colour of what it is doing.
     ghost: gtk::Label,
-    /// The model that answers, at the prompt's end.
+    /// The model that answers, in the prompt footer.
     model: gtk::Label,
     /// What the bar shrinks to when put away mid-turn: the ghost, in the colour of what it is doing, the
     /// words for that, and a button that sends it off the screen.
@@ -284,18 +292,40 @@ pub struct Bar {
     away: Cell<bool>,
     /// The exchange on screen ended in a failure.
     failed: Cell<bool>,
-    /// The daemon's executable on disk is newer than the running daemon, as `GET /api/status` last said.
-    restart_needed: Cell<bool>,
-    /// What the answer on screen is, as Markdown: what Ctrl+Shift+C copies.
+    /// What the answer on screen is, as Markdown: what Copy and Ctrl+Shift+C copy.
     copyable: RefCell<String>,
 }
 
 /// How long a capsule that says the ghost stopped stays on the screen.
 const DONE_FOR: Duration = Duration::from_secs(4);
+/// How long the Copy button shows a check mark after copying an answer.
+const COPIED_FOR: Duration = Duration::from_millis(1500);
 
-/// Lead the prompt's small print with "Restart needed" while the daemon on disk is newer than what runs.
-fn with_restart(hints: String, restart_needed: bool) -> String {
-    if restart_needed { format!("Restart needed · {hints}") } else { hints }
+/// The one contextual key cue in the prompt footer: only what is non-obvious and applies right now.
+fn prompt_hint(live: bool, options_visible: bool, turns: usize, at: Option<usize>) -> &'static str {
+    if live {
+        "Ctrl+C stop"
+    } else if !options_visible && at.is_none() && turns > 0 {
+        "↑ earlier"
+    } else {
+        ""
+    }
+}
+
+/// The turn counter shown in the answer panel footer while stepping through earlier turns (`1 / 3`).
+fn turn_counter(at: Option<usize>, turns: usize) -> String {
+    match at {
+        Some(at) if turns > 0 => format!("{} / {turns}", at + 1),
+        _ => String::new(),
+    }
+}
+
+/// Tooltip for the dictation button: names the Hyprland shortcut when known, plain `"Dictate"` otherwise.
+fn dictate_tooltip(keys: Option<&[String]>) -> String {
+    match keys.filter(|keys| !keys.is_empty()) {
+        Some(keys) => format!("Dictate ({})", keys.join("+")),
+        None => "Dictate".to_string(),
+    }
 }
 
 /// How long the bar takes to come onto the screen.
@@ -550,18 +580,50 @@ impl Bar {
         panel.append(&sources_scroll);
         panel.append(&status);
         panel.append(&options_scroll);
-        // The prompt: the field, and where the machine has dictation, a microphone with the key that starts it.
+        // Quiet panel footer: turn counter on the left while stepping through history, copy button on the right.
+        let panel_footer = gtk::CenterBox::builder().css_classes(["bar-panel-footer"]).visible(false).build();
+        let turn_counter = gtk::Label::builder()
+            .css_classes(["bar-panel-meta"])
+            .single_line_mode(true)
+            .xalign(0.0)
+            .valign(gtk::Align::Center)
+            .tooltip_text("↑↓ Previous or next turn")
+            .visible(false)
+            .build();
+        let copy_button = gtk::Button::from_icon_name(omui::icons::name::COPY);
+        copy_button.add_css_class("bar-panel-action");
+        copy_button.set_focus_on_click(false);
+        copy_button.set_valign(gtk::Align::Center);
+        copy_button.set_tooltip_text(Some("Copy (Ctrl+Shift+C)"));
+        copy_button.update_property(&[Property::Label("Copy")]);
+        copy_button.set_visible(false);
+        panel_footer.set_start_widget(Some(&turn_counter));
+        panel_footer.set_end_widget(Some(&copy_button));
+        panel.append(&panel_footer);
+        // The prompt: two-row composer card so the text entry always has the full width, over a quiet metadata row.
         let initial_machine = api::machine();
         let entry = gtk::Entry::builder().placeholder_text(asking(initial_machine.as_deref())).width_chars(12).hexpand(true).build();
-        let prompt = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let prompt = gtk::Box::new(gtk::Orientation::Vertical, 8);
         prompt.add_css_class("bar-entry");
+        let input = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        input.add_css_class("bar-input");
         // The ghost at the prompt's head: Omarchy's own glyph for it, as the desktop's widget draws it.
         let ghost = gtk::Label::builder().label(GHOST).css_classes(["bar-ghost"]).build();
         ghost.set_accessible_role(gtk::AccessibleRole::Presentation);
-        prompt.append(&ghost);
-        prompt.append(&entry);
-        entry.bind_property("visible", &prompt, "visible").sync_create().build();
-        // The keys that do something now, quiet, at the prompt's end: one piece with it, not a line of their own.
+        input.append(&ghost);
+        input.append(&entry);
+        prompt.append(&input);
+        let prompt_meta = gtk::CenterBox::builder().css_classes(["bar-meta"]).visible(false).build();
+        let model = gtk::Label::builder()
+            .css_classes(["bar-model"])
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .single_line_mode(true)
+            .xalign(0.0)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
+        let meta_end = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        meta_end.set_valign(gtk::Align::Center);
         let hints = gtk::Label::builder()
             .css_classes(["bar-hints"])
             .ellipsize(gtk::pango::EllipsizeMode::End)
@@ -569,28 +631,24 @@ impl Bar {
             .valign(gtk::Align::Center)
             .visible(false)
             .build();
-        prompt.append(&hints);
-        let model = gtk::Label::builder()
-            .css_classes(["bar-model"])
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .max_width_chars(26)
-            .single_line_mode(true)
-            .visible(false)
-            .build();
-        prompt.append(&model);
-        let dictate = if dictation::installed() {
-            let dictate = gtk::Label::builder().css_classes(["bar-hints"]).single_line_mode(true).valign(gtk::Align::Center).visible(false).build();
+        meta_end.append(&hints);
+        let microphone = if dictation::installed() {
             let microphone = gtk::Button::from_icon_name(omui::icons::name::MICROPHONE);
             microphone.add_css_class("bar-microphone");
             microphone.set_focus_on_click(false);
+            microphone.set_valign(gtk::Align::Center);
+            microphone.set_tooltip_text(Some("Dictate"));
             microphone.update_property(&[Property::Label("Dictate")]);
             microphone.connect_clicked(|_| dictation::toggle());
-            prompt.append(&dictate);
-            prompt.append(&microphone);
-            Some(dictate)
+            meta_end.append(&microphone);
+            Some(microphone)
         } else {
             None
         };
+        prompt_meta.set_start_widget(Some(&model));
+        prompt_meta.set_end_widget(Some(&meta_end));
+        prompt.append(&prompt_meta);
+        entry.bind_property("visible", &prompt, "visible").sync_create().build();
         root.append(&panel);
         root.append(&prompt);
         let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -623,9 +681,14 @@ impl Bar {
             sources,
             options_scroll,
             options,
+            panel_footer,
+            turn_counter,
+            copy_button,
+            copied_gen: Cell::new(0),
             prompt,
+            prompt_meta,
             entry,
-            dictate,
+            microphone,
             hints,
             offered: RefCell::new(Vec::new()),
             choice: Cell::new(0),
@@ -649,11 +712,13 @@ impl Bar {
             doing,
             away: Cell::new(false),
             failed: Cell::new(false),
-            restart_needed: Cell::new(false),
             copyable: RefCell::new(String::new()),
         });
 
-        // Clicking the prompt pill moves off any highlighted option chip so typing (including digits) enters the prompt.
+        let this = bar.clone();
+        bar.copy_button.connect_clicked(move |_| this.copy());
+
+        // Clicking the prompt card moves off any highlighted option chip so typing (including digits) enters the prompt.
         let focus_prompt = gtk::GestureClick::new();
         let this = bar.clone();
         focus_prompt.connect_pressed(move |_, _, _, _| {
@@ -669,15 +734,9 @@ impl Bar {
         // What is typed is the answer: the arrows leave the ghost's own, for the prompt under them.
         let this = bar.clone();
         bar.entry.connect_changed(move |entry| {
-            let empty = entry.text().is_empty();
-            if !empty && this.options.get_visible() && this.choice.get() < this.offered.borrow().len() {
+            if !entry.text().is_empty() && this.options.get_visible() && this.choice.get() < this.offered.borrow().len() {
                 this.choose(isize::MAX);
             }
-            if empty {
-                this.hints.set_text(&this.keys());
-            }
-            // What is typed has the room: the keys and the model step aside, and what the arrows do changes with it.
-            this.make_room();
         });
         // Escape puts the bar away and stops nothing. Ctrl+C is a terminal's: it stops the turn that is running; with
         // none it empties the prompt; with nothing to empty it puts the bar away. Up and Down go through the
@@ -769,7 +828,7 @@ impl Bar {
     }
 
     /// Size the panel's scrollable areas (`asked`, `said`, `sources`, `options`) together within the monitor's usable
-    /// height so neither the top of the panel nor the prompt pill beneath it can be pushed off screen.
+    /// height so neither the top of the panel nor the prompt card beneath it can be pushed off screen.
     fn fit_panel(&self) {
         let (_, high) = screen(&self.window);
         let outer_w = (width(&self.window) - ROOT_PAD_X).max(200);
@@ -781,13 +840,20 @@ impl Bar {
         let sources_natural = if self.sources.get_visible() { self.sources.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let status_h = if self.status.get_visible() { self.status.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let options_natural = if self.options.get_visible() { self.options.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
+        let footer_h = if self.panel_footer.get_visible() { self.panel_footer.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let scroll_visible = self.scroll.get_visible();
-        let visible_sections =
-            [self.asked.get_visible(), scroll_visible, self.sources.get_visible(), self.status.get_visible(), self.options.get_visible()]
-                .into_iter()
-                .filter(|visible| *visible)
-                .count() as i32;
-        let fixed_h = PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + asked_h + status_h;
+        let visible_sections = [
+            self.asked.get_visible(),
+            scroll_visible,
+            self.sources.get_visible(),
+            self.status.get_visible(),
+            self.options.get_visible(),
+            self.panel_footer.get_visible(),
+        ]
+        .into_iter()
+        .filter(|visible| *visible)
+        .count() as i32;
+        let fixed_h = PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + asked_h + status_h + footer_h;
         let (sources_cap, options_cap, scroll_cap) =
             panel_heights(high, self.window.is_layer_window(), prompt_h, fixed_h, sources_natural, options_natural, scroll_visible);
         self.sources_scroll.set_max_content_height(sources_cap);
@@ -833,7 +899,7 @@ impl Bar {
         // Presented, not only shown: a bar that was sent off the screen is given the keyboard again.
         self.window.present();
         self.entry.grab_focus();
-        if self.dictate.is_some() {
+        if self.microphone.is_some() {
             let this = self.clone();
             glib::spawn_future_local(async move { this.hint().await });
         }
@@ -841,22 +907,12 @@ impl Bar {
         glib::spawn_future_local(async move { this.settle().await });
     }
 
-    /// The key that starts dictation, as this machine has it bound now, written as the prompt's other keys are
-    /// (`Alt+Space`); none where it cannot be told, and the microphone stands alone.
+    /// Put Hyprland's dictation shortcut in the microphone button's tooltip (`Dictate (Alt+Space)`), or plain
+    /// `"Dictate"` where it cannot be read.
     async fn hint(&self) {
-        let Some(dictate) = &self.dictate else { return };
-        let keys = dictation::keys().await.unwrap_or_default().join("+");
-        dictate.set_text(&keys);
-        self.make_room();
-    }
-
-    /// The quiet labels at the prompt's end (the keys, the model, dictation's key) are there only while nothing is
-    /// typed: text has the whole field. The microphone stays.
-    fn make_room(&self) {
-        let empty = self.entry.text().is_empty();
-        for label in [&self.hints, &self.model].into_iter().chain(self.dictate.as_ref()) {
-            label.set_visible(empty && !label.text().is_empty());
-        }
+        let Some(microphone) = &self.microphone else { return };
+        let keys = dictation::keys().await;
+        microphone.set_tooltip_text(Some(&dictate_tooltip(keys.as_deref())));
     }
 
     /// Off the screen. While a turn is running, shrinks to the capsule so the screen is the owner's while the ghost
@@ -1070,14 +1126,31 @@ impl Bar {
         self.shape();
     }
 
-    fn copy(&self) {
+    fn reset_copy_button(&self) {
+        self.copied_gen.set(self.copied_gen.get().wrapping_add(1));
+        self.copy_button.set_icon_name(omui::icons::name::COPY);
+        self.copy_button.remove_css_class("copied");
+        self.copy_button.update_property(&[Property::Label("Copy")]);
+    }
+
+    fn copy(self: &Rc<Self>) {
         let answer = self.copyable.borrow().trim().to_string();
-        if !answer.is_empty() {
-            self.window.clipboard().set_text(&answer);
-            if !self.is_failed() {
-                self.note("Copied.", false);
-            }
+        if answer.is_empty() {
+            return;
         }
+        self.window.clipboard().set_text(&answer);
+        let ticket = self.copied_gen.get().wrapping_add(1);
+        self.copied_gen.set(ticket);
+        self.copy_button.set_icon_name(omui::icons::name::CHECK);
+        self.copy_button.add_css_class("copied");
+        self.copy_button.update_property(&[Property::Label("Copied")]);
+        let this = Rc::downgrade(self);
+        glib::timeout_add_local_once(COPIED_FOR, move || {
+            let Some(this) = this.upgrade() else { return };
+            if this.copied_gen.get() == ticket {
+                this.reset_copy_button();
+            }
+        });
     }
 
     fn set_label(&self, label: &gtk::Label, text: &str) {
@@ -1085,45 +1158,30 @@ impl Bar {
         label.set_visible(!text.is_empty());
     }
 
-    /// The keys that do something as the bar now stands, so that none has to be known: the arrows go through the
-    /// conversation's turns, or over a question's answers while one is open and nothing is typed.
-    fn keys(&self) -> String {
-        let mut keys: Vec<String> = Vec::new();
-        let turns = self.exchanges.borrow().len();
-        let live = self.live.borrow().is_some();
-        if live {
-            keys.push("Ctrl+C stop".into());
-        } else if self.choosing() {
-            let count = self.offered.borrow().len();
-            let numbered = if self.machines.borrow().is_empty() && self.choice.get() < count { count.min(NUMBERED) } else { 0 };
-            keys.push(match numbered {
-                0 => "↑↓ choose".into(),
-                1 => "1 or ↑↓ choose".into(),
-                answers => format!("1–{answers} or ↑↓ choose"),
-            });
-        } else {
-            match self.at.get() {
-                Some(at) => keys.push(format!("↑↓ turns · {} of {turns}", at + 1)),
-                None if turns > 0 => keys.push("↑ earlier".into()),
-                None => {}
-            }
-        }
-        // A question keeps the room for its own keys (Page Up still goes back).
-        if !live && !self.choosing() && !self.copyable.borrow().trim().is_empty() {
-            keys.push("Ctrl+Shift+C copy".into());
-        }
-        keys.push("Esc close".into());
-        with_restart(keys.join(" · "), self.restart_needed.get())
-    }
-
-    /// The panel is there while anything is in it.
+    /// The panel is there while anything is in it; both footers reflect the current state.
     fn shape(&self) {
-        self.hints.set_text(&self.keys());
-        self.make_room();
+        let live = self.live.borrow().is_some();
+        let options_visible = self.options.get_visible();
+        let turns = self.exchanges.borrow().len();
+        let at = self.at.get();
+
+        // Prompt footer: active model on the left, one non-obvious cue + dictation mic on the right.
+        let hint = prompt_hint(live, options_visible, turns, at);
+        self.set_label(&self.hints, hint);
+        self.model.set_visible(!self.model.text().is_empty());
+        self.prompt_meta.set_visible(self.model.get_visible() || self.hints.get_visible() || self.microphone.is_some());
+
+        // Answer panel footer: turn counter on the left while stepping, Copy button on the right on settled answers.
+        let counter = turn_counter(at, turns);
+        self.set_label(&self.turn_counter, &counter);
+        let can_copy = !live && !options_visible && !self.copyable.borrow().trim().is_empty();
+        self.copy_button.set_visible(can_copy);
+        self.panel_footer.set_visible(self.turn_counter.get_visible() || can_copy);
+
         // The ghost is the widget's colours: yellow and breathing while it works, red while its question waits.
-        let asking = self.options.get_visible() && self.machines.borrow().is_empty();
-        omui::set_class(&self.ghost, "working", self.live.borrow().is_some());
-        omui::set_class(&self.ghost, "asking", asking && self.live.borrow().is_none());
+        let asking = options_visible && self.machines.borrow().is_empty();
+        omui::set_class(&self.ghost, "working", live);
+        omui::set_class(&self.ghost, "asking", asking && !live);
         // A failure looks like one: what went wrong, on screen now or as the turn left it.
         omui::set_class(&self.panel, "failed", self.is_failed());
         let any = [
@@ -1145,6 +1203,7 @@ impl Bar {
     fn set_said(&self, markdown: &str) {
         md::render(&self.said, &mut self.blocks.borrow_mut(), markdown);
         *self.copyable.borrow_mut() = markdown.to_string();
+        self.reset_copy_button();
         self.scroll.set_visible(!markdown.trim().is_empty());
         let scroll = self.scroll.clone();
         glib::idle_add_local_once(move || {
@@ -1233,7 +1292,6 @@ impl Bar {
         }
         *self.machine.borrow_mut() = settled.machine.clone();
         let model = model_named(&settled.ghost);
-        self.restart_needed.set(settled.status["restartNeeded"] == true);
         self.model.set_text(&model);
         let transcript = match settled.transcript {
             Ok(transcript) => transcript,
@@ -1428,10 +1486,6 @@ impl Bar {
             } else if bottom > adj.value() + adj.page_size() {
                 adj.set_value(bottom - adj.page_size());
             }
-        }
-        if self.entry.text().is_empty() {
-            self.hints.set_text(&self.keys());
-            self.make_room();
         }
     }
 
@@ -1756,12 +1810,39 @@ mod tests {
     }
 
     #[test]
+    fn prompt_and_panel_footers_surface_only_contextual_cues() {
+        // Fresh empty prompt: no inline key noise.
+        assert_eq!(prompt_hint(false, false, 0, None), "");
+        // Idle prompt with prior turns: only the non-obvious history cue.
+        assert_eq!(prompt_hint(false, false, 3, None), "↑ earlier");
+        // While stepping through turns, the panel owns the counter so the prompt stays quiet.
+        assert_eq!(prompt_hint(false, false, 3, Some(1)), "");
+        // Open question / machine picker: option chips carry their own keycaps, even after typing begins.
+        assert_eq!(prompt_hint(false, true, 3, None), "");
+        // Mid-turn prompt (follow-up): only Ctrl+C stop.
+        assert_eq!(prompt_hint(true, false, 3, None), "Ctrl+C stop");
+        assert_eq!(prompt_hint(true, true, 3, Some(0)), "Ctrl+C stop");
+
+        // Panel turn counter appears only while stepping through history.
+        assert_eq!(turn_counter(None, 3), "");
+        assert_eq!(turn_counter(Some(0), 0), "");
+        assert_eq!(turn_counter(Some(0), 1), "1 / 1");
+        assert_eq!(turn_counter(Some(2), 5), "3 / 5");
+
+        // Dictation shortcut belongs in the microphone tooltip, never inline text.
+        assert_eq!(dictate_tooltip(None), "Dictate");
+        assert_eq!(dictate_tooltip(Some(&[])), "Dictate");
+        assert_eq!(dictate_tooltip(Some(&["Alt".into(), "Space".into()])), "Dictate (Alt+Space)");
+    }
+
+    #[test]
     fn panel_and_prompt_fit_within_the_monitor_height_on_tall_questions() {
-        // On a 720px–1440px layer-shell display with tall sources, 4 tall multi-line options, and a visible prompt pill,
-        // the budgeted heights of sources + options + scroll + fixed chrome + prompt + bottom margin stay within screen_h.
+        // On a 720px–1440px layer-shell display with tall sources, 4 tall multi-line options, and a visible two-row
+        // prompt card, the budgeted heights of sources + options + scroll + fixed chrome + prompt + bottom margin stay
+        // within screen_h.
         for screen_h in [720, 864, 900, 1080, 1440] {
             for sources_natural in [0, 260] {
-                let prompt_h = 62;
+                let prompt_h = 84;
                 let gaps = if sources_natural > 0 { 3 } else { 2 };
                 let fixed_h = PANEL_CHROME_Y + gaps * PANEL_GAP + ASKED_MAX;
                 let options_natural = 310;
@@ -1787,7 +1868,7 @@ mod tests {
         assert_eq!(scroll_cap, (1080.0 * TALLEST) as i32);
         // Zero/short monitor geometry before compositor settles must never panic on clamp.
         for short in [0, 100, 174] {
-            let (_, _, cap) = panel_heights(short, true, 62, PANEL_CHROME_Y, 0, 0, true);
+            let (_, _, cap) = panel_heights(short, true, 84, PANEL_CHROME_Y, 0, 0, true);
             assert!(cap >= MIN_SCROLL);
         }
     }

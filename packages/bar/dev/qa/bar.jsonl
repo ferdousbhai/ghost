@@ -5,12 +5,10 @@
 # The prompt has the keyboard from the start, and nothing is said yet.
 {"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"shot","path":"qa-bar-empty.png"}
-# The empty prompt ends in the keys and the model that answers; what is typed has the field, and they step aside.
-{"do":"wait","role":"label","name":"Esc close","visible":true}
+# The prompt is a two-row composer card: the answering model sits in the quiet row underneath and stays visible while typing.
 {"do":"wait","role":"label","name":"󰅣 Stand-in","visible":true,"timeout_ms":15000}
 {"do":"type","text":"When does the boat leave?"}
-{"do":"wait","role":"label","name":"Esc close","visible":false}
-{"do":"wait","role":"label","name":"󰅣 Stand-in","visible":false}
+{"do":"wait","role":"label","name":"󰅣 Stand-in","visible":true}
 {"do":"key","keys":"Return"}
 # The prompt goes once the question is sent; what was asked stays above the answer.
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
@@ -27,16 +25,21 @@
 {"do":"wait","role":"label","name":"and 1 more looked at","visible":true}
 {"do":"shot","path":"qa-bar-answer.png"}
 # The turn has ended and the conversation is read again: the answer area is named "Answer" ("Answering" until then),
-# and only then do Up and Down go through it.
+# the Copy button appears in the answer panel's footer, and Up/Down step through exchanges with the counter on screen.
 {"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"button","name":"Copy","visible":true}
 
-# Up names the exchange on screen (in the prompt's small print, which this run's bar keeps off screen with the prompt); Down from the last is the conversation's end, nothing on screen; Up brings it back.
+# Up shows the turn counter in the panel footer; Down from the last returns to the conversation's end; Up brings it back.
 {"do":"key","keys":"Up"}
-{"do":"wait","role":"label","name":"↑↓ turns · 1 of 1 · Ctrl+Shift+C copy · Esc close","visible":false}
+{"do":"wait","role":"label","name":"1 / 1","visible":true}
+{"do":"shot","path":"qa-bar-history.png"}
+{"do":"click","role":"button","name":"Copy"}
+{"do":"wait","role":"button","name":"Copied","visible":true}
 {"do":"key","keys":"Down"}
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":false}
 {"do":"key","keys":"Up"}
-{"do":"wait","role":"label","name":"↑↓ turns · 1 of 1 · Ctrl+Shift+C copy · Esc close","visible":false}
+{"do":"wait","role":"label","name":"1 / 1","visible":true}
+{"do":"wait","role":"button","name":"Copy","visible":true}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true}
 
 # Escape puts the bar away.

@@ -20,9 +20,15 @@ which is there under them as their last row and says "Type something";
 what is typed is what `Enter` gives.
 
 The prompt sits just above where Omarchy's dictation shows what it hears, so
-neither covers the other. Where the machine has that dictation, the prompt
-ends in a microphone and the key that starts it, as Hyprland has it bound;
-a click on the microphone does the same as the key.
+neither covers the other. It is a two-row composer card matching the answer
+panel: the full-width input row on top, and a quiet footer row underneath with
+the answering model on the left, the one contextual key cue when relevant
+(`↑ earlier` when idle with history, or `Ctrl+C stop` while a turn runs), and
+(where the machine has dictation) a microphone button on the right whose tooltip
+names Hyprland's dictation binding; a click on the microphone does the same as
+the key. Settled answers carry their own quiet footer row in the answer panel
+with the turn counter (`N / M`) while stepping through history and a Copy button
+(`Ctrl+Shift+C`).
 
 ## Keys
 
@@ -48,9 +54,9 @@ afresh for each request, which gives up after 5 s. A port, config or token
 file it cannot use is an error line in the bar. Where the owner's ghost is on
 another machine, the empty prompt says which ("Chat with your ghost on beelink"),
 and a ghost there that cannot be reached or refuses this machine is that
-error line. The model that answers is named at the prompt's end, a cloud
-before one that is not on the machine. Once anything is typed, the keys,
-the model and the dictation key step aside and leave the field to the text.
+error line. The model that answers is named in the quiet row under the input
+(with a cloud before one that is not on the machine) and stays visible while
+typing so the input row never shifts.
 
 On a machine with no `agy` installed and no ghost set, the bar has nothing
 to ask, so when it is summoned it looks for the owner's ghost on their other

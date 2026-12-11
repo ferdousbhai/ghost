@@ -27,12 +27,11 @@ pub fn machine() -> Option<String> {
     ghosts::remote_machine(&env, &env::home(&env))
 }
 
-/// The daemon's current conversation, ghost summary, and status, fetched concurrently through one discovered client.
+/// The daemon's current conversation and ghost summary, fetched concurrently through one discovered client.
 pub struct Settled {
     pub transcript: Result<Value, String>,
     pub conversation: Option<Value>,
     pub ghost: Value,
-    pub status: Value,
     pub machine: Option<String>,
 }
 
@@ -42,13 +41,13 @@ fn newest_from(page: &Value) -> Option<u64> {
     (page["truncated"] == true).then(|| page["total"].as_u64().unwrap_or(0).saturating_sub(count))
 }
 
-/// Fetch the newest transcript page, conversation summary, ghost summary, and daemon status in parallel.
+/// Fetch the newest transcript page, conversation summary, and ghost summary in parallel.
 pub async fn settle(page_size: u64) -> Settled {
     let fetch = move || {
         let client = match client() {
             Ok(client) => client,
             Err(error) => {
-                return Settled { transcript: Err(error.to_string()), conversation: None, ghost: Value::Null, status: Value::Null, machine: None };
+                return Settled { transcript: Err(error.to_string()), conversation: None, ghost: Value::Null, machine: None };
             }
         };
         let machine = client.machine().map(str::to_string);
@@ -65,18 +64,15 @@ pub async fn settle(page_size: u64) -> Settled {
             });
             let mut c_conv = client.clone();
             let conversation = scope.spawn(move || c_conv.request("GET", "/api/conversation", None, Some(CONTROL_TIMEOUT)).ok());
-            let mut c_ghost = client.clone();
-            let ghost = scope.spawn(move || c_ghost.request("GET", "/api/ghost", None, Some(CONTROL_TIMEOUT)).unwrap_or(Value::Null));
-            let mut c_status = client;
-            let status = c_status.request("GET", "/api/status", None, Some(CONTROL_TIMEOUT)).unwrap_or(Value::Null);
+            let mut c_ghost = client;
+            let ghost = c_ghost.request("GET", "/api/ghost", None, Some(CONTROL_TIMEOUT)).unwrap_or(Value::Null);
             Settled {
                 transcript: transcript
                     .join()
                     .unwrap_or_else(|_| Err(ClientError::Protocol("The request was lost.".into())))
                     .map_err(|error| error.to_string()),
                 conversation: conversation.join().ok().flatten(),
-                ghost: ghost.join().unwrap_or(Value::Null),
-                status,
+                ghost,
                 machine,
             }
         })
@@ -85,7 +81,6 @@ pub async fn settle(page_size: u64) -> Settled {
         transcript: Err("The request was lost.".to_string()),
         conversation: None,
         ghost: Value::Null,
-        status: Value::Null,
         machine: None,
     })
 }
