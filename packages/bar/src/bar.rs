@@ -222,6 +222,7 @@ fn glyph(card: &Card) -> &'static str {
 
 pub struct Bar {
     window: gtk::ApplicationWindow,
+    layout: fixed_width::FixedWidthLayout,
     panel: gtk::Box,
     asked_scroll: gtk::ScrolledWindow,
     asked: gtk::Label,
@@ -414,6 +415,93 @@ fn width(window: &gtk::ApplicationWindow) -> i32 {
     WIDTH.min((screen(window).0 - 2 * 16).max(200))
 }
 
+/// Horizontal lock width and vertical wrap width for `FixedWidthLayout`: holds the bar strictly to `cap`
+/// (even inside a full-screen 1920px+ layer-shell window) while never allocating less than `child_min`.
+fn clamped_widths(cap: i32, child_min: i32, for_size: i32) -> (i32, i32) {
+    let w = cap.max(child_min);
+    let avail = if for_size > 0 { for_size.min(w).max(child_min) } else { w };
+    (w, avail)
+}
+
+/// Layout manager that holds a single child at an exact horizontal width (`WIDTH`, or monitor-clamped) so a
+/// centered box inside a full-screen layer-shell overlay never jumps wider as wrapped text, code blocks, or
+/// prompt hints grow and shrink.
+mod fixed_width {
+    use super::clamped_widths;
+    use omui::gtk::{self, glib, prelude::*, subclass::prelude::*};
+    use std::cell::Cell;
+
+    mod imp {
+        use super::*;
+
+        #[derive(Default)]
+        pub struct FixedWidthLayout {
+            pub width: Cell<i32>,
+        }
+
+        #[glib::object_subclass]
+        impl ObjectSubclass for FixedWidthLayout {
+            const NAME: &'static str = "GhostBarFixedWidthLayout";
+            type Type = super::FixedWidthLayout;
+            type ParentType = gtk::LayoutManager;
+        }
+
+        impl ObjectImpl for FixedWidthLayout {}
+
+        impl LayoutManagerImpl for FixedWidthLayout {
+            fn request_mode(&self, _widget: &gtk::Widget) -> gtk::SizeRequestMode {
+                gtk::SizeRequestMode::HeightForWidth
+            }
+
+            fn measure(&self, widget: &gtk::Widget, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+                let Some(inner) = widget.first_child() else { return (0, 0, -1, -1) };
+                let (min_w, _, _, _) = inner.measure(gtk::Orientation::Horizontal, -1);
+                let (w, avail) = clamped_widths(self.width.get(), min_w, for_size);
+                match orientation {
+                    gtk::Orientation::Horizontal => (w, w, -1, -1),
+                    gtk::Orientation::Vertical => inner.measure(gtk::Orientation::Vertical, avail),
+                    _ => (0, 0, -1, -1),
+                }
+            }
+
+            fn allocate(&self, widget: &gtk::Widget, width: i32, height: i32, baseline: i32) {
+                if let Some(inner) = widget.first_child() {
+                    inner.allocate(width, height, baseline, None);
+                }
+            }
+        }
+    }
+
+    glib::wrapper! {
+        pub struct FixedWidthLayout(ObjectSubclass<imp::FixedWidthLayout>)
+            @extends gtk::LayoutManager;
+    }
+
+    impl FixedWidthLayout {
+        pub fn new(width: i32) -> Self {
+            let layout: Self = glib::Object::new();
+            layout.set_width(width);
+            layout
+        }
+
+        pub fn set_width(&self, width: i32) {
+            if self.imp().width.replace(width) != width {
+                self.layout_changed();
+            }
+        }
+    }
+}
+
+fn fixed_width_frame(child: &impl IsA<gtk::Widget>, layout: &fixed_width::FixedWidthLayout) -> gtk::Box {
+    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    frame.set_halign(gtk::Align::Center);
+    frame.set_valign(gtk::Align::End);
+    frame.set_focusable(true);
+    frame.set_layout_manager(Some(layout.clone()));
+    frame.append(child);
+    frame
+}
+
 /// The surface: nothing of a window, above everything else. On a layer shell it is the whole screen, clear but for
 /// the bar near its bottom edge, so a click anywhere off the bar reaches it and puts the bar away; and it has the
 /// keyboard for as long as it is on screen, whatever else appears there (dictation's indicator does).
@@ -437,12 +525,9 @@ fn surface(app: &gtk::Application) -> gtk::ApplicationWindow {
 impl Bar {
     pub fn build(app: &gtk::Application) {
         let window = surface(app);
+        let layout = fixed_width::FixedWidthLayout::new(WIDTH);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 10);
         root.add_css_class("bar-root");
-        root.set_halign(gtk::Align::Center);
-        root.set_valign(gtk::Align::End);
-        // The keyboard's place once the prompt has gone, so the bar's keys still reach it.
-        root.set_focusable(true);
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
         panel.add_css_class("bar-panel");
         panel.set_visible(false);
@@ -467,7 +552,7 @@ impl Bar {
         panel.append(&options_scroll);
         // The prompt: the field, and where the machine has dictation, a microphone with the key that starts it.
         let initial_machine = api::machine();
-        let entry = gtk::Entry::builder().placeholder_text(asking(initial_machine.as_deref())).hexpand(true).build();
+        let entry = gtk::Entry::builder().placeholder_text(asking(initial_machine.as_deref())).width_chars(12).hexpand(true).build();
         let prompt = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         prompt.add_css_class("bar-entry");
         // The ghost at the prompt's head: Omarchy's own glyph for it, as the desktop's widget draws it.
@@ -477,15 +562,24 @@ impl Bar {
         prompt.append(&entry);
         entry.bind_property("visible", &prompt, "visible").sync_create().build();
         // The keys that do something now, quiet, at the prompt's end: one piece with it, not a line of their own.
-        let hints = line("bar-hints");
-        hints.set_valign(gtk::Align::Center);
+        let hints = gtk::Label::builder()
+            .css_classes(["bar-hints"])
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .single_line_mode(true)
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .build();
         prompt.append(&hints);
-        let model =
-            gtk::Label::builder().css_classes(["bar-model"]).ellipsize(gtk::pango::EllipsizeMode::Middle).max_width_chars(26).visible(false).build();
+        let model = gtk::Label::builder()
+            .css_classes(["bar-model"])
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .max_width_chars(26)
+            .single_line_mode(true)
+            .visible(false)
+            .build();
         prompt.append(&model);
         let dictate = if dictation::installed() {
-            let dictate = line("bar-hints");
-            dictate.set_valign(gtk::Align::Center);
+            let dictate = gtk::Label::builder().css_classes(["bar-hints"]).single_line_mode(true).valign(gtk::Align::Center).visible(false).build();
             let microphone = gtk::Button::from_icon_name(omui::icons::name::MICROPHONE);
             microphone.add_css_class("bar-microphone");
             microphone.set_focus_on_click(false);
@@ -512,10 +606,12 @@ impl Bar {
         capsule.append(&doing);
         capsule.append(&dismiss);
         root.append(&capsule);
-        window.set_child(Some(&root));
+        let frame = fixed_width_frame(&root, &layout);
+        window.set_child(Some(&frame));
 
         let bar = Rc::new(Self {
             window,
+            layout,
             panel,
             asked_scroll,
             asked,
@@ -664,10 +760,10 @@ impl Bar {
     /// for its screen.
     fn fit(&self, window: &gtk::ApplicationWindow) {
         let (_, high) = screen(window);
-        if let Some(root) = window.child() {
-            root.set_size_request(width(window), -1);
+        self.layout.set_width(width(window));
+        if let Some(frame) = window.child() {
             // A plain window (no layer shell) is the bar alone, with nothing under it to be raised from.
-            root.set_margin_bottom(if window.is_layer_window() { (f64::from(high) * RAISED) as i32 } else { 0 });
+            frame.set_margin_bottom(if window.is_layer_window() { (f64::from(high) * RAISED) as i32 } else { 0 });
         }
         self.fit_panel();
     }
@@ -1694,5 +1790,18 @@ mod tests {
             let (_, _, cap) = panel_heights(short, true, 62, PANEL_CHROME_Y, 0, 0, true);
             assert!(cap >= MIN_SCROLL);
         }
+    }
+
+    #[test]
+    fn fixed_width_clamp_holds_bar_constant_on_wide_screens_without_underallocating() {
+        // Inside a 1920px full-screen layer-shell overlay, both bar width and vertical wrap width stay at WIDTH (760).
+        assert_eq!(clamped_widths(WIDTH, 280, -1), (WIDTH, WIDTH));
+        assert_eq!(clamped_widths(WIDTH, 280, 1920), (WIDTH, WIDTH));
+        assert_eq!(clamped_widths(WIDTH, 280, WIDTH), (WIDTH, WIDTH));
+        // A narrower allocation than WIDTH is respected down to child_min, never below child_min.
+        assert_eq!(clamped_widths(WIDTH, 280, 500), (WIDTH, 500));
+        assert_eq!(clamped_widths(WIDTH, 280, 200), (WIDTH, 280));
+        // If child_min exceeds a narrow monitor cap, never return less than child_min.
+        assert_eq!(clamped_widths(240, 320, 240), (320, 320));
     }
 }
