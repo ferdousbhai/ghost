@@ -35,7 +35,44 @@ fn call_shown_formats_all_fifteen_default_agy_tools() {
     assert_eq!(call_shown("schedule", &json!({ "DurationSeconds": 30, "Prompt": "Wake up" })), "Scheduling (30s): Wake up");
     assert_eq!(call_shown("run_workflow", &json!({ "Description": "Fan-out file audit" })), "Workflow: Fan-out file audit");
     assert_eq!(call_shown("swarm", &json!({ "action": "add", "name": "worker-1" })), "Swarm: add worker-1");
+    assert_eq!(call_shown("Grep", &json!({ "pattern": "TODO" })), "Searching: TODO");
+    assert_eq!(call_shown("Glob", &json!({ "pattern": "**/*.rs" })), "Finding files: **/*.rs");
+    assert_eq!(call_shown("WebFetch", &json!({ "url": "https://example.com" })), "Fetching https://example.com");
+    assert_eq!(call_shown("Skill", &json!({ "skill": "cloudmail" })), "Using skill: cloudmail");
+    assert_eq!(call_shown("LSP", &json!({ "operation": "goToDefinition", "filePath": "/repo/main.rs" })), "Code lookup (goToDefinition): main.rs");
+    assert_eq!(call_shown("ToolSearch", &json!({ "query": "calendar" })), "Loading tool: calendar");
+    assert_eq!(call_shown("EnterPlanMode", &json!({})), "Entering plan mode");
+    assert_eq!(call_shown("ExitPlanMode", &json!({})), "Reviewing plan");
+    assert_eq!(call_shown("image_generation", &json!({ "prompt": "lighthouse at dusk" })), "Generating image: lighthouse at dusk");
+    assert_eq!(call_shown("sleep", &json!({ "duration_ms": 30000 })), "Waiting 30s");
+    assert_eq!(call_shown("review_mode", &json!({ "review": "uncommitted changes" })), "Reviewing: uncommitted changes");
+    assert_eq!(call_shown("schedule", &json!({ "action": "list" })), "Listing schedules");
+    assert_eq!(call_shown("manage_subagents", &json!({ "action": "wait" })), "Waiting on subagent");
+    assert_eq!(call_shown("github:list_prs", &json!({})), "github: list_prs");
     assert_eq!(call_shown("custom_mcp_tool", &json!({})), "custom_mcp_tool");
+}
+
+#[test]
+fn owner_question_builds_from_codex_async_questions_and_plan_approval() {
+    let async_q = OwnerQuestion::from_codex_async_questions(
+        "call-1".into(),
+        &[json!({ "title": "Tea or coffee?", "options": ["Tea", "Coffee"] })],
+        "2026-12-12T00:00:00Z".into(),
+    )
+    .unwrap();
+    assert_eq!(async_q.text, "Tea or coffee?");
+    assert_eq!(async_q.questions[0].options.len(), 2);
+    assert_eq!(async_q.questions[0].options[0].label, "Tea");
+    let ElicitationReply::Accept { content, summary } = async_q.resolve_answer(json!({ "text": "2" }).as_object().unwrap()).unwrap() else {
+        panic!("expected accept");
+    };
+    assert_eq!(summary, "Coffee");
+    assert_eq!(async_q.format_reply_for_model(&content), "Coffee");
+
+    let plan = OwnerQuestion::plan_approval("plan-1".into(), Some("1. Edit daemon\n2. Run tests"), "2026-12-12T00:00:00Z".into());
+    assert!(plan.text.starts_with("Approve this plan?"));
+    assert_eq!(plan.questions[0].options[0].value, "approve");
+    assert_eq!(plan.questions[0].options[1].value, "revise");
 }
 
 #[test]

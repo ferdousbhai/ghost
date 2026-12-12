@@ -666,14 +666,18 @@ queued follow-up starting its pass), `sources` (what a pass looked at,
 [once it has ended](#sources)), and exactly one terminal `done` or `error`.
 Tool events carry the call id; a start names the tool and the directory it runs
 in, an update carries a bounded output summary, and an end names the tool and
-carries `isError`, the summary, and `output`. `agy`'s `run_command` tool is
-normalized to `bash` with `command` and `description`; all 15 default `agy`
-tools (`bash`, `manage_task`, `read_file`, `write_file`, `edit_file`,
-`search_web`, `ask_question`, `update_steps`, `define_subagent`,
+carries `isError`, the summary, and `output`. Equivalent tools across all four
+runtimes (`local`, `agy`, `claude`, `codex`) normalize onto Ghost's shared
+names (`bash`, `read_file`, `write_file`, `edit_file`, `search_web`,
+`ask_question`, `update_steps`, `manage_task`, `define_subagent`,
 `invoke_subagent`, `manage_subagents`, `send_message`, `schedule`,
-`run_workflow`, `swarm`) have human-readable summaries across the bar, widget,
-CLI, and phone page, with structured checklist rendering for `update_steps`. An
-owner `!command` is one `bash` tool card, then `done`.
+`run_workflow`, `swarm`, plus `<server>:<tool>` MCP calls and runtime-specific
+tools like `Grep`, `Glob`, `WebFetch`, `Skill`, `LSP`, `Monitor`, worktrees,
+plan mode, `image_generation`, and `review_mode`) so every tool renders with
+consistent human-readable labels across the bar, widget, CLI, and phone page,
+with structured checklist rendering for `update_steps` and Ghost's interactive
+question UI for every runtime's ask-question / elicitation / plan-approval
+flow. An owner `!command` is one `bash` tool card, then `done`.
 
 One response carries the whole turn. The turn runs on its own thread and
 never waits on its reader: a reader more than 8 MiB behind, or whose socket
@@ -1024,12 +1028,19 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 - **Attachments, tools & elicitation:** attaches validated `conversation/attachments/*`
   images as native base64 Anthropic `image` blocks, streams `thinking_delta`,
   `text_delta`, `tool_use`, and `tool_result` (normalizing `Bash`→`bash`,
-  `Read`→`read_file`, `Edit`/`MultiEdit`→`edit_file`, `Write`→`write_file`,
-  `WebSearch`→`search_web`, `TodoWrite`→`update_steps`,
-  `AskUserQuestion`→`ask_question`), answers `control_request` `can_use_tool`
-  for `AskUserQuestion` through Ghost's live mid-turn elicitation flow (auto-allowing
-  other tools), detects `rate_limit_event` rejections for quota failover, and
-  cancels via `interrupt` plus a 5 s process-group watchdog.
+  `Read`→`read_file`, `Edit`/`MultiEdit`/`NotebookEdit`→`edit_file`,
+  `Write`→`write_file`, `WebSearch`→`search_web`, `TodoWrite`→`update_steps`,
+  `AskUserQuestion`→`ask_question`, `Task`/`Agent`→`invoke_subagent`,
+  `ListAgents`→`manage_subagents`, `TaskCreate`/`TaskUpdate`/`TaskList`/`TaskGet`/`TaskStop`→`manage_task`,
+  `SendMessage`→`send_message`, `CronCreate`/`CronList`/`CronDelete`/`ScheduleWakeup`→`schedule`,
+  `Workflow`→`run_workflow`, and `mcp__<server>__<tool>`→`<server>:<tool>`, with
+  human-readable labels for `Grep`, `Glob`, `WebFetch`, `Skill`, `LSP`,
+  `ToolSearch`, `Monitor`, plan/worktree/notification/trigger tools), answers
+  `control_request` `can_use_tool` for `AskUserQuestion` and `ExitPlanMode`
+  (interactive plan approval with optional revision feedback) through Ghost's
+  live mid-turn elicitation flow (auto-allowing other tools), detects
+  `rate_limit_event` rejections for quota failover, and cancels via `interrupt`
+  plus a 5 s process-group watchdog.
 
 #### Codex CLI `app-server` path
 
@@ -1047,16 +1058,25 @@ codex app-server --stdio
   `ghost new --yes`), and opens or resumes via `thread/start` / `thread/resume`
   with `approvalPolicy: "never"`, `sandbox: "danger-full-access"`, and
   `developerInstructions: <persona>`.
-- **Attachments, tools & elicitation:** attaches validated
+- **Attachments, tools & elicitation:** initializes with
+  `capabilities: { experimentalApi: true }`, attaches validated
   `conversation/attachments/*` images as native `localImage` turn inputs,
   streams `item/agentMessage/delta`, `item/reasoning/*Delta`, `item/started`,
-  `item/*/outputDelta`, `item/completed` (normalizing `commandExecution`→`bash`,
-  `fileChange`→`edit_file`, `webSearch`→`search_web`, `imageView`→`read_file`,
-  `collabAgentToolCall`→`invoke_subagent`), handles
-  `item/tool/requestUserInput` via Ghost's live mid-turn elicitation flow
-  (auto-accepting server approval requests), records `thread/tokenUsage/updated`
-  and `account/updated`, and cancels via `turn/interrupt` plus a 5 s
-  process-group watchdog.
+  `item/*/outputDelta`, `item/mcpToolCall/progress`, `item/completed`
+  (normalizing `commandExecution`→`bash`, `fileChange`→`edit_file`,
+  `webSearch`→`search_web`, `imageView`→`read_file`,
+  `collabAgentToolCall`→`invoke_subagent`/`send_message`/`manage_subagents`,
+  `subAgentActivity`→`invoke_subagent`, `imageGeneration`→`image_generation`,
+  `sleep`→`sleep`, `enteredReviewMode`/`exitedReviewMode`→`review_mode`, and
+  `mcpToolCall`→`<server>:<tool>`), maps `turn/plan/updated` to Ghost's
+  `update_steps` checklist, handles all three Codex interactive question paths —
+  `item/tool/requestUserInput`, `mcpServer/elicitation/request`, and
+  `delivery: "async"` `agentMessage.questions` (waking the active turn via
+  `turn/steer` and falling back seamlessly to a continuation `turn/start` on the
+  same thread if the async sleep window expired) — through Ghost's live mid-turn
+  elicitation flow (auto-accepting server approval requests), records
+  `thread/tokenUsage/updated` and `account/updated`, and cancels via
+  `turn/interrupt` plus a 5 s process-group watchdog.
 
 ### Decision model
 

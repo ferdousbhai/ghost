@@ -226,6 +226,13 @@ fn normalize_tool_call(tool_name: &str, input: &Value) -> (String, Value) {
             }
             ("edit_file".to_string(), Value::Object(obj))
         }
+        "NotebookEdit" => {
+            let mut obj = Map::new();
+            if let Some(path) = input["notebook_path"].as_str().or_else(|| input["path"].as_str()) {
+                obj.insert("path".to_string(), json!(path));
+            }
+            ("edit_file".to_string(), Value::Object(obj))
+        }
         "Write" => {
             let mut obj = Map::new();
             if let Some(path) = input["file_path"].as_str().or_else(|| input["path"].as_str()) {
@@ -262,7 +269,94 @@ fn normalize_tool_call(tool_name: &str, input: &Value) -> (String, Value) {
             }
             ("update_steps".to_string(), json!({}))
         }
-        other => (other.to_string(), if input.is_object() { input.clone() } else { json!({}) }),
+        "Task" | "Agent" => {
+            let mut obj = Map::new();
+            if let Some(desc) = input["description"].as_str() {
+                obj.insert("description".to_string(), json!(desc));
+            }
+            if let Some(kind) = input["subagent_type"].as_str() {
+                obj.insert("role".to_string(), json!(kind));
+            }
+            ("invoke_subagent".to_string(), Value::Object(obj))
+        }
+        "ListAgents" => ("manage_subagents".to_string(), json!({ "action": "list" })),
+        "TaskStop" => {
+            let mut obj = Map::new();
+            obj.insert("action".to_string(), json!("kill"));
+            if let Some(id) = input["task_id"].as_str().or_else(|| input["shell_id"].as_str()) {
+                obj.insert("task_id".to_string(), json!(id));
+            }
+            ("manage_task".to_string(), Value::Object(obj))
+        }
+        "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" => {
+            let action = match tool_name {
+                "TaskCreate" => "create",
+                "TaskUpdate" => "update",
+                "TaskList" => "list",
+                _ => "get",
+            };
+            let mut obj = if input.is_object() { input.as_object().cloned().unwrap_or_default() } else { Map::new() };
+            obj.insert("action".to_string(), json!(action));
+            ("manage_task".to_string(), Value::Object(obj))
+        }
+        "SendMessage" => {
+            let mut obj = if input.is_object() { input.as_object().cloned().unwrap_or_default() } else { Map::new() };
+            if !obj.contains_key("recipient")
+                && let Some(to) = input["to"].as_str()
+            {
+                obj.insert("recipient".to_string(), json!(to));
+            }
+            ("send_message".to_string(), Value::Object(obj))
+        }
+        "CronCreate" => {
+            let mut obj = Map::new();
+            if let Some(c) = input["cron"].as_str() {
+                obj.insert("cron_expression".to_string(), json!(c));
+            }
+            if let Some(p) = input["prompt"].as_str() {
+                obj.insert("prompt".to_string(), json!(p));
+            }
+            ("schedule".to_string(), Value::Object(obj))
+        }
+        "CronList" => ("schedule".to_string(), json!({ "action": "list" })),
+        "CronDelete" => {
+            let mut obj = Map::new();
+            obj.insert("action".to_string(), json!("delete"));
+            if let Some(id) = input["id"].as_str() {
+                obj.insert("id".to_string(), json!(id));
+            }
+            ("schedule".to_string(), Value::Object(obj))
+        }
+        "ScheduleWakeup" => {
+            let mut obj = Map::new();
+            if let Some(secs) = input["delaySeconds"].as_u64() {
+                obj.insert("duration_seconds".to_string(), json!(secs));
+            }
+            if let Some(reason) = input["reason"].as_str() {
+                obj.insert("prompt".to_string(), json!(reason));
+            }
+            ("schedule".to_string(), Value::Object(obj))
+        }
+        "Workflow" => {
+            let mut obj = if input.is_object() { input.as_object().cloned().unwrap_or_default() } else { Map::new() };
+            if !obj.contains_key("description")
+                && let Some(name) = input["name"].as_str()
+            {
+                obj.insert("description".to_string(), json!(name));
+            }
+            ("run_workflow".to_string(), Value::Object(obj))
+        }
+        other => {
+            // Normalize Claude MCP tool names (`mcp__<server>__<tool>`) into `<server>:<tool>`.
+            let norm = if let Some(rest) = other.strip_prefix("mcp__")
+                && let Some((server, tool)) = rest.split_once("__")
+            {
+                format!("{server}:{tool}")
+            } else {
+                other.to_string()
+            };
+            (norm, if input.is_object() { input.clone() } else { json!({}) })
+        }
     }
 }
 
@@ -403,7 +497,8 @@ impl ClaudeClient {
         ]);
         let trimmed = input.persona.trim();
         if !trimmed.is_empty() {
-            cmd.arg("--append-system-prompt").arg(trimmed);
+            let bridged = format!("{trimmed}\n\nNote: Use `AskUserQuestion` whenever the instructions say `ask_question`.");
+            cmd.arg("--append-system-prompt").arg(bridged);
         }
         if documents.is_dir() {
             cmd.arg("--add-dir").arg(documents);
@@ -759,6 +854,52 @@ impl ClaudeClient {
                                         }
                                     }),
                                 );
+                            }
+                        } else if tool_name == "ExitPlanMode" {
+                            let call_id =
+                                req["tool_use_id"].as_str().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| format!("plan-{req_id}"));
+                            let plan_summary = raw_input["plan"].as_str();
+                            let question = OwnerQuestion::plan_approval(call_id.clone(), plan_summary, clock::now_iso());
+                            match (input.elicit)(question) {
+                                ElicitationReply::Accept { content, summary } => {
+                                    question_summaries.insert(call_id, summary);
+                                    let other = content.get("q1_other").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                                    let approved = content.get("q1").and_then(Value::as_str) == Some("approve") && other.is_none();
+                                    let response = if approved {
+                                        json!({
+                                            "behavior": "allow",
+                                            "updatedInput": if raw_input.is_object() { raw_input.clone() } else { json!({}) }
+                                        })
+                                    } else {
+                                        let msg = match other {
+                                            Some(feedback) => format!("Owner requested revisions to the plan: {feedback}"),
+                                            None => "Owner requested revisions to the plan.".to_string(),
+                                        };
+                                        json!({ "behavior": "deny", "message": msg })
+                                    };
+                                    let _ = write_ndjson_line(
+                                        &stdin,
+                                        "claude",
+                                        &json!({
+                                            "type": "control_response",
+                                            "response": { "subtype": "success", "request_id": req_id, "response": response }
+                                        }),
+                                    );
+                                }
+                                ElicitationReply::Cancel => {
+                                    let _ = write_ndjson_line(
+                                        &stdin,
+                                        "claude",
+                                        &json!({
+                                            "type": "control_response",
+                                            "response": {
+                                                "subtype": "success",
+                                                "request_id": req_id,
+                                                "response": { "behavior": "deny", "message": "Owner cancelled plan approval." }
+                                            }
+                                        }),
+                                    );
+                                }
                             }
                         } else {
                             // Auto-allow non-question tools; Ghost's system prompt and ask_question govern confirmation.
@@ -1142,6 +1283,97 @@ for line in sys.stdin:
         let err = backend.turn(None, "rate-limit", &input, &mut |_| {}).unwrap_err();
         assert!(crate::quota::looks_like_quota_error(&err), "{err}");
 
+        backend.shut_down();
+    }
+
+    #[test]
+    fn normalizes_all_claude_tools_including_mcp_tasks_cron_and_exit_plan_mode() {
+        assert_eq!(
+            normalize_tool_call("NotebookEdit", &json!({ "notebook_path": "/a/b.ipynb" })),
+            ("edit_file".into(), json!({ "path": "/a/b.ipynb" }))
+        );
+        assert_eq!(normalize_tool_call("ListAgents", &json!({})), ("manage_subagents".into(), json!({ "action": "list" })));
+        assert_eq!(
+            normalize_tool_call("TaskStop", &json!({ "task_id": "bg-1" })),
+            ("manage_task".into(), json!({ "action": "kill", "task_id": "bg-1" }))
+        );
+        assert_eq!(
+            normalize_tool_call("CronCreate", &json!({ "cron": "0 9 * * *", "prompt": "Review" })),
+            ("schedule".into(), json!({ "cron_expression": "0 9 * * *", "prompt": "Review" }))
+        );
+        assert_eq!(
+            normalize_tool_call("ScheduleWakeup", &json!({ "delaySeconds": 60, "reason": "Check CI" })),
+            ("schedule".into(), json!({ "duration_seconds": 60, "prompt": "Check CI" }))
+        );
+        assert_eq!(normalize_tool_call("mcp__github__list_prs", &json!({ "repo": "ghost" })), ("github:list_prs".into(), json!({ "repo": "ghost" })));
+
+        // Live fake ExitPlanMode interactive approval & revision via Ghost's custom question UI.
+        let s = Scratch::new();
+        let script = s.write_script(
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        print(json.dumps({"type":"control_response","response":{"subtype":"success","request_id":msg["request_id"],"response":{"models":[]}}}), flush=True)
+    elif msg.get("type") == "user":
+        print(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu-plan","name":"ExitPlanMode","input":{"plan":"Edit bar.rs"}}]}}), flush=True)
+        print(json.dumps({"type":"control_request","request_id":"cr-plan","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tu-plan","input":{"plan":"Edit bar.rs"}}}), flush=True)
+        reply = json.loads(sys.stdin.readline())
+        beh = reply["response"]["response"]["behavior"]
+        note = reply["response"]["response"].get("message", "")
+        print(json.dumps({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu-plan","content":beh}]}}), flush=True)
+        print(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":f"plan={beh}:{note}"}]}}), flush=True)
+        print(json.dumps({"type":"result","subtype":"success","is_error":False}), flush=True)
+"#,
+        );
+        let env = s.env(&script);
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let conv = s.0.join("conversation");
+
+        // Owner types revision feedback -> ExitPlanMode is denied with feedback.
+        let revise_input = PassInput {
+            prompt: "Plan it".into(),
+            history: Vec::new(),
+            persona: "Brief.".into(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            abort: Abort::new(),
+            elicit: Arc::new(|q| {
+                assert!(q.text.contains("Approve this plan?"));
+                let mut content = Map::new();
+                content.insert("q1_other".to_string(), json!("Skip web changes"));
+                ElicitationReply::Accept { content, summary: "Skip web changes".into() }
+            }),
+        };
+        let mut said = String::new();
+        backend
+            .turn(None, "Plan it", &revise_input, &mut |ev| {
+                if let PassEvent::Text { delta, .. } = ev {
+                    said.push_str(&delta);
+                }
+            })
+            .unwrap();
+        assert_eq!(said, "plan=deny:Owner requested revisions to the plan: Skip web changes");
+
+        // Owner picks "Approve plan" -> ExitPlanMode is allowed.
+        let approve_input = PassInput {
+            elicit: Arc::new(|_| {
+                let mut content = Map::new();
+                content.insert("q1".to_string(), json!("approve"));
+                ElicitationReply::Accept { content, summary: "Approve plan".into() }
+            }),
+            ..revise_input
+        };
+        said.clear();
+        backend
+            .turn(None, "Plan it", &approve_input, &mut |ev| {
+                if let PassEvent::Text { delta, .. } = ev {
+                    said.push_str(&delta);
+                }
+            })
+            .unwrap();
+        assert_eq!(said, "plan=allow:");
         backend.shut_down();
     }
 }

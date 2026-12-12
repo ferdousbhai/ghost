@@ -1998,10 +1998,13 @@ impl Bar {
                 self.dirty.set(true);
                 self.shape();
             }
-            // "Loading the local model…" / "Retrying" / "Handing off" are status notices, not reasoning.
+            // Status notices ("Loading the local model…", "Retrying", "Handing off", quota failover), not reasoning.
             "thinking" => {
-                let notice =
-                    |text: &&str| ["Loading the local model", "Retrying", "Handing off"].iter().any(|start| text.trim_start().starts_with(start));
+                let notice = |text: &&str| {
+                    let t = text.trim_start();
+                    ["Loading the local model", "Retrying", "Handing off"].iter().any(|start| t.starts_with(start))
+                        || t.contains("quota reached; switching to ")
+                };
                 if let Some(text) = event["delta"].as_str().filter(notice) {
                     self.note(text.trim(), false);
                 }
