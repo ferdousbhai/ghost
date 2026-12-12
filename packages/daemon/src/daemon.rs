@@ -195,10 +195,14 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let tailscale = tailscale_runner(env.clone());
     let remote_serve = Arc::new(RemoteServe::new(config.port, &config.remote, tailscale.clone()));
     let links = remote_serve.clone();
-    // Turns run on local models (`omarchy-local-ai` / `llama.cpp`) or `agy` ACP; decisions run in pure Rust.
-    let answerer =
-        Some(Arc::new(crate::answerer::GhostAnswerer::new(env.clone(), home.to_path_buf(), config.model.clone(), config.decision_model.clone()))
-            as Arc<dyn crate::turn::Answerer>);
+    // Turns run on local models or installed agent CLIs (`agy`, `claude`, `codex`) in quota-aware priority order; decisions run in pure Rust.
+    let answerer = Some(Arc::new(crate::answerer::GhostAnswerer::new(
+        env.clone(),
+        home.to_path_buf(),
+        config.model.clone(),
+        config.model_order.clone(),
+        config.decision_model.clone(),
+    )) as Arc<dyn crate::turn::Answerer>);
     let host = ConversationHost::new(ConversationHostOptions {
         ghost: ghost.clone(),
         owner_home: home.to_path_buf(),

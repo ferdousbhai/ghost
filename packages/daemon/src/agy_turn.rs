@@ -15,25 +15,23 @@
 //!   form requests (`ask_question`), pausing mid-turn and resuming in-place
 //!   across `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost`.
 use crate::env::{Env, var, which};
-use crate::turn::{Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard};
+use crate::turn::{
+    Answering, CANCEL_GRACE, ElicitationReply, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard, read_session_file,
+    remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+};
 use crate::xdg::documents_dir;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 /// Sidecar inside `conversation/` holding the `agy` ACP session UUID for resume.
 pub const SESSION_FILE: &str = ".agy-session";
-const STDERR_TAIL_BYTES: usize = 8_192;
-const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
-const CANCEL_GRACE: Duration = Duration::from_secs(5);
-const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 /// Locate the agent binary (`$GHOST_AGENT` override, else `agy` on `PATH`).
 pub fn find_agent(env: &Env) -> Option<PathBuf> {
@@ -101,22 +99,11 @@ pub fn list_agent_models(env: &Env, search: &[String]) -> Result<Vec<ListedAgent
 
 /// Read the persisted `agy` ACP session id from `conversation/.agy-session`, if valid.
 pub fn read_session_id(conversation_dir: &Path) -> Option<String> {
-    let text = crate::private_file::read_text(&conversation_dir.join(SESSION_FILE)).ok()??;
-    let id = text.trim();
-    (!id.is_empty() && id.len() <= 128 && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
-        .then(|| id.to_string())
+    read_session_file(conversation_dir, SESSION_FILE)
 }
 
-fn write_session_id(conversation_dir: &Path, id: &str) {
-    let trimmed = id.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('-') {
-        return;
-    }
-    let _ = crate::private_file::write_text_atomic(&conversation_dir.join(SESSION_FILE), &format!("{trimmed}\n"));
-}
-
-fn remove_session_id(conversation_dir: &Path) {
-    let _ = std::fs::remove_file(conversation_dir.join(SESSION_FILE));
+pub fn has_session(conversation_dir: &Path) -> bool {
+    read_session_id(conversation_dir).is_some()
 }
 
 /// Build ACP `session/prompt` content blocks: native `image` blocks for any validated
@@ -215,50 +202,6 @@ fn is_tool_error(update: &Value, status: &str) -> bool {
         || update.get("error").is_some_and(|e| !e.is_null() && e != &Value::Bool(false))
 }
 
-fn wait_exited(child: &mut Child, grace: Duration) -> bool {
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(15));
-    }
-    !matches!(child.try_wait(), Ok(None))
-}
-
-fn spawn_cancel_watchdog(pid: u32, finished: Arc<AtomicBool>, grace: Duration) {
-    if pid == 0 {
-        return;
-    }
-    std::thread::spawn(move || {
-        let wait_until = |dur: Duration| {
-            let deadline = Instant::now() + dur;
-            while Instant::now() < deadline {
-                if finished.load(Ordering::SeqCst) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            finished.load(Ordering::SeqCst)
-        };
-        if wait_until(grace) {
-            return;
-        }
-        let pgid = -(pid as libc::pid_t);
-        // SAFETY: signals only the exact un-reaped process group created for this spawned `agy acp` child.
-        unsafe {
-            libc::kill(pgid, libc::SIGTERM);
-        }
-        if wait_until(Duration::from_secs(2)) {
-            return;
-        }
-        // SAFETY: ensures surviving members of that exact un-reaped process group exit after grace period.
-        unsafe {
-            libc::kill(pgid, libc::SIGKILL);
-        }
-    });
-}
-
 fn looks_like_missing_conversation(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     (lower.contains("conversation") || lower.contains("session"))
@@ -280,11 +223,7 @@ fn format_rpc_error(error: &Value) -> String {
 }
 
 fn send_rpc_line(stdin: &Arc<Mutex<ChildStdin>>, message: &Value) -> Result<(), String> {
-    let mut guard = stdin.lock().unwrap();
-    let encoded = serde_json::to_string(message).map_err(|e| format!("Failed to encode ACP message: {e}"))?;
-    guard.write_all(encoded.as_bytes()).map_err(|e| format!("Failed writing to `agy acp`: {e}"))?;
-    guard.write_all(b"\n").map_err(|e| format!("Failed writing newline to `agy acp`: {e}"))?;
-    guard.flush().map_err(|e| format!("Failed flushing `agy acp` stdin: {e}"))
+    write_ndjson_line(stdin, "`agy acp`", message)
 }
 
 fn send_cancel(stdin: &Arc<Mutex<ChildStdin>>, session_id: &str) {
@@ -402,46 +341,12 @@ impl AcpClient {
         }
         cmd.current_dir(cwd).env_clear().envs(&child_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
 
-        let mut child = {
-            let mut attempt = 0;
-            loop {
-                match cmd.spawn() {
-                    Ok(child) => break child,
-                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
-                        attempt += 1;
-                        std::thread::sleep(Duration::from_millis(15));
-                    }
-                    Err(e) => return Err(format!("Could not start `{} acp`: {e}", agent.display())),
-                }
-            }
-        };
+        let mut child = spawn_retry(&mut cmd).map_err(|e| format!("Could not start `{} acp`: {e}", agent.display()))?;
         let pid = child.id();
         let stdin = child.stdin.take().ok_or_else(|| "ACP stdin unavailable.".to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| "ACP stdout unavailable.".to_string())?;
         let stderr = child.stderr.take().ok_or_else(|| "ACP stderr unavailable.".to_string())?;
-
-        // Drain stderr concurrently so the child can never deadlock on a full pipe.
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
-        let tail_sink = stderr_tail.clone();
-        let stderr_thread = std::thread::spawn(move || {
-            let mut reader = stderr;
-            let mut buf = [0u8; 4096];
-            while let Ok(read) = reader.read(&mut buf) {
-                if read == 0 {
-                    break;
-                }
-                let text = String::from_utf8_lossy(&buf[..read]);
-                let mut tail = tail_sink.lock().unwrap();
-                tail.push_str(&text);
-                if tail.len() > STDERR_TAIL_BYTES {
-                    let mut cut = tail.len() - STDERR_TAIL_BYTES;
-                    while !tail.is_char_boundary(cut) {
-                        cut += 1;
-                    }
-                    tail.drain(..cut);
-                }
-            }
-        });
+        let (stderr_tail, stderr_thread) = spawn_stderr_drain(stderr);
 
         let mut client = Self {
             agent_path: agent.to_path_buf(),
@@ -604,7 +509,7 @@ impl AcpClient {
                         opened = Some((resolved, res));
                     }
                     Err(err) if allow_new && looks_like_missing_conversation(&err) => {
-                        remove_session_id(&self.cwd);
+                        remove_session_file(&self.cwd, SESSION_FILE);
                     }
                     Err(err) => return Err(err),
                 }
@@ -620,7 +525,7 @@ impl AcpClient {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "`agy acp` session/new did not return a sessionId.".to_string())?
                     .to_string();
-                write_session_id(&self.cwd, &sid);
+                write_session_file(&self.cwd, SESSION_FILE, &sid);
                 opened = Some((sid, res));
             }
             if let Some((sid, res)) = opened {
@@ -649,11 +554,12 @@ impl AcpClient {
     fn run_prompt(
         &mut self,
         session_id: &str,
+        prompt_text: &str,
         input: &PassInput,
         meta: &Arc<Mutex<AcpMeta>>,
         on_event: &mut dyn FnMut(PassEvent),
     ) -> Result<bool, String> {
-        let blocks = build_prompt_blocks(&input.cwd, &input.prompt);
+        let blocks = build_prompt_blocks(&input.cwd, prompt_text);
         let req_id = self.send_request("session/prompt", json!({ "sessionId": session_id, "prompt": blocks }))?;
         let stdin = self.stdin_arc()?;
         let pid = self.pid;
@@ -829,23 +735,7 @@ impl Drop for AcpClient {
         }
         // Drop stdin first so EOF signals `agy acp` to shut down gracefully.
         self.stdin = None;
-        if !wait_exited(&mut self.child, SHUTDOWN_GRACE) {
-            let pgid = -(self.pid as libc::pid_t);
-            // SAFETY: signals only the exact process group created for this spawned `agy acp` child.
-            unsafe {
-                libc::kill(pgid, libc::SIGTERM);
-            }
-            if !wait_exited(&mut self.child, Duration::from_millis(200)) {
-                // SAFETY: final cleanup of this exact spawned process group after SIGTERM grace.
-                unsafe {
-                    libc::kill(pgid, libc::SIGKILL);
-                }
-                let _ = self.child.wait();
-            }
-        }
-        if let Some(thread) = self.stderr_thread.take() {
-            let _ = thread.join();
-        }
+        shutdown_child_group(&mut self.child, self.pid, &mut self.stderr_thread);
     }
 }
 
@@ -892,7 +782,18 @@ impl AgyBackend {
         Ok(guard.as_mut().expect("just connected"))
     }
 
+    #[cfg(test)]
     pub fn turn(&self, model_id: Option<&str>, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        self.turn_with_prompt(model_id, &input.prompt, input, on_event)
+    }
+
+    pub fn turn_with_prompt(
+        &self,
+        model_id: Option<&str>,
+        prompt_text: &str,
+        input: &PassInput,
+        on_event: &mut dyn FnMut(PassEvent),
+    ) -> Result<(), String> {
         let Some(agent) = find_agent(&self.env) else {
             return Err(NO_MODEL.to_string());
         };
@@ -912,7 +813,7 @@ impl AgyBackend {
             Err(err) => return Err(err),
         };
 
-        let result = guard.as_mut().expect("connected").run_prompt(&session_id, input, &self.meta, on_event);
+        let result = guard.as_mut().expect("connected").run_prompt(&session_id, prompt_text, input, &self.meta, on_event);
         match result {
             Ok(eof_broken) => {
                 if eof_broken {
@@ -929,17 +830,17 @@ impl AgyBackend {
         }
     }
 
-    pub fn answering(&self, model_id: Option<&str>, chosen: Option<String>) -> Option<Answering> {
+    pub fn answering(&self, model_id: Option<&str>, chosen: Option<String>, fallback_tier: Option<String>) -> Option<Answering> {
         find_agent(&self.env)?;
         let (default_id, context, tier) = {
             let meta = self.meta.lock().unwrap();
-            (meta.default_model_id.clone(), meta.context, meta.tier.clone())
+            (meta.default_model_id.clone(), meta.context, meta.tier.clone().or(fallback_tier))
         };
         let name = match model_id.or(default_id.as_deref()) {
             Some(id) => self.display_name_for(id),
             None => "agy".to_string(),
         };
-        Some(Answering { cloud: true, name: Some(name), context, tier, chosen })
+        Some(Answering { cloud: true, runtime: Some("agy".to_string()), name: Some(name), context, tier, chosen })
     }
 
     pub fn warm_session(&self, cwd: &Path, persona: &str, model_id: Option<&str>) {
@@ -1177,7 +1078,7 @@ for raw in sys.stdin:
 
         // Session id persisted, subscription tier + 1M context captured in `answering()`.
         assert_eq!(read_session_id(&conv).as_deref(), Some("acp-sess-1"));
-        let ans = backend.answering(Some("gemini-4-neon-high"), Some("gemini-4-neon-high".into())).unwrap();
+        let ans = backend.answering(Some("gemini-4-neon-high"), Some("gemini-4-neon-high".into()), None).unwrap();
         assert!(ans.cloud);
         assert_eq!(ans.name.as_deref(), Some("Gemini 4 Neon (High)"));
         assert_eq!(ans.tier.as_deref(), Some("Google AI Ultra"));
@@ -1282,7 +1183,7 @@ for raw in sys.stdin:
         std::fs::create_dir_all(&conv).unwrap();
 
         // Stale `.agy-session` falls back once to `session/new`.
-        write_session_id(&conv, "stale-session");
+        write_session_file(&conv, SESSION_FILE, "stale-session");
         let input = PassInput {
             prompt: "Hi".into(),
             history: Vec::new(),
@@ -1297,7 +1198,7 @@ for raw in sys.stdin:
 
         // ACP -32000 Authentication required produces actionable login guidance.
         backend.reset_session();
-        write_session_id(&conv, "unauth-session");
+        write_session_file(&conv, SESSION_FILE, "unauth-session");
         let err = backend.turn(None, &input, &mut |_| {}).unwrap_err();
         assert!(err.contains("agy login") && err.contains("agy acp --login"), "{err}");
         backend.shut_down();

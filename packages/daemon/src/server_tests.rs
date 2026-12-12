@@ -371,9 +371,25 @@ fn names_the_machines_one_ghost() {
     // With whether it has a model to answer on, and where its notes are, the owner's to read, edit and delete.
     let notes = daemon.ghost_dir.parent().unwrap().join(".owner").join("Documents").join("Notes");
     let model = json!({ "where": "cloud", "name": "agy", "chosen": null });
+    let model_order = json!(["local", "agy", "claude", "codex"]);
+    let runtimes = json!([
+        { "id": "local", "available": false, "active": false, "exhausted": false },
+        { "id": "agy", "available": true, "active": true, "exhausted": false },
+        { "id": "claude", "available": false, "active": false, "exhausted": false },
+        { "id": "codex", "available": false, "active": false, "exhausted": false },
+    ]);
     // And what the model was asked since ghostd started: nothing yet.
     let usage = json!({ "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 });
-    let body = json!({ "owner": "dous", "machine": "testbox", "model": model, "decisionModel": false, "notes": { "path": notes.to_string_lossy() }, "usage": usage });
+    let body = json!({
+        "owner": "dous",
+        "machine": "testbox",
+        "model": model,
+        "modelOrder": model_order,
+        "runtimes": runtimes,
+        "decisionModel": false,
+        "notes": { "path": notes.to_string_lossy() },
+        "usage": usage,
+    });
     assert_eq!(response.json(), body);
     assert_eq!(response.header("content-type"), Some("application/json; charset=utf-8"));
     assert_eq!(response.header("cache-control"), Some("no-store"));
@@ -410,6 +426,31 @@ fn the_owner_chooses_a_model_or_default_and_the_choice_is_saved() {
     let unkept = daemon.put(route, &json!({ "model": "gemini-4-neon-high" }));
     assert_eq!((unkept.status, unkept.json()["error"]["code"].clone()), (500, json!("config_unwritable")));
     assert_eq!(daemon.get("/api/ghost").json()["model"], json!({ "where": "cloud", "name": "agy", "chosen": null }));
+}
+
+#[test]
+fn the_owner_sets_and_resets_model_order_and_invalid_orders_are_refused() {
+    let daemon = Daemon::start();
+    let route = "/api/ghost/model-order";
+    let config = daemon.root.join(".config/ghost/config.json");
+    let saved = || std::fs::read_to_string(&config).ok().map(|text| serde_json::from_str::<Value>(&text).unwrap());
+
+    let set = daemon.put(route, &json!({ "order": ["claude", "agy", "codex", "local"] }));
+    assert_eq!(set.status, 200);
+    assert_eq!(set.json()["modelOrder"], json!(["claude", "agy", "codex", "local"]));
+    assert_eq!(saved(), Some(json!({ "modelOrder": ["claude", "agy", "codex", "local"] })));
+    assert_eq!(daemon.get("/api/ghost").json()["modelOrder"], json!(["claude", "agy", "codex", "local"]));
+
+    // Resetting to default removes `modelOrder` while keeping other config keys intact.
+    std::fs::write(&config, json!({ "port": 7000, "modelOrder": ["claude", "agy"] }).to_string()).unwrap();
+    let reset = daemon.put(route, &json!({ "order": "default" }));
+    assert_eq!(reset.status, 200);
+    assert_eq!(reset.json()["modelOrder"], json!(["local", "agy", "claude", "codex"]));
+    assert_eq!(saved(), Some(json!({ "port": 7000 })));
+
+    for refused in [json!({ "order": [] }), json!({ "order": ["agy", "agy"] }), json!({ "order": ["bogus"] }), json!({})] {
+        assert_eq!(daemon.put(route, &refused).status, 400, "{refused}");
+    }
 }
 
 #[test]
@@ -1126,6 +1167,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/ghost", &["GET"]),
     ("/api/instructions", &["GET", "PUT"]),
     ("/api/ghost/model", &["PUT"]),
+    ("/api/ghost/model-order", &["PUT"]),
     ("/api/ghost/decision-model", &["PUT"]),
     ("/api/decide", &["POST"]),
     ("/api/messages", &["POST"]),

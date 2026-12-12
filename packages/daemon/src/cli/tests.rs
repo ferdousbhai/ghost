@@ -1239,6 +1239,8 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
     std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
     daemon.env.insert("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()));
     daemon.env.insert("GHOST_AGENT".to_string(), fake_agy.display().to_string());
+    daemon.env.insert("GHOST_CLAUDE".to_string(), bin.join("missing-claude").display().to_string());
+    daemon.env.insert("GHOST_CODEX".to_string(), bin.join("missing-codex").display().to_string());
     daemon.env.insert("LLAMA_BASE_URL".to_string(), "http://127.0.0.1:1".to_string());
 
     let listed = daemon.run(&["model", "list"]);
@@ -1256,8 +1258,8 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
         serde_json::from_str::<Value>(&daemon.run(&["model", "list", "--json"]).stdout).unwrap(),
         json!({
             "models": [
-                { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)", "where": "cloud" },
-                { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)", "where": "cloud" },
+                { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)", "where": "cloud", "runtime": "agy" },
+                { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)", "where": "cloud", "runtime": "agy" },
             ]
         })
     );
@@ -1346,8 +1348,61 @@ fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
     );
     assert_eq!(
         answers(&json!(false), None),
-        "No model answers on this machine: set up a local model (`omarchy models use best text`) or install `agy`."
+        "No model answers on this machine: set up a local model (`omarchy models use best text`) or install `agy`, `claude`, or `codex`."
     );
+}
+
+#[test]
+fn model_order_lists_sets_and_resets_runtime_priority() {
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "GET /api/ghost" => responder.json(
+            200,
+            &json!({
+                "owner": "dous",
+                "machine": "casper",
+                "model": { "where": "cloud", "runtime": "agy", "name": "Gemini 4", "chosen": null },
+                "modelOrder": ["local", "agy", "claude", "codex"],
+                "runtimes": [
+                    { "id": "local", "available": false, "active": false, "exhausted": false },
+                    { "id": "agy", "available": true, "active": true, "exhausted": false, "remainingPercent": 58, "tier": "Google AI Ultra" },
+                    { "id": "claude", "available": true, "active": false, "exhausted": true, "remainingPercent": 0, "tier": "Max 20x" },
+                    { "id": "codex", "available": true, "active": false, "exhausted": false, "remainingPercent": 100, "tier": "Free" }
+                ]
+            }),
+        ),
+        "PUT /api/ghost/model-order" => {
+            let body = request.body.clone().unwrap_or(Value::Null);
+            let order = if body["order"] == "default" { json!(["local", "agy", "claude", "codex"]) } else { body["order"].clone() };
+            responder.json(200, &json!({ "modelOrder": order, "model": { "where": "cloud", "name": "Claude", "chosen": null }, "runtimes": [] }))
+        }
+        _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })),
+    });
+
+    let listed = daemon.run(&["model", "order"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    assert!(listed.stdout.contains("active, 58% left, Google AI Ultra"), "{}", listed.stdout);
+    assert!(listed.stdout.contains("quota exhausted, Max 20x"), "{}", listed.stdout);
+    assert_eq!(daemon.run(&["model", "order", "-q"]).stdout, "local\nagy\nclaude\ncodex\n");
+
+    let set = daemon.run(&["model", "order", "claude", "agy", "codex", "local"]);
+    assert_eq!((set.code, set.stdout.as_str()), (0, "Model order set to claude → agy → codex → local.\n"), "{}", set.stderr);
+    assert_eq!(
+        daemon.requests().last(),
+        Some(&("PUT /api/ghost/model-order".to_string(), Some(json!({ "order": ["claude", "agy", "codex", "local"] }))))
+    );
+
+    let comma = daemon.run(&["model", "order", "codex,claude"]);
+    assert_eq!((comma.code, comma.stdout.as_str()), (0, "Model order set to codex → claude.\n"), "{}", comma.stderr);
+
+    let reset = daemon.run(&["model", "order", "default"]);
+    assert_eq!((reset.code, reset.stdout.as_str()), (0, "Model order set to local → agy → claude → codex.\n"), "{}", reset.stderr);
+    assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model-order".to_string(), Some(json!({ "order": "default" })))));
+
+    // Invalid or duplicate runtimes fail before contacting the daemon.
+    for bad in [&["model", "order", "bogus"][..], &["model", "order", "agy", "agy"][..]] {
+        let res = daemon.run(bad);
+        assert_eq!(res.code, 2, "{bad:?}");
+    }
 }
 
 // `ghost use <machine>`: a short name is looked up in Tailscale, the ghost there is asked, and only then is it saved;

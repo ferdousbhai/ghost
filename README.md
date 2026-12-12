@@ -1,7 +1,7 @@
 # Ghost
 
 > **Pivoted on 2026-12-11:** sharp local **For you** triage + pure-Rust decision
-> engine + `agy`-backed turns. See
+> engine + quota-aware multi-runtime turns (`local → agy → claude → codex`). See
 > [docs/status.md](https://github.com/ferdousbhai/ghost/blob/master/docs/status.md).
 
 **Your always-on local ghost over your own data: mail, chats, calendar,
@@ -10,10 +10,11 @@ as a lightweight native Rust daemon (`ghostd`, zero Node.js dependency) paired
 with a fast cloud or local decision model (`google/gemini-decision-1` or a
 native `llama.cpp` `/v1/systemone` model) that curates a live **For you** badge,
 grouped triage card, 1-click reversible actions, and Undo ledger right in the
-Omarchy bar. Conversational turns run on either Omarchy's installed `agy` over
-ACP or a pure-Rust local five-tool agent through the bottom-of-screen bar
-(`ghost-bar`), the terminal (`ghost`), or your phone
-([summonghost.com](https://summonghost.com) over Tailscale).
+Omarchy bar. Conversational turns run across a pure-Rust local five-tool agent
+and Omarchy's installed agent CLIs (`agy` ACP, Claude Code `stream-json`, and
+Codex `app-server`) in a configurable, Omarchy-quota-aware priority order
+through the bottom-of-screen bar (`ghost-bar`), the terminal (`ghost`), or your
+phone ([summonghost.com](https://summonghost.com) over Tailscale).
 
 Talk to it from its bar at the bottom of the screen or the terminal; a ghost
 has one conversation, and every surface is in it:

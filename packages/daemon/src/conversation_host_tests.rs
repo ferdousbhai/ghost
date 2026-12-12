@@ -220,6 +220,32 @@ fn the_persona_is_rendered_again_every_turn_so_a_rewritten_instructions_is_who_t
 }
 
 #[test]
+fn persona_reflects_active_or_absent_decision_model() {
+    let home = Scratch::new();
+    let fake = Fake::new(replies(&["one", "two", "three"]));
+    let host = home.host(&fake);
+
+    turn(&host, "first");
+    assert!(fake.calls()[0].persona.contains("## Decision model\nNone configured"), "{}", fake.calls()[0].persona);
+
+    host.choose_decision(Some("google/gemini-decision-1".to_string()));
+    turn(&host, "second");
+    assert!(
+        fake.calls()[1].persona.contains("## Decision model\nActive: google/gemini-decision-1 (cloud; data leaves this machine). Use `ghost decide`"),
+        "{}",
+        fake.calls()[1].persona
+    );
+
+    host.choose_decision(Some("llama.cpp/qev-0.8b".to_string()));
+    turn(&host, "third");
+    assert!(
+        fake.calls()[2].persona.contains("## Decision model\nActive: llama.cpp/qev-0.8b (local). Use `ghost decide`"),
+        "{}",
+        fake.calls()[2].persona
+    );
+}
+
+#[test]
 fn multiple_turns_are_recorded_in_the_log() {
     let home = Scratch::new();
     let fake = Fake::new(replies(&["pong", "pong again"]));
@@ -1489,7 +1515,7 @@ fn local_agent_end_to_end_updates_notes_emits_diff_and_sources_and_answers_live_
     let mut opts = home.options(None);
     opts.env.insert("LLAMA_BASE_URL".into(), format!("http://{}", server.address));
     opts.env.insert("GHOST_AGENT".into(), "/nonexistent".into());
-    opts.answerer = Some(Arc::new(crate::answerer::GhostAnswerer::new(opts.env.clone(), home.owner_home(), Some("local".into()), None)));
+    opts.answerer = Some(Arc::new(crate::answerer::GhostAnswerer::new(opts.env.clone(), home.owner_home(), Some("local".into()), None, None)));
     let host = ConversationHost::new(opts);
 
     // Run turn 1 on a background thread and answer the live `ask_question` via `ConversationHost::answer_question`.

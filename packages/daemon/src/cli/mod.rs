@@ -287,9 +287,9 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "model",
-            "model [default|local|agy|<model>|list] [--json] [-q]",
-            "Say or choose which local or agy model answers, or list available models.",
-            "ghost model local",
+            "model [default|local|agy|claude|codex|<model>|list|order [default|<rt>...]] [--json] [-q]",
+            "Say or choose which runtime or model answers, list available models, or set the quota fallback order.",
+            "ghost model order claude agy codex local",
             (0, usize::MAX),
             none,
             none,

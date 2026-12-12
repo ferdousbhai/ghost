@@ -113,6 +113,10 @@ try {
   equal(toolCall("schedule", { CronExpression: "*/5 * * * *", Prompt: "Check" }), "Scheduling (*/5 * * * *): Check", "schedule");
   equal(toolCall("run_workflow", { Description: "Audit repo" }), "Workflow: Audit repo", "run_workflow");
   equal(toolCall("swarm", { action: "add", name: "worker-1" }), "Swarm: add worker-1", "swarm");
+  equal(toolCall("Grep", { pattern: "TODO" }), "Searching: TODO", "Claude Grep");
+  equal(toolCall("Glob", { pattern: "**/*.rs" }), "Finding files: **/*.rs", "Claude Glob");
+  equal(toolCall("WebFetch", { url: "https://example.com" }), "Fetching https://example.com", "Claude WebFetch");
+  equal(toolCall("Agent", { description: "Audit code" }), "Subagent: Audit code", "Claude Agent");
   same(stepsOf("update_steps", { steps: [{ title: "One", status: "done" }, { title: "Two", status: "in_progress" }] }),
     [{ title: "One", status: "done", glyph: "✓" }, { title: "Two", status: "in_progress", glyph: "▸" }], "stepsOf checklist");
 

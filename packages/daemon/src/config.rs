@@ -81,9 +81,13 @@ pub struct DaemonConfig {
     pub remote: RemoteConfig,
     /// The config file read; it need not exist.
     pub config_path: PathBuf,
-    /// The conversational model choice (`"local"`, `"local/<recipe>"`, `"llama.cpp/<id>"`, `"agy"`, or `"<agy-id>"`);
-    /// None means automatic default (prefer local when available, else `agy`).
+    /// The conversational model choice (`"local"`, `"local/<recipe>"`, `"llama.cpp/<id>"`, `"agy"`, `"agy/<id>"`,
+    /// `"claude"`, `"claude/<id>"`, `"codex"`, `"codex/<id>"`, or `"<agy-id>"`);
+    /// None means automatic default walking `model_order` by available quota.
     pub model: Option<String>,
+    /// Automatic fallback priority order (`"modelOrder"`: non-empty unique subset of `local|agy|claude|codex`);
+    /// None means default `["local", "agy", "claude", "codex"]`.
+    pub model_order: Option<Vec<crate::quota::RuntimeKind>>,
     /// The decision model the owner named (`"decisionModel": "<provider>/<model>"`, including `"llama.cpp/<model>"`);
     /// None means local automatic resolution (`llama.cpp` router).
     pub decision_model: Option<String>,
@@ -178,6 +182,7 @@ struct ConfigFile {
     owner: Option<String>,
     apps: Option<Vec<String>>,
     model: Option<String>,
+    model_order: Option<Vec<crate::quota::RuntimeKind>>,
     decision_model: Option<String>,
     ghost: Option<GhostAddress>,
     events: BTreeMap<String, Vec<String>>,
@@ -327,7 +332,7 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
 
 fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    only_keys(file, &["port", "home", "remote", "model", "decisionModel", "ghost", "events", "sources"], "", shown)?;
+    only_keys(file, &["port", "home", "remote", "model", "modelOrder", "decisionModel", "ghost", "events", "sources"], "", shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -353,7 +358,13 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
         config.model = model
             .as_str()
             .and_then(model_choice)
-            .ok_or_else(|| format!("{shown}: \"model\" must be \"default\", \"local\", \"agy\", or a valid model id."))?;
+            .ok_or_else(|| format!("{shown}: \"model\" must be \"default\", \"local\", \"agy\", \"claude\", \"codex\", or a valid model id."))?;
+    }
+    if let Some(order) = file.get("modelOrder") {
+        config.model_order = Some(
+            parse_model_order_value(order)
+                .ok_or_else(|| format!("{shown}: \"modelOrder\" must be a non-empty list of unique runtimes (local, agy, claude, codex)."))?,
+        );
     }
     if let Some(model) = file.get("decisionModel") {
         config.decision_model = model
@@ -414,6 +425,48 @@ pub fn save_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Res
 /// Set the file's `model` to the named choice, or remove it (`default`).
 pub fn save_model(env: &Env, home: &Path, named: Option<&str>) -> Result<(), String> {
     save_key(env, home, "model", named.map(|name| Value::String(name.to_string())))
+}
+
+/// Set the file's `modelOrder` to the named runtime priority list, or remove it when `None` or matching the default order.
+pub fn save_model_order(env: &Env, home: &Path, order: Option<&[crate::quota::RuntimeKind]>) -> Result<(), String> {
+    let stored = order
+        .filter(|list| *list != crate::quota::DEFAULT_ORDER)
+        .map(|list| Value::Array(list.iter().map(|rt| Value::String(rt.as_str().to_string())).collect()));
+    save_key(env, home, "modelOrder", stored)
+}
+
+/// Parse a non-empty unique list of runtime names (`local`, `agy`, `claude`, `codex`).
+pub fn parse_model_order_words<S: AsRef<str>>(words: &[S]) -> Option<Vec<crate::quota::RuntimeKind>> {
+    if words.is_empty() || words.len() > crate::quota::DEFAULT_ORDER.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(words.len());
+    for word in words {
+        let rt = crate::quota::RuntimeKind::parse(word.as_ref())?;
+        if out.contains(&rt) {
+            return None;
+        }
+        out.push(rt);
+    }
+    Some(out)
+}
+
+/// Parse `modelOrder` from a JSON array of unique runtime names.
+pub fn parse_model_order_value(raw: &Value) -> Option<Vec<crate::quota::RuntimeKind>> {
+    let items: Option<Vec<&str>> = raw.as_array()?.iter().map(Value::as_str).collect();
+    parse_model_order_words(&items?)
+}
+
+/// Parse an API `PUT /api/ghost/model-order` `"order"` value:
+/// - `"default"` or `null` → `Some(None)` (restore default order)
+/// - `["claude", "agy", ...]` → `Some(Some(order))`
+pub fn model_order_choice(raw: &Value) -> Option<Option<Vec<crate::quota::RuntimeKind>>> {
+    match raw {
+        Value::Null => Some(None),
+        Value::String(s) if s == "default" => Some(None),
+        Value::Array(_) => parse_model_order_value(raw).map(Some),
+        _ => None,
+    }
 }
 
 /// Set the file's `decisionModel` to the named model (`<provider>/<model>`), or remove it for local auto-detection.
@@ -512,6 +565,7 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
         remote: RemoteConfig { owner: file.owner, apps: file.apps.unwrap_or_else(|| RemoteConfig::default().apps) },
         config_path,
         model: file.model,
+        model_order: file.model_order,
         decision_model: file.decision_model,
         ghost,
     })
@@ -687,9 +741,31 @@ mod tests {
             std::fs::write(&path, json!({ "model": refused }).to_string()).unwrap();
             assert_eq!(
                 chosen(&dir),
-                Err(format!("{}: \"model\" must be \"default\", \"local\", \"agy\", or a valid model id.", path.display())),
+                Err(format!("{}: \"model\" must be \"default\", \"local\", \"agy\", \"claude\", \"codex\", or a valid model id.", path.display())),
                 "{refused}"
             );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn model_order_is_validated_saved_and_removed() {
+        use crate::quota::RuntimeKind;
+        let (dir, env) = scratch(None);
+        let path = dir.join(".config/ghost/config.json");
+        assert_eq!(load(&dir, &env).unwrap().model_order, None);
+
+        save_model_order(&env, &dir, Some(&[RuntimeKind::Claude, RuntimeKind::Agy, RuntimeKind::Codex, RuntimeKind::Local])).unwrap();
+        assert_eq!(load(&dir, &env).unwrap().model_order, Some(vec![RuntimeKind::Claude, RuntimeKind::Agy, RuntimeKind::Codex, RuntimeKind::Local]));
+
+        // Saving the default order removes the key cleanly.
+        save_model_order(&env, &dir, Some(&crate::quota::DEFAULT_ORDER)).unwrap();
+        assert_eq!(load(&dir, &env).unwrap().model_order, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+
+        for bad in [json!([]), json!(["agy", "agy"]), json!(["bogus"]), json!("agy")] {
+            rewrite(&dir, json!({ "modelOrder": bad }));
+            assert!(load(&dir, &env).unwrap_err().contains("\"modelOrder\""), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -838,7 +914,7 @@ mod tests {
         // A key ghostd does not read is named, with the ones it does, wherever it is.
         assert_eq!(
             refused(json!({ "host": "0.0.0.0", "prot": 1 })),
-            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"decisionModel\", \"ghost\", \"events\", \"sources\"."
+            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"modelOrder\", \"decisionModel\", \"ghost\", \"events\", \"sources\"."
         );
         assert_eq!(refused(json!({ "remote": { "port": 443 } })), "unknown \"remote.port\"; the keys are \"remote.owner\", \"remote.apps\".");
         assert_eq!(refused(json!({ "home": 7 })), "\"home\" must be a string.");

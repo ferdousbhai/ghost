@@ -279,8 +279,14 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         (Some(owner), Some(machine)) => Some(json!({ "owner": owner, "machine": machine })),
         _ => None,
     };
-    let (notes, model, decision_model, usage) =
-        (about.get("notes").cloned(), about.get("model").cloned(), about.get("decisionModel").cloned(), about.get("usage").cloned());
+    let (notes, model, model_order, runtimes, decision_model, usage) = (
+        about.get("notes").cloned(),
+        about.get("model").cloned(),
+        about.get("modelOrder").cloned(),
+        about.get("runtimes").cloned(),
+        about.get("decisionModel").cloned(),
+        about.get("usage").cloned(),
+    );
     let remote = ctx.request("GET", "/api/remote", None)?;
     let daemon = ctx.request("GET", "/api/status", None)?;
     let conversation = ctx.request("GET", "/api/conversation", None)?;
@@ -296,6 +302,8 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ("tokenFile", token_file.as_ref().map(|file| json!(file))),
         ("ghost", ghost.clone()),
         ("model", model.clone()),
+        ("modelOrder", model_order.clone()),
+        ("runtimes", runtimes.clone()),
         ("decisionModel", decision_model.clone()),
         ("notes", notes.clone()),
         ("usage", usage.clone()),
@@ -330,6 +338,9 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
             // What answers its turns, and whether they leave the machine for it.
             format!("model          {}", model.as_ref().map_or_else(|| "—".to_string(), |model| answers(model, machine.as_deref()))),
         ]);
+        if let Some(order_line) = format_order_summary(model_order.as_ref(), runtimes.as_ref()) {
+            lines.push(format!("model order    {order_line}"));
+        }
         if let Some(decision_model) = &decision_model {
             lines.push(format!("decision model {}", super::decide::decision_summary(decision_model, machine.as_deref())));
         }
@@ -516,10 +527,34 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
             format!("{shown}{detail} answers, a cloud model: every turn leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
-            format!("No model answers on {place}: set up a local model (`omarchy models use best text`) or install `agy`.")
+            format!("No model answers on {place}: set up a local model (`omarchy models use best text`) or install `agy`, `claude`, or `codex`.")
         }
         (_, name) => format!("{}{detail} answers, on {place}.", name.unwrap_or("A local model")),
     }
+}
+
+fn format_order_summary(order: Option<&Value>, runtimes: Option<&Value>) -> Option<String> {
+    let list = order?.as_array()?;
+    if list.is_empty() {
+        return None;
+    }
+    let rt_list = runtimes.and_then(Value::as_array);
+    let parts: Vec<String> = list
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|id| {
+            let info = rt_list.and_then(|arr| arr.iter().find(|r| r["id"].as_str() == Some(id)));
+            match info {
+                Some(r) if r["exhausted"] == true => format!("{id} (0%)"),
+                Some(r) if r["available"] == true => match r["remainingPercent"].as_u64() {
+                    Some(pct) => format!("{id} ({pct}%)"),
+                    None => id.to_string(),
+                },
+                _ => id.to_string(),
+            }
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" → "))
 }
 
 pub(crate) fn format_context(tokens: Option<u64>) -> String {
@@ -532,7 +567,7 @@ pub(crate) fn format_context(tokens: Option<u64>) -> String {
     }
 }
 
-/// `ghost model list [search...]`: available local (`omarchy-local-ai`, `llama.cpp`) and `agy` models on this machine.
+/// `ghost model list [search...]`: available local, `agy`, `claude`, and `codex` models on this machine.
 fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
     if let Some(machine) = ctx.client()?.machine() {
         return Err(CliError::usage(format!("The models are on {machine}: run this there.")));
@@ -546,6 +581,7 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
             obj.insert("id".to_string(), json!(entry.id));
             obj.insert("name".to_string(), json!(entry.name));
             obj.insert("where".to_string(), json!(if entry.cloud { "cloud" } else { "local" }));
+            obj.insert("runtime".to_string(), json!(entry.runtime));
             if let Some(ctx_tokens) = entry.context {
                 obj.insert("context".to_string(), json!(ctx_tokens));
             }
@@ -555,7 +591,8 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
     ctx.emit(&json!({ "models": models }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No models found. Set up a local model (`omarchy models use best text`) or sign in to `agy` (`agy login`).\n".to_string(),
+                human: "No models found. Set up a local model (`omarchy models use best text`) or sign in to `agy`, `claude`, or `codex`.\n"
+                    .to_string(),
                 quiet: String::new(),
             };
         }
@@ -566,6 +603,79 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
         let quiet: String = listed.iter().map(|entry| format!("{}\n", entry.id)).collect();
         Rendered::Both { human: format!("{}\n", table(&rows, Some(&["MODEL", "WHERE", "NAME"]))), quiet }
     });
+    Ok(EXIT_SUCCESS)
+}
+
+/// `ghost model order [default|<runtime>...]`: inspect or update the quota-aware automatic fallback order.
+fn model_order_command(ctx: &mut Context) -> Result<i32, CliError> {
+    let args = &ctx.parsed.positionals[1..];
+    if args.is_empty() {
+        let about = ctx.request("GET", "/api/ghost", None)?;
+        let order = about.get("modelOrder").cloned().unwrap_or_else(|| json!(["local", "agy", "claude", "codex"]));
+        let runtimes = about.get("runtimes").cloned().unwrap_or_else(|| json!([]));
+        let body = json!({
+            "modelOrder": order,
+            "runtimes": runtimes,
+            "model": about.get("model").cloned().unwrap_or(Value::Bool(false)),
+        });
+        ctx.emit(&body, || {
+            let order_names: Vec<&str> = body["modelOrder"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let rt_arr = body["runtimes"].as_array();
+            let rows: Vec<Vec<String>> = order_names
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let info = rt_arr.and_then(|arr| arr.iter().find(|r| r["id"].as_str() == Some(*id)));
+                    let status = match info {
+                        Some(r) => {
+                            let mut tags = Vec::new();
+                            if r["active"] == true {
+                                tags.push("active".to_string());
+                            }
+                            if r["available"] != true {
+                                tags.push(if *id == "local" { "not set up".to_string() } else { "not installed".to_string() });
+                            } else if r["exhausted"] == true {
+                                tags.push("quota exhausted".to_string());
+                            } else if let Some(pct) = r["remainingPercent"].as_u64() {
+                                tags.push(format!("{pct}% left"));
+                            } else if *id == "local" {
+                                tags.push("ready".to_string());
+                            } else {
+                                tags.push("available".to_string());
+                            }
+                            if let Some(tier) = r["tier"].as_str().filter(|s| !s.is_empty()) {
+                                tags.push(tier.to_string());
+                            }
+                            tags.join(", ")
+                        }
+                        None => "—".to_string(),
+                    };
+                    vec![(i + 1).to_string(), (*id).to_string(), status]
+                })
+                .collect();
+            let quiet: String = order_names.iter().map(|id| format!("{id}\n")).collect();
+            Rendered::Both { human: format!("{}\n", table(&rows, Some(&["#", "RUNTIME", "STATUS"]))), quiet }
+        });
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let payload = if args.len() == 1 && args[0] == "default" {
+        json!({ "order": "default" })
+    } else {
+        // Accept both space-separated (`claude agy codex local`) and comma-separated (`claude,agy,codex,local`).
+        let words: Vec<&str> = args.iter().flat_map(|a| a.split(',')).map(str::trim).filter(|s| !s.is_empty()).collect();
+        let Some(parsed) = crate::config::parse_model_order_words(&words) else {
+            return Err(CliError::usage("ghost model order takes `default` or a unique list of runtimes from: local, agy, claude, codex."));
+        };
+        let names: Vec<&str> = parsed.into_iter().map(crate::quota::RuntimeKind::as_str).collect();
+        json!({ "order": names })
+    };
+
+    let response = ctx.request("PUT", "/api/ghost/model-order", Some(&payload))?;
+    let there = ctx.elsewhere()?;
+    let shown: Vec<&str> = response["modelOrder"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    let sentence = format!("Model order set to {}{there}.\n", shown.join(" → "));
+    ctx.emit(&response, || Rendered::Secondary(sentence));
     Ok(EXIT_SUCCESS)
 }
 
@@ -611,8 +721,11 @@ pub(crate) fn latest_versions(models: &[(String, String)]) -> Vec<(String, Strin
 
 pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
     let chosen = ctx.parsed.positionals.first().cloned();
+    if matches!(chosen.as_deref(), Some("order")) {
+        return model_order_command(ctx);
+    }
     if ctx.parsed.positionals.len() > 1 && chosen.as_deref() != Some("list") {
-        return Err(CliError::usage("ghost model takes extra words only after `list`."));
+        return Err(CliError::usage("ghost model takes extra words only after `list` or `order`."));
     }
     let body = match chosen.as_deref() {
         None => json!({ "model": ctx.request("GET", "/api/ghost", None)?.get("model").cloned().unwrap_or(Value::Bool(false)) }),
@@ -623,7 +736,7 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         Some(other) => {
             return Err(CliError::usage(format!(
-                "ghost model does not know \"{other}\"; use default, local, agy, a model id as `ghost model list` names it, or list."
+                "ghost model does not know \"{other}\"; use default, local, agy, claude, codex, a model id as `ghost model list` names it, list, or order."
             )));
         }
     };

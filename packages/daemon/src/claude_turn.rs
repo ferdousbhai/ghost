@@ -1,0 +1,1147 @@
+//! Official headless `stream-json` adapter for Omarchy's installed Claude Code
+//! binary (`claude`, CONTRACTS.md "What answers"):
+//!
+//! - Runs `claude -p --input-format stream-json --output-format stream-json
+//!   --verbose --include-partial-messages --permission-prompt-tool stdio
+//!   --system-prompt-snapshot off` as a persistent subprocess, persisting
+//!   `session_id` in `conversation/.claude-session` so `claude` owns its own
+//!   sign-in, caching, compaction, skills, and tools.
+//! - Delivers Ghost's rendered persona via `--append-system-prompt` and grants
+//!   access to `Documents` via `--add-dir`.
+//! - Sends validated conversation image attachments as native Anthropic base64
+//!   `image` blocks, maps `AskUserQuestion` `can_use_tool` control requests to
+//!   Ghost's live mid-turn elicitation flow (auto-allowing other tools), and
+//!   normalizes tool events into Ghost's shared UI/Sources contract.
+use crate::clock;
+use crate::env::{Env, var, which};
+use crate::turn::{
+    Answering, CANCEL_GRACE, ElicitationReply, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard, read_session_file,
+    remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+};
+use crate::xdg::documents_dir;
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+
+/// Sidecar inside `conversation/` holding the Claude Code `session_id` for `--resume`.
+pub const SESSION_FILE: &str = ".claude-session";
+
+/// Locate the Claude Code binary (`$GHOST_CLAUDE` override, else `claude` on `PATH`).
+pub fn find_claude(env: &Env) -> Option<PathBuf> {
+    if let Some(explicit) = var(env, "GHOST_CLAUDE") {
+        let p = PathBuf::from(explicit);
+        return p.is_file().then_some(p);
+    }
+    which("claude", env)
+}
+
+pub fn has_session(cwd: &Path) -> bool {
+    read_session_file(cwd, SESSION_FILE).is_some()
+}
+
+/// One selectable Claude model reported by `initialize`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedClaudeModel {
+    pub id: String,
+    pub name: String,
+}
+
+/// Query installed `claude` for its available models via the `stream-json` `initialize` control handshake.
+pub fn list_claude_models(env: &Env) -> Result<Vec<ListedClaudeModel>, String> {
+    let Some(claude) = find_claude(env) else {
+        return Err("`claude` is not installed on this machine.".to_string());
+    };
+    let mut cmd = Command::new(&claude);
+    cmd.args([
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--permission-prompt-tool",
+        "stdio",
+        "--system-prompt-snapshot",
+        "off",
+    ])
+    .env_clear()
+    .envs(env)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .process_group(0);
+
+    let mut child = spawn_retry(&mut cmd).map_err(|e| format!("Could not start `claude`: {e}"))?;
+    let pid = child.id();
+    let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| "Claude stdin unavailable.".to_string())?));
+    let stdout = child.stdout.take().ok_or_else(|| "Claude stdout unavailable.".to_string())?;
+
+    let req_id = "list-models";
+    let init_req = json!({
+        "type": "control_request",
+        "request_id": req_id,
+        "request": { "subtype": "initialize" },
+    });
+    if let Err(err) = write_ndjson_line(&stdin, "claude", &init_req) {
+        drop(stdin);
+        shutdown_child_group(&mut child, pid, &mut None);
+        return Err(err);
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Vec<ListedClaudeModel>, String>>();
+    let reader = std::thread::spawn(move || {
+        let mut buf = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match buf.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = tx.send(Err("`claude` closed before listing models.".to_string()));
+                    return;
+                }
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with('{') {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else { continue };
+                    if msg["type"].as_str() == Some("control_response") && msg["response"]["request_id"].as_str() == Some(req_id) {
+                        let resp = &msg["response"];
+                        if resp["subtype"].as_str() != Some("success") {
+                            let err = resp["error"].as_str().unwrap_or("initialize failed").to_string();
+                            let _ = tx.send(Err(format!("Could not list `claude` models: {err}")));
+                            return;
+                        }
+                        let models = parse_init_models(&resp["response"]);
+                        let _ = tx.send(Ok(models));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("Failed reading `claude` output: {e}")));
+                    return;
+                }
+            }
+        }
+    });
+
+    let outcome = match rx.recv_timeout(MODELS_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => Err("Timed out listing `claude` models.".to_string()),
+    };
+    drop(stdin);
+    shutdown_child_group(&mut child, pid, &mut None);
+    let _ = reader.join();
+    outcome
+}
+
+fn parse_init_models(response: &Value) -> Vec<ListedClaudeModel> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(list) = response["models"].as_array() {
+        for entry in list {
+            let Some(val) = entry["value"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            if val == "default" || !seen.insert(val.to_string()) {
+                continue;
+            }
+            let name =
+                entry["displayName"].as_str().or_else(|| entry["resolvedModel"].as_str()).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(val);
+            out.push(ListedClaudeModel { id: format!("claude/{val}"), name: name.to_string() });
+        }
+    }
+    out
+}
+
+/// Build Anthropic `user` message content blocks: base64 `image` blocks for validated
+/// `![...](attachments/<file>)` references under `cwd`, followed by the `text` block.
+fn build_user_content(cwd: &Path, prompt: &str) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = prompt;
+    while let Some(at) = rest.find("](attachments/") {
+        rest = &rest[at + "](attachments/".len()..];
+        let Some(end) = rest.find(')') else { break };
+        let name = &rest[..end];
+        rest = &rest[end + 1..];
+        if seen.insert(name.to_string())
+            && let Ok(att) = crate::attachments::read_attachment(cwd, name)
+        {
+            blocks.push(json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": att.content_type,
+                    "data": b64_standard(&att.bytes),
+                }
+            }));
+        }
+    }
+    blocks.push(json!({ "type": "text", "text": prompt }));
+    blocks
+}
+
+/// Normalize Claude Code tool names & arguments into Ghost's shared UI/Sources/Documents contract.
+fn normalize_tool_call(tool_name: &str, input: &Value) -> (String, Value) {
+    match tool_name {
+        "Bash" => {
+            let mut obj = Map::new();
+            if let Some(cmd) = input["command"].as_str() {
+                obj.insert("command".to_string(), json!(cmd));
+            }
+            if let Some(desc) = input["description"].as_str() {
+                obj.insert("description".to_string(), json!(desc));
+            }
+            ("bash".to_string(), Value::Object(obj))
+        }
+        "Read" => {
+            let mut obj = Map::new();
+            if let Some(path) = input["file_path"].as_str().or_else(|| input["path"].as_str()) {
+                obj.insert("path".to_string(), json!(path));
+            }
+            if let Some(offset) = input["offset"].as_u64() {
+                obj.insert("start_line".to_string(), json!(offset));
+                if let Some(limit) = input["limit"].as_u64().filter(|l| *l > 0) {
+                    obj.insert("end_line".to_string(), json!(offset.saturating_add(limit).saturating_sub(1)));
+                }
+            }
+            ("read_file".to_string(), Value::Object(obj))
+        }
+        "Edit" | "MultiEdit" => {
+            let mut obj = if input.is_object() { input.as_object().cloned().unwrap_or_default() } else { Map::new() };
+            if !obj.contains_key("path")
+                && let Some(path) = input["file_path"].as_str()
+            {
+                obj.insert("path".to_string(), json!(path));
+            }
+            if tool_name == "MultiEdit"
+                && let Some(edits) = input["edits"].as_array()
+            {
+                obj.insert("Edits".to_string(), Value::Array(edits.clone()));
+            }
+            ("edit_file".to_string(), Value::Object(obj))
+        }
+        "Write" => {
+            let mut obj = Map::new();
+            if let Some(path) = input["file_path"].as_str().or_else(|| input["path"].as_str()) {
+                obj.insert("path".to_string(), json!(path));
+            }
+            ("write_file".to_string(), Value::Object(obj))
+        }
+        "WebSearch" => {
+            let mut obj = Map::new();
+            if let Some(q) = input["query"].as_str() {
+                obj.insert("query".to_string(), json!(q));
+            }
+            ("search_web".to_string(), Value::Object(obj))
+        }
+        "AskUserQuestion" => ("ask_question".to_string(), if input.is_object() { input.clone() } else { json!({}) }),
+        "TodoWrite" => {
+            if let Some(todos) = input["todos"].as_array() {
+                let steps: Vec<Value> = todos
+                    .iter()
+                    .filter_map(|t| {
+                        let title = t["content"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+                        let status = match t["status"].as_str().unwrap_or("pending") {
+                            "completed" => "done",
+                            "in_progress" => "in_progress",
+                            "cancelled" => "skipped",
+                            _ => "pending",
+                        };
+                        Some(json!({ "title": title, "status": status }))
+                    })
+                    .collect();
+                if !steps.is_empty() {
+                    return ("update_steps".to_string(), json!({ "steps": steps }));
+                }
+            }
+            ("update_steps".to_string(), json!({}))
+        }
+        other => (other.to_string(), if input.is_object() { input.clone() } else { json!({}) }),
+    }
+}
+
+fn extract_tool_result_text(content: &Value) -> String {
+    if let Some(s) = content.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = content.as_array() {
+        let parts: Vec<&str> = arr.iter().filter_map(|item| item["text"].as_str()).collect();
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    String::new()
+}
+
+fn looks_like_missing_session(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    (lower.contains("session") || lower.contains("conversation"))
+        && (lower.contains("not found") || lower.contains("no conversation") || lower.contains("does not exist") || lower.contains("unknown"))
+}
+
+fn looks_like_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not logged in")
+        || lower.contains("please run /login")
+        || lower.contains("invalid api key")
+        || lower.contains("authentication_error")
+        || lower.contains("authentication required")
+}
+
+fn format_claude_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if looks_like_auth_error(trimmed) {
+        return "claude is not signed in: run `claude login`.".to_string();
+    }
+    if trimmed.is_empty() { "Claude Code returned an error.".to_string() } else { trimmed.to_string() }
+}
+
+/// Cached Claude Code metadata populated by `initialize`, `system/init`, and `result`.
+#[derive(Default)]
+struct ClaudeMeta {
+    names: HashMap<String, String>,
+    default_model_name: Option<String>,
+    active_model: Option<String>,
+    context: Option<u64>,
+    tier: Option<String>,
+}
+
+impl ClaudeMeta {
+    fn ingest_init(&mut self, response: &Value) {
+        if let Some(models) = response["models"].as_array() {
+            for entry in models {
+                let Some(val) = entry["value"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+                let display = entry["displayName"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let resolved = entry["resolvedModel"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                if val == "default" {
+                    if let Some(name) = resolved.or(display) {
+                        self.default_model_name = Some(name.to_string());
+                    }
+                } else if let Some(name) = display.or(resolved) {
+                    self.names.insert(val.to_string(), name.to_string());
+                }
+                if let (Some(res), Some(disp)) = (resolved, display) {
+                    self.names.entry(res.to_string()).or_insert_with(|| disp.to_string());
+                }
+            }
+        }
+        if let Some(sub) = response["account"]["subscriptionType"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            self.tier = Some(sub.to_string());
+        }
+    }
+
+    fn ingest_result(&mut self, msg: &Value) {
+        if let Some(map) = msg["modelUsage"].as_object() {
+            for (model_id, info) in map {
+                if let Some(ctx) = info["contextWindow"].as_u64().filter(|n| *n > 0) {
+                    self.context = Some(ctx);
+                }
+                if self.active_model.is_none() && !model_id.is_empty() {
+                    self.active_model = Some(model_id.clone());
+                }
+            }
+        }
+    }
+}
+
+enum StreamBlock {
+    Text(String),
+    Thinking(String),
+    ToolUse { id: String, name: String, json_buf: String },
+}
+
+struct ClaudeClient {
+    claude_path: PathBuf,
+    cwd: PathBuf,
+    documents_dir: PathBuf,
+    loaded_persona: String,
+    applied_model: Option<String>,
+    session_id: Option<String>,
+    child: Child,
+    pid: u32,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<String>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    next_req: u64,
+    turn_seq: u64,
+}
+
+impl ClaudeClient {
+    fn spawn(
+        claude: &Path,
+        documents: &Path,
+        resume_session: Option<&str>,
+        model: Option<&str>,
+        input: &PassInput,
+        meta: &Arc<Mutex<ClaudeMeta>>,
+    ) -> Result<Self, String> {
+        let mut child_env = input.env.clone();
+        if !child_env.contains_key(crate::sources::VARIABLE) {
+            child_env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(&input.cwd).to_string_lossy().into_owned());
+        }
+
+        let mut cmd = Command::new(claude);
+        cmd.args([
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--permission-prompt-tool",
+            "stdio",
+            "--system-prompt-snapshot",
+            "off",
+        ]);
+        let trimmed = input.persona.trim();
+        if !trimmed.is_empty() {
+            cmd.arg("--append-system-prompt").arg(trimmed);
+        }
+        if documents.is_dir() {
+            cmd.arg("--add-dir").arg(documents);
+        }
+        if let Some(sid) = resume_session {
+            cmd.arg("--resume").arg(sid);
+        }
+        if let Some(m) = model {
+            cmd.arg("--model").arg(m);
+        }
+        cmd.current_dir(&input.cwd).env_clear().envs(&child_env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
+
+        let mut child = spawn_retry(&mut cmd).map_err(|e| format!("Could not start `{}`: {e}", claude.display()))?;
+        let pid = child.id();
+        let stdin = child.stdin.take().ok_or_else(|| "Claude stdin unavailable.".to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| "Claude stdout unavailable.".to_string())?;
+        let stderr = child.stderr.take().ok_or_else(|| "Claude stderr unavailable.".to_string())?;
+        let (stderr_tail, stderr_thread) = spawn_stderr_drain(stderr);
+
+        let mut client = Self {
+            claude_path: claude.to_path_buf(),
+            cwd: input.cwd.clone(),
+            documents_dir: documents.to_path_buf(),
+            loaded_persona: input.persona.clone(),
+            applied_model: model.map(str::to_string),
+            session_id: resume_session.map(str::to_string),
+            child,
+            pid,
+            stdin: Some(Arc::new(Mutex::new(stdin))),
+            stdout: BufReader::new(stdout),
+            stderr_tail,
+            stderr_thread: Some(stderr_thread),
+            next_req: 0,
+            turn_seq: 0,
+        };
+
+        let init = client.send_control(json!({ "subtype": "initialize" }))?;
+        meta.lock().unwrap().ingest_init(&init);
+        Ok(client)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn stdin_arc(&self) -> Result<Arc<Mutex<ChildStdin>>, String> {
+        self.stdin.clone().ok_or_else(|| "Claude connection is closed.".to_string())
+    }
+
+    fn last_stderr_line(&self) -> String {
+        let tail = self.stderr_tail.lock().unwrap();
+        tail.trim().lines().last().unwrap_or("").trim().to_string()
+    }
+
+    fn read_message(&mut self) -> Result<Option<Value>, String> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match self.stdout.read_line(&mut line) {
+                Ok(0) => return Ok(None),
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || !trimmed.starts_with('{') {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        return Ok(Some(val));
+                    }
+                }
+                Err(e) => return Err(format!("Failed reading `claude` output: {e}")),
+            }
+        }
+    }
+
+    fn send_control(&mut self, request: Value) -> Result<Value, String> {
+        self.next_req += 1;
+        let req_id = format!("r{}", self.next_req);
+        let stdin = self.stdin_arc()?;
+        write_ndjson_line(&stdin, "claude", &json!({ "type": "control_request", "request_id": req_id, "request": request }))?;
+        loop {
+            let Some(msg) = self.read_message()? else {
+                let err = self.last_stderr_line();
+                return Err(format_claude_error(if err.is_empty() { "`claude` closed during control handshake." } else { &err }));
+            };
+            if msg["type"].as_str() == Some("control_response") && msg["response"]["request_id"].as_str() == Some(&req_id) {
+                let resp = &msg["response"];
+                if resp["subtype"].as_str() != Some("success") {
+                    let err = resp["error"].as_str().unwrap_or("control request failed");
+                    return Err(format_claude_error(err));
+                }
+                return Ok(resp["response"].clone());
+            }
+        }
+    }
+
+    fn set_model(&mut self, desired: Option<&str>) -> Result<(), String> {
+        let target = desired.map(str::to_string);
+        if target == self.applied_model {
+            return Ok(());
+        }
+        let wire = desired.unwrap_or("default");
+        self.send_control(json!({ "subtype": "set_model", "model": wire }))?;
+        self.applied_model = target;
+        Ok(())
+    }
+
+    fn run_prompt(
+        &mut self,
+        prompt_text: &str,
+        input: &PassInput,
+        meta: &Arc<Mutex<ClaudeMeta>>,
+        on_event: &mut dyn FnMut(PassEvent),
+    ) -> Result<bool, String> {
+        self.turn_seq += 1;
+        let turn_seq = self.turn_seq;
+        let content = build_user_content(&input.cwd, prompt_text);
+        let stdin = self.stdin_arc()?;
+        write_ndjson_line(
+            &stdin,
+            "claude",
+            &json!({
+                "type": "user",
+                "message": { "role": "user", "content": content },
+            }),
+        )?;
+
+        let pid = self.pid;
+        let finished = Arc::new(AtomicBool::new(false));
+        let cancel_stdin = stdin.clone();
+        let cancel_done = finished.clone();
+        let _abort_guard = input.abort.on_abort(move || {
+            if cancel_done.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = write_ndjson_line(
+                &cancel_stdin,
+                "claude",
+                &json!({
+                    "type": "control_request",
+                    "request_id": "interrupt",
+                    "request": { "subtype": "interrupt" },
+                }),
+            );
+            spawn_cancel_watchdog(pid, cancel_done, CANCEL_GRACE);
+        });
+
+        let mut blocks: HashMap<u64, StreamBlock> = HashMap::new();
+        let mut started_tools: HashSet<String> = HashSet::new();
+        let mut ended_tools: HashSet<String> = HashSet::new();
+        let mut last_ask_id: Option<String> = None;
+        let mut question_summaries: HashMap<String, String> = HashMap::new();
+        let mut streamed_text_in_msg = false;
+        let mut rate_limit_msg: Option<String> = None;
+        let mut eof_broken = false;
+        let mut outcome: Result<(), String> = Ok(());
+
+        loop {
+            let msg = match self.read_message() {
+                Ok(Some(msg)) => msg,
+                Ok(None) => {
+                    eof_broken = true;
+                    if !input.abort.is_aborted() {
+                        let why = self.last_stderr_line();
+                        outcome = Err(format_claude_error(if why.is_empty() { "`claude` exited unexpectedly during the turn." } else { &why }));
+                    }
+                    break;
+                }
+                Err(err) => {
+                    eof_broken = true;
+                    if !input.abort.is_aborted() {
+                        outcome = Err(err);
+                    }
+                    break;
+                }
+            };
+
+            match msg["type"].as_str() {
+                Some("system") => {
+                    if let Some(sid) = msg["session_id"].as_str().filter(|s| !s.is_empty()) {
+                        self.session_id = Some(sid.to_string());
+                        write_session_file(&input.cwd, SESSION_FILE, sid);
+                    }
+                    if let Some(m) = msg["model"].as_str().filter(|s| !s.is_empty()) {
+                        meta.lock().unwrap().active_model = Some(m.to_string());
+                    }
+                }
+                Some("stream_event") => {
+                    let ev = &msg["event"];
+                    match ev["type"].as_str() {
+                        Some("message_start") => {
+                            blocks.clear();
+                            streamed_text_in_msg = false;
+                        }
+                        Some("content_block_start") => {
+                            let idx = ev["index"].as_u64().unwrap_or(0);
+                            let cb = &ev["content_block"];
+                            match cb["type"].as_str() {
+                                Some("text") => {
+                                    blocks.insert(idx, StreamBlock::Text(format!("c-{turn_seq}-{idx}")));
+                                }
+                                Some("thinking") => {
+                                    blocks.insert(idx, StreamBlock::Thinking(format!("ct-{turn_seq}-{idx}")));
+                                }
+                                Some("tool_use") => {
+                                    let id = cb["id"].as_str().unwrap_or("tool").to_string();
+                                    let name = cb["name"].as_str().unwrap_or("tool").to_string();
+                                    blocks.insert(idx, StreamBlock::ToolUse { id, name, json_buf: String::new() });
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some("content_block_delta") => {
+                            let idx = ev["index"].as_u64().unwrap_or(0);
+                            let delta = &ev["delta"];
+                            match (blocks.get_mut(&idx), delta["type"].as_str()) {
+                                (Some(StreamBlock::Text(block)), Some("text_delta")) => {
+                                    if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
+                                        streamed_text_in_msg = true;
+                                        on_event(PassEvent::Text { block: block.clone(), delta: text.to_string() });
+                                    }
+                                }
+                                (Some(StreamBlock::Thinking(block)), Some("thinking_delta")) => {
+                                    if let Some(text) = delta["thinking"].as_str().filter(|s| !s.is_empty()) {
+                                        on_event(PassEvent::Thinking { block: block.clone(), delta: text.to_string() });
+                                    }
+                                }
+                                (Some(StreamBlock::ToolUse { json_buf, .. }), Some("input_json_delta")) => {
+                                    if let Some(part) = delta["partial_json"].as_str() {
+                                        json_buf.push_str(part);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some("content_block_stop") => {
+                            let idx = ev["index"].as_u64().unwrap_or(0);
+                            if let Some(StreamBlock::ToolUse { id, name, json_buf }) = blocks.remove(&idx)
+                                && started_tools.insert(id.clone())
+                            {
+                                let raw_input = serde_json::from_str::<Value>(&json_buf).unwrap_or_else(|_| json!({}));
+                                let (norm_name, norm_args) = normalize_tool_call(&name, &raw_input);
+                                if norm_name == "ask_question" {
+                                    last_ask_id = Some(id.clone());
+                                }
+                                on_event(PassEvent::ToolStart { id, name: norm_name, args: norm_args });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Some("assistant") => {
+                    if let Some(list) = msg["message"]["content"].as_array() {
+                        for (i, item) in list.iter().enumerate() {
+                            match item["type"].as_str() {
+                                Some("tool_use") => {
+                                    let id = item["id"].as_str().unwrap_or("tool").to_string();
+                                    if started_tools.insert(id.clone()) {
+                                        let name = item["name"].as_str().unwrap_or("tool");
+                                        let (norm_name, norm_args) = normalize_tool_call(name, &item["input"]);
+                                        if norm_name == "ask_question" {
+                                            last_ask_id = Some(id.clone());
+                                        }
+                                        on_event(PassEvent::ToolStart { id, name: norm_name, args: norm_args });
+                                    }
+                                }
+                                Some("text") if !streamed_text_in_msg => {
+                                    if let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                                        on_event(PassEvent::Text { block: format!("ca-{turn_seq}-{i}"), delta: text.to_string() });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    streamed_text_in_msg = false;
+                }
+                Some("user") => {
+                    if let Some(list) = msg["message"]["content"].as_array() {
+                        for item in list {
+                            if item["type"].as_str() != Some("tool_result") {
+                                continue;
+                            }
+                            let id = item["tool_use_id"].as_str().unwrap_or("").to_string();
+                            if id.is_empty() || !started_tools.contains(&id) || !ended_tools.insert(id.clone()) {
+                                continue;
+                            }
+                            let is_error = item["is_error"].as_bool().unwrap_or(false);
+                            let mut output = extract_tool_result_text(&item["content"]);
+                            if let Some(summary) = question_summaries.remove(&id) {
+                                output = summary;
+                            }
+                            on_event(PassEvent::ToolEnd { id, is_error, output });
+                        }
+                    }
+                }
+                Some("control_request") => {
+                    let req_id = msg["request_id"].as_str().unwrap_or("").to_string();
+                    let req = &msg["request"];
+                    if req["subtype"].as_str() == Some("can_use_tool") {
+                        let tool_name = req["tool_name"].as_str().unwrap_or("");
+                        let raw_input = &req["input"];
+                        if tool_name == "AskUserQuestion" {
+                            let call_id = req["tool_use_id"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| last_ask_id.clone())
+                                .unwrap_or_else(|| format!("ask-{req_id}"));
+                            if let Some(question) = OwnerQuestion::from_claude_ask(call_id.clone(), raw_input, clock::now_iso()) {
+                                match (input.elicit)(question.clone()) {
+                                    ElicitationReply::Accept { content, summary } => {
+                                        question_summaries.insert(call_id, summary);
+                                        let mut updated = raw_input.as_object().cloned().unwrap_or_default();
+                                        updated.insert("answers".to_string(), Value::Object(question.to_claude_answers(&content)));
+                                        let _ = write_ndjson_line(
+                                            &stdin,
+                                            "claude",
+                                            &json!({
+                                                "type": "control_response",
+                                                "response": {
+                                                    "subtype": "success",
+                                                    "request_id": req_id,
+                                                    "response": { "behavior": "allow", "updatedInput": Value::Object(updated) }
+                                                }
+                                            }),
+                                        );
+                                    }
+                                    ElicitationReply::Cancel => {
+                                        let _ = write_ndjson_line(
+                                            &stdin,
+                                            "claude",
+                                            &json!({
+                                                "type": "control_response",
+                                                "response": {
+                                                    "subtype": "success",
+                                                    "request_id": req_id,
+                                                    "response": { "behavior": "deny", "message": "Owner cancelled the question." }
+                                                }
+                                            }),
+                                        );
+                                    }
+                                }
+                            } else {
+                                let _ = write_ndjson_line(
+                                    &stdin,
+                                    "claude",
+                                    &json!({
+                                        "type": "control_response",
+                                        "response": {
+                                            "subtype": "success",
+                                            "request_id": req_id,
+                                            "response": { "behavior": "deny", "message": "Invalid AskUserQuestion payload." }
+                                        }
+                                    }),
+                                );
+                            }
+                        } else {
+                            // Auto-allow non-question tools; Ghost's system prompt and ask_question govern confirmation.
+                            let _ = write_ndjson_line(
+                                &stdin,
+                                "claude",
+                                &json!({
+                                    "type": "control_response",
+                                    "response": {
+                                        "subtype": "success",
+                                        "request_id": req_id,
+                                        "response": {
+                                            "behavior": "allow",
+                                            "updatedInput": if raw_input.is_object() { raw_input.clone() } else { json!({}) }
+                                        }
+                                    }
+                                }),
+                            );
+                        }
+                    } else {
+                        let _ = write_ndjson_line(
+                            &stdin,
+                            "claude",
+                            &json!({
+                                "type": "control_response",
+                                "response": { "subtype": "error", "request_id": req_id, "error": "Unsupported control request." }
+                            }),
+                        );
+                    }
+                }
+                Some("rate_limit_event") => {
+                    let info = &msg["rate_limit_info"];
+                    if info["status"].as_str() == Some("rejected") {
+                        let reset = match &info["resetsAt"] {
+                            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                            Value::Number(n) => n.as_i64().map(|secs| clock::iso(secs.saturating_mul(1000))),
+                            _ => None,
+                        };
+                        rate_limit_msg = Some(match reset {
+                            Some(ts) => format!("Claude rate limit reached (resets {ts})."),
+                            None => "Claude rate limit reached.".to_string(),
+                        });
+                    }
+                }
+                Some("result") => {
+                    finished.store(true, Ordering::SeqCst);
+                    if let Some(sid) = msg["session_id"].as_str().filter(|s| !s.is_empty()) {
+                        self.session_id = Some(sid.to_string());
+                        write_session_file(&input.cwd, SESSION_FILE, sid);
+                    }
+                    meta.lock().unwrap().ingest_result(&msg);
+                    if let Some(u) = msg["usage"].as_object() {
+                        on_event(PassEvent::Usage(Usage {
+                            input: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                            cache_read: u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                            cache_write: u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                            output: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                            cost: msg["total_cost_usd"].as_f64().unwrap_or(0.0),
+                        }));
+                    }
+                    let is_error = msg["is_error"].as_bool().unwrap_or(false) || msg["subtype"].as_str().is_some_and(|s| s != "success");
+                    if is_error && !input.abort.is_aborted() {
+                        let err_text = msg["result"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                msg["errors"]
+                                    .as_array()
+                                    .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "))
+                                    .filter(|s| !s.trim().is_empty())
+                            })
+                            .or_else(|| rate_limit_msg.clone())
+                            .unwrap_or_else(|| "Claude Code returned an error.".to_string());
+                        outcome = Err(format_claude_error(&err_text));
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        finished.store(true, Ordering::SeqCst);
+        outcome.map(|()| eof_broken)
+    }
+}
+
+impl Drop for ClaudeClient {
+    fn drop(&mut self) {
+        self.stdin = None;
+        shutdown_child_group(&mut self.child, self.pid, &mut self.stderr_thread);
+    }
+}
+
+/// Persistent Claude Code `stream-json` backend owned by [`crate::answerer::GhostAnswerer`].
+pub struct ClaudeBackend {
+    env: Env,
+    owner_home: PathBuf,
+    meta: Arc<Mutex<ClaudeMeta>>,
+    client: Mutex<Option<ClaudeClient>>,
+}
+
+impl ClaudeBackend {
+    pub fn new(env: Env, owner_home: PathBuf) -> Self {
+        Self { env, owner_home, meta: Arc::new(Mutex::new(ClaudeMeta::default())), client: Mutex::new(None) }
+    }
+
+    pub fn turn(&self, model_id: Option<&str>, prompt_text: &str, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        let Some(claude) = find_claude(&self.env) else {
+            return Err(NO_MODEL.to_string());
+        };
+        let documents = documents_dir(&input.env, &self.owner_home);
+        let mut guard = self.client.lock().unwrap();
+
+        let disk_session = read_session_file(&input.cwd, SESSION_FILE);
+        let can_reuse = guard.as_mut().is_some_and(|c| {
+            c.is_alive()
+                && c.claude_path == claude
+                && c.cwd == input.cwd
+                && c.documents_dir == documents
+                && c.loaded_persona == input.persona
+                && c.session_id == disk_session
+        });
+
+        if !can_reuse {
+            *guard = None;
+            let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta)?;
+            *guard = Some(spawned);
+        } else if let Some(client) = guard.as_mut()
+            && client.set_model(model_id).is_err()
+        {
+            *guard = None;
+            let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta)?;
+            *guard = Some(spawned);
+        }
+
+        let mut saw_output = false;
+        let mut wrapped = |ev: PassEvent| {
+            if matches!(ev, PassEvent::Text { .. } | PassEvent::ToolStart { .. }) {
+                saw_output = true;
+            }
+            on_event(ev);
+        };
+        let result = guard.as_mut().expect("connected").run_prompt(prompt_text, input, &self.meta, &mut wrapped);
+        match result {
+            Ok(eof_broken) => {
+                if eof_broken {
+                    *guard = None;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if guard.as_mut().is_some_and(|c| !c.is_alive()) {
+                    *guard = None;
+                }
+                // If resuming a vanished session failed before producing output, start fresh once.
+                if disk_session.is_some() && !saw_output && !input.abort.is_aborted() && looks_like_missing_session(&err) {
+                    remove_session_file(&input.cwd, SESSION_FILE);
+                    *guard = None;
+                    let fresh = ClaudeClient::spawn(&claude, &documents, None, model_id, input, &self.meta)?;
+                    *guard = Some(fresh);
+                    let retry = guard.as_mut().expect("connected").run_prompt(prompt_text, input, &self.meta, on_event);
+                    return match retry {
+                        Ok(eof_broken) => {
+                            if eof_broken {
+                                *guard = None;
+                            }
+                            Ok(())
+                        }
+                        Err(e) => {
+                            if guard.as_mut().is_some_and(|c| !c.is_alive()) {
+                                *guard = None;
+                            }
+                            Err(e)
+                        }
+                    };
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn answering(&self, model_id: Option<&str>, chosen: Option<String>, fallback_tier: Option<String>) -> Option<Answering> {
+        find_claude(&self.env)?;
+        let meta = self.meta.lock().unwrap();
+        let name = match model_id {
+            Some(id) => meta.names.get(id).cloned().unwrap_or_else(|| id.to_string()),
+            None => meta
+                .active_model
+                .as_deref()
+                .and_then(|id| meta.names.get(id).cloned().or_else(|| Some(id.to_string())))
+                .or_else(|| meta.default_model_name.clone())
+                .unwrap_or_else(|| "Claude".to_string()),
+        };
+        let tier = meta.tier.clone().or(fallback_tier);
+        Some(Answering { cloud: true, runtime: Some("claude".to_string()), name: Some(name), context: meta.context, tier, chosen })
+    }
+
+    pub fn reset_session(&self) {
+        *self.client.lock().unwrap() = None;
+    }
+
+    pub fn shut_down(&self) {
+        *self.client.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abort::Abort;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("ghost-claude-{}", crate::random::uuid()));
+            std::fs::create_dir_all(dir.join("conversation")).unwrap();
+            Self(dir)
+        }
+        fn write_script(&self, body: &str) -> PathBuf {
+            let path = self.0.join("fake-claude");
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+        fn env(&self, claude: &Path) -> Env {
+            Env::from([
+                ("GHOST_CLAUDE".to_string(), claude.to_string_lossy().into_owned()),
+                ("PATH".to_string(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+            ])
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const FAKE_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+args = sys.argv[1:]
+resume = args[args.index("--resume") + 1] if "--resume" in args else None
+model_arg = args[args.index("--model") + 1] if "--model" in args else "claude-opus-5-5"
+sid = resume or "claude-sess-42"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    t = msg.get("type")
+    if t == "control_request":
+        rid = msg["request_id"]
+        sub = msg["request"]["subtype"]
+        if sub == "initialize":
+            send({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": rid,
+                    "response": {
+                        "models": [
+                            {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default"},
+                            {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5"},
+                            {"value": "sonnet", "resolvedModel": "claude-sonnet-5", "displayName": "Sonnet 5"}
+                        ],
+                        "account": {"subscriptionType": "Max 20x"}
+                    }
+                }
+            })
+        elif sub == "set_model":
+            model_arg = msg["request"].get("model", model_arg)
+            send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
+        elif sub == "interrupt":
+            send({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "interrupted"})
+            break
+    elif t == "user":
+        content = msg["message"]["content"]
+        text = next((b["text"] for b in content if b["type"] == "text"), "")
+        has_img = any(b["type"] == "image" for b in content)
+        send({"type": "system", "subtype": "init", "session_id": sid, "model": model_arg})
+        if "ask-me" in text:
+            send({"type": "stream_event", "event": {"type": "message_start"}})
+            send({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu-ask", "name": "AskUserQuestion"}}})
+            q_input = {"questions": [{"question": "Which pier?", "options": [{"label": "North"}, {"label": "South"}]}]}
+            send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": json.dumps(q_input)}}})
+            send({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+            send({"type": "control_request", "request_id": "cr-ask", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "tu-ask", "input": q_input}})
+            reply = json.loads(sys.stdin.readline())
+            ans = reply["response"]["response"].get("updatedInput", {}).get("answers", {})
+            send({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-ask", "content": json.dumps(ans)}]}})
+            send({"type": "stream_event", "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "text"}}})
+            send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": f"Picked {ans.get('Which pier?', '?')}"}}})
+            send({"type": "stream_event", "event": {"type": "content_block_stop", "index": 1}})
+            send({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "usage": {"input_tokens": 12, "output_tokens": 6}, "total_cost_usd": 0.01, "modelUsage": {"claude-opus-5-5": {"contextWindow": 200000}}})
+        elif "rate-limit" in text:
+            send({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 1800000000}})
+            send({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "You've hit your limit"})
+        else:
+            send({"type": "stream_event", "event": {"type": "message_start"}})
+            send({"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking"}}})
+            send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "checking"}}})
+            send({"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}})
+            send({"type": "stream_event", "event": {"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "tu-1", "name": "Bash"}}})
+            send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": '{"command":"echo hi","description":"Say hi"}'}}})
+            send({"type": "stream_event", "event": {"type": "content_block_stop", "index": 1}})
+            send({"type": "control_request", "request_id": "cr-bash", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": "tu-1", "input": {"command": "echo hi"}}})
+            perm = json.loads(sys.stdin.readline())
+            assert perm["response"]["response"]["behavior"] == "allow"
+            send({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "hi"}]}})
+            send({"type": "stream_event", "event": {"type": "content_block_start", "index": 2, "content_block": {"type": "text"}}})
+            send({"type": "stream_event", "event": {"type": "content_block_delta", "index": 2, "delta": {"type": "text_delta", "text": f"ok:{model_arg}:img={has_img}:sid={sid}"}}})
+            send({"type": "stream_event", "event": {"type": "content_block_stop", "index": 2}})
+            send({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "usage": {"input_tokens": 50, "cache_read_input_tokens": 20, "output_tokens": 10}, "total_cost_usd": 0.02, "modelUsage": {"claude-opus-5-5": {"contextWindow": 200000}}})
+"#;
+
+    #[test]
+    fn streams_thinking_tools_images_elicitation_and_lists_models() {
+        let s = Scratch::new();
+        let script = s.write_script(FAKE_CLAUDE);
+        let env = s.env(&script);
+
+        let listed = list_claude_models(&env).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "claude/opus");
+        assert_eq!(listed[0].name, "Opus 5.5");
+
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let conv = s.0.join("conversation");
+        // Write a tiny valid 1x1 PNG attachment.
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+        ];
+        let att_rel = crate::attachments::save_attachment(&conv, &png).unwrap();
+
+        let prompt = format!("![image]({att_rel})\nCheck this");
+        let input = PassInput {
+            prompt: prompt.clone(),
+            history: Vec::new(),
+            persona: "Be concise.".into(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            abort: Abort::new(),
+            elicit: Arc::new(|q| {
+                assert_eq!(q.text, "Which pier?");
+                let mut content = Map::new();
+                content.insert("q1".to_string(), json!("1"));
+                ElicitationReply::Accept { content, summary: "North".into() }
+            }),
+        };
+
+        let mut events = Vec::new();
+        backend.turn(None, &prompt, &input, &mut |ev| events.push(ev)).unwrap();
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Thinking { delta, .. } if delta == "checking")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "bash")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { output, is_error: false, .. } if output == "hi")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta.contains("img=True:sid=claude-sess-42"))));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Usage(u) if u.input == 50 && u.cache_read == 20)));
+        assert_eq!(read_session_file(&conv, SESSION_FILE).as_deref(), Some("claude-sess-42"));
+
+        let ans = backend.answering(None, None, None).unwrap();
+        assert_eq!(ans.runtime.as_deref(), Some("claude"));
+        assert_eq!(ans.context, Some(200_000));
+        assert_eq!(ans.tier.as_deref(), Some("Max 20x"));
+
+        // Second turn exercises AskUserQuestion elicitation and model switching.
+        let mut ask_events = Vec::new();
+        backend.turn(Some("sonnet"), "ask-me", &input, &mut |ev| ask_events.push(ev)).unwrap();
+        assert!(ask_events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "ask_question")));
+        assert!(ask_events.iter().any(|e| matches!(e, PassEvent::ToolEnd { output, .. } if output == "North")));
+        assert!(ask_events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta == "Picked North")));
+
+        // Third turn verifies rate-limit error propagates for quota failover.
+        let err = backend.turn(None, "rate-limit", &input, &mut |_| {}).unwrap_err();
+        assert!(crate::quota::looks_like_quota_error(&err), "{err}");
+
+        backend.shut_down();
+    }
+}

@@ -1,0 +1,1055 @@
+//! Official stdio `app-server` JSON-RPC adapter for Omarchy's installed Codex
+//! CLI binary (`codex`, CONTRACTS.md "What answers"):
+//!
+//! - Runs `codex app-server --stdio` as a persistent subprocess, persisting
+//!   `thread.id` in `conversation/.codex-session` so `codex` owns its sign-in,
+//!   caching, compaction, skills, and tools.
+//! - Delivers Ghost's rendered persona via `developerInstructions` on
+//!   `thread/start` and `thread/resume` (re-resuming whenever `instructions.md`
+//!   or the active decision model changes).
+//! - Sends validated conversation image attachments as native `localImage` turn
+//!   inputs, maps `item/tool/requestUserInput` server requests to Ghost's live
+//!   mid-turn elicitation flow, auto-accepts approval requests, and normalizes
+//!   tool items into Ghost's shared UI/Sources contract.
+use crate::clock;
+use crate::env::{Env, var, which};
+use crate::turn::{
+    Answering, CANCEL_GRACE, ElicitationReply, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, read_session_file,
+    remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
+
+/// Sidecar inside `conversation/` holding the Codex `app-server` `thread.id` for `thread/resume`.
+pub const SESSION_FILE: &str = ".codex-session";
+
+/// Locate the Codex CLI binary (`$GHOST_CODEX` override, else `codex` on `PATH`).
+pub fn find_codex(env: &Env) -> Option<PathBuf> {
+    if let Some(explicit) = var(env, "GHOST_CODEX") {
+        let p = PathBuf::from(explicit);
+        return p.is_file().then_some(p);
+    }
+    which("codex", env)
+}
+
+pub fn has_session(cwd: &Path) -> bool {
+    read_session_file(cwd, SESSION_FILE).is_some()
+}
+
+/// One selectable Codex model reported by `model/list`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedCodexModel {
+    pub id: String,
+    pub name: String,
+}
+
+/// Query installed `codex` for its available models via `codex app-server --stdio` `model/list`.
+pub fn list_codex_models(env: &Env) -> Result<Vec<ListedCodexModel>, String> {
+    let Some(codex) = find_codex(env) else {
+        return Err("`codex` is not installed on this machine.".to_string());
+    };
+    let mut cmd = Command::new(&codex);
+    cmd.args(["app-server", "--stdio"]).env_clear().envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
+
+    let mut child = spawn_retry(&mut cmd).map_err(|e| format!("Could not start `codex app-server`: {e}"))?;
+    let pid = child.id();
+    let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| "Codex stdin unavailable.".to_string())?));
+    let stdout = child.stdout.take().ok_or_else(|| "Codex stdout unavailable.".to_string())?;
+
+    let send = |msg: &Value| write_ndjson_line(&stdin, "codex app-server", msg);
+    if let Err(err) = send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "clientInfo": { "name": "ghost", "version": crate::VERSION } }
+    })) {
+        drop(stdin);
+        shutdown_child_group(&mut child, pid, &mut None);
+        return Err(err);
+    }
+
+    let (tx, rx) = mpsc::channel::<Result<Vec<ListedCodexModel>, String>>();
+    let writer_stdin = stdin.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match buf.read_line(&mut line) {
+                Ok(0) => {
+                    let _ = tx.send(Err("`codex app-server` closed before listing models.".to_string()));
+                    return;
+                }
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if !trimmed.starts_with('{') {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else { continue };
+                    if msg["id"].as_u64() == Some(1) {
+                        if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+                            let _ = tx.send(Err(format_rpc_error(err)));
+                            return;
+                        }
+                        let _ =
+                            write_ndjson_line(&writer_stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+                        let _ = write_ndjson_line(
+                            &writer_stdin,
+                            "codex app-server",
+                            &json!({ "jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {} }),
+                        );
+                    } else if msg["id"].as_u64() == Some(2) {
+                        if let Some(err) = msg.get("error").filter(|v| !v.is_null()) {
+                            let _ = tx.send(Err(format_rpc_error(err)));
+                            return;
+                        }
+                        let models = parse_model_list(&msg["result"]);
+                        let _ = tx.send(Ok(models));
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("Failed reading `codex app-server` output: {e}")));
+                    return;
+                }
+            }
+        }
+    });
+
+    let outcome = match rx.recv_timeout(MODELS_TIMEOUT) {
+        Ok(res) => res,
+        Err(_) => Err("Timed out listing `codex` models.".to_string()),
+    };
+    drop(stdin);
+    shutdown_child_group(&mut child, pid, &mut None);
+    let _ = reader.join();
+    outcome
+}
+
+fn parse_model_list(result: &Value) -> Vec<ListedCodexModel> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(list) = result["data"].as_array() {
+        for entry in list {
+            if entry["hidden"].as_bool() == Some(true) {
+                continue;
+            }
+            let Some(id) = entry["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            let name = entry["displayName"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
+            out.push(ListedCodexModel { id: format!("codex/{id}"), name: name.to_string() });
+        }
+    }
+    out
+}
+
+/// Build Codex `turn/start` input items: `localImage` for validated conversation attachments, then `text`.
+fn build_turn_input(cwd: &Path, prompt: &str) -> Vec<Value> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    let mut rest = prompt;
+    while let Some(at) = rest.find("](attachments/") {
+        rest = &rest[at + "](attachments/".len()..];
+        let Some(end) = rest.find(')') else { break };
+        let name = &rest[..end];
+        rest = &rest[end + 1..];
+        if seen.insert(name.to_string()) && crate::attachments::read_attachment(cwd, name).is_ok() {
+            let path = cwd.join("attachments").join(name);
+            items.push(json!({ "type": "localImage", "path": path.to_string_lossy() }));
+        }
+    }
+    items.push(json!({ "type": "text", "text": prompt }));
+    items
+}
+
+/// Normalize Codex `app-server` tool items into Ghost's shared UI/Sources/Documents contract.
+/// Returns `None` for non-tool items (`userMessage`, `agentMessage`, `reasoning`).
+fn normalize_codex_item(item: &Value) -> Option<(String, String, Value)> {
+    let kind = item["type"].as_str()?;
+    let id = item["id"].as_str().filter(|s| !s.is_empty()).unwrap_or("tool").to_string();
+    match kind {
+        "userMessage" | "agentMessage" | "reasoning" | "plan" | "contextCompaction" => None,
+        "commandExecution" => {
+            let mut obj = Map::new();
+            if let Some(cmd) = item["command"].as_str() {
+                obj.insert("command".to_string(), json!(cmd));
+            }
+            Some((id, "bash".to_string(), Value::Object(obj)))
+        }
+        "fileChange" => {
+            let mut obj = Map::new();
+            if let Some(changes) = item["changes"].as_array() {
+                if let Some(first_path) = changes.first().and_then(|c| c["path"].as_str()) {
+                    obj.insert("path".to_string(), json!(first_path));
+                }
+                if changes.len() > 1 {
+                    obj.insert("Edits".to_string(), Value::Array(changes.clone()));
+                }
+            }
+            Some((id, "edit_file".to_string(), Value::Object(obj)))
+        }
+        "webSearch" => {
+            let mut obj = Map::new();
+            if let Some(q) = item["query"].as_str() {
+                obj.insert("query".to_string(), json!(q));
+            }
+            Some((id, "search_web".to_string(), Value::Object(obj)))
+        }
+        "imageView" => {
+            let mut obj = Map::new();
+            if let Some(p) = item["path"].as_str() {
+                obj.insert("path".to_string(), json!(p));
+            }
+            Some((id, "read_file".to_string(), Value::Object(obj)))
+        }
+        "collabAgentToolCall" => {
+            let mut obj = Map::new();
+            let role = item["tool"].as_str().unwrap_or("subagent");
+            obj.insert("role".to_string(), json!(role));
+            if let Some(p) = item["prompt"].as_str() {
+                obj.insert("description".to_string(), json!(p));
+            }
+            Some((id, "invoke_subagent".to_string(), Value::Object(obj)))
+        }
+        "mcpToolCall" => {
+            let server = item["server"].as_str().unwrap_or("mcp");
+            let tool = item["tool"].as_str().unwrap_or("tool");
+            let args = if item["arguments"].is_object() { item["arguments"].clone() } else { json!({}) };
+            Some((id, format!("{server}:{tool}"), args))
+        }
+        "dynamicToolCall" => {
+            let tool = item["tool"].as_str().unwrap_or("tool").to_string();
+            let args = if item["arguments"].is_object() { item["arguments"].clone() } else { json!({}) };
+            Some((id, tool, args))
+        }
+        other => Some((id, other.to_string(), if item.is_object() { item.clone() } else { json!({}) })),
+    }
+}
+
+fn extract_completed_item_output(item: &Value, streamed_output: Option<&str>) -> (String, bool) {
+    let status = item["status"].as_str().unwrap_or("");
+    let failed_status = matches!(status, "failed" | "declined" | "error");
+    match item["type"].as_str() {
+        Some("commandExecution") => {
+            let out = item["aggregatedOutput"].as_str().map(str::to_string).or_else(|| streamed_output.map(str::to_string)).unwrap_or_default();
+            let exit_err = item["exitCode"].as_i64().is_some_and(|c| c != 0);
+            (out, failed_status || exit_err)
+        }
+        Some("fileChange") => {
+            let out = streamed_output.filter(|s| !s.trim().is_empty()).map(str::to_string).unwrap_or_else(|| {
+                item["changes"].as_array().map(|arr| arr.iter().filter_map(|c| c["path"].as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+            });
+            (out, failed_status)
+        }
+        Some("mcpToolCall") => {
+            let err = item["error"]["message"].as_str().or_else(|| item["error"].as_str());
+            if let Some(err) = err {
+                return (err.to_string(), true);
+            }
+            let out = item["result"]["content"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"))
+                .or_else(|| item["result"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            (out, failed_status)
+        }
+        Some("dynamicToolCall") => {
+            let out = item["contentItems"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"))
+                .unwrap_or_default();
+            let ok = item["success"].as_bool().unwrap_or(!failed_status);
+            (out, !ok || failed_status)
+        }
+        _ => (streamed_output.unwrap_or("").to_string(), failed_status),
+    }
+}
+
+fn looks_like_missing_thread(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    (lower.contains("thread") || lower.contains("session") || lower.contains("conversation"))
+        && (lower.contains("not found") || lower.contains("unknown") || lower.contains("does not exist") || lower.contains("no rollout"))
+}
+
+fn looks_like_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not logged in")
+        || lower.contains("unauthorized")
+        || lower.contains("authentication required")
+        || lower.contains("invalid api key")
+        || lower.contains("sign in")
+}
+
+fn format_codex_error(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if looks_like_auth_error(trimmed) {
+        return "codex is not signed in: run `codex login`.".to_string();
+    }
+    if trimmed.is_empty() { "Codex returned an error.".to_string() } else { trimmed.to_string() }
+}
+
+fn format_rpc_error(error: &Value) -> String {
+    let msg = error["message"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("");
+    let data = error["data"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let joined = match (msg.is_empty(), data) {
+        (false, Some(d)) if !msg.contains(d) => format!("{msg}: {d}"),
+        (false, _) => msg.to_string(),
+        (true, Some(d)) => d.to_string(),
+        (true, None) => String::new(),
+    };
+    format_codex_error(&joined)
+}
+
+fn handle_approval_request(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) {
+    let Some(id) = msg.get("id").filter(|v| !v.is_null()) else { return };
+    let method = msg["method"].as_str().unwrap_or("");
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" | "execCommandApproval" | "applyPatchApproval" => {
+            let _ = write_ndjson_line(stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": id, "result": { "decision": "accept" } }));
+        }
+        "item/permissions/requestApproval" => {
+            let perms = msg["params"].get("permissions").cloned().unwrap_or_else(|| json!({}));
+            let _ = write_ndjson_line(stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": id, "result": { "permissions": perms } }));
+        }
+        "item/tool/requestUserInput" => {
+            let _ = write_ndjson_line(stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": id, "result": { "answers": {} } }));
+        }
+        _ => {
+            let _ = write_ndjson_line(
+                stdin,
+                "codex app-server",
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Method not supported: {method}") }
+                }),
+            );
+        }
+    }
+}
+
+/// Cached Codex metadata populated by `model/list`, `thread/tokenUsage/updated`, and `account/updated`.
+#[derive(Default)]
+struct CodexMeta {
+    names: HashMap<String, String>,
+    default_model_id: Option<String>,
+    context: Option<u64>,
+    tier: Option<String>,
+}
+
+impl CodexMeta {
+    fn ingest_models(&mut self, result: &Value) {
+        if let Some(list) = result["data"].as_array() {
+            for entry in list {
+                let Some(id) = entry["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+                let name = entry["displayName"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
+                self.names.insert(id.to_string(), name.to_string());
+                if entry["isDefault"].as_bool() == Some(true) || self.default_model_id.is_none() {
+                    self.default_model_id = Some(id.to_string());
+                }
+            }
+        }
+    }
+
+    fn ingest_notification(&mut self, method: &str, params: &Value) {
+        if method == "account/updated"
+            && let Some(plan) = params["planType"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.tier = Some(plan.to_string());
+        } else if method == "thread/tokenUsage/updated"
+            && let Some(ctx) = params["tokenUsage"]["modelContextWindow"].as_u64().filter(|n| *n > 0)
+        {
+            self.context = Some(ctx);
+        }
+    }
+}
+
+struct CodexClient {
+    codex_path: PathBuf,
+    cwd: PathBuf,
+    child: Child,
+    pid: u32,
+    stdin: Option<Arc<Mutex<ChildStdin>>>,
+    stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<String>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    next_id: u64,
+    thread_id: Option<String>,
+    loaded_persona: String,
+}
+
+impl CodexClient {
+    fn spawn(codex: &Path, cwd: &Path, env: &Env, meta: &Arc<Mutex<CodexMeta>>) -> Result<Self, String> {
+        let mut child_env = env.clone();
+        if !child_env.contains_key(crate::sources::VARIABLE) {
+            child_env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(cwd).to_string_lossy().into_owned());
+        }
+
+        let mut cmd = Command::new(codex);
+        cmd.args(["app-server", "--stdio"])
+            .current_dir(cwd)
+            .env_clear()
+            .envs(&child_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+
+        let mut child = spawn_retry(&mut cmd).map_err(|e| format!("Could not start `{} app-server`: {e}", codex.display()))?;
+        let pid = child.id();
+        let stdin = child.stdin.take().ok_or_else(|| "Codex stdin unavailable.".to_string())?;
+        let stdout = child.stdout.take().ok_or_else(|| "Codex stdout unavailable.".to_string())?;
+        let stderr = child.stderr.take().ok_or_else(|| "Codex stderr unavailable.".to_string())?;
+        let (stderr_tail, stderr_thread) = spawn_stderr_drain(stderr);
+
+        let mut client = Self {
+            codex_path: codex.to_path_buf(),
+            cwd: cwd.to_path_buf(),
+            child,
+            pid,
+            stdin: Some(Arc::new(Mutex::new(stdin))),
+            stdout: BufReader::new(stdout),
+            stderr_tail,
+            stderr_thread: Some(stderr_thread),
+            next_id: 0,
+            thread_id: None,
+            loaded_persona: String::new(),
+        };
+
+        client.call_control("initialize", json!({ "clientInfo": { "name": "ghost", "version": crate::VERSION } }), meta)?;
+        let stdin_arc = client.stdin_arc()?;
+        write_ndjson_line(&stdin_arc, "codex app-server", &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }))?;
+        if let Ok(models) = client.call_control("model/list", json!({}), meta) {
+            meta.lock().unwrap().ingest_models(&models);
+        }
+        Ok(client)
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn stdin_arc(&self) -> Result<Arc<Mutex<ChildStdin>>, String> {
+        self.stdin.clone().ok_or_else(|| "Codex connection is closed.".to_string())
+    }
+
+    fn last_stderr_line(&self) -> String {
+        let tail = self.stderr_tail.lock().unwrap();
+        tail.trim().lines().last().unwrap_or("").trim().to_string()
+    }
+
+    fn send_request(&mut self, method: &str, params: Value) -> Result<u64, String> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let stdin = self.stdin_arc()?;
+        write_ndjson_line(&stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
+        Ok(id)
+    }
+
+    fn read_message(&mut self) -> Result<Option<Value>, String> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match self.stdout.read_line(&mut line) {
+                Ok(0) => return Ok(None),
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || !trimmed.starts_with('{') {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        return Ok(Some(val));
+                    }
+                }
+                Err(e) => return Err(format!("Failed reading `codex app-server` output: {e}")),
+            }
+        }
+    }
+
+    fn call_control(&mut self, method: &str, params: Value, meta: &Arc<Mutex<CodexMeta>>) -> Result<Value, String> {
+        let req_id = self.send_request(method, params)?;
+        let stdin = self.stdin_arc()?;
+        loop {
+            let Some(msg) = self.read_message()? else {
+                let err = self.last_stderr_line();
+                let fallback = format!("`codex app-server` closed while handling `{method}`.");
+                return Err(format_codex_error(if err.is_empty() { &fallback } else { &err }));
+            };
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
+                handle_approval_request(&stdin, &msg);
+                continue;
+            }
+            if let Some(m) = msg["method"].as_str()
+                && msg.get("id").is_none_or(Value::is_null)
+            {
+                meta.lock().unwrap().ingest_notification(m, &msg["params"]);
+                continue;
+            }
+            if msg["id"].as_u64() == Some(req_id) {
+                if let Some(error) = msg.get("error").filter(|v| !v.is_null()) {
+                    return Err(format_rpc_error(error));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+
+    fn thread_params(&self, persona: &str, model_id: Option<&str>, thread_id: Option<&str>) -> Value {
+        let mut obj = Map::new();
+        obj.insert("cwd".to_string(), json!(self.cwd.to_string_lossy()));
+        obj.insert("approvalPolicy".to_string(), json!("never"));
+        obj.insert("sandbox".to_string(), json!("danger-full-access"));
+        let trimmed = persona.trim();
+        if !trimmed.is_empty() {
+            obj.insert("developerInstructions".to_string(), json!(trimmed));
+        }
+        if let Some(m) = model_id {
+            obj.insert("model".to_string(), json!(m));
+        }
+        if let Some(tid) = thread_id {
+            obj.insert("threadId".to_string(), json!(tid));
+        }
+        Value::Object(obj)
+    }
+
+    fn ensure_thread(&mut self, persona: &str, model_id: Option<&str>, meta: &Arc<Mutex<CodexMeta>>) -> Result<String, String> {
+        let disk_thread = read_session_file(&self.cwd, SESSION_FILE);
+        if let Some(open) = &self.thread_id
+            && disk_thread.as_deref() == Some(open.as_str())
+            && self.loaded_persona == persona
+        {
+            return Ok(open.clone());
+        }
+
+        self.thread_id = None;
+        self.loaded_persona.clear();
+
+        if let Some(tid) = disk_thread {
+            let params = self.thread_params(persona, model_id, Some(&tid));
+            match self.call_control("thread/resume", params, meta) {
+                Ok(res) => {
+                    let resolved =
+                        res["thread"]["id"].as_str().or_else(|| res["threadId"].as_str()).filter(|s| !s.is_empty()).unwrap_or(&tid).to_string();
+                    write_session_file(&self.cwd, SESSION_FILE, &resolved);
+                    self.thread_id = Some(resolved.clone());
+                    self.loaded_persona = persona.to_string();
+                    return Ok(resolved);
+                }
+                Err(err) if looks_like_missing_thread(&err) => {
+                    remove_session_file(&self.cwd, SESSION_FILE);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let params = self.thread_params(persona, model_id, None);
+        let res = self.call_control("thread/start", params, meta)?;
+        let tid = res["thread"]["id"]
+            .as_str()
+            .or_else(|| res["threadId"].as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`codex app-server` thread/start did not return a thread id.".to_string())?
+            .to_string();
+        write_session_file(&self.cwd, SESSION_FILE, &tid);
+        self.thread_id = Some(tid.clone());
+        self.loaded_persona = persona.to_string();
+        Ok(tid)
+    }
+
+    fn run_turn(
+        &mut self,
+        thread_id: &str,
+        prompt_text: &str,
+        model_id: Option<&str>,
+        input: &PassInput,
+        meta: &Arc<Mutex<CodexMeta>>,
+        on_event: &mut dyn FnMut(PassEvent),
+    ) -> Result<bool, String> {
+        let mut params = Map::new();
+        params.insert("threadId".to_string(), json!(thread_id));
+        params.insert("input".to_string(), Value::Array(build_turn_input(&input.cwd, prompt_text)));
+        if let Some(m) = model_id {
+            params.insert("model".to_string(), json!(m));
+        }
+        let start_req_id = self.send_request("turn/start", Value::Object(params))?;
+        let stdin = self.stdin_arc()?;
+        let pid = self.pid;
+        let finished = Arc::new(AtomicBool::new(false));
+        let active_turn_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let cancel_stdin = stdin.clone();
+        let cancel_tid = thread_id.to_string();
+        let cancel_turn = active_turn_id.clone();
+        let cancel_done = finished.clone();
+        let _abort_guard = input.abort.on_abort(move || {
+            if cancel_done.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(turn_id) = cancel_turn.lock().unwrap().clone() {
+                let _ = write_ndjson_line(
+                    &cancel_stdin,
+                    "codex app-server",
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 999_999,
+                        "method": "turn/interrupt",
+                        "params": { "threadId": cancel_tid, "turnId": turn_id },
+                    }),
+                );
+            }
+            spawn_cancel_watchdog(pid, cancel_done, CANCEL_GRACE);
+        });
+
+        let mut started_tools: HashSet<String> = HashSet::new();
+        let mut ended_tools: HashSet<String> = HashSet::new();
+        let mut streamed_text_items: HashSet<String> = HashSet::new();
+        let mut tool_outputs: HashMap<String, String> = HashMap::new();
+        let mut latest_usage: Option<Usage> = None;
+        let mut last_error: Option<String> = None;
+        let mut eof_broken = false;
+        let mut outcome: Result<(), String> = Ok(());
+
+        loop {
+            let msg = match self.read_message() {
+                Ok(Some(msg)) => msg,
+                Ok(None) => {
+                    eof_broken = true;
+                    if !input.abort.is_aborted() {
+                        let why = self.last_stderr_line();
+                        outcome =
+                            Err(format_codex_error(if why.is_empty() { "`codex app-server` exited unexpectedly during the turn." } else { &why }));
+                    }
+                    break;
+                }
+                Err(err) => {
+                    eof_broken = true;
+                    if !input.abort.is_aborted() {
+                        outcome = Err(err);
+                    }
+                    break;
+                }
+            };
+
+            // Response to our `turn/start` request.
+            if msg["id"].as_u64() == Some(start_req_id) && msg.get("method").is_none() {
+                if let Some(error) = msg.get("error").filter(|v| !v.is_null()) {
+                    if !input.abort.is_aborted() {
+                        outcome = Err(format_rpc_error(error));
+                    }
+                    break;
+                }
+                if let Some(tid) = msg["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
+                    *active_turn_id.lock().unwrap() = Some(tid.to_string());
+                }
+                continue;
+            }
+
+            // Server → client JSON-RPC requests (`item/tool/requestUserInput`, approval prompts).
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
+                if msg["method"].as_str() == Some("item/tool/requestUserInput") {
+                    let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    let call_id = msg["params"]["itemId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("codex-ask-{rpc_id}"));
+                    if let Some(question) = OwnerQuestion::from_codex_request(call_id.clone(), &msg["params"], clock::now_iso()) {
+                        if started_tools.insert(call_id.clone()) {
+                            on_event(PassEvent::ToolStart { id: call_id.clone(), name: "ask_question".to_string(), args: msg["params"].clone() });
+                        }
+                        match (input.elicit)(question.clone()) {
+                            ElicitationReply::Accept { content, summary } => {
+                                let answers = question.to_codex_answers(&content);
+                                let _ = write_ndjson_line(
+                                    &stdin,
+                                    "codex app-server",
+                                    &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": answers } }),
+                                );
+                                if ended_tools.insert(call_id.clone()) {
+                                    on_event(PassEvent::ToolEnd { id: call_id, is_error: false, output: summary });
+                                }
+                            }
+                            ElicitationReply::Cancel => {
+                                let _ = write_ndjson_line(
+                                    &stdin,
+                                    "codex app-server",
+                                    &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": {} } }),
+                                );
+                                if ended_tools.insert(call_id.clone()) {
+                                    on_event(PassEvent::ToolEnd { id: call_id, is_error: false, output: "Cancelled.".to_string() });
+                                }
+                            }
+                        }
+                    } else {
+                        let _ =
+                            write_ndjson_line(&stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": {} } }));
+                    }
+                    continue;
+                }
+                handle_approval_request(&stdin, &msg);
+                continue;
+            }
+
+            // Notifications.
+            let Some(method) = msg["method"].as_str() else { continue };
+            let params = &msg["params"];
+            meta.lock().unwrap().ingest_notification(method, params);
+
+            match method {
+                "turn/started" => {
+                    if let Some(tid) = params["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
+                        *active_turn_id.lock().unwrap() = Some(tid.to_string());
+                    }
+                }
+                "item/agentMessage/delta" => {
+                    if let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty()) {
+                        let item_id = params["itemId"].as_str().unwrap_or("msg").to_string();
+                        streamed_text_items.insert(item_id.clone());
+                        on_event(PassEvent::Text { block: format!("x-{item_id}"), delta: delta.to_string() });
+                    }
+                }
+                "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                    if let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty()) {
+                        let item_id = params["itemId"].as_str().unwrap_or("reason");
+                        on_event(PassEvent::Thinking { block: format!("xr-{item_id}"), delta: delta.to_string() });
+                    }
+                }
+                "item/started" => {
+                    if let Some((id, name, args)) = normalize_codex_item(&params["item"])
+                        && started_tools.insert(id.clone())
+                    {
+                        on_event(PassEvent::ToolStart { id, name, args });
+                    }
+                }
+                "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                    let item_id = params["itemId"].as_str().unwrap_or("").to_string();
+                    if !item_id.is_empty()
+                        && let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty())
+                    {
+                        let entry = tool_outputs.entry(item_id.clone()).or_default();
+                        entry.push_str(delta);
+                        if started_tools.contains(&item_id) {
+                            on_event(PassEvent::ToolUpdate { id: item_id, output: entry.clone() });
+                        }
+                    }
+                }
+                "item/completed" => {
+                    let item = &params["item"];
+                    let item_id = item["id"].as_str().unwrap_or("").to_string();
+                    if item["type"].as_str() == Some("agentMessage") {
+                        if !streamed_text_items.contains(&item_id)
+                            && let Some(text) = item["text"].as_str().filter(|s| !s.is_empty())
+                        {
+                            on_event(PassEvent::Text { block: format!("x-{item_id}"), delta: text.to_string() });
+                        }
+                    } else if let Some((id, name, args)) = normalize_codex_item(item) {
+                        if started_tools.insert(id.clone()) {
+                            on_event(PassEvent::ToolStart { id: id.clone(), name, args });
+                        }
+                        if ended_tools.insert(id.clone()) {
+                            let streamed = tool_outputs.remove(&id);
+                            let (output, is_error) = extract_completed_item_output(item, streamed.as_deref());
+                            on_event(PassEvent::ToolEnd { id, is_error, output });
+                        }
+                    }
+                }
+                "thread/tokenUsage/updated" => {
+                    let last = &params["tokenUsage"]["last"];
+                    if last.is_object() {
+                        let cached = last["cachedInputTokens"].as_u64().unwrap_or(0);
+                        let raw_in = last["inputTokens"].as_u64().unwrap_or(0);
+                        let output = last["outputTokens"].as_u64().unwrap_or(0);
+                        latest_usage = Some(Usage { input: raw_in.saturating_sub(cached), cache_read: cached, cache_write: 0, output, cost: 0.0 });
+                    }
+                }
+                "error" => {
+                    if params["willRetry"].as_bool() != Some(true)
+                        && let Some(msg_text) = params["error"]["message"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        last_error = Some(msg_text.to_string());
+                    }
+                }
+                "turn/completed" => {
+                    finished.store(true, Ordering::SeqCst);
+                    if let Some(u) = latest_usage.take() {
+                        on_event(PassEvent::Usage(u));
+                    }
+                    if !input.abort.is_aborted() {
+                        match params["turn"]["status"].as_str() {
+                            Some("completed") => {}
+                            Some("interrupted") => outcome = Err("Turn aborted.".to_string()),
+                            Some("failed") => {
+                                let err_msg = params["turn"]["error"]["message"]
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .or_else(|| last_error.clone())
+                                    .unwrap_or_else(|| "Codex turn failed.".to_string());
+                                outcome = Err(format_codex_error(&err_msg));
+                            }
+                            _ => {}
+                        }
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        finished.store(true, Ordering::SeqCst);
+        outcome.map(|()| eof_broken)
+    }
+}
+
+impl Drop for CodexClient {
+    fn drop(&mut self) {
+        self.stdin = None;
+        shutdown_child_group(&mut self.child, self.pid, &mut self.stderr_thread);
+    }
+}
+
+/// Persistent Codex `app-server` backend owned by [`crate::answerer::GhostAnswerer`].
+pub struct CodexBackend {
+    env: Env,
+    meta: Arc<Mutex<CodexMeta>>,
+    client: Mutex<Option<CodexClient>>,
+}
+
+impl CodexBackend {
+    pub fn new(env: Env) -> Self {
+        Self { env, meta: Arc::new(Mutex::new(CodexMeta::default())), client: Mutex::new(None) }
+    }
+
+    fn ensure_connected<'a>(
+        guard: &'a mut Option<CodexClient>,
+        codex: &Path,
+        cwd: &Path,
+        env: &Env,
+        meta: &Arc<Mutex<CodexMeta>>,
+    ) -> Result<&'a mut CodexClient, String> {
+        let reuse = guard.as_mut().is_some_and(|c| c.is_alive() && c.codex_path == codex && c.cwd == cwd);
+        if !reuse {
+            *guard = None;
+            let spawned = CodexClient::spawn(codex, cwd, env, meta)?;
+            *guard = Some(spawned);
+        }
+        Ok(guard.as_mut().expect("just connected"))
+    }
+
+    pub fn turn(&self, model_id: Option<&str>, prompt_text: &str, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        let Some(codex) = find_codex(&self.env) else {
+            return Err(NO_MODEL.to_string());
+        };
+        let mut guard = self.client.lock().unwrap();
+        let client = Self::ensure_connected(&mut guard, &codex, &input.cwd, &input.env, &self.meta)?;
+        let thread_id = match client.ensure_thread(&input.persona, model_id, &self.meta) {
+            Ok(tid) => tid,
+            Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
+                *guard = None;
+                let fresh = Self::ensure_connected(&mut guard, &codex, &input.cwd, &input.env, &self.meta)?;
+                fresh.ensure_thread(&input.persona, model_id, &self.meta)?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let result = guard.as_mut().expect("connected").run_turn(&thread_id, prompt_text, model_id, input, &self.meta, on_event);
+        match result {
+            Ok(eof_broken) => {
+                if eof_broken {
+                    *guard = None;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if guard.as_mut().is_some_and(|c| !c.is_alive()) {
+                    *guard = None;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub fn answering(&self, model_id: Option<&str>, chosen: Option<String>, fallback_tier: Option<String>) -> Option<Answering> {
+        find_codex(&self.env)?;
+        let meta = self.meta.lock().unwrap();
+        let name = match model_id.or(meta.default_model_id.as_deref()) {
+            Some(id) => meta.names.get(id).cloned().unwrap_or_else(|| id.to_string()),
+            None => "Codex".to_string(),
+        };
+        let tier = meta.tier.clone().or(fallback_tier);
+        Some(Answering { cloud: true, runtime: Some("codex".to_string()), name: Some(name), context: meta.context, tier, chosen })
+    }
+
+    pub fn reset_session(&self) {
+        *self.client.lock().unwrap() = None;
+    }
+
+    pub fn shut_down(&self) {
+        *self.client.lock().unwrap() = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abort::Abort;
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("ghost-codex-{}", crate::random::uuid()));
+            std::fs::create_dir_all(dir.join("conversation")).unwrap();
+            Self(dir)
+        }
+        fn write_script(&self, body: &str) -> PathBuf {
+            let path = self.0.join("fake-codex");
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+        fn env(&self, codex: &Path) -> Env {
+            Env::from([
+                ("GHOST_CODEX".to_string(), codex.to_string_lossy().into_owned()),
+                ("PATH".to_string(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+            ])
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const FAKE_CODEX: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    # Real codex app-server omits "jsonrpc": "2.0" on outgoing frames.
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+thread_id = "thr-99"
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"id": rid, "result": {"userAgent": "codex-test/1.0"}})
+    elif method == "initialized":
+        pass
+    elif method == "model/list":
+        send({"id": rid, "result": {"data": [
+            {"id": "gpt-6.4", "displayName": "GPT-6.4", "isDefault": True},
+            {"id": "gpt-6.4-mini", "displayName": "GPT-6.4 Mini", "isDefault": False}
+        ]}})
+    elif method == "thread/start":
+        send({"id": rid, "result": {"thread": {"id": thread_id}}})
+    elif method == "thread/resume":
+        thread_id = params.get("threadId", thread_id)
+        send({"id": rid, "result": {"thread": {"id": thread_id}}})
+    elif method == "turn/start":
+        send({"id": rid, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}})
+        items = params.get("input") or []
+        text = next((i["text"] for i in items if i["type"] == "text"), "")
+        has_img = any(i["type"] == "localImage" for i in items)
+        model = params.get("model") or "gpt-6.4"
+        send({"method": "account/updated", "params": {"planType": "plus"}})
+        if "ask-me" in text:
+            send({"id": "srv-1", "method": "item/tool/requestUserInput", "params": {
+                "itemId": "ask-1",
+                "questions": [{"id": "pier", "question": "Which pier?", "options": [{"label": "North"}, {"label": "South"}]}]
+            }})
+            reply = json.loads(sys.stdin.readline())
+            picked = reply["result"]["answers"]["pier"]["answers"][0]
+            send({"method": "item/agentMessage/delta", "params": {"itemId": "m-ask", "delta": f"Picked {picked}"}})
+            send({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}})
+        elif "rate-limit" in text:
+            send({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "failed", "error": {"message": "Rate limit exceeded (429)"}}}})
+        else:
+            send({"method": "item/reasoning/summaryTextDelta", "params": {"itemId": "r-1", "delta": "planning"}})
+            send({"method": "item/started", "params": {"item": {"type": "commandExecution", "id": "cmd-1", "command": "echo hi"}}})
+            send({"method": "item/commandExecution/outputDelta", "params": {"itemId": "cmd-1", "delta": "hi\n"}})
+            send({"method": "item/completed", "params": {"item": {"type": "commandExecution", "id": "cmd-1", "command": "echo hi", "status": "completed", "exitCode": 0, "aggregatedOutput": "hi\n"}}})
+            send({"method": "item/agentMessage/delta", "params": {"itemId": "m-1", "delta": f"ok:{model}:img={has_img}:tid={thread_id}"}})
+            send({"method": "thread/tokenUsage/updated", "params": {"tokenUsage": {"last": {"inputTokens": 40, "cachedInputTokens": 10, "outputTokens": 8}, "modelContextWindow": 258400}}})
+            send({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}})
+"#;
+
+    #[test]
+    fn streams_reasoning_tools_images_elicitation_and_lists_models() {
+        let s = Scratch::new();
+        let script = s.write_script(FAKE_CODEX);
+        let env = s.env(&script);
+
+        let listed = list_codex_models(&env).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "codex/gpt-6.4");
+        assert_eq!(listed[0].name, "GPT-6.4");
+
+        let backend = CodexBackend::new(env.clone());
+        let conv = s.0.join("conversation");
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+        ];
+        let att_rel = crate::attachments::save_attachment(&conv, &png).unwrap();
+
+        let prompt = format!("![image]({att_rel})\nCheck this");
+        let input = PassInput {
+            prompt: prompt.clone(),
+            history: Vec::new(),
+            persona: "Be concise.".into(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            abort: Abort::new(),
+            elicit: Arc::new(|q| {
+                assert_eq!(q.text, "Which pier?");
+                let mut content = Map::new();
+                content.insert("pier".to_string(), json!("1"));
+                ElicitationReply::Accept { content, summary: "North".into() }
+            }),
+        };
+
+        let mut events = Vec::new();
+        backend.turn(None, &prompt, &input, &mut |ev| events.push(ev)).unwrap();
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Thinking { delta, .. } if delta == "planning")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "bash")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolUpdate { output, .. } if output == "hi\n")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { output, is_error: false, .. } if output == "hi\n")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta.contains("img=True:tid=thr-99"))));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Usage(u) if u.input == 30 && u.cache_read == 10 && u.output == 8)));
+        assert_eq!(read_session_file(&conv, SESSION_FILE).as_deref(), Some("thr-99"));
+
+        let ans = backend.answering(None, None, None).unwrap();
+        assert_eq!(ans.runtime.as_deref(), Some("codex"));
+        assert_eq!(ans.name.as_deref(), Some("GPT-6.4"));
+        assert_eq!(ans.context, Some(258_400));
+        assert_eq!(ans.tier.as_deref(), Some("plus"));
+
+        let mut ask_events = Vec::new();
+        backend.turn(Some("gpt-6.4-mini"), "ask-me", &input, &mut |ev| ask_events.push(ev)).unwrap();
+        assert!(ask_events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "ask_question")));
+        assert!(ask_events.iter().any(|e| matches!(e, PassEvent::ToolEnd { output, .. } if output == "North")));
+        assert!(ask_events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta == "Picked North")));
+
+        let err = backend.turn(None, "rate-limit", &input, &mut |_| {}).unwrap_err();
+        assert!(crate::quota::looks_like_quota_error(&err), "{err}");
+
+        backend.shut_down();
+    }
+}

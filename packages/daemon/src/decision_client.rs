@@ -653,6 +653,7 @@ impl DecisionClient {
                 let found = self.probe_llama_cached().into_iter().find(|m| m.id == model_id);
                 return Some(Answering {
                     cloud: false,
+                    runtime: None,
                     name: Some(found.as_ref().map_or_else(|| model_id.to_string(), |m| m.name.clone())),
                     context: found.and_then(|m| m.context),
                     tier: None,
@@ -662,16 +663,17 @@ impl DecisionClient {
             if spec == format!("google/{GOOGLE_MODEL_ID}") {
                 return Some(Answering {
                     cloud: true,
+                    runtime: None,
                     name: Some(GOOGLE_MODEL_NAME.to_string()),
                     context: Some(GOOGLE_CONTEXT_WINDOW),
                     tier: None,
                     chosen: Some(spec),
                 });
             }
-            return Some(Answering { cloud: true, name: Some(spec.clone()), context: None, tier: None, chosen: Some(spec) });
+            return Some(Answering { cloud: true, runtime: None, name: Some(spec.clone()), context: None, tier: None, chosen: Some(spec) });
         }
         let picked = self.probe_llama_cached().into_iter().next()?;
-        Some(Answering { cloud: false, name: Some(picked.name), context: picked.context, tier: None, chosen: None })
+        Some(Answering { cloud: false, runtime: None, name: Some(picked.name), context: picked.context, tier: None, chosen: None })
     }
 
     pub fn decide(&self, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {

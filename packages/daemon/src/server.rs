@@ -82,6 +82,14 @@ fn answering(host: &ConversationHost) -> Value {
     crate::turn::model_json(host.answering())
 }
 
+fn model_order_json(host: &ConversationHost) -> Value {
+    Value::Array(host.model_order().into_iter().map(|rt| json!(rt.as_str())).collect())
+}
+
+fn runtimes_json(host: &ConversationHost) -> Value {
+    Value::Array(host.runtimes().into_iter().map(|rt| rt.to_json()).collect())
+}
+
 fn deciding(host: &ConversationHost) -> Value {
     crate::turn::model_json(host.deciding())
 }
@@ -98,6 +106,7 @@ enum Route {
     Status,
     Ghost,
     ModelPut,
+    ModelOrderPut,
     DecisionModelPut,
     InstructionsGet,
     InstructionsPut,
@@ -171,6 +180,7 @@ routes! {
     ["api", "push", "test"] => { "POST" => Matched::Found(Route::PushTest) },
     ["api", "ghost"] => { "GET" => Matched::Found(Route::Ghost) },
     ["api", "ghost", "model"] => { "PUT" => Matched::Found(Route::ModelPut) },
+    ["api", "ghost", "model-order"] => { "PUT" => Matched::Found(Route::ModelOrderPut) },
     ["api", "ghost", "decision-model"] => { "PUT" => Matched::Found(Route::DecisionModelPut) },
     ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
     ["api", "decide"] => { "POST" => Matched::Found(Route::Decide) },
@@ -404,23 +414,36 @@ impl Shared {
                     "owner": identity.owner,
                     "machine": identity.machine,
                     "model": answering(&options.host),
+                    "modelOrder": model_order_json(&options.host),
+                    "runtimes": runtimes_json(&options.host),
                     "decisionModel": deciding(&options.host),
                     "notes": { "path": notes.to_string_lossy() },
                     "usage": options.host.spent(),
                 }))
             }
             Route::ModelPut => {
-                let named = context
-                    .body()?
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .and_then(crate::config::model_choice)
-                    .ok_or_else(|| GhostError::invalid("model must be \"default\", \"local\", \"agy\", or a valid model id."))?;
+                let named = context.body()?.get("model").and_then(Value::as_str).and_then(crate::config::model_choice).ok_or_else(|| {
+                    GhostError::invalid("model must be \"default\", \"local\", \"agy\", \"claude\", \"codex\", or a valid model id.")
+                })?;
                 // Saved first: a choice that could not be kept is not made.
                 crate::config::save_model(&options.env, &options.home, named.as_deref())
                     .map_err(|error| GhostError::new("config_unwritable", error, 500))?;
                 options.host.choose_model(named);
                 ok(json!({ "model": answering(&options.host) }))
+            }
+            Route::ModelOrderPut => {
+                let order = context.body()?.get("order").and_then(crate::config::model_order_choice).ok_or_else(|| {
+                    GhostError::invalid("order must be \"default\", null, or a non-empty list of unique runtimes (local, agy, claude, codex).")
+                })?;
+                // Saved first: a choice that could not be kept is not made.
+                crate::config::save_model_order(&options.env, &options.home, order.as_deref())
+                    .map_err(|error| GhostError::new("config_unwritable", error, 500))?;
+                options.host.choose_model_order(order);
+                ok(json!({
+                    "modelOrder": model_order_json(&options.host),
+                    "model": answering(&options.host),
+                    "runtimes": runtimes_json(&options.host),
+                }))
             }
             Route::DecisionModelPut => {
                 let named = context

@@ -2,7 +2,7 @@
 
 **No release, and no publish of the page, without the owner's go. Read `docs/status.md` before starting anything.**
 
-Local Omarchy-native AI daemon and assistant: one ghost per machine, with an always-on pure-Rust decision engine powering the **For you** bar badge, grouped triage card, 1-click reversible actions, and Undo ledger over local-first data, plus dual conversational backends — a pure-Rust local five-tool agent (`omarchy-local-ai` / `llama.cpp`) and Omarchy's `agy` over ACP (`ghost-bar`, `ghost` CLI, and `summonghost.com` over Tailscale).
+Local Omarchy-native AI daemon and assistant: one ghost per machine, with an always-on pure-Rust decision engine powering the **For you** bar badge, grouped triage card, 1-click reversible actions, and Undo ledger over local-first data, plus quota-aware multi-runtime conversational backends — a pure-Rust local five-tool agent (`omarchy-local-ai` / `llama.cpp`) and Omarchy's installed `agy` (ACP), `claude` (`stream-json`), and `codex` (`app-server`) CLIs (`ghost-bar`, `ghost` CLI, and `summonghost.com` over Tailscale).
 
 ## Authoritative contract
 
@@ -15,7 +15,7 @@ Local Omarchy-native AI daemon and assistant: one ghost per machine, with an alw
 | `owner` | The one person this machine and its ghost belong to; there is no other user role. |
 | `ghost` | The machine's one assistant, with no name of its own ("the ghost of dous on alarm"), reached from elsewhere over Tailscale. |
 | `ghost home` | `~/.local/share/ghost/` (layout in `CONTRACTS.md`). Contains `instructions.md` (how the ghost writes and shows things, plus the owner's standing instructions) and `conversation/`. |
-| `agent` (`local` / `agy`) | Conversational passes run either on a pure-Rust local five-tool agent (`local_turn.rs` + `omarchy_engine.rs`: `bash`, `read_file`, `edit_file`, `write_file`, `ask_question` over `omarchy-local-ai` or standalone `llama.cpp`) or on Omarchy's installed `agy` over ACP (`agy_turn.rs`, resuming via `conversation/.agy-session`). Default prefers local and falls back to `agy`; `ghost model` pins either. |
+| `agent` (`local` / `agy` / `claude` / `codex`) | Conversational passes run across a pure-Rust local five-tool agent (`local_turn.rs` + `omarchy_engine.rs`) and Omarchy's installed CLIs: `agy` ACP (`agy_turn.rs`, `.agy-session`), Claude Code `stream-json` (`claude_turn.rs`, `.claude-session`), and Codex `app-server` (`codex_turn.rs`, `.codex-session`). Default walks `modelOrder` (`local → agy → claude → codex`), skipping runtimes exhausted in Omarchy usage state (`quota.rs`) and failing over live on rate limits; `ghost model` pins any runtime/model and `ghost model order` reorders fallback priority. |
 | `decision model` | Pure-Rust classifier engine (`decision_client.rs` over `libcurl`) running local native `llama.cpp` decision models (`/v1/systemone`) or `google/gemini-decision-1` (`v1beta/decisions`) for `ghost decide` and ambient **For you** triage. |
 | `daemon` (`ghostd`) | The HTTP API that owns the conversation, inbox watchers, source pollers, and **For you** triage. |
 | `bar` (`ghost-bar`) | The prompt near the bottom of the screen with the answer above it, a client of `ghostd`. Ghost has no window. |

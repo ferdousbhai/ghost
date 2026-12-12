@@ -255,7 +255,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     assert!(
         refused.starts_with("Nothing was saved: ")
             && refused.ends_with(
-                "unknown \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"decisionModel\", \"ghost\", \"events\", \"sources\"."
+                "unknown \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"modelOrder\", \"decisionModel\", \"ghost\", \"events\", \"sources\"."
             ),
         "{refused}"
     );

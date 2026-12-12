@@ -14,21 +14,27 @@ nor a standalone coding CLI covers. Current direction (pivoted 2026-12-11):
   fallback, powering `ghost decide`, `POST /api/decide`, and the **For you**
   bar badge + grouped card + 1-click reversible actions + Undo ledger
   (`for_you.rs`, `sources_poll.rs`).
-- **Dual pure-Rust local agent + `agy` ACP overlay:** `ghost-bar`, `ghost say`,
-  and `summonghost.com` run conversational turns either on a pure-Rust local
-  five-tool agent (`local_turn.rs` + `omarchy_engine.rs` over `http::send`:
-  `bash`, `read_file`, `edit_file`, `write_file`, `ask_question`, supporting
-  both `omarchy-local-ai` local/paired models and standalone `llama.cpp` chat
-  servers with sliding-window history replay) or on Omarchy's installed `agy`
-  binary over the official Agent Client Protocol (`agy acp` stdio JSON-RPC via
-  `agy_turn.rs`, resuming through `conversation/.agy-session`, delivering
-  persona via `_meta.antigravity.systemPrompt.append`, native ACP `image`
-  blocks, live thoughts, native ACP `ask_question` elicitations, and UI support
-  for all 15 `agy` tools). Default prefers a configured local model and
-  automatically falls back to `agy`; `ghost model local|local/<recipe>|llama.cpp/<id>|agy|<agy-id>|default`
-  pins or resets the choice. Ghost never bundles `agy`, and its Node.js
-  provider bridge (`packages/provider`), OAuth/login UX, custom handoffs,
-  `session_stop` hooks, and custom `ghost-job-*` worker orchestration stay removed.
+- **Quota-aware multi-runtime overlay (`local → agy → claude → codex`):**
+  `ghost-bar`, `ghost say`, and `summonghost.com` run conversational turns
+  across a pure-Rust local five-tool agent (`local_turn.rs` +
+  `omarchy_engine.rs`: `bash`, `read_file`, `edit_file`, `write_file`,
+  `ask_question` over `omarchy-local-ai` or standalone `llama.cpp`) and
+  Omarchy's installed agent CLIs over their official stdio protocols — **`agy`**
+  ACP (`agy_turn.rs`, `.agy-session`), **Claude Code** `stream-json`
+  (`claude_turn.rs`, `.claude-session`), and **Codex CLI** `app-server`
+  (`codex_turn.rs`, `.codex-session`) — all sharing native image attachments,
+  live thoughts, normalized tool cards, Sources/Documents tracking, and live
+  mid-turn owner elicitations (`ask_question` / `AskUserQuestion` /
+  `requestUserInput`). Automatic default walks configurable `modelOrder`
+  (default `local → agy → claude → codex`), reads Omarchy's token quota files
+  (`quota.rs`), skips exhausted runtimes, fails over live on pre-output quota
+  rejections, and carries `<prior-conversation>` context across switches.
+  `ghost model …` pins any runtime/model, `ghost model order …` and the widget
+  card reorder priority, and `render_persona` injects a dynamic
+  `## Decision model` section telling the agent whether `ghost decide` is live.
+  Ghost never bundles any CLI, and its Node.js provider bridge
+  (`packages/provider`), OAuth/login UX, custom handoffs, `session_stop` hooks,
+  and custom `ghost-job-*` worker orchestration stay removed.
 - **Remote & phone reach kept:** `packages/web` (`summonghost.com`), Web Push
   alerts (`push.rs`), and Tailscale multi-machine support (`ghost use`,
   `remote.rs`, `ghosts.rs`) remain first-class.
@@ -47,6 +53,16 @@ Git history.
 
 ## Proven on real data
 
+- **Live multi-runtime (`agy` + `claude` + `codex`) & Omarchy quota canary (2026-12-12):**
+  verified `ghostd` + `ghost` end-to-end against real `/usr/bin/agy`,
+  `/usr/bin/claude` (`stream-json`), and `/usr/bin/codex` (`app-server`) with
+  real Omarchy usage state (`local → agy (57%) → claude (90%, Max 20x) → codex (100%, Free)`),
+  live `ghost model order` reordering/reset and `state.json` publishing,
+  real `Bash` / `commandExecution` tool execution with Sources cards,
+  cross-runtime `<prior-conversation>` handoff from Claude to Codex,
+  `.claude-session` / `.codex-session` persistence, and dynamic
+  `## Decision model` prompt awareness (`None configured` and
+  `google/gemini-decision-1`).
 - **Live `agy` ACP + `google/gemini-decision-1` scratch canary (2026-12-11):**
   verified release `ghostd` + `ghost` end-to-end against real `/usr/bin/agy`
   (`agy models`, `agy acp` session create/resume, `read_file` over `Documents/Notes`

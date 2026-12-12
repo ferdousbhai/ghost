@@ -24,20 +24,7 @@ decision-filtered **For you** triage over local-first personal data. The owner's
 data stays in the products that hold it, each with its own app; the ghost
 reaches it through each product's command line and skill, and Ghost keeps no
 second view of it. What an answer shows is what the ghost looked at for it, as
-cards under it ([Sources](#sources)). Conversational turns run either on a
-**local model** (pure-Rust OpenAI-compatible SSE client with five tools —
-`bash`, `read_file`, `edit_file`, `write_file`, `ask_question` — talking to
-Omarchy's local AI engine `omarchy-local-ai` / paired tailnet models or a
-standalone `llama.cpp` server) or via Omarchy's installed `agy` binary over the
-official Agent Client Protocol (`agy acp --disable-telemetry --add-dir <Documents>`,
-JSON-RPC 2.0 over stdio, resuming via `conversation/.agy-session` so `agy` owns
-OAuth sign-in, caching, compaction, skills, subagents, and its 15 tools; Ghost
-never bundles `agy`). By default Ghost prefers a configured local model and
-automatically falls back to `agy` when none is set up ([What answers](#what-answers)). Decision-model
-classification (`POST /api/decide`, `ghost decide`, and ambient **For you**)
-runs directly in Rust (`decision_client.rs`) over `libcurl`, talking to local
-`llama.cpp` servers or `google/gemini-decision-1` with zero Node.js dependency
-([Decision model](#decision-model)).
+cards under it ([Sources](#sources)). Conversational turns run on a **local model** (pure-Rust OpenAI-compatible SSE client with five tools — `bash`, `read_file`, `edit_file`, `write_file`, `ask_question` — talking to Omarchy's local AI engine `omarchy-local-ai` / paired tailnet models or a standalone `llama.cpp` server) or via Omarchy's installed agent CLIs over their official stdio protocols: **`agy`** (`agy acp`, ACP JSON-RPC 2.0, `conversation/.agy-session`), **Claude Code** (`claude -p --input-format stream-json --output-format stream-json`, `conversation/.claude-session`), and **Codex CLI** (`codex app-server --stdio`, JSON-RPC 2.0, `conversation/.codex-session`). Each installed CLI owns its own sign-in, caching, compaction, skills, and tools; Ghost never bundles them or scrapes credentials. By default Ghost walks a configurable priority order (`modelOrder`, default `local → agy → claude → codex`), reads Omarchy's per-agent token quota state, skips runtimes whose quota is exhausted, and fails over cleanly when a runtime hits a live quota limit ([What answers](#what-answers)). Decision-model classification (`POST /api/decide`, `ghost decide`, and ambient **For you**) runs directly in Rust (`decision_client.rs`) over `libcurl`, talking to local `llama.cpp` servers or `google/gemini-decision-1` with zero Node.js dependency ([Decision model](#decision-model)).
 `ghostd` owns the conversation and its state transitions; the bar and CLI are
 clients. The daemon binds `127.0.0.1` only (no setting moves it) and serves no
 web page; remote access is over an explicit Tailscale Serve address, to the
@@ -326,8 +313,9 @@ when idle, hovering shows a quiet
 tooltip. Right-clicking opens the pinned settings card showing what answers,
 any open question, running turn status with Stop, a `restartNeeded` notice with
 Restart (`systemctl --user restart ghostd.service` when idle), a Model selector
-(`Default`, `Local`, `agy`, and available local + `agy` models from
-`ghost model list --json`), a
+(`Default`, `Local`, `agy`, `Claude`, `Codex`, the configurable quota fallback
+order with remaining Omarchy quota % and ↑/↓ reorder controls via
+`ghost model order`, and available models from `ghost model list --json`), a
 Decision model selector (`Local`, reachable `llama.cpp` models, and
 `google/gemini-decision-1` from `ghost decide model list --json`), and
 Tailscale reach with its copyable link.
@@ -339,12 +327,11 @@ ghost stands in `$XDG_RUNTIME_DIR/ghost/state.json` (a 0700 directory, the
 file 0600, replaced whole), whenever that changes and every half minute, and
 removes it as it stops; the widget watches the file, and one older than two
 minutes means the daemon is gone. It holds
-`{ at, model, decisionModel, running, doing, question, unread, inbox, forYou, restartNeeded }`:
-`at` in seconds, `model` and `decisionModel` as in `GET /api/ghost`, `doing`
-what a turn is on (a concise summary of any active `agy` tool — `bash`,
-`read_file`, `write_file`, `edit_file`, `search_web`, `update_steps`,
-`ask_question`, `manage_task`, `define_subagent`, `invoke_subagent`,
-`manage_subagents`, `send_message`, `schedule`, `run_workflow`, `swarm` — or
+`{ at, model, modelOrder, runtimes, decisionModel, running, doing, question, unread, inbox, forYou, restartNeeded }`:
+`at` in seconds, `model`, `modelOrder`, `runtimes`, and `decisionModel` as in `GET /api/ghost`, `doing`
+what a turn is on (a concise summary of any active tool across `local`, `agy`,
+`claude`, or `codex` — normalized to `bash`, `read_file`, `write_file`,
+`edit_file`, `search_web`, `update_steps`, `ask_question`, etc. — or
 `Thinking: ` or `Writing: ` and the last line of that
 so far, 200 characters at most, told about once a second), `question` as in
 `GET /api/conversation`, `inbox` how many things wait in the [inbox](#inbox),
@@ -631,8 +618,9 @@ Route parsing, validation, status codes, and reverse states are executable in
 | Route | Contract |
 |---|---|
 | `GET /api/status` | `{ version, source: { commit, root }, startedAt, restartNeeded }`. `root` is the git root of the running executable, or `null` for the packaged install. `restartNeeded` is true once the code on disk is not what runs: an install or a build rewrote the running executable after `startedAt` (its ctime, which a package cannot backdate); a commit that was not built changes nothing that runs. Updates belong to Omarchy's package manager; Ghost neither polls releases nor applies updates. |
-| `GET /api/ghost` | `{ owner, machine, model, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what local models, `agy`, and decision models were asked since ghostd started, in tokens and dollars; `model` is `false` when no model can answer the current choice, or `{ where, name, chosen, context?, tier? }` where `where` is `"local"` or `"cloud"`, `name` is the display name when known, `chosen` is the configured selection or null for automatic default, and optional `context` / `tier` come from the local engine or ACP handshake; `decisionModel` has the same shape for [Decision model](#decision-model), where `where` is `local` or `cloud` and `chosen` may name `llama.cpp/<model>` or `google/gemini-decision-1`). |
-| `PUT /api/ghost/model` | `{ model: "default" \| "local" \| "local/<recipe>" \| "llama.cpp/<id>" \| "agy" \| "<agy-id>" }` → `{ model }` as above: the owner's model choice, saved in the config's `model` key (`"default"` removes the key) before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
+| `GET /api/ghost` | `{ owner, machine, model, modelOrder, runtimes, decisionModel, notes: { path }, usage: { requests, input, cacheRead, cacheWrite, output, cost } }` (`usage` is what conversational and decision models were asked since ghostd started, in tokens and dollars; `model` is `false` when no model can answer the current choice, or `{ where, name, chosen, runtime?, context?, tier? }` where `where` is `"local"` or `"cloud"`, `runtime` is `"local" \| "agy" \| "claude" \| "codex"` when known, `name` is the display name when known, `chosen` is the configured selection or null for automatic default, and optional `context` / `tier` come from the engine, CLI handshake, or Omarchy usage state; `modelOrder` is the effective fallback priority list of runtime names, default `["local", "agy", "claude", "codex"]`; `runtimes` lists `{ id, available, active, exhausted, remainingPercent?, resetsAt?, tier? }` in `modelOrder` order; `decisionModel` has the same `model` shape for [Decision model](#decision-model), where `where` is `local` or `cloud` and `chosen` may name `llama.cpp/<model>` or `google/gemini-decision-1`). |
+| `PUT /api/ghost/model` | `{ model: "default" \| "local" \| "local/<recipe>" \| "llama.cpp/<id>" \| "agy" \| "agy/<id>" \| "claude" \| "claude/<id>" \| "codex" \| "codex/<id>" \| "<agy-id>" }` → `{ model }` as above: the owner's model choice, saved in the config's `model` key (`"default"` removes the key) before it takes effect, from the next pass on. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
+| `PUT /api/ghost/model-order` | `{ order: ["local" \| "agy" \| "claude" \| "codex", ...] \| "default" \| null }` → `{ modelOrder, model, runtimes }`: the owner's automatic fallback priority order, saved in the config's `modelOrder` key (`"default"`, `null`, or the default list removes the key) before it takes effect. Must be a non-empty list of unique runtime names. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `PUT /api/ghost/decision-model` | `{ model: "local" \| "<provider>/<model>" }` → `{ decisionModel }` as above: the owner's choice of [decision model](#decision-model) (local auto, `llama.cpp/<model>`, or `google/gemini-decision-1`), saved in the config's `decisionModel` key before it takes effect. A config that cannot be written is `500 config_unwritable`, and nothing changes. |
 | `GET\|PUT /api/instructions` | Read or atomically replace the instructions file; the write refuses an oversize body, the read serves one so it can be shortened. |
 | `POST /api/decide` | `{ state, images?, questions }` or `{ items, questions }` (up to 4 MiB, 1–200 items, 1–64 typed `choice` / `bool` / `score` questions) → `{ model, where, answers, usage }` for a single `state` or `{ model, where, results: [{ ok, answers?, error? }], usage }` for `items`. Runs directly in Rust on the configured [decision model](#decision-model) without taking conversation admission (so a running turn can call it); `409 no_decision_model` when none is available, `502 decision_failed` on provider failure. |
@@ -740,7 +728,7 @@ ghosts but this command and the bar's offer, when they are run; none of it
 needs a daemon on this machine.
 
 The bar offers the same on a machine with no `ghost` address, no local model,
-and no `agy` installed, choosing and saving through `ghostd::ghosts` (see
+and no installed agent CLI (`agy`, `claude`, `codex`), choosing and saving through `ghostd::ghosts` (see
 [`packages/bar/README.md`](packages/bar/README.md)).
 
 With it set, every request of both clients goes to that address and none to
@@ -793,7 +781,8 @@ daemon; they are prompt-visible contract text like the policy sections.
 
 ## Limits and credentials
 
-`agy` manages its own sign-in and session credentials. For the optional cloud
+`agy`, `claude`, and `codex` each manage their own sign-in, session credentials,
+and Omarchy account usage state. For the optional cloud
 decision model `google/gemini-decision-1`, Ghost resolves a Google API key in
 pure Rust from `GEMINI_API_KEY`, `GOOGLE_API_KEY`,
 `~/.config/ghost/gemini-api-key` (mode `0600`), or a read-only fallback on
@@ -814,8 +803,12 @@ runtime dependency. Removing it preserves owner data.
   persona prompt, configuration, authentication, the conversation transcript,
   the pure-Rust local agent ([`local_turn.rs`](packages/daemon/src/local_turn.rs),
   [`omarchy_engine.rs`](packages/daemon/src/omarchy_engine.rs)), the `agy` ACP
-  turn adapter ([`agy_turn.rs`](packages/daemon/src/agy_turn.rs)), the dual
-  answerer dispatcher ([`answerer.rs`](packages/daemon/src/answerer.rs)),
+  turn adapter ([`agy_turn.rs`](packages/daemon/src/agy_turn.rs)), the Claude Code
+  `stream-json` adapter ([`claude_turn.rs`](packages/daemon/src/claude_turn.rs)),
+  the Codex `app-server` adapter ([`codex_turn.rs`](packages/daemon/src/codex_turn.rs)),
+  Omarchy quota tracking ([`quota.rs`](packages/daemon/src/quota.rs)), the
+  quota-aware multi-runtime answerer dispatcher
+  ([`answerer.rs`](packages/daemon/src/answerer.rs)),
   the pure-Rust decision-model engine
   ([`decision_client.rs`](packages/daemon/src/decision_client.rs)), inbox
   watchers, periodic source pollers, **For you** triage + action ledger, HTTP,
@@ -856,35 +849,53 @@ Chromium over loopback CDP, each task in its own tab under one owner-wide
 
 ### What answers
 
-Ghost answers conversational turns with either a **local model** (pure Rust,
-zero Node.js) or Omarchy's installed **`agy`** binary over the official **Agent
-Client Protocol** ([`answerer.rs`](packages/daemon/src/answerer.rs)).
+Ghost answers conversational turns with a **local model** (pure Rust, zero
+Node.js) or Omarchy's installed agent CLIs — **`agy`** (ACP), **Claude Code**
+(`claude`, `stream-json`), and **Codex CLI** (`codex`, `app-server`) — selected
+through [`answerer.rs`](packages/daemon/src/answerer.rs) and
+[`quota.rs`](packages/daemon/src/quota.rs).
 
-#### Model selection
+#### Model selection and quota-aware order
 
-Configured by `"model"` in `~/.config/ghost/config.json` (changed via
-`ghost model …`, `PUT /api/ghost/model`, or the widget card; bare `"cloud"` is
-refused):
+Configured by `"model"` and `"modelOrder"` in `~/.config/ghost/config.json`
+(changed via `ghost model …`, `ghost model order …`, `PUT /api/ghost/model`,
+`PUT /api/ghost/model-order`, or the widget card; bare `"cloud"` is refused):
 
-1. **Automatic default (`"model"` absent or `"default"`):** prefers a local
-   model when available — first Omarchy's local AI engine (`omarchy-local-ai`,
-   local or paired tailnet text model), then a reachable standalone `llama.cpp`
-   chat model (`LLAMA_BASE_URL`, default `http://127.0.0.1:9931`, skipping
-   decision-only models) — and automatically falls back to `agy` when no local
-   model is set up.
+1. **Automatic default (`"model"` absent or `"default"`):** walks `"modelOrder"`
+   (default `["local", "agy", "claude", "codex"]`). For each runtime in order:
+   - `local` qualifies when Omarchy's local AI engine (`omarchy-local-ai`, local
+     or paired tailnet text model) or a reachable standalone `llama.cpp` chat
+     model (`LLAMA_BASE_URL`, default `http://127.0.0.1:9931`, skipping
+     decision-only models) is ready.
+   - `agy`, `claude`, and `codex` qualify when their binary is installed AND
+     their token quota is not exhausted according to Omarchy's usage state
+     (`$XDG_STATE_HOME/omarchy/agents/usage/{agy,claude,codex}.json`, ignoring
+     expired `resetsAt` windows and evaluating general session/weekly/window
+     limits at `percent >= 0.995`) or a recent live rate-limit cooldown.
+   - If a selected cloud runtime hits a live quota/rate-limit error before
+     emitting output, Ghost records a cooldown, triggers a best-effort detached
+     `omarchy agent usage update --limits-only <agent>` refresh, and
+     automatically fails over to the next available runtime in `modelOrder`.
+   - When switching or failing over to a CLI runtime that has no session file
+     yet on an existing conversation, Ghost prepends a bounded
+     `<prior-conversation>` handoff slice from `.conversation.jsonl` on that
+     first pass so context carries across runtimes.
 2. **Local pinned (`"local"`, `"local/<recipe>"`, `"llama.cpp/<id>"`):** stays
-   strictly local and never falls back to `agy` / cloud. `"local"` picks
+   strictly local and never falls back to cloud runtimes. `"local"` picks
    Omarchy's default/active local text model, else a standalone `llama.cpp` chat
    model; `"local/<recipe>"` (including paired `<host>/<recipe>`) pins one
    Omarchy model; `"llama.cpp/<id>"` pins one standalone `llama.cpp` chat model.
-3. **`agy` pinned (`"agy"` or `<agy-id>`):** runs through `agy acp` (using
-   `agy`'s own default model for `"agy"`, or `session/set_model` for a model id
-   from `agy models`).
+3. **CLI runtime pinned (`"agy"`, `"agy/<id>"`, `"<agy-id>"`, `"claude"`,
+   `"claude/<id>"`, `"codex"`, `"codex/<id>"`):** runs strictly on the named
+   runtime (never silently falling back to another runtime), using that CLI's
+   default model when no `<id>` is given or pinning `<id>`.
 
-`ghost model list` lists all available local models (`local/<recipe>`,
-`llama.cpp/<id>`) and `agy` models (`<id>`). When nothing can answer the current
-selection, `GET /api/ghost` reports `model: false` and turns fail with
-`NO_MODEL` (or a selection-specific hint).
+`ghost model list` lists all available models across installed runtimes
+(`local/<recipe>`, `llama.cpp/<id>`, `agy` ids, `claude/<id>`, `codex/<id>`).
+`ghost model order` shows or updates the fallback priority order (e.g.
+`ghost model order claude agy codex local`, or `ghost model order default`).
+When nothing can answer the current selection, `GET /api/ghost` reports
+`model: false` and turns fail with `NO_MODEL` (or a selection-specific hint).
 
 #### Local model path
 
@@ -987,18 +998,77 @@ caching, compaction, and session storage.
   `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost say` /
   `ghost answer`.
 - **Usage totals:** `ghostd` accumulates token and cost totals reported by
-  local models, `agy` (`session/prompt` `result.usage`), and decision models
-  since daemon start (`usage` in `GET /api/ghost`, one line in `ghost status`;
-  reset on restart).
+  local models, `agy` (`session/prompt` `result.usage`), `claude`, `codex`, and
+  decision models since daemon start (`usage` in `GET /api/ghost`, one line in
+  `ghost status`; reset on restart).
+
+#### Claude Code `stream-json` path
+
+Delegates to Omarchy's installed `claude` binary over its official headless
+bidirectional `stream-json` stdio protocol
+([`claude_turn.rs`](packages/daemon/src/claude_turn.rs), `$GHOST_CLAUDE`
+override for tests):
+
+```sh
+claude -p --input-format stream-json --output-format stream-json --verbose \
+  --include-partial-messages --permission-prompt-tool stdio \
+  --system-prompt-snapshot off --append-system-prompt <persona> \
+  [--add-dir <Documents>] [--resume <session_id>] [--model <id>]
+```
+
+- **Session & persona:** persists `session_id` in `conversation/.claude-session`
+  (trashed on `ghost new --yes`). Reuses a persistent subprocess while `cwd`,
+  persona, and session remain unchanged, recycling cleanly if `instructions.md`
+  or the active decision model changes and falling back to a fresh session once
+  if `--resume` reports a missing session.
+- **Attachments, tools & elicitation:** attaches validated `conversation/attachments/*`
+  images as native base64 Anthropic `image` blocks, streams `thinking_delta`,
+  `text_delta`, `tool_use`, and `tool_result` (normalizing `Bash`→`bash`,
+  `Read`→`read_file`, `Edit`/`MultiEdit`→`edit_file`, `Write`→`write_file`,
+  `WebSearch`→`search_web`, `TodoWrite`→`update_steps`,
+  `AskUserQuestion`→`ask_question`), answers `control_request` `can_use_tool`
+  for `AskUserQuestion` through Ghost's live mid-turn elicitation flow (auto-allowing
+  other tools), detects `rate_limit_event` rejections for quota failover, and
+  cancels via `interrupt` plus a 5 s process-group watchdog.
+
+#### Codex CLI `app-server` path
+
+Delegates to Omarchy's installed `codex` binary over its official stdio
+JSON-RPC `app-server` protocol
+([`codex_turn.rs`](packages/daemon/src/codex_turn.rs), `$GHOST_CODEX` override
+for tests):
+
+```sh
+codex app-server --stdio
+```
+
+- **Session & persona:** initializes with `initialize` / `initialized` /
+  `model/list`, persists `thread.id` in `conversation/.codex-session` (trashed on
+  `ghost new --yes`), and opens or resumes via `thread/start` / `thread/resume`
+  with `approvalPolicy: "never"`, `sandbox: "danger-full-access"`, and
+  `developerInstructions: <persona>`.
+- **Attachments, tools & elicitation:** attaches validated
+  `conversation/attachments/*` images as native `localImage` turn inputs,
+  streams `item/agentMessage/delta`, `item/reasoning/*Delta`, `item/started`,
+  `item/*/outputDelta`, `item/completed` (normalizing `commandExecution`→`bash`,
+  `fileChange`→`edit_file`, `webSearch`→`search_web`, `imageView`→`read_file`,
+  `collabAgentToolCall`→`invoke_subagent`), handles
+  `item/tool/requestUserInput` via Ghost's live mid-turn elicitation flow
+  (auto-accepting server approval requests), records `thread/tokenUsage/updated`
+  and `account/updated`, and cancels via `turn/interrupt` plus a 5 s
+  process-group watchdog.
 
 ### Decision model
 
-Alongside `agy` for conversational turns, Ghost runs a pure-Rust **decision
+Alongside conversational runtimes, Ghost runs a pure-Rust **decision
 model** engine ([`decision_client.rs`](packages/daemon/src/decision_client.rs))
 over `http::send` (`libcurl`) that answers typed `choice`, `bool`, and `score`
 questions about structured JSON items in a single forward pass with calibrated
 probabilities and zero generated prose. Both `POST /api/decide` (`ghost decide`)
-and ambient [For you](#for-you) triage use it.
+and ambient [For you](#for-you) triage use it. Ghost's rendered system prompt
+includes a concise dynamic `## Decision model` section telling the active
+conversational agent whether a decision model is live (and whether it is local
+or cloud) or unconfigured, pointing to `ghost decide` and `ghost help decide`.
 
 Which decision model runs is configured independently from `model` by the
 optional `"decisionModel"` key in `~/.config/ghost/config.json` (changed via
