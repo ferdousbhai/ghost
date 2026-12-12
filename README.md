@@ -1,40 +1,35 @@
 # Ghost
 
-> **Pivoted on 2026-12-11:** sharp local **For you** triage + pure-Rust decision
-> engine + quota-aware multi-runtime turns (`local → agy → claude → codex`). See
-> [docs/status.md](https://github.com/ferdousbhai/ghost/blob/master/docs/status.md).
+Always-on local AI daemon (`ghostd`, native Rust, zero Node.js) over your own local-first data: mail, chats, calendar, reminders, notes, and GitHub. Built for [Omarchy](https://omarchy.org).
 
-**Your always-on local ghost over your own data: mail, chats, calendar,
-reminders, notes, and GitHub.** Ghost runs on [Omarchy](https://omarchy.org)
-as a lightweight native Rust daemon (`ghostd`, zero Node.js dependency) paired
-with a fast cloud or local decision model (`google/gemini-decision-1` or a
-native `llama.cpp` `/v1/systemone` model) that curates a live **For you** badge,
-grouped triage card, 1-click reversible actions, and Undo ledger right in the
-Omarchy bar. Conversational turns run across a pure-Rust local five-tool agent
-and Omarchy's installed agent CLIs (`agy` ACP, Claude Code `stream-json`, and
-Codex `app-server`) in a configurable, Omarchy-quota-aware priority order
-through the bottom-of-screen bar (`ghost-bar`), the terminal (`ghost`), or your
-phone ([summonghost.com](https://summonghost.com) over Tailscale).
-
-Talk to it from its bar at the bottom of the screen or the terminal; a ghost
-has one conversation, and every surface is in it:
+What sets Ghost apart:
+- **Pure-Rust decision engine and For you hub**: a local `llama.cpp` `/v1/systemone` model or `google/gemini-decision-1` scores incoming items once into a bar badge, grouped triage card, 1-click reversible actions, and Undo ledger without stuffing raw inboxes into an LLM prompt.
+- **Quota-aware multi-runtime turns**: runs a pure-Rust five-tool local agent (`omarchy-local-ai` / `llama.cpp`) and Omarchy's installed CLIs (`agy` ACP, Claude Code `stream-json`, Codex `app-server`) in configurable `modelOrder` (`local -> agy -> claude -> codex`), skipping exhausted Omarchy quotas and failing over live.
+- **One continuous conversation, parallel execution lanes**: reached from the bottom-of-screen GTK4 bar (`ghost-bar`), terminal (`ghost`), or phone ([summonghost.com](https://summonghost.com) over Tailscale Serve); up to 3 lanes run concurrently without manual thread switching.
+- **Plain Markdown memory**: `Notes/` and `Reminders/` live in XDG Documents, owned by you and never indexed or injected into prompts.
 
 ```sh
 ghost for-you
 ghost say "What should I focus on today?"
-ghost say "Continue that thought."
+ghost say --aside "Quick unrelated check"
 ```
 
-Notes and reminders are plain Markdown in the owner's Documents directory,
-never indexed or injected. A ghost can maintain its own code
-([docs/self-maintenance.md](docs/self-maintenance.md)), and the
-[summonghost.com](https://summonghost.com) page
-([`packages/web`](packages/web/README.md)) reaches it from a phone over an
-opt-in Tailscale Serve address.
+## Index
 
-Install it from Omarchy's package repository with `omarchy pkg add ghost`,
-then follow [getting started](docs/getting-started.md) (ten minutes) to start
-it and have a first conversation. The stable boundaries, and why they are
-where they are, are in [CONTRACTS.md](CONTRACTS.md).
+| Path | Owns |
+|---|---|
+| [CONTRACTS.md](CONTRACTS.md) | Stable wire, home layout, lane, runtime, decision-model, and lifecycle contracts |
+| [AGENTS.md](AGENTS.md) | Working rules, commands, gate, and safety gotchas |
+| [docs/getting-started.md](docs/getting-started.md) | Install, setup, watchers, remote machines, and troubleshooting |
+| [docs/status.md](docs/status.md) | Current direction, proven vs unproven areas, compatibility notes |
+| [docs/mobile.md](docs/mobile.md) | Phone access and Web Push over Tailscale Serve |
+| [docs/self-maintenance.md](docs/self-maintenance.md) | Running from a checkout, canary testing, transient-unit restarts, rollback |
+| `packages/daemon/` | `ghostd` daemon + `ghost` CLI (HTTP/SSE, lanes, local/agy/claude/codex runtimes, decision engine, For you) |
+| [packages/bar/README.md](packages/bar/README.md) | `ghost-bar` GTK4 layer-shell prompt/capsule (omui) and QA harness |
+| `packages/plugin/` | Omarchy shell bar icon, For you hover card, settings card, and completion glow |
+| [packages/web/README.md](packages/web/README.md) | Static `summonghost.com` phone client (no backend) |
+| [packaging/release/README.md](packaging/release/README.md) | Release pipeline and Omarchy package feed |
 
-License: Apache-2.0
+Install on Omarchy with `omarchy pkg add ghost`, then follow [docs/getting-started.md](docs/getting-started.md).
+
+License: Apache-2.0.
