@@ -23,7 +23,7 @@ path = "src/bin/ghost.rs"
 test = false
 
 [dependencies]
-# Key order is kept, so hooks.json is written back as the owner wrote it.
+# Key order is kept, so config.json is written back as the owner wrote it.
 serde_json = { version = "1.0", features = ["preserve_order"] }
 # Process groups, signals, local time.
 libc = "0.2"

@@ -356,11 +356,11 @@ impl Answerer for GhostAnswerer {
                 }
                 match input.route {
                     RoutePreference::Local => {
-                        // Confidential/private data query: prioritize `local` when available and never
-                        // silently overflow a busy `local` slot to a cloud model.
-                        if let Some(pos) = candidates.iter().position(|r| *r == RuntimeKind::Local) {
-                            let local = candidates.remove(pos);
-                            candidates.insert(0, local);
+                        // Confidential/private data query: strictly stay local (fail closed rather than
+                        // sending a privacy-routed turn to a cloud runtime).
+                        candidates.retain(|r| *r == RuntimeKind::Local);
+                        if candidates.is_empty() {
+                            return Err("This turn was routed to a local model for privacy, but no local model is ready (`ghost model` can choose a cloud model explicitly).".to_string());
                         }
                     }
                     RoutePreference::Cloud => {
@@ -409,18 +409,9 @@ impl Answerer for GhostAnswerer {
                 }
                 Err(NO_MODEL.to_string())
             }
-            ModelTarget::LocalAuto => {
-                let _active = ActiveGuard::enter(&self.active_local_turns);
-                self.local.turn(LocalChoice::Auto, input, on_event)
-            }
-            ModelTarget::LocalOmarchy(recipe) => {
-                let _active = ActiveGuard::enter(&self.active_local_turns);
-                self.local.turn(LocalChoice::Omarchy(recipe), input, on_event)
-            }
-            ModelTarget::LocalLlama(id) => {
-                let _active = ActiveGuard::enter(&self.active_local_turns);
-                self.local.turn(LocalChoice::Llama(id), input, on_event)
-            }
+            ModelTarget::LocalAuto => self.run_local_with_history(LocalChoice::Auto, input, on_event),
+            ModelTarget::LocalOmarchy(recipe) => self.run_local_with_history(LocalChoice::Omarchy(recipe), input, on_event),
+            ModelTarget::LocalLlama(id) => self.run_local_with_history(LocalChoice::Llama(id), input, on_event),
             ModelTarget::AgyDefault => {
                 if find_agent(&self.env).is_none() {
                     return Err("`agy` is not installed on this machine (`ghost model default` or `ghost model local` switches to another runtime)."

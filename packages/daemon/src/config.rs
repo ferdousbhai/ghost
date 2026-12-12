@@ -6,7 +6,10 @@ use crate::xdg::{Base, base_dir, expand_home, resolve};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
+
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// The web apps admitted to call this daemon with a tailnet identity (CONTRACTS.md "Daemon HTTP API").
 const DEFAULT_REMOTE_APPS: &[&str] = &["https://summonghost.com"];
@@ -38,7 +41,7 @@ pub struct GhostAddress {
 }
 
 impl GhostAddress {
-    /// A host name, which is `https://` on 443, or an `https://host[:port]` or `http://host[:port]` origin.
+    /// A host name (`https://` on 443), an `https://host[:port]` origin, or loopback `http://127.0.0.1[:port]` / `http://localhost[:port]` (for local stand-in/test harnesses).
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim().to_ascii_lowercase();
         let (tls, authority) = match (text.strip_prefix("https://"), text.strip_prefix("http://")) {
@@ -50,6 +53,9 @@ impl GhostAddress {
             Some((host, port)) => (host, port.parse::<u16>().ok().filter(|port| *port != 0)?),
             None => (authority, if tls { 443 } else { 80 }),
         };
+        if !tls && !matches!(host, "127.0.0.1" | "localhost") {
+            return None;
+        }
         host_ok(host).then(|| Self { tls, host: host.to_string(), port })
     }
 
@@ -131,6 +137,7 @@ fn only_keys(object: &serde_json::Map<String, Value>, known: &[&str], within: &s
 /// A host name in lowercase, or a numeric IPv4 address.
 fn host_ok(host: &str) -> bool {
     !host.is_empty()
+        && !host.contains("..")
         && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
         && !host.starts_with(['.', '-'])
         && !host.ends_with(['.', '-'])
@@ -195,7 +202,7 @@ fn valid_source_name(source: &str) -> bool {
 
 fn parse_source_every(raw: &Value, path: &str) -> Result<Duration, String> {
     let wrong = || format!("{path}: \"sources.<name>.every\" must be a duration from 30s to 24h (like \"5m\", \"1h\", or \"90s\").");
-    let text = raw.as_str().map(str::trim).filter(|s| s.len() >= 2).ok_or_else(wrong)?;
+    let text = raw.as_str().map(str::trim).filter(|s| s.len() >= 2 && s.is_ascii()).ok_or_else(wrong)?;
     let (digits, unit) = text.split_at(text.len() - 1);
     let count: u64 = digits.parse().ok().filter(|n| *n > 0).ok_or_else(wrong)?;
     let multiplier = match unit {
@@ -488,7 +495,8 @@ pub fn model_choice(said: &str) -> Option<Option<String>> {
                 && !named.starts_with(['-', '/'])
                 && !named.ends_with('/')
                 && !named.contains("//")
-                && named.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@~".contains(c));
+                && named.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@~".contains(c))
+                && named.split('/').all(|seg| !seg.is_empty() && !seg.starts_with('-') && seg != "." && seg != "..");
             valid.then(|| Some(named.to_string()))
         }
     }
@@ -500,8 +508,12 @@ pub fn decision_model_choice(said: &str) -> Option<Option<String>> {
         "local" => Some(None),
         named => {
             let (provider, model) = named.split_once('/')?;
-            let plain =
-                |part: &str| !part.is_empty() && !part.starts_with('-') && part.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@~".contains(c));
+            let plain = |part: &str| {
+                !part.is_empty()
+                    && !part.starts_with('-')
+                    && part.chars().all(|c| c.is_ascii_alphanumeric() || "._:-/@~".contains(c))
+                    && part.split('/').all(|seg| !seg.is_empty() && !seg.starts_with('-') && seg != "." && seg != "..")
+            };
             (named.len() <= 160 && plain(provider) && !provider.contains('/') && plain(model)).then(|| Some(named.to_string()))
         }
     }
@@ -512,9 +524,21 @@ pub fn decision_model_choice(said: &str) -> Option<Option<String>> {
 /// A file ghostd would refuse is not rewritten: the error says what is wrong with it.
 fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
-    let path = config_path(env, home);
-    // A link (a dotfiles checkout) is written through, to the file it names.
-    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let raw_path = config_path(env, home);
+    // A link (a dotfiles checkout) is written through, to the file it names (including dangling links).
+    let path = if raw_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        match std::fs::canonicalize(&raw_path) {
+            Ok(real) => real,
+            Err(_) => match std::fs::read_link(&raw_path) {
+                Ok(target) if target.is_absolute() => target,
+                Ok(target) => raw_path.parent().map_or(target.clone(), |p| p.join(target)),
+                Err(_) => raw_path,
+            },
+        }
+    } else {
+        raw_path
+    };
     let shown = path.display().to_string();
     let text = crate::private_file::read_text(&path).map_err(|error| format!("Cannot read {shown}: {error}"))?;
     let mut document: Value = match text.as_deref() {
@@ -668,7 +692,7 @@ mod tests {
             ("beelink.tailnet.ts.net", "https://beelink.tailnet.ts.net", "beelink"),
             (" HTTPS://Beelink.Tailnet.ts.net:443 ", "https://beelink.tailnet.ts.net", "beelink"),
             ("https://beelink.tailnet.ts.net:8443", "https://beelink.tailnet.ts.net:8443", "beelink"),
-            ("http://beelink:80", "http://beelink", "beelink"),
+            ("http://localhost:80", "http://localhost", "localhost"),
             ("http://127.0.0.1:7000", "http://127.0.0.1:7000", "127.0.0.1"),
         ] {
             rewrite(&dir, json!({ "ghost": written }));
@@ -678,6 +702,7 @@ mod tests {
         for refused in [
             json!(""),
             json!("https://"),
+            json!("http://beelink:80"),
             json!("beelink/"),
             json!("https://beelink/api"),
             json!("user@beelink"),

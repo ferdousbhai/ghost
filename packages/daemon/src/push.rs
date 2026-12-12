@@ -167,7 +167,10 @@ fn encrypt(p256dh: &[u8], auth: &[u8], plaintext: &[u8], sender: &[u8; 32], salt
     let key = expand(salt, &ikm, b"Content-Encoding: aes128gcm\0", 16);
     let nonce: [u8; 12] = expand(salt, &ikm, b"Content-Encoding: nonce\0", 12).try_into().expect("12 bytes");
 
-    // One record: the text, then the delimiter that marks it as the last.
+    // One record: the text, then the delimiter that marks it as the last (RFC 8188 single-record limit).
+    if plaintext.len() + 17 > 4096 {
+        return Err("push payload exceeds single-record limit".to_string());
+    }
     let mut record = plaintext.to_vec();
     record.push(2);
     let cipher = Aes128Gcm::new_from_slice(&key).expect("a 16-byte key");
@@ -276,13 +279,13 @@ impl Push {
         crate::xdg::base_dir(env, crate::xdg::Base::State, home).join("ghost").join("push.json")
     }
 
-    fn read(&self) -> Vec<Subscription> {
-        let text = read_text(&self.path).ok().flatten().unwrap_or_default();
+    fn read(&self) -> Result<Vec<Subscription>, String> {
+        let Some(text) = read_text(&self.path).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
         let document = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
-        document["subscriptions"]
+        Ok(document["subscriptions"]
             .as_array()
             .map(|entries| entries.iter().filter_map(|entry| Subscription::parse(entry).ok()).collect())
-            .unwrap_or_default()
+            .unwrap_or_default())
     }
 
     fn write(&self, subscriptions: &[Subscription]) -> Result<(), String> {
@@ -303,14 +306,14 @@ impl Push {
     /// How many devices get alerts.
     #[cfg(test)]
     pub fn count(&self) -> usize {
-        self.read().len()
+        self.read().unwrap_or_default().len()
     }
 
     /// Add a device, or replace what was kept for its endpoint; the newest
     /// `MAX_SUBSCRIPTIONS` are kept.
     pub fn subscribe(&self, subscription: Subscription) -> Result<(), String> {
         let _held = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut kept: Vec<Subscription> = self.read().into_iter().filter(|known| known.endpoint != subscription.endpoint).collect();
+        let mut kept: Vec<Subscription> = self.read()?.into_iter().filter(|known| known.endpoint != subscription.endpoint).collect();
         kept.push(subscription);
         let excess = kept.len().saturating_sub(MAX_SUBSCRIPTIONS);
         self.write(&kept[excess..])
@@ -319,7 +322,7 @@ impl Push {
     /// Forget a device; true when it was known.
     pub fn unsubscribe(&self, endpoint: &str) -> Result<bool, String> {
         let _held = self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let known = self.read();
+        let known = self.read()?;
         let kept: Vec<Subscription> = known.iter().filter(|subscription| subscription.endpoint != endpoint).cloned().collect();
         if kept.len() == known.len() {
             return Ok(false);
@@ -330,7 +333,7 @@ impl Push {
     /// One alert to the device at `endpoint`, waited for: what the app sends
     /// when alerts are turned on, so the owner sees one arrive.
     pub fn test(&self, endpoint: &str, ghost: &str) -> Result<Sent, String> {
-        let known = self.read().into_iter().find(|subscription| subscription.endpoint == endpoint);
+        let known = self.read()?.into_iter().find(|subscription| subscription.endpoint == endpoint);
         let subscription = known.ok_or_else(|| "That device is not subscribed here.".to_string())?;
         let sent =
             (self.sender)(&subscription, &json!({ "title": ghost, "body": "Alerts from this machine reach this device.", "url": Value::Null }));
@@ -343,7 +346,7 @@ impl Push {
     /// Send `payload` (built only when at least one device is subscribed) to every device,
     /// and drop the ones their push service says are gone. Does not wait on the network.
     pub fn notify_with(self: &Arc<Self>, payload: impl FnOnce() -> Value) {
-        let subscriptions = self.read();
+        let subscriptions = self.read().unwrap_or_default();
         if subscriptions.is_empty() {
             return;
         }

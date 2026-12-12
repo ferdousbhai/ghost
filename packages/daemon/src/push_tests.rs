@@ -163,12 +163,12 @@ fn devices_are_kept_privately_replaced_by_endpoint_and_dropped_when_their_servic
     assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
 
-    push.deliver(&push.read(), &json!({ "title": "Boat" }));
+    push.deliver(&push.read().unwrap(), &json!({ "title": "Boat" }));
     let endpoints: Vec<String> = sent.lock().unwrap().iter().map(|(endpoint, _)| endpoint.rsplit('/').next().unwrap().to_string()).collect();
     assert_eq!(endpoints, ["gone", "down", "phone"]);
     assert!(sent.lock().unwrap().iter().all(|(_, payload)| payload == &json!({ "title": "Boat" })));
     // Gone is forgotten; a failure is only a failure.
-    let kept: Vec<String> = push.read().iter().map(|known| known.endpoint.rsplit('/').next().unwrap().to_string()).collect();
+    let kept: Vec<String> = push.read().unwrap().iter().map(|known| known.endpoint.rsplit('/').next().unwrap().to_string()).collect();
     assert_eq!(kept, ["down", "phone"]);
 
     assert_eq!(push.unsubscribe("https://fcm.googleapis.com/fcm/send/nobody"), Ok(false));
@@ -184,7 +184,7 @@ fn only_the_newest_devices_are_kept() {
     for index in 0..MAX_SUBSCRIPTIONS + 3 {
         push.subscribe(subscription(&format!("https://fcm.googleapis.com/fcm/send/{index}"))).unwrap();
     }
-    let kept = push.read();
+    let kept = push.read().unwrap();
     assert_eq!(kept.len(), MAX_SUBSCRIPTIONS);
     assert!(kept[0].endpoint.ends_with("/3"));
 }

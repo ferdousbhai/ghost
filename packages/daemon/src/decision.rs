@@ -99,13 +99,18 @@ fn validate_images(raw: Option<&Value>, label: &str) -> Result<Vec<Value>, Strin
         let data = obj
             .get("data")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')))
             .ok_or_else(|| format!("{label}[{index}].data must be a non-empty base64 string."))?;
         let mime = obj
             .get("mimeType")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("{label}[{index}].mimeType must be a non-empty MIME type."))?;
+            .filter(|s| {
+                s.len() <= 64
+                    && s.strip_prefix("image/").is_some_and(|sub| {
+                        !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-'))
+                    })
+            })
+            .ok_or_else(|| format!("{label}[{index}].mimeType must be a valid image/* MIME type."))?;
         out.push(json!({ "type": "image", "data": data, "mimeType": mime }));
     }
     Ok(out)

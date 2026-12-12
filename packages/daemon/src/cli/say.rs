@@ -46,7 +46,7 @@ impl InterruptWatch {
             let mut action: libc::sigaction = std::mem::zeroed();
             let mut previous: libc::sigaction = std::mem::zeroed();
             action.sa_sigaction = on_sigint as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            action.sa_flags = libc::SA_RESETHAND | libc::SA_RESTART;
+            action.sa_flags = libc::SA_RESETHAND;
             libc::sigemptyset(&mut action.sa_mask);
             libc::sigaction(libc::SIGINT, &action, &mut previous);
             previous
@@ -84,14 +84,17 @@ impl Drop for InterruptWatch {
 
 // ── The turn ────────────────────────────────────────────────────────────
 
+/// Maximum bytes accepted on stdin for `ghost say` (1 MiB).
+const MAX_SAY_STDIN_BYTES: u64 = 1_048_576;
+
 /// The message: the words on the command line, or stdin when the only word
 /// is `-` or there are none and stdin is not a terminal.
 fn message_text(ctx: &mut Context) -> Result<String, CliError> {
     let (words, stdin) = (&ctx.parsed.positionals, &mut ctx.runtime.stdin);
     match words.as_slice() {
         [] if stdin.is_tty => Ok(String::new()),
-        [] => stdin_text(stdin, None).map_err(CliError::failure),
-        [only] if only == "-" => stdin_text(stdin, None).map_err(CliError::failure),
+        [] => stdin_text(stdin, Some(MAX_SAY_STDIN_BYTES)).map_err(CliError::usage),
+        [only] if only == "-" => stdin_text(stdin, Some(MAX_SAY_STDIN_BYTES)).map_err(CliError::usage),
         words => Ok(words.join(" ")),
     }
 }

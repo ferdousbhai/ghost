@@ -16,7 +16,11 @@ pub(crate) fn token_matches(expected: &str, presented: &str) -> bool {
     if a.len() != b.len() || a.is_empty() {
         return false;
     }
-    a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
 }
 
 /// The file's whole size: 64 hex digits and a newline.
@@ -68,13 +72,14 @@ pub(crate) fn ensure_api_token(path: &Path) -> Result<(String, bool), String> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.{}.tmp", std::process::id(), crate::random::hex(&crate::random::bytes::<4>())));
     let token = crate::random::hex(&crate::random::bytes::<32>());
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)
-        .and_then(|mut file| file.write_all(format!("{token}\n").as_bytes()))
-        .map_err(|error| error.to_string())?;
+    let write_res = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary).and_then(|mut file| {
+        file.write_all(format!("{token}\n").as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
     let linked = std::fs::hard_link(&temporary, path);
     let _ = std::fs::remove_file(&temporary);
     match linked {

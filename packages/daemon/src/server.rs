@@ -228,9 +228,12 @@ fn media_type(header: Option<&str>) -> String {
 /// without a preflight — `text/plain`, `application/x-www-form-urlencoded`,
 /// `multipart/form-data` — so a mutating route cannot be reached by a simple
 /// cross-site request.
-fn is_preflighted_content_type(header: Option<&str>) -> bool {
-    let kind = media_type(header);
-    kind == "application/json" || kind.starts_with("image/")
+fn is_preflighted_content_type(request: &Request) -> bool {
+    let kind = media_type(request.header("content-type"));
+    if kind == "application/json" {
+        return true;
+    }
+    request.path == "/api/conversation/attachments" && kind.starts_with("image/")
 }
 
 /// A query parameter as a count; None when absent.
@@ -271,7 +274,7 @@ impl Context {
     }
 
     fn optional_body(&mut self) -> Result<Map<String, Value>> {
-        let bytes = self.request.read_body(MAX_BODY_BYTES)?;
+        let bytes = self.request.read_optional_body(MAX_BODY_BYTES)?;
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return Ok(Map::new());
         }
@@ -309,11 +312,15 @@ impl Shared {
             return Ok(());
         }
         // A local UI sends no Origin; an app in `remote.apps` is admitted by
-        // tailnet identity alone; anything else is a cross-site page.
+        // tailnet identity alone; anything else (including cross-site GET/navigation
+        // carrying `Sec-Fetch-Site: cross-site` without Origin) is refused.
         let origin = request.header("origin");
         let app = origin.is_some_and(|origin| self.options.remote_apps.iter().any(|allowed| allowed == origin));
         if origin.is_some() && !app {
             return Err(GhostError::new("forbidden_origin", "That origin may not call this daemon.", 403));
+        }
+        if !app && request.header("sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
+            return Err(GhostError::new("forbidden_origin", "Cross-site requests may not call this daemon.", 403));
         }
         if app && request.header("authorization").is_some() {
             return Err(GhostError::new("app_token_refused", "A web app is admitted by its Tailscale identity, never the bearer token.", 403));
@@ -326,7 +333,7 @@ impl Shared {
             responder.set_header("www-authenticate", "Bearer");
             return Err(GhostError::new("unauthorized", "This API needs the machine-local bearer token. Run `ghostd api-token`.", 401));
         }
-        if matches!(request.method.as_str(), "POST" | "PUT") && !is_preflighted_content_type(request.header("content-type")) {
+        if matches!(request.method.as_str(), "POST" | "PUT") && !is_preflighted_content_type(request) {
             return Err(GhostError::new("unsupported_media_type", "Mutating requests must be application/json, or an image for an attachment.", 415));
         }
         Ok(())
@@ -339,7 +346,10 @@ impl Shared {
     /// private-network preflight is answered for it: a public origin calling
     /// a tailnet address.
     fn apply_cors(&self, request: &Request, responder: &mut Responder) {
-        let Some(origin) = request.header("origin").filter(|origin| self.options.remote_apps.iter().any(|allowed| allowed == origin)) else { return };
+        let Some(origin) = request.header("origin").filter(|origin| self.options.remote_apps.iter().any(|allowed| allowed == origin)) else {
+            responder.set_header("cross-origin-resource-policy", "same-origin");
+            return;
+        };
         responder.set_header("access-control-allow-origin", origin);
         responder.set_header("vary", "origin");
         responder.set_header("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS");
@@ -397,18 +407,22 @@ impl Shared {
     /// turn; it ends when the client goes away or stops reading, or the host shuts down.
     fn conversation_events(&self, responder: Responder) {
         let Ok(mut stream) = responder.event_stream() else { return };
-        let (events, receiver) = mpsc::channel::<Option<String>>();
+        let (events, receiver) = mpsc::sync_channel::<Option<String>>(256);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let slow = dropped.clone();
         let closed = events.clone();
         let subscription = self.host().subscribe(
             move |event| {
-                let _ = events.send(Some(encode_sse(event)));
+                if events.try_send(Some(encode_sse(event))).is_err() {
+                    slow.store(true, Ordering::Relaxed);
+                }
             },
             move || {
-                let _ = closed.send(None);
+                let _ = closed.try_send(None);
             },
         );
         let mut frame = SSE_KEEPALIVE_COMMENT.to_string();
-        while stream.write(&frame).is_ok() {
+        while !dropped.load(Ordering::Relaxed) && stream.write(&frame).is_ok() {
             frame = match receiver.recv_timeout(SSE_KEEPALIVE_INTERVAL) {
                 Ok(Some(event)) => event,
                 Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -545,7 +559,7 @@ impl Shared {
                     .get("title")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.len() <= 200)
+                    .filter(|s| !s.is_empty() && crate::text::len(s) <= 200)
                     .ok_or_else(|| GhostError::invalid("\"title\" must be non-empty text (at most 200 characters)."))?
                     .to_string();
                 let kind = match body.get("kind").and_then(Value::as_str) {
@@ -553,8 +567,11 @@ impl Shared {
                     Some(k @ ("worker" | "inbox" | "reminder" | "note")) => k.to_string(),
                     Some(_) => return Err(GhostError::invalid("\"kind\" must be \"worker\", \"inbox\", \"reminder\", or \"note\".")),
                 };
-                let source =
-                    body.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && s.len() <= 64).unwrap_or(&kind).to_string();
+                let source = match body.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) if s.len() <= 64 && !s.starts_with('-') && !s.chars().any(char::is_control) => s.to_string(),
+                    Some(_) => return Err(GhostError::invalid("\"source\" must be at most 64 chars without control characters or a leading '-'.")),
+                    None => kind.clone(),
+                };
                 let from = body.get("from").and_then(Value::as_str).map(|s| s.trim().chars().take(80).collect()).unwrap_or_default();
                 let snippet = body.get("snippet").and_then(Value::as_str).map(|s| s.trim().chars().take(200).collect()).unwrap_or_default();
                 let url = match body.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -679,12 +696,13 @@ impl Shared {
             Route::Read => {
                 let body = context.body()?;
                 let now = crate::clock::now_ms();
+                let lane = optional_lane_field(&body, "lane")?;
                 let read_at = match body.get("readThrough") {
                     None => Some(now),
                     Some(_) => crate::clock::parse_iso(string_field(&body, "readThrough")?).filter(|at| *at <= now),
                 };
                 let read_at = read_at.ok_or_else(|| GhostError::invalid("readThrough must be a valid timestamp no later than now."))?;
-                ok(json!({ "ok": true, "readAt": host.mark_read(read_at)? }))
+                ok(json!({ "ok": true, "readAt": host.mark_read_for(lane.as_deref(), read_at)? }))
             }
             // The body is the image itself.
             Route::AttachmentSave => {
@@ -713,7 +731,11 @@ impl Shared {
                 ok(host.answer_question(&body)?)
             }
             Route::QueueGet => {
-                let lane = context.request.query("lane").map(str::trim).filter(|s| !s.is_empty() && crate::lanes::is_valid_lane_id(s));
+                let lane = match context.request.query("lane").map(str::trim).filter(|s| !s.is_empty()) {
+                    None => None,
+                    Some(s) if crate::lanes::is_valid_lane_id(s) => Some(s),
+                    Some(_) => return Err(GhostError::invalid("\"lane\" must be a valid lane identifier.")),
+                };
                 ok(host.queued_messages_for(lane))
             }
             Route::QueuePost => {

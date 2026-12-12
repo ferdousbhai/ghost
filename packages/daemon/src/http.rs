@@ -11,17 +11,46 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
+const MAX_SERVER_CONNECTIONS: usize = 128;
+const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// A peer that stops mid-request, or stops reading a response, is dropped after this.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn bad(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
+}
+
+fn has_crlf_or_nul(text: &str) -> bool {
+    text.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+}
+
+fn validate_outgoing(method: &str, target: &str, host: &str, headers: &[(&str, &str)]) -> io::Result<()> {
+    if method.is_empty()
+        || !method.bytes().all(|b| b.is_ascii_uppercase())
+        || target.is_empty()
+        || !target.starts_with('/')
+        || target.bytes().any(|b| b <= b' ' || b == 0x7f)
+        || host.is_empty()
+        || has_crlf_or_nul(host)
+        || host.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return Err(bad("invalid outgoing request line or host"));
+    }
+    for (name, value) in headers {
+        if name.is_empty() || name.bytes().any(|b| b <= b' ' || b == b':' || b == 0x7f) || has_crlf_or_nul(value) {
+            return Err(bad("invalid outgoing header"));
+        }
+    }
+    Ok(())
 }
 
 /// A connection: the socket itself, or TLS over it.
@@ -75,7 +104,7 @@ impl Write for Connection {
 }
 
 /// Read bytes through `\n` into `out`, refusing before buffering past `max` bytes total.
-fn read_line_bounded(reader: &mut BufReader<Connection>, out: &mut Vec<u8>, max: usize, label: &str) -> io::Result<usize> {
+fn read_line_bounded<R: Read>(reader: &mut BufReader<R>, out: &mut Vec<u8>, max: usize, label: &str) -> io::Result<usize> {
     let mut added = 0;
     loop {
         let available = match reader.fill_buf() {
@@ -137,6 +166,9 @@ impl Body {
         }
         let line = std::str::from_utf8(&raw).map_err(|_| bad("bad chunk size"))?;
         let size = line.trim().split(';').next().unwrap_or("");
+        if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad("bad chunk size"));
+        }
         u64::from_str_radix(size, 16).map_err(|_| bad("bad chunk size"))
     }
 }
@@ -192,6 +224,9 @@ impl Read for Body {
                 if *left == 0 {
                     let mut crlf = [0u8; 2];
                     self.reader.read_exact(&mut crlf)?;
+                    if crlf != *b"\r\n" {
+                        return Err(bad("bad chunk terminator"));
+                    }
                 }
                 Ok(read)
             }
@@ -262,8 +297,17 @@ impl Request {
 
     /// The whole body, refused past `max` bytes before it is held, and when empty.
     pub fn read_body(&mut self, max: usize) -> Result<Vec<u8>, GhostError> {
+        let bytes = self.read_optional_body(max)?;
+        if bytes.is_empty() {
+            return Err(GhostError::invalid("Request body is required."));
+        }
+        Ok(bytes)
+    }
+
+    /// The whole body, refused past `max` bytes before it is held; empty bodies return `Ok(Vec::new())`.
+    pub fn read_optional_body(&mut self, max: usize) -> Result<Vec<u8>, GhostError> {
         let too_large = || GhostError::new("payload_too_large", "Request body is too large.", 413);
-        let Some(mut body) = self.body.take() else { return Err(GhostError::invalid("Request body is required.")) };
+        let Some(mut body) = self.body.take() else { return Ok(Vec::new()) };
         if matches!(body.framing, Framing::Length(length) if length > max as u64) {
             return Err(too_large());
         }
@@ -275,9 +319,6 @@ impl Request {
         if bytes.len() > max {
             return Err(too_large());
         }
-        if bytes.is_empty() {
-            return Err(GhostError::invalid("Request body is required."));
-        }
         Ok(bytes)
     }
 }
@@ -286,6 +327,13 @@ impl Request {
 pub struct Responder {
     stream: TcpStream,
     headers: Vec<(String, String)>,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+    }
 }
 
 /// The reason phrase of each status the daemon answers with.
@@ -318,7 +366,9 @@ impl Responder {
     fn head(&self, status: u16, headers: &[(&str, &str)]) -> String {
         let mut head = format!("HTTP/1.1 {status} {}\r\nconnection: close\r\n", reason(status));
         for (name, value) in self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).chain(headers.iter().copied()) {
-            let _ = write!(head, "{name}: {value}\r\n");
+            if !has_crlf_or_nul(name) && !has_crlf_or_nul(value) {
+                let _ = write!(head, "{name}: {value}\r\n");
+            }
         }
         head.push_str("\r\n");
         head
@@ -326,6 +376,7 @@ impl Responder {
 
     /// A whole response. A peer that has gone away is not an error worth a caller's time.
     pub fn bytes(mut self, status: u16, headers: &[(&str, &str)], body: &[u8]) {
+        self.done.store(true, Ordering::Release);
         let length = body.len().to_string();
         let mut all = headers.to_vec();
         all.push(("content-length", &length));
@@ -350,6 +401,7 @@ impl Responder {
 
     /// Start an event stream; it ends when the returned writer is dropped.
     pub fn event_stream(mut self) -> io::Result<EventStream> {
+        self.done.store(true, Ordering::Release);
         let head = self.head(
             200,
             &[
@@ -360,31 +412,58 @@ impl Responder {
             ],
         );
         self.stream.write_all(head.as_bytes())?;
-        Ok(EventStream { stream: self.stream })
+        Ok(EventStream { stream: self.stream.try_clone()? })
     }
 
     /// A signal that fires when the peer closes its end before the answer: a
-    /// request whose work is only for that caller stops with it.
+    /// request whose work is only for that caller stops with it. Stops watching
+    /// as soon as this `Responder` answers or drops so the watcher thread and
+    /// socket descriptor never leak.
     pub(crate) fn peer_gone(&self) -> io::Result<Abort> {
         let abort = Abort::new();
         let signal = abort.clone();
-        let mut stream = self.stream.try_clone()?;
-        stream.set_read_timeout(None)?;
-        std::thread::spawn(move || {
-            let mut byte = [0u8; 1];
-            // One request per connection: after it, a read ends only when the
-            // peer closes (0) or this side shuts the socket down (error or 0).
-            loop {
-                match stream.read(&mut byte) {
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Ok(0) | Err(_) => {
+        let stream = self.stream.try_clone()?;
+        let done = self.done.clone();
+        std::thread::Builder::new().spawn(move || {
+            let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
+            while !done.load(Ordering::Acquire) {
+                pfd.revents = 0;
+                // SAFETY: `pfd.fd` is owned by `stream` for the duration of this loop.
+                let ready = unsafe { libc::poll(&raw mut pfd, 1, 100) };
+                if ready < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    signal.abort();
+                    break;
+                }
+                if ready == 0 {
+                    continue;
+                }
+                if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
+                    signal.abort();
+                    break;
+                }
+                if pfd.revents & libc::POLLIN != 0 {
+                    let mut byte = [0u8; 1];
+                    // SAFETY: peeking one byte without consuming or mutating socket timeouts.
+                    let n = unsafe { libc::recv(stream.as_raw_fd(), byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+                    if n == 0 {
                         signal.abort();
                         break;
                     }
-                    Ok(_) => break,
+                    if n > 0 {
+                        break;
+                    }
+                    let err = io::Error::last_os_error().kind();
+                    if err != io::ErrorKind::WouldBlock && err != io::ErrorKind::Interrupted {
+                        signal.abort();
+                        break;
+                    }
                 }
             }
-        });
+            drop(stream);
+        })?;
         Ok(abort)
     }
 }
@@ -465,7 +544,7 @@ fn accept(stream: TcpStream, peer: SocketAddr) -> io::Result<(Request, Responder
         writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
     let request = Request { method, path: path.to_string(), query: parse_query(query), headers, peer, body: Some(Body { reader, framing }) };
-    Ok((request, Responder { stream: writer, headers: Vec::new() }))
+    Ok((request, Responder { stream: writer, headers: Vec::new(), done: Arc::new(AtomicBool::new(false)) }))
 }
 
 /// A listening server; dropping the handle does not stop it, `close` does.
@@ -475,22 +554,36 @@ pub struct Server {
 }
 
 impl Server {
-    /// Bind and serve: every request runs `handle` on its own thread.
+    /// Bind and serve: every request runs `handle` on its own thread, bounded at `MAX_SERVER_CONNECTIONS`.
     pub fn start(address: SocketAddr, handle: impl Fn(Request, Responder) + Send + Sync + 'static) -> io::Result<Server> {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         let stop = Abort::new();
         let stopped = stop.clone();
         let handle = Arc::new(handle);
+        let active = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
+            struct ActiveGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
             for connection in listener.incoming() {
                 if stopped.is_aborted() {
                     break;
                 }
                 let Ok(stream) = connection else { continue };
                 let Ok(peer) = stream.peer_addr() else { continue };
+                if active.fetch_add(1, Ordering::AcqRel) >= MAX_SERVER_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    drop(stream);
+                    continue;
+                }
                 let handle = handle.clone();
-                std::thread::spawn(move || {
+                let active_guard = ActiveGuard(active.clone());
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _guard = active_guard;
                     // A malformed request is answered with silence: nothing a
                     // request carries may take the daemon down.
                     if let Ok((request, responder)) = accept(stream, peer) {
@@ -596,7 +689,10 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
         Ok(Connection::Plain(stream))
     };
     // The `host` header: the default port of the scheme is left out, as a browser leaves it.
-    let named = |host: &str, port: u16, default: u16| if port == default { host.to_string() } else { format!("{host}:{port}") };
+    let named = |host: &str, port: u16, default: u16| {
+        let bare = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
+        if port == default { bare } else { format!("{bare}:{port}") }
+    };
     let (mut stream, host) = match request.address {
         Address::Socket(address) => (plain(connect(&[address], request.timeout)?)?, address.to_string()),
         // The peer's certificate is verified against the trust store and the name asked for, and an abort ends
@@ -609,6 +705,7 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
             (plain(connect(&addresses, request.timeout)?)?, named(host, port, 80))
         }
     };
+    validate_outgoing(request.method, request.target, &host, request.headers)?;
     let guard = match request.abort {
         Some(abort) => {
             let handle = stream.socket().try_clone()?;
@@ -674,7 +771,8 @@ pub(crate) struct KeepAlive {
 impl KeepAlive {
     pub(crate) fn new(host: &str, port: u16, tls: bool) -> Self {
         let default = if tls { 443 } else { 80 };
-        let host_header = if port == default { host.to_string() } else { format!("{host}:{port}") };
+        let bare = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
+        let host_header = if port == default { bare } else { format!("{bare}:{port}") };
         Self { host: host.to_string(), port, tls, host_header, conn: None }
     }
 
@@ -707,6 +805,7 @@ impl KeepAlive {
         abort: Option<&Abort>,
         max_bytes: u64,
     ) -> io::Result<(u16, String)> {
+        validate_outgoing(method, target, &self.host_header, headers)?;
         let mut head = format!("{method} {target} HTTP/1.1\r\nhost: {}\r\nconnection: keep-alive\r\n", self.host_header);
         for (name, value) in headers {
             let _ = write!(head, "{name}: {value}\r\n");
@@ -750,7 +849,12 @@ impl KeepAlive {
             };
             let head_bytes = match write_res.and_then(|()| read_head(&mut reader)) {
                 Ok(bytes) => bytes,
-                Err(_) if reused && attempt == 0 && !abort.is_some_and(Abort::is_aborted) => {
+                Err(err)
+                    if reused
+                        && attempt == 0
+                        && !abort.is_some_and(Abort::is_aborted)
+                        && !matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) =>
+                {
                     drop(guard);
                     attempt += 1;
                     continue;
@@ -797,7 +901,7 @@ impl<R: Read> EventReader<R> {
         let mut raw = Vec::new();
         loop {
             raw.clear();
-            if self.reader.read_until(b'\n', &mut raw)? == 0 {
+            if read_line_bounded(&mut self.reader, &mut raw, MAX_SSE_LINE_BYTES, "SSE line too large")? == 0 {
                 return Ok(data);
             }
             let line = String::from_utf8_lossy(&raw);
@@ -812,10 +916,18 @@ impl<R: Read> EventReader<R> {
                 let value = value.strip_prefix(' ').unwrap_or(value);
                 match &mut data {
                     Some(existing) => {
+                        if existing.len() + 1 + value.len() > MAX_SSE_EVENT_BYTES {
+                            return Err(bad("SSE event too large"));
+                        }
                         existing.push('\n');
                         existing.push_str(value);
                     }
-                    None => data = Some(value.to_string()),
+                    None => {
+                        if value.len() > MAX_SSE_EVENT_BYTES {
+                            return Err(bad("SSE event too large"));
+                        }
+                        data = Some(value.to_string());
+                    }
                 }
             }
         }

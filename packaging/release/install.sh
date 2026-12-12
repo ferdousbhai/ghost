@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install Ghost's latest release on Omarchy, or update to it:
-#
-#   curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash
+# Download this script from a release, check its SHA-256 against the release
+# notes, then run `bash install.sh` (see docs/getting-started.md).
 #
 # Omarchy's package repository is Ghost's install path; this is the same
 # install, ahead of it. When the repository already has the latest release,
@@ -24,7 +24,7 @@ die() {
 
 (( EUID != 0 )) || die "run this as yourself, not root: makepkg refuses root, and sudo is asked for where needed."
 command -v omarchy-pkg-add >/dev/null || die "Ghost is an Omarchy app, and this machine is not running Omarchy."
-for tool in curl jq makepkg vercmp; do
+for tool in curl jq makepkg sha256sum vercmp; do
   command -v "$tool" >/dev/null || die "$tool is missing."
 done
 
@@ -39,6 +39,16 @@ available="$(LC_ALL=C pacman -Si ghost 2>/dev/null | awk '/^Version/{print $3; e
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 
+curl -fsSL -o "$work/SHA256SUMS" "$assets/SHA256SUMS"
+verify_asset() {
+  local name=$1
+  local line
+  line="$(awk -v target="$name" '$2 == target || $2 == "*" target { print $1 "  " target; exit }' "$work/SHA256SUMS")"
+  [[ -n $line ]] || die "release SHA256SUMS has no entry for $name."
+  (cd -- "$work" && printf '%s\n' "$line" | sha256sum -c --status -) \
+    || die "SHA-256 verification failed for $name."
+}
+
 if [[ -n $installed ]] && (( $(vercmp "${installed%-*}" "$version") >= 0 )); then
   echo "Ghost $installed is already the latest release."
 elif [[ -n $available ]] && (( $(vercmp "${available%-*}" "$version") >= 0 )); then
@@ -46,8 +56,9 @@ elif [[ -n $available ]] && (( $(vercmp "${available%-*}" "$version") >= 0 )); t
   sudo pacman -S --needed --noconfirm ghost
 else
   echo "Omarchy's package repository has ${available:-no} Ghost; building $version from its release..."
-  curl -fsSL -o "$work/recipe.tar.gz" "$assets/ghost-recipe.tar.gz"
-  tar -xzf "$work/recipe.tar.gz" -C "$work"
+  curl -fsSL -o "$work/ghost-recipe.tar.gz" "$assets/ghost-recipe.tar.gz"
+  verify_asset "ghost-recipe.tar.gz"
+  tar -xzf "$work/ghost-recipe.tar.gz" -C "$work"
   # The recipe checks the release archive against its published SHA-256.
   # --nocheck: the release ran these checks when it was published.
   # A cargo that is not pacman's (rustup's, say) builds it as well, and
@@ -71,4 +82,5 @@ fi
 
 menu="$work/omarchy-install-ai-ghost"
 curl -fsSL -o "$menu" "$assets/omarchy-install-ai-ghost"
+verify_asset "omarchy-install-ai-ghost"
 bash "$menu"

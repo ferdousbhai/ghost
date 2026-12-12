@@ -70,6 +70,9 @@ pub(crate) struct ParsedUrl {
 impl ParsedUrl {
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '@')) {
+            return Err(format!("Invalid characters in URL \"{raw}\"."));
+        }
         let (tls, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
             (true, rest)
         } else if let Some(rest) = trimmed.strip_prefix("http://") {
@@ -96,10 +99,14 @@ impl ParsedUrl {
         } else {
             (authority.to_string(), default_port)
         };
-        if host.is_empty() {
+        if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err(format!("Missing host in \"{raw}\"."));
         }
         Ok(Self { tls, host, port, base_path: path.trim_end_matches('/').to_string() })
+    }
+
+    pub(crate) fn is_loopback(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost") || self.host == "::1" || self.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
     }
 
     pub(crate) fn target(&self, suffix: &str) -> String {
@@ -117,12 +124,17 @@ pub(crate) fn llama_root(env: &Env) -> String {
     normalize_llama_root(var(env, "LLAMA_BASE_URL").unwrap_or(DEFAULT_LLAMA_BASE_URL))
 }
 
+fn valid_api_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && !trimmed.chars().any(char::is_control)).then(|| trimmed.to_string())
+}
+
 pub(crate) fn llama_api_key(env: &Env) -> Option<String> {
-    var(env, "LLAMA_API_KEY").map(str::to_string)
+    var(env, "LLAMA_API_KEY").and_then(valid_api_key)
 }
 
 fn llama_decision_targets(env: &Env) -> Vec<(String, Option<String>)> {
-    let decision_key = || var(env, "LLAMA_DECISION_API_KEY").or_else(|| var(env, "LLAMA_API_KEY")).map(str::to_string);
+    let decision_key = || var(env, "LLAMA_DECISION_API_KEY").or_else(|| var(env, "LLAMA_API_KEY")).and_then(valid_api_key);
     if let Some(raw) = var(env, "LLAMA_DECISION_BASE_URL") {
         return vec![(normalize_llama_root(raw), decision_key())];
     }
@@ -132,42 +144,35 @@ fn llama_decision_targets(env: &Env) -> Vec<(String, Option<String>)> {
     vec![(DEFAULT_LLAMA_DECISION_BASE_URL.to_string(), decision_key()), (DEFAULT_LLAMA_BASE_URL.to_string(), llama_api_key(env))]
 }
 
-fn google_base_url(env: &Env) -> String {
-    var(env, "GOOGLE_DECISIONS_BASE_URL").unwrap_or(DEFAULT_GOOGLE_BASE_URL).trim().trim_end_matches('/').to_string()
+fn google_base_url(_env: &Env) -> String {
+    #[cfg(test)]
+    if let Some(raw) = var(_env, "GOOGLE_DECISIONS_BASE_URL") {
+        return raw.trim().trim_end_matches('/').to_string();
+    }
+    DEFAULT_GOOGLE_BASE_URL.to_string()
 }
 
-/// Resolve the Google API key from env, Ghost's key file, or (read-only) `~/.pi/agent/auth.json`.
+/// Resolve the Google API key from env, Ghost's key file, or (read-only plain string) `~/.pi/agent/auth.json`.
 pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
     for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
-        if let Some(val) = var(env, key) {
-            return Some(val.to_string());
+        if let Some(val) = var(env, key).and_then(valid_api_key) {
+            return Some(val);
         }
     }
     let key_file = base_dir(env, Base::Config, home).join("ghost").join("gemini-api-key");
-    if let Ok(Some(text)) = crate::private_file::read_text(&key_file) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    if let Ok(Some(text)) = crate::private_file::read_text(&key_file)
+        && let Some(val) = valid_api_key(&text)
+    {
+        return Some(val);
     }
     let pi_dir = var(env, "PI_CODING_AGENT_DIR").map(|p| expand_home(p, home)).unwrap_or_else(|| home.join(".pi/agent"));
     let auth_path = pi_dir.join("auth.json");
     if let Ok(Some(text)) = crate::private_file::read_text(&auth_path)
         && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-        && let Some(key) = parsed.get("google").and_then(|g| g.get("key")).and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty())
+        && let Some(key) = parsed.get("google").and_then(|g| g.get("key")).and_then(Value::as_str).and_then(valid_api_key)
+        && !key.starts_with('!')
     {
-        if let Some(cmd) = key.strip_prefix('!').map(str::trim).filter(|c| !c.is_empty()) {
-            if let Ok(out) = crate::process::run_command("/bin/sh", &["-c", cmd], env, Duration::from_secs(10))
-                && out.code == 0
-            {
-                let resolved = out.stdout.trim();
-                if !resolved.is_empty() {
-                    return Some(resolved.to_string());
-                }
-            }
-        } else {
-            return Some(key.to_string());
-        }
+        return Some(key);
     }
     None
 }
@@ -325,13 +330,16 @@ pub(crate) fn discover_llama_chat_models(env: &Env) -> Vec<LlamaModel> {
 pub fn list_decision_models(env: &Env, home: &Path, search: &[String]) -> Vec<ListedDecisionModel> {
     let mut combined: Vec<ListedDecisionModel> = discover_llama_decision_models(env)
         .into_iter()
-        .map(|m| ListedDecisionModel {
-            provider: "llama.cpp".to_string(),
-            model: m.id,
-            name: m.name,
-            api: "typesafe-system-one".to_string(),
-            context: m.context,
-            local: true,
+        .map(|m| {
+            let local = ParsedUrl::parse(&m.root).is_ok_and(|u| u.is_loopback());
+            ListedDecisionModel {
+                provider: "llama.cpp".to_string(),
+                model: m.id,
+                name: m.name,
+                api: "typesafe-system-one".to_string(),
+                context: m.context,
+                local,
+            }
         })
         .collect();
     if resolve_google_api_key(env, home).is_some() {
@@ -414,35 +422,41 @@ fn parse_noul_answers(label: &str, raw_answers: &Value, questions: &Map<String, 
                 let noul = answer
                     .get("noul")
                     .and_then(Value::as_f64)
-                    .filter(|n| answer.get("type").and_then(Value::as_str) == Some("noul") && n.is_finite())
+                    .filter(|n| answer.get("type").and_then(Value::as_str) == Some("noul") && n.is_finite() && (0.0..=1.0).contains(n))
                     .ok_or_else(|| format!("{label} did not return a bool answer for {id}."))?;
                 parsed.insert(id.clone(), json!({ "type": "bool", "probability": noul }));
             }
             "choice" => {
+                let valid_options = question.get("criteria").and_then(Value::as_object);
                 let choice = answer
                     .get("choice")
                     .and_then(Value::as_str)
-                    .filter(|_| answer.get("type").and_then(Value::as_str) == Some("choice"))
+                    .filter(|c| {
+                        answer.get("type").and_then(Value::as_str) == Some("choice") && valid_options.is_none_or(|opts| opts.contains_key(*c))
+                    })
                     .ok_or_else(|| format!("{label} did not return a choice answer for {id}."))?;
-                let probs =
-                    answer.get("probabilities").filter(|v| v.is_object()).ok_or_else(|| format!("{label} did not return probabilities for {id}."))?;
+                let probs_obj = answer
+                    .get("probabilities")
+                    .and_then(Value::as_object)
+                    .filter(|m| m.values().all(|v| v.as_f64().is_some_and(|n| n.is_finite() && (0.0..=1.0).contains(&n))))
+                    .ok_or_else(|| format!("{label} did not return probabilities for {id}."))?;
                 let conf = answer
                     .get("confidence")
                     .and_then(Value::as_f64)
-                    .filter(|n| n.is_finite())
+                    .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
                     .ok_or_else(|| format!("{label} did not return confidence for {id}."))?;
-                parsed.insert(id.clone(), json!({ "type": "choice", "choice": choice, "probabilities": probs, "confidence": conf }));
+                parsed.insert(id.clone(), json!({ "type": "choice", "choice": choice, "probabilities": probs_obj, "confidence": conf }));
             }
             _ => {
                 let score = answer
                     .get("score")
                     .and_then(Value::as_f64)
-                    .filter(|n| answer.get("type").and_then(Value::as_str) == Some("score") && n.is_finite())
+                    .filter(|n| answer.get("type").and_then(Value::as_str) == Some("score") && n.is_finite() && *n >= 0.0)
                     .ok_or_else(|| format!("{label} did not return a score answer for {id}."))?;
                 let conf = answer
                     .get("confidence")
                     .and_then(Value::as_f64)
-                    .filter(|n| n.is_finite())
+                    .filter(|n| n.is_finite() && (0.0..=1.0).contains(n))
                     .ok_or_else(|| format!("{label} did not return confidence for {id}."))?;
                 parsed.insert(id.clone(), json!({ "type": "score", "score": score, "confidence": conf }));
             }
@@ -651,8 +665,11 @@ impl DecisionClient {
         if let Some(spec) = chosen {
             if let Some(model_id) = spec.strip_prefix("llama.cpp/") {
                 let found = self.probe_llama_cached().into_iter().find(|m| m.id == model_id);
+                let cloud = found.as_ref().map(|m| !ParsedUrl::parse(&m.root).is_ok_and(|u| u.is_loopback())).unwrap_or_else(|| {
+                    llama_decision_targets(&self.env).first().is_some_and(|(r, _)| !ParsedUrl::parse(r).is_ok_and(|u| u.is_loopback()))
+                });
                 return Some(Answering {
-                    cloud: false,
+                    cloud,
                     runtime: None,
                     name: Some(found.as_ref().map_or_else(|| model_id.to_string(), |m| m.name.clone())),
                     context: found.and_then(|m| m.context),
@@ -670,10 +687,11 @@ impl DecisionClient {
                     chosen: Some(spec),
                 });
             }
-            return Some(Answering { cloud: true, runtime: None, name: Some(spec.clone()), context: None, tier: None, chosen: Some(spec) });
+            return None;
         }
         let picked = self.probe_llama_cached().into_iter().next()?;
-        Some(Answering { cloud: false, runtime: None, name: Some(picked.name), context: picked.context, tier: None, chosen: None })
+        let cloud = !ParsedUrl::parse(&picked.root).is_ok_and(|u| u.is_loopback());
+        Some(Answering { cloud, runtime: None, name: Some(picked.name), context: picked.context, tier: None, chosen: None })
     }
 
     pub fn decide(&self, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
@@ -772,7 +790,7 @@ impl DecisionClient {
             total.output += u.output;
             results.push(val);
         }
-        Ok(DecisionResponse { model: format!("llama.cpp/{}", model.id), cloud: false, results, usage: total })
+        Ok(DecisionResponse { model: format!("llama.cpp/{}", model.id), cloud: !parsed.is_loopback(), results, usage: total })
     }
 }
 
@@ -1066,8 +1084,56 @@ mod tests {
         std::fs::write(config_dir.join("gemini-api-key"), "ghost-key\n").unwrap();
         assert_eq!(resolve_google_api_key(&base_env, &scratch.0).as_deref(), Some("ghost-key"));
 
-        let mut env_override = base_env;
+        let mut env_override = base_env.clone();
         env_override.insert("GEMINI_API_KEY".into(), "env-key".into());
         assert_eq!(resolve_google_api_key(&env_override, &scratch.0).as_deref(), Some("env-key"));
+
+        // Shell command expressions (`!...`) in auth.json are never executed.
+        let _ = std::fs::remove_file(config_dir.join("gemini-api-key"));
+        let marker = scratch.0.join("pwned");
+        std::fs::write(
+            pi_dir.join("auth.json"),
+            json!({ "google": { "type": "api_key", "key": format!("!touch {}", marker.display()) } }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(resolve_google_api_key(&base_env, &scratch.0), None);
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn rejects_invalid_urls_unsupported_specs_and_out_of_range_answers() {
+        assert!(ParsedUrl::parse("https://evil.com\r\nX-Injected: 1").is_err());
+        assert!(ParsedUrl::parse("https://user@evil.com/v1").is_err());
+        assert!(ParsedUrl::parse("https://evil.com/v1?x=1").is_err());
+
+        let scratch = Scratch::new();
+        let client = DecisionClient::new(Env::new(), scratch.0.clone(), Some("bogus/model".into()));
+        assert!(client.deciding().is_none());
+
+        let qs = sample_questions();
+        assert!(
+            parse_noul_answers(
+                "test",
+                &json!({
+                    "keep": { "type": "noul", "noul": 1.5 },
+                    "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.9 }, "confidence": 0.9 },
+                    "priority": { "type": "score", "score": 0.5, "confidence": 0.9 }
+                }),
+                &qs
+            )
+            .is_err()
+        );
+        assert!(
+            parse_noul_answers(
+                "test",
+                &json!({
+                    "keep": { "type": "noul", "noul": 0.5 },
+                    "action": { "type": "choice", "choice": "invented", "probabilities": { "handle": 0.9 }, "confidence": 0.9 },
+                    "priority": { "type": "score", "score": 0.5, "confidence": 0.9 }
+                }),
+                &qs
+            )
+            .is_err()
+        );
     }
 }

@@ -358,7 +358,7 @@ fn read_json(path: &Path) -> Value {
 
 /// `GET /api/conversation` while nothing has been said.
 fn nothing_said() -> Value {
-    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "runningCount": 0, "activeLanes": [], "question": null })
+    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "failed": false, "unreadLanes": [], "running": false, "runningCount": 0, "activeLanes": [], "question": null })
 }
 
 // ── GET /api/ghost, instructions ────────────────────────────────────────
@@ -529,8 +529,9 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     let docs = daemon.root.join(".owner/Documents");
     std::fs::create_dir_all(docs.join("Notes")).unwrap();
     std::fs::create_dir_all(docs.join("Reminders")).unwrap();
+    let today = crate::clock::now_iso()[..10].to_string();
     std::fs::write(docs.join("Notes/Ferry.md"), "# Ferry\nLeaves at 09:10.\n").unwrap();
-    std::fs::write(docs.join("Reminders/Trips.md"), "- [ ] Confirm ferry tickets 📅 2026-12-12\n").unwrap();
+    std::fs::write(docs.join("Reminders/Trips.md"), format!("- [ ] Confirm ferry tickets 📅 {today}\n")).unwrap();
 
     // Turn on a decision model so ambient & turn-time filtering run.
     assert_eq!(daemon.put("/api/ghost/decision-model", &json!({ "model": "google/gemini-decision-1" })).status, 200);
@@ -559,7 +560,7 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     assert_eq!(worker_item["open"], json!({ "kind": "url", "url": "https://github.com/ferdousbhai/ghost/pull/1" }));
     let note_item = items.iter().find(|i| i["kind"] == "note" && i["title"] == "Ferry").expect("note item");
     assert_eq!(note_item["open"]["kind"], "file");
-    let reminder_item = items.iter().find(|i| i["kind"] == "reminder" && i["due"] == "2026-12-12").expect("reminder item");
+    let reminder_item = items.iter().find(|i| i["kind"] == "reminder" && i["due"] == today).expect("reminder item");
     assert_eq!(reminder_item["open"]["kind"], "file");
     let reminder_id = reminder_item["id"].as_str().unwrap().to_string();
 
@@ -607,7 +608,7 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     // Completing a reminder ticks `- [ ]` to `- [x]` atomically and drops it from For you.
     let done = daemon.post("/api/for-you/done", &json!({ "id": reminder_id }));
     assert_eq!((done.status, done.json()["ok"].clone()), (200, json!(true)));
-    assert_eq!(std::fs::read_to_string(docs.join("Reminders/Trips.md")).unwrap(), "- [x] Confirm ferry tickets 📅 2026-12-12\n");
+    assert_eq!(std::fs::read_to_string(docs.join("Reminders/Trips.md")).unwrap(), format!("- [x] Confirm ferry tickets 📅 {today}\n"));
     assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == reminder_id));
     assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": reminder_id })).status, 404);
 
@@ -957,9 +958,13 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     // A client that arrives mid-turn sees it running, with what is logged so far: the prompt.
     let mut running = daemon.conversation();
     assert!(running.as_object_mut().unwrap().remove("updatedAt").is_some_and(|at| at.is_string()));
+    let unread_lanes = running.as_object_mut().unwrap().remove("unreadLanes").unwrap();
+    assert_eq!(unread_lanes.as_array().unwrap().len(), 1);
+    assert_eq!(unread_lanes[0]["lane"], "main");
+    assert_eq!(unread_lanes[0]["title"], "Who are you?");
     assert_eq!(
         running,
-        json!({ "preview": "Who are you?", "messageCount": 1, "unread": true, "running": true, "runningCount": 1, "activeLanes": [{ "lane": "main", "doing": null, "question": null, "followUp": [], "steering": [] }], "question": null })
+        json!({ "preview": "Who are you?", "messageCount": 1, "unread": true, "failed": false, "running": true, "runningCount": 1, "activeLanes": [{ "lane": "main", "asked": "Who are you?", "doing": null, "question": null, "followUp": [], "steering": [] }], "question": null })
     );
     let transcript = daemon.get("/api/conversation/transcript").json();
     assert_eq!((&transcript["total"], &transcript["messages"][0]["content"]), (&json!(1), &json!([{ "type": "text", "text": "Who are you?" }])));
@@ -971,9 +976,11 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     let mut row = daemon.conversation();
     let updated_at = row.as_object_mut().unwrap().remove("updatedAt").expect("an updatedAt");
     assert!(crate::clock::parse_iso(updated_at.as_str().unwrap()).is_some(), "{updated_at}");
+    let unread_lanes = row.as_object_mut().unwrap().remove("unreadLanes").expect("unreadLanes");
+    assert_eq!(unread_lanes, json!([{ "lane": "main", "title": "Who are you?", "preview": "held", "updatedAt": updated_at, "failed": false }]));
     assert_eq!(
         row,
-        json!({ "preview": "Who are you?", "messageCount": 2, "unread": true, "running": false, "runningCount": 0, "activeLanes": [], "question": null })
+        json!({ "preview": "Who are you?", "messageCount": 2, "unread": true, "failed": false, "running": false, "runningCount": 0, "activeLanes": [], "question": null })
     );
 }
 
@@ -1483,12 +1490,62 @@ fn accepts_the_scheme_case_insensitively_as_rfc_7235_requires() {
 #[test]
 fn guards_every_route_not_just_the_mutating_ones() {
     let daemon = guarded();
-    for path in ["/api/ghost", "/api/conversation", "/api/instructions", "/api/nonsense", "/api", "/api/events", "/api/status"] {
+    for (pattern, methods) in ROUTES {
+        let path = pattern.replace("/:name", "/x.png");
+        for method in *methods {
+            let body = matches!(*method, "POST" | "PUT").then_some(b"{}" as &[u8]);
+            let headers = if body.is_some() { vec![("content-type", "application/json")] } else { Vec::new() };
+            let res = daemon.call(method, &path, &headers, body);
+            assert_eq!(res.status, 401, "{method} {path} must require auth");
+        }
+    }
+    for path in ["/api/nonsense", "/api"] {
         assert_eq!(daemon.get(path).status, 401, "{path}");
     }
     let turn = daemon.post("/api/messages", &first_turn());
     assert_eq!((turn.status, turn.code().as_str()), (401, "unauthorized"));
     assert!(daemon.fake.calls().is_empty());
+}
+
+#[test]
+fn rejects_cross_site_fetch_metadata_and_sets_corp_same_origin() {
+    let daemon = guarded();
+    let cross = daemon.get_as("/api/ghost", &[("authorization", &bearer(&token())), ("sec-fetch-site", "cross-site")]);
+    assert_eq!((cross.status, cross.code().as_str()), (403, "forbidden_origin"));
+    let ok = daemon.get_as("/api/ghost", &[("authorization", &bearer(&token())), ("sec-fetch-site", "same-origin")]);
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.header("cross-origin-resource-policy"), Some("same-origin"));
+}
+
+#[test]
+fn per_lane_mark_read_clears_only_that_lane_and_stop_accepts_empty_body() {
+    let daemon = Daemon::answering(replies(&["First answer.", "Aside answer."]));
+    assert_eq!(daemon.post("/api/messages", &json!({ "prompt": "First" })).status, 200);
+    assert_eq!(daemon.post("/api/messages", &json!({ "prompt": "Second", "aside": true })).status, 200);
+    let conv = daemon.conversation();
+    assert_eq!(conv["unread"], true);
+    let unread_lanes = conv["unreadLanes"].as_array().unwrap();
+    assert_eq!(unread_lanes.len(), 2);
+    // Newest completed lane (`l2`) is listed first.
+    assert_eq!(unread_lanes[0]["lane"], "l2");
+    assert_eq!(unread_lanes[1]["lane"], "main");
+
+    // Marking only `l2` read keeps `main` unread.
+    let mark_l2 = daemon.put("/api/conversation/read", &json!({ "lane": "l2", "readThrough": unread_lanes[0]["updatedAt"] }));
+    assert_eq!(mark_l2.status, 200);
+    let after_l2 = daemon.conversation();
+    assert_eq!(after_l2["unread"], true);
+    assert_eq!(after_l2["unreadLanes"].as_array().unwrap().len(), 1);
+    assert_eq!(after_l2["unreadLanes"][0]["lane"], "main");
+
+    // Marking `main` read clears unread completely.
+    let mark_main = daemon.put("/api/conversation/read", &json!({ "lane": "main", "readThrough": unread_lanes[1]["updatedAt"] }));
+    assert_eq!(mark_main.status, 200);
+    assert_eq!(daemon.conversation()["unread"], false);
+
+    // Empty-body POST /api/conversation/stop reaches the handler (409 not streaming, never 400).
+    let empty_stop = daemon.call("POST", "/api/conversation/stop", &[], None);
+    assert_eq!((empty_stop.status, empty_stop.code().as_str()), (409, "conversation_not_streaming"));
 }
 
 #[test]
@@ -2078,9 +2135,18 @@ fn caps_parallel_lanes_at_max_running_and_routes_concurrent_questions_by_id() {
 
 #[test]
 fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_default_mode() {
-    let daemon = Daemon::answering(vec![says("Passport is in Notes."), says("Here is the lock-free ring buffer.")]);
+    let daemon =
+        Daemon::answering(vec![says("Passport is in Notes."), says("Here is the lock-free ring buffer."), says("Your passport expires in 2030.")]);
     daemon.fake.set_local_available(true);
     daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+
+    // Seed a personal For you item so we verify it is withheld from privacy-split Cloud turns.
+    assert_eq!(
+        daemon
+            .post("/api/for-you", &json!({ "id": "worker:private-tax", "source": "tax", "title": "Private tax receipt", "snippet": "Account 9988" }))
+            .status,
+        201
+    );
 
     // 1. Confidential personal data question routes to Local on Turn 1.
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
@@ -2108,10 +2174,28 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     let r2 = daemon.post_turn(&turn_body("Write a lock-free ring buffer in Rust"));
     assert!(r2.events().iter().any(|e| e["delta"] == "Here is the lock-free ring buffer."));
 
+    // 3. Follow-up on the private `main` lane stays sticky Local even when the classifier suggests Cloud.
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "google/gemini-decision-1".into(),
+        cloud: true,
+        results: vec![json!({
+            "ok": true,
+            "answers": {
+                "lane": { "choice": "main", "confidence": 0.99 },
+                "route": { "choice": "cloud", "confidence": 0.95 },
+            }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let r3 = daemon.post_turn(&json!({ "prompt": "When does it expire?", "viewingLane": "main" }));
+    assert!(r3.events().iter().any(|e| e["delta"] == "Your passport expires in 2030."));
+
     let calls = daemon.fake.calls();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert_eq!((calls[0].lane.as_str(), calls[0].route), ("main", crate::turn::RoutePreference::Local));
     assert_eq!((calls[1].lane.as_str(), calls[1].route), ("l2", crate::turn::RoutePreference::Cloud));
-    // Privacy boundary: the cloud coding turn did NOT receive the private local lane's summary in `<recent-asides>`!
+    assert_eq!((calls[2].lane.as_str(), calls[2].route), ("main", crate::turn::RoutePreference::Local));
+    // Privacy boundary: the cloud coding turn received NEITHER the private local lane summary NOR personal `<for-you>` items.
     assert!(!calls[1].prompt.contains("passport") && !calls[1].prompt.contains("Passport"), "{}", calls[1].prompt);
+    assert!(!calls[1].prompt.contains("Private tax receipt") && !calls[1].prompt.contains("<for-you>"), "{}", calls[1].prompt);
 }

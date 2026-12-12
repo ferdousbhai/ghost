@@ -25,6 +25,8 @@ Item {
 
   // Whether a turn was running at the last word from ghostd; null before the first.
   property var wasRunning: null
+  // Last open question id so a mid-turn `ask_question` opening while still running triggers the ring too.
+  property string lastQuestionId: ""
 
   // How much of the ring shows (0 dark, 1 full), how far its two fronts have
   // run from where it was lit (0..1), how bright their heads are, and the
@@ -50,12 +52,14 @@ Item {
     if (!said || typeof said !== "object") said = {}
     var fresh = Number(said.at) > 0 && Number(said.at) + root.oldAfter > Date.now() / 1000
     var running = fresh && said.running === true
-    var waiting = fresh && (said.unread === true || (said.question && typeof said.question === "object"))
-    // A turn has just ended with something for the owner. A bar that was on
-    // screen for it marks the answer read a moment later, so it is asked
-    // again after that moment, and an answer already seen lights nothing.
-    if (root.wasRunning === true && !running && waiting) settled.restart()
+    var questionId = fresh && said.question && typeof said.question === "object" && typeof said.question.id === "string"
+      ? said.question.id : ""
+    var waiting = fresh && (said.unread === true || said.failed === true || questionId !== "")
+    // Fire when a turn finishes with unread output/error, or when a new mid-turn question opens while running.
+    var newQuestion = questionId !== "" && questionId !== root.lastQuestionId
+    if ((root.wasRunning === true && !running && waiting) || newQuestion) settled.restart()
     root.wasRunning = running
+    root.lastQuestionId = questionId
     root.waiting = waiting
   }
   property bool waiting: false
@@ -73,7 +77,7 @@ Item {
   // Ensure the runtime directory exists before watching, even if Glow loads before ghostd or Widget.
   Process {
     running: root.folder !== ""
-    command: ["mkdir", "-p", "-m", "700", root.folder]
+    command: ["mkdir", "-p", "-m", "700", "--", root.folder]
     onExited: view.reload()
   }
 

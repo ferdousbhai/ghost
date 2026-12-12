@@ -18,6 +18,28 @@
 .bar-panel.failed .bar-said { color: mix(@om_text, @om_danger, 0.35); }
 .bar-asked { color: @om_dim_text; }
 .bar-said { font-size: 1.08em; }
+/* Parallel chat lane switcher: shown only when 2+ lanes have unread replies, questions, or live work. */
+.bar-lanes { margin-bottom: 2px; }
+button.bar-lane-tab {
+  background: alpha(@om_text, 0.04);
+  border: 1px solid alpha(@om_border, 0.45);
+  border-radius: 999px;
+  box-shadow: none;
+  color: @om_dim_text;
+  font-size: 0.84em;
+  min-height: 0;
+  padding: 3px 10px;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+button.bar-lane-tab:hover { color: @om_text; background: alpha(@om_text, 0.08); }
+button.bar-lane-tab.active {
+  color: @om_text;
+  border-color: alpha(@om_accent, 0.7);
+  background: alpha(@om_accent, 0.14);
+}
+.bar-lane-dot { font-size: 0.65em; color: alpha(@om_text, 0.35); }
+.bar-lane-dot.urgent { color: @om_danger; }
+.bar-lane-dot.working { color: @om_warning; }
 /* Quiet metadata row under the answer: turn counter on the left, copy icon on the right. */
 .bar-panel-footer { margin-top: 2px; }
 .bar-panel-meta { color: alpha(@om_text, 0.45); font-size: 0.82em; }

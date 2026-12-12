@@ -74,7 +74,7 @@ impl Source {
     fn from_parts(app: &str, id: &str, read: bool, title: &str, from: Option<&str>, at: Option<i64>, text: Option<&str>) -> Option<Self> {
         // An app is a command's name and nothing else: it is what a client runs to open the item.
         let app = Self::clip(app, 40).filter(|app| app.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))?;
-        if id.is_empty() || id.len() > 1_000 {
+        if id.is_empty() || id.len() > 1_000 || id.trim_start().starts_with('-') || id.chars().any(char::is_control) {
             return None;
         }
         Some(Self {
@@ -153,9 +153,9 @@ pub fn said_file(path: &Path) -> Vec<Source> {
             continue;
         }
         kept_lines += 1;
-        // A file is the daemon's own to say (`named`): no line stands in for one.
+        // A file or recall entry is the daemon's own to say: no external line stands in for one.
         if let Ok(value) = serde_json::from_str::<Value>(line)
-            && let Some(source) = Source::from_json(&value).filter(|source| source.app != FILES)
+            && let Some(source) = Source::from_json(&value).filter(|source| source.app != FILES && source.app != "recall")
         {
             found.push(source);
         }
@@ -232,7 +232,7 @@ fn words_of(field: &Value) -> Option<String> {
 
 /// A field's time in Unix milliseconds: a number of seconds or milliseconds, a time in words, or an object's.
 fn when(field: &Value) -> Option<i64> {
-    let stamp = |number: i64| if number.abs() < 100_000_000_000 { number * 1_000 } else { number };
+    let stamp = |number: i64| if number.unsigned_abs() < 100_000_000_000 { number.saturating_mul(1_000) } else { number };
     match field {
         Value::Number(number) => number.as_i64().map(stamp),
         Value::String(text) if text.len() >= 9 && text.bytes().all(|b| b.is_ascii_digit()) => text.parse().ok().map(stamp),
@@ -308,7 +308,7 @@ fn items(value: &Value, app: &str, listed: bool, depth: usize, found: &mut Vec<S
 /// output was read; items of a list, or more than one, were listed. Output that is not JSON, or holds no item,
 /// is nothing.
 pub fn printed(command: &str, output: &str) -> Vec<Source> {
-    let Some(app) = program(command) else { return Vec::new() };
+    let Some(app) = program(command).filter(|app| app != FILES && app != "recall") else { return Vec::new() };
     // What a program says before its JSON (a notice on standard error) is passed over.
     let starts = std::iter::once(0).chain(output.match_indices('\n').map(|(at, _)| at + 1));
     let Some(output) = starts.map(|at| &output[at..]).find(|rest| rest.starts_with(['{', '['])).filter(|rest| rest.len() <= OUTPUT) else {
@@ -329,6 +329,7 @@ pub fn printed(command: &str, output: &str) -> Vec<Source> {
 /// The files of the owner's documents named by explicit paths (e.g. `read_file`) or shell words, each read.
 /// Not one the pass changed (`changed`), which the answer shows as a change already, and no hidden one.
 pub fn files<'a>(paths: impl IntoIterator<Item = &'a str>, documents: &Path, home: &Path, changed: &[&str]) -> Vec<Source> {
+    let canon_documents = std::fs::canonicalize(documents).ok();
     let mut found: Vec<Source> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for word in paths {
@@ -342,7 +343,13 @@ pub fn files<'a>(paths: impl IntoIterator<Item = &'a str>, documents: &Path, hom
         if hidden || changed.contains(&id.as_str()) || seen.contains(&id) {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        let Ok(canon) = std::fs::canonicalize(&path) else { continue };
+        if let Some(root) = &canon_documents
+            && !canon.starts_with(root)
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canon) else { continue };
         if !meta.is_file() {
             continue;
         }

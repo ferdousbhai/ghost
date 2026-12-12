@@ -10,6 +10,8 @@ use std::time::Duration;
 
 /// Chunk size per HTTP `POST /api/decide` call when streaming large batches.
 const BATCH_CHUNK: usize = 100;
+/// Maximum items accepted in one CLI batch invocation.
+const MAX_CLI_BATCH_ITEMS: usize = 2_000;
 /// Generous HTTP wait for local decision-model batches.
 const DECIDE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Cap on stdin read for one CLI invocation (16 MiB).
@@ -308,6 +310,8 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
             (questions, None, None, Some(parse_batch_items(&raw)?))
         } else if let Some(raw_state) = state_arg {
             (questions, Some(parse_state_value(&raw_state)), None, None)
+        } else if obj.get("items").is_some() && obj.get("state").is_some() {
+            return Err(CliError::usage(format!("{path} must contain either \"state\" or \"items\", not both.")));
         } else if let Some(items) = obj.get("items").and_then(Value::as_array) {
             (questions, None, None, Some(items.clone()))
         } else if let Some(state) = obj.get("state") {
@@ -341,7 +345,9 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
             .and_then(Value::as_object)
             .cloned()
             .ok_or_else(|| CliError::usage("JSON request on stdin must contain \"questions\"."))?;
-        if let Some(items) = obj.get("items").and_then(Value::as_array) {
+        if obj.get("items").is_some() && obj.get("state").is_some() {
+            return Err(CliError::usage("JSON request on stdin must contain either \"state\" or \"items\", not both."));
+        } else if let Some(items) = obj.get("items").and_then(Value::as_array) {
             (questions, None, None, Some(items.clone()))
         } else if let Some(state) = obj.get("state") {
             (questions, Some(state.clone()), obj.get("images").cloned(), None)
@@ -351,6 +357,12 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
     };
 
     if let Some(items) = batch_items {
+        if items.is_empty() {
+            return Err(CliError::usage("\"items\" must contain at least one item."));
+        }
+        if items.len() > MAX_CLI_BATCH_ITEMS {
+            return Err(CliError::usage(format!("Batch exceeds maximum of {MAX_CLI_BATCH_ITEMS} items.")));
+        }
         let mut all_results: Vec<Value> = Vec::with_capacity(items.len());
         let mut total_input = 0u64;
         let mut total_cache_read = 0u64;

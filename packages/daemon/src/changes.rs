@@ -12,8 +12,11 @@ use std::time::SystemTime;
 
 /// A file past this is watched for having changed, but its lines are not kept to compare.
 const MAX_FILE: u64 = 512 * 1024;
-/// As many files as are watched under one directory, and as deep as they are looked for.
+/// Total cached file text bytes held in RAM across all watched `.md` files.
+const MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// As many files as are watched under one directory, total entries visited, and max depth.
 const MAX_FILES: usize = 20_000;
+const MAX_SCANNED: usize = 50_000;
 const MAX_DEPTH: usize = 8;
 /// As many changed lines as one change shows; the rest are counted.
 const MAX_SHOWN: usize = 60;
@@ -45,14 +48,20 @@ pub struct Change {
 pub struct Watch {
     roots: Vec<(PathBuf, String)>,
     seen: HashMap<PathBuf, Seen>,
+    cached_bytes: usize,
 }
 
 fn files(root: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0)];
+    let mut scanned = 0usize;
     while let Some((dir, depth)) = pending.pop() {
         let Ok(listing) = std::fs::read_dir(&dir) else { continue };
         for entry in listing.flatten() {
+            if scanned >= MAX_SCANNED || found.len() >= MAX_FILES {
+                return found;
+            }
+            scanned += 1;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             // A hidden entry is some program's own, not a document.
@@ -62,7 +71,7 @@ fn files(root: &Path) -> Vec<PathBuf> {
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() && depth < MAX_DEPTH {
                 pending.push((entry.path(), depth + 1));
-            } else if kind.is_file() && name.ends_with(".md") && found.len() < MAX_FILES {
+            } else if kind.is_file() && name.ends_with(".md") {
                 found.push(entry.path());
             }
         }
@@ -70,9 +79,9 @@ fn files(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn read_with_meta(path: &Path, meta: &std::fs::Metadata) -> Option<Seen> {
+fn read_with_meta(path: &Path, meta: &std::fs::Metadata, read_text: bool) -> Option<Seen> {
     let mut text = None;
-    if meta.len() <= MAX_FILE {
+    if read_text && meta.len() <= MAX_FILE {
         let mut bytes = Vec::with_capacity(meta.len() as usize);
         std::fs::File::open(path).ok()?.take(MAX_FILE).read_to_end(&mut bytes).ok()?;
         text = String::from_utf8(bytes).ok();
@@ -140,7 +149,8 @@ fn shown(path: &Path, name: &str, before: Option<&str>, after: Option<&str>) -> 
     let added = changed.iter().filter(|(sign, _)| *sign == '+').count();
     let removed = changed.iter().filter(|(sign, _)| *sign == '-').count();
     // A name is plain text inside the link.
-    let label: String = name.chars().map(|character| if matches!(character, '[' | ']' | '\\') { '_' } else { character }).collect();
+    let label: String =
+        name.chars().map(|character| if character.is_control() || matches!(character, '[' | ']' | '\\' | '*') { '_' } else { character }).collect();
     let head = match (before, after) {
         (_, None) => format!("**{label}** deleted, −{removed}"),
         (None, Some(_)) => format!("[{label}]({}) new, +{added}", address(path)),
@@ -168,7 +178,7 @@ fn shown(path: &Path, name: &str, before: Option<&str>, after: Option<&str>) -> 
 impl Watch {
     /// Watch `roots`, each a directory and the name its files are shown under, as they stand now.
     pub fn new(roots: Vec<(PathBuf, String)>) -> Self {
-        let mut watch = Self { roots, seen: HashMap::new() };
+        let mut watch = Self { roots, seen: HashMap::new(), cached_bytes: 0 };
         watch.refresh(false);
         watch
     }
@@ -201,29 +211,43 @@ impl Watch {
                         && seen.written == meta.modified().ok()
                         && seen.changed == (meta.ctime(), meta.ctime_nsec())
                 });
-                if !unchanged && let Some(now) = read_with_meta(&path, &meta) {
-                    if report {
-                        let before = self.seen.get(&path);
-                        // A file too long to keep is said to have changed, with no lines to show.
-                        let same = before.is_some_and(|before| before.text.is_some() && before.text == now.text);
-                        if !same {
-                            let was = before.map(|seen| seen.text.as_deref().unwrap_or_default());
-                            let name = Self::display_name(root, shown_as, &path).unwrap_or_else(|| path.to_string_lossy().into_owned());
-                            changes.push(shown(&path, &name, was, Some(now.text.as_deref().unwrap_or_default())));
+                if !unchanged {
+                    let prev_len = self.seen.get(&path).and_then(|s| s.text.as_ref()).map_or(0, String::len);
+                    let budget_ok = self.cached_bytes.saturating_sub(prev_len).saturating_add(meta.len() as usize) <= MAX_TOTAL_BYTES;
+                    if let Some(now) = read_with_meta(&path, &meta, budget_ok) {
+                        if report {
+                            let before = self.seen.get(&path);
+                            // A file too long to keep is said to have changed, with no lines to show.
+                            let same = before.is_some_and(|before| before.text.is_some() && before.text == now.text);
+                            if !same {
+                                let was = before.map(|seen| seen.text.as_deref().unwrap_or_default());
+                                let name = Self::display_name(root, shown_as, &path).unwrap_or_else(|| path.to_string_lossy().into_owned());
+                                changes.push(shown(&path, &name, was, Some(now.text.as_deref().unwrap_or_default())));
+                            }
                         }
+                        let new_len = now.text.as_ref().map_or(0, String::len);
+                        self.cached_bytes = self.cached_bytes.saturating_sub(prev_len).saturating_add(new_len);
+                        self.seen.insert(path.clone(), now);
                     }
-                    self.seen.insert(path.clone(), now);
                 }
                 present.insert(path);
             }
         }
         if !report {
-            self.seen.retain(|path, _| present.contains(path));
+            self.seen.retain(|path, seen| {
+                if present.contains(path) {
+                    true
+                } else {
+                    self.cached_bytes = self.cached_bytes.saturating_sub(seen.text.as_ref().map_or(0, String::len));
+                    false
+                }
+            });
             return changes;
         }
         let gone: Vec<PathBuf> = self.seen.keys().filter(|path| !present.contains(*path)).cloned().collect();
         for path in gone {
             let seen = self.seen.remove(&path).expect("it was seen");
+            self.cached_bytes = self.cached_bytes.saturating_sub(seen.text.as_ref().map_or(0, String::len));
             let name = self.roots.iter().rev().find_map(|(root, shown_as)| Self::display_name(root, shown_as, &path));
             changes.push(shown(
                 &path,

@@ -29,8 +29,9 @@ export function normalizeHost(input, tailnet = "") {
     if (!/^\d{1,5}$/.test(port) || portNum < 1 || portNum > 65535) return null;
   }
   if (!name.includes(".") && tailnet) name += "." + tailnet;
-  if (name.length > 253 || !name.endsWith(".ts.net")) return null;
-  if (name.split(".").some((part) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))) return null;
+  const labels = name.split(".");
+  if (name.length > 253 || !name.endsWith(".ts.net") || labels.length < 4) return null;
+  if (labels.some((part) => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part))) return null;
   return portNum && portNum !== 443 ? name + ":" + portNum : name;
 }
 

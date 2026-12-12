@@ -1,10 +1,9 @@
-// What drops from the bar on a right click on Ghost: who it is and what
-// answers, then only what there is to say: its question with the answers to
-// pick from, what it is doing with Stop, and whether a phone can reach it.
-// Everything it shows it is handed by the widget (Widget.qml), which also
-// runs what its buttons ask for.
+// What drops from the bar on hover, on click when For you waits, or on right
+// click for Ghost settings: open questions, unread parallel replies, running
+// status, curated For you triage, model/fallback order, decision model, and
+// remote reach. Everything it shows comes from Widget.qml.
 //
-// The question is the model's words. Every text here is Plain, which never reads its words as markup.
+// Every text here is Plain (`Text.PlainText`), which never reads words as markup.
 pragma ComponentBehavior: Bound
 import QtQuick
 import qs.Commons
@@ -117,10 +116,11 @@ Column {
     }
   }
 
-  // Rounded-square icon action button shown on For you row hover (Snooze 24h, Mark done).
+  // Rounded-square icon action button shown on For you row hover (Ask Ghost, Snooze 24h, Done/Archive/Dismiss).
   component IconTile: Rectangle {
     id: tile
     required property string glyph
+    property string tooltip: ""
     signal clicked()
 
     width: Style.space(26)
@@ -134,6 +134,10 @@ Column {
       font.pixelSize: Style.font.body
       opacity: tileMouse.containsMouse ? 1 : 0.8
     }
+    PanelToolTip {
+      visible: tileMouse.containsMouse && tile.tooltip !== ""
+      text: tile.tooltip
+    }
     MouseArea {
       id: tileMouse
       anchors.fill: parent
@@ -143,8 +147,8 @@ Column {
     }
   }
 
-  // One curated For you row: full-width clickable body (left-click opens in app/browser/editor or asks Ghost;
-  // right-click always asks Ghost), and hover-revealed Snooze (24h) + Done buttons on the right.
+  // One curated For you row: full-width clickable body (opens in app/browser/editor, or prefills ghost-bar
+  // if no direct open target exists), and hover-revealed Ask Ghost, Snooze (24h), and Done/Archive/Dismiss icons.
   component ForYouRow: Item {
     id: fyRow
     required property var item
@@ -205,11 +209,11 @@ Column {
       anchors.right: fyActions.width > 0 ? fyActions.left : parent.right
       anchors.top: parent.top
       anchors.bottom: parent.bottom
-      acceptedButtons: Qt.LeftButton | Qt.RightButton
+      acceptedButtons: Qt.LeftButton
       cursorShape: Qt.PointingHandCursor
-      onClicked: function(mouse) {
+      onClicked: {
         if (!fyRow.entry.id) return
-        if (mouse.button === Qt.RightButton || !fyRow.entry.canOpen) card.widget.askForYou(fyRow.entry.id)
+        if (!fyRow.entry.canOpen) card.widget.prefillForYou(fyRow.entry.id)
         else card.widget.openForYou(fyRow.entry.id)
       }
     }
@@ -220,11 +224,20 @@ Column {
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(4)
 
+      // Ask Ghost: opens ghost-bar prefilled with this item's id so the owner decides what to ask.
+      IconTile {
+        visible: fyHover.hovered
+        anchors.verticalCenter: parent.verticalCenter
+        glyph: "󰊠"
+        tooltip: card.words.t("card.foryou.ask")
+        onClicked: if (fyRow.entry.id) card.widget.prefillForYou(fyRow.entry.id)
+      }
       // Snooze for 24h: hides the item until tomorrow, then automatically resurfaces it.
       IconTile {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
         glyph: "󰒲"
+        tooltip: card.words.t("card.foryou.snooze")
         onClicked: if (fyRow.entry.id) card.widget.snoozeForYou(fyRow.entry.id)
       }
       // Honest capability icon: ✓ completes a reminder, 󱉚 archives in the app, × clears from For you only.
@@ -232,6 +245,9 @@ Column {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
         glyph: fyRow.entry.kind === "reminder" ? "󰄬" : fyRow.entry.canArchive === true ? "󱉚" : "󰅖"
+        tooltip: fyRow.entry.kind === "reminder" ? card.words.t("card.foryou.done")
+          : fyRow.entry.canArchive === true ? card.words.t("card.foryou.archive")
+          : card.words.t("card.foryou.dismiss")
         onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind, fyRow.entry.canArchive === true)
       }
     }
@@ -309,7 +325,7 @@ Column {
         text: card.widget.state_ === "away" ? "󰧵" : card.widget.state_ === "working" ? "󱙝" : "󰊠"
         font.pixelSize: Style.font.display
         // The bar's own sign that something wants a look.
-        color: card.widget.state_ === "asking" ? Commons.Color.urgent : card.ink
+        color: card.widget.conversationUrgent ? Commons.Color.urgent : card.ink
       }
     }
   }
@@ -325,8 +341,9 @@ Column {
     }
   }
   function toggleOption(value) {
-    var next = Object.assign({}, card.pickedOptions)
-    if (next[value]) delete next[value]
+    if (value === "__proto__" || value === "constructor" || value === "prototype") return
+    var next = Object.assign(Object.create(null), card.pickedOptions)
+    if (Object.prototype.hasOwnProperty.call(next, value)) delete next[value]
     else next[value] = true
     card.pickedOptions = next
     card.pickedCount = Object.keys(next).length
@@ -495,44 +512,160 @@ Column {
     }
   }
 
-  // Consolidated decision-filtered For you list (hover popover only; right-click opens Ghost settings):
-  // full-width lined items with hover-revealed done button on the right, direct Open, 1-click actions, Refresh, and Undo ledger.
+  // Dedicated Replies / Waiting section ABOVE For you: lists unread/failed/asking parallel chat lanes
+  // separately from decision-scored external For you items. Clicking a row jumps straight to that lane in ghost-bar.
+  Column {
+    visible: card.widget.unreadLanes.length > 0
+    width: parent.width
+    spacing: Style.space(4)
+
+    PanelSeparator {
+      visible: !card.compact || card.widget.questionText !== "" || card.widget.running || card.widget.restartNeeded
+      foreground: card.ink
+    }
+    Item {
+      width: parent.width
+      height: Math.max(repliesTitle.implicitHeight, repliesChatBtn.implicitHeight)
+
+      PanelSectionHeader {
+        id: repliesTitle
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.width - repliesChatBtn.width - Style.space(8)
+        text: card.words.tn("card.replies", card.widget.unreadLanes.length).arg(Commons.I18n.formatNumber(card.widget.unreadLanes.length))
+        foreground: card.ink
+        elide: Text.ElideRight
+      }
+      PillButton {
+        id: repliesChatBtn
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.t("card.chat")
+        onClicked: card.widget.summon()
+      }
+    }
+    Column {
+      width: parent.width
+      spacing: 0
+
+      Repeater {
+        model: card.widget.unreadLanes
+        delegate: Item {
+          id: replyRow
+          required property var modelData
+          required property int index
+          width: card.width
+          height: replyBody.implicitHeight + Style.space(8)
+
+          Rectangle {
+            visible: replyRow.index > 0
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: 1
+            color: Qt.alpha(card.ink, 0.08)
+          }
+          Rectangle {
+            anchors.fill: parent
+            radius: Style.cornerRadius
+            color: replyMouse.containsMouse ? Style.hoverFill : "transparent"
+          }
+          Plain {
+            id: replyDot
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            text: "●"
+            font.pixelSize: Style.font.caption
+            color: Commons.Color.urgent
+          }
+          Column {
+            id: replyBody
+            anchors.left: replyDot.right
+            anchors.leftMargin: Style.space(6)
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
+            Plain {
+              width: parent.width
+              text: replyRow.modelData.title || replyRow.modelData.lane
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              opacity: 0.95
+            }
+            Plain {
+              visible: (replyRow.modelData.preview || "") !== ""
+              width: parent.width
+              text: replyRow.modelData.preview || ""
+              font.pixelSize: Style.font.caption
+              color: replyRow.modelData.failed ? Commons.Color.urgent : card.ink
+              opacity: replyRow.modelData.failed ? 0.95 : card.faint
+            }
+          }
+          MouseArea {
+            id: replyMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: card.widget.openLane(replyRow.modelData.lane)
+          }
+        }
+      }
+    }
+  }
+
+  // Consolidated decision-filtered For you list (compact popover; right-click opens Ghost settings):
+  // full-width lined items with hover-revealed Ask Ghost, Snooze, and Done/Archive/Dismiss icons, Refresh, and Undo ledger.
   Column {
     visible: card.compact && (card.widget.forYouCount > 0 || card.widget.forYouItems.length > 0 || card.widget.forYouActions.length > 0)
     width: parent.width
     spacing: Style.space(4)
 
     PanelSeparator {
-      visible: card.widget.questionText !== "" || card.widget.running || card.widget.restartNeeded
+      visible: card.widget.questionText !== "" || card.widget.running || card.widget.restartNeeded || card.widget.unreadLanes.length > 0
       foreground: card.ink
     }
     Item {
       width: parent.width
-      height: forYouTitle.implicitHeight
+      height: Math.max(forYouTitle.implicitHeight, forYouHeaderRight.implicitHeight)
 
       PanelSectionHeader {
         id: forYouTitle
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
-        width: parent.width - forYouRefresh.width - Style.space(8)
+        width: parent.width - forYouHeaderRight.width - Style.space(8)
         text: card.words.tn("card.foryou", card.widget.forYouCount).arg(Commons.I18n.formatNumber(card.widget.forYouCount))
         foreground: card.ink
         elide: Text.ElideRight
       }
-      Plain {
-        id: forYouRefresh
+      Row {
+        id: forYouHeaderRight
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        text: card.widget.forYouRefreshing ? "…" : card.words.t("card.foryou.refresh")
-        font.pixelSize: Style.font.caption
-        opacity: forYouRefreshMouse.containsMouse ? 1 : card.faint
-        MouseArea {
-          id: forYouRefreshMouse
-          anchors.fill: parent
-          anchors.margins: -Style.space(4)
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: card.widget.refreshForYou()
+        spacing: Style.space(8)
+
+        PillButton {
+          visible: card.widget.unreadLanes.length === 0
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.words.t("card.chat")
+          onClicked: card.widget.summon()
+        }
+        Plain {
+          id: forYouRefresh
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.widget.forYouRefreshing ? "…" : card.words.t("card.foryou.refresh")
+          font.pixelSize: Style.font.caption
+          opacity: forYouRefreshMouse.containsMouse ? 1 : card.faint
+          MouseArea {
+            id: forYouRefreshMouse
+            anchors.fill: parent
+            anchors.margins: -Style.space(4)
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: card.widget.refreshForYou()
+          }
         }
       }
     }
@@ -640,7 +773,7 @@ Column {
               text: actRow.modelData.undone
                 ? card.words.t("card.foryou.undone").arg(actRow.modelData.source)
                 : actRow.modelData.dryRun
-                  ? card.words.t("card.foryou.would").arg(actRow.modelData.action).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
+                  ? card.words.t("card.foryou.would").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
                   : card.words.t("card.foryou.acted").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
               font.pixelSize: Style.font.caption
               opacity: card.faint
@@ -769,7 +902,7 @@ Column {
     }
   }
 
-  // Compact footer: `agy` model, decision model, and remote reach under one divider.
+  // Compact footer: active model, fallback order, decision model, and remote reach under one divider.
   Column {
     visible: !card.compact && card.widget.state_ !== "away"
     width: parent.width
@@ -915,7 +1048,7 @@ Column {
                   enabled: parent.canUp
                   hoverEnabled: true
                   cursorShape: parent.canUp ? Qt.PointingHandCursor : Qt.ArrowCursor
-                  onClicked: card.widget.moveRuntime(rtRow.index, -1)
+                  onClicked: card.widget.moveRuntime(rtRow.modelData.id, -1)
                 }
               }
               Rectangle {
@@ -936,7 +1069,7 @@ Column {
                   enabled: parent.canDown
                   hoverEnabled: true
                   cursorShape: parent.canDown ? Qt.PointingHandCursor : Qt.ArrowCursor
-                  onClicked: card.widget.moveRuntime(rtRow.index, 1)
+                  onClicked: card.widget.moveRuntime(rtRow.modelData.id, 1)
                 }
               }
             }

@@ -63,13 +63,29 @@ pub fn signal_name(signal: i32) -> String {
 }
 
 fn signal_group(pid: u32, signal: i32) {
-    // SAFETY: a plain syscall on a group ghostd spawned; a group already gone is ESRCH.
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return;
+    }
+    // SAFETY: a plain syscall on a group ghostd spawned while the leader PID is pinned; ESRCH is fine.
     unsafe {
         libc::kill(-(pid as i32), signal);
     }
 }
 
-fn pump(mut source: impl Read + Send + 'static, tag: bool, sender: mpsc::Sender<(bool, Vec<u8>)>) {
+/// Non-reaping check for whether `pid` has exited (`WEXITED | WNOHANG | WNOWAIT`), keeping the
+/// zombie un-reaped until all process-group signaling finishes so the kernel cannot reuse `pid`.
+fn leader_exited_no_reap(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return false;
+    }
+    // SAFETY: zeroed `siginfo_t` passed to POSIX `waitid` on a child we spawned.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && info.si_pid() == pid as i32
+    }
+}
+
+fn pump(mut source: impl Read + Send + 'static, tag: bool, sender: mpsc::SyncSender<(bool, Vec<u8>)>) {
     std::thread::spawn(move || {
         let mut buffer = [0u8; 16 * 1024];
         while let Ok(read) = source.read(&mut buffer) {
@@ -171,7 +187,7 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
             let _ = stdin.write_all(input.as_bytes());
         });
     }
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(64);
     match merged {
         Some(reader) => pump(reader, false, sender),
         None => {
@@ -179,7 +195,7 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
             pump(child.stderr.take().expect("piped stderr"), true, sender);
         }
     }
-    let _terminate = options.abort.on_abort(move || signal_group(pid, libc::SIGTERM));
+    let terminate = options.abort.on_abort(move || signal_group(pid, libc::SIGTERM));
     let deadline = options.timeout.map(|timeout| Instant::now() + timeout);
     let mut timed_out = false;
 
@@ -204,22 +220,20 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
     };
     let mut killed_at: Option<Instant> = None;
     let mut sigkill_sent = false;
-    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    let mut exited: Option<Instant> = None;
     let mut pipes_open = true;
-    let status = loop {
-        if exited.is_none()
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            exited = Some((status, Instant::now()));
+    loop {
+        if exited.is_none() && leader_exited_no_reap(pid) {
+            exited = Some(Instant::now());
         }
         if exited.is_none() && !timed_out && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             timed_out = true;
             signal_group(pid, libc::SIGTERM);
         }
         let stopping = timed_out || options.abort.is_aborted();
-        if let Some((status, at)) = exited {
+        if let Some(at) = exited {
             if !pipes_open || at.elapsed() >= PIPE_DRAIN || stopping {
-                break status;
+                break;
             }
         } else if stopping {
             match killed_at {
@@ -244,8 +258,8 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 pipes_open = false;
                 if exited.is_none() {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        break status;
+                    if leader_exited_no_reap(pid) {
+                        break;
                     }
                     // Both pipes closed; only the exit is left to wait for.
                     std::thread::sleep(Duration::from_millis(10));
@@ -257,8 +271,8 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
                 }
             }
         }
-    };
-    // Cancellation kills surviving members of the group even after its leader exits.
+    }
+    // Cancellation kills surviving members of the group while leader `pid` is still pinned (un-reaped).
     if timed_out || options.abort.is_aborted() {
         signal_group(pid, libc::SIGKILL);
     } else {
@@ -278,6 +292,11 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
             }
         }
     }
+    drop(terminate);
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => return ProcessExit { spawn_error: Some(error.to_string()), ..Default::default() },
+    };
     ProcessExit { code: status.code(), signal: status.signal(), stderr, spawn_error: None, timed_out }
 }
 

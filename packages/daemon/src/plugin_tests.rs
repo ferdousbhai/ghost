@@ -45,7 +45,7 @@ fn the_manifest_names_the_widget_and_every_string_it_asks_for_is_shipped() {
     let plural: Vec<String> = asked(&widget, ".tn(").into_iter().chain(asked(&card, ".tn(")).collect();
     // Keys made from how the ghost stands, as Widget.qml's `state_` names it.
     singular.retain(|key| key != "state.");
-    singular.extend(["away", "idle", "working", "asking", "unread"].map(|state| format!("state.{state}")));
+    singular.extend(["away", "idle", "working", "asking", "unread", "failed"].map(|state| format!("state.{state}")));
     assert!(singular.len() > 25 && !plural.is_empty(), "{singular:?} / {plural:?}");
     for key in &singular {
         assert!(strings.get(key).is_some_and(Value::is_string), "i18n/en.json has no string {key:?}");
@@ -74,10 +74,16 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert_eq!(card.matches(" Text {").count(), 1, "a Text beside the Plain component");
     assert!(!widget.contains(" Text {") && !glow.contains(" Text {"));
     // No dynamic word is ever passed to a shell or interpreted as a CLI flag: `--` separates positional arguments.
-    assert!(!widget.contains("sh\", \"-c"));
+    for src in [&widget, &card, &glow] {
+        assert!(!src.contains("sh\", \"-c") && !src.contains("bash\", \"-c"));
+    }
+    assert!(widget.contains(r#"["mkdir", "-p", "-m", "700", "--", root.folder]"#));
+    assert!(glow.contains(r#"["mkdir", "-p", "-m", "700", "--", root.folder]"#));
+    assert!(glow.contains("lastQuestionId"));
+    assert!(widget.contains(r#"["wl-copy", "--", reach.link]"#));
     assert!(widget.contains(r#"["ghost", "answer", "-q", "--id", cleanId, "--", cleanVal]"#));
     assert!(widget.contains(r#"["ghost", "answer", "-q", "--", cleanVal]"#));
-    assert!(widget.contains(r#"cmd.push("--pick", cleanVal)"#));
+    assert!(widget.contains(r#"cmd.push("--pick=" + cleanVal)"#));
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "--", cleanId]"#));
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "default"]"#));
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "local"]"#));
@@ -96,12 +102,20 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(card.contains(r#"glyph: fyRow.entry.kind === "reminder" ? "󰄬" : fyRow.entry.canArchive === true ? "󱉚" : "󰅖""#));
     assert!(widget.contains(r#"actingForYou.command = ["ghost", "for-you", "act", "-q", "--", cleanId, cleanAction]"#));
     assert!(widget.contains(r#"undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]"#));
-    assert!(widget.contains(r#"saying.command = ["ghost", "say", "-q", "--", "Handle For you item: " + cleanId]"#));
+    // Visible Ask Ghost icon prefills ghost-bar (never hidden right-click auto-sending `ghost say`).
+    assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--prefill", "Regarding For you item " + cleanId + ": "]"#));
+    assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--lane", clean]"#));
+    assert!(!widget.contains("Handle For you item:"));
+    assert!(!card.contains("Qt.LeftButton | Qt.RightButton"));
+    // Conversation urgency (red) is distinct from For you waiting (accent), and unread replies have a dedicated section.
+    assert!(widget.contains("conversationUrgent") && widget.contains("forYouWaiting") && widget.contains("Commons.Color.accent"));
+    assert!(card.contains("card.widget.unreadLanes") && card.contains("card.widget.openLane"));
     assert!(widget.contains(r#"/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider)"#));
     // What arrived is read with one fixed command, and no word of an item is ever part of one.
     assert!(!widget.contains("item.line]") && !widget.contains("item.from]") && !widget.contains("arrived[") && !widget.contains("entry.title]"));
     // What the ghost is doing reaches the bar's own tooltip, which the widget cannot make plain: angle brackets are neutralized.
     assert!(widget.contains("root.unmarked(root.doing)"));
+    assert!(widget.contains(r#".replace(/</g, "\u2039").replace(/>/g, "\u203a")"#));
     assert_eq!(widget.matches("tooltipText:").count(), 1);
 }

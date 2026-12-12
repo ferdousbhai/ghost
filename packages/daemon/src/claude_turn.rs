@@ -12,12 +12,13 @@
 //!   `image` blocks, maps `AskUserQuestion` `can_use_tool` control requests to
 //!   Ghost's live mid-turn elicitation flow (auto-allowing other tools), and
 //!   normalizes tool events into Ghost's shared UI/Sources contract.
+use crate::abort::Abort;
 use crate::clock;
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard,
-    read_session_file, remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line,
-    write_session_file,
+    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage,
+    b64_standard, extract_attachment_names, read_json_line_deadline, read_session_file, remove_session_file, shutdown_child_group,
+    spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
 };
 use crate::xdg::documents_dir;
 use serde_json::{Map, Value, json};
@@ -163,16 +164,8 @@ fn parse_init_models(response: &Value) -> Vec<ListedClaudeModel> {
 /// `![...](attachments/<file>)` references under `cwd`, followed by the `text` block.
 fn build_user_content(cwd: &Path, prompt: &str) -> Vec<Value> {
     let mut blocks = Vec::new();
-    let mut seen = HashSet::new();
-    let mut rest = prompt;
-    while let Some(at) = rest.find("](attachments/") {
-        rest = &rest[at + "](attachments/".len()..];
-        let Some(end) = rest.find(')') else { break };
-        let name = &rest[..end];
-        rest = &rest[end + 1..];
-        if seen.insert(name.to_string())
-            && let Ok(att) = crate::attachments::read_attachment(cwd, name)
-        {
+    for name in extract_attachment_names(prompt) {
+        if let Ok(att) = crate::attachments::read_attachment(cwd, &name) {
             blocks.push(json!({
                 "type": "image",
                 "source": {
@@ -503,7 +496,7 @@ impl ClaudeClient {
         let trimmed = input.persona.trim();
         if !trimmed.is_empty() {
             let bridged = format!("{trimmed}\n\nMap `ask_question` to `AskUserQuestion`.");
-            cmd.arg("--append-system-prompt").arg(bridged);
+            cmd.arg(format!("--append-system-prompt={bridged}"));
         }
         if documents.is_dir() {
             cmd.arg("--add-dir").arg(documents);
@@ -541,7 +534,7 @@ impl ClaudeClient {
             turn_seq: 0,
         };
 
-        let init = client.send_control(json!({ "subtype": "initialize" }))?;
+        let init = client.send_control(json!({ "subtype": "initialize" }), Some(&input.abort))?;
         meta.lock().unwrap().ingest_init(&init);
         Ok(client)
     }
@@ -579,13 +572,14 @@ impl ClaudeClient {
         }
     }
 
-    fn send_control(&mut self, request: Value) -> Result<Value, String> {
+    fn send_control(&mut self, request: Value, abort: Option<&Abort>) -> Result<Value, String> {
         self.next_req += 1;
         let req_id = format!("r{}", self.next_req);
         let stdin = self.stdin_arc()?;
         write_ndjson_line(&stdin, "claude", &json!({ "type": "control_request", "request_id": req_id, "request": request }))?;
+        let deadline = std::time::Instant::now() + CONTROL_TIMEOUT;
         loop {
-            let Some(msg) = self.read_message()? else {
+            let Some(msg) = read_json_line_deadline(&mut self.stdout, "`claude`", deadline, abort)? else {
                 let err = self.last_stderr_line();
                 return Err(format_claude_error(if err.is_empty() { "`claude` closed during control handshake." } else { &err }));
             };
@@ -600,13 +594,13 @@ impl ClaudeClient {
         }
     }
 
-    fn set_model(&mut self, desired: Option<&str>) -> Result<(), String> {
+    fn set_model(&mut self, desired: Option<&str>, abort: &Abort) -> Result<(), String> {
         let target = desired.map(str::to_string);
         if target == self.applied_model {
             return Ok(());
         }
         let wire = desired.unwrap_or("default");
-        self.send_control(json!({ "subtype": "set_model", "model": wire }))?;
+        self.send_control(json!({ "subtype": "set_model", "model": wire }), Some(abort))?;
         self.applied_model = target;
         Ok(())
     }
@@ -822,6 +816,7 @@ impl ClaudeClient {
                 // unread (`cancelled`, `discarded`, `refused`) was never taken, and stays queued for the next pass.
                 Some("user") if msg["isReplay"].as_bool() == Some(true) => {
                     if let Some(text) = take(&msg["uuid"]) {
+                        ended_but_for_handed = false;
                         on_event(PassEvent::Taken(text));
                     }
                 }
@@ -831,6 +826,7 @@ impl ClaudeClient {
                         && let Some(text) = take(&msg["command_uuid"])
                     {
                         if started {
+                            ended_but_for_handed = false;
                             on_event(PassEvent::Taken(text));
                         } else if ended_but_for_handed && handed.lock().unwrap().is_empty() {
                             finished.store(true, Ordering::SeqCst);
@@ -1105,7 +1101,7 @@ impl ClaudeBackend {
             let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta)?;
             *guard = Some(spawned);
         } else if let Some(client) = guard.as_mut()
-            && client.set_model(model_id).is_err()
+            && client.set_model(model_id, &input.abort).is_err()
         {
             *guard = None;
             let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta)?;
@@ -1142,6 +1138,9 @@ impl ClaudeBackend {
                     let fresh = ClaudeClient::spawn(&claude, &documents, None, model_id, input, &self.meta)?;
                     *guard = Some(fresh);
                     let retry = guard.as_mut().expect("connected").run_prompt(prompt_text, input, &self.meta, on_event);
+                    if guard.as_ref().is_some_and(|c| c.holds_untaken) {
+                        *guard = None;
+                    }
                     return match retry {
                         Ok(eof_broken) => {
                             if eof_broken {

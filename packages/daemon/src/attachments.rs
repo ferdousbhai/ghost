@@ -2,7 +2,7 @@
 //! directory, the model's working directory, so a message names one by its
 //! relative path and the model opens it from its shell.
 use crate::error::{GhostError, Result};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -54,14 +54,27 @@ pub struct Attachment {
 }
 
 /// Read back an attachment by the file name `save_attachment` gave it.
+/// Refuses symlinks, non-regular files (FIFOs), and files exceeding `MAX_ATTACHMENT_BYTES`.
 pub fn read_attachment(conversation_dir: &Path, name: &str) -> Result<Attachment> {
     let missing = || GhostError::new("not_found", "No such attachment.", 404);
     let extension = extension(name).ok_or_else(missing)?;
-    match std::fs::read(conversation_dir.join(DIRNAME).join(name)) {
-        Ok(bytes) => Ok(Attachment { bytes, content_type: format!("image/{}", if extension == "jpg" { "jpeg" } else { extension }) }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(missing()),
-        Err(error) => Err(error.into()),
+    let path = conversation_dir.join(DIRNAME).join(name);
+    let mut file = match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(missing()),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Err(missing()),
+        Err(error) => return Err(error.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(missing());
     }
+    let mut bytes = Vec::with_capacity(meta.len().min(MAX_ATTACHMENT_BYTES as u64) as usize);
+    (&mut file).take(MAX_ATTACHMENT_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(missing());
+    }
+    Ok(Attachment { bytes, content_type: format!("image/{}", if extension == "jpg" { "jpeg" } else { extension }) })
 }
 
 #[cfg(test)]

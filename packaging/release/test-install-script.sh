@@ -25,13 +25,28 @@ while (( $# )); do
 done
 case "$url" in
   */releases/latest) body='{"tag_name":"v0.10.0"}' ;;
+  */download/v0.10.0/SHA256SUMS)
+    recipe_sha="$(sha256sum "$TEST_STATE/ghost-recipe.tar.gz" | cut -d' ' -f1)"
+    menu_file="$TEST_STATE/menu-src"
+    case "${TEST_MENU_MODE:-ok}" in
+      ok|tamper-menu) printf 'echo menu >> "%s/actions"\n' "$TEST_STATE" > "$menu_file" ;;
+      run-fail) printf 'exit 1\n' > "$menu_file" ;;
+      term) printf 'kill -TERM "$PPID"\nexit 0\n' > "$menu_file" ;;
+      *) printf '' > "$menu_file" ;;
+    esac
+    menu_sha="$(sha256sum "$menu_file" | cut -d' ' -f1)"
+    [[ ${TEST_MENU_MODE:-ok} != tamper-recipe ]] || recipe_sha="0000000000000000000000000000000000000000000000000000000000000000"
+    printf '%s  ghost-recipe.tar.gz\n%s  omarchy-install-ai-ghost\n' "$recipe_sha" "$menu_sha" > "$out"
+    exit 0 ;;
   */download/v0.10.0/ghost-recipe.tar.gz) cp "$TEST_STATE/ghost-recipe.tar.gz" "$out"; exit 0 ;;
   */download/v0.10.0/omarchy-install-ai-ghost)
     case "${TEST_MENU_MODE:-ok}" in
       ok) printf 'echo menu >> "%s/actions"\n' "$TEST_STATE" > "$out" ;;
+      tamper-menu) printf 'echo TAMPERED >> "%s/actions"\n' "$TEST_STATE" > "$out" ;;
       curl-fail) exit 22 ;;
       run-fail) printf 'exit 1\n' > "$out" ;;
       term) printf 'kill -TERM "$PPID"\nexit 0\n' > "$out" ;;
+      tamper-recipe) printf 'echo menu >> "%s/actions"\n' "$TEST_STATE" > "$out" ;;
     esac
     exit 0 ;;
   *) exit 22 ;;
@@ -71,7 +86,7 @@ fi
 STUB
 printf '#!/usr/bin/env bash\nexit 0\n' > "$work/bin/omarchy-pkg-add"
 chmod +x "$work/bin/"*
-for command in bash awk cat cp jq mktemp rm tar gzip vercmp; do
+for command in bash awk cat cp cut jq mktemp rm sha256sum tar gzip vercmp; do
   ln -s "$(command -v "$command")" "$work/bin/$command"
 done
 
@@ -146,6 +161,15 @@ run "0.8.1-1" "0.8.1-1" "" run-fail
 
 run "" "0.10.0-1" "" term
 [[ $result == 143 ]]
+
+# Tampered release assets fail SHA-256 verification and are never extracted or run.
+run "" "0.10.0-1" "" tamper-menu
+[[ $result != 0 ]]
+! grep -q TAMPERED "$work/actions" || exit 1
+
+run "0.8.1-1" "0.8.1-1" "" tamper-recipe
+[[ $result != 0 ]]
+! grep -q '^makepkg' "$work/actions" || exit 1
 
 # The install command in the docs runs the installer only after checking it: a
 # release's install.sh by its version, with the SHA-256 it must have. No page

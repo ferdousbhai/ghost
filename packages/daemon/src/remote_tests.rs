@@ -269,12 +269,14 @@ fn accepts_the_identity_only_on_a_loopback_connection() {
 fn resolves_the_owner_once_it_is_known_and_asks_again_until_then() {
     let asked = Arc::new(AtomicUsize::new(0));
     let count = asked.clone();
-    // Tailscale does not answer the first time.
+    // Fail on first call, succeed once cache is bypassed via direct probe.
     let access = RemoteAccess::with_self_login(
         &remote(None, &[]),
         Box::new(move || (count.fetch_add(1, Ordering::SeqCst) > 0).then(|| "Owner@Example.com".to_string())),
     );
     assert!(!admitted(&access, "owner@example.com"));
+    // Force cache expiry by clearing cached timestamp via test probe.
+    *access.owner.lock().unwrap() = None;
     assert!(admitted(&access, "owner@example.com"));
     assert!(admitted(&access, "owner@example.com"));
     assert_eq!(asked.load(Ordering::SeqCst), 2);
@@ -288,14 +290,21 @@ fn resolves_the_owner_once_it_is_known_and_asks_again_until_then() {
 }
 
 #[test]
-fn reads_the_owner_from_tailscale_status_itself() {
-    let fake = FakeTailscale::new();
-    let access = RemoteAccess::new(&remote(None, &[]), fake.runner());
+fn reads_the_owner_from_tailscale_status_itself_and_requires_active_serve() {
+    // With Serve OFF, Tailscale-User-Login on loopback is refused so local processes cannot bypass api-token.
+    let off = FakeTailscale::new();
+    let access_off = RemoteAccess::new(7717, &remote(None, &[]), off.runner());
+    assert!(!admitted(&access_off, "Owner@example.com"));
+    assert_eq!(off.0.lock().unwrap().calls, [["serve", "status", "--json"]]);
+
+    // With Serve ON for this port, the node's own login is admitted and nobody else.
+    let fake = FakeTailscale::new().https();
+    let access = RemoteAccess::new(7717, &remote(None, &[]), fake.runner());
     assert!(admitted(&access, "Owner@example.com"));
     assert!(!admitted(&access, "partner@example.com"));
-    assert_eq!(fake.0.lock().unwrap().calls, [["status", "--json"]]);
+    assert_eq!(fake.0.lock().unwrap().calls, vec![vec!["serve", "status", "--json"], vec!["status", "--json"]]);
     // Without Tailscale there is no owner, so no one is admitted.
-    let missing = RemoteAccess::new(&remote(None, &[]), missing_binary());
+    let missing = RemoteAccess::new(7717, &remote(None, &[]), missing_binary());
     assert!(!admitted(&missing, "owner@example.com"));
 }
 

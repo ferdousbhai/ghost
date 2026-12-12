@@ -1,18 +1,15 @@
-// Ghost in the bar: neutral at rest, breathing yellow while working, or red
-// when it needs your attention (a question, an unread answer, or curated For
-// you items waiting) — following herdr's status-colour convention.
+// Ghost in the bar: neutral at rest, breathing yellow while working, urgent
+// red when Ghost needs your attention in chat (a question, an unread reply, or
+// an error), and accent-lit when curated For you items wait while chat is calm.
 // ghostd says how it stands in one small file in the session's runtime
 // directory, whenever that changes and every half minute, and this watches
-// the file: nothing here asks the daemon, and nothing here polls. A file
-// gone old means the daemon is gone.
+// the file: nothing here polls the daemon. A file gone old means the daemon is gone.
 //
-// A click on the ghost summons the bar's prompt (ghost-bar). Hovering when
-// items, a question, or an update wait opens the For you popover (lined items
-// with hover-revealed done buttons, Open, 1-click actions, Refresh).
-// Right-clicking opens the Ghost settings card (Card.qml): what answers, what
-// it is doing with Stop, its question, choosing an agy model or decision
-// model, and whether a phone can reach it.
-// It shows no word of the conversation but an open question.
+// Left click on urgent red / idle / working summons ghost-bar (opening directly
+// to any unread reply, error, or open question). Left click on accent-lit For you
+// toggles the pinned For you popover (with a Chat button to summon ghost-bar).
+// Hovering when replies, For you items, a question, or an update wait opens the
+// compact popover. Right click opens the Ghost settings card (Card.qml).
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -42,7 +39,7 @@ BarWidget {
   // modelOrder: [...], runtimes: [{ id, available, active, exhausted, remainingPercent?, resetsAt?, tier? }],
   // decisionModel: false | { where, name, chosen },
   // running, runningCount, doing, question: null | { id, text, multiSelect, allowOther,
-  // options: [{ value, label, description? }], questions: [...] }, unread, restartNeeded }.
+  // options: [{ value, label, description? }], questions: [...] }, unread, unreadCount, failed, restartNeeded }.
   property var said: ({})
   property bool fresh: false
   // Last parsed state.json payload excluding its heartbeat timestamp (`at`), so 30s heartbeats skip QML re-bindings.
@@ -90,6 +87,8 @@ BarWidget {
   readonly property int runningCount: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.runningCount) || (running ? 1 : 0)))) : 0
   readonly property string doing: fresh ? clipped(said.doing, lineLength) : ""
   readonly property bool unread: fresh && said.unread === true
+  readonly property int unreadCount: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.unreadCount) || (unread ? 1 : 0)))) : 0
+  readonly property bool failed: fresh && said.failed === true
   // How many things arrived and wait for the owner's next message to the ghost.
   readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
   // How many curated items are in For you (`ghost for-you`).
@@ -113,8 +112,12 @@ BarWidget {
     return out
   }
   // away: no daemon. asking: it waits on you. working: a turn runs.
-  // unread: it answered and you have not looked. idle: at rest.
-  readonly property string state_: !fresh ? "away" : questionText !== "" ? "asking" : running ? "working" : unread ? "unread" : "idle"
+  // failed: a turn ended in error. unread: it answered and you have not looked. idle: at rest.
+  readonly property string state_: !fresh ? "away" : questionText !== "" ? "asking" : running ? "working" : failed ? "failed" : unread ? "unread" : "idle"
+  // Urgent red is reserved for conversation attention (questions, unread replies, errors);
+  // curated For you items use a distinct non-red accent cue while chat is idle.
+  readonly property bool conversationUrgent: fresh && (questionText !== "" || unread || failed)
+  readonly property bool forYouWaiting: fresh && !running && !conversationUrgent && forYouCount > 0
 
   function read(text) {
     var parsed
@@ -159,7 +162,7 @@ BarWidget {
   // made here first, once, and the file read again.
   Process {
     running: root.folder !== ""
-    command: ["mkdir", "-p", "-m", "700", root.folder]
+    command: ["mkdir", "-p", "-m", "700", "--", root.folder]
     onExited: view.reload()
   }
 
@@ -186,24 +189,38 @@ BarWidget {
   }
 
   // The card, open or not; the shell closes it by close() on a click
-  // anywhere else. `hoverPreview` is true when opened passively by hovering
-  // the bar icon (shows only waiting items/question/update, no settings chrome).
+  // anywhere else. `hoverPreview` shows the compact popover (unread replies,
+  // questions, For you, update notice); `pinnedForYou` keeps it open after a
+  // left click on an accent-lit For you icon until dismissed or clicked again.
   property bool popupOpen: false
   property bool hoverPreview: false
-  readonly property bool hasHoverContent: fresh && (forYouCount > 0 || questionText !== "" || restartNeeded)
+  property bool pinnedForYou: false
+  readonly property bool hasHoverContent: fresh && (forYouCount > 0 || questionText !== "" || unread || failed || restartNeeded)
   function close() {
     hoverOpenTimer.stop()
     hoverCloseTimer.stop()
     popupOpen = false
     hoverPreview = false
+    pinnedForYou = false
+  }
+  // Unread/asking parallel lanes loaded on demand from `ghost status --json` (state.json carries no message prose).
+  property var unreadLanes: []
+  onUnreadChanged: {
+    if (!unread && !failed) unreadLanes = []
+    else if (popupOpen && !reaching.running) reaching.running = true
+  }
+  onFailedChanged: {
+    if (!unread && !failed) unreadLanes = []
+    else if (popupOpen && !reaching.running) reaching.running = true
   }
   // Whether a phone can reach the ghost is asked of it when the full card
-  // opens, never on a timer or hover: it means asking Tailscale.
+  // opens (or unread lanes when unread/failed), never on a timer.
   property var reach: null
   onPopupOpenChanged: {
     if (popupOpen && fresh) {
       if (hoverPreview) {
-        if (!loadingForYou.running) loadingForYou.running = true
+        if (forYouCount > 0 && !loadingForYou.running) loadingForYou.running = true
+        if ((unread || failed) && !reaching.running) reaching.running = true
       } else {
         reach = null
         reaching.running = true
@@ -212,6 +229,7 @@ BarWidget {
       hoverOpenTimer.stop()
       hoverCloseTimer.stop()
       hoverPreview = false
+      pinnedForYou = false
       arrivedOpen = false
       forYouActionsOpen = false
       forYouError = ""
@@ -231,6 +249,7 @@ BarWidget {
       if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
       if (root.bar) root.bar.hideTooltip(button)
       root.hoverPreview = true
+      root.pinnedForYou = false
       root.popupOpen = true
     }
   }
@@ -238,7 +257,7 @@ BarWidget {
     id: hoverCloseTimer
     interval: 280
     onTriggered: {
-      if (root.popupOpen && root.hoverPreview && !button.tooltipHovered && !popup.containsMouse) {
+      if (root.popupOpen && root.hoverPreview && !root.pinnedForYou && !button.tooltipHovered && !popup.containsMouse) {
         root.close()
       }
     }
@@ -248,12 +267,13 @@ BarWidget {
       hoverCloseTimer.stop()
       if (!root.popupOpen && root.hasHoverContent) {
         if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
-        if (!loadingForYou.running) loadingForYou.running = true
+        if (root.forYouCount > 0 && !loadingForYou.running) loadingForYou.running = true
+        if ((root.unread || root.failed) && !reaching.running) reaching.running = true
         hoverOpenTimer.restart()
       }
     } else {
       hoverOpenTimer.stop()
-      if (root.popupOpen && root.hoverPreview && !popup.containsMouse) {
+      if (root.popupOpen && root.hoverPreview && !root.pinnedForYou && !popup.containsMouse) {
         hoverCloseTimer.restart()
       }
     }
@@ -266,7 +286,7 @@ BarWidget {
     target: popup
     function onContainsMouseChanged() {
       if (popup.containsMouse) hoverCloseTimer.stop()
-      else if (root.popupOpen && root.hoverPreview && !button.tooltipHovered) hoverCloseTimer.restart()
+      else if (root.popupOpen && root.hoverPreview && !root.pinnedForYou && !button.tooltipHovered) hoverCloseTimer.restart()
     }
   }
   function loadModels() {
@@ -341,7 +361,7 @@ BarWidget {
     }
   }
   // Curated For you items (`ghost for-you --json`), loaded when the card opens, ranked by freshness × importance,
-  // with direct Open, Ask Ghost on right-click, 24h Snooze, honest capability icons (complete / archive / clear), Refresh, and Undo ledger.
+  // with direct Open, visible Ask Ghost prefill, 24h Snooze, honest capability icons (complete / archive / clear), Refresh, and Undo ledger.
   property var forYouItems: []
   property var forYouActions: []
   property bool forYouActionsOpen: false
@@ -560,15 +580,28 @@ BarWidget {
     undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]
     undoingForYou.running = true
   }
-  // Ask Ghost about a curated item without ever placing untrusted item text into a command or owner prompt:
-  // only the validated item id is passed, and Ghost receives the item in `<for-you>` data.
-  function askForYou(id) {
+  // Open ghost-bar prefilled with only the validated item id so the owner states what to do
+  // without ever placing untrusted item text into a command or auto-sending a prompt.
+  Process { id: launchingBar }
+  function prefillForYou(id) {
     var cleanId = cleanForYouId(id)
-    if (cleanId === "" || saying.running) return
-    popupOpen = false
-    saying.command = ["ghost", "say", "-q", "--", "Handle For you item: " + cleanId]
-    saying.running = true
-    if (root.bar) root.bar.run("ghost-bar")
+    if (cleanId === "") return
+    close()
+    launchingBar.running = false
+    launchingBar.command = ["ghost-bar", "--prefill", "Regarding For you item " + cleanId + ": "]
+    launchingBar.running = true
+  }
+  function cleanLaneId(id) {
+    var clean = String(id || "").trim()
+    return /^[A-Za-z0-9_-]{1,32}$/.test(clean) ? clean : ""
+  }
+  function openLane(laneId) {
+    var clean = cleanLaneId(laneId)
+    if (clean === "") return
+    close()
+    launchingBar.running = false
+    launchingBar.command = ["ghost-bar", "--lane", clean]
+    launchingBar.running = true
   }
 
   // What arrived and waits, asked of ghostd (through `ghost inbox`) when the card's line of it is clicked, never
@@ -641,8 +674,9 @@ BarWidget {
     choosing.running = true
   }
   Process { id: ordering }
-  function moveRuntime(index, delta) {
+  function moveRuntime(runtimeId, delta) {
     var order = modelOrder.slice()
+    var index = order.indexOf(String(runtimeId || ""))
     var target = index + delta
     if (index < 0 || index >= order.length || target < 0 || target >= order.length) return
     var tmp = order[index]
@@ -673,6 +707,41 @@ BarWidget {
     choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]
     choosingDecision.running = true
   }
+  function parseReplies(status) {
+    var conv = status && typeof status.conversation === "object" && status.conversation ? status.conversation : {}
+    var active = Array.isArray(conv.activeLanes) ? conv.activeLanes : []
+    var activeSet = {}
+    var rows = []
+    for (var i = 0; i < active.length && rows.length < 6; i++) {
+      var a = active[i] && typeof active[i] === "object" ? active[i] : {}
+      var lid = root.cleanLaneId(a.lane)
+      if (lid === "") continue
+      activeSet[lid] = true
+      if (a.question && typeof a.question === "object") {
+        rows.push({
+          lane: lid,
+          title: root.clipped(a.asked || lid, 80),
+          preview: root.clipped(a.question.text || strings.t("state.asking"), 120),
+          failed: false,
+          asking: true
+        })
+      }
+    }
+    var unreadList = Array.isArray(conv.unreadLanes) ? conv.unreadLanes : []
+    for (var j = 0; j < unreadList.length && rows.length < 6; j++) {
+      var u = unreadList[j] && typeof unreadList[j] === "object" ? unreadList[j] : {}
+      var ulid = root.cleanLaneId(u.lane)
+      if (ulid === "" || activeSet[ulid]) continue
+      rows.push({
+        lane: ulid,
+        title: root.clipped(u.title || ulid, 80),
+        preview: root.clipped(u.preview || "", 120),
+        failed: u.failed === true,
+        asking: false
+      })
+    }
+    root.unreadLanes = rows
+  }
   Process {
     id: reaching
     command: ["ghost", "status", "--json"]
@@ -687,8 +756,10 @@ BarWidget {
             host: root.clipped(remote.hostname, 253),
             link: /^https:\/\//.test(String(app.url || "")) ? root.clipped(app.url, 400) : ""
           }
+          root.parseReplies(status)
         } catch (e) {
           root.reach = { on: false, host: "", link: "" }
+          root.unreadLanes = []
         }
       }
     }
@@ -697,54 +768,54 @@ BarWidget {
   // What the card's buttons run. Nothing the model or a file wrote is ever
   // part of a shell's line: each is its own argument, handed over whole.
   function summon() {
-    popupOpen = false
+    close()
     if (root.bar) root.bar.run("ghost-bar")
   }
-  Process { id: saying }
-  Process { id: answering }
+  Process { id: answerProc }
   function cleanAnswerArg(raw) {
     var value = String(raw || "").trim()
     return value !== "" && value.length <= 160 && !/[\x00-\x1f\x7f]/.test(value) ? value : ""
   }
   function answer(value) {
     var cleanVal = cleanAnswerArg(value)
-    if (cleanVal === "" || answering.running) return
+    if (cleanVal === "" || answerProc.running) return
     var cleanId = cleanAnswerArg(root.questionId)
-    popupOpen = false
-    answering.command = cleanId !== "" && !cleanId.startsWith("-")
+    close()
+    answerProc.command = cleanId !== "" && !cleanId.startsWith("-")
       ? ["ghost", "answer", "-q", "--id", cleanId, "--", cleanVal]
       : ["ghost", "answer", "-q", "--", cleanVal]
-    answering.running = true
+    answerProc.running = true
   }
   function answerMulti(values) {
-    if (!Array.isArray(values) || answering.running) return
+    if (!Array.isArray(values) || answerProc.running) return
     var cmd = ["ghost", "answer", "-q"]
     var cleanId = cleanAnswerArg(root.questionId)
     if (cleanId !== "" && !cleanId.startsWith("-")) cmd.push("--id", cleanId)
     var count = 0
     for (var i = 0; i < values.length; i++) {
       var cleanVal = cleanAnswerArg(values[i])
-      if (cleanVal !== "" && !cleanVal.startsWith("-")) {
-        cmd.push("--pick", cleanVal)
+      if (cleanVal !== "") {
+        cmd.push("--pick=" + cleanVal)
         count++
       }
     }
     if (count === 0) return
-    popupOpen = false
-    answering.command = cmd
-    answering.running = true
+    close()
+    answerProc.command = cmd
+    answerProc.running = true
   }
   Process { id: stopping; command: ["ghost", "stop", "-q"] }
   function stop() { stopping.running = true }
   Process { id: restarting; command: ["systemctl", "--user", "restart", "ghostd.service"] }
   function restart() {
-    popupOpen = false
+    close()
     restarting.running = true
   }
   Process { id: copying }
   function copyLink() {
     if (!reach || reach.link === "") return
-    copying.command = ["wl-copy", reach.link]
+    copying.running = false
+    copying.command = ["wl-copy", "--", reach.link]
     copying.running = true
   }
 
@@ -766,31 +837,43 @@ BarWidget {
     bar: root.bar
     // The ghost; in outline while it works; struck through when there is none.
     text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
-    // Following herdr's convention: breathing yellow while working, urgent red whenever Ghost needs your attention
-    // (asking, unread answer, or curated For you items waiting).
-    active: root.state_ === "working" || root.state_ === "asking" || root.state_ === "unread" || root.forYouCount > 0
+    // Breathing yellow while working, urgent red for conversation attention (asking, unread, error),
+    // and accent when curated For you items wait while chat is idle.
+    active: root.state_ === "working" || root.conversationUrgent || root.forYouWaiting
     activeColor: root.state_ === "working"
       ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
-      : (root.bar ? root.bar.urgent : Commons.Color.urgent)
+      : root.conversationUrgent
+        ? (root.bar ? root.bar.urgent : Commons.Color.urgent)
+        : Commons.Color.accent
     dimmed: root.state_ === "away"
-    tooltipText: root.hasHoverContent || root.popupOpen ? "" : [
-      root.restartNeeded ? strings.t("tooltip.restart") : "",
-      root.forYouCount > 0 ? strings.tn("card.foryou", root.forYouCount).arg(Commons.I18n.formatNumber(root.forYouCount)) : "",
-      root.state_ === "working" && root.doing !== "" ? (root.runningCount > 1 ? root.runningCount + " · " + root.unmarked(root.doing) : root.unmarked(root.doing))
+    tooltipText: root.hasHoverContent || root.popupOpen ? ""
+      : root.state_ === "working" && root.doing !== ""
+        ? (root.runningCount > 1 ? root.runningCount + " · " + root.unmarked(root.doing) : root.unmarked(root.doing))
         : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing)
-    ].filter(function(line) { return line !== "" }).join("\n")
     onPressed: function(mouseButton) {
       hoverOpenTimer.stop()
       hoverCloseTimer.stop()
       if (mouseButton === Qt.RightButton) {
         if (root.popupOpen && root.hoverPreview) {
+          root.pinnedForYou = false
           root.hoverPreview = false
         } else {
+          root.pinnedForYou = false
           root.hoverPreview = false
           root.popupOpen = !root.popupOpen
         }
       } else if (mouseButton === Qt.LeftButton) {
-        root.summon()
+        if (root.forYouWaiting) {
+          if (root.popupOpen && root.hoverPreview && root.pinnedForYou) {
+            root.close()
+          } else {
+            root.hoverPreview = true
+            root.pinnedForYou = true
+            root.popupOpen = true
+          }
+        } else {
+          root.summon()
+        }
       }
     }
   }
@@ -804,7 +887,7 @@ BarWidget {
     bar: root.bar
     owner: root
     open: root.popupOpen
-    triggerMode: root.hoverPreview ? "hover" : "click"
+    triggerMode: root.hoverPreview && !root.pinnedForYou ? "hover" : "click"
     contentWidth: popup.fittedContentWidth(Style.space(400))
     contentHeight: popup.fittedContentHeight(card.implicitHeight)
 

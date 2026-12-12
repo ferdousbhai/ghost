@@ -50,7 +50,7 @@ mod text;
 pub mod token;
 mod trash;
 pub mod turn;
-mod xdg;
+pub mod xdg;
 
 /// The release version, the one in this crate's manifest.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

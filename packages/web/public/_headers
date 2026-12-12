@@ -5,6 +5,7 @@
   Cache-Control: public, max-age=0, must-revalidate
 
 /sw.js
+  ! Cache-Control
   Cache-Control: no-cache
 
 /og-card.png

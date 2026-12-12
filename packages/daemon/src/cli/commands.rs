@@ -64,7 +64,10 @@ fn transcript_markdown(body: &Value) -> String {
                 (Some("toolCall"), Some("bash"), Some(command)) => {
                     let output = part.get("output").and_then(Value::as_str).map_or_else(String::new, |output| format!("\n{}", output.trim_end()));
                     let failed = if part["failed"] == true { " ✗" } else { "" };
-                    format!("```\n$ {command}{failed}{output}\n```")
+                    let body = format!("$ {command}{failed}{output}");
+                    let longest = body.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+                    let fence = "`".repeat(longest.max(2) + 1);
+                    format!("{fence}\n{body}\n{fence}")
                 }
                 (Some("toolCall"), name, _) => {
                     let args = part.get("arguments").unwrap_or(&Value::Null);
@@ -524,7 +527,7 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
     let detail = if details.is_empty() { String::new() } else { format!(" ({})", details.join(", ")) };
     match (model["where"].as_str(), model["name"].as_str()) {
         (Some("cloud"), name) => {
-            let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("agy");
+            let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("A cloud model");
             format!("{shown}{detail} answers, a cloud model: every turn leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {

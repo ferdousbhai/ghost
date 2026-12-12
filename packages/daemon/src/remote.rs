@@ -3,10 +3,10 @@
 //! Who is calling over the tailnet. `tailscale serve` terminates TLS on the
 //! tailnet address, proxies to the loopback daemon, and stamps the caller's
 //! identity on the request as `Tailscale-User-Login`, stripping any such
-//! header a client sent itself. Ghost accepts the identity only on a loopback
-//! connection: on this owner-only machine a local process that could forge
-//! the header could already read the API token file, so the header is exactly
-//! as trustworthy as Tailscale documents it to be.
+//! header a client sent itself. Ghost accepts that header only on a loopback
+//! connection AND only while `tailscale serve status --json` confirms Serve is
+//! actively proxying HTTPS to this daemon's port, so local processes cannot
+//! bypass the mode-0600 bearer token when Serve is off.
 //!
 //! And what the owner serves. Turning Serve on and off is Tailscale's own
 //! command, which the owner or the ghost runs (`tailscale serve --bg
@@ -21,7 +21,7 @@ use crate::process::{CommandFailure, CommandResult, run_command};
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Runs `tailscale` with these arguments; a test hands in a script.
 pub type TailscaleRunner = Arc<dyn Fn(&[&str]) -> Result<CommandResult, CommandFailure> + Send + Sync>;
@@ -95,35 +95,64 @@ pub(crate) fn read_tailscale_node(run: &TailscaleRunner) -> Result<TailscaleNode
                 .collect()
         })
         .unwrap_or_default();
+    let self_tagged = status["Self"]["Tags"].as_array().is_some_and(|tags| !tags.is_empty());
     Ok(TailscaleNode {
         backend_state: status["BackendState"].as_str().unwrap_or("").to_string(),
-        login: login_of(users, &status["Self"]["UserID"]),
+        login: if self_tagged { None } else { login_of(users, &status["Self"]["UserID"]) },
         hostname: dns_hostname(&status["Self"]["DNSName"]),
         peers,
     })
 }
 
 type SelfLogin = Box<dyn Fn() -> Option<String> + Send + Sync>;
+type ServeActive = Box<dyn Fn() -> bool + Send + Sync>;
+
+const OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
+const SERVE_CACHE_TTL: Duration = Duration::from_secs(5);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 pub struct RemoteAccess {
     self_login: SelfLogin,
+    serve_active: ServeActive,
     configured_owner: Option<String>,
-    /// Resolved once it is known; an unanswered `tailscale status` is asked again next time.
-    owner: Mutex<Option<String>>,
+    /// TTL-cached owner login so logout/account changes take effect without restarting ghostd.
+    owner: Mutex<Option<(Option<String>, Instant)>>,
+    /// TTL-cached Serve-active flag so `Tailscale-User-Login` is refused while Serve is off.
+    serve_cache: Mutex<Option<(bool, Instant)>>,
 }
 
 impl RemoteAccess {
-    pub fn new(config: &RemoteConfig, run: TailscaleRunner) -> Self {
-        Self::with_self_login(config, Box::new(move || read_tailscale_node(&run).ok()?.login))
+    pub fn new(port: u16, config: &RemoteConfig, run: TailscaleRunner) -> Self {
+        let login_run = run.clone();
+        let serve_run = run;
+        let target = format!("http://127.0.0.1:{port}");
+        Self::with_probes(
+            config,
+            Box::new(move || read_tailscale_node(&login_run).ok()?.login),
+            Box::new(move || {
+                let Ok(result) = serve_run(&["serve", "status", "--json"]) else { return false };
+                if result.code != 0 {
+                    return false;
+                }
+                let Ok(parsed) = serde_json::from_str::<Value>(&result.stdout) else { return false };
+                served_over_https(&parsed, &target)
+            }),
+        )
     }
 
-    /// Test seam over `tailscale status`.
+    /// Test seam over `tailscale status` (with Serve treated as active).
+    #[cfg(test)]
     pub fn with_self_login(config: &RemoteConfig, self_login: SelfLogin) -> Self {
-        Self { self_login, configured_owner: config.owner.clone(), owner: Mutex::new(None) }
+        Self::with_probes(config, self_login, Box::new(|| true))
+    }
+
+    /// Test seam over both `tailscale status` and `tailscale serve status`.
+    pub fn with_probes(config: &RemoteConfig, self_login: SelfLogin, serve_active: ServeActive) -> Self {
+        Self { self_login, serve_active, configured_owner: config.owner.clone(), owner: Mutex::new(None), serve_cache: Mutex::new(None) }
     }
 
     /// Whether a request is the owner's, calling through Tailscale Serve: it
-    /// carries their login and arrived on loopback. No one else is admitted.
+    /// carries their login, arrived on loopback, and Serve is actively proxying this daemon.
     pub fn identify(&self, login_header: Option<&str>, peer: IpAddr) -> bool {
         let Some(login) = login_header.and_then(normalise_login) else { return false };
         // The addresses a connection to the daemon's own 127.0.0.1 or ::1 arrives from, and no other in 127.0.0.0/8.
@@ -131,7 +160,18 @@ impl RemoteAccess {
             IpAddr::V4(address) => address == Ipv4Addr::LOCALHOST,
             IpAddr::V6(address) => address == Ipv6Addr::LOCALHOST || address.to_ipv4_mapped() == Some(Ipv4Addr::LOCALHOST),
         };
-        loopback && self.owner_login() == Some(login)
+        loopback && self.is_serve_active() && self.owner_login() == Some(login)
+    }
+
+    fn is_serve_active(&self) -> bool {
+        if let Some((active, at)) = *self.serve_cache.lock().unwrap()
+            && at.elapsed() < SERVE_CACHE_TTL
+        {
+            return active;
+        }
+        let active = (self.serve_active)();
+        *self.serve_cache.lock().unwrap() = Some((active, Instant::now()));
+        active
     }
 
     /// The configured owner, else the login this node is signed in as.
@@ -139,16 +179,14 @@ impl RemoteAccess {
         if let Some(owner) = &self.configured_owner {
             return Some(owner.clone());
         }
-        if let Some(owner) = self.owner.lock().unwrap().clone() {
-            return Some(owner);
-        }
-        let resolved = (self.self_login)().as_deref().and_then(normalise_login);
-        if let Some(login) = &resolved {
-            let mut owner = self.owner.lock().unwrap();
-            if owner.is_none() {
-                *owner = Some(login.clone());
+        if let Some((cached, at)) = self.owner.lock().unwrap().clone() {
+            let ttl = if cached.is_some() { OWNER_CACHE_TTL } else { NEGATIVE_CACHE_TTL };
+            if at.elapsed() < ttl {
+                return cached;
             }
         }
+        let resolved = (self.self_login)().as_deref().and_then(normalise_login);
+        *self.owner.lock().unwrap() = Some((resolved.clone(), Instant::now()));
         resolved
     }
 }

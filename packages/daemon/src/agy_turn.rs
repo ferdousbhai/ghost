@@ -14,11 +14,12 @@
 //! - Interactive owner questions flow through ACP's native `elicitation/create`
 //!   form requests (`ask_question`), pausing mid-turn and resuming in-place
 //!   across `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost`.
+use crate::abort::Abort;
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard,
-    read_session_file, remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line,
-    write_session_file,
+    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage,
+    b64_standard, extract_attachment_names, read_json_line_deadline, read_session_file, remove_session_file, shutdown_child_group,
+    spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
 };
 use crate::xdg::documents_dir;
 use serde_json::{Value, json};
@@ -111,16 +112,8 @@ pub fn has_session_for(conversation_dir: &Path, lane: &str) -> bool {
 /// `![...](attachments/<file>)` references under `cwd`, followed by the `text` block.
 fn build_prompt_blocks(cwd: &Path, prompt: &str) -> Vec<Value> {
     let mut blocks = Vec::new();
-    let mut seen = HashSet::new();
-    let mut rest = prompt;
-    while let Some(at) = rest.find("](attachments/") {
-        rest = &rest[at + "](attachments/".len()..];
-        let Some(end) = rest.find(')') else { break };
-        let name = &rest[..end];
-        rest = &rest[end + 1..];
-        if seen.insert(name.to_string())
-            && let Ok(att) = crate::attachments::read_attachment(cwd, name)
-        {
+    for name in extract_attachment_names(prompt) {
+        if let Ok(att) = crate::attachments::read_attachment(cwd, &name) {
             blocks.push(json!({
                 "type": "image",
                 "data": b64_standard(&att.bytes),
@@ -250,7 +243,6 @@ fn handle_server_request(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) {
             .iter()
             .find(|o| o["kind"].as_str() == Some("allow_once"))
             .or_else(|| options.iter().find(|o| o["kind"].as_str().is_some_and(|k| k.contains("allow"))))
-            .or_else(|| options.first())
             .and_then(|o| o["optionId"].as_str());
         let outcome = match allow_id {
             Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
@@ -323,6 +315,8 @@ struct AcpClient {
     stderr_thread: Option<JoinHandle<()>>,
     /// Request ids, shared with what steers a message into the running turn from another thread.
     next_id: Arc<AtomicU64>,
+    /// A steered prompt was left unresolved when the turn exited; retire this process rather than letting it answer later.
+    holds_untaken: bool,
     session_id: Option<String>,
     loaded_persona: String,
     applied_model: Option<String>,
@@ -361,6 +355,7 @@ impl AcpClient {
             stderr_tail,
             stderr_thread: Some(stderr_thread),
             next_id: Arc::new(AtomicU64::new(0)),
+            holds_untaken: false,
             session_id: None,
             loaded_persona: String::new(),
             applied_model: None,
@@ -382,6 +377,7 @@ impl AcpClient {
                 },
             }),
             meta,
+            None,
         )?;
         Ok(client)
     }
@@ -426,11 +422,12 @@ impl AcpClient {
         tail.trim().lines().last().unwrap_or("").trim().to_string()
     }
 
-    fn call_control(&mut self, method: &str, params: Value, meta: &Arc<Mutex<AcpMeta>>) -> Result<Value, String> {
+    fn call_control(&mut self, method: &str, params: Value, meta: &Arc<Mutex<AcpMeta>>, abort: Option<&Abort>) -> Result<Value, String> {
         let req_id = self.send_request(method, params)?;
         let stdin = self.stdin_arc()?;
+        let deadline = std::time::Instant::now() + CONTROL_TIMEOUT;
         loop {
-            let Some(msg) = self.read_message()? else {
+            let Some(msg) = read_json_line_deadline(&mut self.stdout, "`agy acp`", deadline, abort)? else {
                 let err = self.last_stderr_line();
                 return Err(if err.is_empty() {
                     format!("`agy acp` closed while handling `{method}`.")
@@ -459,7 +456,7 @@ impl AcpClient {
         let Some(sid) = self.session_id.take() else { return };
         self.loaded_persona.clear();
         self.applied_model = None;
-        let _ = self.call_control("session/close", json!({ "sessionId": sid }), meta);
+        let _ = self.call_control("session/close", json!({ "sessionId": sid }), meta, None);
     }
 
     fn session_params(&self, persona: &str, session_id: Option<&str>) -> Value {
@@ -491,6 +488,7 @@ impl AcpClient {
         chosen_model: Option<&str>,
         allow_new: bool,
         meta: &Arc<Mutex<AcpMeta>>,
+        abort: Option<&Abort>,
     ) -> Result<Option<String>, String> {
         let disk_session = read_session_file(&self.cwd, session_file);
 
@@ -505,7 +503,7 @@ impl AcpClient {
             let mut opened: Option<(String, Value)> = None;
             if let Some(sid) = disk_session {
                 let params = self.session_params(persona, Some(&sid));
-                match self.call_control("session/resume", params, meta) {
+                match self.call_control("session/resume", params, meta, abort) {
                     Ok(res) => {
                         let resolved = res["sessionId"].as_str().filter(|s| !s.is_empty()).unwrap_or(&sid).to_string();
                         opened = Some((resolved, res));
@@ -521,7 +519,7 @@ impl AcpClient {
                     return Ok(None);
                 }
                 let params = self.session_params(persona, None);
-                let res = self.call_control("session/new", params, meta)?;
+                let res = self.call_control("session/new", params, meta, abort)?;
                 let sid = res["sessionId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -537,7 +535,7 @@ impl AcpClient {
                 self.loaded_persona = persona.to_string();
                 self.applied_model = None;
                 // Stay in `auto` mode (non-fatal if a minimal test server omits modes).
-                let _ = self.call_control("session/set_mode", json!({ "sessionId": sid, "modeId": "auto" }), meta);
+                let _ = self.call_control("session/set_mode", json!({ "sessionId": sid, "modeId": "auto" }), meta, abort);
             }
         }
 
@@ -546,7 +544,7 @@ impl AcpClient {
         if desired != self.applied_model {
             let target = desired.as_deref().or(self.default_model_id.as_deref());
             if let Some(model_id) = target {
-                self.call_control("session/set_model", json!({ "sessionId": sid, "modelId": model_id }), meta)?;
+                self.call_control("session/set_model", json!({ "sessionId": sid, "modelId": model_id }), meta, abort)?;
             }
             self.applied_model = desired;
         }
@@ -754,6 +752,8 @@ impl AcpClient {
         }
 
         finished.store(true, Ordering::SeqCst);
+        drop(_taking);
+        self.holds_untaken = !open.lock().unwrap().is_empty();
         outcome.map(|()| eof_broken)
     }
 }
@@ -856,7 +856,7 @@ impl AgyBackend {
         let mut guard = slot.lock().unwrap();
 
         let client = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
-        let session_id = match client.ensure_session(&session_file, &input.persona, model_id, true, &self.meta) {
+        let session_id = match client.ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort)) {
             Ok(Some(sid)) => sid,
             Ok(None) => return Err("Could not open an ACP session.".to_string()),
             Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
@@ -864,13 +864,16 @@ impl AgyBackend {
                 *guard = None;
                 let fresh = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
                 fresh
-                    .ensure_session(&session_file, &input.persona, model_id, true, &self.meta)?
+                    .ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort))?
                     .ok_or_else(|| "Could not open an ACP session.".to_string())?
             }
             Err(err) => return Err(err),
         };
 
         let result = guard.as_mut().expect("connected").run_prompt(&session_id, prompt_text, input, &self.meta, on_event);
+        if guard.as_ref().is_some_and(|c| c.holds_untaken) {
+            *guard = None;
+        }
         match result {
             Ok(eof_broken) => {
                 if eof_broken {
@@ -909,7 +912,7 @@ impl AgyBackend {
         let slot = self.clients.slot(crate::lanes::PRIMARY_LANE);
         let mut guard = slot.lock().unwrap();
         if let Ok(client) = Self::ensure_connected(&mut guard, &agent, cwd, &documents, &self.env, &self.meta) {
-            let _ = client.ensure_session(SESSION_FILE, persona, model_id, false, &self.meta);
+            let _ = client.ensure_session(SESSION_FILE, persona, model_id, false, &self.meta, None);
         }
     }
 

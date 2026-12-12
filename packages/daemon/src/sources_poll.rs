@@ -67,7 +67,7 @@ fn words_of(field: &Value) -> Option<String> {
 }
 
 fn when_ms(field: &Value) -> Option<i64> {
-    let stamp = |n: i64| if n.abs() < 100_000_000_000 { n * 1_000 } else { n };
+    let stamp = |n: i64| if n.unsigned_abs() < 100_000_000_000 { n.saturating_mul(1_000) } else { n };
     match field {
         Value::Number(n) => n.as_i64().map(stamp),
         Value::String(s) if s.len() >= 9 && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok().map(stamp),
@@ -156,25 +156,34 @@ fn thread_message_count(object: &Value) -> usize {
     explicit.max(arr_len)
 }
 
-fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candidate, bool)> {
-    let map = object.as_object()?;
+enum ObjectMatch {
+    Skipped,
+    None,
+    Candidate(Box<Candidate>, bool),
+}
+
+fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
+    let Some(map) = object.as_object() else { return ObjectMatch::None };
     if map.get("event").is_some_and(|v| v == "error")
         || map.get("from_me") == Some(&Value::Bool(true))
         || map.get("done") == Some(&Value::Bool(true))
         || map.get("ok") == Some(&Value::Bool(false))
     {
-        return None;
+        return ObjectMatch::Skipped;
     }
     let hdrs = headers(object, 0);
     let header =
         |name: &str| hdrs?.iter().find(|h| h["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(name))).and_then(|h| words_of(&h["value"]));
-    let title = TITLE_KEYS
+    let Some(title) = TITLE_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(words_of))
         .or_else(|| latest_message_field(object, &["subject", "title"]).and_then(words_of))
         .or_else(|| header("subject"))
         .map(|t| clean_line(&t, MAX_TITLE))
-        .filter(|t| !t.is_empty())?;
+        .filter(|t| !t.is_empty())
+    else {
+        return ObjectMatch::None;
+    };
     let from = FROM_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(words_of))
@@ -224,8 +233,10 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
                 .and_then(|rid| derive_app_open_id(a, ctx.subcommand, rid, object))
                 .map(|oid| OpenTarget::App { app: a.to_string(), id: oid })
         })
-        .or_else(|| url.map(OpenTarget::Url))
-        .or_else(|| ctx.open_url.and_then(|tpl| expand_open_url(tpl, raw_id.as_deref())).map(OpenTarget::Url));
+        .or_else(|| match ctx.open_url {
+            Some(tpl) => expand_open_url(tpl, raw_id.as_deref()).map(OpenTarget::Url),
+            None => url.map(OpenTarget::Url),
+        });
     let due_str = due.as_deref().unwrap_or("");
     let fp = fnv1a_hex(&["source", ctx.source, &clean_key, &title, &from, &snippet, due_str]);
     let cand = Candidate {
@@ -242,7 +253,7 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> Option<(Candid
         fingerprint: fp,
         open,
     };
-    Some((cand, has_detail))
+    ObjectMatch::Candidate(Box::new(cand), has_detail)
 }
 
 fn record_candidate(cand: Candidate, seen: &mut HashMap<String, (usize, usize)>, out: &mut Vec<Candidate>) {
@@ -288,17 +299,21 @@ fn collect_value(value: &Value, ctx: &ExtractCtx<'_>, depth: usize, seen: &mut H
             if fields.contains_key("defaultReminders") && fields.contains_key("accessRole") {
                 return;
             }
-            let parsed = candidate_from_object(value, ctx);
-            if let Some((cand, true)) = parsed {
-                record_candidate(cand, seen, out);
-                return;
-            }
+            let parsed = match candidate_from_object(value, ctx) {
+                ObjectMatch::Skipped => return,
+                ObjectMatch::Candidate(cand, true) => {
+                    record_candidate(*cand, seen, out);
+                    return;
+                }
+                ObjectMatch::Candidate(cand, false) => Some(*cand),
+                ObjectMatch::None => None,
+            };
             let before = out.len();
             for child in fields.values().filter(|v| parsed.is_none() || v.is_array()) {
                 collect_value(child, ctx, depth + 1, seen, out);
             }
             if out.len() == before
-                && let Some((cand, _)) = parsed
+                && let Some(cand) = parsed
             {
                 record_candidate(cand, seen, out);
             }
@@ -313,7 +328,15 @@ pub fn extract_polled_items(source: &str, command: &[String], app_override: Opti
     let Some(json_text) = starts.map(|at| &stdout[at..]).find(|rest| rest.starts_with(['{', '['])) else {
         return Vec::new();
     };
-    let bounded = if json_text.len() > MAX_POLL_BYTES { &json_text[..MAX_POLL_BYTES] } else { json_text };
+    let bounded = if json_text.len() > MAX_POLL_BYTES {
+        let mut end = MAX_POLL_BYTES;
+        while end > 0 && !json_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &json_text[..end]
+    } else {
+        json_text
+    };
     let (app, subcommand) = command_app_parts(command, app_override);
     let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url };
     let mut out = Vec::new();

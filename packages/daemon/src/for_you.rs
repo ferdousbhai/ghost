@@ -62,7 +62,7 @@ impl OpenTarget {
 
 /// Safe single argument for `<app> open <id>` or a local file path: non-empty, bounded, no leading `-`, no control chars.
 pub fn valid_open_arg(arg: &str) -> bool {
-    !arg.is_empty() && arg.len() <= 1_000 && !arg.starts_with('-') && arg.chars().all(|c| !c.is_control())
+    !arg.trim().is_empty() && arg.len() <= 1_000 && !arg.trim_start().starts_with('-') && arg.chars().all(|c| !c.is_control())
 }
 
 /// Strict `https://` browser URL without whitespace or control characters.
@@ -204,7 +204,8 @@ pub struct Candidate {
     pub open: Option<OpenTarget>,
 }
 
-const CURRENT_SCORE_VERSION: u8 = 4;
+const CURRENT_SCORE_VERSION: u8 = 5;
+const FAILED_ACTION_BACKOFF_MS: i64 = 15 * 60 * 1_000;
 
 /// Cached ambient triage score for one candidate fingerprint.
 #[derive(Clone, Debug, PartialEq)]
@@ -246,7 +247,7 @@ impl CachedScore {
             confidence: value["confidence"].as_f64().unwrap_or(0.0),
             auto_clear: value["autoClear"].as_f64(),
             priority: value["priority"].as_f64()?,
-            safety_risk: value["safetyRisk"].as_f64().unwrap_or(0.0),
+            safety_risk: value["safetyRisk"].as_f64().unwrap_or(1.0),
             block_prob: value["blockProb"].as_f64().unwrap_or(0.0),
             scored_at: value["scoredAt"].as_i64().unwrap_or(0),
         })
@@ -372,13 +373,17 @@ impl PostedItem {
 
     fn from_json(value: &Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
+        let title = clean_line(&text("title")?, MAX_TITLE);
+        if title.is_empty() {
+            return None;
+        }
         Some(Self {
             id: text("id")?,
-            kind: text("kind").unwrap_or_else(|| "worker".to_string()),
-            source: text("source").unwrap_or_else(|| "worker".to_string()),
-            title: text("title")?,
-            from: text("from").unwrap_or_default(),
-            snippet: text("snippet").unwrap_or_default(),
+            kind: clean_line(&text("kind").unwrap_or_else(|| "worker".to_string()), 40),
+            source: clean_line(&text("source").unwrap_or_else(|| "worker".to_string()), 40),
+            title,
+            from: clean_line(&text("from").unwrap_or_default(), MAX_FROM),
+            snippet: clean_line(&text("snippet").unwrap_or_default(), MAX_SNIPPET),
             at: value["at"].as_i64().unwrap_or(0),
             url: text("url").filter(|u| valid_https_url(u)),
         })
@@ -512,6 +517,7 @@ struct State {
     polled: BTreeMap<String, Vec<Candidate>>,
     action_log: Vec<ActionEntry>,
     acted_fingerprints: HashMap<String, String>,
+    failed_actions: HashMap<String, i64>,
     protected_senders: HashSet<String>,
     snapshot: Snapshot,
     dirty_disk: bool,
@@ -528,6 +534,7 @@ pub struct ForYou {
     path: PathBuf,
     state: Mutex<State>,
     doc_cache: Mutex<LocalDocCache>,
+    action_lock: Mutex<()>,
 }
 
 /// Stable 64-bit FNV-1a hex digest for content fingerprinting.
@@ -690,6 +697,14 @@ pub fn tick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let dir = documents.join("Reminders");
+    let dir_meta = match std::fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("Cannot inspect Reminders directory: {err}")),
+    };
+    if !dir_meta.file_type().is_dir() {
+        return Err("Refusing to edit reminders through a symlinked Reminders directory.".to_string());
+    }
     let file_path = dir.join(format!("{list}.md"));
     let meta = match std::fs::symlink_metadata(&file_path) {
         Ok(meta) => meta,
@@ -743,10 +758,27 @@ pub fn tick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+fn read_utf8_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(text),
+        Err(err) => {
+            let valid = err.utf8_error().valid_up_to();
+            let raw = err.into_bytes();
+            if raw.len().saturating_sub(valid) <= 3 {
+                // Truncated mid-codepoint at the byte cap.
+                String::from_utf8(raw[..valid].to_vec()).ok()
+            } else {
+                Some(String::from_utf8_lossy(&raw).into_owned())
+            }
+        }
+    }
+}
+
 fn parse_reminder_file(list: &str, file_path: &Path, mtime: i64) -> Option<Vec<Candidate>> {
-    let file = std::fs::File::open(file_path).ok()?;
-    let mut content = String::new();
-    file.take(MAX_REMINDER_FILE_BYTES).read_to_string(&mut content).ok()?;
+    let content = read_utf8_capped(file_path, MAX_REMINDER_FILE_BYTES)?;
     let path_str = file_path.to_string_lossy().into_owned();
     let open_target = valid_open_arg(&path_str).then_some(OpenTarget::File(path_str));
     let lines: Vec<&str> = content.lines().collect();
@@ -845,9 +877,7 @@ fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> Vec<
 }
 
 fn parse_note_file(rel: String, path: &Path, mtime_ms: i64) -> Option<Candidate> {
-    let file = std::fs::File::open(path).ok()?;
-    let mut head = String::new();
-    let _ = file.take(MAX_NOTE_SNIPPET_BYTES).read_to_string(&mut head);
+    let head = read_utf8_capped(path, MAX_NOTE_SNIPPET_BYTES)?;
     let mut heading = None;
     let mut body_lines = Vec::new();
     for line in head.lines().map(str::trim) {
@@ -1241,8 +1271,8 @@ fn ambient_questions() -> Map<String, Value> {
             "type": "bool",
             "instructions": "Does this item deserve the owner's or Ghost's attention right now?",
             "criteria": {
-                "true": "Actionable right now for the owner: direct personal message or reply expected from the owner, security/2FA code, urgent financial/legal alert, finished sub-agent result, overdue or due-soon reminder (within 2 days of today), today's calendar event, or urgent active work",
-                "false": "Group-chat banter not directed at the owner, casual acknowledgments ('K', 'ok', 'thanks', 'haha'), routine monthly statements or payment/QR receipts, newsletters, promos, spam, automated CI/build/workflow run alerts or bot notifications (coding agents handle CI directly), reminders due more than 2 days after today, or background reference notes"
+                "true": "Actionable right now for the owner: direct personal message or reply expected from the owner, security/2FA code, urgent financial/legal alert, failed CI/build/deploy alert, finished sub-agent result, overdue or due-soon reminder (within 2 days of today), today's calendar event, or urgent active work",
+                "false": "Group-chat banter not directed at the owner, casual acknowledgments ('K', 'ok', 'thanks', 'haha'), routine monthly statements or payment/QR receipts, newsletters, marketing promos, spam, reminders due more than 2 days after today, or background reference notes"
             }
         },
         "action": {
@@ -1250,9 +1280,9 @@ fn ambient_questions() -> Map<String, Value> {
             "instructions": "What disposition best fits this item?",
             "criteria": {
                 "handle": "Needs a reply, review, decision, or action from the owner",
-                "fyi": "Important awareness the owner should see soon (today's event, security/2FA notice, urgent update), even without a reply",
+                "fyi": "Important awareness the owner should see soon (today's event, security/2FA notice, CI/build failure, urgent update), even without a reply",
                 "dismiss": "Leave safely in its app but hide from For you: group-chat chatter between other people, casual acknowledgments ('K', 'thanks'), routine payment/QR receipts or monthly statements",
-                "archive": "Routine automated noise safe to archive out of the inbox: CI/build/workflow alerts, bot notifications, newsletters, promos, or generic receipts",
+                "archive": "Routine automated noise safe to archive out of the inbox: newsletters, marketing promos, generic receipts, or low-value bot notices",
                 "junk": "Unsolicited bulk marketing, spam, scam, or phishing"
             }
         },
@@ -1260,16 +1290,16 @@ fn ambient_questions() -> Map<String, Value> {
             "type": "bool",
             "instructions": "Is this clearly routine noise safe to archive automatically out of the inbox without the owner reading it?",
             "criteria": {
-                "true": "Routine newsletter, marketing promo, automated CI/build/workflow run email, bot alert, or low-value notice clearly safe to archive automatically",
-                "false": "Human message, action needed, security/2FA code, bank or payment notice, tax invoice, legal notice, or travel confirmation"
+                "true": "Routine newsletter, marketing promo, generic receipt, or low-value automated notice clearly safe to archive automatically",
+                "false": "Human message, action needed, CI/build/deploy failure, security/2FA code, bank or payment notice, tax invoice, legal notice, or travel confirmation"
             }
         },
         "safety_risk": {
             "type": "bool",
-            "instructions": "Could archiving or trashing this in its source app lose a real human message, 2FA/security code, bank or legal notice, tax invoice, or travel confirmation?",
+            "instructions": "Could archiving or trashing this in its source app lose a real human message, CI/build failure, 2FA/security code, bank or legal notice, tax invoice, or travel confirmation?",
             "criteria": {
-                "true": "Potentially important, security-sensitive, financial/legal, or personal human message that must not be auto-archived or deleted",
-                "false": "Clearly routine automated noise, CI/build/workflow run alert, bot notification, promo, marketing, or low-stakes newsletter safe to archive"
+                "true": "Potentially important, security-sensitive, CI/build failure, financial/legal, or personal human message that must not be auto-archived or deleted",
+                "false": "Clearly routine marketing, promo, generic receipt, or low-stakes newsletter safe to archive"
             }
         },
         "block_sender": {
@@ -1314,19 +1344,56 @@ fn relevance_questions() -> Map<String, Value> {
 
 /// Extract a clean email address from `"Name <addr@domain>"` or `"addr@domain"`.
 pub(crate) fn extract_email_addr(raw: &str) -> Option<String> {
-    let candidate =
-        if let Some((_, after)) = raw.split_once('<') { after.split_once('>').map_or(after, |(inside, _)| inside).trim() } else { raw.trim() };
+    let candidate = if let Some((_, after)) = raw.rsplit_once('<') {
+        let (inside, _) = after.split_once('>')?;
+        inside.trim()
+    } else if raw.contains('>') {
+        return None;
+    } else {
+        raw.trim()
+    };
+    let (local, domain) = candidate.split_once('@')?;
     let valid = !candidate.is_empty()
         && candidate.len() <= 254
         && !candidate.starts_with('-')
-        && candidate.contains('@')
-        && !candidate.chars().any(|c| c.is_whitespace() || c.is_control());
+        && !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !candidate.contains("..")
+        && !candidate
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | ',' | ';' | '/' | '\\' | '?' | '#' | '&'));
     valid.then(|| candidate.to_string())
 }
 
+fn strip_from_count_suffix(from: &str) -> &str {
+    for suffix in [" msgs", " in thread"] {
+        if let Some(before) = from.strip_suffix(suffix)
+            && let Some((base, count)) = before.rsplit_once(" · ")
+            && !count.is_empty()
+            && count.bytes().all(|b| b.is_ascii_digit())
+        {
+            return base;
+        }
+    }
+    from
+}
+
 fn sender_key(source: &str, from: &str, from_address: Option<&str>) -> Option<String> {
-    let who = from_address.filter(|s| !s.trim().is_empty()).unwrap_or(from).trim();
+    let who = from_address.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| strip_from_count_suffix(from)).trim();
     (!who.is_empty()).then(|| format!("{source}:{}", who.to_ascii_lowercase()))
+}
+
+fn action_from_value<'a>(from: &'a str, from_address: Option<&'a str>) -> &'a str {
+    if let Some(addr) = from_address {
+        addr
+    } else if from.contains('<') || from.contains('>') {
+        ""
+    } else {
+        strip_from_count_suffix(from)
+    }
 }
 
 fn parse_ambient_score(result: &Value, now: i64) -> Option<CachedScore> {
@@ -1339,7 +1406,7 @@ fn parse_ambient_score(result: &Value, now: i64) -> Option<CachedScore> {
     let confidence = answers.get("action").and_then(|v| v["confidence"].as_f64()).unwrap_or(keep);
     let auto_clear = answers.get("auto_clear").and_then(|v| v["probability"].as_f64());
     let priority = answers.get("priority").and_then(|v| v["score"].as_f64()).unwrap_or(1.0);
-    let safety_risk = answers.get("safety_risk").and_then(|v| v["probability"].as_f64()).unwrap_or(0.0);
+    let safety_risk = answers.get("safety_risk").and_then(|v| v["probability"].as_f64()).unwrap_or(1.0);
     let block_prob = answers.get("block_sender").and_then(|v| v["probability"].as_f64()).unwrap_or(0.0);
     let action = match raw_action {
         "junk" => {
@@ -1659,25 +1726,77 @@ fn item_from_score(candidate: &Candidate, score: Option<&CachedScore>, sources: 
     }
 }
 
+fn unsafe_composite_value(val: &str) -> bool {
+    val.contains("..") || val.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '&'))
+}
+
 fn substitute_template(template: &[String], raw_id: &str, from_val: &str) -> Result<Vec<String>, String> {
+    let Some((program, args)) = template.split_first() else {
+        return Err("Action command template is empty.".to_string());
+    };
+    if program.contains("{id}") || program.contains("{from}") {
+        return Err("Action command program name cannot contain placeholders.".to_string());
+    }
     let mut out = Vec::with_capacity(template.len());
-    for token in template {
-        let mut word = token.clone();
-        if word.contains("{id}") {
-            if !valid_open_arg(raw_id) {
-                return Err("Item has an invalid native id for action command.".to_string());
+    out.push(program.clone());
+    for token in args {
+        let mut word = String::with_capacity(token.len());
+        let mut rest = token.as_str();
+        while !rest.is_empty() {
+            let next_id = rest.find("{id}");
+            let next_from = rest.find("{from}");
+            match (next_id, next_from) {
+                (None, None) => {
+                    word.push_str(rest);
+                    break;
+                }
+                (Some(i), None) => {
+                    word.push_str(&rest[..i]);
+                    if !valid_open_arg(raw_id) {
+                        return Err("Item has an invalid native id for action command.".to_string());
+                    }
+                    if token != "{id}" && unsafe_composite_value(raw_id) {
+                        return Err("Item id is unsafe inside a path argument.".to_string());
+                    }
+                    word.push_str(raw_id);
+                    rest = &rest[i + 4..];
+                }
+                (None, Some(f)) => {
+                    word.push_str(&rest[..f]);
+                    let clean_from = from_val.trim();
+                    if clean_from.is_empty() || clean_from.len() > 320 || clean_from.starts_with('-') || clean_from.chars().any(char::is_control) {
+                        return Err("Item has no valid sender for `{from}` action command.".to_string());
+                    }
+                    if token != "{from}" && unsafe_composite_value(clean_from) {
+                        return Err("Item sender is unsafe inside a path argument.".to_string());
+                    }
+                    word.push_str(clean_from);
+                    rest = &rest[f + 6..];
+                }
+                (Some(i), Some(f)) if i < f => {
+                    word.push_str(&rest[..i]);
+                    if !valid_open_arg(raw_id) {
+                        return Err("Item has an invalid native id for action command.".to_string());
+                    }
+                    if token != "{id}" && unsafe_composite_value(raw_id) {
+                        return Err("Item id is unsafe inside a path argument.".to_string());
+                    }
+                    word.push_str(raw_id);
+                    rest = &rest[i + 4..];
+                }
+                (Some(_), Some(f)) => {
+                    word.push_str(&rest[..f]);
+                    let clean_from = from_val.trim();
+                    if clean_from.is_empty() || clean_from.len() > 320 || clean_from.starts_with('-') || clean_from.chars().any(char::is_control) {
+                        return Err("Item has no valid sender for `{from}` action command.".to_string());
+                    }
+                    if token != "{from}" && unsafe_composite_value(clean_from) {
+                        return Err("Item sender is unsafe inside a path argument.".to_string());
+                    }
+                    word.push_str(clean_from);
+                    rest = &rest[f + 6..];
+                }
             }
-            if word != "{id}" && (raw_id.chars().any(char::is_whitespace) || raw_id.contains("..")) {
-                return Err("Item id is unsafe inside a path argument.".to_string());
-            }
-            word = word.replace("{id}", raw_id);
-        }
-        if word.contains("{from}") {
-            let clean_from = from_val.trim();
-            if clean_from.is_empty() || clean_from.len() > 320 || clean_from.starts_with('-') || clean_from.chars().any(char::is_control) {
-                return Err("Item has no valid sender for `{from}` action command.".to_string());
-            }
-            word = word.replace("{from}", clean_from);
         }
         out.push(word);
     }
@@ -1710,17 +1829,7 @@ fn run_action_template(template: &[String], raw_id: &str, from_val: &str, cwd: &
 }
 
 fn escape_for_you_tag(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0;
-    for (at, _) in text.match_indices("</") {
-        if text.as_bytes()[at + 2..].get(..7).is_some_and(|tag| tag.eq_ignore_ascii_case(b"for-you")) {
-            out.push_str(&text[from..at]);
-            out.push_str("<\\/");
-            from = at + 2;
-        }
-    }
-    out.push_str(&text[from..]);
-    out
+    text.replace("</", "<\\/")
 }
 
 /// Format selected items as the `<for-you>` data block handed ahead of the owner's prompt.
@@ -1731,19 +1840,20 @@ pub fn format_turn_block(items: &[ForYouItem], filtered_count: usize) -> Option<
     let mut lines: Vec<String> = items
         .iter()
         .map(|item| {
+            let source = clean_line(&item.source, 60);
             let tag = match item.kind.as_str() {
-                "inbox" | "source" => format!("{} · {}", item.action, item.source),
+                "inbox" | "source" => format!("{} · {source}", item.action),
                 "reminder" => match &item.due {
-                    Some(due) => format!("reminder · due {due} · {}", item.source),
-                    None => format!("reminder · {}", item.source),
+                    Some(due) => format!("reminder · due {due} · {source}"),
+                    None => format!("reminder · {source}"),
                 },
-                "note" => format!("note · {}", item.source),
-                "worker" => format!("worker · {}", item.source),
-                other => format!("{other} · {}", item.source),
+                "note" => format!("note · {source}"),
+                "worker" => format!("worker · {source}"),
+                other => format!("{other} · {source}"),
             };
-            let who = if item.from.is_empty() { String::new() } else { format!("{}: ", item.from) };
-            let detail = if item.snippet.is_empty() { String::new() } else { format!(" — {}", item.snippet) };
-            let line = format!("[{tag}] {who}{}{detail}", item.title);
+            let who = if item.from.is_empty() { String::new() } else { format!("{}: ", clean_line(&item.from, MAX_FROM)) };
+            let detail = if item.snippet.is_empty() { String::new() } else { format!(" — {}", clean_line(&item.snippet, MAX_SNIPPET)) };
+            let line = format!("[{tag}] {who}{}{detail}", clean_line(&item.title, MAX_TITLE));
             escape_for_you_tag(&line)
         })
         .collect();
@@ -1829,7 +1939,7 @@ impl ForYou {
             state.snapshot.model = saved["model"].as_str().map(str::to_string);
             state.snapshot.updated_at = saved["updatedAt"].as_str().map(str::to_string);
         }
-        Self { path, state: Mutex::new(state), doc_cache: Mutex::new(LocalDocCache::default()) }
+        Self { path, state: Mutex::new(state), doc_cache: Mutex::new(LocalDocCache::default()), action_lock: Mutex::new(()) }
     }
 
     fn save(&self, state: &State) {
@@ -1870,13 +1980,15 @@ impl ForYou {
         }
         if state.dismissed.len() > MAX_DISMISSED {
             let extra = state.dismissed.len() - MAX_DISMISSED;
-            let keys: Vec<String> = state.dismissed.keys().take(extra).cloned().collect();
-            for key in keys {
+            let mut keys: Vec<String> = state.dismissed.keys().cloned().collect();
+            keys.sort();
+            for key in keys.into_iter().take(extra) {
                 state.dismissed.remove(&key);
             }
         }
         let now = clock::now_ms();
         state.snoozed.retain(|_, until| *until > now);
+        state.failed_actions.retain(|_, failed_at| now.saturating_sub(*failed_at) < FAILED_ACTION_BACKOFF_MS);
         if state.snoozed.len() > MAX_DISMISSED {
             let mut entries: Vec<(String, i64)> = state.snoozed.iter().map(|(k, v)| (k.clone(), *v)).collect();
             entries.sort_by_key(|(_, until)| *until);
@@ -1891,20 +2003,24 @@ impl ForYou {
                 state.first_seen.remove(&key);
             }
         }
-        if state.acted_fingerprints.len() > MAX_CACHED_SCORES {
-            let extra = state.acted_fingerprints.len() - MAX_CACHED_SCORES;
-            let keys: Vec<String> = state.acted_fingerprints.keys().take(extra).cloned().collect();
-            for key in keys {
-                state.acted_fingerprints.remove(&key);
-            }
-        }
         if state.action_log.len() > MAX_ACTION_LOG {
             state.action_log.truncate(MAX_ACTION_LOG);
         }
+        if state.acted_fingerprints.len() > MAX_CACHED_SCORES {
+            let live_ids: HashSet<&str> = state.action_log.iter().map(|e| e.id.as_str()).collect();
+            let extra = state.acted_fingerprints.len() - MAX_CACHED_SCORES;
+            let mut keys: Vec<(bool, String)> =
+                state.acted_fingerprints.iter().map(|(fp, id)| (live_ids.contains(id.as_str()), fp.clone())).collect();
+            keys.sort();
+            for (_, key) in keys.into_iter().take(extra) {
+                state.acted_fingerprints.remove(&key);
+            }
+        }
         if state.protected_senders.len() > MAX_PROTECTED_SENDERS {
             let extra = state.protected_senders.len() - MAX_PROTECTED_SENDERS;
-            let keys: Vec<String> = state.protected_senders.iter().take(extra).cloned().collect();
-            for key in keys {
+            let mut keys: Vec<String> = state.protected_senders.iter().cloned().collect();
+            keys.sort();
+            for key in keys.into_iter().take(extra) {
                 state.protected_senders.remove(&key);
             }
         }
@@ -1950,7 +2066,13 @@ impl ForYou {
     }
 
     /// Record a structured item posted by a sub-agent, worker, or script. Replaces any existing item with the same `id`.
-    pub fn post_item(&self, item: PostedItem) -> PostedItem {
+    pub fn post_item(&self, mut item: PostedItem) -> PostedItem {
+        item.kind = clean_line(&item.kind, 40);
+        item.source = clean_line(&item.source, 40);
+        item.title = clean_line(&item.title, MAX_TITLE);
+        item.from = clean_line(&item.from, MAX_FROM);
+        item.snippet = clean_line(&item.snippet, MAX_SNIPPET);
+        item.url = item.url.filter(|u| valid_https_url(u));
         let mut state = self.state.lock().unwrap();
         state.posted.retain(|existing| existing.id != item.id);
         state.posted.insert(0, item.clone());
@@ -2114,18 +2236,27 @@ impl ForYou {
         if sources.is_empty() {
             return executed_ids;
         }
-        let (already_acted, protected) = {
+        let _action_guard = self.action_lock.lock().unwrap();
+        let now_ms = clock::now_ms();
+        let (already_acted, failed_recent, protected) = {
             let state = self.state.lock().unwrap();
-            (state.acted_fingerprints.clone(), state.protected_senders.clone())
+            let recent_fail: HashSet<String> = state
+                .failed_actions
+                .iter()
+                .filter(|(_, failed_at)| now_ms.saturating_sub(**failed_at) < FAILED_ACTION_BACKOFF_MS)
+                .map(|(fp, _)| fp.clone())
+                .collect();
+            (state.acted_fingerprints.clone(), recent_fail, state.protected_senders.clone())
         };
         let mut new_entries: Vec<(String, ActionEntry, bool)> = Vec::new();
+        let mut new_failures: Vec<String> = Vec::new();
         for candidate in active {
             if abort.is_aborted() || candidate.kind != "source" {
                 continue;
             }
             let Some(raw_id) = candidate.raw_id.as_deref() else { continue };
             let Some(spec) = sources.get(&candidate.source) else { continue };
-            if spec.auto.is_empty() || already_acted.contains_key(&candidate.fingerprint) {
+            if spec.auto.is_empty() || already_acted.contains_key(&candidate.fingerprint) || failed_recent.contains(&candidate.fingerprint) {
                 continue;
             }
             if sender_key(&candidate.source, &candidate.from, candidate.from_address.as_deref()).is_some_and(|k| protected.contains(&k)) {
@@ -2133,17 +2264,20 @@ impl ForYou {
             }
             let Some(score) = scores.get(&candidate.fingerprint) else { continue };
             let chosen: Option<(&str, f64)> = match score.action.as_str() {
-                "block" if score.safety_risk < 0.10 && score.auto_clear.is_none_or(|p| p >= 0.50) => {
-                    ["block", "spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)).map(|a| (a, score.confidence))
+                "block" if score.safety_risk < 0.10 && score.auto_clear.is_some_and(|p| p >= 0.50) => {
+                    ["block", "spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)).map(|a| {
+                        let conf = if a == "block" { score.block_prob.min(score.confidence) } else { score.confidence };
+                        (a, conf)
+                    })
                 }
-                "spam" if score.safety_risk < 0.10 && score.auto_clear.is_none_or(|p| p >= 0.50) => {
+                "spam" if score.safety_risk < 0.10 && score.auto_clear.is_some_and(|p| p >= 0.50) => {
                     ["spam", "trash"].into_iter().find(|a| spec.auto.contains_key(*a)).map(|a| (a, score.confidence))
                 }
                 "archive" if score.safety_risk < 0.15 => {
-                    spec.auto.contains_key("archive").then(|| ("archive", score.auto_clear.unwrap_or(score.confidence)))
+                    score.auto_clear.filter(|_| spec.auto.contains_key("archive")).map(|clear| ("archive", clear))
                 }
-                "fyi" if score.safety_risk < 0.15 && score.keep <= 0.15 && score.auto_clear.is_some() => {
-                    spec.auto.contains_key("archive").then(|| ("archive", score.auto_clear.unwrap()))
+                "fyi" if score.safety_risk < 0.15 && score.keep <= 0.15 => {
+                    score.auto_clear.filter(|_| spec.auto.contains_key("archive")).map(|clear| ("archive", clear))
                 }
                 _ => None,
             };
@@ -2153,7 +2287,7 @@ impl ForYou {
                 continue;
             }
             let Some(template) = spec.actions.get(act_name) else { continue };
-            let from_val = candidate.from_address.as_deref().unwrap_or(&candidate.from);
+            let from_val = action_from_value(&candidate.from, candidate.from_address.as_deref());
             let act_id = format!("act-{}", &crate::random::uuid()[..8]);
             if spec.dry_run {
                 let entry = ActionEntry {
@@ -2191,11 +2325,18 @@ impl ForYou {
                 };
                 executed_ids.insert(candidate.id.clone());
                 new_entries.push((candidate.fingerprint.clone(), entry, true));
+            } else {
+                new_failures.push(candidate.fingerprint.clone());
             }
         }
-        if !new_entries.is_empty() {
+        if !new_entries.is_empty() || !new_failures.is_empty() {
             let mut state = self.state.lock().unwrap();
+            let now = clock::now_ms();
+            for fp in new_failures {
+                state.failed_actions.insert(fp, now);
+            }
             for (fp, entry, executed) in new_entries {
+                state.failed_actions.remove(&fp);
                 state.acted_fingerprints.insert(fp, entry.id.clone());
                 if executed && let Some(items) = state.polled.get_mut(&entry.source) {
                     items.retain(|c| c.id != entry.item_id);
@@ -2271,7 +2412,7 @@ impl ForYou {
         let spec = sources.get(&source).ok_or_else(|| ActError::Unconfigured(format!("Source \"{source}\" is not configured.")))?;
         let template =
             spec.actions.get(action).ok_or_else(|| ActError::Unconfigured(format!("Source \"{source}\" has no \"{action}\" action configured.")))?;
-        let from_val = from_address.as_deref().unwrap_or(&from);
+        let from_val = action_from_value(&from, from_address.as_deref());
         run_action_template(template, &raw_id, from_val, owner_home, env, abort).map_err(ActError::Failed)?;
 
         let can_undo = spec.actions.contains_key(&format!("undo_{action}"));
@@ -2343,7 +2484,7 @@ impl ForYou {
                 .actions
                 .get(&undo_key)
                 .ok_or_else(|| ActError::Unconfigured(format!("Source \"{}\" has no \"{undo_key}\" command configured.", found.source)))?;
-            let from_val = found.from_address.as_deref().unwrap_or(&found.from);
+            let from_val = action_from_value(&found.from, found.from_address.as_deref());
             run_action_template(template, &found.raw_id, from_val, owner_home, env, abort).map_err(ActError::Failed)?;
         }
         let mut state = self.state.lock().unwrap();
@@ -2911,6 +3052,7 @@ mod tests {
                         json!({ "ok": true, "answers": {
                             "keep": { "type": "bool", "probability": 0.05 },
                             "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.94 },
+                            "auto_clear": { "type": "bool", "probability": 0.94 },
                             "safety_risk": { "type": "bool", "probability": 0.02 },
                             "block_sender": { "type": "bool", "probability": 0.01 },
                             "priority": { "type": "score", "score": 0.5, "confidence": 0.9 }
@@ -2921,6 +3063,7 @@ mod tests {
                         json!({ "ok": true, "answers": {
                             "keep": { "type": "bool", "probability": 0.30 },
                             "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.96 },
+                            "auto_clear": { "type": "bool", "probability": 0.96 },
                             "safety_risk": { "type": "bool", "probability": 0.40 },
                             "block_sender": { "type": "bool", "probability": 0.0 },
                             "priority": { "type": "score", "score": 1.0, "confidence": 0.9 }
@@ -2930,6 +3073,7 @@ mod tests {
                         json!({ "ok": true, "answers": {
                             "keep": { "type": "bool", "probability": 0.01 },
                             "action": { "type": "choice", "choice": "junk", "probabilities": {}, "confidence": 0.98 },
+                            "auto_clear": { "type": "bool", "probability": 0.96 },
                             "safety_risk": { "type": "bool", "probability": 0.01 },
                             "block_sender": { "type": "bool", "probability": 0.88 },
                             "priority": { "type": "score", "score": 0.1, "confidence": 0.95 }
@@ -3058,7 +3202,7 @@ mod tests {
         let today = today_ymd();
         std::fs::write(
             scratch.docs().join("Reminders/Work.md"),
-            format!("- [ ] Due today task 📅 {today}\n- [ ] Undated backlog idea about ArcadeApp\n"),
+            format!("- [ ] Due today task 📅 {today}\n- [ ] Undated backlog idea about Project Atlas\n"),
         )
         .unwrap();
 
@@ -3068,7 +3212,7 @@ mod tests {
                 id: "source:gmail:ci1".into(),
                 kind: "source".into(),
                 source: "gmail".into(),
-                title: "[example/demo-app] Run failed: CI - main (a1b2c3d)".into(),
+                title: "[example-org/example-app] Run failed: CI - main (1111111)".into(),
                 from: "notifications@github.com".into(),
                 from_address: Some("notifications@github.com".into()),
                 raw_id: Some("ci1".into()),
@@ -3082,7 +3226,7 @@ mod tests {
                 id: "source:gmail:ci2".into(),
                 kind: "source".into(),
                 source: "gmail".into(),
-                title: "[example/demo-app] Run failed: CI - main (e4f5a6b)".into(),
+                title: "[example-org/example-app] Run failed: CI - main (2222222)".into(),
                 from: "notifications@github.com".into(),
                 from_address: Some("notifications@github.com".into()),
                 raw_id: Some("ci2".into()),
@@ -3159,7 +3303,7 @@ mod tests {
                 .map(|item| {
                     if is_rel {
                         let title = item.state["item"]["title"].as_str().unwrap_or_default();
-                        let relevant = title.contains("ArcadeApp");
+                        let relevant = title.contains("Project Atlas");
                         json!({ "ok": true, "answers": {
                             "relevant": { "type": "bool", "probability": if relevant { 0.95 } else { 0.05 } },
                             "fit": { "type": "score", "score": if relevant { 2.9 } else { 0.1 }, "confidence": 0.9 }
@@ -3200,12 +3344,12 @@ mod tests {
         assert!(err.is_none());
         // Undated backlog reminder stays out of ambient For you; due-today reminder stays in.
         assert!(snap.items.iter().any(|i| i.title == "Due today task"));
-        assert!(!snap.items.iter().any(|i| i.title.contains("ArcadeApp")));
+        assert!(!snap.items.iter().any(|i| i.title.contains("Project Atlas")));
         // Cross-dedupe: cloudmail appears once (as polled `source:cloudmail:cm1`, not duplicated by `inbox:mail:cm1`).
         assert_eq!(snap.items.iter().filter(|i| i.title == "Contract draft").count(), 1);
         assert!(snap.items.iter().any(|i| i.id == "source:cloudmail:cm1"));
         // CI series collapse: 2 identical-series CI failures collapse to 1 item keeping the newest (`ci2`, `+1 older`).
-        let ci: Vec<&ForYouItem> = snap.items.iter().filter(|i| i.title.contains("demo-app")).collect();
+        let ci: Vec<&ForYouItem> = snap.items.iter().filter(|i| i.title.contains("example-org/example-app")).collect();
         assert_eq!(ci.len(), 1);
         assert_eq!(ci[0].id, "source:gmail:ci2");
         assert!(ci[0].snippet.contains("+1 older"), "{}", ci[0].snippet);
@@ -3215,8 +3359,9 @@ mod tests {
         assert!((snap.recent_actions[0].confidence - 0.98).abs() < 0.001);
 
         // Undated reminder IS still surfaced on demand when the owner asks about it in a turn!
-        let block = store.select_for_turn("What is our status on ArcadeApp?", &docs, &[], &[], true, &decider, &Abort::new()).expect("turn block");
-        assert!(block.contains("Undated backlog idea about ArcadeApp"), "{block}");
+        let block =
+            store.select_for_turn("What is our status on Project Atlas?", &docs, &[], &[], true, &decider, &Abort::new()).expect("turn block");
+        assert!(block.contains("Undated backlog idea about Project Atlas"), "{block}");
 
         // Cross-dedupe: a due-time `icloud reminders watch` inbox alert matching an open `Reminders/*.md` item
         // keeps the tickable `reminder:` item instead of duplicating it as `inbox:reminders:...`.
@@ -3386,10 +3531,10 @@ mod tests {
             source: "whatsapp".into(),
             id: id.into(),
             at,
-            from: "Alex Rivera".into(),
+            from: "Alice🌟 (Alice Example)".into(),
             line: line.into(),
             app: Some("wacli".into()),
-            open_id: Some(format!("+1555/1001@s.whatsapp.net#{id}")),
+            open_id: Some(format!("+15550100/1001@s.whatsapp.net#{id}")),
             url: None,
         };
         let tg_msg = |id: &str, at: i64, from: &str, line: &str| InboxItem {
@@ -3399,34 +3544,34 @@ mod tests {
             from: from.into(),
             line: line.into(),
             app: Some("tgcli".into()),
-            open_id: Some(format!("+1555/channel1002#{id}")),
+            open_id: Some(format!("+15550100/channel2001#{id}")),
             url: None,
         };
         let mut inbox = vec![
             wa_msg("m1", 1_000, "K"),
-            wa_msg("m2", 2_000, "Mover delivered the chair"),
+            wa_msg("m2", 2_000, "Delivery arrived early"),
             wa_msg("m3", 3_000, "So we order the rest from the shop"),
-            tg_msg("781", 1_500, "Sam K (Festival Trip)", "Watch out for scams"),
-            tg_msg("782", 2_500, "Jordan M (Festival Trip)", "Any police checks?"),
-            tg_msg("783", 3_500, "Pat flights Ask me about Hotels (Festival Trip)", "So far nothing yet"),
+            tg_msg("781", 1_500, "Bob K (Weekend Trip)", "Watch out for delays"),
+            tg_msg("782", 2_500, "Casey (Weekend Trip)", "Any traffic updates?"),
+            tg_msg("783", 3_500, "Dan travel helper long display name (Weekend Trip)", "So far nothing yet"),
         ];
 
         let cands = collect_candidates(&docs, &inbox, &[], &[]);
         assert_eq!(cands.len(), 2);
-        let sara = cands.iter().find(|c| c.source == "whatsapp").unwrap();
-        assert_eq!(sara.id, "inbox:whatsapp:+1555/1001@s.whatsapp.net");
-        assert_eq!(sara.title, "So we order the rest from the shop");
-        assert_eq!(sara.from, "Alex Rivera · 3 msgs");
-        assert!(text::len(&sara.from) <= 60);
-        assert_eq!(sara.snippet, "K / Mover delivered the chair");
-        assert_eq!(sara.open, Some(OpenTarget::App { app: "wacli".into(), id: "+1555/1001@s.whatsapp.net#m3".into() }));
+        let alice = cands.iter().find(|c| c.source == "whatsapp").unwrap();
+        assert_eq!(alice.id, "inbox:whatsapp:+15550100/1001@s.whatsapp.net");
+        assert_eq!(alice.title, "So we order the rest from the shop");
+        assert_eq!(alice.from, "Alice🌟 (Alice Example) · 3 msgs");
+        assert!(text::len(&alice.from) <= 60);
+        assert_eq!(alice.snippet, "K / Delivery arrived early");
+        assert_eq!(alice.open, Some(OpenTarget::App { app: "wacli".into(), id: "+15550100/1001@s.whatsapp.net#m3".into() }));
 
-        let wf = cands.iter().find(|c| c.source == "telegram").unwrap();
-        assert_eq!(wf.id, "inbox:telegram:+1555/channel1002");
-        assert_eq!(wf.title, "So far nothing yet");
-        assert!(wf.from.starts_with("Festival Trip · ") && wf.from.ends_with(" +2 · 3 msgs"), "{}", wf.from);
-        assert!(text::len(&wf.from) <= 60, "{}", wf.from);
-        assert!(wf.snippet.contains("Sam K: Watch out for scams") && wf.snippet.contains("Jordan M: Any police checks?"), "{}", wf.snippet);
+        let grp = cands.iter().find(|c| c.source == "telegram").unwrap();
+        assert_eq!(grp.id, "inbox:telegram:+15550100/channel2001");
+        assert_eq!(grp.title, "So far nothing yet");
+        assert!(grp.from.starts_with("Weekend Trip · ") && grp.from.ends_with(" +2 · 3 msgs"), "{}", grp.from);
+        assert!(text::len(&grp.from) <= 60, "{}", grp.from);
+        assert!(grp.snippet.contains("Bob K: Watch out for delays") && grp.snippet.contains("Casey: Any traffic updates?"), "{}", grp.snippet);
 
         // 1-click dismiss clears all 3 WhatsApp messages, and a 4th message changes the fingerprint and resurfaces it.
         let env = Env::new();
@@ -3446,21 +3591,21 @@ mod tests {
         let snap1 = refresh_with(&store, &inbox);
         assert_eq!(snap1.items.len(), 2);
 
-        store.dismiss(&sara.id, false);
+        store.dismiss(&alice.id, false);
         let snap_dismissed = refresh_with(&store, &inbox);
-        assert!(!snap_dismissed.items.iter().any(|i| i.id == sara.id));
+        assert!(!snap_dismissed.items.iter().any(|i| i.id == alice.id));
 
         inbox.push(wa_msg("m4", 4_000, "Actually buy it tomorrow"));
         let snap_resurfaced = refresh_with(&store, &inbox);
-        let sara2 = snap_resurfaced.items.iter().find(|i| i.id == sara.id).expect("new message resurfaces dismissed chat");
-        assert_eq!(sara2.title, "Actually buy it tomorrow");
-        assert_eq!(sara2.from, "Alex Rivera · 4 msgs");
+        let alice2 = snap_resurfaced.items.iter().find(|i| i.id == alice.id).expect("new message resurfaces dismissed chat");
+        assert_eq!(alice2.title, "Actually buy it tomorrow");
+        assert_eq!(alice2.from, "Alice🌟 (Alice Example) · 4 msgs");
 
         // Snoozing a group chat keeps it hidden even if another message arrives before the timer expires.
-        store.snooze(&wf.id, Some(clock::now_ms() + 86_400_000));
-        inbox.push(tg_msg("784", 4_500, "Sam K (Festival Trip)", "Still quiet"));
+        store.snooze(&grp.id, Some(clock::now_ms() + 86_400_000));
+        inbox.push(tg_msg("784", 4_500, "Bob K (Weekend Trip)", "Still quiet"));
         let snap_snoozed = refresh_with(&store, &inbox);
-        assert!(!snap_snoozed.items.iter().any(|i| i.id == wf.id));
+        assert!(!snap_snoozed.items.iter().any(|i| i.id == grp.id));
 
         // Turn-time `select_for_turn` matches grouped chat ids in `taken_ids`.
         let turn_decider = |req: &DecisionRequest, _: &Abort| -> Result<DecisionResponse, String> {
@@ -3487,7 +3632,7 @@ mod tests {
         };
         let taken_wa = vec![wa_msg("m1", 1_000, "K"), wa_msg("m4", 4_000, "Actually buy it tomorrow")];
         let block = store.select_for_turn("anything", &docs, &taken_wa, &[], true, &turn_decider, &Abort::new()).unwrap();
-        assert!(block.contains("Alex Rivera · 2 msgs: Actually buy it tomorrow"), "{block}");
+        assert!(block.contains("Alice🌟 (Alice Example) · 2 msgs: Actually buy it tomorrow"), "{block}");
 
         // 2) Split email threads sharing a normalized subject (`Re:` / `Fwd:`) collapse onto the newest item.
         let email = |id: &str, at: i64, from: &str, title: &str| ForYouItem {
@@ -3576,8 +3721,8 @@ mod tests {
                 kind: "source".into(),
                 source: "gmail".into(),
                 title: "Acme Monthly Account Statement".into(),
-                from: "billing@acme.example".into(),
-                from_address: Some("billing@acme.example".into()),
+                from: "statements@example.com".into(),
+                from_address: Some("statements@example.com".into()),
                 raw_id: Some("stmt1".into()),
                 snippet: String::new(),
                 due: None,
@@ -3587,7 +3732,7 @@ mod tests {
             }],
         );
         let dismiss_inbox = vec![
-            tg_msg("800", 5_100, "Sam K (Festival Trip)", "Just chatting about tickets"),
+            tg_msg("800", 5_100, "Bob K (Weekend Trip)", "Just chatting about tickets"),
             wa_msg("m99", 5_200, "Are you free for dinner tonight?"),
         ];
         let dismiss_sources = BTreeMap::from([(
@@ -3677,5 +3822,110 @@ mod tests {
         let second = collect_candidates_cached(&scratch.docs(), &[], &[], &[], &mut cache);
         assert!(second.iter().any(|c| c.title == "Updated reminder task"));
         assert!(second.iter().any(|c| c.title == "Updated heading with extra words"));
+    }
+
+    #[test]
+    fn extract_email_addr_and_substitute_template_block_spoofing_and_injection() {
+        assert_eq!(extract_email_addr("\"fake@bank.com\" <real@evil.test>").as_deref(), Some("real@evil.test"));
+        assert_eq!(extract_email_addr("<first@a.test> <second@b.test>").as_deref(), Some("second@b.test"));
+        assert_eq!(extract_email_addr("plain@example.com").as_deref(), Some("plain@example.com"));
+        assert_eq!(extract_email_addr("<unclosed@example.com"), None);
+        assert_eq!(extract_email_addr("bad/path@example.com"), None);
+        assert_eq!(extract_email_addr("a@b.com,c@d.com"), None);
+        assert_eq!(extract_email_addr("-flag@example.com"), None);
+
+        // Single-pass substitution prevents `{id}` expanding into `{from}` and never substitutes argv[0].
+        let tpl = vec!["tool".into(), "--id".into(), "{id}".into(), "{from}".into()];
+        let out = substitute_template(&tpl, "{from}", "sender@example.com").unwrap();
+        assert_eq!(out, vec!["tool", "--id", "{from}", "sender@example.com"]);
+        assert!(substitute_template(&["{id}".into(), "arg".into()], "ok", "a@b.com").is_err());
+        assert!(substitute_template(&["tool".into(), "https://x/{id}".into()], "1/../../evil", "a@b.com").is_err());
+        assert!(substitute_template(&["tool".into(), "mailto:{from}".into()], "1", "a/b@example.com").is_err());
+        assert!(substitute_template(&["tool".into(), "{id}".into()], " -flag", "a@b.com").is_err());
+
+        // Ambient triage does NOT classify CI/build failures as routine auto-clearable noise.
+        let qs = ambient_questions();
+        assert!(!qs["auto_clear"]["criteria"]["true"].as_str().unwrap().contains("CI/build"));
+        assert!(qs["auto_clear"]["criteria"]["false"].as_str().unwrap().contains("CI/build"));
+    }
+
+    #[test]
+    fn auto_actions_fail_closed_without_safety_or_auto_clear_and_gate_block_on_block_prob() {
+        let scratch = Scratch::new();
+        let store = ForYou::open(path(&scratch.0));
+        let mk = |id: &str| Candidate {
+            id: format!("source:mail:{id}"),
+            kind: "source".into(),
+            source: "mail".into(),
+            title: format!("Item {id}"),
+            from: "sender@example.com".into(),
+            from_address: Some("sender@example.com".into()),
+            raw_id: Some(id.into()),
+            snippet: "body".into(),
+            due: None,
+            at: 1_000,
+            fingerprint: fnv1a_hex(&[id]),
+            open: None,
+        };
+        store.replace_source("mail", vec![mk("missing_clear"), mk("low_block_prob"), mk("high_block_prob")]);
+
+        let sources = BTreeMap::from([(
+            "mail".to_string(),
+            SourceConfig {
+                command: vec!["true".into()],
+                every: Duration::from_secs(300),
+                on: Vec::new(),
+                app: None,
+                open_url: None,
+                actions: BTreeMap::from([
+                    ("archive".to_string(), vec!["true".into(), "{id}".into()]),
+                    ("block".to_string(), vec!["true".into(), "{from}".into()]),
+                ]),
+                auto: BTreeMap::from([("archive".to_string(), 0.85), ("block".to_string(), 0.90)]),
+                dry_run: true,
+            },
+        )]);
+
+        let decider = |req: &DecisionRequest, _: &Abort| -> Result<DecisionResponse, String> {
+            let results = req
+                .items
+                .iter()
+                .map(|item| match item.state["title"].as_str().unwrap_or_default() {
+                    "Item missing_clear" => json!({ "ok": true, "answers": {
+                        "keep": { "type": "bool", "probability": 0.05 },
+                        "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.99 },
+                        "safety_risk": { "type": "bool", "probability": 0.01 },
+                        "priority": { "type": "score", "score": 0.2, "confidence": 0.9 }
+                    }}),
+                    "Item low_block_prob" => json!({ "ok": true, "answers": {
+                        "keep": { "type": "bool", "probability": 0.01 },
+                        "action": { "type": "choice", "choice": "junk", "probabilities": {}, "confidence": 0.99 },
+                        "auto_clear": { "type": "bool", "probability": 0.95 },
+                        "safety_risk": { "type": "bool", "probability": 0.01 },
+                        "block_sender": { "type": "bool", "probability": 0.72 },
+                        "priority": { "type": "score", "score": 0.1, "confidence": 0.9 }
+                    }}),
+                    _ => json!({ "ok": true, "answers": {
+                        "keep": { "type": "bool", "probability": 0.01 },
+                        "action": { "type": "choice", "choice": "junk", "probabilities": {}, "confidence": 0.99 },
+                        "auto_clear": { "type": "bool", "probability": 0.95 },
+                        "safety_risk": { "type": "bool", "probability": 0.01 },
+                        "block_sender": { "type": "bool", "probability": 0.95 },
+                        "priority": { "type": "score", "score": 0.1, "confidence": 0.9 }
+                    }}),
+                })
+                .collect();
+            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+        };
+        let env = Env::new();
+        let docs = scratch.docs();
+        let ctx =
+            RefreshContext { documents: &docs, inbox_items: &[], sources: &sources, env: &env, owner_home: &scratch.0, has_decision_model: true };
+        let (snap, err) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(err.is_none());
+        // Only `high_block_prob` passes: `missing_clear` lacks `auto_clear` and `low_block_prob` has `block_prob=0.72 < 0.90`.
+        assert_eq!(snap.recent_actions.len(), 1);
+        assert_eq!(snap.recent_actions[0].item_id, "source:mail:high_block_prob");
+        assert_eq!(snap.recent_actions[0].action, "block");
     }
 }

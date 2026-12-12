@@ -307,7 +307,15 @@ fn is_general_limit(label: &str, title: Option<&str>) -> bool {
 }
 
 fn parse_usage_file(path: &Path) -> Option<ParsedUsage> {
-    let text = std::fs::read_to_string(path).ok()?;
+    use std::io::Read;
+    const MAX_USAGE_FILE_BYTES: u64 = 4 * 1_048_576;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_USAGE_FILE_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_USAGE_FILE_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
     let doc: Value = serde_json::from_str(&text).ok()?;
     let tier = doc["tierLabel"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let stale = doc["limitsStale"].as_bool().unwrap_or(false);
@@ -330,7 +338,8 @@ fn parse_usage_file(path: &Path) -> Option<ParsedUsage> {
 
 fn evaluate_usage(usage: &ParsedUsage, now_ms: i64) -> (QuotaStatus, Option<u64>) {
     let is_active = |l: &&ParsedLimit| !l.reset_ms.is_some_and(|ms| ms <= now_ms);
-    let has_general = usage.limits.iter().filter(is_active).any(|l| l.general);
+    // Check across all parsed limits so an expired general window does not silently fall back to model sub-limits.
+    let has_general = usage.limits.iter().any(|l| l.general);
 
     let mut max_used: Option<f64> = None;
     let mut constraining_reset: Option<&str> = None;

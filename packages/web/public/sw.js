@@ -32,15 +32,31 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+const TAILNET_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.ts\.net(?::\d{1,5})?$/;
+
 /**
  * An alert as it is shown: `{ title, body, url }` from one of the owner's
- * machines, its link kept only when it is this app's. The tag is the machine
- * the link names, so a machine's newer alert replaces its own older one and
- * never another machine's.
+ * machines, its link restricted strictly to `/` or `/#/<tailnet-host>` on this
+ * origin (never `#add=` or arbitrary paths). The tag is the machine the link
+ * names, so a machine's newer alert replaces its own older one.
  */
 function shown(alert, origin) {
-  const url = typeof alert?.url === "string" && alert.url.startsWith(origin + "/") ? alert.url : origin + "/";
-  const host = new URL(url).hash.replace(/^#\/?/, "").split("/")[0];
+  let host = "";
+  let url = origin + "/";
+  if (typeof alert?.url === "string") {
+    try {
+      const parsed = new URL(alert.url);
+      if (parsed.origin === origin && parsed.pathname === "/" && !parsed.search && parsed.hash.startsWith("#/")) {
+        const raw = decodeURIComponent(parsed.hash.slice(2)).toLowerCase();
+        const [name, port] = raw.split(":");
+        const portOk = !port || (Number(port) >= 1 && Number(port) <= 65535);
+        if (TAILNET_HOST.test(raw) && name.split(".").length >= 4 && portOk) {
+          host = raw;
+          url = origin + "/#/" + encodeURIComponent(host);
+        }
+      }
+    } catch {}
+  }
   return { title: String(alert?.title || "Ghost"), body: String(alert?.body || ""), url, tag: host ? "ghost:" + host : "ghost" };
 }
 

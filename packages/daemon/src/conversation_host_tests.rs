@@ -156,7 +156,7 @@ fn conversation(host: &ConversationHost) -> Value {
 
 /// The conversation before anything is said.
 fn nothing_said() -> Value {
-    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "runningCount": 0, "activeLanes": [], "question": null })
+    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "failed": false, "unreadLanes": [], "running": false, "runningCount": 0, "activeLanes": [], "question": null })
 }
 
 /// A sidecar as it is on disk, or None when there is no such file.
@@ -409,7 +409,10 @@ fn a_follow_up_queued_during_a_pass_runs_right_after_it_in_the_same_stream() {
     assert_eq!(host.queued_messages(), json!({ "streaming": true, "followUp": [], "lane": "main" }));
     assert_eq!(host.queue_message("two").unwrap(), json!({ "streaming": true, "followUp": ["two"], "lane": "main" }));
     // Any client sees it wait there, the bar too when the turn is not the one it carries.
-    assert_eq!(conversation(&host)["activeLanes"], json!([{ "lane": "main", "doing": null, "question": null, "followUp": ["two"], "steering": [] }]));
+    assert_eq!(
+        conversation(&host)["activeLanes"],
+        json!([{ "lane": "main", "asked": "one", "doing": null, "question": null, "followUp": ["two"], "steering": [] }])
+    );
     gate.release();
     running.join().unwrap();
     let events = events.all();
@@ -633,7 +636,7 @@ fn an_owner_command_runs_in_the_owner_home_and_its_output_is_handed_to_the_next_
 
     turn(&host, "what did I run?");
     let prompt = &fake.calls()[0].prompt;
-    assert!(prompt.starts_with("I ran this myself:\n$ echo printed\nprinted\n"), "{prompt}");
+    assert!(prompt.starts_with("I ran this myself:\n$ echo printed\n<output>printed\n</output>"), "{prompt}");
     assert!(prompt.ends_with("\n\nwhat did I run?"), "{prompt}");
 }
 
@@ -691,7 +694,7 @@ fn the_conversation_shows_an_owner_command_while_it_runs_and_after() {
     let mut only_running = nothing_said();
     only_running["running"] = json!(true);
     only_running["runningCount"] = json!(1);
-    only_running["activeLanes"] = json!([{ "lane": "main", "doing": null, "question": null, "followUp": [], "steering": [] }]);
+    only_running["activeLanes"] = json!([{ "lane": "main", "asked": "!sleep 30", "doing": null, "question": null, "followUp": [], "steering": [] }]);
     assert_eq!(conversation(&host), only_running);
     host.stop_turn().unwrap();
     running.join().unwrap();
@@ -1117,9 +1120,12 @@ fn the_conversation_has_no_preview_and_no_time_until_something_is_said() {
     let before = clock::now_ms();
     turn(&host, "Plan the zine\nwith details");
     let row = conversation(&host);
-    assert_carries(&row, json!({ "preview": "Plan the zine", "messageCount": 2, "unread": true, "running": false, "question": null }));
+    assert_carries(
+        &row,
+        json!({ "preview": "Plan the zine", "messageCount": 2, "unread": true, "failed": false, "running": false, "question": null }),
+    );
     assert!(clock::parse_iso(row["updatedAt"].as_str().unwrap()).is_some_and(|at| at >= before), "{row}");
-    assert_eq!(row.as_object().unwrap().len(), 8);
+    assert_eq!(row.as_object().unwrap().len(), 10);
 
     host.mark_read(clock::now_ms() + 60_000).unwrap();
     assert_carries(&conversation(&host), json!({ "preview": "Plan the zine", "messageCount": 2, "unread": false }));
@@ -1527,11 +1533,14 @@ fn local_agent_end_to_end_updates_notes_emits_diff_and_sources_and_answers_live_
     let notes_dir = home.owner_home().join("Documents/Notes");
     std::fs::create_dir_all(&notes_dir).unwrap();
     let note_path = notes_dir.join("Trip.md");
+    let guide_path = notes_dir.join("Guide.md");
     std::fs::write(&note_path, "# Trip\n\nPier: TBD\n").unwrap();
+    std::fs::write(&guide_path, "# Guide\n\nSouth pier is closer.\n").unwrap();
 
     let seen_msgs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let round = Arc::new(AtomicUsize::new(0));
     let note_arg = note_path.display().to_string();
+    let guide_arg = guide_path.display().to_string();
     let seen_srv = seen_msgs.clone();
     let round_srv = round.clone();
 
@@ -1555,7 +1564,8 @@ fn local_agent_end_to_end_updates_notes_emits_diff_and_sources_and_answers_live_
                     "delta": {
                         "tool_calls": [
                             { "index": 0, "id": "r1", "function": { "name": "read_file", "arguments": json!({ "path": note_arg }).to_string() } },
-                            { "index": 1, "id": "q1", "function": { "name": "ask_question", "arguments": json!({ "questions": [{ "question": "Which pier?", "options": ["(Recommended) North pier", "South pier"] }] }).to_string() } }
+                            { "index": 1, "id": "r2", "function": { "name": "read_file", "arguments": json!({ "path": guide_arg }).to_string() } },
+                            { "index": 2, "id": "q1", "function": { "name": "ask_question", "arguments": json!({ "questions": [{ "question": "Which pier?", "options": ["(Recommended) North pier", "South pier"] }] }).to_string() } }
                         ]
                     }
                 }]
@@ -1625,6 +1635,8 @@ fn local_agent_end_to_end_updates_notes_emits_diff_and_sources_and_answers_live_
     assert!(events.iter().any(|e| e["type"] == "question_answered" && e["summary"] == "South pier"));
     assert!(events.iter().any(|e| e["type"] == "text_end" && e["content"].as_str().is_some_and(|s| s.contains("+Pier: South pier"))));
     assert!(events.iter().any(|e| e["type"] == "text_end" && e["content"] == "Updated Trip.md for South pier."));
+    let sources = events.iter().find(|e| e["type"] == "sources").expect("sources event for Guide.md");
+    assert!(sources["cited"].as_array().unwrap().iter().chain(sources["also"].as_array().unwrap().iter()).any(|c| c["title"] == "Guide"));
     assert_eq!(events.last().unwrap()["type"], "done");
 
     // Turn 2 replays turn 1's conversation history cleanly without duplicating the prompt.

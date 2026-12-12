@@ -264,13 +264,15 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         "source": running_source.root.as_ref().map(|root| root.to_string_lossy()),
         "config": config.config_path.to_string_lossy(),
     });
+    // Install signal handlers before starting watchers/pollers/server so early SIGTERM cleans up cleanly.
+    let shutdown = ShutdownSignal::install();
     let listening = start_daemon_server(ServerOptions {
         ghost,
         host: host.clone(),
         running_source,
         logger: logger.clone(),
         api_token: ApiToken::File,
-        remote: Some(Arc::new(RemoteAccess::new(&config.remote, tailscale))),
+        remote: Some(Arc::new(RemoteAccess::new(config.port, &config.remote, tailscale))),
         remote_apps: config.remote.apps.clone(),
         remote_serve,
         port: config.port,
@@ -288,19 +290,17 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
             return 1;
         }
     };
-    // Caught before the daemon says it is up, so a stop sent the moment it does is a clean one.
-    let shutdown = ShutdownSignal::install();
     logger.info("listening", summary);
     // Stop accepting work, abort the running turn, and close
     // everything. A second signal ends the process outright; systemd's
     // `TimeoutStopSec` (contrib/ghostd.service) is longer than the whole stop can take.
     let signal = shutdown.wait();
     logger.info("shutting down", json!({ "signal": signal }));
+    listening.close();
     watching.abort();
     poll_control.join();
     let _ = inbox_watcher.join();
     host.shut_down();
-    listening.close();
     logger.info("stopped", serde_json::Value::Null);
     let _ = std::io::stderr().flush();
     0

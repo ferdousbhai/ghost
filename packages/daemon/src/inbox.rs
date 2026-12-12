@@ -179,8 +179,12 @@ fn target_ref_id(line: &Value, suffix: &str) -> Option<String> {
 
 /// One line of text: the first with anything in it, without control characters, cut to `max`.
 fn one_line(text: &str, max: usize) -> String {
-    let line = text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default();
-    let clean: String = line.chars().map(|character| if character.is_control() { ' ' } else { character }).collect();
+    let clean = text
+        .lines()
+        .map(|line| line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>())
+        .map(|line| line.trim().to_string())
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
     if text::len(&clean) > max { format!("{}…", text::prefix(&clean, max - 1).trim_end()) } else { clean }
 }
 
@@ -209,9 +213,10 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
     };
     let said = words(&["subject", "text", "snippet", "title", "summary"])?;
     // The line's own id, where it names one apart from those of the objects it holds.
-    let id = line_id(line).unwrap_or_else(crate::random::uuid);
+    let raw_id = line_id(line);
+    let id = raw_id.clone().unwrap_or_else(crate::random::uuid);
     let at = line_at_ms(line).unwrap_or(now_ms);
-    let open_id = app.and_then(|a| crate::for_you::derive_app_open_id(a, subcommand, &id, line));
+    let open_id = app.and_then(|a| raw_id.as_deref().and_then(|rid| crate::for_you::derive_app_open_id(a, subcommand, rid, line)));
     let app = open_id.as_ref().and(app).map(str::to_string);
     let url = crate::for_you::extract_https_url(line);
     Some(Item { source: source.to_string(), id, at, from: one_line(&from, MAX_FROM), line: one_line(said, MAX_LINE), app, open_id, url })
@@ -352,7 +357,7 @@ impl Inbox {
         }
 
         // Message edit / delete / gone-chat events from chat watchers (`wacli`, `tgcli`, `sigcli`).
-        if let Some(kind) = field(&line, &["kind"]).and_then(Value::as_str) {
+        if let Some(kind) = line.get("kind").and_then(Value::as_str) {
             match kind {
                 "delete" => {
                     let mut state = self.state.lock().unwrap();
@@ -434,11 +439,21 @@ impl Inbox {
         let seen = format!("{source}/{}", item.id);
         if state.seen_set.contains(&seen) {
             let mut updated_waiting = false;
-            if since_changed && let Some(existing) = state.waiting.iter_mut().find(|w| w.source == source && w.id == item.id) {
-                existing.line = item.line;
-                existing.from = item.from;
-                existing.at = item.at;
-                updated_waiting = true;
+            if since_changed {
+                if let Some(existing) = state.waiting.iter_mut().find(|w| w.source == source && w.id == item.id) {
+                    existing.line = item.line;
+                    existing.from = item.from;
+                    existing.at = item.at;
+                    updated_waiting = true;
+                } else {
+                    state.waiting.push(item);
+                    if state.waiting.len() > MAX_WAITING {
+                        let extra = state.waiting.len() - MAX_WAITING;
+                        state.waiting.drain(..extra);
+                        state.dropped += extra;
+                    }
+                    updated_waiting = true;
+                }
             }
             if since_changed || updated_waiting {
                 self.save(&state);

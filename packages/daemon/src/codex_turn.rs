@@ -13,11 +13,13 @@
 //!   to Ghost's live mid-turn elicitation flow, maps `turn/plan/updated` to
 //!   Ghost's `update_steps` checklist, auto-accepts approval requests, and
 //!   normalizes all tool items into Ghost's shared UI/Sources contract.
+use crate::abort::Abort;
 use crate::clock;
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, read_session_file,
-    remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage,
+    extract_attachment_names, read_json_line_deadline, read_session_file, remove_session_file, shutdown_child_group, spawn_cancel_watchdog,
+    spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -157,15 +159,9 @@ fn parse_model_list(result: &Value) -> Vec<ListedCodexModel> {
 /// Build Codex `turn/start` input items: `localImage` for validated conversation attachments, then `text`.
 fn build_turn_input(cwd: &Path, prompt: &str) -> Vec<Value> {
     let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut rest = prompt;
-    while let Some(at) = rest.find("](attachments/") {
-        rest = &rest[at + "](attachments/".len()..];
-        let Some(end) = rest.find(')') else { break };
-        let name = &rest[..end];
-        rest = &rest[end + 1..];
-        if seen.insert(name.to_string()) && crate::attachments::read_attachment(cwd, name).is_ok() {
-            let path = cwd.join("attachments").join(name);
+    for name in extract_attachment_names(prompt) {
+        if crate::attachments::read_attachment(cwd, &name).is_ok() {
+            let path = cwd.join("attachments").join(&name);
             items.push(json!({ "type": "localImage", "path": path.to_string_lossy() }));
         }
     }
@@ -581,10 +577,11 @@ impl CodexClient {
                 "capabilities": { "experimentalApi": true }
             }),
             meta,
+            None,
         )?;
         let stdin_arc = client.stdin_arc()?;
         write_ndjson_line(&stdin_arc, "codex app-server", &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }))?;
-        if let Ok(models) = client.call_control("model/list", json!({}), meta) {
+        if let Ok(models) = client.call_control("model/list", json!({}), meta, None) {
             meta.lock().unwrap().ingest_models(&models);
         }
         Ok(client)
@@ -630,11 +627,12 @@ impl CodexClient {
         }
     }
 
-    fn call_control(&mut self, method: &str, params: Value, meta: &Arc<Mutex<CodexMeta>>) -> Result<Value, String> {
+    fn call_control(&mut self, method: &str, params: Value, meta: &Arc<Mutex<CodexMeta>>, abort: Option<&Abort>) -> Result<Value, String> {
         let req_id = self.send_request(method, params)?;
         let stdin = self.stdin_arc()?;
+        let deadline = std::time::Instant::now() + CONTROL_TIMEOUT;
         loop {
-            let Some(msg) = self.read_message()? else {
+            let Some(msg) = read_json_line_deadline(&mut self.stdout, "`codex app-server`", deadline, abort)? else {
                 let err = self.last_stderr_line();
                 let fallback = format!("`codex app-server` closed while handling `{method}`.");
                 return Err(format_codex_error(if err.is_empty() { &fallback } else { &err }));
@@ -677,7 +675,14 @@ impl CodexClient {
         Value::Object(obj)
     }
 
-    fn ensure_thread(&mut self, session_file: &str, persona: &str, model_id: Option<&str>, meta: &Arc<Mutex<CodexMeta>>) -> Result<String, String> {
+    fn ensure_thread(
+        &mut self,
+        session_file: &str,
+        persona: &str,
+        model_id: Option<&str>,
+        meta: &Arc<Mutex<CodexMeta>>,
+        abort: Option<&Abort>,
+    ) -> Result<String, String> {
         let disk_thread = read_session_file(&self.cwd, session_file);
         if let Some(open) = &self.thread_id
             && disk_thread.as_deref() == Some(open.as_str())
@@ -691,7 +696,7 @@ impl CodexClient {
 
         if let Some(tid) = disk_thread {
             let params = self.thread_params(persona, model_id, Some(&tid));
-            match self.call_control("thread/resume", params, meta) {
+            match self.call_control("thread/resume", params, meta, abort) {
                 Ok(res) => {
                     let resolved =
                         res["thread"]["id"].as_str().or_else(|| res["threadId"].as_str()).filter(|s| !s.is_empty()).unwrap_or(&tid).to_string();
@@ -708,7 +713,7 @@ impl CodexClient {
         }
 
         let params = self.thread_params(persona, model_id, None);
-        let res = self.call_control("thread/start", params, meta)?;
+        let res = self.call_control("thread/start", params, meta, abort)?;
         let tid = res["thread"]["id"]
             .as_str()
             .or_else(|| res["threadId"].as_str())
@@ -780,17 +785,19 @@ impl CodexClient {
         let cancel_tid = thread_id.to_string();
         let cancel_turn = active_turn_id.clone();
         let cancel_done = finished.clone();
+        let cancel_next_id = self.next_id.clone();
         let _abort_guard = input.abort.on_abort(move || {
             if cancel_done.load(Ordering::SeqCst) {
                 return;
             }
             if let Some(turn_id) = cancel_turn.lock().unwrap().clone() {
+                let id = cancel_next_id.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = write_ndjson_line(
                     &cancel_stdin,
                     "codex app-server",
                     &json!({
                         "jsonrpc": "2.0",
-                        "id": 999_999,
+                        "id": id,
                         "method": "turn/interrupt",
                         "params": { "threadId": cancel_tid, "turnId": turn_id },
                     }),
@@ -882,6 +889,20 @@ impl CodexClient {
                 }
                 if let Some(tid) = msg["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
                     *active_turn_id.lock().unwrap() = Some(tid.to_string());
+                    if input.abort.is_aborted() {
+                        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = write_ndjson_line(
+                            &stdin,
+                            "codex app-server",
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "method": "turn/interrupt",
+                                "params": { "threadId": thread_id, "turnId": tid },
+                            }),
+                        );
+                        continue;
+                    }
                     if taking.is_none() {
                         taking = Some(take_messages());
                     }
@@ -1039,7 +1060,19 @@ impl CodexClient {
                 "turn/started" => {
                     if let Some(tid) = params["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
                         *active_turn_id.lock().unwrap() = Some(tid.to_string());
-                        if let Some(reply_text) = deferred_reply.take()
+                        if input.abort.is_aborted() {
+                            let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                            let _ = write_ndjson_line(
+                                &stdin,
+                                "codex app-server",
+                                &json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "method": "turn/interrupt",
+                                    "params": { "threadId": thread_id, "turnId": tid },
+                                }),
+                            );
+                        } else if let Some(reply_text) = deferred_reply.take()
                             && let Ok(req_id) = self.send_turn_steer(thread_id, tid, &reply_text)
                         {
                             pending_steer = Some((req_id, reply_text));
@@ -1112,14 +1145,23 @@ impl CodexClient {
                     }
                 }
                 "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                    const MAX_TOOL_OUTPUT_BYTES: usize = 200 * 1024;
                     let item_id = params["itemId"].as_str().unwrap_or("").to_string();
                     if !item_id.is_empty()
                         && let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty())
                     {
                         let entry = tool_outputs.entry(item_id.clone()).or_default();
                         entry.push_str(delta);
+                        if entry.len() > MAX_TOOL_OUTPUT_BYTES {
+                            let mut cut = entry.len() - MAX_TOOL_OUTPUT_BYTES;
+                            while cut < entry.len() && !entry.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            entry.drain(..cut);
+                        }
                         if started_tools.contains(&item_id) {
-                            on_event(PassEvent::ToolUpdate { id: item_id, output: entry.clone() });
+                            let preview = crate::text::suffix(entry, 3_200).to_string();
+                            on_event(PassEvent::ToolUpdate { id: item_id, output: preview });
                         }
                     }
                 }
@@ -1297,12 +1339,12 @@ impl CodexBackend {
         let slot = self.clients.slot(&input.lane);
         let mut guard = slot.lock().unwrap();
         let client = Self::ensure_connected(&mut guard, &codex, &input.cwd, &input.env, &self.meta)?;
-        let thread_id = match client.ensure_thread(&session_file, &input.persona, model_id, &self.meta) {
+        let thread_id = match client.ensure_thread(&session_file, &input.persona, model_id, &self.meta, Some(&input.abort)) {
             Ok(tid) => tid,
             Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
                 *guard = None;
                 let fresh = Self::ensure_connected(&mut guard, &codex, &input.cwd, &input.env, &self.meta)?;
-                fresh.ensure_thread(&session_file, &input.persona, model_id, &self.meta)?
+                fresh.ensure_thread(&session_file, &input.persona, model_id, &self.meta, Some(&input.abort))?
             }
             Err(err) => return Err(err),
         };

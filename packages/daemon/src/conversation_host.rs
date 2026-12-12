@@ -15,7 +15,7 @@ use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
 use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::{render_decision_model_section, stable_policy_sections};
-use crate::sidecars::{read_read_at, write_read_at};
+use crate::sidecars::{read_read_state, write_read_state};
 use crate::text;
 use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, RoutePreference};
 use serde_json::{Map, Value, json};
@@ -59,6 +59,10 @@ struct PendingQuestion {
 
 struct ActiveLane {
     id: String,
+    /// Short first-line label of what the owner asked on this lane (for lane tab pills).
+    asked: String,
+    /// Routed privacy/runtime preference for this active lane.
+    route: RoutePreference,
     /// The admitted lane's stop: the turn outlives its client, so only `stop_turn` or shutdown ends it early.
     abort: Abort,
     /// Owner `!command` has no follow-up passes.
@@ -113,6 +117,8 @@ struct State {
     /// Pending debounced ambient For you refresh triggered by arriving inbox/polled/posted items.
     for_you_dirty: bool,
     for_you_refreshing: bool,
+    /// Number of passes currently executing inside `run_pass` (gates `watch.settle()` without startup race).
+    running_passes: usize,
 }
 
 impl State {
@@ -679,6 +685,7 @@ impl ConversationHost {
         let decision_model = crate::turn::model_json(self.deciding());
         let doing = self.inner.state.lock().unwrap().active_doing();
         let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
+        let unread_count = conversation["unreadLanes"].as_array().map_or(0, Vec::len);
         let said = json!({
             "at": clock::now_ms() / 1000,
             "model": model,
@@ -690,6 +697,8 @@ impl ConversationHost {
             "doing": doing,
             "question": conversation["question"],
             "unread": conversation["unread"] == true,
+            "unreadCount": unread_count,
+            "failed": conversation["failed"] == true,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
             "forYou": self.inner.for_you.count(),
             "restartNeeded": restart_needed,
@@ -834,10 +843,13 @@ impl ConversationHost {
             }
             state.next_started = state.next_started.saturating_add(1);
             let started_seq = state.next_started;
+            let asked_cmd = crate::for_you::clean_line(&format!("!{}", command.command), 60);
             state.active.insert(
                 lane.clone(),
                 ActiveLane {
                     id: lane.clone(),
+                    asked: asked_cmd,
+                    route: RoutePreference::Auto,
                     abort: abort.clone(),
                     is_command: true,
                     follow_ups: Vec::new(),
@@ -912,10 +924,24 @@ impl ConversationHost {
                 return Err(GhostError::new("conversation_busy", "The ghost is already answering.", 409));
             }
             let running_ids: std::collections::HashSet<String> = state.active.keys().cloned().collect();
-            let lane_id = match decision.lane {
+            let mut lane_id = match decision.lane {
                 crate::lanes::RouteOutcome::New => state.lanes.next_lane_id(&dir, &running_ids),
                 crate::lanes::RouteOutcome::Existing(id) => id,
             };
+
+            // Privacy guard: never queue a `Local`-routed follow-up onto a running `Cloud` lane
+            // (which would run it on the cloud lane's route). Start a fresh `Local` lane instead when room exists.
+            if decision.route == RoutePreference::Local && state.active.get(&lane_id).is_some_and(|a| a.route == RoutePreference::Cloud) {
+                if state.active.len() < crate::lanes::MAX_RUNNING_LANES {
+                    lane_id = state.lanes.next_lane_id(&dir, &running_ids);
+                } else {
+                    return Err(GhostError::new(
+                        "conversation_busy",
+                        format!("{} turns are already running; wait for one to finish or stop one.", crate::lanes::MAX_RUNNING_LANES),
+                        409,
+                    ));
+                }
+            }
 
             if let Some(active) = state.active.get_mut(&lane_id) {
                 if opts.queue_if_busy && !active.is_command {
@@ -937,10 +963,13 @@ impl ConversationHost {
             } else {
                 state.next_started = state.next_started.saturating_add(1);
                 let started_seq = state.next_started;
+                let asked_label = crate::for_you::clean_line(&clean_prompt, 60);
                 state.active.insert(
                     lane_id.clone(),
                     ActiveLane {
                         id: lane_id.clone(),
+                        asked: asked_label,
+                        route: decision.route,
                         abort: abort.clone(),
                         is_command: false,
                         follow_ups: Vec::new(),
@@ -1019,7 +1048,7 @@ impl ConversationHost {
         let mut parts = Vec::new();
         for entry in &entries[start..] {
             if let LogEntry::Command { command, output, excluded: false, .. } = entry {
-                parts.push(format!("I ran this myself:\n$ {command}\n{output}"));
+                parts.push(format!("I ran this myself:\n$ {command}\n{}", crate::turn::printed(output)));
             }
         }
         parts.join("\n\n")
@@ -1060,14 +1089,16 @@ impl ConversationHost {
             let other_lanes_prefix = {
                 let mut state = self.inner.state.lock().unwrap();
                 let now = clock::now_ms();
-                state.lanes.observe_start(&dir, lane, &text, route, now);
+                let running_ids: std::collections::HashSet<String> = state.active.keys().cloned().collect();
+                state.lanes.observe_start(&dir, lane, &text, route, &running_ids, now);
                 state.lanes.other_lanes_context(&dir, lane, route, now)
             };
             // With the owner's own message the ghost is handed curated For you context when a decision model is
             // active (filtering inbox arrivals, polled sources, Reminders, recent Notes snippets, and posted items),
             // falling back to raw `<inbox>` when no decision model is available or the filter fails.
+            // Skip injecting personal `<for-you>`/`<inbox>` context on turns explicitly privacy-split to `Cloud`.
             let mut arrived_prefix: Option<String> = None;
-            if origin.is_none() {
+            if origin.is_none() && route != RoutePreference::Cloud {
                 let (taken_inbox, more_inbox) = self.inbox().map(|inbox| inbox.take_items()).unwrap_or_default();
                 let remaining_inbox = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
                 let curated = self.inner.for_you.select_for_turn(
@@ -1517,12 +1548,25 @@ impl ConversationHost {
             }
         };
 
-        // The documents as they stand before the pass: settle only when no sibling lane is concurrently editing.
-        let solo = self.inner.state.lock().unwrap().active.len() <= 1;
+        // The documents as they stand before the pass: settle only when transitioning 0 -> 1 running passes.
+        let first_pass = {
+            let mut state = self.inner.state.lock().unwrap();
+            let was_zero = state.running_passes == 0;
+            state.running_passes += 1;
+            was_zero
+        };
+        struct PassCounter<'a>(&'a Mutex<State>);
+        impl Drop for PassCounter<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.lock().unwrap();
+                state.running_passes = state.running_passes.saturating_sub(1);
+            }
+        }
+        let _pass_counter = PassCounter(&self.inner.state);
         {
             let mut watch = self.inner.watch.lock().unwrap();
             match watch.as_mut() {
-                Some(watch) if solo => watch.settle(),
+                Some(watch) if first_pass => watch.settle(),
                 Some(_) => {}
                 None => {
                     let documents = crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home);
@@ -1567,7 +1611,7 @@ impl ConversationHost {
     }
 
     /// Alert the owner's devices that a turn ended (CONTRACTS.md "Push alerts"). A cancelled turn alerts no one.
-    fn alert(&self, terminal: &Value, abort: &Abort) {
+    fn alert(&self, lane: &str, terminal: &Value, abort: &Abort) {
         let failed = terminal["type"] == "error";
         let push = &self.inner.push;
         if abort.is_aborted() || (failed && terminal["reason"] == "aborted") {
@@ -1576,27 +1620,36 @@ impl ConversationHost {
         if failed {
             self.notify_failure(terminal["errorMessage"].as_str().unwrap_or_default());
         }
+        let lane = lane.to_string();
         push.notify_with(|| {
-            let text = if failed {
-                terminal["errorMessage"].as_str().unwrap_or("").to_string()
-            } else {
-                let entries = self.cached_log().map(|(entries, _)| entries).unwrap_or_default();
-                match entries.iter().rev().find(|entry| matches!(entry, LogEntry::Assistant { .. } | LogEntry::Command { .. })) {
-                    Some(LogEntry::Assistant { content, .. }) => {
-                        let texts: Vec<&str> = content
-                            .iter()
-                            .filter_map(|part| if let AssistantPart::Text { text } = part { Some(text.as_str()) } else { None })
-                            .collect();
-                        texts.join("\n")
+            let text =
+                if failed {
+                    terminal["errorMessage"].as_str().unwrap_or("").to_string()
+                } else {
+                    let entries = self.cached_log().map(|(entries, _)| entries).unwrap_or_default();
+                    match entries.iter().rev().find(|entry| {
+                        entry.lane_id() == lane && matches!(entry, LogEntry::Assistant { .. } | LogEntry::Command { excluded: false, .. })
+                    }) {
+                        Some(LogEntry::Assistant { content, .. }) => {
+                            let texts: Vec<&str> = content
+                                .iter()
+                                .filter_map(|part| if let AssistantPart::Text { text } = part { Some(text.as_str()) } else { None })
+                                .collect();
+                            texts.join("\n")
+                        }
+                        Some(LogEntry::Command { output, .. }) => output.clone(),
+                        _ => String::new(),
                     }
-                    Some(LogEntry::Command { output, .. }) => output.clone(),
-                    _ => String::new(),
-                }
-            };
+                };
             let url = self.inner.app_url.as_ref().and_then(|link| link());
             let excerpt = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            // What the app's service worker shows.
-            let body = if failed { format!("Failed: {}", text::prefix(&excerpt, 280)) } else { text::prefix(&excerpt, 280).to_string() };
+            // What the app's service worker shows (280 chars total including any prefix).
+            let body = if failed {
+                let prefix = "Failed: ";
+                format!("{prefix}{}", text::prefix(&excerpt, 280 - prefix.len()))
+            } else {
+                text::prefix(&excerpt, 280).to_string()
+            };
             json!({ "title": self.alert_title(), "body": body, "url": url })
         });
     }
@@ -1773,12 +1826,14 @@ impl ConversationHost {
             if !active.follow_ups.iter().any(|queued| queued == text) {
                 return Err(GhostError::new("not_queued", "That message is no longer queued.", 404));
             }
-            // Marked before it is handed over, so two requests never hand it over twice.
-            let steering = active.steering.iter().any(|steering| steering == text);
-            if !steering {
+            // Marked before it is handed over, so two requests never hand the same queued copy over twice.
+            let queued_copies = active.follow_ups.iter().filter(|queued| *queued == text).count();
+            let steering_copies = active.steering.iter().filter(|steering| *steering == text).count();
+            let already_steering_all = steering_copies >= queued_copies;
+            if !already_steering_all {
                 active.steering.push(text.to_string());
             }
-            (target_id, (!steering).then(|| active.steer.clone()))
+            (target_id, (!already_steering_all).then(|| active.steer.clone()))
         };
         let Some(steer) = steer else { return Ok(self.queued_messages_for(Some(&target_id))) };
         let handed = steer.offer(text);
@@ -1806,8 +1861,7 @@ impl ConversationHost {
     // ── The conversation's state ──────────────────────────────────────
 
     /// The conversation at a glance: `{ preview, updatedAt, messageCount,
-    /// unread, running, runningCount, activeLanes, question }`, a running lane with the prompts that wait on it. Before anything is said it has no
-    /// preview and no time.
+    /// unread, failed, unreadLanes, running, runningCount, activeLanes, question }`.
     pub fn conversation(&self) -> Result<Value> {
         let dir = self.dir();
         // An owner command logs when it ends, so a running one shows before anything is logged.
@@ -1820,6 +1874,7 @@ impl ConversationHost {
                 .map(|a| {
                     json!({
                         "lane": a.id,
+                        "asked": a.asked,
                         "doing": a.doing,
                         "question": a.question.as_ref().map(|pending| pending.question.to_json()),
                         "followUp": a.follow_ups,
@@ -1831,12 +1886,42 @@ impl ConversationHost {
         };
         let (_, log) = self.cached_log()?;
         let updated_at = log.active_at.filter(|_| log.message_count > 0);
-        let unread = updated_at.as_ref().is_some_and(|updated_at| read_read_at(&dir).is_none_or(|read_at| *updated_at > read_at));
+        let read_state = read_read_state(&dir);
+        let mut unread_entries: Vec<(&str, &crate::conversation_log::LaneLogState)> = if log.message_count > 0 {
+            log.lanes
+                .iter()
+                .filter(|(lane_id, info)| {
+                    !info.updated_at.is_empty() && read_state.effective_read_at(lane_id).is_none_or(|read_at| info.updated_at.as_str() > read_at)
+                })
+                .map(|(lane_id, info)| (lane_id.as_str(), info))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // Sort newest-updated/completed lane first so clients show the lane that most recently demanded attention.
+        unread_entries.sort_by(|(id_a, a), (id_b, b)| b.updated_at.cmp(&a.updated_at).then_with(|| id_a.cmp(id_b)));
+        let unread_lanes: Vec<Value> = unread_entries
+            .iter()
+            .map(|(lane_id, info)| {
+                json!({
+                    "lane": lane_id,
+                    "title": info.title,
+                    "preview": info.preview,
+                    "updatedAt": info.updated_at,
+                    "failed": info.failed,
+                })
+            })
+            .collect();
+        let unread = !unread_lanes.is_empty()
+            || (log.lanes.is_empty() && updated_at.as_ref().is_some_and(|u| read_state.read_at.as_deref().is_none_or(|r| u.as_str() > r)));
+        let failed = unread_entries.iter().any(|(_, info)| info.failed);
         Ok(json!({
             "preview": log.preview,
             "updatedAt": updated_at,
             "messageCount": log.message_count,
             "unread": unread,
+            "failed": failed,
+            "unreadLanes": unread_lanes,
             "running": running_count > 0,
             "runningCount": running_count,
             "activeLanes": active_lanes,
@@ -1942,17 +2027,33 @@ impl ConversationHost {
         Ok(response)
     }
 
-    /// Mark the conversation read up to `opened_at`; a read time never moves back.
+    /// Mark the whole conversation read up to `opened_at`; a read time never moves back.
+    #[cfg(test)]
     pub fn mark_read(&self, opened_at_ms: i64) -> Result<String> {
+        self.mark_read_for(None, opened_at_ms)
+    }
+
+    /// Mark either one lane (`Some(lane)`) or the whole conversation (`None`) read up to `opened_at_ms`.
+    pub fn mark_read_for(&self, lane: Option<&str>, opened_at_ms: i64) -> Result<String> {
         self.require_conversation()?;
         let dir = self.dir();
         let mut read_at = clock::iso(opened_at_ms);
         {
             let _writing = self.inner.read_mark.lock().unwrap();
-            if let Some(earlier) = read_read_at(&dir).filter(|earlier| *earlier > read_at) {
-                read_at = earlier;
+            let mut state = read_read_state(&dir);
+            if let Some(lane_id) = lane {
+                if let Some(earlier) = state.effective_read_at(lane_id).filter(|earlier| *earlier > read_at.as_str()) {
+                    read_at = earlier.to_string();
+                }
+                state.lanes.insert(lane_id.to_string(), read_at.clone());
+            } else {
+                if let Some(earlier) = state.read_at.as_deref().filter(|earlier| *earlier > read_at.as_str()) {
+                    read_at = earlier.to_string();
+                }
+                state.read_at = Some(read_at.clone());
+                state.lanes.retain(|_, ts| ts.as_str() > read_at.as_str());
             }
-            write_read_at(&dir, &read_at)?;
+            write_read_state(&dir, &state)?;
         }
         self.announce();
         Ok(read_at)
@@ -2066,10 +2167,11 @@ impl TurnAdmission {
         }
         let host = self.host.clone();
         let abort = self.abort.clone();
+        let lane = self.lane.clone();
         host.announce();
         // An alert observes a settled turn; a slow push service never holds the conversation busy.
         std::thread::spawn(move || {
-            host.alert(&terminal, &abort);
+            host.alert(&lane, &terminal, &abort);
         });
     }
 }

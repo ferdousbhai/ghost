@@ -60,9 +60,70 @@ pub fn stderr_is_journal(journal_stream: Option<&str>) -> bool {
     std::fs::metadata("/proc/self/fd/2").is_ok_and(|info| info.dev() == dev && info.ino() == ino)
 }
 
+fn is_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "token" | "authorization" | "api_key" | "apikey" | "vapid" | "vapidkey" | "secret" | "password" | "auth" | "x-goog-api-key"
+    ) || lower.ends_with("_token")
+        || lower.ends_with("_key")
+        || lower.ends_with("_secret")
+}
+
+/// Redact inline bearer tokens and common API key prefixes in strings before emitting logs.
+pub(crate) fn redact_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while !rest.is_empty() {
+        let mut cut = None;
+        for marker in ["Bearer ", "bearer ", "x-goog-api-key:", "AIza", "sk-"] {
+            if let Some(pos) = rest.find(marker)
+                && cut.is_none_or(|(best, _)| pos < best)
+            {
+                cut = Some((pos, marker));
+            }
+        }
+        let Some((pos, marker)) = cut else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + marker.len()..];
+        let trimmed = after.trim_start();
+        let token_len = trimmed.bytes().take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b'}' | b')')).count();
+        if matches!(marker, "Bearer " | "bearer " | "x-goog-api-key:") {
+            out.push_str(marker);
+            out.push_str("[REDACTED]");
+            let ws_len = after.len() - trimmed.len();
+            rest = &after[ws_len + token_len..];
+        } else if token_len >= 12 {
+            out.push_str("[REDACTED]");
+            rest = &after[token_len..];
+        } else {
+            out.push_str(marker);
+            rest = after;
+        }
+    }
+    out
+}
+
+fn redact_value(value: Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_str(&s)),
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_value).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| if is_secret_key(&k) { (k, Value::String("[REDACTED]".to_string())) } else { (k, redact_value(v)) })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn format(record: &Record) -> String {
+    let message = record.message.replace(['\r', '\n'], " ");
     let suffix = if record.fields.is_empty() { String::new() } else { format!(" {}", Value::Object(record.fields.clone())) };
-    format!("ghostd: {}{suffix}", record.message)
+    format!("ghostd: {message}{suffix}")
 }
 
 /// A record as stderr gets it: for the journal, its priority and no time.
@@ -116,7 +177,11 @@ impl Logger {
         if let Value::Object(extra) = fields {
             merged.extend(extra);
         }
-        sink(&Record { level, message: message.to_string(), fields: merged });
+        let redacted = match redact_value(Value::Object(merged)) {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        sink(&Record { level, message: redact_str(message), fields: redacted });
     }
 
     /// `fields` is a JSON object, or `Value::Null` for none.
@@ -191,5 +256,29 @@ mod tests {
         let info = std::fs::metadata("/proc/self/fd/2").unwrap();
         assert!(stderr_is_journal(Some(&format!("{}:{}", info.dev(), info.ino()))));
         assert!(!stderr_is_journal(Some(&format!("{}:{}", info.dev(), info.ino() + 1))));
+    }
+
+    #[test]
+    fn redacts_secret_fields_inline_tokens_and_strips_newlines() {
+        let (logger, records) = Logger::recording();
+        logger.error(
+            "failed\nBearer super-secret-token and AIzaSyD1234567890abcdef",
+            json!({
+                "api_key": "raw-key",
+                "authorization": "Bearer xyz",
+                "nested": { "vapid": "priv", "detail": "sk-live123456789012345" }
+            }),
+        );
+        let rec = &records.lock().unwrap()[0];
+        let line = format(rec);
+        assert!(!line.contains('\n') && !line.contains('\r'), "{line}");
+        assert!(!line.contains("super-secret-token"), "{line}");
+        assert!(!line.contains("AIzaSyD1234567890abcdef"), "{line}");
+        assert!(!line.contains("raw-key"), "{line}");
+        assert!(!line.contains("Bearer xyz"), "{line}");
+        assert!(!line.contains("priv"), "{line}");
+        assert!(!line.contains("sk-live123456789012345"), "{line}");
+        assert_eq!(rec.fields["api_key"], "[REDACTED]");
+        assert_eq!(rec.fields["nested"]["vapid"], "[REDACTED]");
     }
 }

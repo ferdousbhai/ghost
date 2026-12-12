@@ -45,6 +45,7 @@ for (const name of scripts) document.write(`<script type="module" src="public/js
 <script type="module">
 import { renderMarkdown } from "./public/js/markdown.js";
 import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
+import { load, save } from "./public/js/store.js";
 import { asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
 import { stepsOf, toolCall } from "./public/js/tool-call.js";
 
@@ -70,6 +71,7 @@ try {
   equal(normalizeHost("a.ts.net:0"), null, "port zero");
   equal(normalizeHost("a.ts.net:70000"), null, "port above 65535");
   equal(normalizeHost(".ts.net"), null, "leading dot");
+  equal(normalizeHost("a.ts.net"), null, "fewer than 4 labels");
   equal(normalizeHost("a..ts.net"), null, "empty label");
   equal(normalizeHost("-bad.tail1.ts.net"), null, "leading hyphen");
   equal(normalizeHost("a.ts.net:1:2"), null, "extra colon");
@@ -83,7 +85,27 @@ try {
     { title: "Mira", body: "Done.", url: origin + "/#/desk.tail1.ts.net", tag: "ghost:desk.tail1.ts.net" }, "an alert");
   check(shown({ url: origin + "/#/laptop.tail1.ts.net" }, origin).tag !== shown({ url: origin + "/#/desk.tail1.ts.net" }, origin).tag, "two machines share an alert tag");
   same(shown({ title: "x", url: "https://evil.example/#/desk.tail1.ts.net" }, origin), { title: "x", body: "", url: origin + "/", tag: "ghost" }, "an alert linking elsewhere");
+  same(shown({ title: "x", url: origin + "/#add=evil.tail9.ts.net" }, origin), { title: "x", body: "", url: origin + "/", tag: "ghost" }, "an alert cannot trigger #add=");
+  same(shown({ title: "x", url: origin + "/#/bad.ts.net" }, origin), { title: "x", body: "", url: origin + "/", tag: "ghost" }, "an alert rejects 3-label host");
   same(shown(null, origin), { title: "Ghost", body: "", url: origin + "/", tag: "ghost" }, "an alert with nothing in it");
+
+  // Verify app.js never double-stringifies JSON bodies into api(), confirms #add=, and pins discover() tailnet.
+  const appSrc = read("public/js/app.js");
+  check(appSrc !== null, "public/js/app.js is missing");
+  check(!/api\([^;]*body:\s*JSON\.stringify\(/.test(appSrc), "api() must receive plain objects, never pre-stringified JSON");
+  check(!/api\([^;]*body:\s*"\{\}"/.test(appSrc), "api() must receive {} object, not \"{}\" string");
+  check(appSrc.includes("confirmAdd.showModal()"), "#add= requires explicit confirmation dialog");
+  check(appSrc.includes("tailnetOf(host) !== expectedTailnet"), "discover() enforces same tailnet");
+
+  // store.js drops invalid hostnames on load.
+  localStorage.setItem("summonghost.machines.v1", JSON.stringify({
+    machines: [{ host: "good.tail1.ts.net", role: "owner", ghost: "ghost", seen: 1 }, { host: "evil.example.com", role: "owner", ghost: "ghost", seen: 2 }],
+    forgotten: ["drop.tail1.ts.net", "not-a-host"],
+  }));
+  const loadedStore = load();
+  same(loadedStore.machines.map((m) => m.host), ["good.tail1.ts.net"], "store.load validates machine hosts");
+  same(loadedStore.forgotten, ["drop.tail1.ts.net"], "store.load validates forgotten hosts");
+  save([], []);
 } catch (error) {
   failures.push(`sw.js: ${error.message}`);
 }
@@ -339,6 +361,17 @@ try {
   equal(host.children[0].tagName + "," + host.children[1].tagName, "UL,OL", "unordered and ordered lists stay separate");
   md("hello\n---");
   equal(host.children[0].tagName + "," + host.children[1].tagName, "P,HR", "hr ends paragraph without blank line");
+  // Linear-time link scanning (no ReDoS), strict https:// scheme check, and recursion depth cap.
+  md("[bad](https:no-slashes)");
+  equal(host.querySelectorAll("a").length, 0, "https: without // is rejected");
+  const t0 = performance.now();
+  md("[a](" + "a".repeat(80) + " ");
+  check(performance.now() - t0 < 100, "unclosed link scans in linear time");
+  md("> ".repeat(64) + "deep");
+  check(host.textContent.includes("deep"), "deep blockquotes cap recursion without throwing");
+  const nonStringDelta = [];
+  fold(nonStringDelta, { type: "text_delta" });
+  equal(thread(nonStringDelta).length, 0, "non-string text_delta is ignored");
 } catch (error) {
   failures.push(`thread.js: ${error.message}`);
 }

@@ -102,6 +102,7 @@ pub fn resolve(machine: &str, run: &TailscaleRunner) -> Result<Option<GhostAddre
     }
     node.peers
         .iter()
+        .filter(|peer| node.login.is_some() && peer.login == node.login)
         .find_map(|peer| named(&peer.hostname))
         .map(Some)
         .ok_or_else(|| Refusal::Failed(format!("No machine on your tailnet is named \"{machine}\" (`tailscale status` lists them).")))

@@ -7,6 +7,7 @@
 //! are in characters, and a cut never lands inside one.
 use crate::text;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -314,7 +315,12 @@ fn needs_bound(entry: &LogEntry) -> bool {
         LogEntry::User { text, .. } => text.len() > MAX_LOG_TEXT,
         LogEntry::Command { output, .. } => output.len() > MAX_LOG_TEXT,
         LogEntry::Assistant { content, error, .. } => {
-            error.as_deref() == Some("") || content.iter().any(|part| matches!(part, AssistantPart::Text { text } if text.len() > MAX_LOG_TEXT))
+            error.as_deref() == Some("")
+                || content.iter().any(|part| match part {
+                    AssistantPart::Text { text } | AssistantPart::Thinking { text } => text.len() > MAX_LOG_TEXT,
+                    AssistantPart::ToolCall { output, .. } => output.as_ref().is_some_and(|o| o.len() > MAX_LOG_TEXT),
+                    _ => false,
+                })
         }
         LogEntry::Conversation { .. } => false,
     }
@@ -327,8 +333,10 @@ pub(crate) fn bounded_entry(entry: &LogEntry) -> LogEntry {
         LogEntry::Command { output, .. } => bound_in_place(output),
         LogEntry::Assistant { content, error, .. } => {
             for part in content {
-                if let AssistantPart::Text { text } = part {
-                    bound_in_place(text);
+                match part {
+                    AssistantPart::Text { text } | AssistantPart::Thinking { text } => bound_in_place(text),
+                    AssistantPart::ToolCall { output: Some(out), .. } => bound_in_place(out),
+                    _ => {}
                 }
             }
             if error.as_deref() == Some("") {
@@ -371,6 +379,16 @@ pub fn new_conversation_entry(now_ms: i64) -> LogEntry {
     LogEntry::Conversation { created_at: crate::clock::iso(now_ms) }
 }
 
+/// Per-lane attention summary derived from `.conversation.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LaneLogState {
+    pub updated_at: String,
+    pub last_assistant_at: Option<String>,
+    pub failed: bool,
+    pub title: String,
+    pub preview: String,
+}
+
 /// What `GET /api/conversation` says of the log.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LogState {
@@ -379,6 +397,8 @@ pub struct LogState {
     pub message_count: usize,
     /// When the owner or the ghost last added to the conversation.
     pub active_at: Option<String>,
+    /// Per-lane latest activity and failure state (for per-lane unread tracking).
+    pub lanes: BTreeMap<String, LaneLogState>,
 }
 
 /// A line that is one attached image and nothing else: `![…](attachments/<name>)`.
@@ -399,6 +419,12 @@ fn first_line<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
     Some(if text::len(line) > PREVIEW_MAX { text::prefix(line, PREVIEW_MAX).trim_end().to_string() } else { line.to_string() })
 }
 
+fn prompt_title(text: &str) -> Option<String> {
+    let words = text.split('\n').filter(|line| !is_attachment_line(line.strip_suffix('\r').unwrap_or(line)));
+    let raw = first_line(words).or_else(|| (!text.trim().is_empty()).then(|| "Photo".to_string()))?;
+    Some(if text::len(&raw) > 60 { format!("{}…", text::prefix(&raw, 59).trim_end()) } else { raw })
+}
+
 impl LogState {
     pub fn observe(&mut self, entry: &LogEntry) {
         self.message_count += message_count(entry);
@@ -406,13 +432,55 @@ impl LogState {
             self.active_at = (!at.is_empty()).then(|| at.to_string());
         }
         match entry {
-            LogEntry::User { text, origin: None, .. } if self.preview.is_none() => {
-                // The owner's words, without the lines that only attach an image; a message of attachments alone still says what it was.
-                let words = text.split('\n').filter(|line| !is_attachment_line(line.strip_suffix('\r').unwrap_or(line)));
-                self.preview = first_line(words).or_else(|| (!text.trim().is_empty()).then(|| "Photo".to_string()));
+            LogEntry::User { at, text, origin, .. } => {
+                if origin.is_none() && self.preview.is_none() {
+                    // The owner's words, without the lines that only attach an image; a message of attachments alone still says what it was.
+                    let words = text.split('\n').filter(|line| !is_attachment_line(line.strip_suffix('\r').unwrap_or(line)));
+                    self.preview = first_line(words).or_else(|| (!text.trim().is_empty()).then(|| "Photo".to_string()));
+                }
+                let lane = self.lanes.entry(entry.lane_id().to_string()).or_default();
+                if !at.is_empty() {
+                    lane.updated_at = at.clone();
+                }
+                if (origin.is_none() || (matches!(origin, Some(Origin::FollowUp)) && lane.title.is_empty()))
+                    && let Some(title) = prompt_title(text)
+                {
+                    lane.title = title;
+                }
             }
-            LogEntry::Command { command, excluded: false, .. } if self.preview.is_none() => {
-                self.preview = first_line(format!("!{command}").split('\n'));
+            LogEntry::Assistant { at, content, error, .. } => {
+                let lane = self.lanes.entry(entry.lane_id().to_string()).or_default();
+                if !at.is_empty() {
+                    lane.updated_at = at.clone();
+                    lane.last_assistant_at = Some(at.clone());
+                }
+                lane.failed = error.as_deref().is_some_and(|e| e != "Turn aborted." && e != "Command aborted.");
+                let reply_line = error
+                    .as_deref()
+                    .and_then(|e| first_line(e.split('\n')))
+                    .or_else(|| {
+                        content.iter().find_map(|part| match part {
+                            AssistantPart::Text { text } => first_line(text.split('\n')),
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_default();
+                lane.preview = if text::len(&reply_line) > 100 { format!("{}…", text::prefix(&reply_line, 99).trim_end()) } else { reply_line };
+            }
+            LogEntry::Command { at, command, output, exit_code, excluded: false, .. } => {
+                if self.preview.is_none() {
+                    self.preview = first_line(format!("!{command}").split('\n'));
+                }
+                let lane = self.lanes.entry(crate::lanes::PRIMARY_LANE.to_string()).or_default();
+                if !at.is_empty() {
+                    lane.updated_at = at.clone();
+                }
+                if let Some(title) = first_line(format!("!{command}").split('\n')) {
+                    lane.title = if text::len(&title) > 60 { format!("{}…", text::prefix(&title, 59).trim_end()) } else { title };
+                }
+                let out_line = first_line(output.split('\n')).unwrap_or_default();
+                lane.preview = if text::len(&out_line) > 100 { format!("{}…", text::prefix(&out_line, 99).trim_end()) } else { out_line };
+                lane.failed = exit_code.is_some_and(|c| c != 0);
             }
             _ => {}
         }

@@ -85,6 +85,16 @@ EOF
 }
 
 stand_in_serve() {
+  mkdir -p "$root/bin"
+  cat > "$root/bin/tailscale" <<EOF
+#!/bin/sh
+if [ "\$1" = "serve" ] && [ "\$2" = "status" ]; then
+  printf '{"Web":{"ghostbox.example.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:%s"}}}}} \n' "$GHOSTD_PORT"
+  exit 0
+fi
+printf '{"BackendState":"Running","Self":{"DNSName":"ghostbox.example.ts.net.","UserID":42},"Peer":{},"User":{"42":{"LoginName":"%s"}}}\n' "$stand_in_owner"
+EOF
+  chmod 755 "$root/bin/tailscale"
   serve_port=$("$stand_in_tool" port)
   [[ $serve_port != 7717 ]] || { echo "stand-in: refusing port 7717" >&2; exit 1; }
   "$stand_in_tool" serve "$serve_port" "$GHOSTD_PORT" "$stand_in_owner" > "$root/serve.log" 2>&1 &

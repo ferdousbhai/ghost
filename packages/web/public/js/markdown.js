@@ -2,44 +2,105 @@
  * A reply's markdown, built as DOM nodes so model text never reaches
  * `innerHTML`.
  */
-export function renderMarkdown(source, doc = document) {
+const MAX_DEPTH = 16;
+
+/** Scan one `[label](url)` starting at `start` in linear time (balanced single-level parens, no ReDoS). */
+function scanLink(text, start) {
+  if (text[start] !== "[") return null;
+  let closeBracket = -1;
+  for (let i = start + 1; i < text.length; i++) {
+    if (text[i] === "[") return null;
+    if (text[i] === "]") { closeBracket = i; break; }
+  }
+  if (closeBracket < 0 || text[closeBracket + 1] !== "(") return null;
+  let depth = 0, end = -1;
+  for (let i = closeBracket + 2; i < text.length; i++) {
+    const ch = text[i];
+    if (/\s/.test(ch)) return null;
+    if (ch === "(") {
+      depth++;
+      if (depth > 8) return null;
+    } else if (ch === ")") {
+      if (depth === 0) { end = i; break; }
+      depth--;
+    }
+  }
+  if (end <= closeBracket + 2) return null;
+  return {
+    label: text.slice(start + 1, closeBracket),
+    href: text.slice(closeBracket + 2, end),
+    end: end + 1,
+  };
+}
+
+export function renderMarkdown(source, doc = document, depth = 0) {
   const out = doc.createDocumentFragment();
   const el = (tag, ...kids) => {
     const node = doc.createElement(tag);
     node.append(...kids);
     return node;
   };
-  const inline = (text, inLink = false) => {
+  if (depth >= MAX_DEPTH) {
+    out.append(el("p", String(source || "")));
+    return out;
+  }
+  const inline = (text, inLink = false, inlineDepth = 0) => {
+    if (inlineDepth >= MAX_DEPTH) return [text];
     const parts = [];
     const token =
-      /\*\*([\s\S]+?)\*\*|\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)\)|(?<![\w*])\*(?!\s)([^*]+?)\*(?![\w*])|(?<!\w)_(?!\s)([^_]+?)_(?!\w)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/g;
-    // Scan inline code spans first in linear time (avoids quadratic backtracking on unclosed backticks).
-    const emitPlain = (segment) => {
+      /\*\*([\s\S]+?)\*\*|(?<![\w*])\*(?!\s)([^*]+?)\*(?![\w*])|(?<!\w)_(?!\s)([^_]+?)_(?!\w)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/g;
+    // Scan inline code spans and links in linear time (avoids quadratic/exponential backtracking).
+    const emitFormatting = (segment) => {
       token.lastIndex = 0;
       let last = 0;
       for (let m = token.exec(segment); m; m = token.exec(segment)) {
         if (m.index > last) parts.push(segment.slice(last, m.index));
         last = m.index + m[0].length;
-        if (m[1]) parts.push(el("strong", ...inline(m[1], inLink)));
-        else if (m[2] !== undefined || m[6]) {
-          const href = m[3] ?? m[6] ?? "";
-          // A document on the ghost's machine cannot be opened from here: its name is said, and no more.
-          if (/^file:/i.test(href) && m[2] !== undefined) {
-            parts.push(el("strong", ...inline(m[2], inLink)));
-            continue;
-          }
-          if (inLink || !/^(https?:|mailto:)/i.test(href)) {
+        if (m[1]) parts.push(el("strong", ...inline(m[1], inLink, inlineDepth + 1)));
+        else if (m[4]) {
+          if (inLink) {
             parts.push(m[0]);
             continue;
           }
-          const a = el("a", ...(m[6] ? [m[6]] : inline(m[2] ?? "", true)));
-          a.setAttribute("href", href);
+          const a = el("a", m[4]);
+          a.setAttribute("href", m[4]);
           a.setAttribute("target", "_blank");
           a.setAttribute("rel", "noopener noreferrer");
           parts.push(a);
-        } else parts.push(el("em", ...inline(m[4] ?? m[5] ?? "", inLink)));
+        } else parts.push(el("em", ...inline(m[2] ?? m[3] ?? "", inLink, inlineDepth + 1)));
       }
       if (last < segment.length) parts.push(segment.slice(last));
+    };
+    const emitPlain = (segment) => {
+      let pos = 0;
+      while (pos < segment.length) {
+        const open = segment.indexOf("[", pos);
+        if (open < 0) {
+          emitFormatting(segment.slice(pos));
+          break;
+        }
+        const link = scanLink(segment, open);
+        if (!link) {
+          emitFormatting(segment.slice(pos, open + 1));
+          pos = open + 1;
+          continue;
+        }
+        if (open > pos) emitFormatting(segment.slice(pos, open));
+        const raw = segment.slice(open, link.end);
+        // A document on the ghost's machine cannot be opened from here: its name is said, and no more.
+        if (/^file:/i.test(link.href)) {
+          parts.push(el("strong", ...inline(link.label, inLink, inlineDepth + 1)));
+        } else if (inLink || !/^(https?:\/\/|mailto:)/i.test(link.href)) {
+          parts.push(raw);
+        } else {
+          const a = el("a", ...inline(link.label, true, inlineDepth + 1));
+          a.setAttribute("href", link.href);
+          a.setAttribute("target", "_blank");
+          a.setAttribute("rel", "noopener noreferrer");
+          parts.push(a);
+        }
+        pos = link.end;
+      }
     };
     let pos = 0;
     while (pos < text.length) {
@@ -147,7 +208,7 @@ export function renderMarkdown(source, doc = document) {
     if (/^\s*>/.test(line)) {
       const quote = [];
       for (; i < lines.length && /^\s*>/.test(at(i)); i++) quote.push(at(i).replace(/^\s*>\s?/, ""));
-      out.append(el("blockquote", renderMarkdown(quote.join("\n"), doc)));
+      out.append(el("blockquote", renderMarkdown(quote.join("\n"), doc, depth + 1)));
       continue;
     }
     const para = [line];

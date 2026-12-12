@@ -22,9 +22,9 @@ pub fn base_dir(env: &Env, base: Base, home: &Path) -> PathBuf {
     }
 }
 
-/// `~`, `~/…`, and `$HOME/…` under `home`; any other path unchanged.
+/// `~`, `~/…`, `$HOME`, and `$HOME/…` under `home`; any other path unchanged.
 pub fn expand_home(path: &str, home: &Path) -> PathBuf {
-    if path == "~" {
+    if path == "~" || path == "$HOME" {
         return home.to_path_buf();
     }
     match path.strip_prefix("~/").or_else(|| path.strip_prefix("$HOME/")) {
@@ -120,6 +120,7 @@ mod tests {
     fn expands_home_only_at_the_start_of_a_path() {
         let home = Path::new("/home/o");
         assert_eq!(expand_home("~", home), home);
+        assert_eq!(expand_home("$HOME", home), home);
         assert_eq!(expand_home("~/a", home), Path::new("/home/o/a"));
         assert_eq!(expand_home("$HOME/a", home), Path::new("/home/o/a"));
         for unchanged in ["~other/a", "/x/~/a", "a/$HOME/b", "$HOMEWARD"] {

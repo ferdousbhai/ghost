@@ -118,6 +118,8 @@ rm -rf -- "$work"
 install -m 755 -- "$source_root/packaging/release/install.sh" "$out/install.sh"
 installer_sha=$(sha256sum "$out/install.sh" | cut -d' ' -f1)
 install -m 755 -- "$source_root/packaging/omarchy/bin/omarchy-install-ai-ghost" "$out/omarchy-install-ai-ghost"
+# Publish SHA-256 checksums for every release asset install.sh downloads and runs.
+(cd -- "$out" && sha256sum -- "ghost-$version.tar.gz" "ghost-recipe.tar.gz" "omarchy-install-ai-ghost" > SHA256SUMS)
 
 printf '\nrelease inputs for %s %s (%s):\n' "$repository" "$tag" "$commit"
 cat -- "$out/SHA256SUMS"

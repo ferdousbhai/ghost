@@ -46,8 +46,48 @@ fn running_version() -> Option<String> {
     state.first()?.str().map(str::to_string)
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchArgs {
+    version: bool,
+    prefill: Option<String>,
+    lane: Option<String>,
+}
+
+fn parse_launch_args<I, S>(args: I) -> LaunchArgs
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = LaunchArgs::default();
+    let mut iter = args.into_iter();
+    while let Some(raw) = iter.next() {
+        let arg = raw.as_ref();
+        if arg == "--version" {
+            out.version = true;
+        } else if let Some(val) = arg.strip_prefix("--prefill=") {
+            out.prefill = Some(val.to_string());
+        } else if arg == "--prefill" {
+            if let Some(val) = iter.next() {
+                out.prefill = Some(val.as_ref().to_string());
+            }
+        } else if let Some(val) = arg.strip_prefix("--lane=") {
+            if !val.is_empty() {
+                out.lane = Some(val.to_string());
+            }
+        } else if arg == "--lane"
+            && let Some(val) = iter.next()
+            && !val.as_ref().is_empty()
+        {
+            out.lane = Some(val.as_ref().to_string());
+        }
+    }
+    out
+}
+
 fn main() -> glib::ExitCode {
-    if std::env::args().any(|arg| arg == "--version") {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let launch = parse_launch_args(raw_args.iter().skip(1));
+    if launch.version {
         println!("{VERSION}");
         return glib::ExitCode::SUCCESS;
     }
@@ -61,12 +101,41 @@ fn main() -> glib::ExitCode {
     }
     app.set_flags(flags);
     app.add_action(&gio::SimpleAction::new_stateful("version", None, &stamp.to_variant()));
-    app.run()
+    bar::set_launch(launch.prefill.clone(), launch.lane.clone());
+    if (launch.prefill.is_some() || launch.lane.is_some()) && app.register(gio::Cancellable::NONE).is_ok() && app.is_remote() {
+        if let Some(lane) = &launch.lane {
+            app.activate_action("open-lane", Some(&lane.to_variant()));
+        }
+        if let Some(prefill) = &launch.prefill {
+            app.activate_action("prefill", Some(&prefill.to_variant()));
+        }
+        if let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+            let _ = bus.flush_sync(gio::Cancellable::NONE);
+        }
+        return glib::ExitCode::SUCCESS;
+    }
+    let argv0 = raw_args.first().map_or("ghost-bar", String::as_str);
+    app.run_with_args(&[argv0])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_version_prefill_and_lane_launch_flags() {
+        assert_eq!(parse_launch_args(["--version"]), LaunchArgs { version: true, prefill: None, lane: None });
+        assert_eq!(
+            parse_launch_args(["--prefill", "Regarding For you item 1: "]),
+            LaunchArgs { version: false, prefill: Some("Regarding For you item 1: ".into()), lane: None }
+        );
+        assert_eq!(
+            parse_launch_args(["--prefill=Hello", "--lane=l2"]),
+            LaunchArgs { version: false, prefill: Some("Hello".into()), lane: Some("l2".into()) }
+        );
+        assert_eq!(parse_launch_args(["--lane", "main"]), LaunchArgs { version: false, prefill: None, lane: Some("main".into()) });
+        assert_eq!(parse_launch_args(["--lane", ""]), LaunchArgs::default());
+    }
 
     #[test]
     fn executable_stamp_is_stable_for_one_file_and_differs_across_binaries() {

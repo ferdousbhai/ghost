@@ -120,9 +120,10 @@ async function discover(m) {
     return; // A machine whose tailnet cannot be asked still works alone.
   }
   if (!Array.isArray(listed)) return;
+  const expectedTailnet = tailnetOf(m.host);
   await Promise.all(listed.map(async (entry) => {
-    const host = normalizeHost(entry?.hostname, tailnetOf(m.host));
-    if (!host || machineOf(host) || forgotten.has(host) || entry.online === false) return;
+    const host = normalizeHost(entry?.hostname, expectedTailnet);
+    if (!host || tailnetOf(host) !== expectedTailnet || machineOf(host) || forgotten.has(host) || entry.online === false) return;
     try {
       const signal = typeof AbortSignal?.timeout === "function" ? AbortSignal.timeout(4000) : undefined;
       const who = await api(host, "/remote/whoami", { signal, diagnose: false });
@@ -543,12 +544,15 @@ async function readConversation(signal) {
 async function loadForYou(host, signal, force) {
   try {
     const data = force
-      ? await api(host, "/for-you/refresh", { method: "POST", headers: { "content-type": "application/json" }, body: "{}", signal })
+      ? await api(host, "/for-you/refresh", { method: "POST", body: {}, signal })
       : await api(host, "/for-you", { signal });
     if (route !== host) return;
     renderForYou(host, data);
-  } catch {
-    if (route === host && !force) $("for-you").hidden = true;
+  } catch (error) {
+    if (route === host) {
+      if (force) show(error);
+      else $("for-you").hidden = true;
+    }
   }
 }
 
@@ -574,8 +578,8 @@ function renderForYou(host, data) {
     const meta = [item.from, item.due ? `due ${item.due}` : "", item.snippet].filter(Boolean).join(" — ");
     if (meta) body.append(el("span", "fy-sub", meta));
     body.onclick = () => {
-      if (!prompt.value.trim()) {
-        prompt.value = `Look into ${item.source}: ${item.title}`;
+      if (!prompt.value.trim() && typeof item.id === "string" && item.id) {
+        prompt.value = `Regarding For you item ${item.id}: `;
         grow();
       }
       prompt.focus();
@@ -586,11 +590,9 @@ function renderForYou(host, data) {
     snooze.setAttribute("aria-label", "Snooze 24h");
     snooze.onclick = () => {
       row.remove();
-      api(host, "/for-you/snooze", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: item.id, hours: 24 }),
-      }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
+      api(host, "/for-you/snooze", { method: "POST", body: { id: item.id, hours: 24 } })
+        .catch(show)
+        .finally(() => loadForYou(host, null, false));
     };
     actions.append(snooze);
     const canArchive = Array.isArray(item.actions) && item.actions.includes("archive");
@@ -609,11 +611,9 @@ function renderForYou(host, data) {
         : canArchive
           ? ["/for-you/act", { id: item.id, action: "archive" }]
           : ["/for-you/dismiss", { id: item.id }];
-      api(host, path, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-      }).then(() => loadForYou(host, null, false), () => loadForYou(host, null, false));
+      api(host, path, { method: "POST", body: payload })
+        .catch(show)
+        .finally(() => loadForYou(host, null, false));
     };
     actions.append(done);
     if (item.open?.kind === "url" && typeof item.open.url === "string" && /^https:\/\/[^\s]+$/.test(item.open.url)) {
@@ -640,27 +640,21 @@ function renderForYou(host, data) {
       if (act.dryRun && !act.undone) {
         const apply = el("button", "fy-pill", "Apply");
         apply.type = "button";
-        apply.onclick = () => api(host, "/for-you/act", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: act.itemId, action: act.action }),
-        }).then(() => loadForYou(host, null, false), () => {});
+        apply.onclick = () => api(host, "/for-you/act", { method: "POST", body: { id: act.itemId, action: act.action } })
+          .catch(show)
+          .finally(() => loadForYou(host, null, false));
         const keep = el("button", "fy-pill", "Keep");
         keep.type = "button";
-        keep.onclick = () => api(host, "/for-you/undo", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: act.id }),
-        }).then(() => loadForYou(host, null, false), () => {});
+        keep.onclick = () => api(host, "/for-you/undo", { method: "POST", body: { id: act.id } })
+          .catch(show)
+          .finally(() => loadForYou(host, null, false));
         btns.append(apply, keep);
       } else if (!act.dryRun && act.canUndo && !act.undone) {
         const undo = el("button", "fy-pill", "Undo");
         undo.type = "button";
-        undo.onclick = () => api(host, "/for-you/undo", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: act.id }),
-        }).then(() => loadForYou(host, null, false), () => {});
+        undo.onclick = () => api(host, "/for-you/undo", { method: "POST", body: { id: act.id } })
+          .catch(show)
+          .finally(() => loadForYou(host, null, false));
         btns.append(undo);
       }
       row.append(info, btns);
@@ -1104,8 +1098,9 @@ function renderQuestion(question) {
   const submitAll = el("button", "question-submit", "Send answers");
   submitAll.type = "button";
   submitAll.onclick = () => {
-    const answers = {};
+    const answers = Object.create(null);
     for (const q of items) {
+      if (!q.id || q.id === "__proto__" || q.id === "constructor" || q.id === "prototype") continue;
       const entry = {};
       const sel = questionDraft.selections.get(q.id);
       if (sel?.size) entry.selected = [...sel];
@@ -1352,7 +1347,7 @@ function showQueue(followUp, steering = [], lane = turnHere() && turn.lane ? tur
     const button = el("button", "", "Steer");
     button.type = "button";
     button.title = "Send this into the running turn now";
-    button.onclick = () => steer(route, text, lane, button);
+    button.onclick = () => steer(route, text, lane, button).catch(show);
     chip.append(button);
     return chip;
   }));
@@ -1365,7 +1360,10 @@ async function steer(host, text, lane, button) {
     const queued = await api(host, "/conversation/steer", { method: "POST", body: lane ? { text, lane } : { text } });
     if (route === host) showQueue(queued.followUp || [], queued.steering || [], lane);
   } catch (error) {
-    if (error.code !== "cannot_steer" && error.code !== "not_queued" && error.code !== "conversation_not_streaming") throw error;
+    if (error.code !== "cannot_steer" && error.code !== "not_queued" && error.code !== "conversation_not_streaming") {
+      button.disabled = false;
+      throw error;
+    }
     button.textContent = "Stays queued";
     button.title = error.message;
   }
@@ -1481,7 +1479,7 @@ async function send(host, message, unlock, opts = {}) {
       if (first.value.type === "queued") {
         queuedOnly = true;
         clearComposer();
-        if (route === host) showQueue(first.value.followUp || []);
+        if (route === host) showQueue(first.value.followUp || [], first.value.steering || [], first.value.lane);
         return;
       }
       // A new parallel lane started: keep the previous lane's bubbles visible and stream the new foreground lane.
@@ -1507,7 +1505,7 @@ async function send(host, message, unlock, opts = {}) {
     for await (const ev of iter) {
       if (ev.type === "queued") {
         queuedOnly = true;
-        if (route === host) showQueue(ev.followUp || []);
+        if (route === host) showQueue(ev.followUp || [], ev.steering || [], ev.lane);
         return;
       }
       applyEvent(ev);
@@ -1551,7 +1549,24 @@ $("file").onchange = () => { for (const f of $("file").files) attach(f); $("file
 
 // ── Start ───────────────────────────────────────────────────────────────────
 
-/** `#add=<host>`, the link `ghost status` prints: add it, then open it. */
+/** `#add=<host>`, the link `ghost status` prints: confirm explicitly before adding or syncing alerts to an untrusted host. */
+let pendingAddHost = null;
+const confirmAdd = $("confirm-add");
+$("confirm-add-cancel").onclick = () => {
+  pendingAddHost = null;
+  confirmAdd.close();
+};
+$("confirm-add-ok").onclick = () => {
+  const host = pendingAddHost;
+  pendingAddHost = null;
+  confirmAdd.close();
+  if (!host) return;
+  const added = addMachine(host);
+  history.replaceState(null, "", "/" + link(host));
+  applyRoute();
+  refreshMachine(added);
+};
+
 function takeAddLink() {
   const match = /^#add=(.+)$/.exec(location.hash);
   if (!match) return false;
@@ -1565,9 +1580,19 @@ function takeAddLink() {
     $("add-error").textContent = `"${typed}" isn't a Tailscale machine name.`;
     return false;
   }
-  addMachine(host);
-  history.replaceState(null, "", "/" + link(host));
-  return host;
+  if (machineOf(host)) {
+    history.replaceState(null, "", "/" + link(host));
+    return host;
+  }
+  history.replaceState(null, "", "/");
+  pendingAddHost = host;
+  const otherTailnet = machines.length > 0 && tailnetOf(host) !== tailnetOf(machines[0].host);
+  $("confirm-add-title").textContent = `Add ${label(host)}?`;
+  $("confirm-add-text").textContent = otherTailnet
+    ? `This link asks to connect to ${host}, which is on a different tailnet (${tailnetOf(host)}) than your saved machines. Only add machines you own.`
+    : `Connect SummonGhost to ${host}? Only add machines you own; if alerts are on, this browser will register its alert subscription with it.`;
+  confirmAdd.showModal();
+  return false;
 }
 
 takeAddLink();

@@ -11,16 +11,32 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     ffi::OsStr,
+    path::{Component, Path},
     rc::Rc,
-    sync::mpsc::TryRecvError,
+    sync::{Mutex, mpsc::TryRecvError},
     time::Duration,
 };
 
 use ghostd::{
     abort::Abort,
+    env,
     ghosts::{Ghost, GhostAddress, Tailnet},
     turn::{OwnerQuestion, StepItem, steps_of},
+    xdg,
 };
+
+static LAUNCH: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+
+/// Record `--prefill` / `--lane` passed on cold startup before `Bar::build` runs.
+pub fn set_launch(prefill: Option<String>, lane: Option<String>) {
+    if let Ok(mut guard) = LAUNCH.lock() {
+        *guard = (prefill, lane);
+    }
+}
+
+fn take_launch() -> (Option<String>, Option<String>) {
+    LAUNCH.lock().map(|mut g| (g.0.take(), g.1.take())).unwrap_or((None, None))
+}
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use omui::gtk::{self, accessible::Property, gdk, gio, glib, prelude::*};
 use serde_json::{Value, json};
@@ -187,8 +203,8 @@ fn cards_of(sources: &Value) -> (Vec<Card>, Vec<Card>) {
 /// What a click on a card opens.
 #[derive(Debug, PartialEq)]
 enum Open {
-    /// A file, in the owner's program for it.
-    File(String),
+    /// A file, in the owner's program for it (`require_documents` pins `files` cards inside Documents/).
+    File(String, bool),
     /// An app's item, by `<app> open <id>`.
     Item(String, String),
 }
@@ -200,12 +216,45 @@ const OPENS: [&str; 6] = ["cloudmail", "icloud", "lastbook", "sigcli", "tgcli", 
 /// What a card opens: a file of the owner's (Recall's item is a file too), or its app's item where the app has a
 /// command for that. Nothing for a ghost on another machine, whose files and windows are not here.
 fn here(card: &Card) -> Option<Open> {
+    if card.id.is_empty() || card.id.chars().any(char::is_control) {
+        return None;
+    }
     match card.app.as_str() {
-        "files" | "recall" if card.id.starts_with('/') => Some(Open::File(gtk::gio::File::for_path(&card.id).uri().to_string())),
-        // An id is the command's one argument, never empty or a flag of it.
-        app if OPENS.contains(&app) && !card.id.is_empty() && !card.id.starts_with('-') => Some(Open::Item(card.app.clone(), card.id.clone())),
+        "files" | "recall" if card.id.starts_with('/') && !Path::new(&card.id).components().any(|c| matches!(c, Component::ParentDir)) => {
+            Some(Open::File(gtk::gio::File::for_path(&card.id).uri().to_string(), card.app == "files"))
+        }
+        // An id is the command's one argument, never empty, whitespace-prefixed, or a flag of it.
+        app if OPENS.contains(&app) && !card.id.starts_with(char::is_whitespace) && !card.id.trim_start().starts_with('-') => {
+            Some(Open::Item(card.app.clone(), card.id.clone()))
+        }
         _ => None,
     }
+}
+
+/// Runtime check before handing a local `file:///` URI to `AppInfo::launch_default_for_uri`:
+/// must resolve to an existing regular file inside the owner's home (or `Documents/` when `require_documents`),
+/// never a `.desktop` launcher, and `.md` when `require_md` is set.
+fn safe_local_file_uri(uri: &str, require_documents: bool, require_md: bool) -> Option<String> {
+    let path = gtk::gio::File::for_uri(uri).path()?;
+    let canonical = std::fs::canonicalize(&path).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if canonical.extension().and_then(OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("desktop")) {
+        return None;
+    }
+    if require_md && !canonical.extension().and_then(OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+        return None;
+    }
+    let env = env::current();
+    let home = env::home(&env);
+    let root = if require_documents { xdg::documents_dir(&env, &home) } else { home };
+    let root_canonical = std::fs::canonicalize(&root).ok()?;
+    if !canonical.starts_with(&root_canonical) {
+        return None;
+    }
+    Some(gtk::gio::File::for_path(&canonical).uri().to_string())
 }
 
 /// Omarchy's glyph for the kind of thing a card's item is: its app's, or for `icloud` that of the app before the
@@ -240,15 +289,127 @@ struct TranscriptStamp {
     read_through: Option<String>,
     last_entry_id: Option<String>,
     active: Vec<Running>,
+    unread: Vec<UnreadLane>,
 }
 
-/// A lane running now, as the conversation lists it: what it is doing, and the owner's prompts queued on it.
+/// A lane running now, as the conversation lists it: what it is doing, and the prompts queued on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Running {
     lane: String,
+    asked: String,
     doing: Option<String>,
+    question_id: Option<String>,
     queued: Vec<String>,
     steering: Vec<String>,
+}
+
+/// One lane with unread activity (`GET /api/conversation`'s `unreadLanes`, newest completion first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnreadLane {
+    lane: String,
+    title: String,
+    updated_at: String,
+    failed: bool,
+}
+
+fn string_array(value: &Value, key: &str) -> Vec<String> {
+    value[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// Compact lane switcher pill shown when 2+ parallel lanes have unread replies, questions, or live work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LaneTab {
+    lane: String,
+    label: String,
+    urgent: bool,
+    working: bool,
+    active: bool,
+}
+
+fn truncate_tab_label(raw: &str) -> String {
+    let trimmed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = trimmed.chars();
+    let short: String = chars.by_ref().take(24).collect();
+    if chars.next().is_some() { format!("{}…", short.trim_end()) } else { short }
+}
+
+fn unread_lanes_of(conversation: Option<&Value>) -> Vec<UnreadLane> {
+    conversation
+        .and_then(|c| c["unreadLanes"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
+            Some(UnreadLane {
+                lane,
+                title: entry["title"].as_str().unwrap_or_default().to_string(),
+                updated_at: entry["updatedAt"].as_str().unwrap_or_default().to_string(),
+                failed: entry["failed"] == true,
+            })
+        })
+        .collect()
+}
+
+/// Build the parallel-lane tab pills when 2+ lanes are active, unread, asking, or kept open in this session.
+fn attention_tabs(
+    session_lanes: &[String],
+    active_lanes: &[Running],
+    unread_lanes: &[UnreadLane],
+    exchanges: &[Exchange],
+    current_lane: Option<&str>,
+    live_lane: Option<&str>,
+) -> Vec<LaneTab> {
+    let mut order: Vec<String> = Vec::new();
+    let mut push = |id: &str| {
+        if !id.is_empty() && !order.iter().any(|existing| existing == id) {
+            order.push(id.to_string());
+        }
+    };
+    for running in active_lanes.iter().filter(|r| r.question_id.is_some()) {
+        push(&running.lane);
+    }
+    for unread in unread_lanes {
+        push(&unread.lane);
+    }
+    if let Some(live) = live_lane {
+        push(live);
+    }
+    for running in active_lanes {
+        push(&running.lane);
+    }
+    for id in session_lanes {
+        push(id);
+    }
+    if let Some(current) = current_lane {
+        push(current);
+    }
+    if order.len() < 2 {
+        return Vec::new();
+    }
+    order
+        .into_iter()
+        .map(|lane| {
+            let running = active_lanes.iter().find(|r| r.lane == lane);
+            let unread = unread_lanes.iter().find(|u| u.lane == lane);
+            let is_live = live_lane == Some(lane.as_str());
+            let is_running = is_live || running.is_some();
+            let asking = running.is_some_and(|r| r.question_id.is_some());
+            let settled_unread = !is_running && unread.is_some();
+            let failed = !is_running && unread.is_some_and(|u| u.failed);
+            let title = running
+                .and_then(|r| (!r.asked.is_empty()).then_some(r.asked.as_str()))
+                .or_else(|| unread.and_then(|u| (!u.title.is_empty()).then_some(u.title.as_str())))
+                .or_else(|| exchanges.iter().rev().find(|ex| ex.lane == lane && !ex.asked.is_empty()).map(|ex| ex.asked.as_str()))
+                .unwrap_or(lane.as_str());
+            LaneTab {
+                label: truncate_tab_label(title),
+                urgent: asking || settled_unread || failed,
+                working: is_running && !asking,
+                active: current_lane == Some(lane.as_str()),
+                lane,
+            }
+        })
+        .collect()
 }
 
 /// Active mid-turn `ask_question` elicitation state (supports single-select, multi-select, and multi-question).
@@ -263,6 +424,9 @@ pub struct Bar {
     window: gtk::ApplicationWindow,
     layout: fixed_width::FixedWidthLayout,
     panel: gtk::Box,
+    /// Compact pill switcher at the top of the panel when 2+ parallel lanes have unread replies, questions, or live work.
+    lane_tabs: gtk::Box,
+    lane_tabs_shown: RefCell<Vec<LaneTab>>,
     asked_scroll: gtk::ScrolledWindow,
     asked: gtk::Label,
     scroll: gtk::ScrolledWindow,
@@ -313,6 +477,19 @@ pub struct Bar {
     machine: RefCell<Option<String>>,
     /// The conversation so far, as the log has it.
     exchanges: RefCell<Vec<Exchange>>,
+    /// Per-lane unread state and running lanes from the latest `GET /api/conversation`.
+    unread_lanes: RefCell<Vec<UnreadLane>>,
+    active_lanes: RefCell<Vec<Running>>,
+    /// Lanes seen with attention while this bar session stays open, so tabs remain clickable after marking one read.
+    session_lanes: RefCell<Vec<String>>,
+    /// Lane currently displayed on screen (when auto-shown or selected via tab / `--lane`).
+    shown_lane: RefCell<Option<String>>,
+    /// Lane whose live stream just ended in this bar so `settle()` marks only that lane read.
+    last_live_lane: RefCell<Option<String>>,
+    /// Lane explicitly requested via `--lane` / `open-lane` action.
+    pending_lane: RefCell<Option<String>>,
+    /// Skip auto-expanding unread output once after `--prefill` (e.g. "Ask Ghost" on a For you item).
+    suppress_auto_show: Cell<bool>,
     /// The exchange on screen while the owner is looking back; none at the conversation's end.
     at: Cell<Option<usize>>,
     /// What the ghost has said in the turn on screen, as Markdown.
@@ -421,9 +598,10 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
         .flatten()
         .filter_map(|entry| {
             let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
+            let asked = entry["asked"].as_str().unwrap_or_default().to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let texts = |key: &str| entry[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            Some(Running { lane, doing, queued: texts("followUp"), steering: texts("steering") })
+            let question_id = entry["question"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            Some(Running { lane, asked, doing, question_id, queued: string_array(entry, "followUp"), steering: string_array(entry, "steering") })
         })
         .collect()
 }
@@ -678,6 +856,9 @@ impl Bar {
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
         panel.add_css_class("bar-panel");
         panel.set_visible(false);
+        let lane_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        lane_tabs.add_css_class("bar-lanes");
+        lane_tabs.set_visible(false);
         let (asked, status) = (line("bar-asked"), line("bar-status"));
         let asked_scroll = scrolled(&asked, true);
         asked_scroll.set_max_content_height(ASKED_MAX);
@@ -698,6 +879,7 @@ impl Bar {
         options.add_css_class("bar-options");
         options.set_visible(false);
         let options_scroll = scrolled(&options, true);
+        panel.append(&lane_tabs);
         panel.append(&asked_scroll);
         panel.append(&scroll);
         let sources = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -804,6 +986,8 @@ impl Bar {
             window,
             layout,
             panel,
+            lane_tabs,
+            lane_tabs_shown: RefCell::new(Vec::new()),
             asked_scroll,
             asked,
             scroll,
@@ -839,6 +1023,13 @@ impl Bar {
             machines: RefCell::new(Vec::new()),
             machine: RefCell::new(initial_machine),
             exchanges: RefCell::new(Vec::new()),
+            unread_lanes: RefCell::new(Vec::new()),
+            active_lanes: RefCell::new(Vec::new()),
+            session_lanes: RefCell::new(Vec::new()),
+            shown_lane: RefCell::new(None),
+            last_live_lane: RefCell::new(None),
+            pending_lane: RefCell::new(None),
+            suppress_auto_show: Cell::new(false),
             at: Cell::new(None),
             text: RefCell::new(String::new()),
             dirty: Cell::new(false),
@@ -965,12 +1156,36 @@ impl Bar {
         let this = bar.clone();
         summon.connect_activate(move |_, _| this.summon());
         app.add_action(&summon);
+        // Remote `--prefill <text>` and `--lane <id>` activations from the bar plugin or another `ghost-bar` invocation.
+        let prefill_action = gtk::gio::SimpleAction::new("prefill", Some(glib::VariantTy::STRING));
+        let this = bar.clone();
+        prefill_action.connect_activate(move |_, param| {
+            if let Some(text) = param.and_then(|v| v.str()) {
+                this.prefill(text);
+            }
+        });
+        app.add_action(&prefill_action);
+        let open_lane_action = gtk::gio::SimpleAction::new("open-lane", Some(glib::VariantTy::STRING));
+        let this = bar.clone();
+        open_lane_action.connect_activate(move |_, param| {
+            if let Some(lane) = param.and_then(|v| v.str()) {
+                this.open_lane(lane);
+            }
+        });
+        app.add_action(&open_lane_action);
 
         // Its screen is known once it is on one.
         let this = bar.clone();
         bar.window.connect_map(move |window| this.fit(window));
         bar.fit(&bar.window);
-        bar.summon();
+        let (initial_prefill, initial_lane) = take_launch();
+        if let Some(lane) = initial_lane {
+            bar.open_lane(&lane);
+        } else if let Some(text) = initial_prefill {
+            bar.prefill(&text);
+        } else {
+            bar.summon();
+        }
     }
 
     /// The bar's width, how far it is raised from the screen's bottom edge and the height an answer scrolls at,
@@ -992,6 +1207,7 @@ impl Bar {
         let outer_w = (width(&self.window) - ROOT_PAD_X).max(200);
         let inner_w = (outer_w - PANEL_INSET_X).max(160);
         let prompt_h = if self.entry.get_visible() { self.prompt.measure(gtk::Orientation::Vertical, outer_w).1.max(56) } else { 0 };
+        let lanes_h = if self.lane_tabs.get_visible() { self.lane_tabs.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let asked_natural = if self.asked.get_visible() { self.asked.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let asked_h = asked_natural.min(ASKED_MAX);
         if self.asked_scroll.min_content_height() != asked_h {
@@ -1006,6 +1222,7 @@ impl Bar {
         let footer_h = if self.panel_footer.get_visible() { self.panel_footer.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let scroll_visible = self.scroll.get_visible();
         let visible_sections = [
+            self.lane_tabs.get_visible(),
             self.asked.get_visible(),
             scroll_visible,
             self.sources.get_visible(),
@@ -1019,7 +1236,8 @@ impl Bar {
         .into_iter()
         .filter(|visible| *visible)
         .count() as i32;
-        let fixed_h = PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + asked_h + steps_h + status_h + queue_h + qhead_h + footer_h;
+        let fixed_h =
+            PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + lanes_h + asked_h + steps_h + status_h + queue_h + qhead_h + footer_h;
         let (sources_cap, options_cap, scroll_cap) =
             panel_heights(high, self.window.is_layer_window(), prompt_h, fixed_h, sources_natural, options_natural, scroll_visible);
         let set_scroll_bounds = |scroller: &gtk::ScrolledWindow, min_h: i32, max_h: i32| {
@@ -1086,6 +1304,43 @@ impl Bar {
         microphone.set_tooltip_text(Some(&dictate_tooltip(keys.as_deref())));
     }
 
+    /// Summon the bar directly into composing with `text` prefilled (e.g. "Ask Ghost" on a For you item).
+    fn prefill(self: &Rc<Self>, text: &str) {
+        if self.live.borrow().is_none() {
+            self.clear();
+        }
+        self.suppress_auto_show.set(true);
+        self.summon();
+        self.entry.set_text(text);
+        self.entry.set_position(-1);
+        self.entry.grab_focus();
+    }
+
+    /// Summon the bar directly onto a specific parallel lane (e.g. clicking an unread reply in the bar popover).
+    fn open_lane(self: &Rc<Self>, lane: &str) {
+        let trimmed = lane.trim();
+        if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+            return self.summon();
+        }
+        // Detach any foreground stream on another lane without stopping it on the daemon.
+        if self.live.borrow().is_some() && self.live_lane.borrow().as_deref() != Some(trimmed) {
+            self.detach_live();
+        }
+        *self.pending_lane.borrow_mut() = Some(trimmed.to_string());
+        self.at.set(None);
+        self.summon();
+    }
+
+    /// Stop reading the foreground SSE stream without aborting the turn on `ghostd` (so the user can inspect another lane).
+    fn detach_live(&self) {
+        self.live_gen.set(self.live_gen.get().wrapping_add(1));
+        if let Some(abort) = self.live.borrow_mut().take() {
+            abort.abort();
+        }
+        *self.live_lane.borrow_mut() = None;
+        self.busy_follow_up.set(false);
+    }
+
     /// Off the screen. While a turn is running, shrinks to the capsule so the screen is the owner's while the ghost
     /// works; an answer that had ended is hidden, though Up brings it back.
     fn put_away(self: &Rc<Self>) {
@@ -1097,6 +1352,7 @@ impl Bar {
         self.shown.set(self.shown.get() + 1);
         self.hidden.set(true);
         self.window.set_visible(false);
+        self.session_lanes.borrow_mut().clear();
         if self.seen.get() {
             self.clear();
         }
@@ -1245,6 +1501,7 @@ impl Bar {
 
     fn clear(self: &Rc<Self>) {
         self.at.set(None);
+        *self.shown_lane.borrow_mut() = None;
         self.failed.set(false);
         self.set_queue("", &[], &[]);
         self.set_cards(&[], &[]);
@@ -1255,7 +1512,97 @@ impl Bar {
         self.set_note("", false);
         self.machines.borrow_mut().clear();
         self.clear_question();
+        self.render_lane_tabs();
         self.shape();
+    }
+
+    /// Render the compact parallel-lane tab pills at the top of the panel when 2+ lanes have attention or live work.
+    fn render_lane_tabs(self: &Rc<Self>) {
+        let current = self.viewing_lane();
+        let live_lane = self.live_lane.borrow().clone();
+        let tabs = attention_tabs(
+            &self.session_lanes.borrow(),
+            &self.active_lanes.borrow(),
+            &self.unread_lanes.borrow(),
+            &self.exchanges.borrow(),
+            current.as_deref(),
+            live_lane.as_deref(),
+        );
+        if *self.lane_tabs_shown.borrow() == tabs {
+            return;
+        }
+        omui::clear(&self.lane_tabs);
+        for tab in &tabs {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let dot = gtk::Label::builder().label("●").css_classes(["bar-lane-dot"]).valign(gtk::Align::Center).build();
+            if tab.urgent {
+                dot.add_css_class("urgent");
+            } else if tab.working {
+                dot.add_css_class("working");
+            }
+            dot.set_accessible_role(gtk::AccessibleRole::Presentation);
+            let title =
+                gtk::Label::builder().label(&tab.label).single_line_mode(true).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(24).build();
+            row.append(&dot);
+            row.append(&title);
+            let button = gtk::Button::builder().child(&row).css_classes(["bar-lane-tab"]).focus_on_click(false).build();
+            if tab.active {
+                button.add_css_class("active");
+            }
+            button.update_property(&[Property::Label(&tab.label)]);
+            let (this, lane_id) = (Rc::downgrade(self), tab.lane.clone());
+            button.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.select_lane(&lane_id);
+                }
+            });
+            self.lane_tabs.append(&button);
+        }
+        self.lane_tabs.set_visible(!tabs.is_empty());
+        *self.lane_tabs_shown.borrow_mut() = tabs;
+    }
+
+    /// Switch the panel to a parallel lane, marking only that lane read if it has a settled unread reply/error.
+    fn select_lane(self: &Rc<Self>, lane: &str) {
+        if self.live.borrow().is_some() {
+            if self.live_lane.borrow().as_deref() == Some(lane) {
+                return;
+            }
+            self.detach_live();
+        }
+        let target = {
+            let exchanges = self.exchanges.borrow();
+            exchanges.iter().rposition(|ex| ex.lane == lane).map(|idx| (idx, exchanges[idx].clone()))
+        };
+        let Some((idx, exchange)) = target else {
+            *self.pending_lane.borrow_mut() = Some(lane.to_string());
+            let this = self.clone();
+            glib::spawn_future_local(async move { this.settle().await });
+            return;
+        };
+        self.at.set(Some(idx));
+        *self.shown_lane.borrow_mut() = Some(lane.to_string());
+        self.seen.set(true);
+        self.options.set_visible(false);
+        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+        self.set_note("", false);
+        self.present(&exchange, &exchange.said);
+        let mark_body = if !exchange.running {
+            self.unread_lanes.borrow().iter().find(|u| u.lane == lane).map(|u| json!({ "lane": lane, "readThrough": u.updated_at }))
+        } else {
+            None
+        };
+        if mark_body.is_some() {
+            self.unread_lanes.borrow_mut().retain(|u| u.lane != lane);
+        }
+        self.render_lane_tabs();
+        self.shape();
+        self.ensure_bg_poll();
+        if let Some(body) = mark_body {
+            glib::spawn_future_local(async move {
+                let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(body)).await;
+            });
+        }
     }
 
     /// The lane id of the currently stepped-to exchange if it is still running in the background.
@@ -1332,8 +1679,10 @@ impl Bar {
                     let button = gtk::Button::builder().child(&row).css_classes(["bar-source"]).focus_on_click(false).build();
                     button.update_property(&[Property::Label(&card.title)]);
                     button.connect_clicked(move |_| match &open {
-                        Open::File(uri) => {
-                            let _ = gtk::gio::AppInfo::launch_default_for_uri(uri, gtk::gio::AppLaunchContext::NONE);
+                        Open::File(uri, require_docs) => {
+                            if let Some(safe) = safe_local_file_uri(uri, *require_docs, false) {
+                                let _ = gtk::gio::AppInfo::launch_default_for_uri(&safe, gtk::gio::AppLaunchContext::NONE);
+                            }
                         }
                         // The app's own command, given the item and nothing else: no shell reads either.
                         Open::Item(app, id) => {
@@ -1449,7 +1798,8 @@ impl Bar {
         // A failure looks like one: what went wrong, on screen now or as the turn left it.
         omui::set_class(&self.panel, "failed", self.is_failed());
         let any = [
-            self.asked.upcast_ref::<gtk::Widget>(),
+            self.lane_tabs.upcast_ref::<gtk::Widget>(),
+            self.asked.upcast_ref(),
             self.scroll.upcast_ref(),
             self.steps_box.upcast_ref(),
             self.status.upcast_ref(),
@@ -1468,7 +1818,8 @@ impl Bar {
     }
 
     fn set_said(self: &Rc<Self>, markdown: &str) {
-        let changed = md::render(&self.said, &mut self.blocks.borrow_mut(), markdown);
+        let local = self.machine.borrow().is_none();
+        let changed = md::render(&self.said, &mut self.blocks.borrow_mut(), markdown, local);
         if self.copyable.borrow().as_str() != markdown {
             *self.copyable.borrow_mut() = markdown.to_string();
         }
@@ -1540,10 +1891,10 @@ impl Bar {
         let body = json!({ "text": text, "lane": lane });
         let this = self.clone();
         glib::spawn_future_local(async move {
-            if let Err(error) = api::call("POST", "/api/conversation/steer".to_string(), Some(body)).await {
-                this.note(&error, false);
+            match api::call("POST", "/api/conversation/steer".to_string(), Some(body)).await {
+                Ok(_) => this.settle().await,
+                Err(error) => this.note(&error, false),
             }
-            this.settle().await;
         });
     }
 
@@ -1571,11 +1922,14 @@ impl Bar {
             Some(to) => {
                 let exchange = self.exchanges.borrow()[to].clone();
                 self.at.set(Some(to));
+                *self.shown_lane.borrow_mut() = Some(exchange.lane.clone());
                 self.seen.set(true);
                 self.options.set_visible(false);
                 self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
                 self.set_note("", false);
                 self.present(&exchange, &exchange.said);
+                self.render_lane_tabs();
+                self.shape();
             }
             None if by > 0 && self.at.get().is_some() => self.clear(),
             None => {}
@@ -1623,6 +1977,22 @@ impl Bar {
             }
         };
         let active_lanes = active_lanes_of(settled.conversation.as_ref());
+        let unread_lanes = unread_lanes_of(settled.conversation.as_ref());
+        *self.active_lanes.borrow_mut() = active_lanes.clone();
+        *self.unread_lanes.borrow_mut() = unread_lanes.clone();
+        if self.window.is_visible() && !self.away.get() {
+            let mut session = self.session_lanes.borrow_mut();
+            for running in &active_lanes {
+                if !session.iter().any(|l| l == &running.lane) {
+                    session.push(running.lane.clone());
+                }
+            }
+            for unread in &unread_lanes {
+                if !session.iter().any(|l| l == &unread.lane) {
+                    session.push(unread.lane.clone());
+                }
+            }
+        }
         let read_through = transcript["readThrough"].as_str().map(str::to_string);
         let last_entry_id =
             transcript["messages"].as_array().and_then(|msgs| msgs.last()).and_then(|msg| msg["entryId"].as_str()).map(str::to_string);
@@ -1632,6 +2002,7 @@ impl Bar {
             read_through: read_through.clone(),
             last_entry_id,
             active: active_lanes.clone(),
+            unread: unread_lanes.clone(),
         };
         let mut updated_exchanges = false;
         if self.last_transcript.borrow().as_ref() != Some(&transcript_key) {
@@ -1651,34 +2022,111 @@ impl Bar {
                 self.clear();
             }
         }
-        let unread = self.window.is_visible() && !self.away.get() && settled.conversation.as_ref().is_some_and(|c| c["unread"] == true);
-        let mut shown_latest = !self.text.borrow().trim().is_empty() || self.status.has_css_class("error");
-        let mut mark_read = shown_latest;
-        // Summoned to an answer not read yet, with nothing of it on screen (this bar did not carry the turn): it is shown.
-        if unread
-            && live_question.is_none()
-            && self.at.get().is_none()
-            && !shown_latest
-            && let Some(exchange) = self.exchanges.borrow().last().cloned()
+        let visible_now = self.window.is_visible() && !self.away.get();
+        let unread = visible_now && settled.conversation.as_ref().is_some_and(|c| c["unread"] == true);
+        let suppress = self.suppress_auto_show.replace(false);
+        let pending_lane = self.pending_lane.borrow_mut().take();
+        let finished_live_lane = self.last_live_lane.borrow_mut().take();
+        let shown_latest = !self.text.borrow().trim().is_empty() || self.status.has_css_class("error");
+        let mut mark_read_body: Option<(Option<String>, Option<String>)> = None;
+
+        if let Some(target_lane) = pending_lane {
+            let found = {
+                let exchanges = self.exchanges.borrow();
+                exchanges.iter().rposition(|ex| ex.lane == target_lane).map(|idx| (idx, exchanges[idx].clone()))
+            };
+            if let Some((idx, exchange)) = found {
+                self.at.set(Some(idx));
+                *self.shown_lane.borrow_mut() = Some(target_lane.clone());
+                self.seen.set(true);
+                self.present(&exchange, &exchange.said);
+                if visible_now
+                    && !exchange.running
+                    && let Some(u) = unread_lanes.iter().find(|u| u.lane == target_lane)
+                {
+                    mark_read_body = Some((Some(target_lane), Some(u.updated_at.clone())));
+                }
+            }
+        } else if let Some(question) = live_question.as_ref() {
+            // Show the asking lane's prompt and any partial reply above the question so the owner always has context.
+            let q_lane = active_lanes.iter().find(|r| r.question_id.as_deref() == Some(question.id.as_str())).map(|r| r.lane.as_str());
+            let needs_context = self.asked.text().is_empty() || (q_lane.is_some() && self.shown_lane.borrow().as_deref() != q_lane);
+            if needs_context {
+                let exchange = {
+                    let exchanges = self.exchanges.borrow();
+                    q_lane.and_then(|l| exchanges.iter().rfind(|ex| ex.lane == l)).or_else(|| exchanges.last()).cloned()
+                };
+                if let Some(ex) = exchange {
+                    *self.shown_lane.borrow_mut() = Some(ex.lane.clone());
+                    self.set_label(&self.asked, &ex.asked);
+                    if !ex.said.is_empty() {
+                        self.set_said(&ex.said);
+                    }
+                    self.seen.set(true);
+                }
+            }
+        } else if let Some(live_lane) = finished_live_lane {
+            *self.shown_lane.borrow_mut() = Some(live_lane.clone());
+            if visible_now && shown_latest {
+                if let Some(u) = unread_lanes.iter().find(|u| u.lane == live_lane) {
+                    mark_read_body = Some((Some(live_lane), Some(u.updated_at.clone())));
+                } else if unread {
+                    mark_read_body = Some((Some(live_lane), read_through.clone()));
+                }
+            }
+        } else if !suppress && unread && self.at.get().is_none() && !shown_latest {
+            // Summoned to an unread reply or failure (ordered by completion time, preferring settled lanes over running-only).
+            let pick_unread = unread_lanes.iter().find(|u| !active_lanes.iter().any(|r| r.lane == u.lane)).or_else(|| unread_lanes.first());
+            let chosen = pick_unread
+                .and_then(|u| self.exchanges.borrow().iter().rfind(|ex| ex.lane == u.lane).cloned().map(|ex| (ex, Some(u.clone()))))
+                .or_else(|| self.exchanges.borrow().last().cloned().map(|ex| (ex, None)));
+            if let Some((exchange, unread_info)) = chosen {
+                self.present(&exchange, &exchange.said);
+                *self.shown_lane.borrow_mut() = Some(exchange.lane.clone());
+                self.seen.set(true);
+                if !exchange.running {
+                    let rt = unread_info.map(|u| u.updated_at).or_else(|| read_through.clone());
+                    mark_read_body = Some((Some(exchange.lane), rt));
+                }
+            }
+        } else if visible_now && let Some(at) = self.at.get() {
+            if let Some(ex) = self.exchanges.borrow().get(at).cloned()
+                && !ex.running
+                && let Some(u) = unread_lanes.iter().find(|u| u.lane == ex.lane)
+            {
+                mark_read_body = Some((Some(ex.lane), Some(u.updated_at.clone())));
+            }
+        } else if unread
+            && shown_latest
+            && let Some(lane) = self.shown_lane.borrow().clone()
+            && let Some(u) = unread_lanes.iter().find(|u| u.lane == lane)
         {
-            self.present(&exchange, &exchange.said);
-            self.seen.set(true);
-            shown_latest = true;
-            mark_read = !exchange.running;
+            mark_read_body = Some((Some(lane), Some(u.updated_at.clone())));
         }
+
         // A live mid-turn `ask_question` waiting from another client: present it right in the bar.
         if let Some(question) = live_question {
             self.show_question(question);
         } else {
             self.clear_question();
         }
+        // Optimistically clear the marked-read lane from our tab badges before sending PUT /api/conversation/read.
+        if let Some((Some(ref lane), _)) = mark_read_body {
+            self.unread_lanes.borrow_mut().retain(|u| u.lane != *lane);
+        }
+        self.render_lane_tabs();
         self.shape();
         self.tell();
-        // What is on screen has been looked at: acknowledge through the displayed transcript's readThrough so a newer
-        // turn completing concurrently is never swallowed as read.
-        if unread && shown_latest && mark_read {
-            let body = read_through.map_or_else(|| json!({}), |at| json!({ "readThrough": at }));
-            let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(body)).await;
+        // Acknowledge ONLY the lane on screen through its readThrough so sibling unread parallel lanes stay unread.
+        if let Some((lane, rt)) = mark_read_body {
+            let mut body = serde_json::Map::new();
+            if let Some(at) = rt.filter(|s| !s.is_empty()) {
+                body.insert("readThrough".to_string(), json!(at));
+            }
+            if let Some(lane) = lane {
+                body.insert("lane".to_string(), json!(lane));
+            }
+            let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(Value::Object(body))).await;
             if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
                 return;
             }
@@ -2085,6 +2533,9 @@ impl Bar {
         if let Some(lane) = self.live_lane.borrow().clone() {
             return Some(lane);
         }
+        if let Some(lane) = self.shown_lane.borrow().clone() {
+            return Some(lane);
+        }
         if let Some(idx) = self.at.get() {
             return self.exchanges.borrow().get(idx).map(|ex| ex.lane.clone());
         }
@@ -2125,8 +2576,9 @@ impl Bar {
             if !self.options.get_visible()
                 && self.machine.borrow().is_none()
                 && let Some(document) = md::last_document(&self.copyable.borrow())
+                && let Some(safe) = safe_local_file_uri(&document, true, true)
             {
-                let _ = gtk::gio::AppInfo::launch_default_for_uri(&document, gtk::gio::AppLaunchContext::NONE);
+                let _ = gtk::gio::AppInfo::launch_default_for_uri(&safe, gtk::gio::AppLaunchContext::NONE);
             }
             return;
         }
@@ -2198,7 +2650,15 @@ impl Bar {
                     Ok(Ok(event)) => {
                         if event["type"] == "queued" {
                             match active_gen {
-                                None => this.busy_follow_up.set(false),
+                                None => {
+                                    this.busy_follow_up.set(false);
+                                    if let Some(lane) = event["lane"].as_str().filter(|s| !s.is_empty())
+                                        && this.live_lane.borrow().as_deref() == Some(lane)
+                                    {
+                                        this.set_queue(lane, &string_array(&event, "followUp"), &string_array(&event, "steering"));
+                                        this.shape();
+                                    }
+                                }
                                 // Drawn as a turn of its own, it waits behind one another client started.
                                 Some(_) => this.waits(),
                             }
@@ -2289,7 +2749,7 @@ impl Bar {
     /// The turn's stream has ended: all it said is drawn, the composer stays ready, and the conversation is read again.
     fn ended(self: &Rc<Self>) {
         *self.live.borrow_mut() = None;
-        *self.live_lane.borrow_mut() = None;
+        *self.last_live_lane.borrow_mut() = self.live_lane.borrow_mut().take();
         self.running_count.set(self.running_count.get().saturating_sub(1));
         self.clear_question();
         self.set_steps(&[]);
@@ -2314,11 +2774,20 @@ impl Bar {
             "start" => {
                 if let Some(lane) = event["lane"].as_str().filter(|s| !s.is_empty()) {
                     *self.live_lane.borrow_mut() = Some(lane.to_string());
+                    *self.shown_lane.borrow_mut() = Some(lane.to_string());
                 }
                 if let Some(n) = event["runningCount"].as_u64() {
                     self.running_count.set(n as usize);
                 }
+                self.render_lane_tabs();
                 self.shape();
+            }
+            "queue" => {
+                let lane = event["lane"].as_str().filter(|s| !s.is_empty()).map(str::to_string).or_else(|| self.live_lane.borrow().clone());
+                if let Some(lane_id) = lane {
+                    self.set_queue(&lane_id, &string_array(event, "followUp"), &string_array(event, "steering"));
+                    self.shape();
+                }
             }
             "pass" => self.note("Thinking…", false),
             // A follow-up is an exchange of its own, as it is in the transcript.
@@ -2517,7 +2986,9 @@ mod tests {
         ] });
         let active = vec![Running {
             lane: "main".into(),
+            asked: "Refactor auth".into(),
             doing: Some("Running cargo test".into()),
+            question_id: None,
             queued: vec!["And the docs".into()],
             steering: Vec::new(),
         }];
@@ -2574,11 +3045,18 @@ mod tests {
             ["\u{f039b}", "\u{f01f0}", "\u{f034e}", "\u{f0163}", "\u{f0163}"]
         );
         // A file opens in its program, Recall's item being one; an item opens by its app's command, where the
-        // app has one, and its id is never read as a flag.
-        assert_eq!(here(&card("files", "/home/owner/Ferry trip.md", "", "", "")), Some(Open::File("file:///home/owner/Ferry%20trip.md".into())));
-        assert!(matches!(here(&card("recall", "/home/owner/scan.pdf", "", "", "")), Some(Open::File(_))));
+        // app has one, and its id is never read as a flag or traversal path.
+        assert_eq!(
+            here(&card("files", "/home/owner/Ferry trip.md", "", "", "")),
+            Some(Open::File("file:///home/owner/Ferry%20trip.md".into(), true))
+        );
+        assert!(matches!(here(&card("recall", "/home/owner/scan.pdf", "", "", "")), Some(Open::File(_, false))));
+        assert_eq!(here(&card("files", "/home/owner/../etc/passwd", "", "", "")), None);
+        assert_eq!(here(&card("files", "/home/owner/bad\nid", "", "", "")), None);
         assert_eq!(here(&card("lastbook", "read:burns:3", "", "", "")), Some(Open::Item("lastbook".into(), "read:burns:3".into())));
         assert_eq!(here(&card("lastbook", "--dry-run", "", "", "")), None);
+        assert_eq!(here(&card("lastbook", " --dry-run", "", "", "")), None);
+        assert_eq!(here(&card("lastbook", "ok\n--dry-run", "", "", "")), None);
         assert_eq!(here(&card("lastbook", "", "", "", "")), None);
         // `icloud open` takes the whole `<app>:<id>` as its one argument.
         assert_eq!(here(&card("icloud", "notes:Groceries.md", "", "", "")), Some(Open::Item("icloud".into(), "notes:Groceries.md".into())));
@@ -2669,5 +3147,39 @@ mod tests {
         assert_eq!(clamped_widths(WIDTH, 280, 200), (WIDTH, 280));
         // If child_min exceeds a narrow monitor cap, never return less than child_min.
         assert_eq!(clamped_widths(240, 320, 240), (320, 320));
+    }
+
+    #[test]
+    fn attention_tabs_only_appear_for_two_or_more_parallel_lanes_and_mark_urgent_vs_working() {
+        let conv = json!({
+            "activeLanes": [
+                { "lane": "l3", "asked": "Deploy build", "doing": "Running tests", "question": null, "followUp": [], "steering": [] }
+            ],
+            "unreadLanes": [
+                { "lane": "l2", "title": "Flight check", "preview": "NH848 at 09:10", "updatedAt": "2026-06-01T10:05:00.000Z", "failed": false },
+                { "lane": "main", "title": "Refactor auth", "preview": "Build failed", "updatedAt": "2026-06-01T10:02:00.000Z", "failed": true }
+            ]
+        });
+        let active = active_lanes_of(Some(&conv));
+        let unread = unread_lanes_of(Some(&conv));
+        assert_eq!(unread.len(), 2);
+        assert_eq!(unread[0].lane, "l2");
+        assert!(unread[1].failed);
+
+        // Single lane never renders a tab bar.
+        assert!(attention_tabs(&[], &[], &unread[..1], &[], Some("l2"), None).is_empty());
+
+        // Multiple parallel lanes render pills with urgent/working dots and active highlight.
+        let tabs = attention_tabs(&["l2".into(), "main".into()], &active, &unread, &[], Some("l2"), None);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!((tabs[0].lane.as_str(), tabs[0].urgent, tabs[0].working, tabs[0].active), ("l2", true, false, true));
+        assert_eq!((tabs[1].lane.as_str(), tabs[1].urgent, tabs[1].working, tabs[1].active), ("main", true, false, false));
+        assert_eq!((tabs[2].lane.as_str(), tabs[2].urgent, tabs[2].working, tabs[2].active), ("l3", false, true, false));
+
+        // After marking `l2` read, keeping it in `session_lanes` preserves both pills so the owner can flip back.
+        let after_read = attention_tabs(&["l2".into(), "main".into()], &[], &unread[1..], &[], Some("l2"), None);
+        assert_eq!(after_read.len(), 2);
+        assert_eq!((after_read[0].lane.as_str(), after_read[0].urgent, after_read[0].active), ("main", true, false));
+        assert_eq!((after_read[1].lane.as_str(), after_read[1].urgent, after_read[1].active), ("l2", false, true));
     }
 }

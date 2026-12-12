@@ -69,13 +69,32 @@ fn valid_markup(m: &str) -> bool {
     gtk::pango::parse_markup(&checked, '\0').is_ok()
 }
 
-fn blocks(md: &str) -> Vec<Block> {
+/// Whether a Markdown link target is safe to expose as a clickable URI in GTK.
+/// Only `https://`, `http://`, `mailto:`, and (when answering locally) `file:///` without path traversal are allowed.
+fn allowed_url(url: &str, allow_file: bool) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')) {
+        return false;
+    }
+    if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+        return !rest.is_empty();
+    }
+    if let Some(rest) = url.strip_prefix("mailto:") {
+        return !rest.is_empty();
+    }
+    if allow_file && let Some(path) = url.strip_prefix("file:///") {
+        return !path.is_empty() && !path.split('/').any(|seg| seg == "..") && !path.to_ascii_lowercase().contains("%2e%2e");
+    }
+    false
+}
+
+fn blocks(md: &str, allow_file: bool) -> Vec<Block> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut in_item = false;
     let mut item_marker = String::new();
     let mut heading = false;
+    let mut link_open: Vec<bool> = Vec::new();
     // Active code block: its text and whether the fence said `diff`.
     let mut code: Option<(String, bool)> = None;
     let flush = |cur: &mut String, out: &mut Vec<Block>, heading: bool, in_item: bool, lists: &Vec<Option<u64>>, marker: &mut String| {
@@ -169,13 +188,22 @@ fn blocks(md: &str) -> Vec<Block> {
                     out.push(Block::Code(markup));
                 }
             }
-            // A link is the label's own: a click opens it with the owner's program for it.
+            // A link is the label's own: a click opens it with the owner's program for it, restricted to safe schemes.
             Event::Start(Tag::Link { dest_url, .. }) => {
-                cur.push_str("<a href=\"");
-                push_escaped(&mut cur, &dest_url);
-                cur.push_str("\">");
+                if allowed_url(&dest_url, allow_file) {
+                    cur.push_str("<a href=\"");
+                    push_escaped(&mut cur, &dest_url);
+                    cur.push_str("\">");
+                    link_open.push(true);
+                } else {
+                    link_open.push(false);
+                }
             }
-            Event::End(TagEnd::Link) => cur.push_str("</a>"),
+            Event::End(TagEnd::Link) => {
+                if link_open.pop() == Some(true) {
+                    cur.push_str("</a>");
+                }
+            }
             Event::Start(Tag::Strong) => cur.push_str("<b>"),
             Event::End(TagEnd::Strong) => cur.push_str("</b>"),
             Event::Start(Tag::Emphasis) => cur.push_str("<i>"),
@@ -205,12 +233,16 @@ fn blocks(md: &str) -> Vec<Block> {
     out
 }
 
-/// The last document the answer links to: a `file://` address, as a change to a document is shown (the daemon's
-/// `changes.rs`). It is what Enter on an empty prompt opens.
+/// The last document the answer links to: a local `file:///` Markdown document, as a change to a document is
+/// shown (the daemon's `changes.rs`). It is what Enter on an empty prompt opens.
 pub fn last_document(md: &str) -> Option<String> {
     Parser::new(md)
         .filter_map(|event| match event {
-            Event::Start(Tag::Link { dest_url, .. }) if dest_url.starts_with("file://") => Some(dest_url.to_string()),
+            Event::Start(Tag::Link { dest_url, .. })
+                if dest_url.starts_with("file:///") && allowed_url(&dest_url, true) && dest_url.to_ascii_lowercase().ends_with(".md") =>
+            {
+                Some(dest_url.to_string())
+            }
             _ => None,
         })
         .last()
@@ -264,8 +296,8 @@ fn same_shell<'a>(a: &Block, b: &'a Block) -> Option<&'a str> {
 
 /// Sync widgets in `into` to `md`, keeping unchanged leading blocks intact and updating a growing tail block in place.
 /// Returns `true` when any widget was created, updated, or removed.
-pub fn render(into: &gtk::Box, prev: &mut Vec<Block>, md: &str) -> bool {
-    let next = blocks(md);
+pub fn render(into: &gtk::Box, prev: &mut Vec<Block>, md: &str, allow_file: bool) -> bool {
+    let next = blocks(md, allow_file);
     let keep = prev.iter().zip(&next).take_while(|(a, b)| a == b).count();
     if keep == prev.len() && keep == next.len() {
         return false;
@@ -311,7 +343,7 @@ mod tests {
     #[test]
     fn a_changed_document_is_a_link_over_its_lines_in_two_colours() {
         let shown = "[Notes/Ferry trip.md](file:///home/o/Documents/Notes/Ferry%20trip.md) +1 −1\n```diff\n-Leaves at <nine>.\n+Leaves at ten.\n⋯\n```\n\nMoved, see [the site](https://example.com).";
-        let b = blocks(shown);
+        let b = blocks(shown, true);
         assert_eq!(b[0], Block::Para("<a href=\"file:///home/o/Documents/Notes/Ferry%20trip.md\">Notes/Ferry trip.md</a> +1 −1".into()));
         assert_eq!(
             b[1],
@@ -327,12 +359,24 @@ mod tests {
         assert_eq!(last_document(shown).as_deref(), Some("file:///home/o/Documents/Notes/Ferry%20trip.md"));
         assert_eq!(last_document("Nothing changed, see [the site](https://example.com)."), None);
         // Any other code block is as it was written.
-        assert_eq!(blocks("```\n+not a diff\n```")[0], Block::Code("+not a diff".into()));
+        assert_eq!(blocks("```\n+not a diff\n```", true)[0], Block::Code("+not a diff".into()));
+    }
+
+    #[test]
+    fn unsafe_schemes_remote_file_links_and_non_markdown_documents_are_rejected() {
+        assert_eq!(blocks("[click](javascript:alert(1))", true)[0], Block::Para("click".into()));
+        assert_eq!(blocks("[click](data:text/html,hi)", true)[0], Block::Para("click".into()));
+        assert_eq!(blocks("[file](file:///home/o/Documents/a.md)", false)[0], Block::Para("file".into()));
+        assert_eq!(blocks("[unc](file://evil.example/share/a.md)", true)[0], Block::Para("unc".into()));
+        assert_eq!(blocks("[up](file:///home/o/Documents/../etc/passwd)", true)[0], Block::Para("up".into()));
+        assert_eq!(blocks("[mail](mailto:hi@example.com)", false)[0], Block::Para("<a href=\"mailto:hi@example.com\">mail</a>".into()));
+        assert_eq!(last_document("[run](file:///tmp/evil.desktop)"), None);
+        assert_eq!(last_document("[up](file:///home/o/../etc/passwd.md)"), None);
     }
 
     #[test]
     fn emphasis_and_unclosed_markup() {
-        let b = blocks("Boil it **one minute**.");
+        let b = blocks("Boil it **one minute**.", true);
         let Block::Para(m) = &b[0] else { panic!("{b:?}") };
         assert_eq!(m, "Boil it <b>one minute</b>.");
         assert!(valid_markup(m));
@@ -341,7 +385,7 @@ mod tests {
 
     #[test]
     fn lists_headings_and_escaping() {
-        let b = blocks("### Steps\n1. Fill <1 L> & stir\n\n   Continue carefully with <machine>.\n2. Wait\n\n- note");
+        let b = blocks("### Steps\n1. Fill <1 L> & stir\n\n   Continue carefully with <machine>.\n2. Wait\n\n- note", true);
         assert_eq!(b[0], Block::Heading("Steps".into()));
         assert_eq!(b[1], Block::Item { depth: 0, marker: "1.".into(), markup: "Fill &lt;1 L&gt; &amp; stir".into() });
         assert_eq!(b[2], Block::Item { depth: 0, marker: "".into(), markup: "Continue carefully with &lt;machine&gt;.".into() });

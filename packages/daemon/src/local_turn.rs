@@ -315,6 +315,15 @@ pub(crate) fn run_local_loop(
     let tools = local_tools();
     let mut include_stream_options = true;
     let mut round = 0usize;
+    struct SpillCleanup(Vec<PathBuf>);
+    impl Drop for SpillCleanup {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+    let mut spills = SpillCleanup(Vec::new());
 
     loop {
         if input.abort.is_aborted() {
@@ -394,8 +403,11 @@ pub(crate) fn run_local_loop(
                 return Ok(());
             }
             on_event(PassEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: args.clone() });
-            let (is_error, display_output) =
-                if let Some(err) = parse_err { (true, err) } else { execute_local_tool(&call.id, &call.name, &args, owner_home, input, on_event) };
+            let (is_error, display_output) = if let Some(err) = parse_err {
+                (true, err)
+            } else {
+                execute_local_tool(&call.id, &call.name, &args, owner_home, input, &mut spills.0, on_event)
+            };
             let model_output = tool_model_content(&call.name, &display_output, is_error);
             on_event(PassEvent::ToolEnd { id: call.id.clone(), is_error, output: display_output });
             messages.push(json!({
@@ -796,10 +808,11 @@ fn execute_local_tool(
     args: &Value,
     owner_home: &Path,
     input: &PassInput,
+    spills: &mut Vec<PathBuf>,
     on_event: &mut dyn FnMut(PassEvent),
 ) -> (bool, String) {
     match name {
-        "bash" => run_bash_tool(call_id, args, input, on_event),
+        "bash" => run_bash_tool(call_id, args, input, spills, on_event),
         "read_file" => run_read_file(args, &input.cwd, owner_home),
         "edit_file" => run_edit_file(args, &input.cwd, owner_home),
         "write_file" => run_write_file(args, &input.cwd, owner_home),
@@ -916,13 +929,21 @@ fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
 
 /// Keep head (40 lines) + tail (80 lines) within `BASH_MAX_LINES` and `BASH_MAX_BYTES`, spilling full
 /// output to a private temp file readable via `read_file` when truncated.
+#[cfg(test)]
 pub(crate) fn bound_bash_output(output: &str) -> String {
+    bound_bash_output_with_spill(output, None)
+}
+
+fn bound_bash_output_with_spill(output: &str, spills: Option<&mut Vec<PathBuf>>) -> String {
     let lines: Vec<&str> = output.lines().collect();
     if lines.len() <= BASH_MAX_LINES && output.len() <= BASH_MAX_BYTES {
         return output.to_string();
     }
     let spill = spill_bash_output(output);
     let spill_note = spill.as_ref().map_or_else(String::new, |p| format!("; full: {}", p.display()));
+    if let (Some(path), Some(track)) = (spill, spills) {
+        track.push(path);
+    }
 
     // Single huge line (e.g. minified JSON): keep head + tail byte slices.
     if lines.len() == 1 {
@@ -976,11 +997,17 @@ pub(crate) fn bound_bash_output(output: &str) -> String {
     }
 }
 
-fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> (bool, String) {
+fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Vec<PathBuf>, on_event: &mut dyn FnMut(PassEvent)) -> (bool, String) {
+    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+    const CAPTURE_HEAD_BYTES: usize = 64 * 1024;
+    const CAPTURE_TAIL_BYTES: usize = 128 * 1024;
     let Some(command) = args.get("command").or_else(|| args.get("CommandLine")).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
         return (true, "missing command".to_string());
     };
-    let mut combined = String::new();
+    let mut head = String::new();
+    let mut tail = String::new();
+    let mut overflowed = false;
+    let mut dropped_bytes = 0usize;
     let mut last_update = Instant::now() - OUTPUT_UPDATE;
     let exit = run_process(
         ProcessOptions {
@@ -994,14 +1021,31 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, on_event: &mut 
             tick: false,
         },
         |chunk| {
-            combined.push_str(chunk);
+            if !overflowed {
+                head.push_str(chunk);
+                if head.len() > MAX_CAPTURE_BYTES {
+                    overflowed = true;
+                    let head_cut = floor_char_boundary(&head, CAPTURE_HEAD_BYTES);
+                    let tail_cut = ceil_char_boundary(&head, head.len().saturating_sub(CAPTURE_TAIL_BYTES));
+                    if tail_cut > head_cut {
+                        dropped_bytes = dropped_bytes.saturating_add(tail_cut - head_cut);
+                        tail = head[tail_cut..].to_string();
+                        head.truncate(head_cut);
+                    }
+                }
+            } else {
+                tail.push_str(chunk);
+                if tail.len() > CAPTURE_TAIL_BYTES * 2 {
+                    let cut = ceil_char_boundary(&tail, tail.len() - CAPTURE_TAIL_BYTES);
+                    dropped_bytes = dropped_bytes.saturating_add(cut);
+                    tail.drain(..cut);
+                }
+            }
             if last_update.elapsed() >= OUTPUT_UPDATE {
                 last_update = Instant::now();
-                let preview = if crate::text::len(&combined) > LATEST_CHARS {
-                    crate::text::suffix(&combined, LATEST_CHARS).to_string()
-                } else {
-                    combined.clone()
-                };
+                let source = if overflowed { &tail } else { &head };
+                let preview =
+                    if crate::text::len(source) > LATEST_CHARS { crate::text::suffix(source, LATEST_CHARS).to_string() } else { source.clone() };
                 on_event(PassEvent::ToolUpdate { id: call_id.to_string(), output: preview });
             }
         },
@@ -1009,9 +1053,10 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, on_event: &mut 
     if let Some(err) = exit.spawn_error {
         return (true, format!("bash spawn failed: {err}"));
     }
+    let combined = if overflowed { format!("{head}\n[...{dropped_bytes}B dropped during capture...]\n{tail}") } else { head };
     let cleaned = clean_terminal_output(&combined);
     let is_error = exit.code != Some(0);
-    let mut display = bound_bash_output(&cleaned);
+    let mut display = bound_bash_output_with_spill(&cleaned, Some(spills));
     if is_error && !input.abort.is_aborted() {
         let suffix = match (exit.code, exit.signal) {
             (Some(code), _) => format!("[exit {code}]"),
@@ -1038,6 +1083,9 @@ fn run_read_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
     };
     if meta.is_dir() {
         return (true, "is a directory".to_string());
+    }
+    if !meta.is_file() {
+        return (true, "not a regular file".to_string());
     }
     if meta.len() > READ_FILE_CAP_BYTES {
         return (true, format!("file too large ({}B > 4MiB); inspect with bash", meta.len()));
@@ -1089,13 +1137,29 @@ fn run_read_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
     (false, out)
 }
 
+fn resolve_write_target(path: &Path) -> PathBuf {
+    if !path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        return path.to_path_buf();
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    // Dangling symlink: resolve its link target relative to the symlink's parent so we write through it instead of replacing it.
+    if let Ok(link) = std::fs::read_link(path) {
+        if link.is_absolute() {
+            return link;
+        }
+        if let Some(parent) = path.parent() {
+            return parent.join(link);
+        }
+        return link;
+    }
+    path.to_path_buf()
+}
+
 fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    // Follow an existing symlink (e.g. dotfiles checkout) so edits write through instead of replacing the link.
-    let target = if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-    } else {
-        path.to_path_buf()
-    };
+    // Follow an existing (even dangling) symlink (e.g. dotfiles checkout) so edits write through instead of replacing the link.
+    let target = resolve_write_target(path);
     let path = target.as_path();
     let existing_mode = std::fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o777);
     if let Some(parent) = path.parent()
@@ -1129,7 +1193,24 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
         Ok(p) => p,
         Err(e) => return (true, e),
     };
-    let mut text = match std::fs::read_to_string(&path) {
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) => return (true, format!("read failed: {err}")),
+    };
+    if !meta.is_file() {
+        return (true, "not a regular file".to_string());
+    }
+    if meta.len() > READ_FILE_CAP_BYTES {
+        return (true, format!("file too large ({}B > 4MiB); inspect with bash", meta.len()));
+    }
+    let mut bytes = Vec::new();
+    if let Err(err) = std::fs::File::open(&path).and_then(|f| f.take(READ_FILE_CAP_BYTES + 1).read_to_end(&mut bytes)) {
+        return (true, format!("read failed: {err}"));
+    }
+    if bytes.len() as u64 > READ_FILE_CAP_BYTES {
+        return (true, "file too large (> 4MiB)".to_string());
+    }
+    let mut text = match String::from_utf8(bytes) {
         Ok(t) => t,
         Err(err) => return (true, format!("read failed: {err}")),
     };
@@ -1194,13 +1275,19 @@ fn run_write_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String)
     };
     let append = args.get("append").or_else(|| args.get("Append")).and_then(Value::as_bool).unwrap_or(false);
     if append {
-        if let Some(parent) = path.parent()
+        let target = resolve_write_target(&path);
+        if let Ok(meta) = std::fs::metadata(&target)
+            && !meta.is_file()
+        {
+            return (true, "not a regular file".to_string());
+        }
+        if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
             && let Err(err) = std::fs::create_dir_all(parent)
         {
             return (true, format!("mkdir failed: {err}"));
         }
-        match std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(content.as_bytes())) {
+        match std::fs::OpenOptions::new().create(true).append(true).mode(0o644).open(&target).and_then(|mut f| f.write_all(content.as_bytes())) {
             Ok(()) => (false, format!("+{}B", content.len())),
             Err(err) => (true, format!("append failed: {err}")),
         }
@@ -1510,7 +1597,8 @@ mod tests {
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
-        let (is_err, display) = run_bash_tool("c1", &json!({ "command": "true" }), &input, &mut |_| {});
+        let mut spills = Vec::new();
+        let (is_err, display) = run_bash_tool("c1", &json!({ "command": "true" }), &input, &mut spills, &mut |_| {});
         assert!(!is_err);
         assert_eq!(display, "");
         let live = tool_model_content("bash", &display, is_err);

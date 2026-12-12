@@ -215,6 +215,7 @@ export function fold(messages, ev) {
   } else if (ev.type === "text_start") {
     said().push({ type: "text", text: "" });
   } else if (ev.type === "text_delta") {
+    if (typeof ev.delta !== "string") return null;
     const parts = said();
     if (parts.at(-1)?.type !== "text") parts.push({ type: "text", text: "" });
     parts.at(-1).text += ev.delta;

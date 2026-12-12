@@ -1134,14 +1134,12 @@ fn a_ghost_on_another_machine_answers_every_verb_and_status_says_where_it_is() {
     let source = json!({ "commit": null, "root": null });
     let running = json!({ "version": "1.4.0", "source": source, "startedAt": "2026-10-28T12:40:53.000Z", "restartNeeded": true });
     let serve = json!({ "state": "off", "hostname": "box.tail.ts.net", "app": null, "command": SERVE_COMMAND, "problem": null });
-    let hooks = json!({ "path": "/home/owner/.config/ghost/hooks.json", "document": {} });
     let (there, _nobody) = elsewhere(move |request, responder| match request.line().as_str() {
         "GET /api/ghost" => responder.json(200, &casper()),
         "GET /api/status" => responder.json(200, &running),
         "GET /api/remote" => responder.json(200, &serve),
         "GET /api/conversation" => responder.json(200, &empty_conversation()),
         "DELETE /api/conversation" => responder.json(200, &json!({ "ok": true })),
-        "PUT /api/hooks/config" => responder.json(200, &hooks),
         "POST /api/messages" => events(responder, &success_events()),
         _ => unexpected(responder),
     });
@@ -1866,11 +1864,18 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
 
 #[test]
 fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
-    let docs_dir = std::env::temp_dir().join(format!("ghost-cli-fy-{}", crate::random::uuid()));
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let parent_guard = Cleanup(scratch());
+    let docs_dir = parent_guard.0.join("docs");
     std::fs::create_dir_all(docs_dir.join("Notes")).unwrap();
     let note_file = docs_dir.join("Notes/Launch.md");
     std::fs::write(&note_file, "# Launch\n").unwrap();
-    let outside_file = docs_dir.join("../outside-secret.md");
+    let outside_file = parent_guard.0.join("outside-secret.md");
     std::fs::write(&outside_file, "secret").unwrap();
 
     let bin_dir = docs_dir.join("bin");
@@ -2057,6 +2062,5 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     assert_eq!(daemon.run(&["for-you", "dismiss"]).code, 2);
     assert_eq!(daemon.run(&["for-you", "weird"]).code, 2);
 
-    let _ = std::fs::remove_file(&outside_file);
-    let _ = std::fs::remove_dir_all(&docs_dir);
+    drop(parent_guard);
 }

@@ -7,7 +7,7 @@ Static phone/browser client for reaching Ghost on your tailnet machines (no back
 | Path | Owns |
 |---|---|
 | `public/index.html`, `public/app.css` | Mobile-first (390 px, two-column >= 900 px) shell following `prefers-color-scheme` |
-| `public/js/app.js` | Machine list (`#/`), chat view (`#/<host>`), composer, photo upload, For you drawer, lane/question UI |
+| `public/js/app.js` | Machine list (`#/`), `#add=` confirmation dialog, chat view (`#/<host>`), composer, photo upload, For you drawer, lane/question UI |
 | `public/js/thread.js` | Pure transcript/turn-wire projection (`fold` + `thread`), paging (30 msgs/page), question stripping |
 | `public/js/markdown.js` | Safe DOM-node Markdown + two-color diff renderer (never `innerHTML` on model text) |
 | `public/js/tool-call.js` | Normalized tool-call summaries and `update_steps` rendering |
