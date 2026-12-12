@@ -31,7 +31,7 @@ const ROUTE_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// Persisted lane summaries inside `conversation/` (mode 0600, trashed on `ghost new --yes`).
 const SIDECAR: &str = ".lanes.json";
 
-const TOPIC_MAX: usize = 80;
+const FIRST_USER_MAX: usize = 80;
 const LAST_USER_MAX: usize = 160;
 const LAST_ASSISTANT_MAX: usize = 240;
 
@@ -83,7 +83,7 @@ fn compact_line(raw: &str, max: usize) -> String {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneRecord {
     pub id: String,
-    pub topic: String,
+    pub first_user: String,
     pub last_user: String,
     pub last_assistant: String,
     pub updated_at: i64,
@@ -96,7 +96,7 @@ impl LaneRecord {
     fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("id".to_string(), json!(self.id));
-        obj.insert("topic".to_string(), json!(self.topic));
+        obj.insert("firstUser".to_string(), json!(self.first_user));
         obj.insert("lastUser".to_string(), json!(self.last_user));
         obj.insert("lastAssistant".to_string(), json!(self.last_assistant));
         obj.insert("updatedAt".to_string(), json!(self.updated_at));
@@ -109,13 +109,13 @@ impl LaneRecord {
 
     fn from_json(v: &Value) -> Option<Self> {
         let id = v.get("id").and_then(Value::as_str).map(str::trim).filter(|s| is_valid_lane_id(s))?.to_string();
-        let topic = v.get("topic").and_then(Value::as_str).unwrap_or_default().to_string();
+        let first_user = v.get("firstUser").or_else(|| v.get("topic")).and_then(Value::as_str).unwrap_or_default().to_string();
         let last_user = v.get("lastUser").and_then(Value::as_str).unwrap_or_default().to_string();
         let last_assistant = v.get("lastAssistant").and_then(Value::as_str).unwrap_or_default().to_string();
         let updated_at = v.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
         let last_seen_other_at = v.get("lastSeenOtherAt").and_then(Value::as_i64).unwrap_or(0);
         let route = v.get("route").and_then(Value::as_str).and_then(RoutePreference::parse);
-        Some(Self { id, topic, last_user, last_assistant, updated_at, last_seen_other_at, route })
+        Some(Self { id, first_user, last_user, last_assistant, updated_at, last_seen_other_at, route })
     }
 }
 
@@ -123,7 +123,7 @@ impl LaneRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaneCandidate {
     pub id: String,
-    pub topic: String,
+    pub first_user: String,
     pub last_user: String,
     pub last_assistant: String,
     pub running: bool,
@@ -232,8 +232,8 @@ impl LaneStore {
         let user_summary = compact_line(user_text, LAST_USER_MAX);
         let recorded_route = (route != RoutePreference::Auto).then_some(route);
         if let Some(existing) = self.lanes.iter_mut().find(|l| l.id == lane) {
-            if existing.topic.is_empty() {
-                existing.topic = compact_line(user_text, TOPIC_MAX);
+            if existing.first_user.is_empty() {
+                existing.first_user = compact_line(user_text, FIRST_USER_MAX);
             }
             if !user_summary.is_empty() {
                 existing.last_user = user_summary;
@@ -243,10 +243,10 @@ impl LaneStore {
             }
             existing.updated_at = now_ms;
         } else {
-            let topic = compact_line(user_text, TOPIC_MAX);
+            let first_user = compact_line(user_text, FIRST_USER_MAX);
             self.lanes.push(LaneRecord {
                 id: lane.to_string(),
-                topic,
+                first_user,
                 last_user: user_summary,
                 last_assistant: String::new(),
                 updated_at: now_ms,
@@ -288,7 +288,7 @@ impl LaneStore {
             seen.insert(rec.id.clone());
             out.push(LaneCandidate {
                 id: rec.id.clone(),
-                topic: rec.topic.clone(),
+                first_user: rec.first_user.clone(),
                 last_user: rec.last_user.clone(),
                 last_assistant: rec.last_assistant.clone(),
                 running,
@@ -306,7 +306,7 @@ impl LaneStore {
             if seen.insert(rid.clone()) && out.len() < MAX_ROUTABLE_LANES {
                 out.push(LaneCandidate {
                     id: rid.clone(),
-                    topic: String::new(),
+                    first_user: String::new(),
                     last_user: String::new(),
                     last_assistant: String::new(),
                     running: true,
@@ -346,7 +346,7 @@ impl LaneStore {
             } else {
                 continue;
             };
-            let title = if rec.topic.is_empty() { rec.id.as_str() } else { rec.topic.as_str() };
+            let title = if rec.first_user.is_empty() { rec.id.as_str() } else { rec.first_user.as_str() };
             lines.push(format!("- {title}: {detail}"));
             if lines.len() >= 3 {
                 break;
@@ -427,14 +427,21 @@ pub fn route_prompt(
             }
             let age = format_age(c.age_secs);
             let mut desc = format!("[{}, {}]", flags.join(", "), age);
-            if !c.topic.is_empty() {
-                desc.push_str(&format!(" topic=\"{}\"", c.topic));
-            }
-            if !c.last_user.is_empty() && c.last_user != c.topic {
-                desc.push_str(&format!(" | last_owner=\"{}\"", c.last_user));
+            let mut parts = Vec::new();
+            if !c.first_user.is_empty() && !c.last_user.is_empty() && c.first_user != c.last_user {
+                parts.push(format!("first_owner=\"{}\"", c.first_user));
+                parts.push(format!("last_owner=\"{}\"", c.last_user));
+            } else if !c.last_user.is_empty() {
+                parts.push(format!("owner=\"{}\"", c.last_user));
+            } else if !c.first_user.is_empty() {
+                parts.push(format!("owner=\"{}\"", c.first_user));
             }
             if !c.last_assistant.is_empty() {
-                desc.push_str(&format!(" | last_ghost=\"{}\"", c.last_assistant));
+                parts.push(format!("last_ghost=\"{}\"", c.last_assistant));
+            }
+            if !parts.is_empty() {
+                desc.push(' ');
+                desc.push_str(&parts.join(" | "));
             }
             criteria.insert(c.id.clone(), Value::String(desc));
         }
@@ -563,7 +570,7 @@ mod tests {
         let cands = vec![
             LaneCandidate {
                 id: "l2".into(),
-                topic: "Flight to Tokyo".into(),
+                first_user: "When is my flight to Tokyo?".into(),
                 last_user: "When is my flight?".into(),
                 last_assistant: "ANA NH848 tomorrow 10:15 AM.".into(),
                 running: false,
@@ -573,7 +580,7 @@ mod tests {
             },
             LaneCandidate {
                 id: "main".into(),
-                topic: "Refactor auth middleware".into(),
+                first_user: "Refactor auth middleware".into(),
                 last_user: "Refactor auth middleware".into(),
                 last_assistant: String::new(),
                 running: true,
@@ -615,6 +622,9 @@ mod tests {
             },
             &|req, _| {
                 assert!(req.questions.contains_key("lane") && req.questions.contains_key("route"));
+                let criteria = &req.questions["lane"]["criteria"];
+                assert!(criteria["main"].as_str().unwrap().contains("owner=\"Refactor auth middleware\""));
+                assert!(criteria["l2"].as_str().unwrap().contains("first_owner=\"When is my flight to Tokyo?\" | last_owner=\"When is my flight?\""));
                 Ok(mock_answers(json!({
                     "lane": { "choice": "l2", "confidence": 0.98 },
                     "route": { "choice": "local", "confidence": 0.95 },
