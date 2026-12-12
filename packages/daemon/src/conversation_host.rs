@@ -71,7 +71,8 @@ struct ActiveLane {
     question: Option<PendingQuestion>,
     /// What this lane is doing right now, for the desktop widget.
     doing: Option<String>,
-    started_at: i64,
+    /// Monotonic admission order across active lanes (avoids same-millisecond ordering ties).
+    started_seq: u64,
 }
 
 struct Listener {
@@ -84,6 +85,7 @@ struct Listener {
 struct State {
     /// Currently running lanes (at most `MAX_RUNNING_LANES`), keyed by lane id.
     active: HashMap<String, ActiveLane>,
+    next_started: u64,
     /// Most recently interacted lane id (drives foreground `doing`, `question`, and default `stop`/`queue`).
     foreground: Option<String>,
     /// Recent routable lane summaries persisted in `conversation/.lanes.json`.
@@ -102,7 +104,7 @@ struct State {
 
 impl State {
     fn newest_active_id(&self) -> Option<String> {
-        self.active.values().max_by_key(|a| a.started_at).map(|a| a.id.clone())
+        self.active.values().max_by_key(|a| a.started_seq).map(|a| a.id.clone())
     }
 
     fn foreground_active_id(&self) -> Option<String> {
@@ -124,7 +126,7 @@ impl State {
         if let Some(asking) = self.active.values().find(|a| a.question.is_some()) {
             return asking.doing.clone().or_else(|| Some("Asking you".to_string()));
         }
-        self.active.values().max_by_key(|a| a.started_at).and_then(|a| a.doing.clone())
+        self.active.values().max_by_key(|a| a.started_seq).and_then(|a| a.doing.clone())
     }
 
     fn active_question(&self) -> Option<&PendingQuestion> {
@@ -828,6 +830,8 @@ impl ConversationHost {
             if state.reserved || state.active.contains_key(&lane) || state.active.len() >= crate::lanes::MAX_RUNNING_LANES {
                 return Err(GhostError::new("conversation_busy", "The ghost is already answering.", 409));
             }
+            state.next_started = state.next_started.saturating_add(1);
+            let started_seq = state.next_started;
             state.active.insert(
                 lane.clone(),
                 ActiveLane {
@@ -838,7 +842,7 @@ impl ConversationHost {
                     emit: None,
                     question: None,
                     doing: None,
-                    started_at: clock::now_ms(),
+                    started_seq,
                 },
             );
             state.foreground = Some(lane.clone());
@@ -926,6 +930,8 @@ impl ConversationHost {
                     409,
                 ));
             } else {
+                state.next_started = state.next_started.saturating_add(1);
+                let started_seq = state.next_started;
                 state.active.insert(
                     lane_id.clone(),
                     ActiveLane {
@@ -936,7 +942,7 @@ impl ConversationHost {
                         emit: None,
                         question: None,
                         doing: None,
-                        started_at: clock::now_ms(),
+                        started_seq,
                     },
                 );
                 state.foreground = Some(lane_id.clone());
@@ -1708,7 +1714,7 @@ impl ConversationHost {
         let (running_count, active_lanes, question) = {
             let state = self.inner.state.lock().unwrap();
             let mut lanes: Vec<&ActiveLane> = state.active.values().collect();
-            lanes.sort_by_key(|a| a.started_at);
+            lanes.sort_by_key(|a| a.started_seq);
             let active_lanes: Vec<Value> = lanes
                 .into_iter()
                 .map(|a| {
