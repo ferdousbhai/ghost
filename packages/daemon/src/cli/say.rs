@@ -201,7 +201,15 @@ impl Turn {
                     human = text("delta").unwrap_or("").to_string();
                     self.final_text.push_str(&human);
                 }
-                "owner_message" => human = text("text").map_or_else(String::new, |text| format!("{text}\n")),
+                // The owner's message, sent while the turn ran, is a paragraph of its own, as the answer's next text is.
+                "owner_message" => {
+                    let said = text("text").unwrap_or_default();
+                    human = match (self.final_text.is_empty(), self.final_text.ends_with('\n')) {
+                        (true, _) => format!("{said}\n"),
+                        (false, true) => format!("\n{said}"),
+                        (false, false) => format!("\n\n{said}"),
+                    };
+                }
                 "tool_execution_end" if self.owner_command => {
                     human = text("summary").map_or_else(String::new, |summary| format!("{summary}\n"));
                     quiet = human.clone();
@@ -279,10 +287,12 @@ const FOLLOW_UP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(6
 const FOLLOW_UP_RETRY: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
 
 pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let follow_up = ctx.parsed.boolean("follow-up");
+    // Steering is a follow-up handed to the running turn at once, where what answers takes one mid-turn.
+    let steer = ctx.parsed.boolean("steer");
+    let follow_up = steer || ctx.parsed.boolean("follow-up");
     let aside = ctx.parsed.boolean("aside");
     if follow_up && aside {
-        return Err(CliError::usage("--follow-up and --aside cannot be used together."));
+        return Err(CliError::usage("--follow-up and --steer cannot be used with --aside."));
     }
     let text = message_text(ctx)?;
     if text.trim().is_empty() {
@@ -316,8 +326,21 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     loop {
         if follow_up {
             match client.request("POST", "/api/conversation/queue", Some(&json!({ "text": text })), timeout) {
-                Ok(response) => {
-                    ctx.emit(&response, || Rendered::Secondary("Queued.\n".to_string()));
+                Ok(queued) => {
+                    let steered = steer.then(|| {
+                        let body = json!({ "text": text.trim(), "lane": queued.get("lane") });
+                        client.request("POST", "/api/conversation/steer", Some(&body), timeout)
+                    });
+                    let (response, said) = match steered {
+                        Some(Ok(steering)) => (steering, "Steering.\n"),
+                        // It is queued all the same, and runs when the turn ends.
+                        Some(Err(ClientError::Status { code: Some(code), .. })) if code == "cannot_steer" || code == "not_queued" => {
+                            (queued, "Queued: what is answering takes it when this turn ends.\n")
+                        }
+                        Some(Err(error)) => return Err(error.into()),
+                        None => (queued, "Queued.\n"),
+                    };
+                    ctx.emit(&response, || Rendered::Secondary(said.to_string()));
                     return Ok(EXIT_SUCCESS);
                 }
                 // A follow-up with no turn running is the next turn: this is how a

@@ -65,6 +65,10 @@ struct ActiveLane {
     is_command: bool,
     /// The owner's queued messages for this lane, in order, which clients show.
     follow_ups: Vec<String>,
+    /// Where a queued message the owner steers goes while a pass runs, for a harness that takes it mid-turn.
+    steer: crate::turn::Steer,
+    /// The queued messages handed to the running pass that way, until its harness takes them or it ends.
+    steering: Vec<String>,
     /// This lane's stream, which announces each change to `follow_ups`.
     emit: Option<Emit>,
     /// Active mid-turn `ask_question` elicitation waiting on `POST /api/conversation/answer`.
@@ -73,6 +77,15 @@ struct ActiveLane {
     doing: Option<String>,
     /// Monotonic admission order across active lanes (avoids same-millisecond ordering ties).
     started_seq: u64,
+}
+
+/// A lane's `queue` event: what waits on it, and which of those were steered into its running pass.
+fn queue_event(active: &ActiveLane) -> Value {
+    let mut event = json!({ "type": "queue", "lane": active.id, "followUp": active.follow_ups });
+    if !active.steering.is_empty() {
+        event["steering"] = json!(active.steering);
+    }
+    event
 }
 
 struct Listener {
@@ -256,6 +269,8 @@ struct PassResult {
     content: Vec<AssistantPart>,
     error: Option<String>,
     aborted: bool,
+    /// What the harness took mid-turn ([`PassEvent::Taken`]), each with how much of `content` came before it.
+    taken: Vec<(usize, String)>,
 }
 
 fn tail(text: &str) -> Option<String> {
@@ -826,6 +841,8 @@ impl ConversationHost {
                     abort: abort.clone(),
                     is_command: true,
                     follow_ups: Vec::new(),
+                    steer: Default::default(),
+                    steering: Vec::new(),
                     emit: None,
                     question: None,
                     doing: None,
@@ -905,8 +922,9 @@ impl ConversationHost {
                     active.follow_ups.push(clean_prompt.clone());
                     let waiting = active.follow_ups.clone();
                     let emit = active.emit.clone();
+                    let event = queue_event(active);
                     state.foreground = Some(lane_id.clone());
-                    Some((lane_id, emit, waiting))
+                    Some((lane_id, emit, waiting, event))
                 } else {
                     return Err(GhostError::new("conversation_busy", "The ghost is already answering.", 409));
                 }
@@ -926,6 +944,8 @@ impl ConversationHost {
                         abort: abort.clone(),
                         is_command: false,
                         follow_ups: Vec::new(),
+                        steer: Default::default(),
+                        steering: Vec::new(),
                         emit: None,
                         question: None,
                         doing: None,
@@ -945,9 +965,9 @@ impl ConversationHost {
             }
         };
 
-        let (lane, emit, waiting) = queued_emit.expect("queued branch");
+        let (lane, emit, waiting, event) = queued_emit.expect("queued branch");
         if let Some(emit) = emit {
-            emit(json!({ "type": "queue", "lane": lane, "followUp": waiting }));
+            emit(event);
         }
         Ok(AdmitOutcome::Queued { lane, follow_up: waiting })
     }
@@ -1100,10 +1120,10 @@ impl ConversationHost {
                     .active
                     .get_mut(lane)
                     .filter(|active| !active.follow_ups.is_empty())
-                    .map(|active| (active.follow_ups.remove(0), active.follow_ups.clone()))
+                    .map(|active| (active.follow_ups.remove(0), queue_event(active)))
             };
-            if let Some((text, waiting)) = follow_up {
-                emit(json!({ "type": "queue", "lane": lane, "followUp": waiting }));
+            if let Some((text, queue)) = follow_up {
+                emit(queue);
                 emit(json!({ "type": "owner_message", "text": text }));
                 next = Some((text, Some(Origin::FollowUp)));
             }
@@ -1271,12 +1291,22 @@ impl ConversationHost {
             .collect::<Vec<_>>()
             .join("\n");
         let stored_lane = (!crate::lanes::is_primary(lane)).then(|| lane.to_string());
-        self.append_entries(&[LogEntry::Assistant {
-            at: clock::now_iso(),
-            content: result.content,
-            error: result.error.clone(),
-            lane: stored_lane,
-        }])?;
+        // A message the harness took mid-turn is logged where it took it: what was said before it, the owner's
+        // message, and what was said after, which ends the pass.
+        let at = clock::now_iso();
+        let mut rest = result.content;
+        let mut entries = Vec::with_capacity(2 * result.taken.len() + 1);
+        let mut logged = 0;
+        for (before, text) in result.taken {
+            let said: Vec<AssistantPart> = rest.drain(..before - logged).collect();
+            logged = before;
+            if !said.is_empty() {
+                entries.push(LogEntry::Assistant { at: at.clone(), content: said, error: None, lane: stored_lane.clone() });
+            }
+            entries.push(LogEntry::user_on_lane(text, Some(Origin::FollowUp), lane));
+        }
+        entries.push(LogEntry::Assistant { at, content: rest, error: result.error.clone(), lane: stored_lane });
+        self.append_entries(&entries)?;
         self.inner.state.lock().unwrap().lanes.observe_finish(&dir, lane, &reply_text, clock::now_ms());
         Ok(result.error.map(|message| error_event(if result.aborted { "aborted" } else { "error" }, &message)))
     }
@@ -1312,6 +1342,7 @@ impl ConversationHost {
         }
         let mut open: Option<Open> = None;
         let mut error: Option<String> = None;
+        let mut taken: Vec<(usize, String)> = Vec::new();
         let mut thought_block: Option<String> = None;
         // The reasoning part being written, while nothing has followed it.
         let mut thinking: Option<usize> = None;
@@ -1447,6 +1478,28 @@ impl ConversationHost {
                     });
                 }
             }
+            // The harness took a queued message into its turn: it is no longer queued, and is the owner's message of
+            // the stream and the log from here, as a follow-up between passes is.
+            PassEvent::Taken(text) => {
+                close_block(&mut open, &mut content, emit);
+                thinking = None;
+                taken.push((content.len(), text.clone()));
+                let queue = {
+                    let mut state = self.inner.state.lock().unwrap();
+                    state.active.get_mut(lane).map(|active| {
+                        for list in [&mut active.follow_ups, &mut active.steering] {
+                            if let Some(at) = list.iter().position(|queued| *queued == text) {
+                                list.remove(at);
+                            }
+                        }
+                        queue_event(active)
+                    })
+                };
+                if let Some(queue) = queue {
+                    emit(queue);
+                }
+                emit(json!({ "type": "owner_message", "text": text }));
+            }
             PassEvent::Usage(usage) => {
                 let mut state = self.inner.state.lock().unwrap();
                 let (passes, spent) = &mut state.spent;
@@ -1481,8 +1534,21 @@ impl ConversationHost {
         // Each lane's commands get an isolated sources file so parallel lanes never overwrite each other's cards.
         crate::sources::start_file(sources_path);
         env.insert(crate::sources::VARIABLE.to_string(), sources_path.to_string_lossy().into_owned());
-        let input = PassInput { prompt, lane: lane.to_string(), route, history, persona, cwd: dir.clone(), env, abort: abort.clone(), elicit };
+        let steer = self.inner.state.lock().unwrap().active.get(lane).map(|active| active.steer.clone()).unwrap_or_default();
+        let input = PassInput { prompt, lane: lane.to_string(), route, history, persona, cwd: dir.clone(), env, steer, abort: abort.clone(), elicit };
         let outcome = answerer.turn(&input, &mut on_event);
+        // What its harness never took is queued as before, and runs as the passes after this one.
+        let unsteered = {
+            let mut state = self.inner.state.lock().unwrap();
+            let active = state.active.get_mut(lane).filter(|active| !active.steering.is_empty());
+            active.map(|active| {
+                active.steering.clear();
+                queue_event(active)
+            })
+        };
+        if let Some(queue) = unsteered {
+            emit(queue);
+        }
         if let Err(failure) = outcome
             && !abort.is_aborted()
         {
@@ -1490,9 +1556,9 @@ impl ConversationHost {
         }
         close_block(&mut open, &mut content, emit);
         if abort.is_aborted() {
-            return Ok(PassResult { content, error: Some("Turn aborted.".to_string()), aborted: true });
+            return Ok(PassResult { content, error: Some("Turn aborted.".to_string()), aborted: true, taken });
         }
-        Ok(PassResult { content, error, aborted: false })
+        Ok(PassResult { content, error, aborted: false, taken })
     }
 
     /// The owner's devices that get an alert when a turn ends (CONTRACTS.md "Push alerts").
@@ -1618,6 +1684,9 @@ impl ConversationHost {
         });
         if let Some(turn) = target {
             out["lane"] = json!(turn.id);
+            if !turn.steering.is_empty() {
+                out["steering"] = json!(turn.steering);
+            }
         }
         out
     }
@@ -1663,7 +1732,7 @@ impl ConversationHost {
 
     /// Queue text for after the current pass on `lane` (or the foreground active lane).
     pub fn queue_message_on(&self, text: &str, lane: Option<&str>) -> Result<Value> {
-        let (target_id, emit, waiting) = {
+        let (target_id, emit, queue) = {
             let mut state = self.inner.state.lock().unwrap();
             let target_id = match lane {
                 Some(id) if state.active.contains_key(id) => id.to_string(),
@@ -1682,10 +1751,54 @@ impl ConversationHost {
                 return Err(GhostError::new("conversation_busy", "An owner command is running; send this when it ends.", 409));
             }
             active.follow_ups.push(text.to_string());
-            (target_id, active.emit.clone(), active.follow_ups.clone())
+            (target_id, active.emit.clone(), queue_event(active))
         };
         if let Some(emit) = emit {
-            emit(json!({ "type": "queue", "lane": target_id, "followUp": waiting }));
+            emit(queue);
+        }
+        Ok(self.queued_messages_for(Some(&target_id)))
+    }
+
+    /// Steer a queued message of `lane` (or the foreground active lane) into its running pass, the way the harness
+    /// answering takes one mid-turn. It stays queued until that harness takes it, and runs after the pass if it never does.
+    pub fn steer_message(&self, text: &str, lane: Option<&str>) -> Result<Value> {
+        let not_running = || GhostError::new("conversation_not_streaming", "No turn is running; send a normal message instead.", 409);
+        let (target_id, steer) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let target_id = match lane {
+                Some(id) => id.to_string(),
+                None => state.foreground_active_id().ok_or_else(not_running)?,
+            };
+            let active = state.active.get_mut(&target_id).ok_or_else(not_running)?;
+            if !active.follow_ups.iter().any(|queued| queued == text) {
+                return Err(GhostError::new("not_queued", "That message is no longer queued.", 404));
+            }
+            // Marked before it is handed over, so two requests never hand it over twice.
+            let steering = active.steering.iter().any(|steering| steering == text);
+            if !steering {
+                active.steering.push(text.to_string());
+            }
+            (target_id, (!steering).then(|| active.steer.clone()))
+        };
+        let Some(steer) = steer else { return Ok(self.queued_messages_for(Some(&target_id))) };
+        let handed = steer.offer(text);
+        let (emit, queue) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let Some(active) = state.active.get_mut(&target_id) else { return Err(not_running()) };
+            if !handed && let Some(at) = active.steering.iter().position(|steering| steering == text) {
+                active.steering.remove(at);
+            }
+            (active.emit.clone(), queue_event(active))
+        };
+        if !handed {
+            return Err(GhostError::new(
+                "cannot_steer",
+                "What is answering cannot take this now. It stays queued and runs when this turn ends.",
+                409,
+            ));
+        }
+        if let Some(emit) = emit {
+            emit(queue);
         }
         Ok(self.queued_messages_for(Some(&target_id)))
     }
@@ -1710,6 +1823,7 @@ impl ConversationHost {
                         "doing": a.doing,
                         "question": a.question.as_ref().map(|pending| pending.question.to_json()),
                         "followUp": a.follow_ups,
+                        "steering": a.steering,
                     })
                 })
                 .collect();

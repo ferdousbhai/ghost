@@ -136,6 +136,7 @@ enum Route {
     Answer,
     QueueGet,
     QueuePost,
+    SteerPost,
 }
 
 enum Matched<'a> {
@@ -203,6 +204,7 @@ routes! {
     ["api", "conversation", "stop"] => { "POST" => Matched::Found(Route::Stop) },
     ["api", "conversation", "answer"] => { "POST" => Matched::Found(Route::Answer) },
     ["api", "conversation", "queue"] => { "GET" => Matched::Found(Route::QueueGet), "POST" => Matched::Found(Route::QueuePost) },
+    ["api", "conversation", "steer"] => { "POST" => Matched::Found(Route::SteerPost) },
 }
 
 fn bearer_token(header: Option<&str>) -> &str {
@@ -720,6 +722,13 @@ impl Shared {
                 let text = text.ok_or_else(|| GhostError::invalid("\"text\" must be a non-empty string."))?;
                 let lane = optional_lane_field(&body, "lane")?;
                 ok(host.queue_message_on(text, lane.as_deref())?)
+            }
+            Route::SteerPost => {
+                let body = context.body()?;
+                let text = body.get("text").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+                let text = text.ok_or_else(|| GhostError::invalid("\"text\" must be a non-empty string."))?;
+                let lane = optional_lane_field(&body, "lane")?;
+                ok(host.steer_message(text, lane.as_deref())?)
             }
         }
     }

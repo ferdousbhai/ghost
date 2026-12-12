@@ -651,6 +651,37 @@ pub enum ElicitationReply {
 /// Puts a live ACP `ask_question` elicitation to the owner and blocks until answered or cancelled.
 pub type Elicit = std::sync::Arc<dyn Fn(OwnerQuestion) -> ElicitationReply + Send + Sync>;
 
+/// Where a queued message the owner asks to steer goes while a pass runs: into the harness's running turn, the way
+/// that harness's own client sends one. A pass whose harness takes messages mid-turn sets where they go
+/// ([`Steer::accept`]) and reports each one the harness takes ([`PassEvent::Taken`]); under one that sets nothing, as
+/// the local model, a message cannot be steered and stays queued for the passes after it.
+#[derive(Clone, Default)]
+pub struct Steer(std::sync::Arc<std::sync::Mutex<Option<Deliver>>>);
+
+type Deliver = Box<dyn FnMut(&str) -> bool + Send>;
+
+impl Steer {
+    /// Hands `text` to the running pass: false when it takes no messages now, or not this one.
+    pub fn offer(&self, text: &str) -> bool {
+        self.0.lock().unwrap().as_mut().is_some_and(|deliver| deliver(text))
+    }
+
+    /// The running pass takes messages through `deliver`, which says whether it handed one over, until the guard drops.
+    pub fn accept(&self, deliver: impl FnMut(&str) -> bool + Send + 'static) -> SteerGuard {
+        *self.0.lock().unwrap() = Some(Box::new(deliver));
+        SteerGuard(self.clone())
+    }
+}
+
+/// Ends a pass's [`Steer::accept`] when dropped.
+pub struct SteerGuard(Steer);
+
+impl Drop for SteerGuard {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = None;
+    }
+}
+
 /// What a pass says and does, as it happens.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PassEvent {
@@ -680,6 +711,9 @@ pub enum PassEvent {
     },
     /// What a request to the model cost, as its server counted it.
     Usage(Usage),
+    /// The harness took this queued message, which the owner steered ([`Steer`]), into its running turn:
+    /// what the pass says from here answers it too.
+    Taken(String),
 }
 
 /// Token and cost totals of one request, or several added up.
@@ -739,6 +773,8 @@ pub struct PassInput {
     pub abort: Abort,
     /// Live mid-turn owner elicitation (`ask_question` across all runtimes).
     pub elicit: Elicit,
+    /// Where a queued message the owner steers goes while the pass runs.
+    pub steer: Steer,
 }
 
 /// What a turn or decision request would be answered by, for clients to display.

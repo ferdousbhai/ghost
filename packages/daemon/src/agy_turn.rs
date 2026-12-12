@@ -27,7 +27,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -321,7 +321,8 @@ struct AcpClient {
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
-    next_id: u64,
+    /// Request ids, shared with what steers a message into the running turn from another thread.
+    next_id: Arc<AtomicU64>,
     session_id: Option<String>,
     loaded_persona: String,
     applied_model: Option<String>,
@@ -359,7 +360,7 @@ impl AcpClient {
             stdout: BufReader::new(stdout),
             stderr_tail,
             stderr_thread: Some(stderr_thread),
-            next_id: 0,
+            next_id: Arc::new(AtomicU64::new(0)),
             session_id: None,
             loaded_persona: String::new(),
             applied_model: None,
@@ -394,8 +395,7 @@ impl AcpClient {
     }
 
     fn send_request(&mut self, method: &str, params: Value) -> Result<u64, String> {
-        self.next_id += 1;
-        let id = self.next_id;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let stdin = self.stdin_arc()?;
         send_rpc_line(&stdin, &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         Ok(id)
@@ -579,6 +579,30 @@ impl AcpClient {
             spawn_cancel_watchdog(pid, cancel_done, CANCEL_GRACE);
         });
 
+        // A queued message the owner steers goes as a second `session/prompt` while the first is open, as agy's own
+        // client steers: agy answers the prompt before it `end_turn` and carries the turn on under the new one. So
+        // the pass ends with the answer to its last prompt, and each answer before that says the next was taken.
+        let open: OpenPrompts = Arc::new(Mutex::new(vec![(req_id, None)]));
+        let _taking = {
+            let (stdin, open, next_id, sid, cwd) = (stdin.clone(), open.clone(), self.next_id.clone(), session_id.to_string(), input.cwd.clone());
+            input.steer.accept(move |text| {
+                let id = next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                let prompt = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "session/prompt",
+                    "params": { "sessionId": sid, "prompt": build_prompt_blocks(&cwd, text) },
+                });
+                // Counted as open before it is written, so agy's answers always find it.
+                open.lock().unwrap().push((id, Some(text.to_string())));
+                let written = send_rpc_line(&stdin, &prompt).is_ok();
+                if !written {
+                    open.lock().unwrap().retain(|(open, _)| *open != id);
+                }
+                written
+            })
+        };
+
         let mut started_tools: HashSet<String> = HashSet::new();
         let mut ended_tools: HashSet<String> = HashSet::new();
         let mut question_summaries: HashMap<String, String> = HashMap::new();
@@ -677,9 +701,25 @@ impl AcpClient {
                 continue;
             }
 
-            if msg["id"].as_u64() == Some(req_id) {
-                finished.store(true, Ordering::SeqCst);
-                if let Some(error) = msg.get("error").filter(|v| !v.is_null()) {
+            // An answer to one of the pass's prompts, when no request of agy's own.
+            let answered = {
+                let mut open = open.lock().unwrap();
+                let at = msg.get("method").is_none().then(|| open.iter().position(|(id, _)| msg["id"].as_u64() == Some(*id))).flatten();
+                at.map(|at| {
+                    let (_, untaken) = open.remove(at);
+                    // What the prompt after it carried is taken now, if this one ended for it.
+                    let taken = if msg.get("error").is_none_or(Value::is_null) { open.get_mut(at).and_then(|(_, text)| text.take()) } else { None };
+                    (untaken, taken, open.is_empty())
+                })
+            };
+            if let Some((untaken, taken, last)) = answered {
+                let error = msg.get("error").filter(|v| !v.is_null());
+                // agy refused a steered message it had not taken: it stays queued for the next pass.
+                if error.is_some() && untaken.is_some() && !last {
+                    continue;
+                }
+                if let Some(error) = error {
+                    finished.store(true, Ordering::SeqCst);
                     if !input.abort.is_aborted() {
                         outcome = Err(format_rpc_error(error));
                     }
@@ -695,6 +735,13 @@ impl AcpClient {
                         cost: u.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
                     }));
                 }
+                if let Some(text) = taken {
+                    on_event(PassEvent::Taken(text));
+                }
+                if !last {
+                    continue;
+                }
+                finished.store(true, Ordering::SeqCst);
                 if !input.abort.is_aborted() {
                     match result["stopReason"].as_str() {
                         Some("refusal") => outcome = Err("The agent refused this request.".to_string()),
@@ -722,6 +769,10 @@ fn emit_tool_start(update: &Value, started_tools: &mut HashSet<String>, on_event
     call_id
 }
 
+/// A pass's prompts agy has yet to answer, by request id: its own, then each steered message, with its text until
+/// agy takes it.
+type OpenPrompts = Arc<Mutex<Vec<(u64, Option<String>)>>>;
+
 impl Drop for AcpClient {
     fn drop(&mut self) {
         if let (Some(sid), Some(stdin)) = (self.session_id.take(), self.stdin.as_ref()) {
@@ -729,7 +780,7 @@ impl Drop for AcpClient {
                 stdin,
                 &json!({
                     "jsonrpc": "2.0",
-                    "id": self.next_id + 1,
+                    "id": self.next_id.load(Ordering::SeqCst) + 1,
                     "method": "session/close",
                     "params": { "sessionId": sid },
                 }),
@@ -1074,6 +1125,7 @@ for raw in sys.stdin:
             persona: "Be concise.".into(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
@@ -1143,6 +1195,7 @@ for raw in sys.stdin:
             persona: String::new(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(move |question| {
                 *asked_cb.lock().unwrap() = Some(question.clone());
@@ -1177,6 +1230,88 @@ for raw in sys.stdin:
         backend.shut_down();
     }
 
+    /// `agy acp` as a second prompt sent mid-turn finds it: the first prompt answered `end_turn` and the turn carried
+    /// on under the second, or the second refused, here when it is "Refuse me".
+    const FAKE_ACP_TAKES: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", **obj}) + "\n")
+    sys.stdout.flush()
+
+def says(kind, text):
+    emit({"method": "session/update", "params": {"sessionId": "s1", "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}, "messageId": kind}}})
+
+requests = (json.loads(line) for line in sys.stdin if line.strip())
+for msg in requests:
+    method, rid = msg.get("method"), msg.get("id")
+    if method == "session/new":
+        emit({"id": rid, "result": {"sessionId": "s1"}})
+    elif method == "session/prompt":
+        says("agent_thought_chunk", "Checking.")
+        steer = next(m for m in requests if m.get("method") == "session/prompt")
+        if steer["params"]["prompt"][-1]["text"] == "Refuse me":
+            emit({"id": steer["id"], "error": {"code": -32600, "message": "no turn to steer"}})
+            says("agent_message_chunk", "first only")
+            emit({"id": rid, "result": {"stopReason": "end_turn"}})
+        else:
+            emit({"id": rid, "result": {"stopReason": "end_turn"}})
+            says("agent_message_chunk", "both answered")
+            emit({"id": steer["id"], "result": {"stopReason": "end_turn"}})
+    elif rid is not None:
+        emit({"id": rid, "result": {}})
+"#;
+
+    #[test]
+    fn a_steered_message_goes_to_agy_as_a_second_prompt_and_stays_queued_if_refused() {
+        let scratch = Scratch::new();
+        let stub = write_script(&scratch.0, "fake-agy", FAKE_ACP_TAKES);
+        let env = Env::from([("GHOST_AGENT".into(), stub.to_string_lossy().into_owned()), ("PATH".into(), "/usr/bin:/bin".into())]);
+        let conv = scratch.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+        let pass = |meanwhile: &str| {
+            let input = PassInput {
+                prompt: "Check the pier.".into(),
+                lane: "main".into(),
+                route: crate::turn::RoutePreference::Auto,
+                history: Vec::new(),
+                persona: String::new(),
+                cwd: conv.clone(),
+                env: env.clone(),
+                steer: Default::default(),
+                abort: Abort::new(),
+                elicit: Arc::new(|_| ElicitationReply::Cancel),
+            };
+            let (steer, meanwhile) = (input.steer.clone(), meanwhile.to_string());
+            let backend = AgyBackend::new(env.clone(), scratch.0.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut events = Vec::new();
+                let result = backend.turn(None, &input, &mut |ev| {
+                    if events.is_empty() {
+                        assert!(steer.offer(&meanwhile));
+                    }
+                    events.push(ev)
+                });
+                backend.shut_down();
+                let _ = tx.send(result.map(|()| events));
+            });
+            let events = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the pass never ended").unwrap();
+            events
+                .into_iter()
+                .filter_map(|event| match event {
+                    PassEvent::Taken(text) => Some(format!("taken {text}")),
+                    PassEvent::Text { delta, .. } => Some(delta),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(pass("And the ferry?"), ["taken And the ferry?", "both answered"]);
+        // Refused, it is never taken, so Ghost keeps it queued and runs it as the next pass.
+        assert_eq!(pass("Refuse me"), ["first only"]);
+    }
+
     #[test]
     fn stale_session_recovers_with_session_new_and_unauth_surfaces_login_hint() {
         let scratch = Scratch::new();
@@ -1197,6 +1332,7 @@ for raw in sys.stdin:
             persona: String::new(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };

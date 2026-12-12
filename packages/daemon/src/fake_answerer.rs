@@ -86,6 +86,9 @@ pub(crate) struct FakeTurn {
     pub(crate) elicit_reply: Option<Arc<Mutex<Option<crate::turn::ElicitationReply>>>>,
     /// What a command of the turn says it showed, as an app does: a line of the file `GHOST_SOURCES` names.
     pub(crate) shows: Option<String>,
+    /// Take what the owner steers while the turn is held, as the CLI harnesses do ([`crate::turn::Steer`]): after
+    /// `events`, the turn takes each, then says these.
+    pub(crate) takes: Option<Vec<PassEvent>>,
 }
 
 /// What a pass was given.
@@ -156,16 +159,27 @@ impl Fake {
     }
 
     /// Record a call and take its turn, held while its gate is.
-    fn enter(&self, call: FakeCall, abort: &Abort) -> Result<FakeTurn, String> {
+    /// The call's turn, once its gate opens, with what the owner sent to it meanwhile if it takes that.
+    fn enter(&self, call: FakeCall, input: &PassInput) -> Result<(FakeTurn, Vec<String>), String> {
         let n = self.calls.push(call);
         let turn = {
             let script = self.script.lock().unwrap();
             script.get(n.min(script.len().saturating_sub(1))).cloned().unwrap_or_default()
         };
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let taking = turn.takes.is_some().then(|| {
+            let sent = sent.clone();
+            input.steer.accept(move |text| {
+                sent.lock().unwrap().push(text.to_string());
+                true
+            })
+        });
         if let Some(gate) = &turn.gate {
-            gate.hold(abort)?;
+            gate.hold(&input.abort)?;
         }
-        Ok(turn)
+        drop(taking);
+        let sent = std::mem::take(&mut *sent.lock().unwrap());
+        Ok((turn, sent))
     }
 }
 
@@ -179,7 +193,7 @@ impl Answerer for Fake {
             env: input.env.clone(),
             persona: input.persona.clone(),
         };
-        let turn = self.enter(call, &input.abort)?;
+        let (turn, sent) = self.enter(call, input)?;
         if let Some(question) = &turn.elicit {
             let reply = (input.elicit)(question.clone());
             if let Some(sink) = &turn.elicit_reply {
@@ -190,6 +204,12 @@ impl Answerer for Fake {
             std::fs::write(file, line).map_err(|error| error.to_string())?;
         }
         for event in turn.events {
+            on_event(event);
+        }
+        for text in sent {
+            on_event(PassEvent::Taken(text));
+        }
+        for event in turn.takes.into_iter().flatten() {
             on_event(event);
         }
         turn.fail.map_or(Ok(()), Err)

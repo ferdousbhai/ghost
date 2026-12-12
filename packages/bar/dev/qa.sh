@@ -8,7 +8,8 @@ set -Eeuo pipefail
 # the desktop this is run from is read. Those directories (`OMUI_QA_ROOT`) are the scratch owner's that the script's
 # ghostd runs as. `elsewhere.jsonl` reaches its ghostd as a ghost on another machine is reached: `GHOST_AT`, a
 # stand-in for Tailscale Serve, no token and no daemon port of this machine's. `queued.jsonl` finds a turn another
-# client started still running as the bar starts: one asked of its ghostd before, whose answer the stand-in holds.
+# client started still running as the bar starts: one asked of its ghostd before, whose answer the stand-in holds;
+# `steer.jsonl` steers the prompt it queues behind that turn into it.
 # `offer.jsonl`, `offer-click.jsonl` and
 # `offer-none.jsonl` are a bar on a machine with no model, no daemon and a home of its own, whose `tailscale`, first
 # on its PATH, lists that stand-in as the owner's other machine, or lists none. Any failed command, GLib warning or
@@ -141,7 +142,7 @@ run_script() {
       stand_in_serve
       elsewhere=(GHOST_AT="http://127.0.0.1:$serve_port" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token)
       ;;
-    queued.jsonl)
+    queued.jsonl|steer.jsonl)
       stand_in_home
       stand_in_ghostd
       # Asked as the web app or `ghost say` asks: the turn runs on once the asking stops reading it.
@@ -179,6 +180,14 @@ run_script() {
       | jq -c '[.messages[] | select(.role == "user" or .role == "assistant") | if .role == "user" then ([.content[]? | .text? // empty] | join(" ")) else "answer" end]')
     [[ $said == '["Wait for the ferry.","answer","Is the pier far?","answer"]' ]] \
       || { echo "qa: the prompt sent while a turn ran is not asked and answered after it: $said"; status=1; }
+  fi
+  if (( status == 0 )) && [[ $name == steer.jsonl ]]; then
+    local steered
+    steered=$(curl -fsS -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" \
+      "http://127.0.0.1:$GHOSTD_PORT/api/conversation/transcript" \
+      | jq -c '[.messages[] | select(.role == "user" or .role == "assistant") | if .role == "user" then ([.content[]? | .text? // empty] | join(" ")) else "answer" end]')
+    [[ $steered == '["Wait for the ferry.","Is the pier far?","answer"]' ]] \
+      || { echo "qa: the prompt steered into the running turn is not answered by that turn: $steered"; status=1; }
   fi
   if (( status != 0 )) && [[ -f $root/ghostd.log ]]; then
     sed -n '1,40p' "$root/ghostd.log" >&2

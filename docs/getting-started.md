@@ -58,6 +58,7 @@ ghost status
 ghost say "What should I focus on today?"
 ghost say --aside "Quick separate question"   # fresh parallel lane
 ghost say --follow-up "Also check flights"    # queues into running lane
+ghost say --steer "Skip the hotels"           # into the running turn now (agy, Claude Code, Codex)
 ghost show
 ghost for-you
 ghost stop

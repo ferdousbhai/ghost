@@ -246,7 +246,7 @@ fn say_aside_sets_aside_flag_and_refuses_combining_with_follow_up() {
         _ => unexpected(responder),
     });
     let both = daemon.run(&["say", "--aside", "--follow-up", "hi"]);
-    assert_eq!((both.code, both.stderr.as_str()), (2, "ghost: --follow-up and --aside cannot be used together.\n"));
+    assert_eq!((both.code, both.stderr.as_str()), (2, "ghost: --follow-up and --steer cannot be used with --aside.\n"));
     assert!(daemon.seen().is_empty());
 
     let aside = daemon.run(&["say", "--aside", "ferry", "time?"]);
@@ -300,6 +300,34 @@ fn turns_a_follow_up_with_no_turn_running_into_the_next_turn() {
         daemon.requests(),
         [sent("POST /api/conversation/queue", json!({ "text": "job finished" })), sent("POST /api/messages", json!({ "prompt": "job finished" }))]
     );
+}
+
+#[test]
+fn steer_queues_the_message_then_steers_it_and_says_when_what_answers_takes_none_mid_turn() {
+    let queued = json!({ "streaming": true, "followUp": ["and the ferry"], "lane": "l2" });
+    let asked = vec![
+        sent("POST /api/conversation/queue", json!({ "text": "and the ferry" })),
+        sent("POST /api/conversation/steer", json!({ "text": "and the ferry", "lane": "l2" })),
+    ];
+    let reply = queued.clone();
+    let daemon = fake(move |request, responder| match request.line().as_str() {
+        "POST /api/conversation/queue" => responder.json(200, &reply),
+        "POST /api/conversation/steer" => {
+            responder.json(200, &json!({ "streaming": true, "followUp": ["and the ferry"], "steering": ["and the ferry"], "lane": "l2" }))
+        }
+        _ => unexpected(responder),
+    });
+    let steered = daemon.run(&["say", "--steer", "and the ferry"]);
+    assert_eq!((steered.code, steered.stdout.as_str()), (0, "Steering.\n"));
+    assert_eq!(daemon.requests(), asked);
+
+    let daemon = fake(move |request, responder| match request.line().as_str() {
+        "POST /api/conversation/queue" => responder.json(200, &queued),
+        "POST /api/conversation/steer" => responder.json(409, &json!({ "error": { "code": "cannot_steer", "message": "It stays queued." } })),
+        _ => unexpected(responder),
+    });
+    let kept = daemon.run(&["say", "--steer", "and the ferry"]);
+    assert_eq!((kept.code, kept.stdout.as_str()), (0, "Queued: what is answering takes it when this turn ends.\n"));
 }
 
 #[test]
@@ -520,7 +548,7 @@ fn help_is_available_without_contacting_the_daemon_for_every_command() {
     let say = offline(&["say", "-h"], &[]);
     assert_eq!(
         say.stdout,
-        "Usage: ghost say [text] [--follow-up] [--aside] [--json] [-q]\n\nSend a turn, queue a follow-up, or ask a parallel aside.\n\nExample: ghost say \"What is on today?\"\n"
+        "Usage: ghost say [text] [--follow-up] [--steer] [--aside] [--json] [-q]\n\nSend a turn, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n\nExample: ghost say \"What is on today?\"\n"
     );
     let new = offline(&["new", "--help"], &[]);
     assert_eq!(
@@ -543,8 +571,8 @@ fn prints_the_usage_screen_with_no_verb() {
         bare.stdout
     );
     assert!(bare.stdout.contains(&format!(
-        "\n  {:<widest$}  Send a turn, queue a follow-up, or ask a parallel aside.\n",
-        "say [text] [--follow-up] [--aside] [--json] [-q]"
+        "\n  {:<widest$}  Send a turn, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n",
+        "say [text] [--follow-up] [--steer] [--aside] [--json] [-q]"
     )));
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
@@ -891,6 +919,23 @@ fn say_reports_a_failed_tool_and_the_other_secondary_lines() {
     assert_eq!(result.stderr, "It should be there.\n$ cat /x\nls /\ncat: /x: no such file\n(exit 1)\n✗ bash\n");
     let quiet = daemon.run(&["say", "go", "-q"]);
     assert_eq!((quiet.code, quiet.stdout.as_str(), quiet.stderr.as_str()), (0, "", ""));
+}
+
+#[test]
+fn say_prints_a_message_the_harness_took_mid_answer_as_a_paragraph_of_its_own() {
+    let daemon = turn_daemon(vec![
+        json!({ "type": "pass" }),
+        json!({ "type": "text_start", "contentIndex": 0 }),
+        json!({ "type": "text_delta", "contentIndex": 0, "delta": "Checking the pier." }),
+        json!({ "type": "text_end", "contentIndex": 0 }),
+        json!({ "type": "owner_message", "text": "And the ferry?" }),
+        json!({ "type": "text_start", "contentIndex": 1 }),
+        json!({ "type": "text_delta", "contentIndex": 1, "delta": "Both are open." }),
+        json!({ "type": "done" }),
+    ]);
+    assert_eq!(daemon.run(&["say", "go"]).stdout, "Checking the pier.\n\nAnd the ferry?\n\nBoth are open.\n");
+    // Only the answer, as before.
+    assert_eq!(daemon.run(&["say", "go", "-q"]).stdout, "Checking the pier.\n\nBoth are open.\n");
 }
 
 #[test]

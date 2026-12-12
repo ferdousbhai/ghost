@@ -1342,17 +1342,40 @@ async function queue(host, message) {
   return true;
 }
 
-function showQueue(followUp) {
+/** What waits behind the running turn: each with Steer, which sends it into that turn now, until it is steered. */
+function showQueue(followUp, steering = [], lane = turnHere() && turn.lane ? turn.lane : undefined) {
   const box = $("queue");
-  box.replaceChildren(...followUp.map((text) => el("span", "", text.split("\n")[0])));
+  box.replaceChildren(...followUp.map((text) => {
+    const steered = steering.includes(text);
+    const chip = el("span", steered ? "steering" : "", text.split("\n")[0]);
+    if (steered) return chip;
+    const button = el("button", "", "Steer");
+    button.type = "button";
+    button.title = "Send this into the running turn now";
+    button.onclick = () => steer(route, text, lane, button);
+    chip.append(button);
+    return chip;
+  }));
   box.hidden = !followUp.length;
+}
+/** Steers a queued message into the running turn; what answers may take none mid-turn, and then it stays queued. */
+async function steer(host, text, lane, button) {
+  button.disabled = true;
+  try {
+    const queued = await api(host, "/conversation/steer", { method: "POST", body: lane ? { text, lane } : { text } });
+    if (route === host) showQueue(queued.followUp || [], queued.steering || [], lane);
+  } catch (error) {
+    if (error.code !== "cannot_steer" && error.code !== "not_queued" && error.code !== "conversation_not_streaming") throw error;
+    button.textContent = "Stays queued";
+    button.title = error.message;
+  }
 }
 async function readQueue(lane) {
   const host = route;
   const activeLane = lane !== undefined ? lane : (turnHere() && turn.lane ? turn.lane : null);
   const suffix = activeLane ? "?lane=" + encodeURIComponent(activeLane) : "";
-  const { followUp } = await api(host, "/conversation/queue" + suffix);
-  if (route === host) showQueue(followUp || []);
+  const { followUp, steering } = await api(host, "/conversation/queue" + suffix);
+  if (route === host) showQueue(followUp || [], steering || [], activeLane || undefined);
   return followUp || [];
 }
 
@@ -1438,7 +1461,7 @@ async function send(host, message, unlock, opts = {}) {
     if (ev.type === "text_start" || ev.type === "text_delta" || (ev.type === "hook_start" && ev.event === "session_stop")) mine.quiet = true;
     else if (["pass", "thinking", "tool_execution_start", "owner_message", "question"].includes(ev.type)) mine.quiet = false;
     if (!mine.shown) return; // Drained off screen: the transcript shows it when read again.
-    if (ev.type === "queue") showQueue(ev.followUp || []);
+    if (ev.type === "queue") showQueue(ev.followUp || [], ev.steering || []);
     else if (ev.type === "start" || ev.type === "question" || ev.type === "question_answered") { drawMeta(); scheduleDraw(); }
     else scheduleDraw();
   };

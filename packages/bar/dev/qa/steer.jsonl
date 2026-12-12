@@ -1,0 +1,15 @@
+# A prompt queued behind a running turn (dev/qa.sh asks that turn before the bar starts, and the stand-in holds its
+# answer) is steered into it with its row's button: the turn takes it at once and answers it, with no turn of its own.
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
+{"do":"wait","role":"label","name":"1 running in background","visible":true}
+{"do":"type","text":"Is the pier far?"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"Queued: Is the pier far?","visible":true}
+{"do":"click","role":"button","name":"Steer: Is the pier far?"}
+# Taken into the running turn, it is what that turn answers, long before the turn would have ended by itself.
+{"do":"wait","role":"label","name":"Is the pier far?","visible":true,"timeout_ms":8000}
+{"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":8000}
+{"do":"shot","path":"qa-bar-steered.png"}
+{"do":"quit"}

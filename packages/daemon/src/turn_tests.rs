@@ -252,3 +252,26 @@ fn conversation_messages_replays_history_escapes_output_and_slides_window_on_use
     assert_eq!(trimmed.last().unwrap()["content"], "Next question");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_message_is_steered_only_while_a_pass_takes_messages_and_only_if_it_takes_that_one() {
+    use std::sync::{Arc, Mutex};
+    let steer = Steer::default();
+    let handed = Arc::new(Mutex::new(Vec::<String>::new()));
+    assert!(!steer.offer("early"));
+    let taking = {
+        let handed = handed.clone();
+        steer.accept(move |text| {
+            let takes = !text.starts_with('/');
+            if takes {
+                handed.lock().unwrap().push(text.to_string());
+            }
+            takes
+        })
+    };
+    assert!(steer.offer("one"));
+    assert!(!steer.offer("/command"));
+    drop(taking);
+    assert!(!steer.offer("late"));
+    assert_eq!(*handed.lock().unwrap(), ["one"]);
+}

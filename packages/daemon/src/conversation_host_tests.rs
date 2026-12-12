@@ -409,7 +409,7 @@ fn a_follow_up_queued_during_a_pass_runs_right_after_it_in_the_same_stream() {
     assert_eq!(host.queued_messages(), json!({ "streaming": true, "followUp": [], "lane": "main" }));
     assert_eq!(host.queue_message("two").unwrap(), json!({ "streaming": true, "followUp": ["two"], "lane": "main" }));
     // Any client sees it wait there, the bar too when the turn is not the one it carries.
-    assert_eq!(conversation(&host)["activeLanes"], json!([{ "lane": "main", "doing": null, "question": null, "followUp": ["two"] }]));
+    assert_eq!(conversation(&host)["activeLanes"], json!([{ "lane": "main", "doing": null, "question": null, "followUp": ["two"], "steering": [] }]));
     gate.release();
     running.join().unwrap();
     let events = events.all();
@@ -433,6 +433,72 @@ fn a_follow_up_queued_during_a_pass_runs_right_after_it_in_the_same_stream() {
     assert_eq!(last_lines, ["one", "two"]);
     assert_eq!(of_type(&events, &["done", "error"]).len(), 1);
     assert_eq!(host.queued_messages(), json!({ "streaming": false, "followUp": [] }));
+}
+
+#[test]
+fn a_queued_message_the_owner_steers_joins_the_running_pass_and_is_logged_where_it_was_taken() {
+    let home = Scratch::new();
+    let gate = Gate::default();
+    // As a CLI harness takes a message mid-turn: into the turn that is running.
+    let fake = Fake::new(vec![FakeTurn { gate: Some(gate.clone()), takes: Some(says("second").events), ..says("first") }]);
+    let host = home.host(&fake);
+    let (events, running) = start(&host, "one");
+    fake.wait_for_calls(1);
+    // Queued, it waits for the pass to end, as ever, until the owner steers it.
+    assert_eq!(host.steer_message("two", None).unwrap_err().code, "not_queued");
+    host.queue_message("two").unwrap();
+    let steering = json!({ "streaming": true, "followUp": ["two"], "steering": ["two"], "lane": "main" });
+    assert_eq!(host.steer_message("two", None).unwrap(), steering);
+    // Asked twice, it is handed over once.
+    assert_eq!(host.steer_message("two", None).unwrap(), steering);
+    assert_eq!(conversation(&host)["activeLanes"][0]["steering"], json!(["two"]));
+    gate.release();
+    running.join().unwrap();
+    let events = events.all();
+
+    // No pass of its own: it was queued, then the owner's message of the running pass, where the harness took it.
+    assert_eq!(fake.prompts().len(), 1);
+    assert_eq!(of_type(&events, &["pass"]).len(), 1);
+    assert_eq!(
+        of_type(&events, &["queue", "owner_message"]),
+        vec![
+            json!({ "type": "queue", "lane": "main", "followUp": ["two"] }),
+            json!({ "type": "queue", "lane": "main", "followUp": ["two"], "steering": ["two"] }),
+            json!({ "type": "queue", "lane": "main", "followUp": [] }),
+            json!({ "type": "owner_message", "text": "two" })
+        ]
+    );
+    assert_eq!(text(&events), "firstsecond");
+    let transcript: Vec<Value> = messages(&host).iter().map(|message| json!([message["role"], message["content"]])).collect();
+    assert_eq!(
+        transcript,
+        vec![
+            json!(["user", [{ "type": "text", "text": "one" }]]),
+            json!(["assistant", [{ "type": "text", "text": "first" }]]),
+            json!(["user", [{ "type": "text", "text": "two" }]]),
+            json!(["assistant", [{ "type": "text", "text": "second" }]]),
+        ]
+    );
+    assert_eq!(of_type(&events, &["done", "error"]).len(), 1);
+    assert_eq!(host.queued_messages(), json!({ "streaming": false, "followUp": [] }));
+}
+
+#[test]
+fn a_message_steered_at_what_takes_none_mid_turn_stays_queued_and_runs_after_the_pass() {
+    let home = Scratch::new();
+    let gate = Gate::default();
+    // As the local model: it takes nothing while it works.
+    let fake = Fake::new(vec![FakeTurn { gate: Some(gate.clone()), ..says("first") }, says("second")]);
+    let host = home.host(&fake);
+    let (events, running) = start(&host, "one");
+    fake.wait_for_calls(1);
+    host.queue_message("two").unwrap();
+    assert_eq!(host.steer_message("two", None).unwrap_err().code, "cannot_steer");
+    assert_eq!(host.queued_messages(), json!({ "streaming": true, "followUp": ["two"], "lane": "main" }));
+    gate.release();
+    running.join().unwrap();
+    assert_eq!(fake.prompts().len(), 2);
+    assert_eq!(text(&events.all()), "firstsecond");
 }
 
 #[test]
@@ -625,7 +691,7 @@ fn the_conversation_shows_an_owner_command_while_it_runs_and_after() {
     let mut only_running = nothing_said();
     only_running["running"] = json!(true);
     only_running["runningCount"] = json!(1);
-    only_running["activeLanes"] = json!([{ "lane": "main", "doing": null, "question": null, "followUp": [] }]);
+    only_running["activeLanes"] = json!([{ "lane": "main", "doing": null, "question": null, "followUp": [], "steering": [] }]);
     assert_eq!(conversation(&host), only_running);
     host.stop_turn().unwrap();
     running.join().unwrap();

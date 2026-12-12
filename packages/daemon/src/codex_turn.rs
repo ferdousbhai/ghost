@@ -25,7 +25,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
@@ -499,7 +499,10 @@ struct CodexClient {
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
-    next_id: u64,
+    /// Request ids, shared with what steers a message into the running turn from another thread.
+    next_id: Arc<AtomicU64>,
+    /// A message steered into its turn was never taken: Codex might answer it later, so this process is not used again.
+    holds_untaken: bool,
     thread_id: Option<String>,
     loaded_persona: String,
 }
@@ -565,7 +568,8 @@ impl CodexClient {
             stdout: BufReader::new(stdout),
             stderr_tail,
             stderr_thread: Some(stderr_thread),
-            next_id: 0,
+            next_id: Arc::new(AtomicU64::new(0)),
+            holds_untaken: false,
             thread_id: None,
             loaded_persona: String::new(),
         };
@@ -600,8 +604,7 @@ impl CodexClient {
     }
 
     fn send_request(&mut self, method: &str, params: Value) -> Result<u64, String> {
-        self.next_id += 1;
-        let id = self.next_id;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let stdin = self.stdin_arc()?;
         write_ndjson_line(&stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
         Ok(id)
@@ -796,6 +799,40 @@ impl CodexClient {
             spawn_cancel_watchdog(pid, cancel_done, CANCEL_GRACE);
         });
 
+        // A queued message the owner steers goes into the running turn (`turn/steer`), as Enter does in Codex's own
+        // client, under an id of its own (`clientUserMessageId`): Codex takes it when a `userMessage` item carries
+        // that id. One Codex refuses, by its answer to the request that steered it, stays queued for the next pass.
+        let handed: Arc<Mutex<Vec<(u64, String, String)>>> = Arc::default();
+        let ids = self.next_id.clone();
+        let take_messages = || {
+            let (stdin, handed, next_id, turn, thread, cwd) =
+                (stdin.clone(), handed.clone(), ids.clone(), active_turn_id.clone(), thread_id.to_string(), input.cwd.clone());
+            input.steer.accept(move |text| {
+                let Some(turn) = turn.lock().unwrap().clone() else { return false };
+                let id = next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                let client_id = crate::random::uuid();
+                let steer = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "turn/steer",
+                    "params": {
+                        "threadId": thread,
+                        "expectedTurnId": turn,
+                        "clientUserMessageId": client_id,
+                        "input": build_turn_input(&cwd, text),
+                    },
+                });
+                // Counted as handed before it is written, so Codex's answer and its item always find it.
+                handed.lock().unwrap().push((id, client_id, text.to_string()));
+                let written = write_ndjson_line(&stdin, "codex app-server", &steer).is_ok();
+                if !written {
+                    handed.lock().unwrap().retain(|(steering, ..)| *steering != id);
+                }
+                written
+            })
+        };
+        let mut taking: Option<crate::turn::SteerGuard> = None;
+
         let mut started_tools: HashSet<String> = HashSet::new();
         let mut ended_tools: HashSet<String> = HashSet::new();
         let mut streamed_text_items: HashSet<String> = HashSet::new();
@@ -845,6 +882,9 @@ impl CodexClient {
                 }
                 if let Some(tid) = msg["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
                     *active_turn_id.lock().unwrap() = Some(tid.to_string());
+                    if taking.is_none() {
+                        taking = Some(take_messages());
+                    }
                     if let Some(reply_text) = deferred_reply.take()
                         && let Ok(req_id) = self.send_turn_steer(thread_id, tid, &reply_text)
                     {
@@ -852,6 +892,19 @@ impl CodexClient {
                     }
                 }
                 continue;
+            }
+
+            // Codex's answer to a message steered into its turn: refused, it is not handed over after all.
+            if msg.get("method").is_none()
+                && let Some(id) = msg["id"].as_u64()
+            {
+                let mut handed = handed.lock().unwrap();
+                if let Some(at) = handed.iter().position(|(steering, ..)| *steering == id) {
+                    if msg.get("error").is_some_and(|error| !error.is_null()) {
+                        handed.remove(at);
+                    }
+                    continue;
+                }
             }
 
             // Response to an in-flight `turn/steer` answering an async question.
@@ -1018,6 +1071,16 @@ impl CodexClient {
                 }
                 "item/started" => {
                     let item = &params["item"];
+                    if item["type"].as_str() == Some("userMessage") {
+                        let taken = {
+                            let mut handed = handed.lock().unwrap();
+                            let at = handed.iter().position(|(_, client_id, _)| item["clientId"].as_str() == Some(client_id));
+                            at.map(|at| handed.remove(at).2)
+                        };
+                        if let Some(text) = taken {
+                            on_event(PassEvent::Taken(text));
+                        }
+                    }
                     let item_id = item["id"].as_str().filter(|s| !s.is_empty()).unwrap_or("").to_string();
                     if item["type"].as_str() == Some("agentMessage") {
                         let qid = if item_id.is_empty() { "codex-async-ask".to_string() } else { item_id };
@@ -1185,6 +1248,8 @@ impl CodexClient {
         }
 
         finished.store(true, Ordering::SeqCst);
+        drop(taking);
+        self.holds_untaken = !handed.lock().unwrap().is_empty();
         outcome.map(|()| eof_broken)
     }
 }
@@ -1243,6 +1308,10 @@ impl CodexBackend {
         };
 
         let result = guard.as_mut().expect("connected").run_turn(&thread_id, prompt_text, model_id, input, &self.meta, on_event);
+        // What it was handed and never took stays queued in Ghost, which runs it next: this process must not answer it.
+        if guard.as_ref().is_some_and(|c| c.holds_untaken) {
+            *guard = None;
+        }
         match result {
             Ok(eof_broken) => {
                 if eof_broken {
@@ -1370,6 +1439,101 @@ for line in sys.stdin:
             send({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}})
 "#;
 
+    /// Codex's app server as a message steered into its turn finds it (`turn/steer`): taken as a `userMessage` item and
+    /// answered in the same turn, or refused, here when it is "Refuse me".
+    const FAKE_CODEX_TAKES: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def said(item_id, text, client_id=None):
+    send({"method": "item/started", "params": {"item": {"type": "userMessage", "id": item_id, "clientId": client_id, "content": [{"type": "text", "text": text}]}}})
+
+def frames():
+    for line in sys.stdin:
+        if line.strip():
+            yield json.loads(line)
+
+incoming = frames()
+for msg in incoming:
+    method, rid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    if method == "initialize":
+        send({"id": rid, "result": {"userAgent": "codex-test/1.0"}})
+    elif method == "model/list":
+        send({"id": rid, "result": {"data": [{"id": "gpt-6.4", "displayName": "GPT-6.4", "isDefault": True}]}})
+    elif method in ("thread/start", "thread/resume"):
+        send({"id": rid, "result": {"thread": {"id": "thr-1"}}})
+    elif method == "turn/start":
+        send({"id": rid, "result": {"turn": {"id": "turn-1", "status": "inProgress"}}})
+        said("u-0", params["input"][-1]["text"])
+        send({"method": "item/agentMessage/delta", "params": {"itemId": "m-0", "delta": "On it."}})
+        steer = next(m for m in incoming if m.get("method") == "turn/steer")
+        assert steer["params"]["threadId"] == "thr-1" and steer["params"]["expectedTurnId"] == "turn-1", steer
+        text = steer["params"]["input"][-1]["text"]
+        if text == "Refuse me":
+            send({"id": steer["id"], "error": {"code": -32600, "message": "no active turn"}})
+            send({"method": "item/agentMessage/delta", "params": {"itemId": "m-1", "delta": "first only"}})
+        else:
+            send({"id": steer["id"], "result": {"turnId": "turn-1"}})
+            said("u-1", text, steer["params"]["clientUserMessageId"])
+            send({"method": "item/agentMessage/delta", "params": {"itemId": "m-1", "delta": "both answered"}})
+        send({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}})
+"#;
+
+    #[test]
+    fn a_steered_message_goes_into_codexs_turn_and_stays_queued_if_refused() {
+        let s = Scratch::new();
+        let script = s.write_script(FAKE_CODEX_TAKES);
+        let env = s.env(&script);
+        let conv = s.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+        let pass = |meanwhile: &str| {
+            let input = PassInput {
+                prompt: "Check the pier.".into(),
+                lane: "main".into(),
+                route: crate::turn::RoutePreference::Auto,
+                history: Vec::new(),
+                persona: String::new(),
+                cwd: conv.clone(),
+                env: env.clone(),
+                steer: Default::default(),
+                abort: Abort::new(),
+                elicit: Arc::new(|_| ElicitationReply::Cancel),
+            };
+            let (steer, meanwhile) = (input.steer.clone(), meanwhile.to_string());
+            let backend = CodexBackend::new(env.clone());
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut events = Vec::new();
+                let result = backend.turn(None, "Check the pier.", &input, &mut |ev| {
+                    if events.is_empty() {
+                        steer.offer(&meanwhile);
+                    }
+                    events.push(ev)
+                });
+                backend.shut_down();
+                let _ = tx.send(result.map(|()| events));
+            });
+            let events = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the pass never ended").unwrap();
+            events
+                .into_iter()
+                .filter_map(|event| match event {
+                    PassEvent::Taken(text) => Some(format!("taken {text}")),
+                    PassEvent::Text { delta, .. } => Some(delta),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(pass("And the ferry?"), ["On it.", "taken And the ferry?", "both answered"]);
+        // Said the same as the prompt, it is taken by its own item, not the prompt's.
+        assert_eq!(pass("Check the pier."), ["On it.", "taken Check the pier.", "both answered"]);
+        // Refused, it is never taken, so Ghost keeps it queued and runs it as the next pass.
+        assert_eq!(pass("Refuse me"), ["On it.", "first only"]);
+    }
+
     #[test]
     fn streams_reasoning_tools_images_elicitation_and_lists_models() {
         let s = Scratch::new();
@@ -1398,6 +1562,7 @@ for line in sys.stdin:
             persona: "Be concise.".into(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|q| {
                 assert_eq!(q.text, "Which pier?");
@@ -1554,6 +1719,7 @@ for line in sys.stdin:
             persona: "Be brief.".into(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|q| {
                 assert_eq!(q.text, "Tea or coffee?");
@@ -1580,6 +1746,7 @@ for line in sys.stdin:
             persona: "Be brief.".into(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|_| {
                 let mut content = Map::new();
@@ -1600,6 +1767,7 @@ for line in sys.stdin:
             persona: "Be brief.".into(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|q| {
                 assert_eq!(q.questions[0].id, "region");

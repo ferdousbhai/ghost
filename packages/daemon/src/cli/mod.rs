@@ -196,11 +196,11 @@ fn commands() -> Vec<Command> {
     vec![
         command(
             "say",
-            "say [text] [--follow-up] [--aside] [--json] [-q]",
-            "Send a turn, queue a follow-up, or ask a parallel aside.",
+            "say [text] [--follow-up] [--steer] [--aside] [--json] [-q]",
+            "Send a turn, queue a follow-up, steer one into the running turn, or ask a parallel aside.",
             "ghost say \"What is on today?\"",
             (0, usize::MAX),
-            &["follow-up", "aside"],
+            &["follow-up", "steer", "aside"],
             none,
             say::say_command as Run,
         ),

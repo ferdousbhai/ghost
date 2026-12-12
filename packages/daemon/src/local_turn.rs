@@ -1355,6 +1355,7 @@ mod tests {
             persona: "Be concise.".into(),
             cwd: scratch.0.clone(),
             env,
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(move |q| {
                 *asked_cb.lock().unwrap() = Some(q.clone());
@@ -1441,6 +1442,7 @@ mod tests {
             persona: "Short.".into(),
             cwd: scratch.0.clone(),
             env: Env::new(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
@@ -1504,6 +1506,7 @@ mod tests {
             persona: String::new(),
             cwd: scratch.0.clone(),
             env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
