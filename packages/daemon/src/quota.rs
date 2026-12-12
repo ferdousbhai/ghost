@@ -480,8 +480,14 @@ mod tests {
         fn env(&self) -> Env {
             Env::from([("XDG_STATE_HOME".to_string(), self.0.join("state").to_string_lossy().into_owned())])
         }
+        /// Writes a usage file as `omarchy-agent-usage-update` does: a new file renamed over the old one. Rewritten in
+        /// place, it would keep its inode and size, and on a kernel whose file times are coarse (a few ms) its times
+        /// too, so the tracker would take a second write as the first.
         fn write_usage(&self, agent: &str, body: Value) {
-            std::fs::write(self.0.join("state/omarchy/agents/usage").join(format!("{agent}.json")), body.to_string()).unwrap();
+            let dir = self.0.join("state/omarchy/agents/usage");
+            let new = dir.join(format!(".{agent}.new"));
+            std::fs::write(&new, body.to_string()).unwrap();
+            std::fs::rename(&new, dir.join(format!("{agent}.json"))).unwrap();
         }
     }
     impl Drop for Scratch {
@@ -582,7 +588,10 @@ mod tests {
         assert!(during.exhausted);
         assert_eq!(during.remaining_percent, Some(0));
 
-        // Cooldown clears once a newer usage file reports remaining quota.
+        // Cooldown clears once a newer usage file reports remaining quota, which the tracker sees as new however
+        // close the two writes are.
+        let path = s.0.join("state/omarchy/agents/usage/agy.json");
+        let first = usage_file_stamp(&path);
         s.write_usage(
             "agy",
             json!({
@@ -591,6 +600,7 @@ mod tests {
                 "limits": [{ "label": "Session (5-hour)", "percent": 0.2, "resetsAt": "2026-12-12T09:00:00Z" }]
             }),
         );
+        assert_ne!(usage_file_stamp(&path), first);
         let recovered = tracker.status_at(RuntimeKind::Agy, now + 120_000);
         assert!(!recovered.exhausted);
         assert_eq!(recovered.remaining_percent, Some(80));
