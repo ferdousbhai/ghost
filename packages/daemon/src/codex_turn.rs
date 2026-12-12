@@ -662,9 +662,7 @@ impl CodexClient {
         obj.insert("sandbox".to_string(), json!("danger-full-access"));
         let trimmed = persona.trim();
         if !trimmed.is_empty() {
-            let bridged = format!(
-                "{trimmed}\n\nNote: Use your native user-input question tool (or structured question choices) whenever the instructions say `ask_question`."
-            );
+            let bridged = format!("{trimmed}\n\nUse your native user-input question tool where instructions say `ask_question`.");
             obj.insert("developerInstructions".to_string(), json!(bridged));
         }
         if let Some(m) = model_id {

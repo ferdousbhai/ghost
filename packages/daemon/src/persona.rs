@@ -4,7 +4,7 @@
 use crate::home::INSTRUCTIONS_FILENAME;
 use std::path::Path;
 
-pub const FIRST_MEETING_SECTION: &str = "## First meeting\n\nWhen the owner has no task for you, offer to connect the services that they use (`ghost help setup`). Then learn how they write and think from what they wrote themselves (`ghost help style`). Draft your instructions (`instructions.md`) from that. Ask them, one question at a time, only what it does not settle. Stop if they are not interested.";
+pub const FIRST_MEETING_SECTION: &str = "## First meeting\nWhen the owner has no task, offer to connect their accounts (`ghost help setup`), learn their voice from their own writing (`ghost help style`), and draft `instructions.md`. Ask only what stays unsettled, one question at a time; stop if they decline.";
 
 pub struct GhostSystemPromptInput<'a> {
     pub instructions: Option<&'a str>,
@@ -16,7 +16,7 @@ pub struct GhostSystemPromptInput<'a> {
 /// The instructions alone, or its unwritten stand-in.
 fn instructions_section(instructions: Option<&str>) -> String {
     match instructions {
-        Some(instructions) if !instructions.trim().is_empty() => instructions.to_string(),
+        Some(instructions) if !instructions.trim().is_empty() => instructions.trim_end().to_string(),
         _ => "You are the owner's ghost on this computer.\n\nYour instructions are unwritten.".to_string(),
     }
 }
@@ -28,13 +28,7 @@ pub(crate) fn quoted_path(path: &Path) -> String {
 
 fn instructions_policy_section(home_dir: &Path) -> String {
     let instructions_path = quoted_path(&home_dir.join(INSTRUCTIONS_FILENAME));
-    [
-        "## Instructions file".to_string(),
-        format!(
-            "{instructions_path} holds your instructions: how you write, how you show things, and the owner's standing instructions. It can have at most 20,000 characters. Show the owner a draft and get their yes before you write it."
-        ),
-    ]
-    .join("\n")
+    format!("## Instructions file\n{instructions_path} (max 20,000 chars) holds your rules and style. Show a draft and confirm before editing.")
 }
 
 /// The whole system prompt: sections separated by a blank line, ending in one newline.
@@ -54,15 +48,15 @@ mod tests {
         assert_eq!(instructions_section(None), unwritten);
         assert_eq!(instructions_section(Some(" \n")), unwritten);
         let written = "# Casper\n\nI print.\n";
-        assert_eq!(instructions_section(Some(written)), written);
+        assert_eq!(instructions_section(Some(written)), "# Casper\n\nI print.");
         let prompt = build_ghost_system_prompt(&GhostSystemPromptInput {
             instructions: Some(written),
             home_dir: Path::new("/home/owner/.local/share/ghost"),
             extra_sections: &["## Extra\nmore".to_string()],
         });
         assert!(prompt.starts_with(
-            "# Casper\n\nI print.\n\n\n## Instructions file\n\"/home/owner/.local/share/ghost/instructions.md\" holds your instructions"
+            "# Casper\n\nI print.\n\n## Instructions file\n\"/home/owner/.local/share/ghost/instructions.md\" (max 20,000 chars) holds your rules and style."
         ));
-        assert!(prompt.ends_with("get their yes before you write it.\n\n## Extra\nmore\n"));
+        assert!(prompt.ends_with("Show a draft and confirm before editing.\n\n## Extra\nmore\n"));
     }
 }
