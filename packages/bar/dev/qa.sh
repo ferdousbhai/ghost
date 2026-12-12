@@ -7,7 +7,9 @@ set -Eeuo pipefail
 # XDG directories and runtime, no session bus and no Wayland or X display, so no window opens anywhere and nothing of
 # the desktop this is run from is read. Those directories (`OMUI_QA_ROOT`) are the scratch owner's that the script's
 # ghostd runs as. `elsewhere.jsonl` reaches its ghostd as a ghost on another machine is reached: `GHOST_AT`, a
-# stand-in for Tailscale Serve, no token and no daemon port of this machine's. `offer.jsonl`, `offer-click.jsonl` and
+# stand-in for Tailscale Serve, no token and no daemon port of this machine's. `queued.jsonl` finds a turn another
+# client started still running as the bar starts: one asked of its ghostd before, whose answer the stand-in holds.
+# `offer.jsonl`, `offer-click.jsonl` and
 # `offer-none.jsonl` are a bar on a machine with no model, no daemon and a home of its own, whose `tailscale`, first
 # on its PATH, lists that stand-in as the owner's other machine, or lists none. Any failed command, GLib warning or
 # critical fails the run. The gate (`.githooks/verify`) runs it.
@@ -139,6 +141,15 @@ run_script() {
       stand_in_serve
       elsewhere=(GHOST_AT="http://127.0.0.1:$serve_port" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token)
       ;;
+    queued.jsonl)
+      stand_in_home
+      stand_in_ghostd
+      # Asked as the web app or `ghost say` asks: the turn runs on once the asking stops reading it.
+      curl -sS -N --max-time 2 -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" \
+        -H 'Content-Type: application/json' -d '{"prompt":"Wait for the ferry."}' \
+        "http://127.0.0.1:$GHOSTD_PORT/api/messages" > "$root/elsewhere.sse" || true
+      grep -q '"type":"start"' "$root/elsewhere.sse" || { echo "qa: the turn asked elsewhere did not start"; exit 1; }
+      ;;
     *)
       stand_in_home
       stand_in_ghostd
@@ -159,6 +170,15 @@ run_script() {
     unread=$(curl -fsS -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" \
       "http://127.0.0.1:$GHOSTD_PORT/api/conversation" | jq -r '.unread')
     [[ $unread == false ]] || { echo "qa: the conversation is still unread after its answer was on screen ($unread)"; status=1; }
+  fi
+  # The prompt the bar sent waited behind that turn, and was asked and answered after it.
+  if (( status == 0 )) && [[ $name == queued.jsonl ]]; then
+    local said
+    said=$(curl -fsS -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" \
+      "http://127.0.0.1:$GHOSTD_PORT/api/conversation/transcript" \
+      | jq -c '[.messages[] | select(.role == "user" or .role == "assistant") | if .role == "user" then ([.content[]? | .text? // empty] | join(" ")) else "answer" end]')
+    [[ $said == '["Wait for the ferry.","answer","Is the pier far?","answer"]' ]] \
+      || { echo "qa: the prompt sent while a turn ran is not asked and answered after it: $said"; status=1; }
   fi
   if (( status != 0 )) && [[ -f $root/ghostd.log ]]; then
     sed -n '1,40p' "$root/ghostd.log" >&2

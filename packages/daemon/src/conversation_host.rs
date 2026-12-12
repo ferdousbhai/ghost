@@ -1693,7 +1693,7 @@ impl ConversationHost {
     // ── The conversation's state ──────────────────────────────────────
 
     /// The conversation at a glance: `{ preview, updatedAt, messageCount,
-    /// unread, running, runningCount, activeLanes, question }`. Before anything is said it has no
+    /// unread, running, runningCount, activeLanes, question }`, a running lane with the prompts that wait on it. Before anything is said it has no
     /// preview and no time.
     pub fn conversation(&self) -> Result<Value> {
         let dir = self.dir();
@@ -1709,6 +1709,7 @@ impl ConversationHost {
                         "lane": a.id,
                         "doing": a.doing,
                         "question": a.question.as_ref().map(|pending| pending.question.to_json()),
+                        "followUp": a.follow_ups,
                     })
                 })
                 .collect();
