@@ -14,7 +14,7 @@ use crate::home::{Home, is_seeded_instructions};
 use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
 use crate::process::{ProcessOptions, run_process, signal_name};
-use crate::prompt_policy::stable_policy_sections;
+use crate::prompt_policy::{render_decision_model_section, stable_policy_sections};
 use crate::sidecars::{read_read_at, write_read_at};
 use crate::text;
 use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, RoutePreference};
@@ -287,19 +287,6 @@ fn error_event(reason: &str, message: &str) -> Value {
 
 /// Dynamic decision-model availability section appended to the rendered persona so every
 /// conversational runtime knows whether `ghost decide` is ready (and whether it is local or cloud).
-fn render_decision_model_section(deciding: Option<&Answering>) -> String {
-    match deciding {
-        Some(active) => {
-            let label = active.chosen.as_deref().or(active.name.as_deref()).unwrap_or("local");
-            let place = if active.cloud { "cloud; data leaves this machine" } else { "local" };
-            format!(
-                "## Decision model\nActive: {label} ({place}). Use `ghost decide` to classify or triage multiple items (mail, chats, lists) instead of reading every item into context; run `ghost help decide` for usage."
-            )
-        }
-        None => "## Decision model\nNone configured (`ghost decide model list` shows options; `ghost help decide` for details).".to_string(),
-    }
-}
-
 impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;

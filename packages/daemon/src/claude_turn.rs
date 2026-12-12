@@ -498,7 +498,7 @@ impl ClaudeClient {
         ]);
         let trimmed = input.persona.trim();
         if !trimmed.is_empty() {
-            let bridged = format!("{trimmed}\n\nNote: Use `AskUserQuestion` whenever the instructions say `ask_question`.");
+            let bridged = format!("{trimmed}\n\nMap `ask_question` to `AskUserQuestion`.");
             cmd.arg("--append-system-prompt").arg(bridged);
         }
         if documents.is_dir() {
