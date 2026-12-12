@@ -124,12 +124,15 @@ fn panel_heights(
     (sources_cap, options_cap, scroll_cap)
 }
 
-/// One exchange of the conversation: what the owner asked, and all the ghost said to it.
+/// One exchange of the conversation: what the owner asked, and all the ghost said to it (or what it is doing while running).
 #[derive(Clone, Debug, PartialEq)]
 struct Exchange {
     lane: String,
     asked: String,
     said: String,
+    /// This exchange's lane is still running in the background; `doing` says what it is up to.
+    running: bool,
+    doing: Option<String>,
     /// The turn ended in a failure, which is the last of what it said.
     failed: bool,
     /// What the ghost looked at for it: the cards under the answer, and how many more it looked at.
@@ -231,6 +234,7 @@ struct TranscriptStamp {
     total: u64,
     read_through: Option<String>,
     last_entry_id: Option<String>,
+    active: Vec<(String, Option<String>)>,
 }
 
 /// Active mid-turn `ask_question` elicitation state (supports single-select, multi-select, and multi-question).
@@ -306,6 +310,8 @@ pub struct Bar {
     live_gen: Cell<u64>,
     /// Number of active lanes reported by the daemon (`start` or `settle`).
     running_count: Cell<usize>,
+    /// Whether the 1 s background refresh timer is armed while a background turn is running and the bar is visible.
+    bg_poll: Cell<bool>,
     /// Whether the window is currently hidden (drives the arrival fade even when omui's activate handler runs first).
     hidden: Cell<bool>,
     /// The answer on screen ended while the owner could see it: putting the bar away puts it away for good.
@@ -341,12 +347,20 @@ const DONE_FOR: Duration = Duration::from_secs(4);
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
 /// The one contextual key cue in the prompt footer: only what is non-obvious and applies right now.
-fn prompt_hint(live: bool, options_visible: bool, multi_select: bool, turns: usize, at: Option<usize>, running_count: usize) -> String {
+fn prompt_hint(
+    live: bool,
+    viewing_running: bool,
+    options_visible: bool,
+    multi_select: bool,
+    turns: usize,
+    at: Option<usize>,
+    running_count: usize,
+) -> String {
     if multi_select {
         "Space toggle · Enter confirm".to_string()
     } else if options_visible {
         String::new()
-    } else if live {
+    } else if live || viewing_running {
         if running_count > 1 {
             let others = running_count - 1;
             let word = if others == 1 { "other" } else { "others" };
@@ -382,9 +396,23 @@ fn dictate_tooltip(keys: Option<&[String]>) -> String {
 /// How long the bar takes to come onto the screen.
 const ARRIVE: Duration = Duration::from_millis(140);
 
-/// The transcript (`GET /api/conversation/transcript`) as exchanges: all the ghost said, under what it answered.
-/// Its reasoning, its commands and what they printed are `ghost show`'s to list.
-fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
+/// Active lanes from `GET /api/conversation`'s `activeLanes`, as `(lane_id, doing)`.
+fn active_lanes_of(conversation: Option<&Value>) -> Vec<(String, Option<String>)> {
+    conversation
+        .and_then(|c| c["activeLanes"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
+            let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            Some((lane, doing))
+        })
+        .collect()
+}
+
+/// The transcript (`GET /api/conversation/transcript`) as exchanges in the order queries were sent:
+/// finished replies paired to their lane's prompt, plus still-running lanes showing what the ghost is doing.
+fn exchanges_of(transcript: &Value, active_lanes: &[(String, Option<String>)]) -> Vec<Exchange> {
     let mut exchanges: Vec<Exchange> = Vec::new();
     for message in transcript["messages"].as_array().into_iter().flatten() {
         let lane = message["lane"].as_str().filter(|s| !s.is_empty()).unwrap_or("main").to_string();
@@ -392,7 +420,16 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
         match message["role"].as_str() {
             Some("user") => {
                 let asked = parts.filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join(" ").trim().to_string();
-                exchanges.push(Exchange { lane, asked, said: String::new(), failed: false, sources: Vec::new(), also: Vec::new() });
+                exchanges.push(Exchange {
+                    lane,
+                    asked,
+                    said: String::new(),
+                    running: false,
+                    doing: None,
+                    failed: false,
+                    sources: Vec::new(),
+                    also: Vec::new(),
+                });
             }
             // A handoff is the ghost's own housekeeping, said to no one.
             Some("assistant") if message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "handoff")) => {}
@@ -416,6 +453,8 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
                             lane: lane.clone(),
                             asked: String::new(),
                             said: joined,
+                            running: false,
+                            doing: None,
                             failed: false,
                             sources: Vec::new(),
                             also: Vec::new(),
@@ -435,7 +474,13 @@ fn exchanges_of(transcript: &Value) -> Vec<Exchange> {
             _ => {}
         }
     }
-    exchanges.retain(|exchange| !exchange.said.is_empty());
+    for (lane, doing) in active_lanes {
+        if let Some(ex) = exchanges.iter_mut().rev().find(|ex| ex.lane == *lane && ex.said.is_empty()) {
+            ex.running = true;
+            ex.doing = doing.clone();
+        }
+    }
+    exchanges.retain(|exchange| !exchange.said.is_empty() || exchange.running);
     exchanges
 }
 
@@ -760,6 +805,7 @@ impl Bar {
             live_lane: RefCell::new(None),
             live_gen: Cell::new(0),
             running_count: Cell::new(0),
+            bg_poll: Cell::new(false),
             hidden: Cell::new(true),
             seen: Cell::new(false),
             shown: Cell::new(0),
@@ -826,7 +872,11 @@ impl Bar {
                 gdk::Key::Escape => this.put_away(),
                 // Ctrl+Shift+C, as a terminal has it: the answer on screen, as the ghost wrote it.
                 gdk::Key::c | gdk::Key::C if control && shift && !other => this.copy(),
-                gdk::Key::c | gdk::Key::C if control && !shift && !other && this.live.borrow().is_some() => this.stop(),
+                gdk::Key::c | gdk::Key::C
+                    if control && !shift && !other && (this.live.borrow().is_some() || this.viewed_running_lane().is_some()) =>
+                {
+                    this.stop()
+                }
                 gdk::Key::c | gdk::Key::C if control && !shift && !other && !this.entry.text().is_empty() && this.entry.get_visible() => {
                     this.entry.set_text("")
                 }
@@ -1164,12 +1214,29 @@ impl Bar {
         self.shape();
     }
 
-    /// An exchange of the conversation on screen: what was asked and what the ghost said, a failure marked as one.
+    /// The lane id of the currently stepped-to exchange if it is still running in the background.
+    fn viewed_running_lane(&self) -> Option<String> {
+        let at = self.at.get()?;
+        self.exchanges.borrow().get(at).filter(|ex| ex.running).map(|ex| ex.lane.clone())
+    }
+
+    /// An exchange of the conversation on screen: what was asked and either its live status (while running)
+    /// or what the ghost said (a failure marked as one).
     fn present(self: &Rc<Self>, exchange: &Exchange, said: &str) {
+        if exchange.running {
+            self.failed.set(false);
+            self.set_label(&self.asked, &exchange.asked);
+            self.set_said("");
+            self.set_cards(&[], &[]);
+            self.set_note(exchange.doing.as_deref().filter(|s| !s.is_empty()).unwrap_or("Thinking…"), false);
+            self.shape();
+            return;
+        }
         self.failed.set(exchange.failed);
         self.set_label(&self.asked, &exchange.asked);
         self.set_said(said);
         self.set_cards(&exchange.sources, &exchange.also);
+        self.set_note("", false);
         self.shape();
     }
 
@@ -1317,7 +1384,8 @@ impl Bar {
         let at = self.at.get();
 
         // Prompt footer: active model on the left, one non-obvious cue + dictation mic on the right.
-        let hint = prompt_hint(live, options_visible, multi_select, turns, at, self.running_count.get());
+        let viewing_running = self.viewed_running_lane().is_some();
+        let hint = prompt_hint(live, viewing_running, options_visible, multi_select, turns, at, self.running_count.get());
         self.set_label(&self.hints, &hint);
         self.model.set_visible(!self.model.text().is_empty());
         self.prompt_meta.set_visible(self.model.get_visible() || self.hints.get_visible() || self.microphone.is_some());
@@ -1325,13 +1393,13 @@ impl Bar {
         // Answer panel footer: turn counter on the left while stepping, Copy button on the right on settled answers.
         let counter = turn_counter(at, turns);
         self.set_label(&self.turn_counter, &counter);
-        let can_copy = !live && !asking && !options_visible && !self.copyable.borrow().trim().is_empty();
+        let can_copy = !live && !viewing_running && !asking && !options_visible && !self.copyable.borrow().trim().is_empty();
         self.copy_button.set_visible(can_copy);
         self.panel_footer.set_visible(self.turn_counter.get_visible() || can_copy);
 
         // The ghost is the widget's colours: urgent red while asking, yellow and breathing while working.
         omui::set_class(&self.ghost, "asking", asking);
-        omui::set_class(&self.ghost, "working", live && !asking);
+        omui::set_class(&self.ghost, "working", (live || self.running_count.get() > 0) && !asking);
         // A failure looks like one: what went wrong, on screen now or as the turn left it.
         omui::set_class(&self.panel, "failed", self.is_failed());
         let any = [
@@ -1463,6 +1531,7 @@ impl Bar {
                 return self.note(&error, true);
             }
         };
+        let active_lanes = active_lanes_of(settled.conversation.as_ref());
         let read_through = transcript["readThrough"].as_str().map(str::to_string);
         let last_entry_id =
             transcript["messages"].as_array().and_then(|msgs| msgs.last()).and_then(|msg| msg["entryId"].as_str()).map(str::to_string);
@@ -1471,28 +1540,40 @@ impl Bar {
             total: transcript["total"].as_u64().unwrap_or(0),
             read_through: read_through.clone(),
             last_entry_id,
+            active: active_lanes.clone(),
         };
+        let mut updated_exchanges = false;
         if self.last_transcript.borrow().as_ref() != Some(&transcript_key) {
-            *self.exchanges.borrow_mut() = exchanges_of(&transcript);
+            *self.exchanges.borrow_mut() = exchanges_of(&transcript, &active_lanes);
             *self.last_transcript.borrow_mut() = Some(transcript_key);
+            updated_exchanges = true;
         }
         let live_question = settled.conversation.as_ref().and_then(|c| OwnerQuestion::from_json(&c["question"]));
         let bg_running = settled.conversation.as_ref().and_then(|c| c["runningCount"].as_u64()).unwrap_or(0) as usize;
         self.running_count.set(bg_running);
+        // Keep a stepped-to exchange live (e.g. a still-running background turn updating its doing line or finishing).
+        if updated_exchanges && let Some(at) = self.at.get() {
+            let current = self.exchanges.borrow().get(at).cloned();
+            if let Some(exchange) = current {
+                self.present(&exchange, &exchange.said);
+            } else {
+                self.clear();
+            }
+        }
         let unread = self.window.is_visible() && !self.away.get() && settled.conversation.as_ref().is_some_and(|c| c["unread"] == true);
         let mut shown_latest = !self.text.borrow().trim().is_empty() || self.status.has_css_class("error");
+        let mut mark_read = shown_latest;
         // Summoned to an answer not read yet, with nothing of it on screen (this bar did not carry the turn): it is shown.
         if unread
             && live_question.is_none()
             && self.at.get().is_none()
             && !shown_latest
-            && let Some(exchange) = self.exchanges.borrow().last()
+            && let Some(exchange) = self.exchanges.borrow().last().cloned()
         {
-            // It says what went wrong itself: the line a failed turn left under it would say it twice.
-            self.set_note("", false);
-            self.present(exchange, &exchange.said);
+            self.present(&exchange, &exchange.said);
             self.seen.set(true);
             shown_latest = true;
+            mark_read = !exchange.running;
         }
         // A live mid-turn `ask_question` waiting from another client: present it right in the bar.
         if let Some(question) = live_question {
@@ -1504,7 +1585,7 @@ impl Bar {
         self.tell();
         // What is on screen has been looked at: acknowledge through the displayed transcript's readThrough so a newer
         // turn completing concurrently is never swallowed as read.
-        if unread && shown_latest {
+        if unread && shown_latest && mark_read {
             let body = read_through.map_or_else(|| json!({}), |at| json!({ "readThrough": at }));
             let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(body)).await;
             if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
@@ -1514,6 +1595,31 @@ impl Bar {
         // The answer area's name tells a screen reader, and the scripted QA, that what it shows is all there is.
         self.scroll.update_property(&[Property::Label("Answer")]);
         self.fade_when_done();
+        self.ensure_bg_poll();
+    }
+
+    /// While the bar is visible and idle with one or more background lanes running, refresh once a second so
+    /// stepped-to running turns show live `doing` progress and swap cleanly into their completed reply.
+    fn ensure_bg_poll(self: &Rc<Self>) {
+        if self.running_count.get() == 0 || !self.window.is_visible() || self.away.get() || self.live.borrow().is_some() {
+            return;
+        }
+        if self.bg_poll.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_secs(1), move || {
+            let Some(this) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if this.running_count.get() == 0 || !this.window.is_visible() || this.away.get() || this.live.borrow().is_some() {
+                this.bg_poll.set(false);
+                return glib::ControlFlow::Break;
+            }
+            let poll = this.clone();
+            glib::spawn_future_local(async move { poll.settle().await });
+            glib::ControlFlow::Continue
+        });
     }
 
     /// A capsule that says the ghost stopped goes off the screen by itself after a moment: the widget keeps the
@@ -2169,17 +2275,27 @@ impl Bar {
     }
 
     fn stop(self: &Rc<Self>) {
-        let Some(target) = self.live.borrow().clone() else { return };
-        let body = match self.live_lane.borrow().clone() {
-            Some(lane) => json!({ "lane": lane }),
-            None => json!({}),
-        };
+        if let Some(target) = self.live.borrow().clone() {
+            let body = match self.live_lane.borrow().clone() {
+                Some(lane) => json!({ "lane": lane }),
+                None => json!({}),
+            };
+            let this = self.clone();
+            glib::spawn_future_local(async move {
+                if let Err(error) = api::call("POST", "/api/conversation/stop".to_string(), Some(body)).await {
+                    // Only abort the turn we tried to stop, never a newer one.
+                    target.abort();
+                    this.note(&error, true);
+                }
+            });
+            return;
+        }
+        let Some(lane) = self.viewed_running_lane() else { return };
         let this = self.clone();
         glib::spawn_future_local(async move {
-            if let Err(error) = api::call("POST", "/api/conversation/stop".to_string(), Some(body)).await {
-                // Only abort the turn we tried to stop, never a newer one.
-                target.abort();
-                this.note(&error, true);
+            match api::call("POST", "/api/conversation/stop".to_string(), Some(json!({ "lane": lane }))).await {
+                Ok(_) => this.settle().await,
+                Err(error) => this.note(&error, true),
             }
         });
     }
@@ -2256,26 +2372,46 @@ mod tests {
             lane: "main".into(),
             asked: asked.into(),
             said: said.into(),
+            running: false,
+            doing: None,
             failed,
             sources: Vec::new(),
             also: Vec::new(),
         };
         assert_eq!(
-            exchanges_of(&transcript),
+            exchanges_of(&transcript, &[]),
             [exchange("When?", "I will look.\n\nAt **nine**.", false), exchange("And then?", "The model stopped.", true)]
         );
 
-        // Interleaved parallel lanes pair each answer back to its own lane's prompt.
+        // Interleaved parallel lanes pair each answer back to its own lane's prompt, in query-sent order.
         let interleaved = json!({ "messages": [
             { "role": "user", "content": [{ "type": "text", "text": "Refactor auth" }] },
             { "role": "user", "lane": "l2", "content": [{ "type": "text", "text": "Flight?" }] },
             { "role": "assistant", "lane": "l2", "content": [{ "type": "text", "text": "NH848." }] },
             { "role": "assistant", "content": [{ "type": "text", "text": "Auth done." }] },
         ] });
-        let paired = exchanges_of(&interleaved);
+        let paired = exchanges_of(&interleaved, &[]);
         assert_eq!(paired.len(), 2);
         assert_eq!((paired[0].lane.as_str(), paired[0].asked.as_str(), paired[0].said.as_str()), ("main", "Refactor auth", "Auth done."));
         assert_eq!((paired[1].lane.as_str(), paired[1].asked.as_str(), paired[1].said.as_str()), ("l2", "Flight?", "NH848."));
+
+        // A lane still running stays in query-sent order with its live `doing` status instead of dropping out.
+        let in_flight = json!({ "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "Refactor auth" }] },
+            { "role": "user", "lane": "l2", "content": [{ "type": "text", "text": "Flight?" }] },
+            { "role": "assistant", "lane": "l2", "content": [{ "type": "text", "text": "NH848." }] },
+        ] });
+        let active = vec![("main".to_string(), Some("Running cargo test".to_string()))];
+        let with_running = exchanges_of(&in_flight, &active);
+        assert_eq!(with_running.len(), 2);
+        assert_eq!(
+            (with_running[0].lane.as_str(), with_running[0].asked.as_str(), with_running[0].running, with_running[0].doing.as_deref()),
+            ("main", "Refactor auth", true, Some("Running cargo test"))
+        );
+        assert_eq!(
+            (with_running[1].lane.as_str(), with_running[1].asked.as_str(), with_running[1].running, with_running[1].said.as_str()),
+            ("l2", "Flight?", false, "NH848.")
+        );
     }
 
     #[test]
@@ -2289,7 +2425,7 @@ mod tests {
             { "role": "user", "content": [{ "type": "text", "text": "When?" }] },
             { "role": "assistant", "content": [{ "type": "text", "text": "At nine." }, sources] },
         ] });
-        let exchanges = exchanges_of(&transcript);
+        let exchanges = exchanges_of(&transcript, &[]);
         assert_eq!((exchanges[0].said.as_str(), exchanges[0].also.len(), exchanges[0].also[0].title.as_str()), ("At nine.", 1, "Newsletter"));
         let card = |app: &str, id: &str, title: &str, about: &str, text: &str| Card {
             app: app.into(),
@@ -2329,20 +2465,23 @@ mod tests {
     #[test]
     fn prompt_and_panel_footers_surface_only_contextual_cues() {
         // Fresh empty prompt: no inline key noise.
-        assert_eq!(prompt_hint(false, false, false, 0, None, 0), "");
+        assert_eq!(prompt_hint(false, false, false, false, 0, None, 0), "");
         // Idle prompt with prior turns: only the non-obvious history cue.
-        assert_eq!(prompt_hint(false, false, false, 3, None, 0), "↑ earlier");
+        assert_eq!(prompt_hint(false, false, false, false, 3, None, 0), "↑ earlier");
         // While stepping through turns, the panel owns the counter so the prompt stays quiet.
-        assert_eq!(prompt_hint(false, false, false, 3, Some(1), 0), "");
+        assert_eq!(prompt_hint(false, false, false, false, 3, Some(1), 0), "");
+        // Stepping onto a still-running background turn surfaces Ctrl+C stop.
+        assert_eq!(prompt_hint(false, true, false, false, 3, Some(0), 1), "Ctrl+C stop");
+        assert_eq!(prompt_hint(false, true, false, false, 3, Some(0), 2), "1 other running · Ctrl+C stop");
         // Single-select question / machine picker: option chips carry their own keycaps, even mid-turn.
-        assert_eq!(prompt_hint(false, true, false, 3, None, 0), "");
-        assert_eq!(prompt_hint(true, true, false, 3, None, 1), "");
+        assert_eq!(prompt_hint(false, false, true, false, 3, None, 0), "");
+        assert_eq!(prompt_hint(true, false, true, false, 3, None, 1), "");
         // Multi-select question: surface the Space toggle + Enter confirm cue.
-        assert_eq!(prompt_hint(true, true, true, 3, None, 1), "Space toggle · Enter confirm");
+        assert_eq!(prompt_hint(true, false, true, true, 3, None, 1), "Space toggle · Enter confirm");
         // Mid-turn prompt (follow-up): only Ctrl+C stop, or quiet count when parallel lanes run.
-        assert_eq!(prompt_hint(true, false, false, 3, None, 1), "Ctrl+C stop");
-        assert_eq!(prompt_hint(true, false, false, 3, None, 2), "1 other running · Ctrl+C stop");
-        assert_eq!(prompt_hint(false, false, false, 3, None, 1), "1 running in background");
+        assert_eq!(prompt_hint(true, false, false, false, 3, None, 1), "Ctrl+C stop");
+        assert_eq!(prompt_hint(true, false, false, false, 3, None, 2), "1 other running · Ctrl+C stop");
+        assert_eq!(prompt_hint(false, false, false, false, 3, None, 1), "1 running in background");
 
         // Panel turn counter appears only while stepping through history.
         assert_eq!(turn_counter(None, 3), "");
