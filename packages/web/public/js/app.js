@@ -215,7 +215,8 @@ function machineRow(m) {
     error: m.error?.kind === "outdated" ? "update Ghost" : m.error?.kind === "not-owner" ? "not yours" : "error",
     unknown: "",
   }[m.status];
-  bottom.append(el("span", "row-last" + (c?.running ? " working" : ""), state || (c?.running ? "working…" : m.last || (c ? "No messages yet" : ""))));
+  const workingLabel = c?.runningCount > 1 ? `${c.runningCount} working…` : "working…";
+  bottom.append(el("span", "row-last" + (c?.running ? " working" : ""), state || (c?.running ? workingLabel : m.last || (c ? "No messages yet" : ""))));
   if (c?.question) bottom.append(el("span", "tag", "asks"));
   if (c?.unread) {
     const badge = el("span", "badge");
@@ -374,7 +375,7 @@ let readThrough = null, marking = false;
  * transcript will hold them; `now` the call running, `{ text, since }`;
  * `quiet` while the ghost is writing its reply, when nothing need say it is busy.
  */
-let turn = null;
+let turn = null, liveTurnSeq = 0;
 let pending = [];
 
 const owner = () => machineOf(route)?.role === "owner";
@@ -799,14 +800,17 @@ function fillSources(node, sources) {
 /** A ghost bubble: the working that led to its words, folded over them; nothing of a turn is left out. */
 function fillGhost(node, item) {
   if (!node.firstChild) {
+    node.reply = el("div", "reply-to");
     node.work = el("details", "work");
     node.steps = el("div", "steps");
     node.work.append(el("summary"), node.steps);
     node.said = el("div", "said");
     node.failed = el("div", "failed");
     node.sources = el("div", "sources");
-    node.append(who("Ghost"), node.work, node.said, node.sources, node.failed);
+    node.append(who("Ghost"), node.reply, node.work, node.said, node.sources, node.failed);
   }
+  node.reply.textContent = item.replyTo ? "↩ " + item.replyTo : "";
+  node.reply.hidden = !item.replyTo;
   node.classList.toggle("bare", !item.text && !item.error);
   node.work.hidden = !item.steps.length;
   node.work.firstChild.textContent = worked(item.steps);
@@ -878,7 +882,7 @@ function draw() {
   cancelScheduledDraw();
   // Where the reader is now, not only where the last scroll event left them.
   const stick = following && atBottom();
-  const live = liveHere() ? thread(turn.messages) : [];
+  const live = liveHere() ? thread((turn.prior || []).concat(turn.messages)) : [];
   const items = asking(pageThread(), openQuestion()).concat(live);
   // A turn that just ended comes back from the transcript under its own keys: what was open in it stays open.
   const ended = live.length ? [] : [...nodes].filter(([key]) => key.startsWith("live")).map(([, node]) => !!node.work?.open);
@@ -949,10 +953,12 @@ function drawTyping() {
     if (clock) { clearInterval(clock); clock = 0; clockSince = 0; }
     return;
   }
+  const activeCount = Math.max(mine ? mine.runningCount || 1 : 0, conv()?.runningCount || (conv()?.running ? 1 : 0));
   const text = mine?.now?.text || "", what = $("typing-what");
+  const shown = activeCount > 1 ? `${activeCount} working${text ? " · " + text : ""}` : (text || "Working");
   // Said once per change: a status that is rewritten is announced again.
-  if (what.textContent !== (text || "Working")) what.textContent = text || "Working";
-  what.classList.toggle("sr", !text);
+  if (what.textContent !== shown) what.textContent = shown;
+  what.classList.toggle("sr", !text && activeCount <= 1);
   const since = mine?.now?.since || 0;
   const tick = () => {
     const s = since ? Math.floor((Date.now() - since) / 1000) : 0;
@@ -1122,7 +1128,7 @@ function drawMeta() {
   $("chat-tools").hidden = !owner() || !c?.messageCount;
   const question = openQuestion();
   renderQuestion(question);
-  prompt.placeholder = question ? "Type something" : runningHere() ? "Add to this turn" : m.cloud ? "Message (cloud model)" : "Message";
+  prompt.placeholder = question ? "Type something" : runningHere() ? "Message or follow up" : m.cloud ? "Message (cloud model)" : "Message";
   if (!turnHere()) {
     if (c?.running) readQueue().catch(() => {});
     else $("queue").hidden = true;
@@ -1245,7 +1251,7 @@ function refresh() {
   const stop = runningHere() && !typed;
   const send = $("send");
   send.classList.toggle("stop", stop);
-  send.setAttribute("aria-label", stop ? "Stop" : runningHere() ? "Add to this turn" : "Send");
+  send.setAttribute("aria-label", stop ? "Stop" : "Send");
   send.title = send.getAttribute("aria-label");
   $("send-icon").setAttribute("href", stop ? "#i-stop" : "#i-send");
   send.disabled = !stop && (!typed || sending);
@@ -1302,11 +1308,13 @@ async function submit() {
     }
     const message = await compose(host);
     if (route !== host) return;
-    if (runningHere() && (await queue(host, message))) return;
+    const explicitAside = /^\?\s+\S/.test(message);
+    const queueIfBusy = runningHere() && !explicitAside;
+    const viewingLane = (turnHere() && turn.lane) || page.messages.at(-1)?.lane || "main";
     try {
-      await send(host, message, unlock);
+      await send(host, message, unlock, { queueIfBusy, viewingLane });
     } catch (error) {
-      // A turn another device started: this joins it as its next pass.
+      // A turn another device started, or all parallel slots are full: fall back to queueing.
       if (error.code !== "conversation_busy" || !(await queue(host, message))) throw error;
     }
   } finally {
@@ -1316,8 +1324,9 @@ async function submit() {
 
 /** Adds the composer to the running turn as its next pass; false when the turn has already ended. */
 async function queue(host, message) {
+  const lane = turnHere() && turn.lane ? turn.lane : undefined;
   try {
-    await api(host, "/conversation/queue", { method: "POST", body: { text: message } });
+    await api(host, "/conversation/queue", { method: "POST", body: lane ? { text: message, lane } : { text: message } });
   } catch (error) {
     if (error.code === "conversation_not_streaming") return false;
     throw error;
@@ -1336,9 +1345,11 @@ function showQueue(followUp) {
   box.replaceChildren(...followUp.map((text) => el("span", "", text.split("\n")[0])));
   box.hidden = !followUp.length;
 }
-async function readQueue() {
+async function readQueue(lane) {
   const host = route;
-  const { followUp } = await api(host, "/conversation/queue");
+  const activeLane = lane !== undefined ? lane : (turnHere() && turn.lane ? turn.lane : null);
+  const suffix = activeLane ? "?lane=" + encodeURIComponent(activeLane) : "";
+  const { followUp } = await api(host, "/conversation/queue" + suffix);
   if (route === host) showQueue(followUp || []);
   return followUp || [];
 }
@@ -1348,10 +1359,11 @@ async function stop() {
   if (stopping) return;
   stopping = true;
   const host = route;
+  const lane = turnHere() && turn.lane ? turn.lane : null;
   try {
-    const left = await readQueue().catch(() => []);
+    const left = await readQueue(lane).catch(() => []);
     try {
-      await api(host, "/conversation/stop", { method: "POST", body: {} });
+      await api(host, "/conversation/stop", { method: "POST", body: lane ? { lane } : {} });
     } catch (error) {
       if (error.code !== "conversation_not_streaming") throw error;
     }
@@ -1367,68 +1379,128 @@ async function stop() {
   }
 }
 
-async function send(host, message, unlock) {
-  const mine = { host, shown: route === host, messages: [], now: null, quiet: false, question: null, steps: null };
+async function send(host, message, unlock, opts = {}) {
+  const previous = turnHere() ? turn : null;
+  const controller = new AbortController();
+  const mine = { host, shown: route === host, lane: null, runningCount: 1, prior: [], messages: [], now: null, quiet: false, question: null, steps: null, abort: controller };
   fold(mine.messages, { type: "owner_message", text: message });
-  // The turn is this page's before the machine hears of it: a transcript read crossing the request would show the message twice.
-  turn = mine;
-  if (mine.shown) {
-    following = true;
-    toBottom();
-    draw();
+  // When idle, claim the turn optimistically so a transcript read crossing the request won't show the message twice.
+  if (!previous) {
+    turn = mine;
+    if (mine.shown) {
+      following = true;
+      toBottom();
+      draw();
+    }
   }
+  const body = { prompt: message };
+  if (opts.viewingLane) body.viewingLane = opts.viewingLane;
+  if (opts.queueIfBusy) body.queueIfBusy = true;
   let response;
   try {
     response = await request(host, "/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ prompt: message }),
+      body: JSON.stringify(body),
+      signal: controller.signal,
     });
   } catch (error) {
     if (turn === mine) turn = null;
     if (route === host) draw();
     throw error;
   }
-  unlock(); // The turn is under way: the composer now queues and stops.
-  if (route === host) {
-    prompt.value = "";
-    grow();
-    clearTray();
-  }
-  if (mine.shown) drawMeta();
-  try {
-    for await (const ev of turnEvents(response)) {
-      const notice = fold(mine.messages, ev);
-      if (notice) mine.now = { text: notice, since: Date.now() };
-      else if (ev.type === "tool_execution_start") {
-        const checklist = stepsOf(ev.toolName, ev.arguments);
-        if (checklist) mine.steps = checklist;
-        mine.now = { text: toolCall(ev.toolName, ev.arguments), since: Date.now() };
-      } else if (ev.type === "tool_execution_end" || ev.type === "pass") mine.now = null;
-      else if (ev.type === "question") {
-        mine.question = ev.question || null;
-        mine.now = { text: "Asking you", since: Date.now() };
-        mine.quiet = false;
-      } else if (ev.type === "question_answered") {
-        mine.question = null;
-        mine.now = null;
+  const applyEvent = (ev) => {
+    if (ev.type === "start") {
+      if (typeof ev.lane === "string" && ev.lane) {
+        mine.lane = ev.lane;
+        if (ev.lane !== "main" && mine.messages[0]) mine.messages[0].lane = ev.lane;
       }
-      // Words mean the ghost is answering, and a stop hook runs once the reply is complete: neither needs a busy line.
-      if (ev.type === "text_start" || ev.type === "text_delta" || (ev.type === "hook_start" && ev.event === "session_stop")) mine.quiet = true;
-      else if (["pass", "thinking", "tool_execution_start", "owner_message", "question"].includes(ev.type)) mine.quiet = false;
-      if (!mine.shown) continue; // Drained off screen: the transcript shows it when read again.
-      if (ev.type === "queue") showQueue(ev.followUp || []);
-      else if (ev.type === "question" || ev.type === "question_answered") { drawMeta(); scheduleDraw(); }
-      else scheduleDraw();
+      if (typeof ev.runningCount === "number" && ev.runningCount > 0) mine.runningCount = ev.runningCount;
     }
+    const notice = fold(mine.messages, ev);
+    if (notice) mine.now = { text: notice, since: Date.now() };
+    else if (ev.type === "tool_execution_start") {
+      const checklist = stepsOf(ev.toolName, ev.arguments);
+      if (checklist) mine.steps = checklist;
+      mine.now = { text: toolCall(ev.toolName, ev.arguments), since: Date.now() };
+    } else if (ev.type === "tool_execution_end" || ev.type === "pass") mine.now = null;
+    else if (ev.type === "question") {
+      mine.question = ev.question || null;
+      mine.now = { text: "Asking you", since: Date.now() };
+      mine.quiet = false;
+    } else if (ev.type === "question_answered") {
+      mine.question = null;
+      mine.now = null;
+    }
+    // Words mean the ghost is answering, and a stop hook runs once the reply is complete: neither needs a busy line.
+    if (ev.type === "text_start" || ev.type === "text_delta" || (ev.type === "hook_start" && ev.event === "session_stop")) mine.quiet = true;
+    else if (["pass", "thinking", "tool_execution_start", "owner_message", "question"].includes(ev.type)) mine.quiet = false;
+    if (!mine.shown) return; // Drained off screen: the transcript shows it when read again.
+    if (ev.type === "queue") showQueue(ev.followUp || []);
+    else if (ev.type === "start" || ev.type === "question" || ev.type === "question_answered") { drawMeta(); scheduleDraw(); }
+    else scheduleDraw();
+  };
+  const clearComposer = () => {
+    if (route === host) {
+      prompt.value = "";
+      grow();
+      clearTray();
+    }
+  };
+  const iter = turnEvents(response);
+  let queuedOnly = false;
+  try {
+    if (previous) {
+      const first = await iter.next();
+      if (first.done) return;
+      if (first.value.type === "queued") {
+        queuedOnly = true;
+        clearComposer();
+        if (route === host) showQueue(first.value.followUp || []);
+        return;
+      }
+      // A new parallel lane started: keep the previous lane's bubbles visible and stream the new foreground lane.
+      const seq = ++liveTurnSeq;
+      mine.prior = [...(previous.prior || []), ...previous.messages.map((m, i) => ({ ...m, entryId: `prev${seq}_${i}_${m.entryId}` }))];
+      previous.shown = false;
+      previous.abort?.abort();
+      turn = mine;
+      mine.shown = route === host;
+      unlock();
+      clearComposer();
+      if (mine.shown) {
+        following = true;
+        toBottom();
+        drawMeta();
+      }
+      applyEvent(first.value);
+    } else {
+      unlock(); // The turn is under way: the composer now sends, queues, or stops.
+      clearComposer();
+      if (mine.shown) drawMeta();
+    }
+    for await (const ev of iter) {
+      if (ev.type === "queued") {
+        queuedOnly = true;
+        if (route === host) showQueue(ev.followUp || []);
+        return;
+      }
+      applyEvent(ev);
+    }
+  } catch (error) {
+    if (error?.name !== "AbortError" || turn === mine) throw error;
   } finally {
     cancelScheduledDraw();
-    if (turn === mine) turn = null;
-    if (route === host) {
-      showQueue([]);
-      refresh();
+    if (turn === mine) {
+      turn = null;
+      if (route === host) {
+        if (queuedOnly) draw();
+        else showQueue([]);
+        refresh();
+      }
     }
   }
+  if (queuedOnly || (turn && turn !== mine)) return;
   if (route === host) await loadConversation();
   else {
     const m = machineOf(host);

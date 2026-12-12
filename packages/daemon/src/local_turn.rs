@@ -1349,6 +1349,8 @@ mod tests {
         let asked_cb = asked.clone();
         let input = PassInput {
             prompt: "Help me update my note and pick a pier.".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: vec![json!({ "role": "user", "content": "Hi earlier" }), json!({ "role": "assistant", "content": "Hey!" })],
             persona: "Be concise.".into(),
             cwd: scratch.0.clone(),
@@ -1428,6 +1430,8 @@ mod tests {
         let big = "x".repeat(4_000);
         let input = PassInput {
             prompt: "Now?".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: vec![
                 json!({ "role": "user", "content": big }),
                 json!({ "role": "assistant", "content": "Old answer 1" }),
@@ -1494,6 +1498,8 @@ mod tests {
         let scratch = Scratch::new();
         let input = PassInput {
             prompt: "noop".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: String::new(),
             cwd: scratch.0.clone(),
@@ -1519,6 +1525,7 @@ mod tests {
                     output: Some(display),
                 }],
                 error: None,
+                lane: None,
             }],
             &scratch.0,
         );

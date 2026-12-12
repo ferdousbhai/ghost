@@ -156,7 +156,7 @@ fn conversation(host: &ConversationHost) -> Value {
 
 /// The conversation before anything is said.
 fn nothing_said() -> Value {
-    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "question": null })
+    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "runningCount": 0, "question": null })
 }
 
 /// A sidecar as it is on disk, or None when there is no such file.
@@ -177,7 +177,7 @@ fn a_turn_runs_in_the_conversation_directory_with_the_ghosts_persona() {
     let host = home.host(&fake);
     let events = turn(&host, "What do you do?");
 
-    assert_eq!(events[0], json!({ "type": "start" }));
+    assert_eq!(events[0], json!({ "type": "start", "lane": "main", "runningCount": 1 }));
     assert_eq!(text(&events), "I set type.");
     assert_eq!(events.last().unwrap(), &json!({ "type": "done" }));
     let call = &fake.calls()[0];
@@ -198,7 +198,7 @@ fn a_turn_streams_its_text_as_one_block_between_a_start_and_an_end() {
     assert_eq!(
         turn(&host, "What do you do?"),
         vec![
-            json!({ "type": "start" }),
+            json!({ "type": "start", "lane": "main", "runningCount": 1 }),
             json!({ "type": "pass" }),
             json!({ "type": "text_start", "contentIndex": 0 }),
             json!({ "type": "text_delta", "contentIndex": 0, "delta": "I set type." }),
@@ -406,8 +406,8 @@ fn a_follow_up_queued_during_a_pass_runs_right_after_it_in_the_same_stream() {
     let host = home.host(&fake);
     let (events, running) = start(&host, "one");
     fake.wait_for_calls(1);
-    assert_eq!(host.queued_messages(), json!({ "streaming": true, "followUp": [] }));
-    assert_eq!(host.queue_message("two").unwrap(), json!({ "streaming": true, "followUp": ["two"] }));
+    assert_eq!(host.queued_messages(), json!({ "streaming": true, "followUp": [], "lane": "main" }));
+    assert_eq!(host.queue_message("two").unwrap(), json!({ "streaming": true, "followUp": ["two"], "lane": "main" }));
     gate.release();
     running.join().unwrap();
     let events = events.all();
@@ -416,8 +416,8 @@ fn a_follow_up_queued_during_a_pass_runs_right_after_it_in_the_same_stream() {
     assert_eq!(
         of_type(&events, &["queue", "owner_message"]),
         vec![
-            json!({ "type": "queue", "followUp": ["two"] }),
-            json!({ "type": "queue", "followUp": [] }),
+            json!({ "type": "queue", "lane": "main", "followUp": ["two"] }),
+            json!({ "type": "queue", "lane": "main", "followUp": [] }),
             json!({ "type": "owner_message", "text": "two" })
         ]
     );
@@ -622,6 +622,7 @@ fn the_conversation_shows_an_owner_command_while_it_runs_and_after() {
     // A command is logged when it ends: until then only `running` says it is there.
     let mut only_running = nothing_said();
     only_running["running"] = json!(true);
+    only_running["runningCount"] = json!(1);
     assert_eq!(conversation(&host), only_running);
     host.stop_turn().unwrap();
     running.join().unwrap();
@@ -899,21 +900,22 @@ fn what_the_ghost_is_thinking_or_writing_is_said_a_line_at_a_time_and_not_at_eve
     let mut env = home.env();
     env.insert("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string());
     let host = ConversationHost::new(ConversationHostOptions { env, ..home.options(Some(Fake::new(Vec::new()))) });
+    let _turn = host.admit_turn("Check timetable").unwrap();
     let doing = || stored(&runtime.join("ghost").join("state.json")).unwrap_or(Value::Null)["doing"].clone();
     let mut told = None;
-    host.doing_words("Thinking", "The owner wants a boat.\n\nI will check the timetable\n", &mut told);
+    host.doing_words("main", "Thinking", "The owner wants a boat.\n\nI will check the timetable\n", &mut told);
     assert_eq!(doing(), "Thinking: I will check the timetable");
     // More words at once change nothing: the file is not written for each.
-    host.doing_words("Thinking", "I will check the timetable for Friday", &mut told);
+    host.doing_words("main", "Thinking", "I will check the timetable for Friday", &mut told);
     assert_eq!(doing(), "Thinking: I will check the timetable");
     // Later they do, and a long line is its end.
     told = Some(std::time::Instant::now() - DOING_EVERY);
-    host.doing_words("Writing", &format!("{} leaves at nine.", "x".repeat(400)), &mut told);
+    host.doing_words("main", "Writing", &format!("{} leaves at nine.", "x".repeat(400)), &mut told);
     let said = doing().as_str().unwrap().to_string();
     assert!(said.starts_with("Writing: ") && said.ends_with("leaves at nine.") && said.chars().count() <= 220, "{said}");
     // Nothing but space says nothing.
     told = None;
-    host.doing_words("Thinking", " \n ", &mut told);
+    host.doing_words("main", "Thinking", " \n ", &mut told);
     assert!(told.is_none());
 }
 
@@ -1048,7 +1050,7 @@ fn the_conversation_has_no_preview_and_no_time_until_something_is_said() {
     let row = conversation(&host);
     assert_carries(&row, json!({ "preview": "Plan the zine", "messageCount": 2, "unread": true, "running": false, "question": null }));
     assert!(clock::parse_iso(row["updatedAt"].as_str().unwrap()).is_some_and(|at| at >= before), "{row}");
-    assert_eq!(row.as_object().unwrap().len(), 6);
+    assert_eq!(row.as_object().unwrap().len(), 7);
 
     host.mark_read(clock::now_ms() + 60_000).unwrap();
     assert_carries(&conversation(&host), json!({ "preview": "Plan the zine", "messageCount": 2, "unread": false }));

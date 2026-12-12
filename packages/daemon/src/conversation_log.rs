@@ -163,16 +163,18 @@ pub enum LogEntry {
     Conversation {
         created_at: String,
     },
-    /// `origin` is None for an owner message.
+    /// `origin` is None for an owner message; `lane` is None for `"main"`.
     User {
         at: String,
         text: String,
         origin: Option<Origin>,
+        lane: Option<String>,
     },
     Assistant {
         at: String,
         content: Vec<AssistantPart>,
         error: Option<String>,
+        lane: Option<String>,
     },
     /// The owner's `!command`; `exit_code` is None when a signal ended it.
     Command {
@@ -185,9 +187,24 @@ pub enum LogEntry {
 }
 
 impl LogEntry {
-    /// A message added now: the owner's, or with an `origin`, a follow-up's or a hook's.
+    /// A message added now on the primary lane: the owner's, or with an `origin`, a follow-up's or a hook's.
+    #[cfg(test)]
     pub fn user(text: impl Into<String>, origin: Option<Origin>) -> Self {
-        Self::User { at: crate::clock::now_iso(), text: text.into(), origin }
+        Self::user_on_lane(text, origin, crate::lanes::PRIMARY_LANE)
+    }
+
+    /// A message added now on `lane` (`"main"` is stored as `None`).
+    pub fn user_on_lane(text: impl Into<String>, origin: Option<Origin>, lane: &str) -> Self {
+        let lane = (!crate::lanes::is_primary(lane)).then(|| lane.to_string());
+        Self::User { at: crate::clock::now_iso(), text: text.into(), origin, lane }
+    }
+
+    /// The internal execution lane this entry belongs to (`"main"` when unset or for commands).
+    pub fn lane_id(&self) -> &str {
+        match self {
+            Self::User { lane, .. } | Self::Assistant { lane, .. } => lane.as_deref().unwrap_or(crate::lanes::PRIMARY_LANE),
+            Self::Conversation { .. } | Self::Command { .. } => crate::lanes::PRIMARY_LANE,
+        }
     }
 
     /// When the entry was added; None for the `conversation` line, which has `created_at`.
@@ -202,17 +219,23 @@ impl LogEntry {
     pub fn to_json(&self) -> Value {
         match self {
             Self::Conversation { created_at } => json!({ "type": "conversation", "createdAt": created_at }),
-            Self::User { at, text, origin } => {
+            Self::User { at, text, origin, lane } => {
                 let mut entry = json!({ "type": "user", "at": at, "text": text });
                 if let Some(origin) = origin {
                     entry["origin"] = json!(origin.as_str());
                 }
+                if let Some(lane) = lane.as_deref().filter(|l| !crate::lanes::is_primary(l)) {
+                    entry["lane"] = json!(lane);
+                }
                 entry
             }
-            Self::Assistant { at, content, error } => {
+            Self::Assistant { at, content, error, lane } => {
                 let mut entry = json!({ "type": "assistant", "at": at, "content": content.iter().map(AssistantPart::to_json).collect::<Vec<_>>() });
                 if let Some(error) = error {
                     entry["error"] = json!(error);
+                }
+                if let Some(lane) = lane.as_deref().filter(|l| !crate::lanes::is_primary(l)) {
+                    entry["lane"] = json!(lane);
                 }
                 entry
             }
@@ -239,7 +262,13 @@ impl LogEntry {
                     Some(Value::String(origin)) if origin == "inbox" => Some(Origin::Inbox),
                     Some(_) => return None,
                 };
-                Self::User { at: at(), text: text("text"), origin }
+                let lane = entry
+                    .get("lane")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|l| !crate::lanes::is_primary(l) && crate::lanes::is_valid_lane_id(l))
+                    .map(str::to_string);
+                Self::User { at: at(), text: text("text"), origin, lane }
             }
             "assistant" => Self::Assistant {
                 at: at(),
@@ -249,6 +278,12 @@ impl LogEntry {
                     .map(|parts| parts.iter().filter_map(AssistantPart::from_json).collect())
                     .unwrap_or_default(),
                 error: entry.get("error").and_then(Value::as_str).filter(|error| !error.is_empty()).map(str::to_string),
+                lane: entry
+                    .get("lane")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|l| !crate::lanes::is_primary(l) && crate::lanes::is_valid_lane_id(l))
+                    .map(str::to_string),
             },
             "command" => Self::Command {
                 at: at(),
@@ -419,10 +454,11 @@ pub struct TranscriptMessage {
     entry_id: String,
     content_truncated: bool,
     error_message: Option<String>,
+    lane: Option<String>,
 }
 
 impl TranscriptMessage {
-    /// `role`, `content`, `entryId`, then `contentTruncated: true` and `errorMessage` only when they apply.
+    /// `role`, `content`, `entryId`, then `contentTruncated: true`, `errorMessage`, and non-main `lane` only when they apply.
     pub fn to_json(&self) -> Value {
         let mut message = json!({ "role": self.role.as_str(), "content": self.content.iter().map(AssistantPart::to_json).collect::<Vec<_>>(), "entryId": self.entry_id });
         if self.content_truncated {
@@ -430,6 +466,9 @@ impl TranscriptMessage {
         }
         if let Some(error) = &self.error_message {
             message["errorMessage"] = json!(error);
+        }
+        if let Some(lane) = self.lane.as_deref().filter(|l| !crate::lanes::is_primary(l)) {
+            message["lane"] = json!(lane);
         }
         message
     }
@@ -454,9 +493,16 @@ fn command_text(output: &str, exit_code: Option<i32>) -> String {
 /// One entry's renderable messages from its `skip`th, at most `take` of them;
 /// `entry_id` names the entry, e<ordinal>.
 fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) -> Vec<TranscriptMessage> {
-    let message = |role, content, entry_id: String| TranscriptMessage { role, content, entry_id, content_truncated: false, error_message: None };
+    let message = |role, content, entry_id: String, lane: Option<String>| TranscriptMessage {
+        role,
+        content,
+        entry_id,
+        content_truncated: false,
+        error_message: None,
+        lane,
+    };
     match entry {
-        LogEntry::User { text, origin, .. } => vec![TranscriptMessage {
+        LogEntry::User { text, origin, lane, .. } => vec![TranscriptMessage {
             content_truncated: text.len() >= MAX_LOG_TEXT && text::len(text) >= MAX_LOG_TEXT,
             ..message(
                 match origin {
@@ -466,22 +512,23 @@ fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) ->
                 },
                 vec![AssistantPart::text(text.as_str())],
                 entry_id.to_string(),
+                lane.clone(),
             )
         }],
-        LogEntry::Assistant { content, error, .. } => {
+        LogEntry::Assistant { content, error, lane, .. } => {
             vec![TranscriptMessage {
                 error_message: error.clone().filter(|error| !error.is_empty()),
-                ..message(Role::Assistant, content.clone(), entry_id.to_string())
+                ..message(Role::Assistant, content.clone(), entry_id.to_string(), lane.clone())
             }]
         }
         LogEntry::Command { command, output, exit_code, excluded: false, .. } => {
             // The owner's `!command`, then its output, as the live turn showed them.
             let mut messages = Vec::new();
             if skip == 0 {
-                messages.push(message(Role::User, vec![AssistantPart::text(format!("!{command}"))], entry_id.to_string()));
+                messages.push(message(Role::User, vec![AssistantPart::text(format!("!{command}"))], entry_id.to_string(), None));
             }
             if skip.saturating_add(take) > 1 {
-                messages.push(message(Role::Assistant, vec![AssistantPart::text(command_text(output, *exit_code))], format!("{entry_id}o")));
+                messages.push(message(Role::Assistant, vec![AssistantPart::text(command_text(output, *exit_code))], format!("{entry_id}o"), None));
             }
             messages
         }

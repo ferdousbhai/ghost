@@ -2,7 +2,7 @@
 //! `/api` request passes, the routes, and the two event streams. A turn runs
 //! on its own thread and never waits on the response that started it.
 use crate::attachments::MAX_ATTACHMENT_BYTES;
-use crate::conversation_host::{ConversationHost, Emit, TurnAdmission};
+use crate::conversation_host::{AdmitOutcome, ConversationHost, Emit, TurnAdmission, TurnOptions};
 use crate::env::Env;
 use crate::error::{GhostError, Result};
 use crate::home::{Home, MAX_INSTRUCTIONS_BODY_LENGTH};
@@ -241,6 +241,23 @@ fn string_field<'a>(body: &'a Map<String, Value>, key: &str) -> Result<&'a str> 
     body.get(key).and_then(Value::as_str).ok_or_else(|| GhostError::invalid(format!("\"{key}\" must be a string.")))
 }
 
+fn optional_lane_field(body: &Map<String, Value>, key: &str) -> Result<Option<String>> {
+    match body.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else if crate::lanes::is_valid_lane_id(trimmed) {
+                Ok(Some(trimmed.to_string()))
+            } else {
+                Err(GhostError::invalid(format!("\"{key}\" must be a valid lane identifier.")))
+            }
+        }
+        Some(_) => Err(GhostError::invalid(format!("\"{key}\" must be a string."))),
+    }
+}
+
 struct Context {
     request: Request,
 }
@@ -249,6 +266,18 @@ impl Context {
     fn json_body_limited(&mut self, max_bytes: usize) -> Result<Value> {
         let bytes = self.request.read_body(max_bytes)?;
         serde_json::from_slice(&bytes).map_err(|_| GhostError::invalid("Request body must be JSON."))
+    }
+
+    fn optional_body(&mut self) -> Result<Map<String, Value>> {
+        let bytes = self.request.read_body(MAX_BODY_BYTES)?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Map::new());
+        }
+        match serde_json::from_slice(&bytes) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err(GhostError::invalid("Request body must be a JSON object.")),
+            Err(_) => Err(GhostError::invalid("Request body must be JSON.")),
+        }
     }
 
     /// The request's JSON object body, read within the size bound.
@@ -481,7 +510,20 @@ impl Shared {
                 let body = context.body()?;
                 let prompt = body.get("prompt").and_then(Value::as_str).map(str::trim).filter(|prompt| !prompt.is_empty());
                 let prompt = prompt.ok_or_else(|| GhostError::invalid("\"prompt\" must be non-empty text."))?;
-                Ok(Reply::Stream(Box::new(Self::start_turn(host.admit_turn(prompt)?))))
+                let opts = TurnOptions {
+                    aside: body.get("aside").and_then(Value::as_bool).unwrap_or(false),
+                    viewing_lane: optional_lane_field(&body, "viewingLane")?,
+                    queue_if_busy: body.get("queueIfBusy").and_then(Value::as_bool).unwrap_or(false),
+                };
+                let abort = caller_gone(responder);
+                match host.admit_turn_with_options(prompt, opts, &abort)? {
+                    AdmitOutcome::Turn(admission) => Ok(Reply::Stream(Box::new(Self::start_turn(admission)))),
+                    AdmitOutcome::Queued { lane, follow_up } => Ok(Reply::Stream(Box::new(move |responder| {
+                        if let Ok(mut stream) = responder.event_stream() {
+                            let _ = stream.write(&encode_sse(&json!({ "type": "queued", "lane": lane, "followUp": follow_up })));
+                        }
+                    }))),
+                }
             }
             // What arrived and waits for the owner's next message: read only, since only a turn takes from it.
             Route::Inbox => {
@@ -658,19 +700,26 @@ impl Shared {
                 ok(transcript)
             }
             Route::Stop => {
-                host.stop_turn()?;
+                let body = context.optional_body()?;
+                let lane = optional_lane_field(&body, "lane")?;
+                let all = body.get("all").and_then(Value::as_bool).unwrap_or(false);
+                host.stop_turn_targeted(lane.as_deref(), all)?;
                 ok(json!({ "stopped": true }))
             }
             Route::Answer => {
                 let body = context.body()?;
                 ok(host.answer_question(&body)?)
             }
-            Route::QueueGet => ok(host.queued_messages()),
+            Route::QueueGet => {
+                let lane = context.request.query("lane").map(str::trim).filter(|s| !s.is_empty() && crate::lanes::is_valid_lane_id(s));
+                ok(host.queued_messages_for(lane))
+            }
             Route::QueuePost => {
                 let body = context.body()?;
                 let text = body.get("text").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
                 let text = text.ok_or_else(|| GhostError::invalid("\"text\" must be a non-empty string."))?;
-                ok(host.queue_message(text)?)
+                let lane = optional_lane_field(&body, "lane")?;
+                ok(host.queue_message_on(text, lane.as_deref())?)
             }
         }
     }

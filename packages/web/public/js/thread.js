@@ -81,22 +81,38 @@ function stepOf(part) {
  * A ghost bubble closes at its words: working after them opens the next, so
  * each reply sits under exactly the reasoning and commands that came before it.
  */
+const laneOf = (m) => (typeof m?.lane === "string" && m.lane ? m.lane : "main");
+const replySnippet = (text) => {
+  const first = String(text || "").split("\n").map((line) => line.trim()).find(Boolean) || "";
+  return first.length > 80 ? first.slice(0, 79) + "…" : first;
+};
+
 export function thread(messages) {
   const items = [];
+  const lastOwnerByLane = new Map();
+  let prevLane = null;
   for (const m of messages) {
     const parts = m.content || [];
     if (m.role === "user") {
       const lines = words(parts).split("\n");
       const text = lines.filter((line) => !attachmentOf(line)).join("\n").trim(), pics = lines.map(attachmentOf).filter(Boolean);
-      if (text || pics.length) items.push({ kind: "owner", key: m.entryId, text, pics });
+      if (text || pics.length) {
+        const lane = laneOf(m);
+        items.push({ kind: "owner", key: m.entryId, text, pics });
+        lastOwnerByLane.set(lane, replySnippet(text) || (pics.length ? "Photo" : ""));
+        prevLane = lane;
+      }
     } else if (m.role === "hook") {
       if (words(parts).trim()) items.push({ kind: "hook", key: m.entryId + ".hook", text: words(parts).trim() });
     } else if (m.role === "inbox") {
       if (words(parts).trim()) items.push({ kind: "inbox", key: m.entryId + ".inbox", text: words(parts).trim() });
     } else if (m.role === "assistant") {
+      const lane = laneOf(m);
+      const replyTo = prevLane !== null && prevLane !== lane ? lastOwnerByLane.get(lane) || "" : "";
       let bubble = null, n = 0;
       const open = () => {
         bubble = { kind: "ghost", key: m.entryId + "." + n++, steps: [], text: "" };
+        if (n === 1 && replyTo) bubble.replyTo = replyTo;
         items.push(bubble);
       };
       for (const part of parts) {
@@ -117,6 +133,7 @@ export function thread(messages) {
         if (!bubble) open();
         bubble.error = m.errorMessage;
       }
+      if (bubble) prevLane = lane;
     }
   }
   return items;

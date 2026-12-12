@@ -8,18 +8,19 @@
 //! quota awareness and live rate-limit failover, while decision classification
 //! always runs directly in Rust via [`DecisionClient`].
 use crate::abort::Abort;
-use crate::agy_turn::{AgyBackend, find_agent, has_session as has_agy_session, list_agent_models};
-use crate::claude_turn::{ClaudeBackend, find_claude, has_session as has_claude_session, list_claude_models};
-use crate::codex_turn::{CodexBackend, find_codex, has_session as has_codex_session, list_codex_models};
+use crate::agy_turn::{AgyBackend, find_agent, has_session_for as has_agy_session, list_agent_models};
+use crate::claude_turn::{ClaudeBackend, find_claude, has_session_for as has_claude_session, list_claude_models};
+use crate::codex_turn::{CodexBackend, find_codex, has_session_for as has_codex_session, list_codex_models};
 use crate::decision::{DecisionRequest, DecisionResponse};
 use crate::decision_client::DecisionClient;
 use crate::env::Env;
 use crate::local_turn::{LocalBackend, LocalChoice};
 use crate::quota::{DEFAULT_ORDER, QuotaTracker, RuntimeKind, RuntimeSummary, looks_like_quota_error};
-use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, conversation_messages, handoff_context};
+use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, RoutePreference, conversation_messages, handoff_context};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const HANDOFF_MAX_CHARS: usize = 16_000;
 
@@ -178,6 +179,22 @@ pub struct GhostAnswerer {
     codex: CodexBackend,
     decisions: DecisionClient,
     quota: QuotaTracker,
+    active_local_turns: AtomicUsize,
+}
+
+struct ActiveGuard<'a>(&'a AtomicUsize);
+
+impl<'a> ActiveGuard<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl GhostAnswerer {
@@ -189,7 +206,18 @@ impl GhostAnswerer {
         let decisions = DecisionClient::new(env.clone(), owner_home.clone(), decision_model);
         let quota = QuotaTracker::new(env.clone(), owner_home);
         let order = model_order.filter(|o| !o.is_empty()).unwrap_or_else(|| DEFAULT_ORDER.to_vec());
-        Self { env, named: Mutex::new(model), order: Mutex::new(order), local, agy, claude, codex, decisions, quota }
+        Self {
+            env,
+            named: Mutex::new(model),
+            order: Mutex::new(order),
+            local,
+            agy,
+            claude,
+            codex,
+            decisions,
+            quota,
+            active_local_turns: AtomicUsize::new(0),
+        }
     }
 
     #[cfg(test)]
@@ -227,38 +255,47 @@ impl GhostAnswerer {
         if !ready.is_empty() { ready } else { exhausted }
     }
 
-    fn has_cli_session(rt: RuntimeKind, cwd: &Path) -> bool {
+    fn has_cli_session(rt: RuntimeKind, cwd: &Path, lane: &str) -> bool {
         match rt {
             RuntimeKind::Local => true,
-            RuntimeKind::Agy => has_agy_session(cwd),
-            RuntimeKind::Claude => has_claude_session(cwd),
-            RuntimeKind::Codex => has_codex_session(cwd),
+            RuntimeKind::Agy => has_agy_session(cwd, lane),
+            RuntimeKind::Claude => has_claude_session(cwd, lane),
+            RuntimeKind::Codex => has_codex_session(cwd, lane),
         }
     }
 
-    /// On a CLI runtime's first pass in an existing conversation, prepend a bounded
-    /// `<prior-conversation>` handoff slice so context carries seamlessly across switches/failovers.
+    /// On a CLI runtime's first pass in an existing lane, prepend a bounded `<prior-conversation>`
+    /// handoff slice scoped to that lane so context carries across switches/failovers without leaking across lanes.
     fn cli_prompt<'a>(&self, rt: RuntimeKind, input: &'a PassInput) -> Cow<'a, str> {
-        if Self::has_cli_session(rt, &input.cwd) {
+        if Self::has_cli_session(rt, &input.cwd, &input.lane) {
             return Cow::Borrowed(&input.prompt);
         }
-        match handoff_context(&input.cwd, HANDOFF_MAX_CHARS) {
+        match handoff_context(&input.cwd, &input.lane, HANDOFF_MAX_CHARS) {
             Some(ctx) => Cow::Owned(format!("{ctx}\n\n{}", input.prompt)),
             None => Cow::Borrowed(&input.prompt),
         }
     }
 
     fn run_local_with_history(&self, choice: LocalChoice<'_>, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        let _active = ActiveGuard::enter(&self.active_local_turns);
         if !input.history.is_empty() {
             return self.local.turn(choice, input, on_event);
         }
-        // If failover jumped from a CLI runtime to Local, replay `.conversation.jsonl` up to the last assistant reply.
+        // If failover jumped from a CLI runtime to Local, replay this lane's entries up to its last assistant reply.
+        let lane = &input.lane;
+        let primary = crate::lanes::is_primary(lane);
         let reloaded = crate::conversation_log::read_log(&input.cwd)
             .ok()
             .flatten()
             .and_then(|entries| {
-                let last_assistant = entries.iter().rposition(|e| matches!(e, crate::conversation_log::LogEntry::Assistant { .. }))?;
-                Some(conversation_messages(&entries[..=last_assistant], &input.cwd))
+                let last_assistant =
+                    entries.iter().rposition(|e| matches!(e, crate::conversation_log::LogEntry::Assistant { .. }) && e.lane_id() == lane)?;
+                let filtered: Vec<_> = entries[..=last_assistant]
+                    .iter()
+                    .filter(|e| e.lane_id() == lane && (primary || !matches!(e, crate::conversation_log::LogEntry::Command { .. })))
+                    .cloned()
+                    .collect();
+                Some(conversation_messages(&filtered, &input.cwd))
             })
             .unwrap_or_default();
         if reloaded.is_empty() {
@@ -266,6 +303,8 @@ impl GhostAnswerer {
         }
         let with_history = PassInput {
             prompt: input.prompt.clone(),
+            lane: input.lane.clone(),
+            route: input.route,
             history: reloaded,
             persona: input.persona.clone(),
             cwd: input.cwd.clone(),
@@ -310,9 +349,34 @@ impl Answerer for GhostAnswerer {
         let chosen = self.named.lock().unwrap().clone();
         match classify(chosen.as_deref()) {
             ModelTarget::Default => {
-                let candidates = self.default_candidates();
+                let mut candidates = self.default_candidates();
                 if candidates.is_empty() {
                     return Err(NO_MODEL.to_string());
+                }
+                match input.route {
+                    RoutePreference::Local => {
+                        // Confidential/private data query: prioritize `local` when available and never
+                        // silently overflow a busy `local` slot to a cloud model.
+                        if let Some(pos) = candidates.iter().position(|r| *r == RuntimeKind::Local) {
+                            let local = candidates.remove(pos);
+                            candidates.insert(0, local);
+                        }
+                    }
+                    RoutePreference::Cloud => {
+                        // Coding, complex reasoning, or general knowledge: prefer cloud runtimes in
+                        // `modelOrder` priority (respecting quota), falling back to `local` if none is ready.
+                        candidates.sort_by_key(|r| u8::from(!r.is_cloud()));
+                    }
+                    RoutePreference::Auto => {
+                        // If another parallel lane is already running on `local`, overflow this unclassified
+                        // lane to the next available runtime in `modelOrder` so asides stay responsive.
+                        if candidates.first() == Some(&RuntimeKind::Local)
+                            && candidates.len() > 1
+                            && self.active_local_turns.load(Ordering::SeqCst) > 0
+                        {
+                            candidates.rotate_left(1);
+                        }
+                    }
                 }
                 for (idx, rt) in candidates.iter().copied().enumerate() {
                     let mut saw_output = false;
@@ -344,9 +408,18 @@ impl Answerer for GhostAnswerer {
                 }
                 Err(NO_MODEL.to_string())
             }
-            ModelTarget::LocalAuto => self.local.turn(LocalChoice::Auto, input, on_event),
-            ModelTarget::LocalOmarchy(recipe) => self.local.turn(LocalChoice::Omarchy(recipe), input, on_event),
-            ModelTarget::LocalLlama(id) => self.local.turn(LocalChoice::Llama(id), input, on_event),
+            ModelTarget::LocalAuto => {
+                let _active = ActiveGuard::enter(&self.active_local_turns);
+                self.local.turn(LocalChoice::Auto, input, on_event)
+            }
+            ModelTarget::LocalOmarchy(recipe) => {
+                let _active = ActiveGuard::enter(&self.active_local_turns);
+                self.local.turn(LocalChoice::Omarchy(recipe), input, on_event)
+            }
+            ModelTarget::LocalLlama(id) => {
+                let _active = ActiveGuard::enter(&self.active_local_turns);
+                self.local.turn(LocalChoice::Llama(id), input, on_event)
+            }
             ModelTarget::AgyDefault => {
                 if find_agent(&self.env).is_none() {
                     return Err("`agy` is not installed on this machine (`ghost model default` or `ghost model local` switches to another runtime)."
@@ -607,6 +680,8 @@ mod tests {
         std::fs::create_dir_all(&conv).unwrap();
         let input = PassInput {
             prompt: "Hello".into(),
+            lane: "main".into(),
+            route: RoutePreference::Auto,
             history: Vec::new(),
             persona: "Brief.".into(),
             cwd: conv,
@@ -756,6 +831,7 @@ for line in sys.stdin:
                     at: "2026-12-12T00:00:00Z".into(),
                     content: vec![crate::conversation_log::AssistantPart::text("Noted blue ferry.")],
                     error: None,
+                    lane: None,
                 },
                 crate::conversation_log::LogEntry::user("What color?", None),
             ],
@@ -764,6 +840,8 @@ for line in sys.stdin:
 
         let input = PassInput {
             prompt: "What color?".into(),
+            lane: "main".into(),
+            route: RoutePreference::Auto,
             history: Vec::new(),
             persona: "Brief.".into(),
             cwd: conv,
@@ -799,6 +877,20 @@ for line in sys.stdin:
         // Changing runtime order puts Codex first explicitly.
         answerer.choose_model_order(Some(vec![RuntimeKind::Codex, RuntimeKind::Claude]));
         assert_eq!(answerer.model_order(), vec![RuntimeKind::Codex, RuntimeKind::Claude]);
+
+        // A brand-new side lane "l2" gets its own isolated Codex session file and does NOT inherit main's `<prior-conversation>`.
+        let input_l2 = PassInput { prompt: "Flight?".into(), lane: "l2".into(), ..input };
+        let mut said_l2 = String::new();
+        answerer
+            .turn(&input_l2, &mut |ev| {
+                if let PassEvent::Text { delta, .. } = ev {
+                    said_l2.push_str(&delta);
+                }
+            })
+            .unwrap();
+        assert_eq!(said_l2, "CODEX:Flight?");
+        assert!(has_codex_session(&input_l2.cwd, "l2"));
+        assert!(!said_l2.contains("Remember blue ferry"));
         answerer.shut_down();
     }
 
@@ -858,6 +950,96 @@ for line in sys.stdin:
         assert_eq!(codex_only.len(), 1);
         assert_eq!(codex_only[0].id, "codex/gpt-6.4");
 
+        llama.close();
+    }
+
+    #[test]
+    fn default_routes_private_local_coding_cloud_and_overflows_unclassified_busy_local() {
+        let llama = Server::start("127.0.0.1:0".parse().unwrap(), |req, responder| {
+            if req.path == "/v1/models" {
+                responder.json(200, &json!({ "data": [{ "id": "qwen3-8b", "name": "Qwen3 8B", "meta": { "n_ctx_train": 65536 } }] }));
+            } else {
+                let mut stream = responder.event_stream().unwrap();
+                let chunk = json!({ "choices": [{ "delta": { "content": "FROM_LOCAL" }, "finish_reason": null }] });
+                let done = json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] });
+                let _ = stream.write(&format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n"));
+            }
+        })
+        .unwrap();
+        let scratch = EngineScratch::new(None);
+        let fake_codex = scratch.0.join("fake-codex");
+        write_exec(
+            &fake_codex,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"id": rid, "result": {}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"id": rid, "result": {"data": [{"id": "gpt-6.4", "displayName": "GPT-6.4", "isDefault": True}]}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"id": rid, "result": {"thread": {"id": "th_overflow"}}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({"id": rid, "result": {"turn": {"id": "tu_1"}}}), flush=True)
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "FROM_CLOUD_CODEX"}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "tu_1", "status": "completed"}}}), flush=True)
+"#,
+        );
+        let env = Env::from([
+            ("GHOST_AGENT".into(), "/nonexistent/agy".into()),
+            ("GHOST_CLAUDE".into(), "/nonexistent/claude".into()),
+            ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), format!("http://{}", llama.address)),
+            ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+        ]);
+        let answerer = GhostAnswerer::new(env.clone(), scratch.0.clone(), None, None, None);
+        assert_eq!(answerer.answering().unwrap().runtime.as_deref(), Some("local"));
+
+        let conv = scratch.0.join("conv");
+        std::fs::create_dir_all(&conv).unwrap();
+        let ask = |lane: &str, route: RoutePreference| {
+            let input = PassInput {
+                prompt: "Prompt".into(),
+                lane: lane.into(),
+                route,
+                history: Vec::new(),
+                persona: "Brief.".into(),
+                cwd: conv.clone(),
+                env: env.clone(),
+                abort: Abort::new(),
+                elicit: Arc::new(|_| ElicitationReply::Cancel),
+            };
+            let mut said = String::new();
+            answerer
+                .turn(&input, &mut |ev| {
+                    if let PassEvent::Text { delta, .. } = ev {
+                        said.push_str(&delta);
+                    }
+                })
+                .unwrap();
+            said
+        };
+
+        // 1. Coding/complex query (`RoutePreference::Cloud`) jumps straight to cloud even while `local` is idle and first in `modelOrder`.
+        assert_eq!(ask("l2", RoutePreference::Cloud), "FROM_CLOUD_CODEX");
+
+        // 2. While another lane occupies `local`:
+        answerer.active_local_turns.fetch_add(1, Ordering::Relaxed);
+        // - Unclassified (`Auto`) aside overflows to cloud so it stays responsive.
+        assert_eq!(ask("l3", RoutePreference::Auto), "FROM_CLOUD_CODEX");
+        // - Private/confidential (`Local`) query stays strictly on `local` and NEVER leaks to cloud!
+        assert_eq!(ask("l4", RoutePreference::Local), "FROM_LOCAL");
+        answerer.active_local_turns.fetch_sub(1, Ordering::Relaxed);
+
+        // 3. Explicit pin (`ghost model local`) overrides `RoutePreference::Cloud`.
+        answerer.choose_model(Some("local".into()));
+        assert_eq!(ask("l5", RoutePreference::Cloud), "FROM_LOCAL");
+
+        answerer.shut_down();
         llama.close();
     }
 }

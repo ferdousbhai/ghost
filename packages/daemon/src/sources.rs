@@ -107,19 +107,33 @@ pub fn file(dir: &Path) -> PathBuf {
     dir.join(FILE)
 }
 
+/// Per-lane sources file inside `conversation/`: `"main"` uses `.sources.jsonl`, side lanes use `.sources-<lane>.jsonl`.
+pub fn lane_file(dir: &Path, lane: &str) -> PathBuf {
+    if crate::lanes::is_primary(lane) || !crate::lanes::is_valid_lane_id(lane) { file(dir) } else { dir.join(format!(".sources-{lane}.jsonl")) }
+}
+
 /// Before a pass: nothing has been shown yet. The file is made empty and owner-only here, so every app appends
 /// to a private file whichever writes first: what they write is the owner's mail and messages, and an app that
 /// creates the file itself may use the default mode, which another app then rightly refuses to append to.
+#[cfg(test)]
 pub fn start(dir: &Path) {
+    start_file(&file(dir));
+}
+
+pub fn start_file(path: &Path) {
     use std::os::unix::fs::OpenOptionsExt;
-    let path = file(dir);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path);
 }
 
 /// What the apps said their commands showed, in the order they said it.
+#[cfg(test)]
 pub fn said(dir: &Path) -> Vec<Source> {
-    let Ok(file) = std::fs::File::open(file(dir)) else { return Vec::new() };
+    said_file(&file(dir))
+}
+
+pub fn said_file(path: &Path) -> Vec<Source> {
+    let Ok(file) = std::fs::File::open(path) else { return Vec::new() };
     // Bound total bytes read so a runaway app cannot blow up memory.
     let mut reader = BufReader::new(file.take((LINES * LINE * 2) as u64));
     let mut raw = Vec::new();

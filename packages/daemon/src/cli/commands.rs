@@ -122,7 +122,8 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
 
 /// `ghost stop`: stop the running turn, whichever client started it.
 pub fn stop_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let response = ctx.request("POST", "/api/conversation/stop", Some(&json!({})))?;
+    let body = if ctx.parsed.boolean("all") { json!({ "all": true }) } else { json!({}) };
+    let response = ctx.request("POST", "/api/conversation/stop", Some(&body))?;
     ctx.emit(&response, || Rendered::Secondary("Stopped.\n".to_string()));
     Ok(EXIT_SUCCESS)
 }

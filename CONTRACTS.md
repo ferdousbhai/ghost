@@ -71,7 +71,7 @@ Scoring, ranking, and actions:
 ### The widget
 
 Omarchy bar plugin (`packages/plugin`, id `ferdousbhai.ghost`) + edge completion glow (`Glow.qml`).
-- **State file**: `ghostd` atomically writes `$XDG_RUNTIME_DIR/ghost/state.json` (dir `0700`, file `0600`) on changes and every 30 s, deleting it on exit. Widget watches the file only (zero polling; age > 120 s = daemon away). Schema: `{ at, model, modelOrder, runtimes, decisionModel, running, doing, question, unread, inbox, forYou, restartNeeded }` (`doing` <= 200 chars, throttled ~1/s).
+- **State file**: `ghostd` atomically writes `$XDG_RUNTIME_DIR/ghost/state.json` (dir `0700`, file `0600`) on changes and every 30 s, deleting it on exit. Widget watches the file only (zero polling; age > 120 s = daemon away). Schema: `{ at, model, modelOrder, runtimes, decisionModel, running, runningCount, doing, question, unread, inbox, forYou, restartNeeded }` (`doing` <= 200 chars, throttled ~1/s).
 - **Visual states**: breathes `warning` while running; `urgent` when `question`, `unread`, or `forYou > 0`. Tooltip strips angle brackets to prevent markup injection.
 - **Interactions**: left-click summons `ghost-bar`; hover opens native `PopupCard` For you list (Refresh, left-click Open/Ask, right-click Ask, hover Snooze 24h + Done/Archive/Dismiss, inline errors, collapsible Handled-by-Ghost Undo drawer); right-click opens pinned settings card (active model/order/quota + reorder, decision model picker, open question, Stop, `restartNeeded` Restart, Tailscale link). All mutations invoke `ghost` CLI / `systemctl --user restart ghostd.service` as direct argv arrays (never via shell).
 

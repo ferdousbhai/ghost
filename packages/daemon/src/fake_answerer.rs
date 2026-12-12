@@ -92,6 +92,8 @@ pub(crate) struct FakeTurn {
 #[derive(Clone, Debug)]
 pub(crate) struct FakeCall {
     pub(crate) prompt: String,
+    pub(crate) lane: String,
+    pub(crate) route: crate::turn::RoutePreference,
     pub(crate) cwd: PathBuf,
     /// The environment its commands run with.
     pub(crate) env: Env,
@@ -106,6 +108,8 @@ pub(crate) struct Fake {
     named: Mutex<Option<String>>,
     /// The owner's runtime priority order.
     order: Mutex<Vec<crate::quota::RuntimeKind>>,
+    /// Whether `Local` is reported available alongside `Agy` (for testing local-vs-cloud decision routing).
+    local_available: Mutex<bool>,
     /// The decision model the owner named (`<provider>/<model>`), or None for local.
     decision_named: Mutex<Option<String>>,
     /// Optional canned decision response for tests.
@@ -119,9 +123,14 @@ impl Fake {
             calls: Seen::new(),
             named: Mutex::new(None),
             order: Mutex::new(crate::quota::DEFAULT_ORDER.to_vec()),
+            local_available: Mutex::new(false),
             decision_named: Mutex::new(None),
             decision_reply: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn set_local_available(&self, available: bool) {
+        *self.local_available.lock().unwrap() = available;
     }
 
     pub(crate) fn set_decision_reply(&self, reply: Result<crate::decision::DecisionResponse, String>) {
@@ -162,7 +171,14 @@ impl Fake {
 
 impl Answerer for Fake {
     fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
-        let call = FakeCall { prompt: input.prompt.clone(), cwd: input.cwd.clone(), env: input.env.clone(), persona: input.persona.clone() };
+        let call = FakeCall {
+            prompt: input.prompt.clone(),
+            lane: input.lane.clone(),
+            route: input.route,
+            cwd: input.cwd.clone(),
+            env: input.env.clone(),
+            persona: input.persona.clone(),
+        };
         let turn = self.enter(call, &input.abort)?;
         if let Some(question) = &turn.elicit {
             let reply = (input.elicit)(question.clone());
@@ -199,11 +215,12 @@ impl Answerer for Fake {
 
     fn runtimes(&self) -> Vec<crate::quota::RuntimeSummary> {
         let order = self.order.lock().unwrap().clone();
+        let local_ready = *self.local_available.lock().unwrap();
         order
             .into_iter()
             .map(|id| crate::quota::RuntimeSummary {
                 id,
-                available: id == crate::quota::RuntimeKind::Agy,
+                available: id == crate::quota::RuntimeKind::Agy || (local_ready && id == crate::quota::RuntimeKind::Local),
                 active: id == crate::quota::RuntimeKind::Agy,
                 exhausted: false,
                 remaining_percent: None,

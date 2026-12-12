@@ -455,7 +455,7 @@ Column {
         anchors.right: stopBtn.left
         anchors.rightMargin: Style.space(8)
         anchors.verticalCenter: parent.verticalCenter
-        text: card.widget.doing !== "" ? card.widget.doing : card.words.t("doing.thinking")
+        text: (card.widget.runningCount > 1 ? card.widget.runningCount + " · " : "") + (card.widget.doing !== "" ? card.widget.doing : card.words.t("doing.thinking"))
         font.family: card.widget.doing !== "" ? Style.font.monoFamily || Style.font.family : Style.font.family
         font.pixelSize: Style.font.bodySmall
         opacity: card.widget.doing !== "" ? 1 : card.faint

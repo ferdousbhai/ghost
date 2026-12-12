@@ -20,7 +20,7 @@ impl Drop for Scratch {
 const AT: &str = "2026-10-15T00:00:00Z";
 
 fn user_at(at: &str, text: &str) -> LogEntry {
-    LogEntry::User { at: at.to_string(), text: text.to_string(), origin: None }
+    LogEntry::User { at: at.to_string(), text: text.to_string(), origin: None, lane: None }
 }
 
 fn user(text: &str) -> LogEntry {
@@ -28,7 +28,7 @@ fn user(text: &str) -> LogEntry {
 }
 
 fn answer(at: &str, text: &str) -> LogEntry {
-    LogEntry::Assistant { at: at.to_string(), content: vec![AssistantPart::text(text)], error: None }
+    LogEntry::Assistant { at: at.to_string(), content: vec![AssistantPart::text(text)], error: None, lane: None }
 }
 
 fn command(at: &str, command: &str, output: &str, exit_code: Option<i32>, excluded: bool) -> LogEntry {
@@ -59,16 +59,17 @@ fn writes_each_entry_with_these_keys_in_this_order_and_reads_it_back() {
                     AssistantPart::Handoff { text: "Nothing open.".into(), covers: 9, notes: None },
                 ],
                 error: None,
+                lane: None,
             },
             r#"{"type":"assistant","at":"2026-11-25T08:21:20.123Z","content":[{"type":"handoff","text":"Waiting on the pier.","covers":4,"notes":"- boat.md"},{"type":"handoff","text":"Nothing open.","covers":9}]}"#,
         ),
         (user_at(at, "hé \"you\"\n🐈"), r#"{"type":"user","at":"2026-11-25T08:21:20.123Z","text":"hé \"you\"\n🐈"}"#),
         (
-            LogEntry::User { at: at.into(), text: "next".into(), origin: Some(Origin::FollowUp) },
+            LogEntry::User { at: at.into(), text: "next".into(), origin: Some(Origin::FollowUp), lane: None },
             r#"{"type":"user","at":"2026-11-25T08:21:20.123Z","text":"next","origin":"follow_up"}"#,
         ),
         (
-            LogEntry::User { at: at.into(), text: "go on".into(), origin: Some(Origin::Hook) },
+            LogEntry::User { at: at.into(), text: "go on".into(), origin: Some(Origin::Hook), lane: None },
             r#"{"type":"user","at":"2026-11-25T08:21:20.123Z","text":"go on","origin":"hook"}"#,
         ),
         (
@@ -87,12 +88,21 @@ fn writes_each_entry_with_these_keys_in_this_order_and_reads_it_back() {
                     AssistantPart::ToolCall { id: "c2".into(), name: "read".into(), arguments: json!({}), failed: true, output: None },
                 ],
                 error: None,
+                lane: None,
             },
             r#"{"type":"assistant","at":"2026-11-25T08:21:20.123Z","content":[{"type":"thinking","text":"List it first."},{"type":"text","text":"hi"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls","timeout":5},"output":"a.txt\nb.txt\n"},{"type":"toolCall","id":"c2","name":"read","arguments":{},"failed":true}]}"#,
         ),
         (
-            LogEntry::Assistant { at: at.into(), content: Vec::new(), error: Some("The model stopped.".into()) },
+            LogEntry::Assistant { at: at.into(), content: Vec::new(), error: Some("The model stopped.".into()), lane: None },
             r#"{"type":"assistant","at":"2026-11-25T08:21:20.123Z","content":[],"error":"The model stopped."}"#,
+        ),
+        (
+            LogEntry::User { at: at.into(), text: "flight?".into(), origin: None, lane: Some("l2".into()) },
+            r#"{"type":"user","at":"2026-11-25T08:21:20.123Z","text":"flight?","lane":"l2"}"#,
+        ),
+        (
+            LogEntry::Assistant { at: at.into(), content: vec![AssistantPart::text("NH848")], error: None, lane: Some("l2".into()) },
+            r#"{"type":"assistant","at":"2026-11-25T08:21:20.123Z","content":[{"type":"text","text":"NH848"}],"lane":"l2"}"#,
         ),
         (
             command(at, "pwd", "/tmp\n", Some(0), false),
@@ -155,6 +165,7 @@ fn stores_a_long_text_cut_to_the_limit_and_marks_it_truncated() {
                     output: None,
                 }],
                 error: None,
+                lane: None,
             },
         ],
     )
@@ -187,15 +198,18 @@ fn stores_a_long_text_cut_to_the_limit_and_marks_it_truncated() {
 
 #[test]
 fn an_assistant_error_and_a_hook_message_reach_the_transcript() {
-    let failed = LogEntry::Assistant { at: AT.into(), content: vec![AssistantPart::text("partial")], error: Some("The model stopped.".into()) };
+    let failed =
+        LogEntry::Assistant { at: AT.into(), content: vec![AssistantPart::text("partial")], error: Some("The model stopped.".into()), lane: None };
     assert_eq!(
         entry_messages(&failed, "e3", 0, 1)[0].to_json().to_string(),
         r#"{"role":"assistant","content":[{"type":"text","text":"partial"}],"entryId":"e3","errorMessage":"The model stopped."}"#
     );
-    let hook = LogEntry::User { at: AT.into(), text: "keep going".into(), origin: Some(Origin::Hook) };
+    let hook = LogEntry::User { at: AT.into(), text: "keep going".into(), origin: Some(Origin::Hook), lane: None };
     assert_eq!(entry_messages(&hook, "e4", 0, 1)[0].role, Role::Hook);
-    let follow_up = LogEntry::User { at: AT.into(), text: "later".into(), origin: Some(Origin::FollowUp) };
+    let follow_up = LogEntry::User { at: AT.into(), text: "later".into(), origin: Some(Origin::FollowUp), lane: None };
     assert_eq!(entry_messages(&follow_up, "e5", 0, 1)[0].role, Role::User);
+    let aside = LogEntry::User { at: AT.into(), text: "flight?".into(), origin: None, lane: Some("l2".into()) };
+    assert_eq!(entry_messages(&aside, "e6", 0, 1)[0].to_json()["lane"], json!("l2"));
 }
 
 // ── The preview ─────────────────────────────────────────────────────────
@@ -224,7 +238,7 @@ fn the_preview_skips_attachment_lines_and_names_a_message_of_photos_alone() {
 #[test]
 fn the_preview_ignores_messages_the_owner_did_not_type() {
     let at = "2026-10-05T00:00:00.000Z";
-    let state = log_state(&[LogEntry::User { at: at.into(), text: "Scheduled check now".into(), origin: Some(Origin::FollowUp) }]);
+    let state = log_state(&[LogEntry::User { at: at.into(), text: "Scheduled check now".into(), origin: Some(Origin::FollowUp), lane: None }]);
     assert_eq!((state.preview, state.message_count, state.active_at.as_deref()), (None, 1, Some(at)));
 }
 
@@ -300,7 +314,7 @@ fn a_text_holding_a_unicode_line_separator_is_one_entry() {
 #[test]
 fn append_log_normalizes_empty_assistant_error_to_none_on_disk() {
     let root = Scratch::new();
-    let entry = LogEntry::Assistant { at: AT.into(), content: vec![AssistantPart::text("ok")], error: Some(String::new()) };
+    let entry = LogEntry::Assistant { at: AT.into(), content: vec![AssistantPart::text("ok")], error: Some(String::new()), lane: None };
     append_log(&root.0, &[entry]).unwrap();
     let raw = std::fs::read_to_string(log_path(&root.0)).unwrap();
     assert!(!raw.contains("\"error\""), "{raw}");

@@ -28,6 +28,7 @@ mod home;
 pub mod http;
 mod identity;
 mod inbox;
+mod lanes;
 mod local_turn;
 mod log;
 mod notes;

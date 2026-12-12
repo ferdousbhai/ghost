@@ -16,8 +16,9 @@
 //!   across `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost`.
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, ElicitationReply, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard, read_session_file,
-    remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+    Answering, CANCEL_GRACE, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard,
+    read_session_file, remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line,
+    write_session_file,
 };
 use crate::xdg::documents_dir;
 use serde_json::{Value, json};
@@ -97,13 +98,13 @@ pub fn list_agent_models(env: &Env, search: &[String]) -> Result<Vec<ListedAgent
         .collect())
 }
 
-/// Read the persisted `agy` ACP session id from `conversation/.agy-session`, if valid.
+/// Read the persisted `agy` ACP session id from `conversation/.agy-session` (primary lane), if valid.
 pub fn read_session_id(conversation_dir: &Path) -> Option<String> {
     read_session_file(conversation_dir, SESSION_FILE)
 }
 
-pub fn has_session(conversation_dir: &Path) -> bool {
-    read_session_id(conversation_dir).is_some()
+pub fn has_session_for(conversation_dir: &Path, lane: &str) -> bool {
+    read_session_file(conversation_dir, &crate::lanes::session_file(SESSION_FILE, lane)).is_some()
 }
 
 /// Build ACP `session/prompt` content blocks: native `image` blocks for any validated
@@ -485,12 +486,13 @@ impl AcpClient {
 
     fn ensure_session(
         &mut self,
+        session_file: &str,
         persona: &str,
         chosen_model: Option<&str>,
         allow_new: bool,
         meta: &Arc<Mutex<AcpMeta>>,
     ) -> Result<Option<String>, String> {
-        let disk_session = read_session_id(&self.cwd);
+        let disk_session = read_session_file(&self.cwd, session_file);
 
         // Close any open session whose disk id was replaced/trashed or whose persona changed.
         if let Some(open_sid) = &self.session_id
@@ -509,7 +511,7 @@ impl AcpClient {
                         opened = Some((resolved, res));
                     }
                     Err(err) if allow_new && looks_like_missing_conversation(&err) => {
-                        remove_session_file(&self.cwd, SESSION_FILE);
+                        remove_session_file(&self.cwd, session_file);
                     }
                     Err(err) => return Err(err),
                 }
@@ -525,7 +527,7 @@ impl AcpClient {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "`agy acp` session/new did not return a sessionId.".to_string())?
                     .to_string();
-                write_session_file(&self.cwd, SESSION_FILE, &sid);
+                write_session_file(&self.cwd, session_file, &sid);
                 opened = Some((sid, res));
             }
             if let Some((sid, res)) = opened {
@@ -744,12 +746,12 @@ pub struct AgyBackend {
     env: Env,
     owner_home: PathBuf,
     meta: Arc<Mutex<AcpMeta>>,
-    client: Mutex<Option<AcpClient>>,
+    clients: LanePool<AcpClient>,
 }
 
 impl AgyBackend {
     pub fn new(env: Env, owner_home: PathBuf) -> Self {
-        Self { env, owner_home, meta: Arc::new(Mutex::new(AcpMeta::default())), client: Mutex::new(None) }
+        Self { env, owner_home, meta: Arc::new(Mutex::new(AcpMeta::default())), clients: LanePool::default() }
     }
 
     fn display_name_for(&self, id: &str) -> String {
@@ -798,17 +800,21 @@ impl AgyBackend {
             return Err(NO_MODEL.to_string());
         };
         let documents = documents_dir(&input.env, &self.owner_home);
-        let mut guard = self.client.lock().unwrap();
+        let session_file = crate::lanes::session_file(SESSION_FILE, &input.lane);
+        let slot = self.clients.slot(&input.lane);
+        let mut guard = slot.lock().unwrap();
 
         let client = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
-        let session_id = match client.ensure_session(&input.persona, model_id, true, &self.meta) {
+        let session_id = match client.ensure_session(&session_file, &input.persona, model_id, true, &self.meta) {
             Ok(Some(sid)) => sid,
             Ok(None) => return Err("Could not open an ACP session.".to_string()),
             Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
                 // Transparently respawn once if an idle ACP subprocess died before handling this pass.
                 *guard = None;
                 let fresh = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
-                fresh.ensure_session(&input.persona, model_id, true, &self.meta)?.ok_or_else(|| "Could not open an ACP session.".to_string())?
+                fresh
+                    .ensure_session(&session_file, &input.persona, model_id, true, &self.meta)?
+                    .ok_or_else(|| "Could not open an ACP session.".to_string())?
             }
             Err(err) => return Err(err),
         };
@@ -849,24 +855,19 @@ impl AgyBackend {
             return;
         }
         let documents = documents_dir(&self.env, &self.owner_home);
-        let mut guard = self.client.lock().unwrap();
+        let slot = self.clients.slot(crate::lanes::PRIMARY_LANE);
+        let mut guard = slot.lock().unwrap();
         if let Ok(client) = Self::ensure_connected(&mut guard, &agent, cwd, &documents, &self.env, &self.meta) {
-            let _ = client.ensure_session(persona, model_id, false, &self.meta);
+            let _ = client.ensure_session(SESSION_FILE, persona, model_id, false, &self.meta);
         }
     }
 
     pub fn reset_session(&self) {
-        let mut guard = self.client.lock().unwrap();
-        if let Some(client) = guard.as_mut() {
-            client.close_session(&self.meta);
-        }
-        // Drop the subprocess so `conversation/` can be moved to Trash without leaving a stale cwd inode.
-        *guard = None;
+        self.clients.for_each_clear(|client| client.close_session(&self.meta));
     }
 
     pub fn shut_down(&self) {
-        let mut guard = self.client.lock().unwrap();
-        *guard = None;
+        self.clients.clear();
     }
 }
 
@@ -1067,6 +1068,8 @@ for raw in sys.stdin:
         let mut events = Vec::new();
         let input = PassInput {
             prompt: format!("![image]({att_rel})\nNEED_PERM FAIL_TOOL"),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: "Be concise.".into(),
             cwd: conv.clone(),
@@ -1134,6 +1137,8 @@ for raw in sys.stdin:
         let mut events = Vec::new();
         let input = PassInput {
             prompt: "ASK_PIER".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: String::new(),
             cwd: conv.clone(),
@@ -1186,6 +1191,8 @@ for raw in sys.stdin:
         write_session_file(&conv, SESSION_FILE, "stale-session");
         let input = PassInput {
             prompt: "Hi".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: String::new(),
             cwd: conv.clone(),

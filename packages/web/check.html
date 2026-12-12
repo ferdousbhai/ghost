@@ -188,6 +188,16 @@ try {
   same(fy, [{ kind: "inbox", key: "f1.inbox", text: "Curated.\n<for-you>\n[handle · mail] Dana: Lunch?\n</for-you>" }], "curated For you context folds like inbox");
   equal(new Set(items.map((item) => item.key)).size, items.length, "bubble keys repeat");
 
+  // Interleaved parallel lanes: a reply directly after its own prompt has no replyTo; an out-of-order reply gets one.
+  const parallel = thread([
+    { role: "user", entryId: "p1", content: [text("Refactor daemon\nwith details")] },
+    { role: "user", entryId: "p2", lane: "l2", content: [text("What time is the ferry?")] },
+    { role: "assistant", entryId: "p3", lane: "l2", content: [text("At 9:10.")] },
+    { role: "assistant", entryId: "p4", content: [text("Refactored.")] },
+  ]);
+  equal(parallel[2].replyTo, undefined, "consecutive aside reply needs no replyTo");
+  equal(parallel[3].replyTo, "Refactor daemon", "interleaved main reply carries first-line replyTo");
+
   // An open question's answers are buttons: the last bubble says the question without them numbered under it.
   const piers = [{ label: "The north pier", description: "Ten minutes' walk" }, { label: "The south pier" }], listed = "1. The north pier: Ten minutes' walk\n2. The south pier";
   equal(withoutAnswers(`I found two.\n\nWhich pier?\n\n${listed}\n`, piers), "I found two.\n\nWhich pier?", "the numbered answers under a question");
