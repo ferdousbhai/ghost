@@ -1,6 +1,6 @@
 //! The bar: a prompt near the bottom of the screen and, above it, what the owner asked with the whole of what the
-//! ghost answers, over whatever else is on screen. Nothing of it stays: the prompt goes when a question is sent,
-//! the answer when the owner presses Escape or clicks off it, and summoning the bar brings the prompt back.
+//! ghost answers, over whatever else is on screen. The prompt stays ready for a follow-up or parallel aside while
+//! Ghost works and once it answers; Escape or clicking off shrinks a live turn to a capsule or hides a finished one.
 //!
 //! It is a layer-shell surface where the compositor has them, and a plain undecorated window where it has not
 //! (scripted QA's broadway display). Text is typed into it by whatever types into the focused field, so Omarchy's
@@ -2170,16 +2170,16 @@ impl Bar {
         });
     }
 
-    /// The prompt has done its work; the answer keeps the keyboard, for the bar's keys.
+    /// The prompt has done its work: clear what was sent, and keep the composer visible and focused for a follow-up or aside.
     fn sent(&self) {
         self.entry.set_text("");
-        self.entry.set_visible(false);
-        if let Some(root) = self.window.child() {
-            root.grab_focus();
+        if !self.away.get() {
+            self.entry.set_visible(true);
+            self.entry.grab_focus();
         }
     }
 
-    /// The turn's stream has ended: all it said is drawn, and the conversation read again.
+    /// The turn's stream has ended: all it said is drawn, the composer stays ready, and the conversation is read again.
     fn ended(self: &Rc<Self>) {
         *self.live.borrow_mut() = None;
         *self.live_lane.borrow_mut() = None;
@@ -2192,7 +2192,12 @@ impl Bar {
             self.note("", false);
         }
         // An answer that ended off screen is still to be seen.
-        self.seen.set(self.window.is_visible() && !self.away.get());
+        let visible = self.window.is_visible() && !self.away.get();
+        self.seen.set(visible);
+        if visible {
+            self.entry.set_visible(true);
+            self.entry.grab_focus();
+        }
         let this = self.clone();
         glib::spawn_future_local(async move { this.settle().await });
     }
