@@ -116,6 +116,23 @@ try {
   equal(toolCall("Grep", { pattern: "TODO" }), "Searching: TODO", "Claude Grep");
   equal(toolCall("Glob", { pattern: "**/*.rs" }), "Finding files: **/*.rs", "Claude Glob");
   equal(toolCall("WebFetch", { url: "https://example.com" }), "Fetching https://example.com", "Claude WebFetch");
+  equal(toolCall("Skill", { skill: "cloudmail" }), "Using skill: cloudmail", "Claude Skill");
+  equal(toolCall("LSP", { operation: "goToDefinition", filePath: "/repo/src/lib.rs" }), "Code lookup (goToDefinition): lib.rs", "Claude LSP");
+  equal(toolCall("ToolSearch", { query: "mcp" }), "Loading tool: mcp", "Claude ToolSearch");
+  equal(toolCall("Monitor", { description: "build logs" }), "Monitoring: build logs", "Claude Monitor");
+  equal(toolCall("EnterPlanMode", {}), "Entering plan mode", "Claude EnterPlanMode");
+  equal(toolCall("ExitPlanMode", {}), "Reviewing plan", "Claude ExitPlanMode");
+  equal(toolCall("EnterWorktree", { name: "fix-ui" }), "Opening worktree: fix-ui", "Claude EnterWorktree");
+  equal(toolCall("PushNotification", { title: "Build green" }), "Sending alert: Build green", "Claude PushNotification");
+  equal(toolCall("image_generation", { prompt: "harbor" }), "Generating image: harbor", "Codex image_generation");
+  equal(toolCall("sleep", { duration_ms: 5000 }), "Waiting 5s", "Codex sleep");
+  equal(toolCall("review_mode", { review: "PR #9", exited: false }), "Reviewing: PR #9", "Codex review_mode enter");
+  equal(toolCall("review_mode", { review: "PR #9", exited: true }), "Finished review: PR #9", "Codex review_mode exit");
+  equal(toolCall("manage_task", { action: "create", subject: "Check inbox" }), "Creating task: Check inbox", "Claude TaskCreate");
+  equal(toolCall("manage_subagents", { action: "wait" }), "Waiting on subagent", "Codex collab wait");
+  equal(toolCall("schedule", { action: "list" }), "Listing schedules", "Claude CronList");
+  equal(toolCall("schedule", { action: "delete", id: "j1" }), "Deleting schedule j1", "Claude CronDelete");
+  equal(toolCall("github:search_issues", {}), "github: search_issues", "MCP tool label");
   equal(toolCall("Agent", { description: "Audit code" }), "Subagent: Audit code", "Claude Agent");
   same(stepsOf("update_steps", { steps: [{ title: "One", status: "done" }, { title: "Two", status: "in_progress" }] }),
     [{ title: "One", status: "done", glyph: "✓" }, { title: "Two", status: "in_progress", glyph: "▸" }], "stepsOf checklist");
@@ -201,10 +218,11 @@ try {
     { type: "thinking", delta: " The note" }, { type: "thinking", delta: " says." },
     { type: "thinking", delta: "\nRetrying, 1 of 3: 529 overloaded" },
     { type: "thinking", delta: "Handing off: updating the notes and writing a handoff note…\n" },
+    { type: "thinking", delta: "Claude quota reached; switching to Codex…" },
     { type: "tool_execution_start", id: "c1", toolName: "bash", arguments: { command: "cat note" } },
     { type: "tool_execution_update", id: "c1", summary: "ni" },
   ].map((ev) => fold(live, ev));
-  same(notices.filter(Boolean), ["Loading the local model…", "Retrying, 1 of 3: 529 overloaded", "Handing off: updating the notes and writing a handoff note…"], "a notice is not reasoning, wherever it comes");
+  same(notices.filter(Boolean), ["Loading the local model…", "Retrying, 1 of 3: 529 overloaded", "Handing off: updating the notes and writing a handoff note…", "Claude quota reached; switching to Codex…"], "a notice is not reasoning, wherever it comes");
   same(thread(live).at(-1).steps, [{ type: "thinking", text: "The note says." }, { type: "call", kind: "bash", asks: false, line: "$ cat note", output: "ni", running: true }], "a command while it runs");
   for (const ev of [
     { type: "tool_execution_end", id: "c1", toolName: "bash", isError: false, summary: "nine", output: "nine\n" },

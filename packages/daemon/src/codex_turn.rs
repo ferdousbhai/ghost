@@ -8,9 +8,11 @@
 //!   `thread/start` and `thread/resume` (re-resuming whenever `instructions.md`
 //!   or the active decision model changes).
 //! - Sends validated conversation image attachments as native `localImage` turn
-//!   inputs, maps `item/tool/requestUserInput` server requests to Ghost's live
-//!   mid-turn elicitation flow, auto-accepts approval requests, and normalizes
-//!   tool items into Ghost's shared UI/Sources contract.
+//!   inputs, maps `item/tool/requestUserInput`, `mcpServer/elicitation/request`,
+//!   and `delivery: "async"` `agentMessage.questions` (answered via `turn/steer`)
+//!   to Ghost's live mid-turn elicitation flow, maps `turn/plan/updated` to
+//!   Ghost's `update_steps` checklist, auto-accepts approval requests, and
+//!   normalizes all tool items into Ghost's shared UI/Sources contract.
 use crate::clock;
 use crate::env::{Env, var, which};
 use crate::turn::{
@@ -172,12 +174,12 @@ fn build_turn_input(cwd: &Path, prompt: &str) -> Vec<Value> {
 }
 
 /// Normalize Codex `app-server` tool items into Ghost's shared UI/Sources/Documents contract.
-/// Returns `None` for non-tool items (`userMessage`, `agentMessage`, `reasoning`).
+/// Returns `None` for non-tool items (`userMessage`, `agentMessage`, `reasoning`, `plan`, etc.).
 fn normalize_codex_item(item: &Value) -> Option<(String, String, Value)> {
     let kind = item["type"].as_str()?;
     let id = item["id"].as_str().filter(|s| !s.is_empty()).unwrap_or("tool").to_string();
     match kind {
-        "userMessage" | "agentMessage" | "reasoning" | "plan" | "contextCompaction" => None,
+        "userMessage" | "agentMessage" | "reasoning" | "plan" | "contextCompaction" | "hookPrompt" | "functionCallOutput" => None,
         "commandExecution" => {
             let mut obj = Map::new();
             if let Some(cmd) = item["command"].as_str() {
@@ -212,13 +214,91 @@ fn normalize_codex_item(item: &Value) -> Option<(String, String, Value)> {
             Some((id, "read_file".to_string(), Value::Object(obj)))
         }
         "collabAgentToolCall" => {
+            let tool = item["tool"].as_str().unwrap_or("");
+            let prompt = item["prompt"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            match tool {
+                "listAgents" => Some((id, "manage_subagents".to_string(), json!({ "action": "list" }))),
+                "closeAgent" | "interruptAgent" => Some((id, "manage_subagents".to_string(), json!({ "action": "kill" }))),
+                "wait" => Some((id, "manage_subagents".to_string(), json!({ "action": "wait" }))),
+                "sendInput" | "sendMessage" => {
+                    let mut obj = Map::new();
+                    let recipient = item["receiverThreadIds"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(Value::as_str)
+                        .or_else(|| item["receiverAgentPath"].as_str())
+                        .unwrap_or("subagent");
+                    obj.insert("recipient".to_string(), json!(recipient));
+                    if let Some(p) = prompt {
+                        obj.insert("description".to_string(), json!(p));
+                    }
+                    Some((id, "send_message".to_string(), Value::Object(obj)))
+                }
+                _ => {
+                    let mut obj = Map::new();
+                    let role = match tool {
+                        "spawnAgent" | "" => "subagent",
+                        "resumeAgent" => "resume subagent",
+                        "followupTask" => "follow-up task",
+                        other => other,
+                    };
+                    obj.insert("role".to_string(), json!(role));
+                    if let Some(p) = prompt {
+                        obj.insert("description".to_string(), json!(p));
+                    }
+                    Some((id, "invoke_subagent".to_string(), Value::Object(obj)))
+                }
+            }
+        }
+        "subAgentActivity" => {
             let mut obj = Map::new();
-            let role = item["tool"].as_str().unwrap_or("subagent");
-            obj.insert("role".to_string(), json!(role));
-            if let Some(p) = item["prompt"].as_str() {
-                obj.insert("description".to_string(), json!(p));
+            let path = item["agentPath"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let activity = item["kind"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            match (path, activity) {
+                (Some(p), Some(k)) => {
+                    obj.insert("description".to_string(), json!(format!("{p}: {k}")));
+                }
+                (Some(p), None) => {
+                    obj.insert("role".to_string(), json!(p));
+                }
+                (None, Some(k)) => {
+                    obj.insert("description".to_string(), json!(k));
+                }
+                (None, None) => {
+                    obj.insert("role".to_string(), json!("subagent"));
+                }
             }
             Some((id, "invoke_subagent".to_string(), Value::Object(obj)))
+        }
+        "imageGeneration" => {
+            let mut obj = Map::new();
+            if let Some(p) = item["revisedPrompt"].as_str().or_else(|| item["prompt"].as_str()) {
+                obj.insert("prompt".to_string(), json!(p));
+            }
+            Some((id, "image_generation".to_string(), Value::Object(obj)))
+        }
+        "sleep" => {
+            let mut obj = Map::new();
+            if let Some(ms) = item["durationMs"].as_u64() {
+                obj.insert("duration_ms".to_string(), json!(ms));
+            }
+            Some((id, "sleep".to_string(), Value::Object(obj)))
+        }
+        "enteredReviewMode" => {
+            let mut obj = Map::new();
+            if let Some(r) = item["review"].as_str() {
+                obj.insert("review".to_string(), json!(r));
+            }
+            obj.insert("exited".to_string(), json!(false));
+            Some((id, "review_mode".to_string(), Value::Object(obj)))
+        }
+        "exitedReviewMode" => {
+            let mut obj = Map::new();
+            if let Some(r) = item["review"].as_str() {
+                obj.insert("review".to_string(), json!(r));
+            }
+            obj.insert("exited".to_string(), json!(true));
+            Some((id, "review_mode".to_string(), Value::Object(obj)))
         }
         "mcpToolCall" => {
             let server = item["server"].as_str().unwrap_or("mcp");
@@ -233,6 +313,32 @@ fn normalize_codex_item(item: &Value) -> Option<(String, String, Value)> {
         }
         other => Some((id, other.to_string(), if item.is_object() { item.clone() } else { json!({}) })),
     }
+}
+
+fn extract_async_questions(item: &Value) -> Option<&[Value]> {
+    if item["type"].as_str() != Some("agentMessage") {
+        return None;
+    }
+    item["questions"].as_array().filter(|q| !q.is_empty()).map(Vec::as_slice)
+}
+
+fn normalize_codex_plan_steps(params: &Value) -> Option<Vec<Value>> {
+    let items = params["plan"].as_array()?;
+    let steps: Vec<Value> = items
+        .iter()
+        .filter_map(|entry| {
+            let title = entry["step"].as_str().map(str::trim).filter(|s| !s.is_empty())?;
+            let status = match entry["status"].as_str().unwrap_or("pending") {
+                "inProgress" | "in_progress" => "in_progress",
+                "completed" | "done" => "done",
+                "skipped" => "skipped",
+                "failed" => "failed",
+                _ => "pending",
+            };
+            Some(json!({ "title": title, "status": status }))
+        })
+        .collect();
+    (!steps.is_empty()).then_some(steps)
 }
 
 fn extract_completed_item_output(item: &Value, streamed_output: Option<&str>) -> (String, bool) {
@@ -269,6 +375,14 @@ fn extract_completed_item_output(item: &Value, streamed_output: Option<&str>) ->
                 .unwrap_or_default();
             let ok = item["success"].as_bool().unwrap_or(!failed_status);
             (out, !ok || failed_status)
+        }
+        Some("imageGeneration") => {
+            let out = item["revisedPrompt"].as_str().or_else(|| item["result"].as_str()).unwrap_or("").to_string();
+            (out, failed_status)
+        }
+        Some("enteredReviewMode" | "exitedReviewMode") => {
+            let out = item["review"].as_str().unwrap_or("").to_string();
+            (out, failed_status)
         }
         _ => (streamed_output.unwrap_or("").to_string(), failed_status),
     }
@@ -322,6 +436,9 @@ fn handle_approval_request(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) {
         }
         "item/tool/requestUserInput" => {
             let _ = write_ndjson_line(stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": id, "result": { "answers": {} } }));
+        }
+        "mcpServer/elicitation/request" => {
+            let _ = write_ndjson_line(stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": id, "result": { "action": "decline" } }));
         }
         _ => {
             let _ = write_ndjson_line(
@@ -387,6 +504,34 @@ struct CodexClient {
     loaded_persona: String,
 }
 
+fn elicit_async_question(
+    item_id: String,
+    raw_questions: &[Value],
+    input: &PassInput,
+    started_tools: &mut HashSet<String>,
+    ended_tools: &mut HashSet<String>,
+    on_event: &mut dyn FnMut(PassEvent),
+) -> Option<String> {
+    let question = OwnerQuestion::from_codex_async_questions(item_id.clone(), raw_questions, clock::now_iso())?;
+    if started_tools.insert(item_id.clone()) {
+        on_event(PassEvent::ToolStart { id: item_id.clone(), name: "ask_question".to_string(), args: json!({ "questions": raw_questions }) });
+    }
+    match (input.elicit)(question.clone()) {
+        ElicitationReply::Accept { content, summary } => {
+            if ended_tools.insert(item_id) {
+                on_event(PassEvent::ToolEnd { id: question.id.clone(), is_error: false, output: summary });
+            }
+            Some(question.format_reply_for_model(&content))
+        }
+        ElicitationReply::Cancel => {
+            if ended_tools.insert(item_id) {
+                on_event(PassEvent::ToolEnd { id: question.id, is_error: false, output: "Cancelled.".to_string() });
+            }
+            (!input.abort.is_aborted()).then(|| "The owner cancelled the question.".to_string())
+        }
+    }
+}
+
 impl CodexClient {
     fn spawn(codex: &Path, cwd: &Path, env: &Env, meta: &Arc<Mutex<CodexMeta>>) -> Result<Self, String> {
         let mut child_env = env.clone();
@@ -425,7 +570,14 @@ impl CodexClient {
             loaded_persona: String::new(),
         };
 
-        client.call_control("initialize", json!({ "clientInfo": { "name": "ghost", "version": crate::VERSION } }), meta)?;
+        client.call_control(
+            "initialize",
+            json!({
+                "clientInfo": { "name": "ghost", "version": crate::VERSION },
+                "capabilities": { "experimentalApi": true }
+            }),
+            meta,
+        )?;
         let stdin_arc = client.stdin_arc()?;
         write_ndjson_line(&stdin_arc, "codex app-server", &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }))?;
         if let Ok(models) = client.call_control("model/list", json!({}), meta) {
@@ -510,7 +662,10 @@ impl CodexClient {
         obj.insert("sandbox".to_string(), json!("danger-full-access"));
         let trimmed = persona.trim();
         if !trimmed.is_empty() {
-            obj.insert("developerInstructions".to_string(), json!(trimmed));
+            let bridged = format!(
+                "{trimmed}\n\nNote: Use your native user-input question tool (or structured question choices) whenever the instructions say `ask_question`."
+            );
+            obj.insert("developerInstructions".to_string(), json!(bridged));
         }
         if let Some(m) = model_id {
             obj.insert("model".to_string(), json!(m));
@@ -565,6 +720,46 @@ impl CodexClient {
         Ok(tid)
     }
 
+    fn send_turn_start(&mut self, thread_id: &str, prompt_text: &str, model_id: Option<&str>, cwd: &Path) -> Result<u64, String> {
+        let mut params = Map::new();
+        params.insert("threadId".to_string(), json!(thread_id));
+        params.insert("input".to_string(), Value::Array(build_turn_input(cwd, prompt_text)));
+        if let Some(m) = model_id {
+            params.insert("model".to_string(), json!(m));
+        }
+        self.send_request("turn/start", Value::Object(params))
+    }
+
+    fn send_turn_steer(&mut self, thread_id: &str, turn_id: &str, text: &str) -> Result<u64, String> {
+        self.send_request(
+            "turn/steer",
+            json!({
+                "threadId": thread_id,
+                "expectedTurnId": turn_id,
+                "input": [{ "type": "text", "text": text }],
+            }),
+        )
+    }
+
+    fn dispatch_async_reply(
+        &mut self,
+        thread_id: &str,
+        reply_text: String,
+        active_turn_id: &Mutex<Option<String>>,
+        suppress_next_sleep: &mut bool,
+        pending_steer: &mut Option<(u64, String)>,
+        deferred_reply: &mut Option<String>,
+    ) {
+        *suppress_next_sleep = true;
+        if let Some(tid) = active_turn_id.lock().unwrap().clone() {
+            if let Ok(req_id) = self.send_turn_steer(thread_id, &tid, &reply_text) {
+                *pending_steer = Some((req_id, reply_text));
+            }
+        } else {
+            *deferred_reply = Some(reply_text);
+        }
+    }
+
     fn run_turn(
         &mut self,
         thread_id: &str,
@@ -574,13 +769,7 @@ impl CodexClient {
         meta: &Arc<Mutex<CodexMeta>>,
         on_event: &mut dyn FnMut(PassEvent),
     ) -> Result<bool, String> {
-        let mut params = Map::new();
-        params.insert("threadId".to_string(), json!(thread_id));
-        params.insert("input".to_string(), Value::Array(build_turn_input(&input.cwd, prompt_text)));
-        if let Some(m) = model_id {
-            params.insert("model".to_string(), json!(m));
-        }
-        let start_req_id = self.send_request("turn/start", Value::Object(params))?;
+        let mut start_req_id = self.send_turn_start(thread_id, prompt_text, model_id, &input.cwd)?;
         let stdin = self.stdin_arc()?;
         let pid = self.pid;
         let finished = Arc::new(AtomicBool::new(false));
@@ -612,6 +801,15 @@ impl CodexClient {
         let mut started_tools: HashSet<String> = HashSet::new();
         let mut ended_tools: HashSet<String> = HashSet::new();
         let mut streamed_text_items: HashSet<String> = HashSet::new();
+        let mut async_question_items: HashSet<String> = HashSet::new();
+        let mut pending_async_items: HashSet<String> = HashSet::new();
+        let mut suppressed_tools: HashSet<String> = HashSet::new();
+        let mut suppress_next_sleep = false;
+        let mut pending_steer: Option<(u64, String)> = None;
+        let mut deferred_reply: Option<String> = None;
+        let mut steered_turn_ended = false;
+        let mut ignored_turn_ids: HashSet<String> = HashSet::new();
+        let mut plan_seq: u64 = 0;
         let mut tool_outputs: HashMap<String, String> = HashMap::new();
         let mut latest_usage: Option<Usage> = None;
         let mut last_error: Option<String> = None;
@@ -649,51 +847,133 @@ impl CodexClient {
                 }
                 if let Some(tid) = msg["result"]["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
                     *active_turn_id.lock().unwrap() = Some(tid.to_string());
+                    if let Some(reply_text) = deferred_reply.take()
+                        && let Ok(req_id) = self.send_turn_steer(thread_id, tid, &reply_text)
+                    {
+                        pending_steer = Some((req_id, reply_text));
+                    }
                 }
                 continue;
             }
 
-            // Server → client JSON-RPC requests (`item/tool/requestUserInput`, approval prompts).
-            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
-                if msg["method"].as_str() == Some("item/tool/requestUserInput") {
-                    let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
-                    let call_id = msg["params"]["itemId"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("codex-ask-{rpc_id}"));
-                    if let Some(question) = OwnerQuestion::from_codex_request(call_id.clone(), &msg["params"], clock::now_iso()) {
-                        if started_tools.insert(call_id.clone()) {
-                            on_event(PassEvent::ToolStart { id: call_id.clone(), name: "ask_question".to_string(), args: msg["params"].clone() });
-                        }
-                        match (input.elicit)(question.clone()) {
-                            ElicitationReply::Accept { content, summary } => {
-                                let answers = question.to_codex_answers(&content);
-                                let _ = write_ndjson_line(
-                                    &stdin,
-                                    "codex app-server",
-                                    &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": answers } }),
-                                );
-                                if ended_tools.insert(call_id.clone()) {
-                                    on_event(PassEvent::ToolEnd { id: call_id, is_error: false, output: summary });
-                                }
-                            }
-                            ElicitationReply::Cancel => {
-                                let _ = write_ndjson_line(
-                                    &stdin,
-                                    "codex app-server",
-                                    &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": {} } }),
-                                );
-                                if ended_tools.insert(call_id.clone()) {
-                                    on_event(PassEvent::ToolEnd { id: call_id, is_error: false, output: "Cancelled.".to_string() });
-                                }
-                            }
-                        }
-                    } else {
-                        let _ =
-                            write_ndjson_line(&stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": {} } }));
+            // Response to an in-flight `turn/steer` answering an async question.
+            if let Some((steer_req_id, _)) = &pending_steer
+                && msg["id"].as_u64() == Some(*steer_req_id)
+                && msg.get("method").is_none()
+            {
+                let (_, reply_text) = pending_steer.take().unwrap();
+                if msg.get("error").is_some_and(|v| !v.is_null()) {
+                    // The original turn ended before our steer arrived (e.g. Codex's sleep timed out);
+                    // continue seamlessly on the same thread with a fresh turn/start.
+                    if let Some(old_tid) = active_turn_id.lock().unwrap().take() {
+                        ignored_turn_ids.insert(old_tid);
                     }
-                    continue;
+                    steered_turn_ended = false;
+                    match self.send_turn_start(thread_id, &reply_text, model_id, &input.cwd) {
+                        Ok(new_req_id) => start_req_id = new_req_id,
+                        Err(err) => {
+                            eof_broken = true;
+                            if !input.abort.is_aborted() {
+                                outcome = Err(err);
+                            }
+                            break;
+                        }
+                    }
+                } else if steered_turn_ended {
+                    break;
+                }
+                continue;
+            }
+
+            // Server → client JSON-RPC requests (`item/tool/requestUserInput`, `mcpServer/elicitation/request`, approvals).
+            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
+                match msg["method"].as_str() {
+                    Some("item/tool/requestUserInput") => {
+                        let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        let call_id = msg["params"]["itemId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("codex-ask-{rpc_id}"));
+                        if let Some(question) = OwnerQuestion::from_codex_request(call_id.clone(), &msg["params"], clock::now_iso()) {
+                            if started_tools.insert(call_id.clone()) {
+                                on_event(PassEvent::ToolStart { id: call_id.clone(), name: "ask_question".to_string(), args: msg["params"].clone() });
+                            }
+                            match (input.elicit)(question.clone()) {
+                                ElicitationReply::Accept { content, summary } => {
+                                    let answers = question.to_codex_answers(&content);
+                                    let _ = write_ndjson_line(
+                                        &stdin,
+                                        "codex app-server",
+                                        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": answers } }),
+                                    );
+                                    if ended_tools.insert(call_id.clone()) {
+                                        on_event(PassEvent::ToolEnd { id: call_id, is_error: false, output: summary });
+                                    }
+                                }
+                                ElicitationReply::Cancel => {
+                                    let _ = write_ndjson_line(
+                                        &stdin,
+                                        "codex app-server",
+                                        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": {} } }),
+                                    );
+                                    if ended_tools.insert(call_id.clone()) {
+                                        on_event(PassEvent::ToolEnd { id: call_id, is_error: false, output: "Cancelled.".to_string() });
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = write_ndjson_line(
+                                &stdin,
+                                "codex app-server",
+                                &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": {} } }),
+                            );
+                        }
+                        continue;
+                    }
+                    Some("mcpServer/elicitation/request") => {
+                        let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                        let call_id = msg["params"]["elicitationId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("codex-elicit-{rpc_id}"));
+                        if let Some(question) = OwnerQuestion::from_elicitation(call_id.clone(), &msg["params"], clock::now_iso()) {
+                            if started_tools.insert(call_id.clone()) {
+                                on_event(PassEvent::ToolStart { id: call_id.clone(), name: "ask_question".to_string(), args: msg["params"].clone() });
+                            }
+                            match (input.elicit)(question) {
+                                ElicitationReply::Accept { content, summary } => {
+                                    let _ = write_ndjson_line(
+                                        &stdin,
+                                        "codex app-server",
+                                        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "accept", "content": content } }),
+                                    );
+                                    if ended_tools.insert(call_id.clone()) {
+                                        on_event(PassEvent::ToolEnd { id: call_id, is_error: false, output: summary });
+                                    }
+                                }
+                                ElicitationReply::Cancel => {
+                                    let _ = write_ndjson_line(
+                                        &stdin,
+                                        "codex app-server",
+                                        &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "cancel" } }),
+                                    );
+                                    if ended_tools.insert(call_id.clone()) {
+                                        on_event(PassEvent::ToolEnd { id: call_id, is_error: false, output: "Cancelled.".to_string() });
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = write_ndjson_line(
+                                &stdin,
+                                "codex app-server",
+                                &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "decline" } }),
+                            );
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
                 handle_approval_request(&stdin, &msg);
                 continue;
@@ -708,13 +988,28 @@ impl CodexClient {
                 "turn/started" => {
                     if let Some(tid) = params["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
                         *active_turn_id.lock().unwrap() = Some(tid.to_string());
+                        if let Some(reply_text) = deferred_reply.take()
+                            && let Ok(req_id) = self.send_turn_steer(thread_id, tid, &reply_text)
+                        {
+                            pending_steer = Some((req_id, reply_text));
+                        }
+                    }
+                }
+                "turn/plan/updated" => {
+                    if let Some(steps) = normalize_codex_plan_steps(params) {
+                        plan_seq += 1;
+                        let id = format!("codex-plan-{plan_seq}");
+                        on_event(PassEvent::ToolStart { id: id.clone(), name: "update_steps".to_string(), args: json!({ "steps": steps }) });
+                        on_event(PassEvent::ToolEnd { id, is_error: false, output: String::new() });
                     }
                 }
                 "item/agentMessage/delta" => {
                     if let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty()) {
                         let item_id = params["itemId"].as_str().unwrap_or("msg").to_string();
-                        streamed_text_items.insert(item_id.clone());
-                        on_event(PassEvent::Text { block: format!("x-{item_id}"), delta: delta.to_string() });
+                        if !async_question_items.contains(&item_id) && !pending_async_items.contains(&item_id) {
+                            streamed_text_items.insert(item_id.clone());
+                            on_event(PassEvent::Text { block: format!("x-{item_id}"), delta: delta.to_string() });
+                        }
                     }
                 }
                 "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -724,7 +1019,32 @@ impl CodexClient {
                     }
                 }
                 "item/started" => {
-                    if let Some((id, name, args)) = normalize_codex_item(&params["item"])
+                    let item = &params["item"];
+                    let item_id = item["id"].as_str().filter(|s| !s.is_empty()).unwrap_or("").to_string();
+                    if item["type"].as_str() == Some("agentMessage") {
+                        let qid = if item_id.is_empty() { "codex-async-ask".to_string() } else { item_id };
+                        if let Some(raw_qs) = extract_async_questions(item) {
+                            async_question_items.insert(qid.clone());
+                            pending_async_items.remove(&qid);
+                            if let Some(reply_text) = elicit_async_question(qid, raw_qs, input, &mut started_tools, &mut ended_tools, on_event) {
+                                self.dispatch_async_reply(
+                                    thread_id,
+                                    reply_text,
+                                    &active_turn_id,
+                                    &mut suppress_next_sleep,
+                                    &mut pending_steer,
+                                    &mut deferred_reply,
+                                );
+                            }
+                        } else if item["delivery"].as_str() == Some("async") {
+                            pending_async_items.insert(qid);
+                        }
+                    } else if item["type"].as_str() == Some("sleep") && suppress_next_sleep {
+                        suppress_next_sleep = false;
+                        if !item_id.is_empty() {
+                            suppressed_tools.insert(item_id);
+                        }
+                    } else if let Some((id, name, args)) = normalize_codex_item(item)
                         && started_tools.insert(id.clone())
                     {
                         on_event(PassEvent::ToolStart { id, name, args });
@@ -742,15 +1062,46 @@ impl CodexClient {
                         }
                     }
                 }
+                "item/mcpToolCall/progress" => {
+                    let item_id = params["itemId"].as_str().unwrap_or("").to_string();
+                    if !item_id.is_empty()
+                        && let Some(message) = params["message"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        tool_outputs.insert(item_id.clone(), message.to_string());
+                        if started_tools.contains(&item_id) {
+                            on_event(PassEvent::ToolUpdate { id: item_id, output: message.to_string() });
+                        }
+                    }
+                }
                 "item/completed" => {
                     let item = &params["item"];
                     let item_id = item["id"].as_str().unwrap_or("").to_string();
                     if item["type"].as_str() == Some("agentMessage") {
-                        if !streamed_text_items.contains(&item_id)
+                        pending_async_items.remove(&item_id);
+                        if async_question_items.contains(&item_id) {
+                            // Already elicited via Ghost's question UI; do not duplicate as prose.
+                        } else if let Some(raw_qs) = extract_async_questions(item) {
+                            let qid = if item_id.is_empty() { "codex-async-ask".to_string() } else { item_id };
+                            async_question_items.insert(qid.clone());
+                            if let Some(reply_text) = elicit_async_question(qid, raw_qs, input, &mut started_tools, &mut ended_tools, on_event) {
+                                self.dispatch_async_reply(
+                                    thread_id,
+                                    reply_text,
+                                    &active_turn_id,
+                                    &mut suppress_next_sleep,
+                                    &mut pending_steer,
+                                    &mut deferred_reply,
+                                );
+                            }
+                        } else if !streamed_text_items.contains(&item_id)
                             && let Some(text) = item["text"].as_str().filter(|s| !s.is_empty())
                         {
                             on_event(PassEvent::Text { block: format!("x-{item_id}"), delta: text.to_string() });
                         }
+                    } else if suppressed_tools.remove(&item_id) {
+                        // Internal post-question sleep already suppressed.
+                    } else if item["type"].as_str() == Some("sleep") && suppress_next_sleep {
+                        suppress_next_sleep = false;
                     } else if let Some((id, name, args)) = normalize_codex_item(item) {
                         if started_tools.insert(id.clone()) {
                             on_event(PassEvent::ToolStart { id: id.clone(), name, args });
@@ -779,10 +1130,39 @@ impl CodexClient {
                     }
                 }
                 "turn/completed" => {
-                    finished.store(true, Ordering::SeqCst);
                     if let Some(u) = latest_usage.take() {
                         on_event(PassEvent::Usage(u));
                     }
+                    let completed_id = params["turn"]["id"].as_str().map(str::to_string);
+                    if completed_id.as_deref().is_some_and(|id| ignored_turn_ids.contains(id)) {
+                        continue;
+                    }
+                    if pending_steer.is_some() {
+                        steered_turn_ended = true;
+                        if let Some(cid) = completed_id {
+                            ignored_turn_ids.insert(cid);
+                        }
+                        continue;
+                    }
+                    if let Some(reply_text) = deferred_reply.take() {
+                        if let Some(cid) = completed_id {
+                            ignored_turn_ids.insert(cid);
+                        }
+                        match self.send_turn_start(thread_id, &reply_text, model_id, &input.cwd) {
+                            Ok(new_req_id) => {
+                                start_req_id = new_req_id;
+                                continue;
+                            }
+                            Err(err) => {
+                                eof_broken = true;
+                                if !input.abort.is_aborted() {
+                                    outcome = Err(err);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    finished.store(true, Ordering::SeqCst);
                     if !input.abort.is_aborted() {
                         match params["turn"]["status"].as_str() {
                             Some("completed") => {}
@@ -1051,5 +1431,241 @@ for line in sys.stdin:
         assert!(crate::quota::looks_like_quota_error(&err), "{err}");
 
         backend.shut_down();
+    }
+
+    const FAKE_CODEX_EXTENDED: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+thread_id = "thr-ext"
+turn_seq = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        assert params.get("capabilities", {}).get("experimentalApi") is True
+        send({"id": rid, "result": {"userAgent": "codex-test/2.0"}})
+    elif method == "initialized":
+        pass
+    elif method == "model/list":
+        send({"id": rid, "result": {"data": [{"id": "gpt-6-luna", "displayName": "GPT-6 Luna", "isDefault": True}]}})
+    elif method == "thread/start":
+        assert "Use your native user-input question tool" in params.get("developerInstructions", "")
+        send({"id": rid, "result": {"thread": {"id": thread_id}}})
+    elif method == "thread/resume":
+        send({"id": rid, "result": {"thread": {"id": thread_id}}})
+    elif method == "turn/start":
+        turn_seq += 1
+        tid = f"turn-{turn_seq}"
+        send({"id": rid, "result": {"turn": {"id": tid, "status": "inProgress"}}})
+        items = params.get("input") or []
+        text = next((i["text"] for i in items if i["type"] == "text"), "")
+        if "async-steer" in text:
+            # Emulates real Codex 0.177.0 delivery: "async" questions + sleep + turn/steer wake.
+            send({"method": "item/started", "params": {"item": {
+                "type": "agentMessage", "id": "am-q1", "delivery": "async", "text": "",
+                "questions": [{"title": "Tea or coffee?", "options": ["Tea", "Coffee"]}]
+            }}})
+            send({"method": "item/agentMessage/delta", "params": {"itemId": "am-q1", "delta": "Tea or coffee?\n- Tea\n- Coffee"}})
+            send({"method": "item/completed", "params": {"item": {
+                "type": "agentMessage", "id": "am-q1", "delivery": "async",
+                "text": "Tea or coffee?\n- Tea\n- Coffee",
+                "questions": [{"title": "Tea or coffee?", "options": ["Tea", "Coffee"]}]
+            }}})
+            send({"method": "item/started", "params": {"item": {"type": "sleep", "id": "slp-1", "durationMs": 30000}}})
+            steer = json.loads(sys.stdin.readline())
+            assert steer["method"] == "turn/steer"
+            assert steer["params"]["expectedTurnId"] == tid
+            picked = steer["params"]["input"][0]["text"]
+            send({"id": steer["id"], "result": {"turnId": tid}})
+            send({"method": "item/completed", "params": {"item": {"type": "sleep", "id": "slp-1", "durationMs": 30000}}})
+            send({"method": "item/agentMessage/delta", "params": {"itemId": "am-ans", "delta": f"Brewing {picked}!"}})
+            send({"method": "turn/completed", "params": {"turn": {"id": tid, "status": "completed"}}})
+        elif "async-timeout" in text:
+            # Sleep expires and turn/completed fires BEFORE turn/steer arrives; client must fall back to turn/start.
+            send({"method": "item/started", "params": {"item": {
+                "type": "agentMessage", "id": "am-q2", "delivery": "async", "text": "",
+                "questions": [{"title": "Tea or coffee?", "options": ["Tea", "Coffee"]}]
+            }}})
+            send({"method": "item/completed", "params": {"item": {
+                "type": "agentMessage", "id": "am-q2", "delivery": "async",
+                "text": "Tea or coffee?", "questions": [{"title": "Tea or coffee?", "options": ["Tea", "Coffee"]}]
+            }}})
+            send({"method": "turn/completed", "params": {"turn": {"id": tid, "status": "completed"}}})
+        elif text == "Coffee":
+            # Continuation turn/start after failed turn/steer!
+            send({"method": "item/agentMessage/delta", "params": {"itemId": "am-cont", "delta": "Continued with Coffee!"}})
+            send({"method": "turn/completed", "params": {"turn": {"id": tid, "status": "completed"}}})
+        elif "plan-and-mcp" in text:
+            send({"method": "turn/plan/updated", "params": {
+                "threadId": thread_id, "turnId": tid,
+                "plan": [
+                    {"step": "Check files", "status": "completed"},
+                    {"step": "Run search", "status": "inProgress"},
+                    {"step": "Summarize", "status": "pending"}
+                ]
+            }})
+            send({"method": "item/started", "params": {"item": {
+                "type": "mcpToolCall", "id": "mcp-1", "server": "docs", "tool": "search", "arguments": {"q": "rust"}
+            }}})
+            send({"method": "item/mcpToolCall/progress", "params": {"itemId": "mcp-1", "message": "Indexing 50%"}})
+            send({"id": "el-1", "method": "mcpServer/elicitation/request", "params": {
+                "elicitationId": "e-1", "mode": "form", "message": "Choose region",
+                "requestedSchema": {"type": "object", "properties": {"region": {"type": "string", "title": "Region", "enum": ["us", "eu"]}}}
+            }})
+            reply = json.loads(sys.stdin.readline())
+            assert reply["result"]["action"] == "accept"
+            picked_region = reply["result"]["content"]["region"]
+            send({"method": "item/completed", "params": {"item": {
+                "type": "mcpToolCall", "id": "mcp-1", "server": "docs", "tool": "search", "status": "completed",
+                "result": {"content": [{"type": "text", "text": f"region={picked_region}"}]}
+            }}})
+            send({"method": "item/agentMessage/delta", "params": {"itemId": "am-done", "delta": f"Done ({picked_region})"}})
+            send({"method": "turn/completed", "params": {"turn": {"id": tid, "status": "completed"}}})
+    elif method == "turn/steer":
+        # Reached in the async-timeout scenario because turn-1 already completed.
+        send({"id": rid, "error": {"code": -32000, "message": "No active turn to steer"}})
+"#;
+
+    #[test]
+    fn handles_async_questions_steer_fallback_plans_and_mcp_elicitation() {
+        let s = Scratch::new();
+        let script = s.write_script(FAKE_CODEX_EXTENDED);
+        let env = s.env(&script);
+        let backend = CodexBackend::new(env.clone());
+        let conv = s.0.join("conversation");
+
+        // 1. Live async question answered via turn/steer (no duplicate prose, post-question sleep suppressed).
+        let input_tea = PassInput {
+            prompt: "async-steer".into(),
+            history: Vec::new(),
+            persona: "Be brief.".into(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            abort: Abort::new(),
+            elicit: Arc::new(|q| {
+                assert_eq!(q.text, "Tea or coffee?");
+                assert_eq!(q.questions[0].options.len(), 2);
+                let mut content = Map::new();
+                content.insert("q1".to_string(), json!("1"));
+                ElicitationReply::Accept { content, summary: "Tea".into() }
+            }),
+        };
+        let mut events = Vec::new();
+        backend.turn(None, "async-steer", &input_tea, &mut |ev| events.push(ev)).unwrap();
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "ask_question")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { output, .. } if output == "Tea")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta == "Brewing Tea!")));
+        assert!(!events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta.contains("Tea or coffee?"))));
+        assert!(!events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "sleep")));
+
+        // 2. Async question when Codex's sleep timed out before turn/steer -> continuation turn/start.
+        let input_coffee = PassInput {
+            prompt: "async-timeout".into(),
+            history: Vec::new(),
+            persona: "Be brief.".into(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| {
+                let mut content = Map::new();
+                content.insert("q1".to_string(), json!("2"));
+                ElicitationReply::Accept { content, summary: "Coffee".into() }
+            }),
+        };
+        let mut cont_events = Vec::new();
+        backend.turn(None, "async-timeout", &input_coffee, &mut |ev| cont_events.push(ev)).unwrap();
+        assert!(cont_events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta == "Continued with Coffee!")));
+
+        // 3. turn/plan/updated -> update_steps checklist, item/mcpToolCall/progress -> ToolUpdate, mcpServer/elicitation/request -> ask_question.
+        let input_mcp = PassInput {
+            prompt: "plan-and-mcp".into(),
+            history: Vec::new(),
+            persona: "Be brief.".into(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            abort: Abort::new(),
+            elicit: Arc::new(|q| {
+                assert_eq!(q.questions[0].id, "region");
+                let mut content = Map::new();
+                content.insert("region".to_string(), json!("eu"));
+                ElicitationReply::Accept { content, summary: "eu".into() }
+            }),
+        };
+        let mut mcp_events = Vec::new();
+        backend.turn(None, "plan-and-mcp", &input_mcp, &mut |ev| mcp_events.push(ev)).unwrap();
+        assert!(mcp_events.iter().any(|e| matches!(
+            e,
+            PassEvent::ToolStart { name, args, .. }
+            if name == "update_steps"
+                && args["steps"][0]["status"] == "done"
+                && args["steps"][1]["status"] == "in_progress"
+                && args["steps"][2]["status"] == "pending"
+        )));
+        assert!(mcp_events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "docs:search")));
+        assert!(mcp_events.iter().any(|e| matches!(e, PassEvent::ToolUpdate { output, .. } if output == "Indexing 50%")));
+        assert!(mcp_events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "ask_question")));
+        assert!(mcp_events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta == "Done (eu)")));
+
+        backend.shut_down();
+    }
+
+    #[test]
+    fn normalizes_all_codex_thread_items() {
+        assert!(normalize_codex_item(&json!({"type": "hookPrompt", "id": "h1"})).is_none());
+        assert!(normalize_codex_item(&json!({"type": "functionCallOutput", "id": "f1"})).is_none());
+
+        let (_, name, args) = normalize_codex_item(&json!({"type": "collabAgentToolCall", "id": "c1", "tool": "listAgents"})).unwrap();
+        assert_eq!(name, "manage_subagents");
+        assert_eq!(args["action"], "list");
+
+        let (_, name, args) = normalize_codex_item(&json!({"type": "collabAgentToolCall", "id": "c2", "tool": "wait"})).unwrap();
+        assert_eq!(name, "manage_subagents");
+        assert_eq!(args["action"], "wait");
+
+        let (_, name, args) = normalize_codex_item(&json!({"type": "collabAgentToolCall", "id": "c3", "tool": "closeAgent"})).unwrap();
+        assert_eq!(name, "manage_subagents");
+        assert_eq!(args["action"], "kill");
+
+        let (_, name, args) = normalize_codex_item(&json!({
+            "type": "collabAgentToolCall", "id": "c4", "tool": "sendInput", "receiverThreadIds": ["worker-2"], "prompt": "check logs"
+        }))
+        .unwrap();
+        assert_eq!(name, "send_message");
+        assert_eq!(args["recipient"], "worker-2");
+
+        let (_, name, args) = normalize_codex_item(&json!({
+            "type": "subAgentActivity", "id": "sa1", "agentPath": "reviewer", "kind": "reading"
+        }))
+        .unwrap();
+        assert_eq!(name, "invoke_subagent");
+        assert_eq!(args["description"], "reviewer: reading");
+
+        let (_, name, args) = normalize_codex_item(&json!({
+            "type": "imageGeneration", "id": "ig1", "revisedPrompt": "sunset pier"
+        }))
+        .unwrap();
+        assert_eq!(name, "image_generation");
+        assert_eq!(args["prompt"], "sunset pier");
+
+        let (_, name, args) = normalize_codex_item(&json!({"type": "sleep", "id": "s1", "durationMs": 5000})).unwrap();
+        assert_eq!(name, "sleep");
+        assert_eq!(args["duration_ms"], 5000);
+
+        let (_, name, args) = normalize_codex_item(&json!({"type": "enteredReviewMode", "id": "r1", "review": "PR #9"})).unwrap();
+        assert_eq!(name, "review_mode");
+        assert_eq!(args["exited"], false);
+
+        let (_, name, args) = normalize_codex_item(&json!({"type": "exitedReviewMode", "id": "r2", "review": "PR #9"})).unwrap();
+        assert_eq!(name, "review_mode");
+        assert_eq!(args["exited"], true);
     }
 }

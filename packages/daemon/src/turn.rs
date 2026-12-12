@@ -169,6 +169,28 @@ fn parse_enum_options(prop: &Value) -> Vec<QuestionOption> {
     out
 }
 
+fn parse_question_options(raw_options: Option<&Value>) -> Vec<QuestionOption> {
+    let mut options = Vec::new();
+    let Some(opt_list) = raw_options.and_then(Value::as_array) else { return options };
+    for opt in opt_list {
+        let (label, description) = match opt {
+            Value::String(s) => (s.trim().to_string(), None),
+            Value::Object(obj) => {
+                let l = obj.get("label").or_else(|| obj.get("title")).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
+                let d = obj.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                (l, d)
+            }
+            _ => continue,
+        };
+        if label.is_empty() {
+            continue;
+        }
+        let value = (options.len() + 1).to_string();
+        options.push(QuestionOption { value, label, description });
+    }
+    options
+}
+
 impl OwnerQuestion {
     /// Convenience constructor for a single-question single-select prompt (used in tests and helpers).
     pub fn single(id: impl Into<String>, text: impl Into<String>, options: Vec<QuestionOption>, asked_at: impl Into<String>) -> Self {
@@ -196,26 +218,7 @@ impl OwnerQuestion {
                 .or_else(|| raw.get("multiSelect"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut options = Vec::new();
-            if let Some(opt_list) = raw.get("options").and_then(Value::as_array) {
-                for opt in opt_list {
-                    let (label, description) = match opt {
-                        Value::String(s) => (s.trim().to_string(), None),
-                        Value::Object(obj) => {
-                            let l =
-                                obj.get("label").or_else(|| obj.get("title")).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
-                            let d = obj.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-                            (l, d)
-                        }
-                        _ => continue,
-                    };
-                    if label.is_empty() {
-                        continue;
-                    }
-                    let value = (options.len() + 1).to_string();
-                    options.push(QuestionOption { value, label, description });
-                }
-            }
+            let options = parse_question_options(raw.get("options"));
             let qid = format!("q{}", questions.len() + 1);
             let other_key = Some(format!("{qid}_other"));
             questions.push(QuestionItem { id: qid, text, multi_select, options, other_key });
@@ -280,17 +283,8 @@ impl OwnerQuestion {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("q{}", idx + 1));
-            let mut options = Vec::new();
-            if let Some(opt_list) = raw.get("options").and_then(Value::as_array) {
-                for opt in opt_list {
-                    let Some(label) = opt.get("label").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else { continue };
-                    let description = opt.get("description").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-                    let value = (options.len() + 1).to_string();
-                    options.push(QuestionOption { value, label: label.to_string(), description });
-                }
-            }
-            let allow_other = raw.get("isOther").and_then(Value::as_bool).unwrap_or(true);
-            let other_key = (allow_other || options.is_empty()).then(|| format!("{qid}_other"));
+            let options = parse_question_options(raw.get("options"));
+            let other_key = Some(format!("{qid}_other"));
             questions.push(QuestionItem { id: qid, text, multi_select: false, options, other_key });
         }
         if questions.is_empty() {
@@ -298,6 +292,37 @@ impl OwnerQuestion {
         }
         let text = questions[0].text.clone();
         Some(Self { id, text, questions, asked_at })
+    }
+
+    /// Build an [`OwnerQuestion`] from Codex `app-server`'s `delivery: "async"` `agentMessage.questions`
+    /// array: `[{ title: "...", options?: ["..."] }]`.
+    pub fn from_codex_async_questions(id: String, raw_list: &[Value], asked_at: String) -> Option<Self> {
+        let mut questions = Vec::new();
+        for raw in raw_list {
+            let text = raw.get("title").or_else(|| raw.get("question")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+            let options = parse_question_options(raw.get("options"));
+            let qid = format!("q{}", questions.len() + 1);
+            let other_key = Some(format!("{qid}_other"));
+            questions.push(QuestionItem { id: qid, text, multi_select: false, options, other_key });
+        }
+        if questions.is_empty() {
+            return None;
+        }
+        let text = questions[0].text.clone();
+        Some(Self { id, text, questions, asked_at })
+    }
+
+    /// Build an interactive plan-approval [`OwnerQuestion`] (used by Claude Code's `ExitPlanMode`).
+    pub fn plan_approval(id: String, summary: Option<&str>, asked_at: String) -> Self {
+        let text = match summary.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => format!("Approve this plan?\n{}", clip(s.to_string(), 320)),
+            None => "Approve this plan?".to_string(),
+        };
+        let options = vec![
+            QuestionOption { value: "approve".into(), label: "Approve plan".into(), description: Some("Proceed with execution".into()) },
+            QuestionOption { value: "revise".into(), label: "Revise plan".into(), description: Some("Or type specific changes below".into()) },
+        ];
+        Self::single(id, text, options, asked_at)
     }
 
     /// Format an accepted reply as Codex `item/tool/requestUserInput` response `answers`:
@@ -1156,7 +1181,7 @@ pub trait Answerer: Send + Sync {
     }
 }
 
-// ── Shared 15-tool formatting (`agy` tools) ──────────────────────────────
+// ── Shared multi-runtime tool formatting (`local`, `agy`, `claude`, `codex`) ─
 
 /// Status of one checklist item from `update_steps`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1251,7 +1276,7 @@ fn clip(s: String, max: usize) -> String {
     if text::len(&s) > max { format!("{}…", text::prefix(&s, max.saturating_sub(1))) } else { s }
 }
 
-/// Concise human-readable status line for any of the 15 default `agy` tools (or unknown future tools).
+/// Concise human-readable status line for tools across all four runtimes (`local`, `agy`, `claude`, `codex`).
 /// Shared across `ghostd` (`state.json` `doing`), `ghost-bar`, `ghost say`, and `ghost show`.
 pub fn call_shown(name: &str, args: &Value) -> String {
     match name {
@@ -1313,6 +1338,59 @@ pub fn call_shown(name: &str, args: &Value) -> String {
             Some(u) => clip(format!("Fetching {u}"), 200),
             None => "Fetching web page".to_string(),
         },
+        "Skill" => match first_line(args, &["skill", "name"]) {
+            Some(s) => clip(format!("Using skill: {s}"), 200),
+            None => "Using skill".to_string(),
+        },
+        "LSP" => match (first_line(args, &["operation"]), first_line(args, &["filePath", "file_path", "path"])) {
+            (Some(op), Some(p)) => format!("Code lookup ({op}): {}", short_path(&p)),
+            (Some(op), None) => format!("Code lookup ({op})"),
+            _ => "Code lookup".to_string(),
+        },
+        "ToolSearch" => match first_line(args, &["query"]) {
+            Some(q) => clip(format!("Loading tool: {q}"), 200),
+            None => "Loading tools".to_string(),
+        },
+        "Monitor" => match first_line(args, &["description", "command"]) {
+            Some(d) => clip(format!("Monitoring: {d}"), 200),
+            None => "Monitoring process".to_string(),
+        },
+        "EnterPlanMode" => "Entering plan mode".to_string(),
+        "ExitPlanMode" => "Reviewing plan".to_string(),
+        "EnterWorktree" => match first_line(args, &["name"]) {
+            Some(n) => format!("Opening worktree: {n}"),
+            None => "Opening worktree".to_string(),
+        },
+        "ExitWorktree" => "Leaving worktree".to_string(),
+        "PushNotification" => match first_line(args, &["title", "message"]) {
+            Some(t) => clip(format!("Sending alert: {t}"), 200),
+            None => "Sending alert".to_string(),
+        },
+        "RemoteTrigger" => match first_line(args, &["name", "id", "action"]) {
+            Some(t) => clip(format!("Remote trigger: {t}"), 200),
+            None => "Running remote trigger".to_string(),
+        },
+        "McpTaskCheck" => "Checking MCP task".to_string(),
+        "ReportFindings" => "Reporting findings".to_string(),
+        "DesignSync" => "Syncing design".to_string(),
+        "SendToProject" | "SendToProjectContext" => match first_line(args, &["project", "target", "message"]) {
+            Some(t) => clip(format!("Sending to project: {t}"), 200),
+            None => "Sending to project".to_string(),
+        },
+        "image_generation" => match first_line(args, &["prompt", "revisedPrompt"]) {
+            Some(p) => clip(format!("Generating image: {p}"), 200),
+            None => "Generating image".to_string(),
+        },
+        "sleep" => match args.get("duration_ms").or_else(|| args.get("durationMs")).and_then(Value::as_u64) {
+            Some(ms) if ms >= 1_000 => format!("Waiting {}s", ms.div_ceil(1_000)),
+            _ => "Waiting…".to_string(),
+        },
+        "review_mode" => match (args.get("exited").and_then(Value::as_bool), first_line(args, &["review"])) {
+            (Some(true), Some(r)) => clip(format!("Finished review: {r}"), 200),
+            (Some(true), None) => "Finished review".to_string(),
+            (_, Some(r)) => clip(format!("Reviewing: {r}"), 200),
+            _ => "Reviewing changes".to_string(),
+        },
         "Agent" | "Task" => match first_line(args, &["description", "subagent_type"]) {
             Some(d) => clip(format!("Subagent: {d}"), 200),
             None => "Running subagent".to_string(),
@@ -1333,16 +1411,21 @@ pub fn call_shown(name: &str, args: &Value) -> String {
         },
         "manage_task" => {
             let action = first_line(args, &["Action", "action"]).unwrap_or_default();
-            let id = first_line(args, &["TaskId", "task_id"]);
-            match (action.as_str(), id) {
-                ("list", _) => "Listing background tasks".to_string(),
-                ("status", Some(id)) => format!("Checking task {id}"),
-                ("status", None) => "Checking background task".to_string(),
-                ("send_input", Some(id)) => format!("Sending input to task {id}"),
-                ("send_input", None) => "Sending task input".to_string(),
-                ("kill", Some(id)) => format!("Stopping task {id}"),
-                ("kill", None) => "Stopping background task".to_string(),
-                (a, _) if !a.is_empty() => format!("Task: {a}"),
+            let id = first_line(args, &["TaskId", "task_id", "id"]);
+            let subject = first_line(args, &["subject", "description"]);
+            match (action.as_str(), id, subject) {
+                ("list", _, _) => "Listing background tasks".to_string(),
+                ("create", _, Some(s)) => clip(format!("Creating task: {s}"), 200),
+                ("create", _, None) => "Creating task".to_string(),
+                ("update", Some(id), Some(s)) => clip(format!("Updating task {id}: {s}"), 200),
+                ("update", Some(id), None) => format!("Updating task {id}"),
+                ("status" | "get", Some(id), _) => format!("Checking task {id}"),
+                ("status" | "get", None, _) => "Checking background task".to_string(),
+                ("send_input", Some(id), _) => format!("Sending input to task {id}"),
+                ("send_input", None, _) => "Sending task input".to_string(),
+                ("kill", Some(id), _) => format!("Stopping task {id}"),
+                ("kill", None, _) => "Stopping background task".to_string(),
+                (a, _, _) if !a.is_empty() => format!("Task: {a}"),
                 _ => "Managing task".to_string(),
             }
         }
@@ -1350,7 +1433,7 @@ pub fn call_shown(name: &str, args: &Value) -> String {
             Some(n) => format!("Defining subagent: {n}"),
             None => "Defining subagent".to_string(),
         },
-        "invoke_subagent" => match first_line(args, &["Role", "role", "TypeName", "type_name"]) {
+        "invoke_subagent" => match first_line(args, &["description", "Role", "role", "TypeName", "type_name"]) {
             Some(role) => clip(format!("Subagent: {role}"), 200),
             None => "Running subagent".to_string(),
         },
@@ -1358,17 +1441,28 @@ pub fn call_shown(name: &str, args: &Value) -> String {
             Some("list") => "Listing subagents".to_string(),
             Some("kill") => "Stopping subagent".to_string(),
             Some("kill_all") => "Stopping all subagents".to_string(),
+            Some("wait") => "Waiting on subagent".to_string(),
             Some(a) => format!("Subagents: {a}"),
             None => "Managing subagents".to_string(),
         },
-        "send_message" => match first_line(args, &["Recipient", "recipient"]) {
+        "send_message" => match first_line(args, &["Recipient", "recipient", "to"]) {
             Some(to) => clip(format!("Messaging {to}"), 200),
             None => "Sending message".to_string(),
         },
         "schedule" => {
-            let cron = first_line(args, &["CronExpression", "cron_expression"]);
+            match first_line(args, &["action", "Action"]).as_deref() {
+                Some("list") => return "Listing schedules".to_string(),
+                Some("delete") => {
+                    return match first_line(args, &["id", "job_id"]) {
+                        Some(id) => format!("Deleting schedule {id}"),
+                        None => "Deleting schedule".to_string(),
+                    };
+                }
+                _ => {}
+            }
+            let cron = first_line(args, &["CronExpression", "cron_expression", "cron"]);
             let dur = args.get("DurationSeconds").or_else(|| args.get("duration_seconds")).and_then(Value::as_u64);
-            let prompt = first_line(args, &["Prompt", "prompt"]);
+            let prompt = first_line(args, &["Prompt", "prompt", "reason"]);
             let when = match (cron, dur) {
                 (Some(c), _) => Some(c),
                 (None, Some(s)) => Some(format!("{s}s")),
@@ -1381,7 +1475,7 @@ pub fn call_shown(name: &str, args: &Value) -> String {
                 (None, None) => "Scheduling task".to_string(),
             }
         }
-        "run_workflow" => match first_line(args, &["Description", "description"]) {
+        "run_workflow" => match first_line(args, &["Description", "description", "name"]) {
             Some(desc) => clip(format!("Workflow: {desc}"), 200),
             None => match first_line(args, &["ScriptPath", "script_path"]) {
                 Some(path) => format!("Workflow: {}", short_path(&path)),
@@ -1409,6 +1503,8 @@ pub fn call_shown(name: &str, args: &Value) -> String {
         other => {
             if let Some(desc) = first_line(args, &["description", "toolSummary"]) {
                 clip(desc, 200)
+            } else if let Some((server, tool)) = other.split_once(':') {
+                clip(format!("{server}: {tool}"), 200)
             } else if !other.is_empty() {
                 other.to_string()
             } else {
