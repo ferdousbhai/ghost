@@ -6,3 +6,7 @@
 
 /sw.js
   Cache-Control: no-cache
+
+/og-card.png
+  ! Cache-Control
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
