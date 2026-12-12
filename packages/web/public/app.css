@@ -251,6 +251,9 @@ main > * { max-width: 46rem; margin-inline: auto; }
 .question button small { display: block; font-size: .8rem; font-weight: 400; opacity: .8; }
 .queue span { font-size: .8rem; color: var(--dim); background: var(--surface); border: 1px dashed var(--line); border-radius: 1rem; padding: .15rem .7rem; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue span::before { content: "next: "; color: var(--faint); font-family: var(--mono); font-size: .7rem; }
+.queue span.steering::before { content: "steering: "; }
+.queue span button { margin-left: .5rem; font: inherit; font-size: .72rem; color: var(--text); background: none; border: 1px solid var(--line); border-radius: 1rem; padding: 0 .5rem; cursor: pointer; }
+.queue span button:disabled { cursor: default; opacity: .7; }
 
 #status { font-family: var(--mono); font-size: .75rem; color: var(--rose); padding: .3rem 1rem 0; text-align: center; }
 #status:empty { display: none; }

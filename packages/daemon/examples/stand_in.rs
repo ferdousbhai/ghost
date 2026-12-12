@@ -383,9 +383,20 @@ fn agy_acp() {
                 }
 
                 let noting = prompt.contains(NOTE_FOR);
+                let mut req_id = req_id;
                 if prompt.contains(WAIT_FOR) {
                     let until = std::time::Instant::now() + WAIT;
                     while std::time::Instant::now() < until && !cancelled.load(Ordering::SeqCst) {
+                        // A second prompt steers the turn, as `agy acp` takes one: the first is answered, and the
+                        // turn carries on under the second, with no more to wait for.
+                        if let Ok(steer) = rx.try_recv()
+                            && steer["method"].as_str() == Some("session/prompt")
+                            && let Some(id) = steer.get("id").cloned()
+                        {
+                            emit(&json!({ "jsonrpc": "2.0", "id": req_id, "result": { "stopReason": "end_turn" } }));
+                            req_id = id;
+                            break;
+                        }
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }

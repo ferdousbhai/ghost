@@ -8,7 +8,8 @@
 {"do":"key","keys":"Return"}
 {"do":"wait","role":"text-box","name":"Chat with your ghost","text":"","focused":true}
 # On screen, the turn it waits behind says so, as long as it runs.
-{"do":"wait","role":"label","name":"Thinking… · Queued: Is the pier far?","visible":true}
+{"do":"wait","role":"label","name":"Queued: Is the pier far?","visible":true}
+{"do":"wait","role":"button","name":"Steer: Is the pier far?","visible":true}
 {"do":"shot","path":"qa-bar-queued.png"}
 # Once the turn it waited behind is done, it is asked and answered.
 {"do":"wait","role":"label","name":"Is the pier far?","visible":true,"timeout_ms":40000}

@@ -309,6 +309,7 @@ impl GhostAnswerer {
             persona: input.persona.clone(),
             cwd: input.cwd.clone(),
             env: input.env.clone(),
+            steer: input.steer.clone(),
             abort: input.abort.clone(),
             elicit: input.elicit.clone(),
         };
@@ -381,7 +382,7 @@ impl Answerer for GhostAnswerer {
                 for (idx, rt) in candidates.iter().copied().enumerate() {
                     let mut saw_output = false;
                     let mut wrapped = |ev: PassEvent| {
-                        if matches!(ev, PassEvent::Text { .. } | PassEvent::ToolStart { .. }) {
+                        if matches!(ev, PassEvent::Text { .. } | PassEvent::ToolStart { .. } | PassEvent::Taken(_)) {
                             saw_output = true;
                         }
                         on_event(ev);
@@ -686,6 +687,7 @@ mod tests {
             persona: "Brief.".into(),
             cwd: conv,
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
@@ -846,6 +848,7 @@ for line in sys.stdin:
             persona: "Brief.".into(),
             cwd: conv,
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
@@ -891,6 +894,80 @@ for line in sys.stdin:
         assert_eq!(said_l2, "CODEX:Flight?");
         assert!(has_codex_session(&input_l2.cwd, "l2"));
         assert!(!said_l2.contains("Remember blue ferry"));
+        answerer.shut_down();
+    }
+
+    #[test]
+    fn a_pass_that_took_a_steered_message_is_never_rerun_on_another_runtime_without_it() {
+        let scratch = EngineScratch::new(None);
+        let usage_dir = scratch.0.join("state/omarchy/agents/usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        for (agent, percent) in [("agy", 1.0), ("claude", 0.1), ("codex", 0.1)] {
+            let limits = json!([{ "label": "Session (5-hour)", "percent": percent, "resetsAt": "2099-01-01T00:00:00Z" }]);
+            std::fs::write(usage_dir.join(format!("{agent}.json")), json!({ "schemaVersion": 1, "limits": limits }).to_string()).unwrap();
+        }
+        // Claude takes the steered message, then hits its limit.
+        let fake_claude = scratch.0.join("fake-claude");
+        write_exec(
+            &fake_claude,
+            r#"#!/usr/bin/env python3
+import json, sys
+users = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        print(json.dumps({"type":"control_response","response":{"subtype":"success","request_id":msg["request_id"],"response":{"models":[]}}}), flush=True)
+    elif msg.get("type") == "user":
+        users += 1
+        print(json.dumps({"type":"user","message":msg["message"],"uuid":msg.get("uuid"),"isReplay":True}), flush=True)
+        if users == 1:
+            print(json.dumps({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}}), flush=True)
+            print(json.dumps({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Hm."}}}), flush=True)
+        if users == 2:
+            print(json.dumps({"type":"result","subtype":"error_during_execution","is_error":True,"result":"You've hit your limit"}), flush=True)
+"#,
+        );
+        let fake_codex = scratch.0.join("fake-codex");
+        write_exec(&fake_codex, "#!/bin/sh\nexit 1\n");
+        let env = Env::from([
+            ("GHOST_AGENT".into(), scratch.0.join("no-agy").to_string_lossy().into_owned()),
+            ("GHOST_CLAUDE".into(), fake_claude.to_string_lossy().into_owned()),
+            ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+        ]);
+        let local = LocalBackend::new(env.clone(), scratch.0.clone()).with_engine(scratch.engine(0));
+        let answerer = GhostAnswerer::new(env.clone(), scratch.0.clone(), None, None, None).with_local(local);
+        assert_eq!(answerer.answering().unwrap().runtime.as_deref(), Some("claude"));
+        let conv = scratch.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+        let input = PassInput {
+            prompt: "Check the pier.".into(),
+            lane: "main".into(),
+            route: RoutePreference::Auto,
+            history: Vec::new(),
+            persona: "Brief.".into(),
+            cwd: conv,
+            env: env.clone(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        // Steered in before it has said or done a thing.
+        let steer = input.steer.clone();
+        let mut events = Vec::new();
+        let err = answerer
+            .turn(&input, &mut |ev| {
+                if events.is_empty() {
+                    assert!(steer.offer("And the ferry?"));
+                }
+                events.push(ev)
+            })
+            .unwrap_err();
+        assert!(looks_like_quota_error(&err), "{err}");
+        assert_eq!(events.last(), Some(&PassEvent::Taken("And the ferry?".into())));
+        assert_eq!(events.len(), 2);
         answerer.shut_down();
     }
 
@@ -1010,6 +1087,7 @@ for line in sys.stdin:
                 persona: "Brief.".into(),
                 cwd: conv.clone(),
                 env: env.clone(),
+                steer: Default::default(),
                 abort: Abort::new(),
                 elicit: Arc::new(|_| ElicitationReply::Cancel),
             };

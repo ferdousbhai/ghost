@@ -103,6 +103,9 @@
 .bar-options > button.chip { padding: 8px 14px; border-radius: 12px; }
 .bar-options > button.chip.selected { border-color: alpha(@om_accent, 0.8); background: alpha(@om_accent, 0.16); }
 .bar-options > button.bar-question-submit { margin-top: 4px; border-color: alpha(@om_accent, 0.65); background: alpha(@om_accent, 0.14); font-weight: 650; }
+/* What the owner sent that waits behind the running turn: a row each, with Steer. */
+.bar-queue label { color: alpha(@om_text, 0.75); }
+.bar-queue button.chip { padding: 2px 12px; border-radius: 10px; }
 .bar-option-key { color: alpha(@om_text, 0.5); border: 1px solid alpha(@om_border, 0.45); border-radius: 5px; font-size: 0.8em; padding: 0 6px; }
 .bar-option-check {
   min-width: 16px;

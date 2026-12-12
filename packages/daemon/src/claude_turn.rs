@@ -461,6 +461,8 @@ struct ClaudeClient {
     child: Child,
     pid: u32,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
+    /// A message handed to it was never taken: Claude Code would answer it later, so this process is not used again.
+    holds_untaken: bool,
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
@@ -491,6 +493,8 @@ impl ClaudeClient {
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            // Each user message is echoed as Claude takes it: how a message handed over mid-turn is seen taken.
+            "--replay-user-messages",
             "--permission-prompt-tool",
             "stdio",
             "--system-prompt-snapshot",
@@ -529,6 +533,7 @@ impl ClaudeClient {
             child,
             pid,
             stdin: Some(Arc::new(Mutex::new(stdin))),
+            holds_untaken: false,
             stdout: BufReader::new(stdout),
             stderr_tail,
             stderr_thread: Some(stderr_thread),
@@ -625,6 +630,43 @@ impl ClaudeClient {
                 "message": { "role": "user", "content": content },
             }),
         )?;
+
+        // A queued message the owner steers is written to Claude Code, as its own client writes one mid-turn: Claude
+        // takes it at its next tool boundary, or as a turn of its own right after this one. Each goes under an id of
+        // its own, which Claude's echo and its `command_lifecycle` reports name.
+        let handed: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let take_messages = || {
+            let (stdin, handed, cwd) = (stdin.clone(), handed.clone(), input.cwd.clone());
+            input.steer.accept(move |text| {
+                // Claude Code runs a `/command` only as a turn of its own, so one stays queued for the next pass.
+                if text.trim_start().starts_with('/') {
+                    return false;
+                }
+                let id = crate::random::uuid();
+                let message = json!({
+                    "type": "user",
+                    "uuid": id,
+                    // "now" would cancel the tool calls in flight.
+                    "priority": "next",
+                    "message": { "role": "user", "content": build_user_content(&cwd, text) },
+                });
+                // Counted as handed before it is written, so its echo always finds it.
+                handed.lock().unwrap().push((id.clone(), text.to_string()));
+                let written = write_ndjson_line(&stdin, "claude", &message).is_ok();
+                if !written {
+                    handed.lock().unwrap().retain(|(handed, _)| *handed != id);
+                }
+                written
+            })
+        };
+        let mut taking = Some(take_messages());
+        // Claude's turn ended with a message still in its queue: the pass goes on for that message alone.
+        let mut ended_but_for_handed = false;
+        let take = |id: &Value| {
+            let mut handed = handed.lock().unwrap();
+            let at = handed.iter().position(|(handed, _)| id.as_str() == Some(handed))?;
+            Some(handed.remove(at).1)
+        };
 
         let pid = self.pid;
         let finished = Arc::new(AtomicBool::new(false));
@@ -775,6 +817,26 @@ impl ClaudeClient {
                         }
                     }
                     streamed_text_in_msg = false;
+                }
+                // Claude echoes a message handed over as it takes it, and says so (`started`); one it gives up
+                // unread (`cancelled`, `discarded`, `refused`) was never taken, and stays queued for the next pass.
+                Some("user") if msg["isReplay"].as_bool() == Some(true) => {
+                    if let Some(text) = take(&msg["uuid"]) {
+                        on_event(PassEvent::Taken(text));
+                    }
+                }
+                Some("command_lifecycle") => {
+                    let started = msg["state"].as_str() == Some("started");
+                    if (started || matches!(msg["state"].as_str(), Some("cancelled" | "discarded" | "refused")))
+                        && let Some(text) = take(&msg["command_uuid"])
+                    {
+                        if started {
+                            on_event(PassEvent::Taken(text));
+                        } else if ended_but_for_handed && handed.lock().unwrap().is_empty() {
+                            finished.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
                 }
                 Some("user") => {
                     if let Some(list) = msg["message"]["content"].as_array() {
@@ -946,7 +1008,6 @@ impl ClaudeClient {
                     }
                 }
                 Some("result") => {
-                    finished.store(true, Ordering::SeqCst);
                     if let Some(sid) = msg["session_id"].as_str().filter(|s| !s.is_empty()) {
                         self.session_id = Some(sid.to_string());
                         write_session_file(&input.cwd, &crate::lanes::session_file(SESSION_FILE, &input.lane), sid);
@@ -962,6 +1023,16 @@ impl ClaudeClient {
                         }));
                     }
                     let is_error = msg["is_error"].as_bool().unwrap_or(false) || msg["subtype"].as_str().is_some_and(|s| s != "success");
+                    // Nothing more is handed over while this decides. A message handed after Claude's last tool boundary
+                    // is still in its queue: Claude runs it as a turn of its own right after this one or reports it
+                    // given up, so the pass goes on until either, which Stop cuts short as it does any turn.
+                    taking = None;
+                    if !is_error && !input.abort.is_aborted() && !handed.lock().unwrap().is_empty() {
+                        taking = Some(take_messages());
+                        ended_but_for_handed = true;
+                        continue;
+                    }
+                    finished.store(true, Ordering::SeqCst);
                     if is_error && !input.abort.is_aborted() {
                         let err_text = msg["result"]
                             .as_str()
@@ -984,6 +1055,8 @@ impl ClaudeClient {
         }
 
         finished.store(true, Ordering::SeqCst);
+        drop(taking);
+        self.holds_untaken = !handed.lock().unwrap().is_empty();
         outcome.map(|()| eof_broken)
     }
 }
@@ -1041,12 +1114,16 @@ impl ClaudeBackend {
 
         let mut saw_output = false;
         let mut wrapped = |ev: PassEvent| {
-            if matches!(ev, PassEvent::Text { .. } | PassEvent::ToolStart { .. }) {
+            if matches!(ev, PassEvent::Text { .. } | PassEvent::ToolStart { .. } | PassEvent::Taken(_)) {
                 saw_output = true;
             }
             on_event(ev);
         };
         let result = guard.as_mut().expect("connected").run_prompt(prompt_text, input, &self.meta, &mut wrapped);
+        // What it was handed and never took stays queued in Ghost, which runs it next: this process must not answer it.
+        if guard.as_ref().is_some_and(|c| c.holds_untaken) {
+            *guard = None;
+        }
         match result {
             Ok(eof_broken) => {
                 if eof_broken {
@@ -1225,6 +1302,142 @@ for line in sys.stdin:
             send({"type": "result", "subtype": "success", "is_error": False, "session_id": sid, "usage": {"input_tokens": 50, "cache_read_input_tokens": 20, "output_tokens": 10}, "total_cost_usd": 0.02, "modelUsage": {"claude-opus-5-5": {"contextWindow": 200000}}})
 "#;
 
+    /// Claude Code as a message steered into its turn finds it: echoed (`--replay-user-messages`) and answered at
+    /// its next tool boundary, or, written after its last one, echoed and answered as a turn of its own after this one.
+    const FAKE_CLAUDE_TAKES: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def event(e):
+    send({"type": "stream_event", "event": e})
+
+def say(index, words):
+    event({"type": "content_block_start", "index": index, "content_block": {"type": "text"}})
+    event({"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": words}})
+    event({"type": "content_block_stop", "index": index})
+
+def done():
+    send({"type": "result", "subtype": "success", "is_error": False, "session_id": "s1", "usage": {"input_tokens": 1, "output_tokens": 1}, "total_cost_usd": 0})
+
+def text_of(msg):
+    return "".join(b.get("text", "") for b in msg["message"]["content"] if b.get("type") == "text")
+
+def read():
+    for line in sys.stdin:
+        msg = json.loads(line) if line.strip() else {}
+        if msg.get("type") == "control_request":
+            send({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}}})
+        elif msg.get("type") == "user":
+            yield msg
+
+def takes(msg):
+    if text_of(msg) == "Drop me":
+        send({"type": "command_lifecycle", "command_uuid": msg["uuid"], "state": "cancelled"})
+        return False
+    send({"type": "user", "message": msg["message"], "uuid": msg.get("uuid"), "isReplay": True})
+    send({"type": "command_lifecycle", "command_uuid": msg.get("uuid"), "state": "started"})
+    return True
+
+messages = read()
+for msg in messages:
+    send({"type": "system", "subtype": "init", "session_id": "s1", "model": "m"})
+    if not takes(msg):
+        continue
+    if "Sleep first" in text_of(msg):
+        event({"type": "message_start"})
+        event({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu-1", "name": "Bash"}})
+        event({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"command":"sleep 1"}'}})
+        event({"type": "content_block_stop", "index": 0})
+        sent_meanwhile = next(messages)
+        send({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "slept"}]}})
+        say(1, "both answered" if takes(sent_meanwhile) else "first only")
+    else:
+        say(0, "answered: " + text_of(msg))
+    done()
+"#;
+
+    /// One pass on the backend with `meanwhile` steered into it once it says or does something, cut off if it
+    /// never returns.
+    fn pass_taking(backend: ClaudeBackend, input: PassInput, meanwhile: &str) -> Vec<PassEvent> {
+        let (steer, meanwhile) = (input.steer.clone(), meanwhile.to_string());
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let result = backend.turn(None, &input.prompt.clone(), &input, &mut |ev| {
+                if events.is_empty() {
+                    steer.offer(&meanwhile);
+                }
+                events.push(ev)
+            });
+            backend.shut_down();
+            let _ = tx.send(result.map(|()| events));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the pass never ended").unwrap()
+    }
+
+    #[test]
+    fn a_steered_message_is_handed_to_claude_and_taken_where_it_says() {
+        let s = Scratch::new();
+        let script = s.write_script(FAKE_CLAUDE_TAKES);
+        let env = s.env(&script);
+        let conv = s.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+        let input = |prompt: &str| PassInput {
+            prompt: prompt.into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            persona: String::new(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let said = |events: &[PassEvent]| -> Vec<String> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    PassEvent::Taken(text) => Some(format!("taken {text}")),
+                    PassEvent::Text { delta, .. } => Some(delta.clone()),
+                    PassEvent::ToolEnd { output, .. } => Some(format!("tool {output}")),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Taken at its next tool boundary: one turn answers both.
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let events = pass_taking(backend, input("Sleep first, then answer."), "And the ferry?");
+        assert_eq!(said(&events), ["tool slept", "taken And the ferry?", "both answered"]);
+
+        // Sent after its last one: answered as a turn of its own, which the pass waits for.
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let events = pass_taking(backend, input("Just answer."), "And the ferry?");
+        assert_eq!(said(&events), ["answered: Just answer.", "taken And the ferry?", "answered: And the ferry?"]);
+
+        // Said the same as the prompt, it is taken by its own echo, not the prompt's.
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let events = pass_taking(backend, input("Just answer."), "Just answer.");
+        assert_eq!(said(&events), ["answered: Just answer.", "taken Just answer.", "answered: Just answer."]);
+
+        // Given up unread, mid-turn or after it, it is never taken, and the pass ends without it.
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let events = pass_taking(backend, input("Sleep first, then answer."), "Drop me");
+        assert_eq!(said(&events), ["tool slept", "first only"]);
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let events = pass_taking(backend, input("Just answer."), "Drop me");
+        assert_eq!(said(&events), ["answered: Just answer."]);
+
+        // A `/command` is never handed over: Claude Code runs one only as a turn of its own.
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let events = pass_taking(backend, input("Just answer."), "/review");
+        assert_eq!(said(&events), ["answered: Just answer."]);
+    }
+
     #[test]
     fn streams_thinking_tools_images_elicitation_and_lists_models() {
         let s = Scratch::new();
@@ -1254,6 +1467,7 @@ for line in sys.stdin:
             persona: "Be concise.".into(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|q| {
                 assert_eq!(q.text, "Which pier?");
@@ -1345,6 +1559,7 @@ for line in sys.stdin:
             persona: "Brief.".into(),
             cwd: conv.clone(),
             env: env.clone(),
+            steer: Default::default(),
             abort: Abort::new(),
             elicit: Arc::new(|q| {
                 assert!(q.text.contains("Approve this plan?"));

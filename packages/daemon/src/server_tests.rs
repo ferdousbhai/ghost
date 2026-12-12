@@ -959,7 +959,7 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     assert!(running.as_object_mut().unwrap().remove("updatedAt").is_some_and(|at| at.is_string()));
     assert_eq!(
         running,
-        json!({ "preview": "Who are you?", "messageCount": 1, "unread": true, "running": true, "runningCount": 1, "activeLanes": [{ "lane": "main", "doing": null, "question": null, "followUp": [] }], "question": null })
+        json!({ "preview": "Who are you?", "messageCount": 1, "unread": true, "running": true, "runningCount": 1, "activeLanes": [{ "lane": "main", "doing": null, "question": null, "followUp": [], "steering": [] }], "question": null })
     );
     let transcript = daemon.get("/api/conversation/transcript").json();
     assert_eq!((&transcript["total"], &transcript["messages"][0]["content"]), (&json!(1), &json!([{ "type": "text", "text": "Who are you?" }])));
@@ -1186,6 +1186,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/conversation/stop", &["POST"]),
     ("/api/conversation/answer", &["POST"]),
     ("/api/conversation/queue", &["GET", "POST"]),
+    ("/api/conversation/steer", &["POST"]),
 ];
 
 fn plain_404() -> Value {

@@ -132,11 +132,12 @@ struct Exchange {
     lane: String,
     asked: String,
     said: String,
-    /// This exchange's lane is still running in the background; `doing` says what it is up to, and `queued` is what
-    /// the owner sent that waits behind it.
+    /// This exchange's lane is still running in the background; `doing` says what it is up to, `queued` is what
+    /// the owner sent that waits behind it, and `steering` those of them steered into it and not yet taken.
     running: bool,
     doing: Option<String>,
     queued: Vec<String>,
+    steering: Vec<String>,
     /// The turn ended in a failure, which is the last of what it said.
     failed: bool,
     /// What the ghost looked at for it: the cards under the answer, and how many more it looked at.
@@ -247,6 +248,7 @@ struct Running {
     lane: String,
     doing: Option<String>,
     queued: Vec<String>,
+    steering: Vec<String>,
 }
 
 /// Active mid-turn `ask_question` elicitation state (supports single-select, multi-select, and multi-question).
@@ -270,6 +272,9 @@ pub struct Bar {
     /// Compact live checklist rendered from `update_steps` while a turn runs.
     steps_box: gtk::Box,
     status: gtk::Label,
+    /// What the owner sent that waits behind the running exchange on screen: a row each, with Steer.
+    queue: gtk::Box,
+    queue_shown: RefCell<(String, Vec<String>, Vec<String>)>,
     /// The cards under the answer: what the ghost looked at for it.
     sources_scroll: gtk::ScrolledWindow,
     shown_cards: RefCell<(Vec<Card>, Vec<Card>, bool)>,
@@ -417,8 +422,8 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
         .filter_map(|entry| {
             let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let queued = entry["followUp"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            Some(Running { lane, doing, queued })
+            let texts = |key: &str| entry[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            Some(Running { lane, doing, queued: texts("followUp"), steering: texts("steering") })
         })
         .collect()
 }
@@ -440,6 +445,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                     running: false,
                     doing: None,
                     queued: Vec::new(),
+                    steering: Vec::new(),
                     failed: false,
                     sources: Vec::new(),
                     also: Vec::new(),
@@ -470,6 +476,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                             running: false,
                             doing: None,
                             queued: Vec::new(),
+                            steering: Vec::new(),
                             failed: false,
                             sources: Vec::new(),
                             also: Vec::new(),
@@ -494,6 +501,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
             ex.running = true;
             ex.doing = running.doing.clone();
             ex.queued = running.queued.clone();
+            ex.steering = running.steering.clone();
         }
     }
     exchanges.retain(|exchange| !exchange.said.is_empty() || exchange.running);
@@ -503,14 +511,15 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
 /// One row offered under the panel (machine picker rows).
 type Offered = (String, Option<String>);
 
-/// What a running exchange says it is doing, and what the owner sent that waits behind it, each by its first line.
+/// What a running exchange says it is doing.
 fn running_note(exchange: &Exchange) -> String {
-    let doing = exchange.doing.as_deref().filter(|s| !s.is_empty()).unwrap_or("Thinking…");
-    if exchange.queued.is_empty() {
-        return doing.to_string();
-    }
-    let queued: Vec<&str> = exchange.queued.iter().map(|text| text.lines().next().unwrap_or_default().trim()).collect();
-    format!("{doing} · Queued: {}", queued.join(" · "))
+    exchange.doing.as_deref().filter(|s| !s.is_empty()).unwrap_or("Thinking…").to_string()
+}
+
+/// A queued message as its row says it: by its first line, and whether it waits or was steered into the turn.
+fn queued_label(text: &str, steering: bool) -> String {
+    let first = text.lines().next().unwrap_or_default().trim();
+    format!("{}: {first}", if steering { "Steering" } else { "Queued" })
 }
 
 /// A running call as the bar shows it: shared across all 15 default `agy` tools in `ghostd::turn::call_shown`.
@@ -698,6 +707,10 @@ impl Bar {
         panel.append(&sources_scroll);
         panel.append(&steps_box);
         panel.append(&status);
+        let queue = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        queue.add_css_class("bar-queue");
+        queue.set_visible(false);
+        panel.append(&queue);
         panel.append(&question_header);
         panel.append(&options_scroll);
         // Quiet panel footer: turn counter on the left while stepping through history, copy button on the right.
@@ -798,6 +811,8 @@ impl Bar {
             blocks: RefCell::new(Vec::new()),
             steps_box,
             status,
+            queue,
+            queue_shown: RefCell::default(),
             sources_scroll,
             shown_cards: RefCell::new((Vec::new(), Vec::new(), true)),
             sources,
@@ -985,6 +1000,7 @@ impl Bar {
         let sources_natural = if self.sources.get_visible() { self.sources.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let steps_h = if self.steps_box.get_visible() { self.steps_box.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let status_h = if self.status.get_visible() { self.status.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
+        let queue_h = if self.queue.get_visible() { self.queue.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let qhead_h = if self.question_header.get_visible() { self.question_header.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let options_natural = if self.options.get_visible() { self.options.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let footer_h = if self.panel_footer.get_visible() { self.panel_footer.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
@@ -995,6 +1011,7 @@ impl Bar {
             self.sources.get_visible(),
             self.steps_box.get_visible(),
             self.status.get_visible(),
+            self.queue.get_visible(),
             self.question_header.get_visible(),
             self.options.get_visible(),
             self.panel_footer.get_visible(),
@@ -1002,7 +1019,7 @@ impl Bar {
         .into_iter()
         .filter(|visible| *visible)
         .count() as i32;
-        let fixed_h = PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + asked_h + steps_h + status_h + qhead_h + footer_h;
+        let fixed_h = PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + asked_h + steps_h + status_h + queue_h + qhead_h + footer_h;
         let (sources_cap, options_cap, scroll_cap) =
             panel_heights(high, self.window.is_layer_window(), prompt_h, fixed_h, sources_natural, options_natural, scroll_visible);
         let set_scroll_bounds = |scroller: &gtk::ScrolledWindow, min_h: i32, max_h: i32| {
@@ -1229,6 +1246,7 @@ impl Bar {
     fn clear(self: &Rc<Self>) {
         self.at.set(None);
         self.failed.set(false);
+        self.set_queue("", &[], &[]);
         self.set_cards(&[], &[]);
         self.set_steps(&[]);
         self.text.borrow_mut().clear();
@@ -1255,9 +1273,11 @@ impl Bar {
             self.set_said("");
             self.set_cards(&[], &[]);
             self.set_note(&running_note(exchange), false);
+            self.set_queue(&exchange.lane, &exchange.queued, &exchange.steering);
             self.shape();
             return;
         }
+        self.set_queue("", &[], &[]);
         self.failed.set(exchange.failed);
         self.set_label(&self.asked, &exchange.asked);
         self.set_said(said);
@@ -1433,6 +1453,7 @@ impl Bar {
             self.scroll.upcast_ref(),
             self.steps_box.upcast_ref(),
             self.status.upcast_ref(),
+            self.queue.upcast_ref(),
             self.sources.upcast_ref(),
             self.question_header.upcast_ref(),
             self.options.upcast_ref(),
@@ -1480,6 +1501,50 @@ impl Bar {
         omui::set_class(&self.status, "error", failed);
         self.set_label(&self.status, text);
         true
+    }
+
+    /// The rows of what waits behind the running exchange on screen: each with Steer, until it is steered.
+    fn set_queue(self: &Rc<Self>, lane: &str, queued: &[String], steering: &[String]) {
+        let shown = (lane.to_string(), queued.to_vec(), steering.to_vec());
+        if *self.queue_shown.borrow() == shown {
+            return;
+        }
+        omui::clear(&self.queue);
+        for text in queued {
+            let steered = steering.contains(text);
+            let label = queued_label(text, steered);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let words = gtk::Label::builder().label(&label).xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
+            row.append(&words);
+            if !steered {
+                let button = gtk::Button::builder().label("Steer").css_classes(["chip"]).focus_on_click(false).build();
+                button.set_tooltip_text(Some("Send this into the running turn now"));
+                button.update_property(&[Property::Label(&format!("Steer: {text}"))]);
+                let (this, lane, text) = (Rc::downgrade(self), lane.to_string(), text.clone());
+                button.connect_clicked(move |_| {
+                    if let Some(this) = this.upgrade() {
+                        this.steer(&lane, &text);
+                    }
+                });
+                row.append(&button);
+            }
+            self.queue.append(&row);
+        }
+        self.queue.set_visible(!queued.is_empty());
+        *self.queue_shown.borrow_mut() = shown;
+    }
+
+    /// Steer a queued message into the running turn it waits behind. What answers may take none mid-turn: it says
+    /// so, and the message stays queued.
+    fn steer(self: &Rc<Self>, lane: &str, text: &str) {
+        let body = json!({ "text": text, "lane": lane });
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            if let Err(error) = api::call("POST", "/api/conversation/steer".to_string(), Some(body)).await {
+                this.note(&error, false);
+            }
+            this.settle().await;
+        });
     }
 
     fn note(&self, text: &str, failed: bool) {
@@ -2071,6 +2136,7 @@ impl Bar {
     fn reset_live_panel(self: &Rc<Self>, display_prompt: &str) {
         self.at.set(None);
         self.failed.set(false);
+        self.set_queue("", &[], &[]);
         self.set_cards(&[], &[]);
         self.set_steps(&[]);
         self.text.borrow_mut().clear();
@@ -2421,6 +2487,7 @@ mod tests {
             running: false,
             doing: None,
             queued: Vec::new(),
+            steering: Vec::new(),
             failed,
             sources: Vec::new(),
             also: Vec::new(),
@@ -2448,14 +2515,24 @@ mod tests {
             { "role": "user", "lane": "l2", "content": [{ "type": "text", "text": "Flight?" }] },
             { "role": "assistant", "lane": "l2", "content": [{ "type": "text", "text": "NH848." }] },
         ] });
-        let active = vec![Running { lane: "main".into(), doing: Some("Running cargo test".into()), queued: vec!["And the docs".into()] }];
+        let active = vec![Running {
+            lane: "main".into(),
+            doing: Some("Running cargo test".into()),
+            queued: vec!["And the docs".into()],
+            steering: Vec::new(),
+        }];
         let with_running = exchanges_of(&in_flight, &active);
         assert_eq!(with_running.len(), 2);
         assert_eq!(
             (with_running[0].lane.as_str(), with_running[0].asked.as_str(), with_running[0].running, with_running[0].doing.as_deref()),
             ("main", "Refactor auth", true, Some("Running cargo test"))
         );
-        assert_eq!(running_note(&with_running[0]), "Running cargo test · Queued: And the docs");
+        assert_eq!(running_note(&with_running[0]), "Running cargo test");
+        assert_eq!(with_running[0].queued, ["And the docs"]);
+        assert_eq!(
+            (queued_label("And the docs\nand more", false), queued_label("And the docs", true)),
+            ("Queued: And the docs".into(), "Steering: And the docs".into())
+        );
         assert_eq!(
             (with_running[1].lane.as_str(), with_running[1].asked.as_str(), with_running[1].running, with_running[1].said.as_str()),
             ("l2", "Flight?", false, "NH848.")
