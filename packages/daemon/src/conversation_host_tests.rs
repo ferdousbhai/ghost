@@ -156,7 +156,7 @@ fn conversation(host: &ConversationHost) -> Value {
 
 /// The conversation before anything is said.
 fn nothing_said() -> Value {
-    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "runningCount": 0, "question": null })
+    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "runningCount": 0, "activeLanes": [], "question": null })
 }
 
 /// A sidecar as it is on disk, or None when there is no such file.
@@ -623,6 +623,7 @@ fn the_conversation_shows_an_owner_command_while_it_runs_and_after() {
     let mut only_running = nothing_said();
     only_running["running"] = json!(true);
     only_running["runningCount"] = json!(1);
+    only_running["activeLanes"] = json!([{ "lane": "main", "doing": null, "question": null }]);
     assert_eq!(conversation(&host), only_running);
     host.stop_turn().unwrap();
     running.join().unwrap();
@@ -1050,7 +1051,7 @@ fn the_conversation_has_no_preview_and_no_time_until_something_is_said() {
     let row = conversation(&host);
     assert_carries(&row, json!({ "preview": "Plan the zine", "messageCount": 2, "unread": true, "running": false, "question": null }));
     assert!(clock::parse_iso(row["updatedAt"].as_str().unwrap()).is_some_and(|at| at >= before), "{row}");
-    assert_eq!(row.as_object().unwrap().len(), 7);
+    assert_eq!(row.as_object().unwrap().len(), 8);
 
     host.mark_read(clock::now_ms() + 60_000).unwrap();
     assert_carries(&conversation(&host), json!({ "preview": "Plan the zine", "messageCount": 2, "unread": false }));

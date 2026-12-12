@@ -358,7 +358,7 @@ fn read_json(path: &Path) -> Value {
 
 /// `GET /api/conversation` while nothing has been said.
 fn nothing_said() -> Value {
-    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "runningCount": 0, "question": null })
+    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "runningCount": 0, "activeLanes": [], "question": null })
 }
 
 // ── GET /api/ghost, instructions ────────────────────────────────────────
@@ -959,7 +959,7 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     assert!(running.as_object_mut().unwrap().remove("updatedAt").is_some_and(|at| at.is_string()));
     assert_eq!(
         running,
-        json!({ "preview": "Who are you?", "messageCount": 1, "unread": true, "running": true, "runningCount": 1, "question": null })
+        json!({ "preview": "Who are you?", "messageCount": 1, "unread": true, "running": true, "runningCount": 1, "activeLanes": [{ "lane": "main", "doing": null, "question": null }], "question": null })
     );
     let transcript = daemon.get("/api/conversation/transcript").json();
     assert_eq!((&transcript["total"], &transcript["messages"][0]["content"]), (&json!(1), &json!([{ "type": "text", "text": "Who are you?" }])));
@@ -971,7 +971,10 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     let mut row = daemon.conversation();
     let updated_at = row.as_object_mut().unwrap().remove("updatedAt").expect("an updatedAt");
     assert!(crate::clock::parse_iso(updated_at.as_str().unwrap()).is_some(), "{updated_at}");
-    assert_eq!(row, json!({ "preview": "Who are you?", "messageCount": 2, "unread": true, "running": false, "runningCount": 0, "question": null }));
+    assert_eq!(
+        row,
+        json!({ "preview": "Who are you?", "messageCount": 2, "unread": true, "running": false, "runningCount": 0, "activeLanes": [], "question": null })
+    );
 }
 
 // ── PUT /api/conversation/read ──────────────────────────────────────────
@@ -1922,7 +1925,10 @@ fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_runn
     }));
     let aside_resp = daemon.open_turn(&json!({ "prompt": "When is my flight to Tokyo?", "queueIfBusy": true }));
     daemon.fake.wait_for_calls(2);
-    assert_eq!(daemon.conversation()["runningCount"], 2);
+    let mid = daemon.conversation();
+    assert_eq!(mid["runningCount"], 2);
+    let active_ids: Vec<&str> = mid["activeLanes"].as_array().unwrap().iter().filter_map(|a| a["lane"].as_str()).collect();
+    assert_eq!(active_ids, vec!["main", "l2"]);
 
     // Finish "l2" while "main" is STILL running.
     gate_l2.release();

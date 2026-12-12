@@ -1700,14 +1700,26 @@ impl ConversationHost {
     // ── The conversation's state ──────────────────────────────────────
 
     /// The conversation at a glance: `{ preview, updatedAt, messageCount,
-    /// unread, running, runningCount, question }`. Before anything is said it has no
+    /// unread, running, runningCount, activeLanes, question }`. Before anything is said it has no
     /// preview and no time.
     pub fn conversation(&self) -> Result<Value> {
         let dir = self.dir();
         // An owner command logs when it ends, so a running one shows before anything is logged.
-        let (running_count, question) = {
+        let (running_count, active_lanes, question) = {
             let state = self.inner.state.lock().unwrap();
-            (state.active.len(), state.active_question().map(|pending| pending.question.to_json()))
+            let mut lanes: Vec<&ActiveLane> = state.active.values().collect();
+            lanes.sort_by_key(|a| a.started_at);
+            let active_lanes: Vec<Value> = lanes
+                .into_iter()
+                .map(|a| {
+                    json!({
+                        "lane": a.id,
+                        "doing": a.doing,
+                        "question": a.question.as_ref().map(|pending| pending.question.to_json()),
+                    })
+                })
+                .collect();
+            (state.active.len(), active_lanes, state.active_question().map(|pending| pending.question.to_json()))
         };
         let (_, log) = self.cached_log()?;
         let updated_at = log.active_at.filter(|_| log.message_count > 0);
@@ -1719,6 +1731,7 @@ impl ConversationHost {
             "unread": unread,
             "running": running_count > 0,
             "runningCount": running_count,
+            "activeLanes": active_lanes,
             "question": question,
         }))
     }

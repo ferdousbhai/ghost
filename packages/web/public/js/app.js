@@ -953,8 +953,10 @@ function drawTyping() {
     if (clock) { clearInterval(clock); clock = 0; clockSince = 0; }
     return;
   }
-  const activeCount = Math.max(mine ? mine.runningCount || 1 : 0, conv()?.runningCount || (conv()?.running ? 1 : 0));
-  const text = mine?.now?.text || "", what = $("typing-what");
+  const activeLanes = Array.isArray(conv()?.activeLanes) ? conv().activeLanes : [];
+  const activeCount = Math.max(mine ? mine.runningCount || 1 : 0, conv()?.runningCount || activeLanes.length || (conv()?.running ? 1 : 0));
+  const bgDoing = !mine ? activeLanes.map((a) => a.doing).filter(Boolean).join(" · ") : "";
+  const text = mine?.now?.text || bgDoing, what = $("typing-what");
   const shown = activeCount > 1 ? `${activeCount} working${text ? " · " + text : ""}` : (text || "Working");
   // Said once per change: a status that is rewritten is announced again.
   if (what.textContent !== shown) what.textContent = shown;
