@@ -415,6 +415,14 @@ impl Inbox {
                     }
                     return TakeOutcome { inbox_changed: updated, activity: true };
                 }
+                // A message's reactions changed (`tgcli`, `sigcli`): the line repeats the message, and nobody wrote anything new.
+                "react" => {
+                    let mut state = self.state.lock().unwrap();
+                    if bump_since(&mut state, source, at_opt, now) {
+                        self.save(&state);
+                    }
+                    return TakeOutcome { inbox_changed: false, activity: true };
+                }
                 _ => {}
             }
         }
@@ -898,6 +906,17 @@ mod tests {
         })
         .to_string();
         assert_eq!(inbox.take_in_from("whatsapp", &edited, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 1);
+        assert_eq!(inbox.waiting().0[0].line, "Actually on time!");
+
+        // A reaction repeats the message it is on, and is no message of its own.
+        let reacted = json!({
+            "source": "whatsapp", "account": "Personal", "id": "3EB0:react-1761280815000",
+            "chat": "Book club", "at": 1_761_280_815_000i64, "from": "Sara", "from_me": false,
+            "kind": "react", "text": "Actually on time!", "reactions": [{ "emoji": "👍", "count": 1, "from": ["Ana"] }]
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("whatsapp", &reacted, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: false, activity: true });
         assert_eq!(inbox.count(), 1);
         assert_eq!(inbox.waiting().0[0].line, "Actually on time!");
 
