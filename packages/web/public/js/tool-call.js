@@ -82,12 +82,12 @@ export function toolCall(toolName, args) {
       return `Reading ${base}`;
     }
     case "write_file": {
-      const verb = args?.Append === true ? "Appending to" : "Writing";
-      const path = firstLine(args, ["Path", "path"]);
+      const verb = args?.Append === true || args?.append === true ? "Appending to" : "Writing";
+      const path = firstLine(args, ["Path", "path", "file_path"]);
       return path ? `${verb} ${shortPath(path)}` : `${verb} file`;
     }
     case "edit_file": {
-      const path = firstLine(args, ["Path", "path"]);
+      const path = firstLine(args, ["Path", "path", "file_path"]);
       if (!path) return "Editing file";
       const base = shortPath(path);
       const edits = Array.isArray(args?.Edits) ? args.Edits.length : 0;
@@ -99,6 +99,23 @@ export function toolCall(toolName, args) {
       if (query && domain) return clip(`Searching web: ${query} (${domain})`, 200);
       if (query) return clip(`Searching web: ${query}`, 200);
       return "Searching web";
+    }
+    case "Grep": {
+      const pattern = firstLine(args, ["pattern"]);
+      return pattern ? clip(`Searching: ${pattern}`, 200) : "Searching files";
+    }
+    case "Glob": {
+      const pattern = firstLine(args, ["pattern"]);
+      return pattern ? clip(`Finding files: ${pattern}`, 200) : "Finding files";
+    }
+    case "WebFetch": {
+      const url = firstLine(args, ["url"]);
+      return url ? clip(`Fetching ${url}`, 200) : "Fetching web page";
+    }
+    case "Agent":
+    case "Task": {
+      const desc = firstLine(args, ["description", "subagent_type"]);
+      return desc ? clip(`Subagent: ${desc}`, 200) : "Running subagent";
     }
     case "update_steps": {
       const steps = stepsOf(toolName, args);

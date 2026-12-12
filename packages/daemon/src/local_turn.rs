@@ -123,23 +123,31 @@ impl LocalBackend {
 
     /// Whether a local model can answer `choice` right now, and how clients should display it.
     pub fn answering(&self, choice: LocalChoice<'_>, chosen: Option<String>) -> Option<Answering> {
+        let local_ans = |name: String, context: Option<u64>, chosen: Option<String>| Answering {
+            cloud: false,
+            runtime: Some("local".to_string()),
+            name: Some(name),
+            context,
+            tier: None,
+            chosen,
+        };
         match choice {
             LocalChoice::Auto => {
                 if let Some(model) = self.engine.model() {
-                    return Some(Answering { cloud: false, name: Some(model.name), context: Some(model.context), tier: None, chosen });
+                    return Some(local_ans(model.name, Some(model.context), chosen));
                 }
                 let llama = self.cached_llama_chat();
                 let first = llama.first()?;
-                Some(Answering { cloud: false, name: Some(first.name.clone()), context: first.context, tier: None, chosen })
+                Some(local_ans(first.name.clone(), first.context, chosen))
             }
             LocalChoice::Omarchy(recipe) => {
                 let model = self.engine.model_by_recipe(recipe)?;
-                Some(Answering { cloud: false, name: Some(model.name), context: Some(model.context), tier: None, chosen })
+                Some(local_ans(model.name, Some(model.context), chosen))
             }
             LocalChoice::Llama(model_id) => {
                 let llama = self.cached_llama_chat();
                 let matched = llama.iter().find(|m| m.id == model_id)?;
-                Some(Answering { cloud: false, name: Some(matched.name.clone()), context: matched.context, tier: None, chosen })
+                Some(local_ans(matched.name.clone(), matched.context, chosen))
             }
         }
     }

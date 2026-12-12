@@ -38,12 +38,43 @@ BarWidget {
   readonly property int questionLength: 600
   readonly property int optionsShown: 8
 
-  // What ghostd last said: { at, inbox, forYou, model: false | { where, name, chosen },
+  // What ghostd last said: { at, inbox, forYou, model: false | { where, runtime?, name, chosen },
+  // modelOrder: [...], runtimes: [{ id, available, active, exhausted, remainingPercent?, resetsAt?, tier? }],
   // decisionModel: false | { where, name, chosen },
   // running, doing, question: null | { id, text, multiSelect, allowOther,
   // options: [{ value, label, description? }], questions: [...] }, unread, restartNeeded }.
   property var said: ({})
   property bool fresh: false
+  readonly property var validRuntimes: ["local", "agy", "claude", "codex"]
+  readonly property var modelOrder: {
+    var out = []
+    var raw = fresh && Array.isArray(said.modelOrder) ? said.modelOrder : []
+    for (var i = 0; i < raw.length; i++) {
+      var id = String(raw[i] || "")
+      if (validRuntimes.indexOf(id) !== -1 && out.indexOf(id) === -1) out.push(id)
+    }
+    return out.length > 0 ? out : ["local", "agy", "claude", "codex"]
+  }
+  readonly property bool customOrder: modelOrder.join(",") !== "local,agy,claude,codex"
+  readonly property var runtimes: {
+    var out = []
+    var raw = fresh && Array.isArray(said.runtimes) ? said.runtimes : []
+    for (var i = 0; i < raw.length && out.length < 8; i++) {
+      var entry = raw[i] && typeof raw[i] === "object" ? raw[i] : {}
+      var id = String(entry.id || "")
+      if (validRuntimes.indexOf(id) === -1) continue
+      out.push({
+        id: id,
+        available: entry.available === true,
+        active: entry.active === true,
+        exhausted: entry.exhausted === true,
+        hasQuota: typeof entry.remainingPercent === "number",
+        remainingPercent: typeof entry.remainingPercent === "number" ? Math.max(0, Math.min(100, Math.round(entry.remainingPercent))) : -1,
+        tier: clipped(entry.tier, 40)
+      })
+    }
+    return out
+  }
 
   function clipped(value, length) {
     return typeof value === "string" ? value.slice(0, length) : ""
@@ -234,10 +265,10 @@ BarWidget {
     if (fresh) listingDecisions.running = true
   }
 
-  // The local and `agy` models the owner can choose from, asked through `ghost model list --json` when the picker opens:
-  // each `{ id, name, cloud }`. A model id is validated strictly before it can become an argument to `ghost model`.
+  // The models across installed runtimes (`ghost model list --json`) when the picker opens:
+  // each `{ id, name, cloud, runtime }`. A model id is validated strictly before it can become an argument to `ghost model`.
   property var models: []
-  // The pinned model choice ("local", "local/<recipe>", "llama.cpp/<id>", "agy", or "<agy-id>"); "" for automatic default.
+  // The pinned model choice ("local", "agy", "claude", "codex", or a model id); "" for automatic default.
   readonly property string chosen: fresh && said.model && typeof said.model === "object" ? clipped(said.model.chosen, 200) : ""
   Process {
     id: listing
@@ -251,7 +282,8 @@ BarWidget {
             var id = String(listed[i].id || "")
             var name = root.clipped(listed[i].name || id, 120)
             var cloud = listed[i].where === "cloud"
-            if (/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)) kept.push({ id: id, name: name, cloud: cloud })
+            var rt = root.clipped(listed[i].runtime || "", 16)
+            if (/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)) kept.push({ id: id, name: name, cloud: cloud, runtime: rt })
           }
         } catch (e) { kept = [] }
         root.models = kept
@@ -586,6 +618,36 @@ BarWidget {
     choosing.running = false
     choosing.command = ["ghost", "model", "-q", "agy"]
     choosing.running = true
+  }
+  function chooseClaude() {
+    choosing.running = false
+    choosing.command = ["ghost", "model", "-q", "claude"]
+    choosing.running = true
+  }
+  function chooseCodex() {
+    choosing.running = false
+    choosing.command = ["ghost", "model", "-q", "codex"]
+    choosing.running = true
+  }
+  Process { id: ordering }
+  function moveRuntime(index, delta) {
+    var order = modelOrder.slice()
+    var target = index + delta
+    if (index < 0 || index >= order.length || target < 0 || target >= order.length) return
+    var tmp = order[index]
+    order[index] = order[target]
+    order[target] = tmp
+    for (var i = 0; i < order.length; i++) {
+      if (validRuntimes.indexOf(order[i]) === -1) return
+    }
+    ordering.running = false
+    ordering.command = ["ghost", "model", "order", "-q"].concat(order)
+    ordering.running = true
+  }
+  function resetModelOrder() {
+    ordering.running = false
+    ordering.command = ["ghost", "model", "order", "-q", "default"]
+    ordering.running = true
   }
   Process { id: choosingDecision }
   function chooseDecision(provider, model) {

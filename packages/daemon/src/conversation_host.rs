@@ -217,6 +217,21 @@ fn error_event(reason: &str, message: &str) -> Value {
     json!({ "type": "error", "reason": reason, "errorMessage": message })
 }
 
+/// Dynamic decision-model availability section appended to the rendered persona so every
+/// conversational runtime knows whether `ghost decide` is ready (and whether it is local or cloud).
+fn render_decision_model_section(deciding: Option<&Answering>) -> String {
+    match deciding {
+        Some(active) => {
+            let label = active.chosen.as_deref().or(active.name.as_deref()).unwrap_or("local");
+            let place = if active.cloud { "cloud; data leaves this machine" } else { "local" };
+            format!(
+                "## Decision model\nActive: {label} ({place}). Use `ghost decide` to classify or triage multiple items (mail, chats, lists) instead of reading every item into context; run `ghost help decide` for usage."
+            )
+        }
+        None => "## Decision model\nNone configured (`ghost decide model list` shows options; `ghost help decide` for details).".to_string(),
+    }
+}
+
 impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;
@@ -589,12 +604,16 @@ impl ConversationHost {
         }
         let conversation = self.conversation().unwrap_or(Value::Null);
         let model = crate::turn::model_json(self.answering());
+        let model_order: Vec<&str> = self.model_order().into_iter().map(crate::quota::RuntimeKind::as_str).collect();
+        let runtimes: Vec<Value> = self.runtimes().into_iter().map(|r| r.to_json()).collect();
         let decision_model = crate::turn::model_json(self.deciding());
         let doing = self.inner.state.lock().unwrap().doing.clone();
         let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
         let said = json!({
             "at": clock::now_ms() / 1000,
             "model": model,
+            "modelOrder": model_order,
+            "runtimes": runtimes,
             "decisionModel": decision_model,
             "running": conversation["running"] == true,
             "doing": doing,
@@ -701,7 +720,8 @@ impl ConversationHost {
         let instructions = ghost.read_instructions(true)?;
         let documents = crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home);
         let first_meeting = is_seeded_instructions(instructions.as_deref());
-        let sections = stable_policy_sections(&documents, first_meeting);
+        let mut sections = stable_policy_sections(&documents, first_meeting);
+        sections.push(render_decision_model_section(self.deciding().as_ref()));
         Ok(build_ghost_system_prompt(&GhostSystemPromptInput {
             instructions: instructions.as_deref(),
             home_dir: ghost.dir(),
@@ -903,12 +923,30 @@ impl ConversationHost {
         self.inner.answerer.as_ref()?.answering()
     }
 
-    /// The owner's choice of `agy` model id (`None` for default), from the next pass on.
+    /// The owner's choice of model (`None` for automatic default), from the next pass on.
     pub fn choose_model(&self, named: Option<String>) {
         if let Some(answerer) = &self.inner.answerer {
             answerer.choose_model(named);
         }
         self.announce();
+    }
+
+    /// Effective fallback runtime priority order for automatic default mode.
+    pub fn model_order(&self) -> Vec<crate::quota::RuntimeKind> {
+        self.inner.answerer.as_ref().map_or_else(|| crate::quota::DEFAULT_ORDER.to_vec(), |a| a.model_order())
+    }
+
+    /// Update the fallback runtime priority order (`None` restores default `local → agy → claude → codex`).
+    pub fn choose_model_order(&self, order: Option<Vec<crate::quota::RuntimeKind>>) {
+        if let Some(answerer) = &self.inner.answerer {
+            answerer.choose_model_order(order);
+        }
+        self.announce();
+    }
+
+    /// Availability and quota summaries for runtimes in `model_order` order.
+    pub fn runtimes(&self) -> Vec<crate::quota::RuntimeSummary> {
+        self.inner.answerer.as_ref().map_or_else(Vec::new, |a| a.runtimes())
     }
 
     /// What decision model would classify requests now; None, none is available.
@@ -1098,6 +1136,9 @@ impl ConversationHost {
                         | "update_steps"
                         | "read_file"
                         | "search_web"
+                        | "Grep"
+                        | "Glob"
+                        | "WebFetch"
                         | "manage_task"
                         | "manage_subagents"
                         | "send_message"

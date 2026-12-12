@@ -54,6 +54,20 @@ Column {
 
   spacing: Style.space(6)
 
+  function runtimeLabel(id) {
+    if (id === "local") return card.words.t("card.model.local")
+    if (id === "agy") return card.words.t("card.model.agy")
+    if (id === "claude") return card.words.t("card.model.claude")
+    if (id === "codex") return card.words.t("card.model.codex")
+    return id
+  }
+  function runtimeQuota(rt) {
+    if (!rt.available) return card.words.t("card.model.quota.off")
+    if (rt.exhausted) return card.words.t("card.model.quota.exhausted")
+    if (rt.hasQuota) return card.words.t("card.model.quota.left").arg(rt.remainingPercent)
+    return card.words.t("card.model.quota.ready")
+  }
+
   function actionLabel(name) {
     if (name === "archive") return card.words.t("action.archive")
     if (name === "spam") return card.words.t("action.spam")
@@ -797,8 +811,139 @@ Column {
           active: card.widget.chosen === "agy"
           onClicked: { card.widget.chooseAgy(); card.picking = false }
         }
+        PillButton {
+          text: card.words.t("card.model.claude")
+          active: card.widget.chosen === "claude"
+          onClicked: { card.widget.chooseClaude(); card.picking = false }
+        }
+        PillButton {
+          text: card.words.t("card.model.codex")
+          active: card.widget.chosen === "codex"
+          onClicked: { card.widget.chooseCodex(); card.picking = false }
+        }
       }
-      // Available local and `agy` models, a few rows high: the list scrolls.
+      // Quota-aware automatic fallback priority order with inline ↑/↓ reordering.
+      Column {
+        visible: card.widget.runtimes.length > 0
+        width: parent.width
+        spacing: Style.space(2)
+
+        Item {
+          width: parent.width
+          height: orderHeader.implicitHeight
+
+          Plain {
+            id: orderHeader
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.words.t("card.model.order")
+            font.pixelSize: Style.font.caption
+            opacity: card.faint
+          }
+          Plain {
+            visible: card.widget.customOrder
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.words.t("card.model.order.reset")
+            font.pixelSize: Style.font.caption
+            opacity: resetOrderMouse.containsMouse ? 1 : card.faint
+            MouseArea {
+              id: resetOrderMouse
+              anchors.fill: parent
+              anchors.margins: -Style.space(4)
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: card.widget.resetModelOrder()
+            }
+          }
+        }
+        Repeater {
+          model: card.widget.runtimes
+
+          delegate: Item {
+            id: rtRow
+            required property var modelData
+            required property int index
+
+            width: card.width
+            height: Style.font.bodySmall + Style.space(6)
+
+            Plain {
+              id: rtName
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(4)
+              anchors.verticalCenter: parent.verticalCenter
+              text: (rtRow.index + 1) + ". " + card.runtimeLabel(rtRow.modelData.id)
+              font.pixelSize: Style.font.bodySmall
+              font.bold: rtRow.modelData.active
+              opacity: rtRow.modelData.available ? (rtRow.modelData.exhausted ? 0.55 : 1) : 0.45
+            }
+            Plain {
+              anchors.left: rtName.right
+              anchors.leftMargin: Style.space(8)
+              anchors.right: rtBtns.left
+              anchors.rightMargin: Style.space(6)
+              anchors.verticalCenter: parent.verticalCenter
+              horizontalAlignment: LayoutMirroring.enabled ? Text.AlignLeft : Text.AlignRight
+              text: card.runtimeQuota(rtRow.modelData)
+              font.pixelSize: Style.font.caption
+              color: rtRow.modelData.exhausted ? Commons.Color.urgent : card.ink
+              opacity: rtRow.modelData.exhausted ? 0.95 : card.faint
+            }
+            Row {
+              id: rtBtns
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(2)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(2)
+
+              Rectangle {
+                readonly property bool canUp: rtRow.index > 0
+                width: Style.space(20)
+                height: Style.space(20)
+                radius: Style.cornerRadius
+                color: canUp && upMouse.containsMouse ? Style.hoverFill : "transparent"
+                Plain {
+                  anchors.centerIn: parent
+                  text: "↑"
+                  font.pixelSize: Style.font.caption
+                  opacity: parent.canUp ? (upMouse.containsMouse ? 1 : 0.75) : 0.25
+                }
+                MouseArea {
+                  id: upMouse
+                  anchors.fill: parent
+                  enabled: parent.canUp
+                  hoverEnabled: true
+                  cursorShape: parent.canUp ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onClicked: card.widget.moveRuntime(rtRow.index, -1)
+                }
+              }
+              Rectangle {
+                readonly property bool canDown: rtRow.index < card.widget.runtimes.length - 1
+                width: Style.space(20)
+                height: Style.space(20)
+                radius: Style.cornerRadius
+                color: canDown && downMouse.containsMouse ? Style.hoverFill : "transparent"
+                Plain {
+                  anchors.centerIn: parent
+                  text: "↓"
+                  font.pixelSize: Style.font.caption
+                  opacity: parent.canDown ? (downMouse.containsMouse ? 1 : 0.75) : 0.25
+                }
+                MouseArea {
+                  id: downMouse
+                  anchors.fill: parent
+                  enabled: parent.canDown
+                  hoverEnabled: true
+                  cursorShape: parent.canDown ? Qt.PointingHandCursor : Qt.ArrowCursor
+                  onClicked: card.widget.moveRuntime(rtRow.index, 1)
+                }
+              }
+            }
+          }
+        }
+      }
+      // Available models across installed runtimes, a few rows high: the list scrolls.
       ListView {
         id: list
         visible: card.widget.models.length > 0
@@ -836,7 +981,9 @@ Column {
             anchors.right: parent.right
             anchors.rightMargin: Style.spacing.controlPaddingX
             anchors.verticalCenter: parent.verticalCenter
-            text: card.words.t(row.modelData.cloud ? "card.model.cloud" : "card.model.local")
+            text: row.modelData.runtime !== "" && row.modelData.cloud
+              ? card.runtimeLabel(row.modelData.runtime)
+              : card.words.t(row.modelData.cloud ? "card.model.cloud" : "card.model.local")
             font.pixelSize: Style.font.caption
             opacity: card.faint
           }

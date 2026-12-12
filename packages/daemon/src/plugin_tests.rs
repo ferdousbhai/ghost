@@ -82,6 +82,10 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "default"]"#));
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "local"]"#));
     assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "agy"]"#));
+    assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "claude"]"#));
+    assert!(widget.contains(r#"choosing.command = ["ghost", "model", "-q", "codex"]"#));
+    assert!(widget.contains(r#"ordering.command = ["ghost", "model", "order", "-q"].concat(order)"#));
+    assert!(widget.contains(r#"ordering.command = ["ghost", "model", "order", "-q", "default"]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]"#));
     assert!(widget.contains(r#"openingForYou.command = ["ghost", "for-you", "open", "-q", "--", clean]"#));

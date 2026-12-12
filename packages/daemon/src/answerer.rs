@@ -1,17 +1,27 @@
-//! Dual conversational answerer (CONTRACTS.md "What answers"): routes each
-//! pass to either the pure-Rust local five-tool agent ([`LocalBackend`]:
-//! `omarchy-local-ai` or standalone `llama.cpp`) or Omarchy's installed `agy`
-//! binary over ACP ([`AgyBackend`]), while decision classification always runs
-//! directly in Rust via [`DecisionClient`].
+//! Multi-runtime conversational answerer (CONTRACTS.md "What answers"):
+//! routes each pass across the pure-Rust local five-tool agent
+//! ([`LocalBackend`]: `omarchy-local-ai` or standalone `llama.cpp`) and
+//! Omarchy's installed agent CLIs — `agy` ACP ([`AgyBackend`]), Claude Code
+//! `stream-json` ([`ClaudeBackend`]), and Codex `app-server`
+//! ([`CodexBackend`]) — walking a user-configurable priority order
+//! (`modelOrder`, default `local → agy → claude → codex`) with Omarchy token
+//! quota awareness and live rate-limit failover, while decision classification
+//! always runs directly in Rust via [`DecisionClient`].
 use crate::abort::Abort;
-use crate::agy_turn::{AgyBackend, find_agent, list_agent_models};
+use crate::agy_turn::{AgyBackend, find_agent, has_session as has_agy_session, list_agent_models};
+use crate::claude_turn::{ClaudeBackend, find_claude, has_session as has_claude_session, list_claude_models};
+use crate::codex_turn::{CodexBackend, find_codex, has_session as has_codex_session, list_codex_models};
 use crate::decision::{DecisionRequest, DecisionResponse};
 use crate::decision_client::DecisionClient;
 use crate::env::Env;
 use crate::local_turn::{LocalBackend, LocalChoice};
-use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput};
+use crate::quota::{DEFAULT_ORDER, QuotaTracker, RuntimeKind, RuntimeSummary, looks_like_quota_error};
+use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, conversation_messages, handoff_context};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+const HANDOFF_MAX_CHARS: usize = 16_000;
 
 /// One conversational model returned by `ghost model list`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,13 +29,14 @@ pub struct ListedModel {
     pub id: String,
     pub name: String,
     pub cloud: bool,
+    pub runtime: &'static str,
     pub context: Option<u64>,
 }
 
 /// Parsed routing target for `"model"` in `config.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModelTarget<'a> {
-    /// Automatic default (`None` / `"default"`): prefer local when configured, fall back to `agy`.
+    /// Automatic default (`None` / `"default"`): walk `modelOrder` skipping unavailable/exhausted runtimes.
     Default,
     /// Strictly local auto (`"local"`).
     LocalAuto,
@@ -35,8 +46,16 @@ enum ModelTarget<'a> {
     LocalLlama(&'a str),
     /// `agy`'s default model (`"agy"`).
     AgyDefault,
-    /// One pinned `agy` model id (`"<agy-id>"`).
+    /// One pinned `agy` model id (`"agy/<id>"` or `"<agy-id>"`).
     AgyModel(&'a str),
+    /// Claude Code's default model (`"claude"`).
+    ClaudeDefault,
+    /// One pinned Claude Code model (`"claude/<id>"`).
+    ClaudeModel(&'a str),
+    /// Codex CLI's default model (`"codex"`).
+    CodexDefault,
+    /// One pinned Codex CLI model (`"codex/<id>"`).
+    CodexModel(&'a str),
 }
 
 fn classify(chosen: Option<&str>) -> ModelTarget<'_> {
@@ -44,11 +63,19 @@ fn classify(chosen: Option<&str>) -> ModelTarget<'_> {
         None => ModelTarget::Default,
         Some("local") => ModelTarget::LocalAuto,
         Some("agy") => ModelTarget::AgyDefault,
+        Some("claude") => ModelTarget::ClaudeDefault,
+        Some("codex") => ModelTarget::CodexDefault,
         Some(raw) => {
             if let Some(recipe) = raw.strip_prefix("local/") {
                 ModelTarget::LocalOmarchy(recipe)
             } else if let Some(id) = raw.strip_prefix("llama.cpp/") {
                 ModelTarget::LocalLlama(id)
+            } else if let Some(id) = raw.strip_prefix("agy/") {
+                ModelTarget::AgyModel(id)
+            } else if let Some(id) = raw.strip_prefix("claude/") {
+                ModelTarget::ClaudeModel(id)
+            } else if let Some(id) = raw.strip_prefix("codex/") {
+                ModelTarget::CodexModel(id)
             } else {
                 ModelTarget::AgyModel(raw)
             }
@@ -56,25 +83,66 @@ fn classify(chosen: Option<&str>) -> ModelTarget<'_> {
     }
 }
 
-/// List all available conversational models on this machine: local (`omarchy-local-ai`, standalone `llama.cpp`)
-/// first, then `agy` models when `agy` is installed.
+/// List all available conversational models on this machine across installed runtimes:
+/// local (`omarchy-local-ai`, standalone `llama.cpp`), `agy`, `claude`, and `codex`.
 pub fn list_all_models(env: &Env, home: &Path, search: &[String]) -> Result<Vec<ListedModel>, String> {
-    let mut combined: Vec<ListedModel> = LocalBackend::new(env.clone(), home.to_path_buf())
+    let local_models: Vec<ListedModel> = LocalBackend::new(env.clone(), home.to_path_buf())
         .list_models()
         .into_iter()
-        .map(|m| ListedModel { id: m.id, name: m.name, cloud: false, context: m.context })
+        .map(|m| ListedModel { id: m.id, name: m.name, cloud: false, runtime: "local", context: m.context })
         .collect();
 
-    if find_agent(env).is_some() {
-        match list_agent_models(env, &[]) {
-            Ok(agent_models) => {
-                for m in agent_models {
-                    combined.push(ListedModel { id: m.id, name: m.name, cloud: true, context: None });
+    let (agy_res, claude_res, codex_res) = std::thread::scope(|s| {
+        let agy_h = s.spawn(|| find_agent(env).map(|_| list_agent_models(env, &[])));
+        let claude_h = s.spawn(|| find_claude(env).map(|_| list_claude_models(env)));
+        let codex_h = s.spawn(|| find_codex(env).map(|_| list_codex_models(env)));
+        (agy_h.join().unwrap_or(None), claude_h.join().unwrap_or(None), codex_h.join().unwrap_or(None))
+    });
+
+    let mut combined = local_models;
+    let mut first_err: Option<String> = None;
+
+    if let Some(res) = agy_res {
+        match res {
+            Ok(list) => {
+                for m in list {
+                    combined.push(ListedModel { id: m.id, name: m.name, cloud: true, runtime: "agy", context: None });
                 }
             }
-            Err(err) if combined.is_empty() => return Err(err),
-            Err(_) => {}
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
         }
+    }
+    if let Some(res) = claude_res {
+        match res {
+            Ok(list) => {
+                for m in list {
+                    combined.push(ListedModel { id: m.id, name: m.name, cloud: true, runtime: "claude", context: None });
+                }
+            }
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(res) = codex_res {
+        match res {
+            Ok(list) => {
+                for m in list {
+                    combined.push(ListedModel { id: m.id, name: m.name, cloud: true, runtime: "codex", context: None });
+                }
+            }
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+
+    if combined.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
 
     if search.is_empty() {
@@ -83,42 +151,157 @@ pub fn list_all_models(env: &Env, home: &Path, search: &[String]) -> Result<Vec<
     Ok(combined
         .into_iter()
         .filter(|m| {
-            let where_word = if m.cloud { "cloud agy" } else { "local" };
-            let hay = format!("{} {} {where_word}", m.id, m.name).to_ascii_lowercase();
+            let where_word = if m.cloud { "cloud" } else { "local" };
+            let hay = format!("{} {} {} {where_word}", m.id, m.name, m.runtime).to_ascii_lowercase();
             search.iter().all(|term| hay.contains(&term.to_ascii_lowercase()))
         })
         .collect())
 }
 
-/// Whether this machine has any local model (`omarchy-local-ai` or reachable `llama.cpp` chat model) or `agy` installed.
+/// Whether this machine has any local model or installed agent CLI (`agy`, `claude`, `codex`).
 pub fn has_any_model(env: &Env, home: &Path) -> bool {
-    if find_agent(env).is_some() {
+    if find_agent(env).is_some() || find_claude(env).is_some() || find_codex(env).is_some() {
         return true;
     }
     LocalBackend::new(env.clone(), home.to_path_buf()).answering(LocalChoice::Auto, None).is_some()
 }
 
-/// Composes the local five-tool backend, the `agy` ACP backend, and the pure-Rust decision engine.
+/// Composes the local five-tool backend, `agy` ACP, Claude Code `stream-json`,
+/// Codex `app-server`, Omarchy quota tracking, and the pure-Rust decision engine.
 pub struct GhostAnswerer {
     env: Env,
     named: Mutex<Option<String>>,
+    order: Mutex<Vec<RuntimeKind>>,
     local: LocalBackend,
     agy: AgyBackend,
+    claude: ClaudeBackend,
+    codex: CodexBackend,
     decisions: DecisionClient,
+    quota: QuotaTracker,
 }
 
 impl GhostAnswerer {
-    pub fn new(env: Env, owner_home: PathBuf, model: Option<String>, decision_model: Option<String>) -> Self {
+    pub fn new(env: Env, owner_home: PathBuf, model: Option<String>, model_order: Option<Vec<RuntimeKind>>, decision_model: Option<String>) -> Self {
         let local = LocalBackend::new(env.clone(), owner_home.clone());
         let agy = AgyBackend::new(env.clone(), owner_home.clone());
-        let decisions = DecisionClient::new(env.clone(), owner_home, decision_model);
-        Self { env, named: Mutex::new(model), local, agy, decisions }
+        let claude = ClaudeBackend::new(env.clone(), owner_home.clone());
+        let codex = CodexBackend::new(env.clone());
+        let decisions = DecisionClient::new(env.clone(), owner_home.clone(), decision_model);
+        let quota = QuotaTracker::new(env.clone(), owner_home);
+        let order = model_order.filter(|o| !o.is_empty()).unwrap_or_else(|| DEFAULT_ORDER.to_vec());
+        Self { env, named: Mutex::new(model), order: Mutex::new(order), local, agy, claude, codex, decisions, quota }
     }
 
     #[cfg(test)]
     pub(crate) fn with_local(mut self, local: LocalBackend) -> Self {
         self.local = local;
         self
+    }
+
+    fn runtime_available(&self, rt: RuntimeKind) -> bool {
+        match rt {
+            RuntimeKind::Local => self.local.answering(LocalChoice::Auto, None).is_some(),
+            RuntimeKind::Agy => find_agent(&self.env).is_some(),
+            RuntimeKind::Claude => find_claude(&self.env).is_some(),
+            RuntimeKind::Codex => find_codex(&self.env).is_some(),
+        }
+    }
+
+    /// Ordered candidate runtimes for automatic default mode: installed non-exhausted
+    /// runtimes first (in `modelOrder`), falling back to installed exhausted runtimes only
+    /// if every installed runtime appears exhausted (so stale cache files never hard-lock).
+    fn default_candidates(&self) -> Vec<RuntimeKind> {
+        let order = self.order.lock().unwrap().clone();
+        let mut ready = Vec::new();
+        let mut exhausted = Vec::new();
+        for rt in order {
+            if !self.runtime_available(rt) {
+                continue;
+            }
+            if rt.is_cloud() && self.quota.status(rt).exhausted {
+                exhausted.push(rt);
+            } else {
+                ready.push(rt);
+            }
+        }
+        if !ready.is_empty() { ready } else { exhausted }
+    }
+
+    fn has_cli_session(rt: RuntimeKind, cwd: &Path) -> bool {
+        match rt {
+            RuntimeKind::Local => true,
+            RuntimeKind::Agy => has_agy_session(cwd),
+            RuntimeKind::Claude => has_claude_session(cwd),
+            RuntimeKind::Codex => has_codex_session(cwd),
+        }
+    }
+
+    /// On a CLI runtime's first pass in an existing conversation, prepend a bounded
+    /// `<prior-conversation>` handoff slice so context carries seamlessly across switches/failovers.
+    fn cli_prompt<'a>(&self, rt: RuntimeKind, input: &'a PassInput) -> Cow<'a, str> {
+        if Self::has_cli_session(rt, &input.cwd) {
+            return Cow::Borrowed(&input.prompt);
+        }
+        match handoff_context(&input.cwd, HANDOFF_MAX_CHARS) {
+            Some(ctx) => Cow::Owned(format!("{ctx}\n\n{}", input.prompt)),
+            None => Cow::Borrowed(&input.prompt),
+        }
+    }
+
+    fn run_local_with_history(&self, choice: LocalChoice<'_>, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        if !input.history.is_empty() {
+            return self.local.turn(choice, input, on_event);
+        }
+        // If failover jumped from a CLI runtime to Local, replay `.conversation.jsonl` up to the last assistant reply.
+        let reloaded = crate::conversation_log::read_log(&input.cwd)
+            .ok()
+            .flatten()
+            .and_then(|entries| {
+                let last_assistant = entries.iter().rposition(|e| matches!(e, crate::conversation_log::LogEntry::Assistant { .. }))?;
+                Some(conversation_messages(&entries[..=last_assistant], &input.cwd))
+            })
+            .unwrap_or_default();
+        if reloaded.is_empty() {
+            return self.local.turn(choice, input, on_event);
+        }
+        let with_history = PassInput {
+            prompt: input.prompt.clone(),
+            history: reloaded,
+            persona: input.persona.clone(),
+            cwd: input.cwd.clone(),
+            env: input.env.clone(),
+            abort: input.abort.clone(),
+            elicit: input.elicit.clone(),
+        };
+        self.local.turn(choice, &with_history, on_event)
+    }
+
+    fn run_runtime(&self, rt: RuntimeKind, model_id: Option<&str>, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        match rt {
+            RuntimeKind::Local => self.run_local_with_history(LocalChoice::Auto, input, on_event),
+            RuntimeKind::Agy => {
+                let prompt = self.cli_prompt(rt, input);
+                self.agy.turn_with_prompt(model_id, &prompt, input, on_event)
+            }
+            RuntimeKind::Claude => {
+                let prompt = self.cli_prompt(rt, input);
+                self.claude.turn(model_id, &prompt, input, on_event)
+            }
+            RuntimeKind::Codex => {
+                let prompt = self.cli_prompt(rt, input);
+                self.codex.turn(model_id, &prompt, input, on_event)
+            }
+        }
+    }
+
+    fn answering_for_runtime(&self, rt: RuntimeKind, model_id: Option<&str>, chosen: Option<String>) -> Option<Answering> {
+        let quota_tier = rt.is_cloud().then(|| self.quota.status(rt).tier).flatten();
+        match rt {
+            RuntimeKind::Local => self.local.answering(LocalChoice::Auto, chosen),
+            RuntimeKind::Agy => self.agy.answering(model_id, chosen, quota_tier),
+            RuntimeKind::Claude => self.claude.answering(model_id, chosen, quota_tier),
+            RuntimeKind::Codex => self.codex.answering(model_id, chosen, quota_tier),
+        }
     }
 }
 
@@ -127,31 +310,121 @@ impl Answerer for GhostAnswerer {
         let chosen = self.named.lock().unwrap().clone();
         match classify(chosen.as_deref()) {
             ModelTarget::Default => {
-                if self.local.answering(LocalChoice::Auto, None).is_some() {
-                    self.local.turn(LocalChoice::Auto, input, on_event)
-                } else if find_agent(&self.env).is_some() {
-                    self.agy.turn(None, input, on_event)
-                } else {
-                    Err(NO_MODEL.to_string())
+                let candidates = self.default_candidates();
+                if candidates.is_empty() {
+                    return Err(NO_MODEL.to_string());
                 }
+                for (idx, rt) in candidates.iter().copied().enumerate() {
+                    let mut saw_output = false;
+                    let mut wrapped = |ev: PassEvent| {
+                        if matches!(ev, PassEvent::Text { .. } | PassEvent::ToolStart { .. }) {
+                            saw_output = true;
+                        }
+                        on_event(ev);
+                    };
+                    match self.run_runtime(rt, None, input, &mut wrapped) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => {
+                            if rt.is_cloud() && looks_like_quota_error(&err) {
+                                self.quota.record_exhausted(rt, None);
+                                if !saw_output
+                                    && !input.abort.is_aborted()
+                                    && let Some(&next) = candidates.get(idx + 1)
+                                {
+                                    on_event(PassEvent::Thinking {
+                                        block: "load".to_string(),
+                                        delta: format!("{} quota reached; switching to {}…", rt.display_name(), next.display_name()),
+                                    });
+                                    continue;
+                                }
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                Err(NO_MODEL.to_string())
             }
             ModelTarget::LocalAuto => self.local.turn(LocalChoice::Auto, input, on_event),
             ModelTarget::LocalOmarchy(recipe) => self.local.turn(LocalChoice::Omarchy(recipe), input, on_event),
             ModelTarget::LocalLlama(id) => self.local.turn(LocalChoice::Llama(id), input, on_event),
             ModelTarget::AgyDefault => {
                 if find_agent(&self.env).is_none() {
-                    return Err("`agy` is not installed on this machine (`ghost model default` or `ghost model local` switches to a local model)."
+                    return Err("`agy` is not installed on this machine (`ghost model default` or `ghost model local` switches to another runtime)."
                         .to_string());
                 }
-                self.agy.turn(None, input, on_event)
+                let res = self.run_runtime(RuntimeKind::Agy, None, input, on_event);
+                if let Err(ref err) = res
+                    && looks_like_quota_error(err)
+                {
+                    self.quota.record_exhausted(RuntimeKind::Agy, None);
+                }
+                res
             }
             ModelTarget::AgyModel(id) => {
                 if find_agent(&self.env).is_none() {
                     return Err(format!(
-                        "`agy` is not installed on this machine, so \"{id}\" cannot answer (`ghost model default` or `ghost model local` switches to a local model)."
+                        "`agy` is not installed on this machine, so \"{id}\" cannot answer (`ghost model default` switches to another runtime)."
                     ));
                 }
-                self.agy.turn(Some(id), input, on_event)
+                let res = self.run_runtime(RuntimeKind::Agy, Some(id), input, on_event);
+                if let Err(ref err) = res
+                    && looks_like_quota_error(err)
+                {
+                    self.quota.record_exhausted(RuntimeKind::Agy, None);
+                }
+                res
+            }
+            ModelTarget::ClaudeDefault => {
+                if find_claude(&self.env).is_none() {
+                    return Err("`claude` is not installed on this machine (`ghost model default` switches to another runtime).".to_string());
+                }
+                let res = self.run_runtime(RuntimeKind::Claude, None, input, on_event);
+                if let Err(ref err) = res
+                    && looks_like_quota_error(err)
+                {
+                    self.quota.record_exhausted(RuntimeKind::Claude, None);
+                }
+                res
+            }
+            ModelTarget::ClaudeModel(id) => {
+                if find_claude(&self.env).is_none() {
+                    return Err(format!(
+                        "`claude` is not installed on this machine, so \"claude/{id}\" cannot answer (`ghost model default` switches to another runtime)."
+                    ));
+                }
+                let res = self.run_runtime(RuntimeKind::Claude, Some(id), input, on_event);
+                if let Err(ref err) = res
+                    && looks_like_quota_error(err)
+                {
+                    self.quota.record_exhausted(RuntimeKind::Claude, None);
+                }
+                res
+            }
+            ModelTarget::CodexDefault => {
+                if find_codex(&self.env).is_none() {
+                    return Err("`codex` is not installed on this machine (`ghost model default` switches to another runtime).".to_string());
+                }
+                let res = self.run_runtime(RuntimeKind::Codex, None, input, on_event);
+                if let Err(ref err) = res
+                    && looks_like_quota_error(err)
+                {
+                    self.quota.record_exhausted(RuntimeKind::Codex, None);
+                }
+                res
+            }
+            ModelTarget::CodexModel(id) => {
+                if find_codex(&self.env).is_none() {
+                    return Err(format!(
+                        "`codex` is not installed on this machine, so \"codex/{id}\" cannot answer (`ghost model default` switches to another runtime)."
+                    ));
+                }
+                let res = self.run_runtime(RuntimeKind::Codex, Some(id), input, on_event);
+                if let Err(ref err) = res
+                    && looks_like_quota_error(err)
+                {
+                    self.quota.record_exhausted(RuntimeKind::Codex, None);
+                }
+                res
             }
         }
     }
@@ -159,21 +432,33 @@ impl Answerer for GhostAnswerer {
     fn answering(&self) -> Option<Answering> {
         let chosen = self.named.lock().unwrap().clone();
         match classify(chosen.as_deref()) {
-            ModelTarget::Default => self.local.answering(LocalChoice::Auto, None).or_else(|| self.agy.answering(None, None)),
+            ModelTarget::Default => {
+                let first = self.default_candidates().into_iter().next()?;
+                self.answering_for_runtime(first, None, None)
+            }
             ModelTarget::LocalAuto => self.local.answering(LocalChoice::Auto, chosen),
             ModelTarget::LocalOmarchy(recipe) => self.local.answering(LocalChoice::Omarchy(recipe), chosen.clone()),
             ModelTarget::LocalLlama(id) => self.local.answering(LocalChoice::Llama(id), chosen.clone()),
-            ModelTarget::AgyDefault => self.agy.answering(None, chosen),
-            ModelTarget::AgyModel(id) => self.agy.answering(Some(id), chosen.clone()),
+            ModelTarget::AgyDefault => self.answering_for_runtime(RuntimeKind::Agy, None, chosen),
+            ModelTarget::AgyModel(id) => self.answering_for_runtime(RuntimeKind::Agy, Some(id), chosen.clone()),
+            ModelTarget::ClaudeDefault => self.answering_for_runtime(RuntimeKind::Claude, None, chosen),
+            ModelTarget::ClaudeModel(id) => self.answering_for_runtime(RuntimeKind::Claude, Some(id), chosen.clone()),
+            ModelTarget::CodexDefault => self.answering_for_runtime(RuntimeKind::Codex, None, chosen),
+            ModelTarget::CodexModel(id) => self.answering_for_runtime(RuntimeKind::Codex, Some(id), chosen.clone()),
         }
     }
 
     fn needs_history(&self) -> bool {
         let chosen = self.named.lock().unwrap().clone();
         match classify(chosen.as_deref()) {
-            ModelTarget::Default => self.local.answering(LocalChoice::Auto, None).is_some(),
+            ModelTarget::Default => self.default_candidates().first() == Some(&RuntimeKind::Local),
             ModelTarget::LocalAuto | ModelTarget::LocalOmarchy(_) | ModelTarget::LocalLlama(_) => true,
-            ModelTarget::AgyDefault | ModelTarget::AgyModel(_) => false,
+            ModelTarget::AgyDefault
+            | ModelTarget::AgyModel(_)
+            | ModelTarget::ClaudeDefault
+            | ModelTarget::ClaudeModel(_)
+            | ModelTarget::CodexDefault
+            | ModelTarget::CodexModel(_) => false,
         }
     }
 
@@ -181,11 +466,40 @@ impl Answerer for GhostAnswerer {
         *self.named.lock().unwrap() = named;
     }
 
+    fn model_order(&self) -> Vec<RuntimeKind> {
+        self.order.lock().unwrap().clone()
+    }
+
+    fn choose_model_order(&self, order: Option<Vec<RuntimeKind>>) {
+        *self.order.lock().unwrap() = order.filter(|o| !o.is_empty()).unwrap_or_else(|| DEFAULT_ORDER.to_vec());
+    }
+
+    fn runtimes(&self) -> Vec<RuntimeSummary> {
+        let active_rt = self.answering().and_then(|a| a.runtime).and_then(|r| RuntimeKind::parse(&r));
+        let order = self.order.lock().unwrap().clone();
+        order
+            .into_iter()
+            .map(|id| {
+                let available = self.runtime_available(id);
+                let quota = if id.is_cloud() { self.quota.status(id) } else { Default::default() };
+                RuntimeSummary {
+                    id,
+                    available,
+                    active: active_rt == Some(id),
+                    exhausted: available && quota.exhausted,
+                    remaining_percent: quota.remaining_percent,
+                    resets_at: quota.resets_at,
+                    tier: quota.tier,
+                }
+            })
+            .collect()
+    }
+
     fn warm_session(&self, cwd: &Path, persona: &str) {
         let chosen = self.named.lock().unwrap().clone();
-        // Only warm `agy acp` if the active selection resolves to `agy`, avoiding an idle subprocess on local-first hosts.
+        // Only warm `agy acp` if the active selection resolves to `agy`, avoiding idle subprocesses on other hosts.
         let agy_model = match classify(chosen.as_deref()) {
-            ModelTarget::Default if self.local.answering(LocalChoice::Auto, None).is_none() => Some(None),
+            ModelTarget::Default if self.default_candidates().first() == Some(&RuntimeKind::Agy) => Some(None),
             ModelTarget::AgyDefault => Some(None),
             ModelTarget::AgyModel(id) => Some(Some(id)),
             _ => None,
@@ -197,10 +511,14 @@ impl Answerer for GhostAnswerer {
 
     fn reset_session(&self) {
         self.agy.reset_session();
+        self.claude.reset_session();
+        self.codex.reset_session();
     }
 
     fn shut_down(&self) {
         self.agy.shut_down();
+        self.claude.shut_down();
+        self.codex.shut_down();
     }
 
     fn deciding(&self) -> Option<Answering> {
@@ -226,6 +544,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
+    fn write_exec(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     #[test]
     fn default_prefers_local_over_agy_and_falls_back_to_agy_when_no_local_exists() {
         let local_server = Server::start("127.0.0.1:0".parse().unwrap(), |_req, responder| {
@@ -239,20 +562,22 @@ mod tests {
             "last": "qwen"
         })));
         let fake_agy = scratch.0.join("fake-agy");
-        std::fs::write(&fake_agy, "#!/bin/sh\nif [ \"$1\" = models ]; then printf 'gemini-4\\tGemini 4\\n'; exit 0; fi\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&fake_agy, "#!/bin/sh\nif [ \"$1\" = models ]; then printf 'gemini-4\\tGemini 4\\n'; exit 0; fi\nexit 1\n");
 
         let env = Env::from([
             ("GHOST_AGENT".into(), fake_agy.to_string_lossy().into_owned()),
+            ("GHOST_CLAUDE".into(), scratch.0.join("missing-claude").to_string_lossy().into_owned()),
+            ("GHOST_CODEX".into(), scratch.0.join("missing-codex").to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]);
         let local = LocalBackend::new(env.clone(), scratch.0.clone()).with_engine(scratch.engine(0));
-        let answerer = GhostAnswerer::new(env.clone(), scratch.0.clone(), None, None).with_local(local);
+        let answerer = GhostAnswerer::new(env.clone(), scratch.0.clone(), None, None, None).with_local(local);
 
-        // Default prefers the configured Omarchy local model over agy.
         let ans = answerer.answering().unwrap();
         assert!(!ans.cloud);
+        assert_eq!(ans.runtime.as_deref(), Some("local"));
         assert_eq!(ans.name.as_deref(), Some("QWEN"));
         assert_eq!(ans.chosen, None);
         assert!(answerer.needs_history());
@@ -278,24 +603,23 @@ mod tests {
             .unwrap();
         assert_eq!(said, "from-local");
 
-        // Pinning `agy` switches to cloud even though local is still configured.
         answerer.choose_model(Some("agy".into()));
         let agy_ans = answerer.answering().unwrap();
         assert!(agy_ans.cloud);
+        assert_eq!(agy_ans.runtime.as_deref(), Some("agy"));
         assert_eq!(agy_ans.chosen.as_deref(), Some("agy"));
         assert!(!answerer.needs_history());
 
-        // Pinning `local` stays strictly local and never falls back to agy when local disappears.
         std::fs::remove_file(scratch.0.join(".local/state/omarchy/agent-local/status.json")).unwrap();
         answerer.choose_model(Some("local".into()));
         assert_eq!(answerer.answering(), None);
         let err = answerer.turn(&input, &mut |_| {}).unwrap_err();
         assert!(err.contains("No local model is ready"), "{err}");
 
-        // Switching back to default falls back to agy automatically when no local model exists.
         answerer.choose_model(None);
         let fallback = answerer.answering().unwrap();
         assert!(fallback.cloud);
+        assert_eq!(fallback.runtime.as_deref(), Some("agy"));
         assert_eq!(fallback.chosen, None);
         assert!(!answerer.needs_history());
 
@@ -303,7 +627,162 @@ mod tests {
     }
 
     #[test]
-    fn list_all_models_combines_local_and_agy_models_and_filters() {
+    fn quota_order_skips_exhausted_agy_and_fails_over_live_from_claude_to_codex_with_handoff() {
+        let scratch = EngineScratch::new(None);
+        let usage_dir = scratch.0.join("state/omarchy/agents/usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        // Mark `agy` 100% exhausted in Omarchy usage state (reset far in future).
+        std::fs::write(
+            usage_dir.join("agy.json"),
+            json!({
+                "schemaVersion": 1,
+                "tierLabel": "Google AI Ultra",
+                "limits": [{ "label": "Session (5-hour)", "percent": 1.0, "resetsAt": "2099-01-01T00:00:00Z" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            usage_dir.join("claude.json"),
+            json!({
+                "schemaVersion": 1,
+                "tierLabel": "Max 20x",
+                "limits": [{ "label": "Weekly (7-day)", "percent": 0.9, "resetsAt": "2099-01-01T00:00:00Z" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            usage_dir.join("codex.json"),
+            json!({
+                "schemaVersion": 1,
+                "tierLabel": "Plus",
+                "limits": [{ "label": "720h window", "percent": 0.1, "resetsAt": "2099-01-01T00:00:00Z" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let fake_agy = scratch.0.join("fake-agy");
+        write_exec(&fake_agy, "#!/bin/sh\nexit 1\n");
+
+        // Claude responds to initialize, then rejects with a live rate-limit error.
+        let fake_claude = scratch.0.join("fake-claude");
+        write_exec(
+            &fake_claude,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        print(json.dumps({"type":"control_response","response":{"subtype":"success","request_id":msg["request_id"],"response":{"models":[],"account":{"subscriptionType":"Max 20x"}}}}), flush=True)
+    elif msg.get("type") == "user":
+        print(json.dumps({"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}), flush=True)
+        print(json.dumps({"type":"result","subtype":"error_during_execution","is_error":True,"result":"You've hit your limit"}), flush=True)
+"#,
+        );
+
+        // Codex echoes back the prompt it received so we can verify cross-runtime handoff!
+        let fake_codex = scratch.0.join("fake-codex");
+        write_exec(
+            &fake_codex,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"id": rid, "result": {}}), flush=True)
+    elif m == "model/list":
+        print(json.dumps({"id": rid, "result": {"data": [{"id": "gpt-6.4", "displayName": "GPT-6.4", "isDefault": True}]}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"id": rid, "result": {"thread": {"id": "t-codex"}}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1"}}}), flush=True)
+        txt = msg["params"]["input"][-1]["text"]
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "CODEX:" + txt}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
+"#,
+        );
+
+        let env = Env::from([
+            ("GHOST_AGENT".into(), fake_agy.to_string_lossy().into_owned()),
+            ("GHOST_CLAUDE".into(), fake_claude.to_string_lossy().into_owned()),
+            ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+        ]);
+
+        let local = LocalBackend::new(env.clone(), scratch.0.clone()).with_engine(scratch.engine(0));
+        let answerer = GhostAnswerer::new(env.clone(), scratch.0.clone(), None, None, None).with_local(local);
+
+        // `agy` is exhausted, so automatic default immediately picks `claude`.
+        let before = answerer.answering().unwrap();
+        assert_eq!(before.runtime.as_deref(), Some("claude"));
+        assert_eq!(before.tier.as_deref(), Some("Max 20x"));
+
+        // Seed an existing conversation turn so Codex receives `<prior-conversation>` handoff.
+        let conv = scratch.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+        crate::conversation_log::append_log(
+            &conv,
+            &[
+                crate::conversation_log::new_conversation_entry(1),
+                crate::conversation_log::LogEntry::user("Remember blue ferry", None),
+                crate::conversation_log::LogEntry::Assistant {
+                    at: "2026-12-12T00:00:00Z".into(),
+                    content: vec![crate::conversation_log::AssistantPart::text("Noted blue ferry.")],
+                    error: None,
+                },
+                crate::conversation_log::LogEntry::user("What color?", None),
+            ],
+        )
+        .unwrap();
+
+        let input = PassInput {
+            prompt: "What color?".into(),
+            history: Vec::new(),
+            persona: "Brief.".into(),
+            cwd: conv,
+            env: env.clone(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut said = String::new();
+        let mut notices = Vec::new();
+        answerer
+            .turn(&input, &mut |ev| match ev {
+                PassEvent::Text { delta, .. } => said.push_str(&delta),
+                PassEvent::Thinking { block, delta } if block == "load" => notices.push(delta),
+                _ => {}
+            })
+            .unwrap();
+
+        assert!(notices.iter().any(|n| n.contains("Claude quota reached; switching to Codex")), "{notices:?}");
+        assert!(said.starts_with("CODEX:"), "{said}");
+        assert!(said.contains("<prior-conversation>"), "expected cross-runtime handoff: {said}");
+        assert!(said.contains("Remember blue ferry"), "{said}");
+        assert!(said.contains("What color?"), "{said}");
+
+        // After live rate-limit rejection, Claude is marked exhausted in cooldown so Codex is now active!
+        let after = answerer.answering().unwrap();
+        assert_eq!(after.runtime.as_deref(), Some("codex"));
+        let rts = answerer.runtimes();
+        assert_eq!(rts.iter().map(|r| r.id).collect::<Vec<_>>(), DEFAULT_ORDER);
+        assert!(rts.iter().find(|r| r.id == RuntimeKind::Agy).unwrap().exhausted);
+        assert!(rts.iter().find(|r| r.id == RuntimeKind::Claude).unwrap().exhausted);
+        assert!(rts.iter().find(|r| r.id == RuntimeKind::Codex).unwrap().active);
+
+        // Changing runtime order puts Codex first explicitly.
+        answerer.choose_model_order(Some(vec![RuntimeKind::Codex, RuntimeKind::Claude]));
+        assert_eq!(answerer.model_order(), vec![RuntimeKind::Codex, RuntimeKind::Claude]);
+        answerer.shut_down();
+    }
+
+    #[test]
+    fn list_all_models_combines_local_agy_claude_and_codex_and_filters() {
         let llama = Server::start("127.0.0.1:0".parse().unwrap(), |_req, responder| {
             responder.json(200, &json!({ "data": [{ "id": "qwen3-8b", "name": "Qwen3 8B", "meta": { "n_ctx_train": 65536 } }] }));
         })
@@ -313,24 +792,50 @@ mod tests {
             "last": "gemma4"
         })));
         let fake_agy = scratch.0.join("fake-agy");
-        std::fs::write(&fake_agy, "#!/bin/sh\nif [ \"$1\" = models ]; then printf 'gemini-4\\tGemini 4\\n'; exit 0; fi\nexit 1\n").unwrap();
-        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec(&fake_agy, "#!/bin/sh\nif [ \"$1\" = models ]; then printf 'gemini-4\\tGemini 4\\n'; exit 0; fi\nexit 1\n");
+        let fake_claude = scratch.0.join("fake-claude");
+        write_exec(
+            &fake_claude,
+            r#"#!/usr/bin/env python3
+import json, sys
+msg = json.loads(sys.stdin.readline())
+print(json.dumps({"type":"control_response","response":{"subtype":"success","request_id":msg["request_id"],"response":{"models":[{"value":"opus","displayName":"Opus 5.5"}]}}}), flush=True)
+"#,
+        );
+        let fake_codex = scratch.0.join("fake-codex");
+        write_exec(
+            &fake_codex,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"id": msg["id"], "result": {}}), flush=True)
+    elif msg.get("method") == "model/list":
+        print(json.dumps({"id": msg["id"], "result": {"data": [{"id": "gpt-6.4", "displayName": "GPT-6.4"}]}}), flush=True)
+        break
+"#,
+        );
 
         let env = Env::from([
             ("GHOST_AGENT".into(), fake_agy.to_string_lossy().into_owned()),
+            ("GHOST_CLAUDE".into(), fake_claude.to_string_lossy().into_owned()),
+            ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), format!("http://{}", llama.address)),
-            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
         ]);
         let all = list_all_models(&env, &scratch.0, &[]).unwrap();
         let ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["local/gemma4", "llama.cpp/qwen3-8b", "gemini-4"]);
-        assert!(!all[0].cloud && !all[1].cloud && all[2].cloud);
+        assert_eq!(ids, vec!["local/gemma4", "llama.cpp/qwen3-8b", "gemini-4", "claude/opus", "codex/gpt-6.4"]);
+        assert!(!all[0].cloud && !all[1].cloud && all[2].cloud && all[3].cloud && all[4].cloud);
 
-        let local_only = list_all_models(&env, &scratch.0, &["local".into()]).unwrap();
-        assert_eq!(local_only.len(), 2);
-        let cloud_only = list_all_models(&env, &scratch.0, &["gemini".into()]).unwrap();
-        assert_eq!(cloud_only.len(), 1);
-        assert_eq!(cloud_only[0].id, "gemini-4");
+        let claude_only = list_all_models(&env, &scratch.0, &["claude".into()]).unwrap();
+        assert_eq!(claude_only.len(), 1);
+        assert_eq!(claude_only[0].id, "claude/opus");
+
+        let codex_only = list_all_models(&env, &scratch.0, &["codex".into()]).unwrap();
+        assert_eq!(codex_only.len(), 1);
+        assert_eq!(codex_only[0].id, "codex/gpt-6.4");
 
         llama.close();
     }
