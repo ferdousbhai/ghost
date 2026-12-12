@@ -224,6 +224,14 @@ fn glyph(card: &Card) -> &'static str {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct TranscriptStamp {
+    machine: Option<String>,
+    total: u64,
+    read_through: Option<String>,
+    last_entry_id: Option<String>,
+}
+
 /// Active mid-turn `ask_question` elicitation state (supports single-select, multi-select, and multi-question).
 struct LiveQuestion {
     question: OwnerQuestion,
@@ -247,6 +255,7 @@ pub struct Bar {
     status: gtk::Label,
     /// The cards under the answer: what the ghost looked at for it.
     sources_scroll: gtk::ScrolledWindow,
+    shown_cards: RefCell<(Vec<Card>, Vec<Card>, bool)>,
     sources: gtk::Box,
     /// Active question header (`1 / N` badge + question text) above the option chips.
     question_header: gtk::Box,
@@ -259,6 +268,10 @@ pub struct Bar {
     turn_counter: gtk::Label,
     copy_button: gtk::Button,
     copied_gen: Cell<u64>,
+    copy_copied: Cell<bool>,
+    scroll_pending: Cell<bool>,
+    /// Key of the transcript last parsed into `exchanges`: `(total, readThrough, lastEntryId)`.
+    last_transcript: RefCell<Option<TranscriptStamp>>,
     prompt: gtk::Box,
     prompt_meta: gtk::CenterBox,
     entry: gtk::Entry,
@@ -685,6 +698,7 @@ impl Bar {
             steps_box,
             status,
             sources_scroll,
+            shown_cards: RefCell::new((Vec::new(), Vec::new(), true)),
             sources,
             question_header,
             question_step,
@@ -695,6 +709,9 @@ impl Bar {
             turn_counter,
             copy_button,
             copied_gen: Cell::new(0),
+            copy_copied: Cell::new(false),
+            scroll_pending: Cell::new(false),
+            last_transcript: RefCell::new(None),
             prompt,
             prompt_meta,
             entry,
@@ -852,7 +869,9 @@ impl Bar {
         let prompt_h = if self.entry.get_visible() { self.prompt.measure(gtk::Orientation::Vertical, outer_w).1.max(56) } else { 0 };
         let asked_natural = if self.asked.get_visible() { self.asked.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let asked_h = asked_natural.min(ASKED_MAX);
-        self.asked_scroll.set_min_content_height(asked_h);
+        if self.asked_scroll.min_content_height() != asked_h {
+            self.asked_scroll.set_min_content_height(asked_h);
+        }
         let sources_natural = if self.sources.get_visible() { self.sources.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let steps_h = if self.steps_box.get_visible() { self.steps_box.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let status_h = if self.status.get_visible() { self.status.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
@@ -876,13 +895,18 @@ impl Bar {
         let fixed_h = PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + asked_h + steps_h + status_h + qhead_h + footer_h;
         let (sources_cap, options_cap, scroll_cap) =
             panel_heights(high, self.window.is_layer_window(), prompt_h, fixed_h, sources_natural, options_natural, scroll_visible);
-        self.sources_scroll.set_max_content_height(sources_cap);
-        self.sources_scroll.set_min_content_height(sources_natural.min(sources_cap));
-        self.options_scroll.set_max_content_height(options_cap);
-        self.options_scroll.set_min_content_height(options_natural.min(options_cap));
+        let set_scroll_bounds = |scroller: &gtk::ScrolledWindow, min_h: i32, max_h: i32| {
+            if scroller.max_content_height() != max_h {
+                scroller.set_max_content_height(max_h);
+            }
+            if scroller.min_content_height() != min_h {
+                scroller.set_min_content_height(min_h);
+            }
+        };
+        set_scroll_bounds(&self.sources_scroll, sources_natural.min(sources_cap), sources_cap);
+        set_scroll_bounds(&self.options_scroll, options_natural.min(options_cap), options_cap);
         let said_natural = if scroll_visible { self.said.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
-        self.scroll.set_max_content_height(scroll_cap);
-        self.scroll.set_min_content_height(said_natural.min(scroll_cap));
+        set_scroll_bounds(&self.scroll, said_natural.min(scroll_cap), scroll_cap);
     }
 
     /// The prompt back with the keyboard, and the conversation as it now is (the `ghost` command and the phone's
@@ -1118,6 +1142,18 @@ impl Bar {
     /// The cards under the answer: a row for each item the ghost looked at for it, with its kind, its title, who
     /// it is from or where and when, and its first words; then how many more it looked at. A file's card opens it.
     fn set_cards(self: &Rc<Self>, cards: &[Card], also: &[Card]) {
+        let local = self.machine.borrow().is_none();
+        {
+            let mut shown = self.shown_cards.borrow_mut();
+            if shown.2 == local && shown.0.as_slice() == cards && shown.1.as_slice() == also {
+                return;
+            }
+            shown.0.clear();
+            shown.0.extend_from_slice(cards);
+            shown.1.clear();
+            shown.1.extend_from_slice(also);
+            shown.2 = local;
+        }
         omui::clear(&self.sources);
         if cards.is_empty() {
             self.sources.set_visible(false);
@@ -1126,7 +1162,6 @@ impl Bar {
         let line = |text: &str, class: &str| {
             gtk::Label::builder().label(text).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes([class]).build()
         };
-        let local = self.machine.borrow().is_none();
         // A card: what kind of thing, its title and what it is about, and its first words where it is shown whole.
         let card_of = |card: &Card, whole: bool| -> gtk::Widget {
             let words = gtk::Box::new(gtk::Orientation::Vertical, 1);
@@ -1198,6 +1233,9 @@ impl Bar {
     }
 
     fn reset_copy_button(&self) {
+        if !self.copy_copied.replace(false) {
+            return;
+        }
         self.copied_gen.set(self.copied_gen.get().wrapping_add(1));
         self.copy_button.set_icon_name(omui::icons::name::COPY);
         self.copy_button.remove_css_class("copied");
@@ -1212,6 +1250,7 @@ impl Bar {
         self.window.clipboard().set_text(&answer);
         let ticket = self.copied_gen.get().wrapping_add(1);
         self.copied_gen.set(ticket);
+        self.copy_copied.set(true);
         self.copy_button.set_icon_name(omui::icons::name::CHECK);
         self.copy_button.add_css_class("copied");
         self.copy_button.update_property(&[Property::Label("Copied")]);
@@ -1225,8 +1264,13 @@ impl Bar {
     }
 
     fn set_label(&self, label: &gtk::Label, text: &str) {
-        label.set_text(text);
-        label.set_visible(!text.is_empty());
+        if label.text().as_str() != text {
+            label.set_text(text);
+        }
+        let visible = !text.is_empty();
+        if label.get_visible() != visible {
+            label.set_visible(visible);
+        }
     }
 
     /// The panel is there while anything is in it; both footers reflect the current state.
@@ -1274,20 +1318,29 @@ impl Bar {
         }
     }
 
-    fn set_said(&self, markdown: &str) {
-        md::render(&self.said, &mut self.blocks.borrow_mut(), markdown);
-        *self.copyable.borrow_mut() = markdown.to_string();
+    fn set_said(self: &Rc<Self>, markdown: &str) {
+        let changed = md::render(&self.said, &mut self.blocks.borrow_mut(), markdown);
+        if self.copyable.borrow().as_str() != markdown {
+            *self.copyable.borrow_mut() = markdown.to_string();
+        }
         self.reset_copy_button();
-        self.scroll.set_visible(!markdown.trim().is_empty());
-        let scroll = self.scroll.clone();
-        glib::idle_add_local_once(move || {
-            let adjustment = scroll.vadjustment();
-            adjustment.set_value(adjustment.upper());
-        });
+        let visible = !markdown.trim().is_empty();
+        if self.scroll.get_visible() != visible {
+            self.scroll.set_visible(visible);
+        }
+        if (changed || visible) && !self.scroll_pending.replace(true) {
+            let this = Rc::downgrade(self);
+            glib::idle_add_local_once(move || {
+                let Some(this) = this.upgrade() else { return };
+                this.scroll_pending.set(false);
+                let adjustment = this.scroll.vadjustment();
+                adjustment.set_value(adjustment.upper());
+            });
+        }
     }
 
     /// All the ghost has said, drawn, with its end in view.
-    fn say(&self, markdown: &str) {
+    fn say(self: &Rc<Self>, markdown: &str) {
         self.set_said(markdown);
         self.shape();
     }
@@ -1346,27 +1399,28 @@ impl Bar {
         let ticket = self.settle_gen.get().wrapping_add(1);
         self.settle_gen.set(ticket);
         // Nothing on this machine could answer: the owner's other machines are asked for a ghost instead.
-        if api::wanting().await {
-            if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
+        let settled = match api::settle(PAGE).await {
+            api::SettleResult::Wanting => {
+                if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
+                    return;
+                }
+                self.note(&format!("{NO_MODEL}. Looking for your ghost on another…"), false);
+                let found = api::others().await;
+                if self.settle_gen.get() == ticket && self.live.borrow().is_none() {
+                    self.offer(found);
+                }
                 return;
             }
-            self.note(&format!("{NO_MODEL}. Looking for your ghost on another…"), false);
-            let found = api::others().await;
-            if self.settle_gen.get() == ticket && self.live.borrow().is_none() {
-                self.offer(found);
-            }
-            return;
-        }
-        if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
-            return;
-        }
-        let settled = api::settle(PAGE).await;
+            api::SettleResult::Ready(settled) => *settled,
+        };
         if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
             return;
         }
         *self.machine.borrow_mut() = settled.machine.clone();
         let model = model_named(&settled.ghost);
-        self.model.set_text(&model);
+        if self.model.text().as_str() != model {
+            self.model.set_text(&model);
+        }
         let transcript = match settled.transcript {
             Ok(transcript) => transcript,
             Err(error) => {
@@ -1376,7 +1430,18 @@ impl Bar {
             }
         };
         let read_through = transcript["readThrough"].as_str().map(str::to_string);
-        *self.exchanges.borrow_mut() = exchanges_of(&transcript);
+        let last_entry_id =
+            transcript["messages"].as_array().and_then(|msgs| msgs.last()).and_then(|msg| msg["entryId"].as_str()).map(str::to_string);
+        let transcript_key = TranscriptStamp {
+            machine: settled.machine,
+            total: transcript["total"].as_u64().unwrap_or(0),
+            read_through: read_through.clone(),
+            last_entry_id,
+        };
+        if self.last_transcript.borrow().as_ref() != Some(&transcript_key) {
+            *self.exchanges.borrow_mut() = exchanges_of(&transcript);
+            *self.last_transcript.borrow_mut() = Some(transcript_key);
+        }
         let live_question = settled.conversation.as_ref().and_then(|c| OwnerQuestion::from_json(&c["question"]));
         let unread = self.window.is_visible() && !self.away.get() && settled.conversation.as_ref().is_some_and(|c| c["unread"] == true);
         let mut shown_latest = !self.text.borrow().trim().is_empty() || self.status.has_css_class("error");
@@ -1643,7 +1708,7 @@ impl Bar {
         });
     }
 
-    fn finish_answered(&self, summary: &str) {
+    fn finish_answered(self: &Rc<Self>, summary: &str) {
         self.clear_question();
         if !summary.is_empty() {
             self.set_label(&self.asked, summary);

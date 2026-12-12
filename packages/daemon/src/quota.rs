@@ -11,6 +11,7 @@ use crate::env::{Env, which};
 use crate::xdg::{Base, base_dir};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -134,17 +135,47 @@ struct LiveCooldown {
     resets_at: Option<String>,
 }
 
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+#[derive(Clone, Debug)]
+struct ParsedLimit {
+    general: bool,
+    used: f64,
+    resets_at: Option<String>,
+    reset_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedUsage {
+    tier: Option<String>,
+    stale: bool,
+    fetched_at: Option<u64>,
+    limits: Vec<ParsedLimit>,
+}
+
+struct UsageCacheEntry {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    parsed: Option<ParsedUsage>,
+}
+
+fn usage_file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()))
+}
+
 /// Reads Omarchy usage JSON files and tracks live rate-limit cooldowns per runtime.
 pub struct QuotaTracker {
     env: Env,
     home: PathBuf,
     cooldowns: Mutex<HashMap<RuntimeKind, LiveCooldown>>,
     last_refresh: Mutex<HashMap<RuntimeKind, Instant>>,
+    usage_cache: Mutex<HashMap<RuntimeKind, UsageCacheEntry>>,
 }
 
 impl QuotaTracker {
     pub fn new(env: Env, home: PathBuf) -> Self {
-        Self { env, home, cooldowns: Mutex::new(HashMap::new()), last_refresh: Mutex::new(HashMap::new()) }
+        Self { env, home, cooldowns: Mutex::new(HashMap::new()), last_refresh: Mutex::new(HashMap::new()), usage_cache: Mutex::new(HashMap::new()) }
     }
 
     /// Path to Omarchy's usage JSON file for a cloud runtime.
@@ -158,11 +189,27 @@ impl QuotaTracker {
         self.status_at(runtime, clock::now_ms())
     }
 
+    fn load_usage(&self, runtime: RuntimeKind, path: &Path) -> Option<ParsedUsage> {
+        let stamp = usage_file_stamp(path);
+        {
+            let cache = self.usage_cache.lock().unwrap();
+            if let Some(entry) = cache.get(&runtime)
+                && entry.path == path
+                && entry.stamp == stamp
+            {
+                return entry.parsed.clone();
+            }
+        }
+        let parsed = stamp.and_then(|_| parse_usage_file(path));
+        self.usage_cache.lock().unwrap().insert(runtime, UsageCacheEntry { path: path.to_path_buf(), stamp, parsed: parsed.clone() });
+        parsed
+    }
+
     pub(crate) fn status_at(&self, runtime: RuntimeKind, now_ms: i64) -> QuotaStatus {
         let Some(path) = self.usage_file(runtime) else {
             return QuotaStatus::default();
         };
-        let (mut status, fetched_at) = read_usage_file(&path, now_ms).unwrap_or_default();
+        let (mut status, fetched_at) = self.load_usage(runtime, &path).map(|u| evaluate_usage(&u, now_ms)).unwrap_or_default();
 
         let mut cooldowns = self.cooldowns.lock().unwrap();
         if let Some(cd) = cooldowns.get(&runtime).cloned() {
@@ -259,53 +306,51 @@ fn is_general_limit(label: &str, title: Option<&str>) -> bool {
     check(&lower) || (!title_lower.is_empty() && check(&title_lower))
 }
 
-fn read_usage_file(path: &Path, now_ms: i64) -> Option<(QuotaStatus, Option<u64>)> {
+fn parse_usage_file(path: &Path) -> Option<ParsedUsage> {
     let text = std::fs::read_to_string(path).ok()?;
     let doc: Value = serde_json::from_str(&text).ok()?;
     let tier = doc["tierLabel"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let stale = doc["limitsStale"].as_bool().unwrap_or(false);
     let fetched_at = doc["limitsFetchedAt"].as_u64();
 
-    struct ActiveLimit {
-        general: bool,
-        used: f64,
-        resets_at: Option<String>,
-    }
-
-    let mut active = Vec::new();
-    if let Some(limits) = doc["limits"].as_array() {
-        for entry in limits {
+    let mut limits = Vec::new();
+    if let Some(entries) = doc["limits"].as_array() {
+        limits.reserve(entries.len());
+        for entry in entries {
             let Some(used) = entry["percent"].as_f64().filter(|v| v.is_finite()) else { continue };
-            let resets_raw = entry["resetsAt"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            // Once a window's reset timestamp has passed, it no longer blocks turns.
-            if let Some(ref ts) = resets_raw
-                && let Some(reset_ms) = parse_iso_ms(ts)
-                && reset_ms <= now_ms
-            {
-                continue;
-            }
+            let resets_at = entry["resetsAt"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let reset_ms = resets_at.as_deref().and_then(parse_iso_ms);
             let label = entry["label"].as_str().unwrap_or("");
             let title = entry["title"].as_str();
-            active.push(ActiveLimit { general: is_general_limit(label, title), used: used.clamp(0.0, 1.0), resets_at: resets_raw });
+            limits.push(ParsedLimit { general: is_general_limit(label, title), used: used.clamp(0.0, 1.0), resets_at, reset_ms });
         }
     }
+    Some(ParsedUsage { tier, stale, fetched_at, limits })
+}
 
-    let has_general = active.iter().any(|l| l.general);
-    let considered: Vec<&ActiveLimit> = if has_general { active.iter().filter(|l| l.general).collect() } else { active.iter().collect() };
+fn evaluate_usage(usage: &ParsedUsage, now_ms: i64) -> (QuotaStatus, Option<u64>) {
+    let is_active = |l: &&ParsedLimit| !l.reset_ms.is_some_and(|ms| ms <= now_ms);
+    let has_general = usage.limits.iter().filter(is_active).any(|l| l.general);
 
     let mut max_used: Option<f64> = None;
-    let mut constraining_reset: Option<String> = None;
-    for limit in &considered {
+    let mut constraining_reset: Option<&str> = None;
+    for limit in usage.limits.iter().filter(is_active) {
+        if has_general && !limit.general {
+            continue;
+        }
         if max_used.is_none_or(|prev| limit.used > prev) {
             max_used = Some(limit.used);
-            constraining_reset = limit.resets_at.clone();
+            constraining_reset = limit.resets_at.as_deref();
         }
     }
 
     let exhausted = max_used.is_some_and(|u| u >= EXHAUSTED_THRESHOLD);
     let remaining_percent = max_used.map(|u| ((1.0 - u).clamp(0.0, 1.0) * 100.0).round() as u8);
 
-    Some((QuotaStatus { exhausted, remaining_percent, resets_at: constraining_reset, tier, stale }, fetched_at))
+    (
+        QuotaStatus { exhausted, remaining_percent, resets_at: constraining_reset.map(str::to_string), tier: usage.tier.clone(), stale: usage.stale },
+        usage.fetched_at,
+    )
 }
 
 /// Whether an error message from a conversational CLI indicates token quota or rate-limit exhaustion
@@ -549,6 +594,10 @@ mod tests {
         let recovered = tracker.status_at(RuntimeKind::Agy, now + 120_000);
         assert!(!recovered.exhausted);
         assert_eq!(recovered.remaining_percent, Some(80));
+
+        // Removing the usage file invalidates the cached usage entry.
+        std::fs::remove_file(s.0.join("state/omarchy/agents/usage/agy.json")).unwrap();
+        assert_eq!(tracker.status_at(RuntimeKind::Agy, now + 120_000).remaining_percent, None);
 
         // Or once the cooldown window expires naturally.
         tracker.record_exhausted_at(RuntimeKind::Claude, None, now, false);

@@ -4,9 +4,15 @@
 
 use std::ffi::OsStr;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use omui::gtk::{gio, glib};
 use serde_json::Value;
+
+/// Cache Hyprland's dictation binding briefly so repeated bar summons do not spawn `hyprctl binds -j` every time.
+const KEYS_TTL: Duration = Duration::from_secs(60);
+static KEYS_CACHE: Mutex<Option<(Instant, Option<Vec<String>>)>> = Mutex::new(None);
 
 /// What Omarchy calls the binding that starts and ends dictation (`default/hypr/bindings/dictation.lua`). Hyprland
 /// keeps a binding's description and not its command, so this is the one way to tell which key it is.
@@ -66,9 +72,23 @@ fn keys_of(binds: &Value) -> Option<Vec<String>> {
 /// binding Omarchy did not describe): the hint is then left out, never guessed.
 pub async fn keys() -> Option<Vec<String>> {
     std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    if let Ok(guard) = KEYS_CACHE.lock()
+        && let Some((at, cached)) = guard.as_ref()
+        && at.elapsed() < KEYS_TTL
+    {
+        return cached.clone();
+    }
     let read = gio::spawn_blocking(|| Command::new("hyprctl").args(["binds", "-j"]).stdin(Stdio::null()).stderr(Stdio::null()).output()).await;
-    let output = read.ok()?.ok().filter(|output| output.status.success())?;
-    keys_of(&serde_json::from_slice(&output.stdout).ok()?)
+    let parsed = read
+        .ok()
+        .and_then(|res| res.ok())
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice(&output.stdout).ok())
+        .and_then(|value| keys_of(&value));
+    if let Ok(mut guard) = KEYS_CACHE.lock() {
+        *guard = Some((Instant::now(), parsed.clone()));
+    }
+    parsed
 }
 
 #[cfg(test)]
