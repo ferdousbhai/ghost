@@ -1,23 +1,8 @@
 # Self-maintenance
 
-A ghost can edit, build, and restart the code it runs on. Ghost adds no
-machinery for this. The clone is an ordinary directory, git is the
-code history, journald is the lifecycle history, and systemd is the guardian
-that survives the daemon it restarts.
+Ghost uses no custom self-update machinery: git holds code history, journald holds logs, systemd restarts `ghostd`, and Trash handles conversation recovery. See `ghost help self` for the edit/test/commit/build/restart recipe. Tell the owner before switching from the package or restarting.
 
-Any part of Ghost's code is a ghost's to change, to fit its owner: its
-persona, its bar, its daemon, its recipes. On Omarchy, Ghost is a packaged
-install whose files pacman owns and a ghost cannot write; a ghost changes
-itself by running from its own clone instead, as below, which needs no sudo beyond
-installing `cargo` and is undone in a few commands. That clone runs the
-machine's ghost, so the ghost tells the owner before it switches over
-and before it restarts. Read `ghost help self` for the edit, test, commit,
-build, and restart recipe. Preserve peer edits and follow the owner's
-branch/push instructions.
-
-## Discover the running install
-
-Before deploying, inspect the actual paths:
+## Discover what is running
 
 ```sh
 systemctl --user cat ghostd.service
@@ -25,36 +10,17 @@ command -v ghostd ghost-bar
 ghost status
 ```
 
-The package installs the daemon and the bar from one version; building
-another checkout does not update them. The sections below describe an explicit development
-override, not a second package distribution channel.
+The package owns `/usr/bin/ghostd`, `/usr/bin/ghost`, and `/usr/bin/ghost-bar` (root-owned, read-only). Building a checkout does nothing until overridden below.
 
 ## Run ghostd from a clone
 
-The package installs `/usr/bin/ghostd`, a native binary. It is read-only and
-root-owned; a ghost cannot change it. To run your own build instead, keep the
-packaged unit and override its `ExecStart` with the clone's binary.
-
-Clone and build first. The build needs `git`, GTK 4 (installed with Ghost) and
-`cargo` (`omarchy-pkg-add rust`, which asks for the owner's password):
+Requires `git`, GTK 4 (already installed with Ghost), and `cargo` (`omarchy-pkg-add rust`).
 
 ```sh
 git clone https://github.com/ferdousbhai/ghost ~/src/ghost
 cd ~/src/ghost && cargo build --release --locked
-```
-
-Link the `ghost` command to the clone's build, so `ghost help` and the CLI
-match the code that runs (`~/.local/bin` comes first on the unit's `PATH`):
-
-```sh
 mkdir -p ~/.local/bin
 ln -sf ~/src/ghost/target/release/ghost ~/.local/bin/ghost
-```
-
-Then override the unit with a drop-in, the file `systemctl --user edit`
-writes, without its editor:
-
-```sh
 mkdir -p ~/.config/systemd/user/ghostd.service.d
 cat > ~/.config/systemd/user/ghostd.service.d/clone.conf <<'EOF'
 [Service]
@@ -64,40 +30,15 @@ EOF
 systemctl --user daemon-reload
 ```
 
-The empty `ExecStart=` is required: without it systemd appends rather than
-replaces. Restart into it the way `ghost help self` does, from a transient
-unit, so the restart survives the daemon it stops.
-
-`ghostd.service` sets `ProtectSystem=strict` with `ReadWritePaths=%h %t`, so the
-clone must live under the owner's home. A checkout in `/opt` or `/srv` is
-invisible to the daemon's writes even when the file permissions allow them.
-
-The daemon runs the *built* binary. Source edits reach the running daemon
-only after `cargo build --release --locked` and a restart.
-
-### The bar
-
-The bar is one binary, `ghost-bar`, and a client of the daemon's API.
-The same build compiles a clone's to `target/release/ghost-bar`. One bar
-runs at a time and stays running once summoned, hidden by Escape. Launching
-a bar of another version or build replaces the one running automatically;
-`Ctrl+Q` in the bar also ends it. `packages/bar/dev/qa.sh` walks a change's flows, with
-screenshots, against a scratch ghostd and a stand-in model.
-
-The ghost's prompt carries none of this: the loop, the restart unit, and the
-undo list are `ghost help self`, read on the turn that needs them.
+Gotchas:
+- **Clone location**: `ghostd.service` sets `ProtectSystem=strict` with `ReadWritePaths=%h %t`, so the clone MUST live under `$HOME` (checkouts under `/opt` or `/srv` cannot be written by the daemon).
+- **Empty `ExecStart=`**: required in the drop-in so systemd replaces rather than appends.
+- **`~/.local/bin` precedence**: linking `ghost` there ensures `ghost help` matches the clone binary.
+- **`ghost-bar`**: single-instance; launching a different version or rebuilt binary (`target/release/ghost-bar`) replaces the running instance automatically (`Ctrl+Q` exits it).
 
 ## Restarting yourself
 
-A plain restart kills a ghost's own parent. `ghost help self` schedules the
-restart in a transient `systemd-run --user` unit that survives the daemon;
-its description carries the reason. Finish the turn and tell the owner first:
-a restart aborts the running turn and sends no model prompt.
-
-The daemon's `TimeoutStopSec` is the shutdown deadline. Read `git log`, the
-journal, and the conversation before retrying a failed change. Use a dedicated
-clone for live checkout development; shared-tree edits and builds can ship a
-peer's work accidentally.
+A plain `systemctl --user restart ghostd` kills the ghost's own parent turn. Schedule the restart via a transient `systemd-run --user` unit (exact command in `ghost help self`) whose description records the reason. Finish the turn and tell the owner first (restarting aborts any running turn). Use a dedicated clone so shared-tree peer edits are not deployed accidentally.
 
 ## Verify
 
@@ -107,21 +48,11 @@ systemctl --user status ghostd
 ghost status
 ```
 
-The daemon logs to stderr with journald priority prefixes, and the unit's
-`SyslogIdentifier=ghostd` (or, without it, the `ghostd` executable's name)
-makes `-t ghostd` catch it. `ghost status` prints the
-daemon's version, its commit, and the root of the checkout it is running from,
-or reports a packaged install when there is no checkout behind it, then when
-the daemon started. It adds a `restart needed` line when the code on disk is
-newer than the running daemon: an install or a build that has not been
-restarted into yet. Dev builds all report the same version, so this line,
-not the version, is what says an update is live.
+`ghost status` reports commit, checkout root (or packaged), start time, and `restart needed` whenever the binary on disk has a newer ctime than `startedAt` (dev builds share a version string, so `restart needed` is the real signal).
 
 ## Canary before adopting
 
-Never prove a build against the owner's ghost, port, or desktop. For a
-checkout canary, use a private root and configuration and a free non-live
-port (7799 below):
+Never test against `~/.local/share/ghost`, port `7717`, or the live desktop. Run a scratch daemon on a free port:
 
 ```sh
 task_canary_dir=$(mktemp -d /tmp/ghost-canary.XXXXXX)
@@ -132,28 +63,13 @@ XDG_CACHE_HOME="$task_canary_dir/cache" \
   target/release/ghostd --port 7799
 ```
 
-Run that command from the built checkout. Point the client at the canary
-with `GHOSTD_PORT=7799` and
-`GHOSTD_API_TOKEN_FILE="$task_canary_dir/state/ghost/api-token"`. Stop its captured process
-before deleting the scratch directory. Functional verification of the bar
-uses `packages/bar/dev/qa.sh`, never the owner's session.
-
-Every canary uses its own ghost home and config directory.
+Point clients with `GHOSTD_PORT=7799` and `GHOSTD_API_TOKEN_FILE="$task_canary_dir/state/ghost/api-token"`. Kill the exact spawned PID before removing `$task_canary_dir`. Test `ghost-bar` only via `packages/bar/dev/qa.sh`.
 
 ## Rollback
 
-- For code, run `git revert <sha>` in the checkout, `cargo build --release --locked`,
-  and restart. Both the commit that broke it and the revert stay in `git log`,
-  and the reason for each restart is in `journalctl --user -u 'ghost-restart-*'`.
-- For the conversation or ghost home, starting over moves the conversation to
-  Trash where it can be restored. Nothing in Ghost removes a ghost home; to
-  remove one yourself, use `gio trash` (`gio trash --restore` puts it back),
-  never `rm -r`.
-- For the system, Omarchy wraps snapper: `omarchy-snapshot create` before a
-  risky change and `omarchy-snapshot restore` to go back (both need sudo, and
-  `create` requires an existing snapper config).
-
-Never `rm -rf` a checkout. `git` already holds every state worth returning to.
+- **Code**: `git revert <sha>`, `cargo build --release --locked`, restart via transient unit (`journalctl --user -u 'ghost-restart-*'` holds restart reasons). Never `rm -rf` a checkout.
+- **Ghost home / conversation**: use `gio trash` / `gio trash --restore`, never `rm -r`.
+- **System**: `omarchy-snapshot create` / `omarchy-snapshot restore` (requires sudo and snapper config).
 
 ## Back to the package
 
@@ -162,12 +78,8 @@ rm -f ~/.config/systemd/user/ghostd.service.d/clone.conf ~/.local/bin/ghost
 systemctl --user daemon-reload
 ```
 
-Then restart ghostd (as above). The
-clone stays where it is, and `git` in it still holds every change.
+Restart `ghostd` via a transient unit. The clone stays intact on disk.
 
 ## Updates
 
-Omarchy owns package updates. While a ghost runs from its clone, a package
-update changes nothing that runs; the clone takes upstream changes with
-`git pull`, a build, and a restart, within the owner's instructions. See [getting started](getting-started.md#10-if-something-is-wrong)
-for the packaged upgrade commands.
+While running from a clone, `omarchy update` updates the package without affecting the running clone binary. Pull, rebuild, and restart the clone manually when authorized; see [getting-started.md](getting-started.md#10-if-something-is-wrong) for packaged upgrades.

@@ -1,302 +1,103 @@
 # Getting started
 
-Install Ghost and talk to it from its bar or the terminal.
+Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`. Full contracts live in [CONTRACTS.md](../CONTRACTS.md).
 
-What the pieces are, and why Ghost stops where it does, is in
-[CONTRACTS.md](../CONTRACTS.md).
+## 0. Requirements
 
-## 0. What you need
-
-- Omarchy. Ghost depends on that desktop; there is no generic Arch/Hyprland
-  support promise.
-- A local model (`omarchy models use best text` or a standalone `llama.cpp`
-  server on `127.0.0.1:9931`) and/or `agy` (`antigravity-cli`, signed in) for
-  conversational turns, plus optionally a local `llama.cpp` server or
-  `GEMINI_API_KEY` for the decision model that powers **For you** triage
-  ([section 5](#5-the-agent--decision-model)). Without either, this machine's
-  bar offers any ghost running on your other tailnet machines.
+- **Omarchy** (no generic Arch/Hyprland support promise).
+- At least one conversational backend: a local model (`omarchy models use best text` or `llama.cpp` on `127.0.0.1:9931`) and/or an installed CLI (`agy`, `claude`, or `codex`). Without one, `ghost-bar` offers any ghost running on your other tailnet machines.
+- Optional decision model for **For you** triage: local `llama.cpp` `/v1/systemone` server or `GEMINI_API_KEY` (`google/gemini-decision-1`).
 
 ## 1. Install the package
-
-Install the `ghost` package from Omarchy's repository; `omarchy update` keeps
-it current. (An **Install → AI → Ghost** menu entry that does this and
-section 3 in one step is proposed in
-[#54](https://github.com/ferdousbhai/ghost/issues/54).)
 
 ```sh
 omarchy pkg add ghost
 ```
 
-Omarchy's repository takes a few hours or more to carry a new release. To
-install the latest release now, run this as yourself:
+Omarchy's repo lags GitHub releases by several hours. To install the latest release immediately (as your user):
 
 ```sh
 curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.20.0/install.sh
 echo "430cfaf8c4b6568554c0d7af8336877e6ce923ef50369e30dff4aa052cba8fdd  install.sh" | sha256sum -c && bash install.sh
 ```
 
-The second line runs the installer only if it is the file this page was
-written for (its SHA-256), so nothing unchecked runs. It installs from Omarchy's repository when that already has the latest
-release, and otherwise builds Omarchy's own recipe for it; either way the
-package is the same, and `omarchy update` keeps it current afterwards.
-It also starts Ghost for your login (section 3).
+Installs from Omarchy's repo if current, else builds Omarchy's recipe locally with `makepkg` (so `omarchy update` takes over afterwards), and enables `ghostd.service`. To run from a source checkout instead, see [docs/self-maintenance.md](self-maintenance.md).
 
-To run from a checkout instead, follow
-[the maintenance runbook](self-maintenance.md).
+## 2. Start and verify
 
-### Product skills through Bash
-
-At your first conversation the ghost offers to connect what you use, and
-only that: it asks which of Google, HEY, iCloud (one tool, `icloud`, for
-mail, calendar, contacts, notes and reminders), mail on your own domain,
-WhatsApp, Telegram, Signal and GitHub you have (it does not
-ask about one it finds set up), and installs the tool for each after your
-yes. A password or a code you type in a terminal window that opens for it,
-which the ghost does not read. Say "set up my
-accounts" at any time to do it again or add one (`ghost help setup` is its
-recipe).
-
-The ghost reads the product index with `ghost help products` and installs a
-needed product and its skill (`<cli> skill install`) from the shell; no daemon
-integration is needed. Each skill explains how to detect and install its CLI
-and use existing accounts. The owner completes sign-in windows and keeps
-passwords and recovery keys out of chat. Installing a package does not
-authorize sending messages, changing mail routing, or restoring or syncing
-files.
-
-A ghost sees the same skills your agents do (`~/.agents/skills`); Ghost adds
-none of its own. Source checkouts are never loaded into the conversation
-automatically, and no daemon restart is needed.
-
-## 2. Where shared notes go
-
-Nothing to install. Your XDG Documents directory (`xdg-user-dir DOCUMENTS`,
-usually `~/Documents`) is the owner-shared scope: the ghost reads and writes
-it from its shell. Two folders there matter to a ghost, with or without
-iCloud: `Notes` (Markdown notes, yours and its own: its memory, which it
-keeps current) and `Reminders` (your to-do list, one checklist per list, to
-which it adds what it needs you to do). Ghost does not index the directory
-or read any of it until a request calls for it. For search by meaning, a
-ghost can offer to install Recall, which indexes only the folders you choose.
-
-## 3. Confirm setup
-
-The package only puts files in place. After `omarchy pkg add ghost`, start
-Ghost for this login (the installer script has already done it):
+If installed via `omarchy pkg add ghost` (rather than `install.sh`), enable the user unit:
 
 ```sh
 systemctl --user enable --now ghostd.service
-```
-
-`ghostd.service` is `PartOf=graphical-session.target`: it comes up with your
-compositor and dies with it, and binds `127.0.0.1:7717`. Ghost in your app
-launcher summons the bar (`ghost-bar`): a prompt near the bottom of the
-screen, with what you ask and the ghost's answer above it.
-Bind a key to it in `~/.config/hypr/bindings.lua` so it is always one press
-away, for example `o.bind("ALT + G", "Ghost", "ghost-bar")`. To speak
-instead of typing, press your dictation key while the prompt is open (the
-prompt shows it beside a microphone); what you said is in the prompt, and
-`Enter` sends it.
-
-Confirm the client can reach and authenticate to the daemon:
-
-```sh
 ghost status
 ```
 
-It prints the daemon URL, the token file path, the ghost, and whether it is
-served to your tailnet; that it prints at all means the daemon answered and
-accepted the token (otherwise it exits 3 or 4). The bearer token is minted on
-first run at `~/.local/state/ghost/api-token` (mode 0600); the bar and CLI read
-that file themselves, and `ghostd api-token` prints it for curl or debugging.
-To replace it, delete the file and `systemctl --user restart ghostd`.
+- `ghostd.service` is `PartOf=graphical-session.target` and binds `127.0.0.1:7717`.
+- On first start, `ghostd` mints a mode-`0600` bearer token at `~/.local/state/ghost/api-token` (`ghostd api-token` prints it; delete + restart to rotate) and seeds `~/.local/share/ghost/instructions.md`.
+- Bind `ghost-bar` in `~/.config/hypr/bindings.lua`, e.g. `o.bind("ALT + G", "Ghost", "ghost-bar")`.
 
-## 4. Your ghost
+## 3. Models and decision engine
 
-Each machine has one ghost, at home in `~/.local/share/ghost/`. The first time
-ghostd starts it makes that directory with a seeded `instructions.md`.
-The ghost has no name: it is your ghost on this machine, and `ghost status`
-says so. The file is its instructions: how it writes,
-how it shows things, and what you told it to do always; `ghost instructions`
-prints it.
+- **Conversational turns**: automatic default walks `modelOrder` (default `local -> agy -> claude -> codex`), skipping runtimes exhausted in Omarchy usage state and failing over live on quota rejections. Inspect/pin with `ghost model list`, `ghost model <target>` (`local`, `local/<recipe>`, `llama.cpp/<id>`, `agy`, `claude`, `codex`, `<runtime>/<id>`, or `default`), `ghost model order ...`, or the bar widget right-click menu.
+- **Decision model (For you + `ghost decide`)**: independent of `model`; never falls back to cloud silently.
+  - Cloud: set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key`) and run `ghost decide model google/gemini-decision-1`.
+  - Local: start a native `/v1/systemone` `llama.cpp` server on port `9932` (or `9931` / `LLAMA_DECISION_BASE_URL`) and run `ghost decide model local`.
+  - List reachable models with `ghost decide model list`.
 
-The conversation is one, and `agy` keeps its session state in
-`conversation/.agy-session` (with `ghost status` reporting token/cost usage
-since ghostd started). The notes in your `Notes` folder are what the ghost
-knows across restarts and fresh conversations: ordinary Markdown files, yours
-to read, correct or delete; `ghost status` says where they are. `ghost new --yes`
-starts the conversation over (trashing `.agy-session` with it) and leaves your
-notes untouched.
+## 4. Data, notes, and watchers
 
-The ghost can be told what arrived while you were away. Name each app's
-watch command under `events` in `~/.config/ghost/config.json`, for example
-`{ "events": { "mail": ["cloudmail", "watch"], "whatsapp": ["wacli", "watch"] } }`;
-ghostd picks up changes within seconds, with no restart. The ghost is then
-handed who each new item is from and its first line with your next message,
-and `ghost inbox` lists what waits. HEY's command is watched with
-`"hey": ["hey", "watch", "--json", "--events", "new", "--since", "{since}"]`;
-do not watch both `hey` and a Cloudmail account covering the same HEY mailbox,
-or the same mail is reported twice. iCloud's watchers are
-`"mail": ["icloud", "mail", "watch"]`,
-`"calendar": ["icloud", "calendar", "watch"]` (an event 10 minutes before it
-starts), and `"reminders": ["icloud", "reminders", "watch"]` (a reminder
-falling due). Google has no watcher yet because `gwscli` has no watch command.
-Nothing is watched until you name it, and the ghost never starts a turn for
-what arrives.
+- **Shared memory**: XDG Documents (`~/Documents`) holds `Notes/` (plain Markdown, both yours and Ghost's memory) and `Reminders/` (`- [ ]` checklists). Ghost never indexes or injects these; it reads them on demand (`ghost help memory`). Uninstalling Ghost or running `ghost new --yes` leaves Documents untouched.
+- **Product skills**: Ghost sees `~/.agents/skills` automatically (`ghost help products`, `ghost help setup`). On first conversation it offers to connect your accounts; sign-in prompts run in a terminal window Ghost does not read.
+- **Event watchers and snapshot pollers**: configure `events` (live `watch` streams) and `sources` (periodic read-only JSON commands with optional `actions`/`auto`/`dryRun`) in `~/.config/ghost/config.json`; `ghostd` hot-reloads changes without restart.
+  - Examples: `"mail": ["cloudmail", "watch"]`, `"whatsapp": ["wacli", "watch"]`, `"hey": ["hey", "watch", "--json", "--events", "new", "--since", "{since}"]`, `"mail": ["icloud", "mail", "watch"]`, `"calendar": ["icloud", "calendar", "watch"]`, `"reminders": ["icloud", "reminders", "watch"]`.
+  - **Gotcha**: do not watch both `hey` and a Cloudmail account covering the same HEY mailbox or items duplicate. Nothing is watched by default, and arrivals never start turns on their own.
 
-Once you send a message the bar stays open while the ghost works so you can
-watch it live. Pressing `Esc` or clicking off the bar mid-turn shrinks it to a
-small capsule so the screen is yours; the capsule says what the ghost is doing,
-a click on it brings the bar back, and its × sends it away. The ghost's icon in Omarchy's bar is yellow while it works
-and turns red when it has answered or has a question for you; a ring of
-light round the screen's edges says so too, for a few seconds. A click on it
-summons the prompt, with what the ghost said above it; a right click shows what
-answers, its open question, a running turn's command with Stop, and whether
-your phone can reach it.
-
-While `instructions.md` is still the seed, the ghost knows it has not met you: it
-helps with what you asked first, learns about you in the gaps, and offers a
-draft of its instructions for your approval before writing them. Nothing is blocked
-waiting for that.
-
-## 5. The agent & decision model
-
-Conversational turns run either on a **local model** (Omarchy's `omarchy models`
-engine — including paired tailnet models — or a standalone `llama.cpp` server on
-`127.0.0.1:9931`, with Ghost's pure-Rust five-tool agent: `bash`, `read_file`,
-`edit_file`, `write_file`, `ask_question`) or through Omarchy's installed `agy`
-binary over the official Agent Client Protocol (`agy acp`). By default Ghost
-prefers a configured local model and automatically falls back to `agy` when no
-local model is set up. `ghost model list` lists all available local and `agy`
-models; `ghost model local`, `ghost model local/<recipe>`,
-`ghost model llama.cpp/<id>`, `ghost model agy`, or `ghost model <agy-id>` pins
-one, and `ghost model default` returns to automatic selection. Right-clicking
-the ghost icon in Omarchy's bar offers the same model picker.
-
-Ambient **For you** triage and `ghost decide` use a separate, fast pure-Rust
-decision-model engine:
-- **Cloud (`google/gemini-decision-1`):** set `GEMINI_API_KEY` (or write the
-  key to `~/.config/ghost/gemini-api-key`, mode `0600`) and run
-  `ghost decide model google/gemini-decision-1`.
-- **Local (native `/v1/systemone`):** start a local `llama.cpp` native decision
-  server (port `9932` or `9931`, or `LLAMA_DECISION_BASE_URL`) and run
-  `ghost decide model local` (or `ghost decide model llama.cpp/<model>`).
-
-`ghost decide model list` shows reachable local and cloud decision models.
-Ghost never falls back to a cloud decision model silently.
-
-## 6. First conversation
-
-Summon Ghost from your app launcher, or with the key you bound. Type in the
-prompt, and `Enter` sends: the answer takes the prompt's place, and stays
-until you press `Esc` or click off it, neither of which stops the
-ghost. `Ctrl+C` stops a running turn. The rest of what the bar does is in
-[its README](https://github.com/ferdousbhai/ghost/blob/master/packages/bar/README.md).
-It is one conversation, and `ghost show` in a terminal lists all of it, the
-ghost's reasoning and commands included.
-
-When the ghost needs a decision it asks instead of guessing, with the ways
-forward as answers to pick from, the one it recommends first; your next
-message is the answer.
-
-## 7. The same ghost from the terminal
+## 5. Daily use (bar and CLI)
 
 ```sh
 ghost say "What should I focus on today?"
+ghost say --aside "Quick separate question"   # fresh parallel lane
+ghost say --follow-up "Also check flights"    # queues into running lane
 ghost show
+ghost for-you
 ghost stop
-ghost new --yes
+ghost new --yes                               # moves conversation/ to Trash
 ```
 
-`ghost say` streams the turn; tool activity goes to stderr so stdout stays the
-answer. A ghost has one conversation, and every surface is in it: the bar
-shows what was said from the terminal, and the reverse. While a turn is
-running, `--follow-up` queues text to run after it; with none running it
-becomes the next turn, which is how a ghost's own background command reports
-back. `ghost new --yes` starts over: the conversation so far goes to Trash,
-whole, and the next message begins a new one.
-
-The CLI talks to this machine's ghost. It never edits a ghost home directly:
-every change to a ghost goes through the daemon.
+- `ghost say` streams tool output to stderr so stdout stays the answer. `--json` prints raw API JSON / JSONL; `-q` keeps primary output only; `ghost help exit-codes` lists exit codes.
+- In `ghost-bar`, `Esc` / click-away mid-turn shrinks to a capsule (never stops the turn); `Ctrl+C` stops; `Shift+Enter` or leading `? ` starts a parallel aside. Full keys in [packages/bar/README.md](../packages/bar/README.md).
+- Bar widget: left-click summons `ghost-bar`, hover shows the **For you** popover (when items wait), right-click opens settings and model pickers.
+- Dictation uses Omarchy's own dictation key; browser automation uses `agent-browser` (`ghost help browser`).
 
 ### From another machine
 
-To talk to the ghost on your machine at home from a laptop, install Ghost on
-the laptop, sign it in to the same tailnet, and turn [remote access](#9-optional-once-you-are-talking)
-on at home. Then summon the bar on the laptop. With no model of its own, it
-looks for your ghost on your other machines and offers it:
+1. On the home machine, expose `ghostd` to your tailnet (HTTPS required): `tailscale serve --bg --https=443 http://127.0.0.1:7717` (`tailscale serve --https=443 off` disables).
+2. On a laptop on the same tailnet:
+   - With no local model/CLI, summoning `ghost-bar` discovers and offers your tailnet ghosts automatically.
+   - Otherwise run `ghost use` (interactive list) or `ghost use <machine>` (Tailscale short name or origin). `ghost use local` reverts; `GHOST_AT=<address|local>` overrides per command.
+3. No token is copied: Tailscale Serve identity admits only your own login. Commands, files, and Trash run on the remote machine. Phone access: [docs/mobile.md](mobile.md).
 
-```text
-No model on this machine. Use the ghost on:
-  beelink
-```
+## 6. File locations
 
-`Enter` takes it. From a terminal, `ghost use` lists the same ghosts to pick
-from by number, and `ghost use beelink` names one outright (a machine's
-Tailscale name, short or in full); a laptop that has a model of its own is
-never offered another's ghost, so there it is this command. Either way the
-ghost is asked first, and saved only once it has answered as yours.
-
-The laptop's bar and `ghost` command are then that ghost's: the bar's prompt
-says "Chat with your ghost on beelink", and `ghost status` begins with its address.
-The ghost still works on its own machine: the commands it runs, and the files
-it reads and writes, are the home machine's, not the laptop's.
-`ghost use local` goes back to the laptop's own ghost. No token is copied:
-your Tailscale login is what lets the laptop in.
-
-What is saved is one key in the laptop's `~/.config/ghost/config.json`,
-`{ "ghost": "beelink.your-tailnet.ts.net" }`, which you can also write by
-hand. `GHOST_AT=<address> ghost …` does the same for one command, and
-`GHOST_AT=local` reaches the laptop's own ghost.
-
-`--json` gives you the raw API shape (one event object per line for streams),
-`-q` drops secondary output, and `ghost help exit-codes` lists the stable exit
-codes.
-
-## 8. Where everything lives
-
-| Path | What |
+| Path | Purpose |
 |---|---|
-| `~/.local/share/ghost/` | the ghost home: `instructions.md`, `inbox.json`, `for-you.json`, and `conversation/` (its log, `.agy-session`, attachments, and the directory turns run in) |
-| `~/.config/ghost/config.json` | daemon config (port, ghost home, remote owner and apps, `model`, `decisionModel`, `events` watchers, `sources` pollers, and `ghost` for a remote machine) — optional; a missing file is fine, a malformed one or an unknown key is an error |
-| `~/.config/ghost/gemini-api-key` | optional private (`0600`) API key for `google/gemini-decision-1` |
-| `~/.local/state/ghost/api-token` | the daemon bearer token |
-| `~/.local/state/ghost/push.json` | the devices that get alerts, with their keys |
-| XDG Pictures | browser screenshots, unless you name another destination |
+| `~/.local/share/ghost/` | Ghost home: `instructions.md`, `inbox.json`, `for-you.json`, `conversation/` (log, attachments, session sidecars, `.lanes.json`) |
+| `~/.config/ghost/config.json` | Optional config (`port`, `home`, `remote`, `model`, `modelOrder`, `decisionModel`, `events`, `sources`, `ghost`). Unknown keys or bad JSON error out. |
+| `~/.config/ghost/gemini-api-key` | Optional mode-`0600` API key for `google/gemini-decision-1` |
+| `~/.local/state/ghost/api-token` | Daemon bearer token (mode `0600`) |
+| `~/.local/state/ghost/push.json` | Subscribed Web Push devices and keys |
 
-`GHOST_HOME` moves the ghost home, `GHOSTD_CONFIG` the config file, and
-`GHOSTD_API_TOKEN_FILE` the API token file.
-`GHOSTD_PORT` moves the port the daemon binds on `127.0.0.1` and the CLI and
-bar dial (7717 by default).
-
-Nothing in that list is owned by pacman. Upgrading or removing the package
-leaves the ghost home, the conversation, tokens, and your documents untouched.
-
-## 9. Optional, once you are talking
-
-- For websites, install `agent-browser`; `ghost help browser` covers signed-in
-  Chromium setup, shared-session tab locking, and cleanup.
-- To talk instead of typing, use Omarchy's dictation, which types into the
-  bar's prompt as into any app (the prompt shows the key that starts it); Ghost
-  adds no speech stack of its own.
-- For remote access, Tailscale Serve is the opt-in:
-  `tailscale serve --bg --https=443 http://127.0.0.1:7717` turns it on and
-  `tailscale serve --https=443 off` turns it off. `ghost status` then prints
-  the summonghost.com link that adds this machine to the phone client
-  ([mobile](mobile.md)); your other computers reach it with their own bar and
-  `ghost` command ([From another machine](#from-another-machine)). Only your
-  own login gets in. On a phone, the camera attaches photos and the keyboard's
-  mic handles dictation.
+Env overrides: `GHOST_HOME`, `GHOSTD_CONFIG`, `GHOSTD_API_TOKEN_FILE`, `GHOSTD_PORT` (default `7717`). Pacman owns none of these paths.
 
 ## 10. If something is wrong
 
 | Symptom | Check |
 |---|---|
-| `cannot reach ghostd` | `systemctl --user status ghostd.service`; `journalctl --user -u ghostd -e` |
-| `unauthorized` (exit 4) | `ghostd api-token` as the owner; the bar and CLI read `~/.local/state/ghost/api-token` |
-| A turn fails at once | `ghost model` says what answers, or that nothing does; `journalctl --user -u ghostd -e` has the error |
+| `cannot reach ghostd` (exit 3) | `systemctl --user status ghostd.service`; `journalctl --user -u ghostd -e` |
+| `unauthorized` (exit 4) | `ghostd api-token` as owner; verify `~/.local/state/ghost/api-token` (or Tailscale login for remote) |
+| Turn fails immediately | `ghost model` (shows active/missing runtimes); `journalctl --user -u ghostd -e` |
 
-After an upgrade, restart the daemon to load the new build:
+After a package upgrade, reload the running daemon:
 
 ```sh
 systemctl --user restart ghostd.service
