@@ -41,17 +41,34 @@ fn newest_from(page: &Value) -> Option<u64> {
     (page["truncated"] == true).then(|| page["total"].as_u64().unwrap_or(0).saturating_sub(count))
 }
 
-/// Fetch the newest transcript page, conversation summary, and ghost summary in parallel.
-pub async fn settle(page_size: u64) -> Settled {
+/// Result of settling on summon: either this machine has no model and needs the tailnet offer, or the daemon answered.
+pub enum SettleResult {
+    Wanting,
+    Ready(Box<Settled>),
+}
+
+/// Check local/remote model availability and fetch the newest transcript page, conversation summary, and ghost summary
+/// in one blocking task, avoiding sequential thread-pool hops and duplicate config reads on summon.
+pub async fn settle(page_size: u64) -> SettleResult {
     let fetch = move || {
-        let client = match client() {
+        let env = env::current();
+        let home = env::home(&env);
+        if ghosts::wanting(&env, &home) {
+            return SettleResult::Wanting;
+        }
+        let client = match Client::discover(&env, &home) {
             Ok(client) => client,
             Err(error) => {
-                return Settled { transcript: Err(error.to_string()), conversation: None, ghost: Value::Null, machine: None };
+                return SettleResult::Ready(Box::new(Settled {
+                    transcript: Err(error.to_string()),
+                    conversation: None,
+                    ghost: Value::Null,
+                    machine: None,
+                }));
             }
         };
         let machine = client.machine().map(str::to_string);
-        std::thread::scope(|scope| {
+        let settled = std::thread::scope(|scope| {
             let mut c_tx = client.clone();
             let transcript = scope.spawn(move || {
                 let first = c_tx.request("GET", &format!("/api/conversation/transcript?limit={page_size}&offset=0"), None, Some(CONTROL_TIMEOUT))?;
@@ -75,24 +92,17 @@ pub async fn settle(page_size: u64) -> Settled {
                 ghost,
                 machine,
             }
-        })
+        });
+        SettleResult::Ready(Box::new(settled))
     };
-    gio::spawn_blocking(fetch).await.unwrap_or_else(|_| Settled {
-        transcript: Err("The request was lost.".to_string()),
-        conversation: None,
-        ghost: Value::Null,
-        machine: None,
+    gio::spawn_blocking(fetch).await.unwrap_or_else(|_| {
+        SettleResult::Ready(Box::new(Settled {
+            transcript: Err("The request was lost.".to_string()),
+            conversation: None,
+            ghost: Value::Null,
+            machine: None,
+        }))
     })
-}
-
-/// Whether this machine has nothing of its own to ask: no model, and no ghost on another machine set.
-pub async fn wanting() -> bool {
-    gio::spawn_blocking(|| {
-        let env = env::current();
-        ghosts::wanting(&env, &env::home(&env))
-    })
-    .await
-    .unwrap_or(false)
 }
 
 /// The ghosts on the owner's other machines, asked for now, or why they cannot be looked for.

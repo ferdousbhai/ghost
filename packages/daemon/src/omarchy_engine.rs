@@ -13,9 +13,39 @@ use crate::env::Env;
 use crate::process::{ProcessOptions, run_process};
 use serde_json::Value;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()))
+}
+
+#[derive(Default)]
+struct CachedJson {
+    stamp: Option<FileStamp>,
+    loaded: bool,
+    value: Option<Arc<Value>>,
+}
+
+#[derive(Default)]
+struct CachedText {
+    stamp: Option<FileStamp>,
+    loaded: bool,
+    text: String,
+}
+
+#[derive(Default)]
+struct EngineCache {
+    status: CachedJson,
+    network: CachedJson,
+    pinned: CachedText,
+}
 
 const MAX_ENGINE_OUTPUT_BYTES: usize = 64 * 1024;
 const HOLD_RELEASE_WAIT: Duration = Duration::from_secs(2);
@@ -47,6 +77,7 @@ pub struct Engine {
     /// Its command line.
     command: String,
     env: Env,
+    cache: Arc<Mutex<EngineCache>>,
 }
 
 /// A text model the engine has set up.
@@ -110,6 +141,7 @@ impl Engine {
             config_dir: home.join(".config/omarchy/agent-local"),
             command: "omarchy-local-ai".to_string(),
             env,
+            cache: Arc::new(Mutex::new(EngineCache::default())),
         }
     }
 
@@ -123,6 +155,48 @@ impl Engine {
         let mut text = String::new();
         std::fs::File::open(path).ok()?.take(4 << 20).read_to_string(&mut text).ok()?;
         serde_json::from_str(&text).ok()
+    }
+
+    fn cached_status(&self) -> Option<Arc<Value>> {
+        let stamp = file_stamp(&self.status);
+        {
+            let cache = self.cache.lock().unwrap();
+            if cache.status.loaded && cache.status.stamp == stamp {
+                return cache.status.value.clone();
+            }
+        }
+        let value = stamp.and_then(|_| Self::record(&self.status)).map(Arc::new);
+        let mut cache = self.cache.lock().unwrap();
+        cache.status = CachedJson { stamp, loaded: true, value: value.clone() };
+        value
+    }
+
+    fn cached_network(&self) -> Option<Arc<Value>> {
+        let stamp = file_stamp(&self.network);
+        {
+            let cache = self.cache.lock().unwrap();
+            if cache.network.loaded && cache.network.stamp == stamp {
+                return cache.network.value.clone();
+            }
+        }
+        let value = stamp.and_then(|_| Self::record(&self.network)).map(Arc::new);
+        let mut cache = self.cache.lock().unwrap();
+        cache.network = CachedJson { stamp, loaded: true, value: value.clone() };
+        value
+    }
+
+    fn cached_pinned(&self) -> String {
+        let stamp = file_stamp(&self.pinned);
+        {
+            let cache = self.cache.lock().unwrap();
+            if cache.pinned.loaded && cache.pinned.stamp == stamp {
+                return cache.pinned.text.clone();
+            }
+        }
+        let text = stamp.and_then(|_| std::fs::read_to_string(&self.pinned).ok()).map(|s| s.trim().to_string()).unwrap_or_default();
+        let mut cache = self.cache.lock().unwrap();
+        cache.pinned = CachedText { stamp, loaded: true, text: text.clone() };
+        text
     }
 
     fn read_key(path: &Path) -> Option<String> {
@@ -157,11 +231,11 @@ impl Engine {
     /// Look up one specific text model by recipe (local `status.json`, or paired `<host>/<recipe>` in `network.json`).
     pub fn model_by_recipe(&self, recipe: &str) -> Option<EngineModel> {
         if recipe.contains('/') {
-            let network = Self::record(&self.network)?;
+            let network = self.cached_network()?;
             let model = network["models"].get(recipe)?;
             return Self::usable_remote(recipe, model);
         }
-        let status = Self::record(&self.status)?;
+        let status = self.cached_status()?;
         let model = status["models"].get(recipe)?;
         Self::usable_local(recipe, model)
     }
@@ -169,7 +243,7 @@ impl Engine {
     /// All usable text models configured in Omarchy's local AI engine (local first, then paired tailnet models).
     pub fn models(&self) -> Vec<EngineModel> {
         let mut out = Vec::new();
-        if let Some(status) = Self::record(&self.status)
+        if let Some(status) = self.cached_status()
             && let Some(models) = status["models"].as_object()
         {
             for (recipe, entry) in models {
@@ -178,7 +252,7 @@ impl Engine {
                 }
             }
         }
-        if let Some(network) = Self::record(&self.network)
+        if let Some(network) = self.cached_network()
             && let Some(models) = network["models"].as_object()
         {
             for (recipe, entry) in models {
@@ -196,12 +270,12 @@ impl Engine {
     /// paired one; else the last one started, else one that is running, else the first set up. None when the engine
     /// is not here or has no text model set up, a setup still under way included.
     pub fn model(&self) -> Option<EngineModel> {
-        let pinned = std::fs::read_to_string(&self.pinned).unwrap_or_default().trim().to_string();
+        let pinned = self.cached_pinned();
         // A paired machine's model is in the engine's record of the tailnet, and is that machine's to run.
         if pinned.contains('/') {
             return self.model_by_recipe(&pinned);
         }
-        let status = Self::record(&self.status)?;
+        let status = self.cached_status()?;
         let models = status["models"].as_object()?;
         let usable = |recipe: &str| models.get(recipe).and_then(|entry| Self::usable_local(recipe, entry));
         let all = || models.keys().filter_map(|recipe| usable(recipe));

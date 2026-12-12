@@ -18,8 +18,43 @@ pub enum Block {
     Code(String),
 }
 
+/// Escape `text` for Pango markup in pure Rust for printable text, falling back to GLib for control bytes.
+fn push_escaped(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    if bytes.iter().any(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f || b == 0xc2) {
+        out.push_str(&glib::markup_escape_text(text));
+        return;
+    }
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&apos;",
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < text.len() {
+        out.push_str(&text[start..]);
+    }
+}
+
 /// Whether a label can show this markup.
 fn valid_markup(m: &str) -> bool {
+    // Plain text with no `<` or `&` has no tags or entities and is always valid Pango markup.
+    if !m.as_bytes().iter().any(|&b| b == b'<' || b == b'&') {
+        return true;
+    }
+    if !m.contains("<a href=\"") {
+        return gtk::pango::parse_markup(m, '\0').is_ok();
+    }
     // A link is the label's own to read, not Pango's: it is checked as the span it stands for.
     let plain = m.replace("</a>", "</span>");
     let mut checked = String::with_capacity(plain.len());
@@ -111,27 +146,34 @@ fn blocks(md: &str) -> Vec<Block> {
                             if index > 0 {
                                 buf.push('\n');
                             }
-                            let esc = glib::markup_escape_text(line);
                             match line.as_bytes().first() {
                                 Some(b'+') => {
-                                    let _ = write!(buf, "<span foreground=\"{ADDED}\">{esc}</span>");
+                                    let _ = write!(buf, "<span foreground=\"{ADDED}\">");
+                                    push_escaped(&mut buf, line);
+                                    buf.push_str("</span>");
                                 }
                                 Some(b'-') => {
-                                    let _ = write!(buf, "<span foreground=\"{REMOVED}\">{esc}</span>");
+                                    let _ = write!(buf, "<span foreground=\"{REMOVED}\">");
+                                    push_escaped(&mut buf, line);
+                                    buf.push_str("</span>");
                                 }
-                                _ => buf.push_str(&esc),
+                                _ => push_escaped(&mut buf, line),
                             }
                         }
                         buf
                     } else {
-                        glib::markup_escape_text(trimmed).to_string()
+                        let mut buf = String::with_capacity(trimmed.len());
+                        push_escaped(&mut buf, trimmed);
+                        buf
                     };
                     out.push(Block::Code(markup));
                 }
             }
             // A link is the label's own: a click opens it with the owner's program for it.
             Event::Start(Tag::Link { dest_url, .. }) => {
-                let _ = write!(cur, "<a href=\"{}\">", glib::markup_escape_text(&dest_url));
+                cur.push_str("<a href=\"");
+                push_escaped(&mut cur, &dest_url);
+                cur.push_str("\">");
             }
             Event::End(TagEnd::Link) => cur.push_str("</a>"),
             Event::Start(Tag::Strong) => cur.push_str("<b>"),
@@ -141,16 +183,18 @@ fn blocks(md: &str) -> Vec<Block> {
             Event::Start(Tag::Strikethrough) => cur.push_str("<s>"),
             Event::End(TagEnd::Strikethrough) => cur.push_str("</s>"),
             Event::Code(t) => {
-                let _ = write!(cur, "<tt>{}</tt>", glib::markup_escape_text(&t));
+                cur.push_str("<tt>");
+                push_escaped(&mut cur, &t);
+                cur.push_str("</tt>");
             }
             Event::Text(t) => match code.as_mut() {
                 Some((c, _)) => c.push_str(&t),
-                None => cur.push_str(&glib::markup_escape_text(&t)),
+                None => push_escaped(&mut cur, &t),
             },
             // Inline/block HTML (including angle-bracket placeholders like `<machine>`) is shown verbatim, escaped.
             Event::InlineHtml(t) | Event::Html(t) => match code.as_mut() {
                 Some((c, _)) => c.push_str(&t),
-                None => cur.push_str(&glib::markup_escape_text(&t)),
+                None => push_escaped(&mut cur, &t),
             },
             Event::SoftBreak => cur.push(' '),
             Event::HardBreak => cur.push('\n'),
@@ -172,6 +216,14 @@ pub fn last_document(md: &str) -> Option<String> {
         .last()
 }
 
+fn apply_markup(label: &gtk::Label, markup: &str) {
+    if valid_markup(markup) {
+        label.set_markup(markup);
+    } else {
+        label.set_text(markup); // half-written markup mid-stream: shown as text until it closes
+    }
+}
+
 fn widget_for(block: &Block) -> gtk::Widget {
     let (markup, class, indent, marker) = match block {
         Block::Para(m) => (m.as_str(), "md-p", 0, None),
@@ -180,11 +232,7 @@ fn widget_for(block: &Block) -> gtk::Widget {
         Block::Code(m) => (m.as_str(), "md-code", 0, None),
     };
     let label = omui::label("", class);
-    if valid_markup(markup) {
-        label.set_markup(markup);
-    } else {
-        label.set_text(markup); // half-written markup mid-stream: shown as text until it closes
-    }
+    apply_markup(&label, markup);
     label.set_wrap(true);
     label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
     label.set_selectable(true);
@@ -205,12 +253,41 @@ fn widget_for(block: &Block) -> gtk::Widget {
     }
 }
 
-/// Sync widgets in `into` to `md`, keeping unchanged leading blocks intact so streaming ticks only rebuild the tail.
-pub fn render(into: &gtk::Box, prev: &mut Vec<Block>, md: &str) {
+/// Whether two blocks share the exact same widget structure and only differ in their label's markup.
+fn same_shell<'a>(a: &Block, b: &'a Block) -> Option<&'a str> {
+    match (a, b) {
+        (Block::Para(_), Block::Para(m)) | (Block::Heading(_), Block::Heading(m)) | (Block::Code(_), Block::Code(m)) => Some(m.as_str()),
+        (Block::Item { depth: da, marker: ma, .. }, Block::Item { depth: db, marker: mb, markup }) if da == db && ma == mb => Some(markup.as_str()),
+        _ => None,
+    }
+}
+
+/// Sync widgets in `into` to `md`, keeping unchanged leading blocks intact and updating a growing tail block in place.
+/// Returns `true` when any widget was created, updated, or removed.
+pub fn render(into: &gtk::Box, prev: &mut Vec<Block>, md: &str) -> bool {
     let next = blocks(md);
     let keep = prev.iter().zip(&next).take_while(|(a, b)| a == b).count();
     if keep == prev.len() && keep == next.len() {
-        return;
+        return false;
+    }
+    // Streaming fast path: only the previous last block's text grew (plus any new blocks appended after it).
+    if prev.len() <= next.len()
+        && keep + 1 == prev.len()
+        && let Some(new_markup) = same_shell(&prev[keep], &next[keep])
+        && let Some(last) = into.last_child()
+    {
+        let label = match &next[keep] {
+            Block::Item { .. } => last.last_child().and_downcast::<gtk::Label>(),
+            _ => last.downcast::<gtk::Label>().ok(),
+        };
+        if let Some(label) = label {
+            apply_markup(&label, new_markup);
+            for block in &next[prev.len()..] {
+                into.append(&widget_for(block));
+            }
+            *prev = next;
+            return true;
+        }
     }
     // Remove only the trailing widgets past the unchanged prefix.
     let mut to_remove = prev.len() - keep;
@@ -224,6 +301,7 @@ pub fn render(into: &gtk::Box, prev: &mut Vec<Block>, md: &str) {
         into.append(&widget_for(block));
     }
     *prev = next;
+    true
 }
 
 #[cfg(test)]
@@ -269,5 +347,30 @@ mod tests {
         assert_eq!(b[2], Block::Item { depth: 0, marker: "".into(), markup: "Continue carefully with &lt;machine&gt;.".into() });
         assert!(matches!(&b[3], Block::Item { marker, .. } if marker == "2."));
         assert!(matches!(&b[4], Block::Item { marker, .. } if marker == "•"));
+    }
+
+    #[test]
+    fn push_escaped_matches_glib_and_same_shell_detects_matching_blocks() {
+        for sample in ["plain ascii", "a < b & c > \"d\" 'e'", "café — … ·", "ctrl\x07\x7f\u{0085}ok"] {
+            let mut out = String::new();
+            push_escaped(&mut out, sample);
+            assert_eq!(out, glib::markup_escape_text(sample).as_str(), "sample={sample:?}");
+        }
+        assert_eq!(same_shell(&Block::Para("a".into()), &Block::Para("ab".into())), Some("ab"));
+        assert_eq!(
+            same_shell(
+                &Block::Item { depth: 0, marker: "1.".into(), markup: "a".into() },
+                &Block::Item { depth: 0, marker: "1.".into(), markup: "ab".into() },
+            ),
+            Some("ab")
+        );
+        assert_eq!(
+            same_shell(
+                &Block::Item { depth: 0, marker: "1.".into(), markup: "a".into() },
+                &Block::Item { depth: 1, marker: "1.".into(), markup: "ab".into() },
+            ),
+            None
+        );
+        assert_eq!(same_shell(&Block::Para("a".into()), &Block::Heading("a".into())), None);
     }
 }

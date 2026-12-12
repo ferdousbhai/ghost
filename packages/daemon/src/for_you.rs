@@ -514,12 +514,20 @@ struct State {
     acted_fingerprints: HashMap<String, String>,
     protected_senders: HashSet<String>,
     snapshot: Snapshot,
+    dirty_disk: bool,
+}
+
+#[derive(Default)]
+struct LocalDocCache {
+    reminders: HashMap<PathBuf, ((i64, u64), Vec<Candidate>)>,
+    notes: HashMap<PathBuf, ((i64, u64), Candidate)>,
 }
 
 /// Persistent For you store in the ghost home.
 pub struct ForYou {
     path: PathBuf,
     state: Mutex<State>,
+    doc_cache: Mutex<LocalDocCache>,
 }
 
 /// Stable 64-bit FNV-1a hex digest for content fingerprinting.
@@ -537,8 +545,96 @@ pub(crate) fn fnv1a_hex(parts: &[&str]) -> String {
 }
 
 pub(crate) fn clean_line(raw: &str, max: usize) -> String {
-    let single: String = raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    if text::len(&single) > max { format!("{}…", text::prefix(&single, max - 1).trim_end()) } else { single }
+    let mut out = String::with_capacity(raw.len().min(max.saturating_mul(2).max(16)));
+    let mut chars = 0usize;
+    let mut cut_byte = 0usize;
+    let mut overflowed = false;
+    let mut pending_space = false;
+    let cut_at = max.saturating_sub(1);
+    if raw.is_ascii() {
+        let bytes = raw.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i] <= b' ' || bytes[i] == 0x7f) {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && bytes[i] > b' ' && bytes[i] != 0x7f {
+                i += 1;
+            }
+            if start == i {
+                break;
+            }
+            if pending_space {
+                if chars == max {
+                    overflowed = true;
+                    break;
+                }
+                if chars == cut_at {
+                    cut_byte = out.len();
+                }
+                out.push(' ');
+                chars += 1;
+                pending_space = false;
+            }
+            let word = &raw[start..i];
+            let rem = max.saturating_sub(chars);
+            if word.len() <= rem {
+                if chars <= cut_at && chars + word.len() > cut_at {
+                    cut_byte = out.len() + (cut_at - chars);
+                }
+                out.push_str(word);
+                chars += word.len();
+            } else {
+                if chars <= cut_at && chars + rem > cut_at {
+                    cut_byte = out.len() + (cut_at - chars);
+                }
+                out.push_str(&word[..rem]);
+                overflowed = true;
+                break;
+            }
+        }
+    } else {
+        for ch in raw.chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                if !out.is_empty() {
+                    pending_space = true;
+                }
+                continue;
+            }
+            if pending_space {
+                if chars == max {
+                    overflowed = true;
+                    break;
+                }
+                if chars == cut_at {
+                    cut_byte = out.len();
+                }
+                out.push(' ');
+                chars += 1;
+                pending_space = false;
+            }
+            if chars == max {
+                overflowed = true;
+                break;
+            }
+            if chars == cut_at {
+                cut_byte = out.len();
+            }
+            out.push(ch);
+            chars += 1;
+        }
+    }
+    if overflowed {
+        out.truncate(cut_byte);
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+        out.push('…');
+    }
+    out
 }
 
 /// Default and maximum snooze durations (hours) for `POST /api/for-you/snooze`.
@@ -647,10 +743,64 @@ pub fn tick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
-fn collect_reminders(documents: &Path) -> Vec<Candidate> {
+fn parse_reminder_file(list: &str, file_path: &Path, mtime: i64) -> Option<Vec<Candidate>> {
+    let file = std::fs::File::open(file_path).ok()?;
+    let mut content = String::new();
+    file.take(MAX_REMINDER_FILE_BYTES).read_to_string(&mut content).ok()?;
+    let path_str = file_path.to_string_lossy().into_owned();
+    let open_target = valid_open_arg(&path_str).then_some(OpenTarget::File(path_str));
+    let lines: Vec<&str> = content.lines().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim_start();
+        let indent = lines[i].len() - trimmed.len();
+        if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
+            let mut note_parts = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() {
+                let next = lines[j];
+                let next_trim = next.trim_start();
+                let next_indent = next.len() - next_trim.len();
+                if next_trim.is_empty() || next_indent <= indent {
+                    break;
+                }
+                if note_parts.len() < 3 {
+                    note_parts.push(next_trim);
+                }
+                j += 1;
+            }
+            if let Some((id, title, due)) = reminder_id_for_line(list, rest) {
+                let snippet = clean_line(&note_parts.join(" · "), MAX_SNIPPET);
+                let due_str = due.as_deref().unwrap_or("");
+                let fp = fnv1a_hex(&["reminder", list, &title, due_str, &snippet]);
+                found.push(Candidate {
+                    id,
+                    kind: "reminder".to_string(),
+                    source: list.to_string(),
+                    title,
+                    from: String::new(),
+                    from_address: None,
+                    raw_id: None,
+                    snippet,
+                    due,
+                    at: mtime,
+                    fingerprint: fp,
+                    open: open_target.clone(),
+                });
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    Some(found)
+}
+
+fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> Vec<Candidate> {
     let dir = documents.join("Reminders");
     let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
-    let mut files: Vec<(String, PathBuf, i64)> = entries
+    let mut files: Vec<(String, PathBuf, i64, u64)> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
@@ -658,67 +808,31 @@ fn collect_reminders(documents: &Path) -> Vec<Candidate> {
                 return None;
             }
             let list = name.strip_suffix(".md")?.to_string();
-            let mtime = entry.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
-            Some((list, entry.path(), mtime))
+            let meta = entry.metadata().ok()?;
+            let mtime = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_millis() as i64;
+            Some((list, entry.path(), mtime, meta.len()))
         })
         .collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.truncate(20);
 
     let mut found = Vec::new();
-    for (list, file_path, mtime) in files {
-        let Ok(file) = std::fs::File::open(&file_path) else { continue };
-        let mut content = String::new();
-        if file.take(MAX_REMINDER_FILE_BYTES).read_to_string(&mut content).is_err() {
+    let mut active_paths = HashSet::with_capacity(files.len());
+    for (list, file_path, mtime, len) in files {
+        let stamp = (mtime, len);
+        active_paths.insert(file_path.clone());
+        if let Some((cached_stamp, items)) = cache.reminders.get(&file_path)
+            && *cached_stamp == stamp
+        {
+            found.extend(items.iter().cloned());
             continue;
         }
-        let path_str = file_path.to_string_lossy().into_owned();
-        let open_target = valid_open_arg(&path_str).then_some(OpenTarget::File(path_str));
-        let lines: Vec<&str> = content.lines().collect();
-        let mut i = 0;
-        while i < lines.len() {
-            let trimmed = lines[i].trim_start();
-            let indent = lines[i].len() - trimmed.len();
-            if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
-                let mut note_parts = Vec::new();
-                let mut j = i + 1;
-                while j < lines.len() {
-                    let next = lines[j];
-                    let next_trim = next.trim_start();
-                    let next_indent = next.len() - next_trim.len();
-                    if next_trim.is_empty() || next_indent <= indent {
-                        break;
-                    }
-                    if note_parts.len() < 3 {
-                        note_parts.push(next_trim);
-                    }
-                    j += 1;
-                }
-                if let Some((id, title, due)) = reminder_id_for_line(&list, rest) {
-                    let snippet = clean_line(&note_parts.join(" · "), MAX_SNIPPET);
-                    let due_str = due.as_deref().unwrap_or("");
-                    let fp = fnv1a_hex(&["reminder", &list, &title, due_str, &snippet]);
-                    found.push(Candidate {
-                        id,
-                        kind: "reminder".to_string(),
-                        source: list.clone(),
-                        title,
-                        from: String::new(),
-                        from_address: None,
-                        raw_id: None,
-                        snippet,
-                        due,
-                        at: mtime,
-                        fingerprint: fp,
-                        open: open_target.clone(),
-                    });
-                }
-                i = j;
-            } else {
-                i += 1;
-            }
+        if let Some(items) = parse_reminder_file(&list, &file_path, mtime) {
+            found.extend(items.iter().cloned());
+            cache.reminders.insert(file_path, (stamp, items));
         }
     }
+    cache.reminders.retain(|path, _| active_paths.contains(path));
     // Due/overdue reminders first (earliest date first), then undated by mtime desc.
     found.sort_by(|a, b| match (&a.due, &b.due) {
         (Some(da), Some(db)) => da.cmp(db).then_with(|| a.id.cmp(&b.id)),
@@ -730,15 +844,59 @@ fn collect_reminders(documents: &Path) -> Vec<Candidate> {
     found
 }
 
-fn collect_recent_notes(documents: &Path) -> Vec<Candidate> {
+fn parse_note_file(rel: String, path: &Path, mtime_ms: i64) -> Option<Candidate> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = String::new();
+    let _ = file.take(MAX_NOTE_SNIPPET_BYTES).read_to_string(&mut head);
+    let mut heading = None;
+    let mut body_lines = Vec::new();
+    for line in head.lines().map(str::trim) {
+        if line.is_empty() {
+            continue;
+        }
+        if heading.is_none()
+            && let Some(h) = line.strip_prefix("# ")
+        {
+            heading = Some(clean_line(h, MAX_TITLE));
+            continue;
+        }
+        body_lines.push(line);
+        if body_lines.len() >= 3 {
+            break;
+        }
+    }
+    let stem = rel.strip_suffix(".md").unwrap_or(&rel);
+    let title = heading.filter(|h| !h.is_empty()).unwrap_or_else(|| clean_line(stem, MAX_TITLE));
+    let snippet = clean_line(&body_lines.join(" "), MAX_SNIPPET);
+    let mtime_sec = (mtime_ms / 1000).to_string();
+    let fp = fnv1a_hex(&["note", &rel, &title, &snippet, &mtime_sec]);
+    let path_str = path.to_string_lossy().into_owned();
+    let open = valid_open_arg(&path_str).then_some(OpenTarget::File(path_str));
+    Some(Candidate {
+        id: format!("note:{rel}"),
+        kind: "note".to_string(),
+        source: rel,
+        title,
+        from: String::new(),
+        from_address: None,
+        raw_id: None,
+        snippet,
+        due: None,
+        at: mtime_ms,
+        fingerprint: fp,
+        open,
+    })
+}
+
+fn collect_recent_notes_cached(documents: &Path, cache: &mut LocalDocCache) -> Vec<Candidate> {
     let dir = crate::notes::dir(documents);
     if !dir.is_dir() {
         return Vec::new();
     }
-    let mut files: Vec<(String, PathBuf, i64)> = Vec::new();
-    let mut stack = vec![(dir.clone(), 0usize)];
+    let mut files: Vec<(String, i64, u64)> = Vec::new();
+    let mut stack = vec![(dir.clone(), String::new(), 0usize)];
     let mut scanned = 0usize;
-    while let Some((folder, depth)) = stack.pop() {
+    while let Some((folder, prefix, depth)) = stack.pop() {
         let Ok(listing) = std::fs::read_dir(&folder) else { continue };
         for entry in listing.flatten() {
             if scanned >= MAX_NOTES_SCANNED {
@@ -751,65 +909,45 @@ fn collect_recent_notes(documents: &Path) -> Vec<Candidate> {
             }
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() && depth < 8 {
-                stack.push((entry.path(), depth + 1));
+                let next_prefix = if prefix.is_empty() { format!("{name}/") } else { format!("{prefix}{name}/") };
+                stack.push((entry.path(), next_prefix, depth + 1));
             } else if kind.is_file()
                 && name.ends_with(".md")
-                && let Ok(rel) = entry.path().strip_prefix(&dir)
                 && let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
                 && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
             {
-                files.push((rel.to_string_lossy().into_owned(), entry.path(), dur.as_millis() as i64));
+                let rel = if prefix.is_empty() { name } else { format!("{prefix}{name}") };
+                files.push((rel, dur.as_millis() as i64, meta.len()));
             }
         }
     }
-    files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
-    files.truncate(MAX_NOTES);
+    let cmp = |a: &(String, i64, u64), b: &(String, i64, u64)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    if files.len() > MAX_NOTES {
+        files.select_nth_unstable_by(MAX_NOTES, cmp);
+        files.truncate(MAX_NOTES);
+    }
+    files.sort_by(cmp);
 
     let mut out = Vec::with_capacity(files.len());
-    for (rel, path, mtime_ms) in files {
-        let Ok(file) = std::fs::File::open(&path) else { continue };
-        let mut head = String::new();
-        let _ = file.take(MAX_NOTE_SNIPPET_BYTES).read_to_string(&mut head);
-        let mut heading = None;
-        let mut body_lines = Vec::new();
-        for line in head.lines().map(str::trim) {
-            if line.is_empty() {
-                continue;
-            }
-            if heading.is_none()
-                && let Some(h) = line.strip_prefix("# ")
-            {
-                heading = Some(clean_line(h, MAX_TITLE));
-                continue;
-            }
-            body_lines.push(line);
-            if body_lines.len() >= 3 {
-                break;
-            }
+    let mut active_paths = HashSet::with_capacity(files.len());
+    for (rel, mtime_ms, len) in files {
+        let path = dir.join(&rel);
+        let stamp = (mtime_ms, len);
+        active_paths.insert(path.clone());
+        if let Some((cached_stamp, cand)) = cache.notes.get(&path)
+            && *cached_stamp == stamp
+            && cand.source == rel
+        {
+            out.push(cand.clone());
+            continue;
         }
-        let stem = rel.strip_suffix(".md").unwrap_or(&rel);
-        let title = heading.filter(|h| !h.is_empty()).unwrap_or_else(|| clean_line(stem, MAX_TITLE));
-        let snippet = clean_line(&body_lines.join(" "), MAX_SNIPPET);
-        let mtime_sec = (mtime_ms / 1000).to_string();
-        let fp = fnv1a_hex(&["note", &rel, &title, &snippet, &mtime_sec]);
-        let path_str = path.to_string_lossy().into_owned();
-        let open = valid_open_arg(&path_str).then_some(OpenTarget::File(path_str));
-        out.push(Candidate {
-            id: format!("note:{rel}"),
-            kind: "note".to_string(),
-            source: rel,
-            title,
-            from: String::new(),
-            from_address: None,
-            raw_id: None,
-            snippet,
-            due: None,
-            at: mtime_ms,
-            fingerprint: fp,
-            open,
-        });
+        if let Some(cand) = parse_note_file(rel, &path, mtime_ms) {
+            cache.notes.insert(path, (stamp, cand.clone()));
+            out.push(cand);
+        }
     }
+    cache.notes.retain(|path, _| active_paths.contains(path));
     out
 }
 
@@ -931,7 +1069,18 @@ fn inbox_open_target(item: &InboxItem) -> Option<OpenTarget> {
 }
 
 /// Gather all current candidates across posted items, polled sources, inbox, Reminders, and recent Notes.
+#[cfg(test)]
 pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &[Candidate], posted: &[PostedItem]) -> Vec<Candidate> {
+    collect_candidates_cached(documents, inbox_items, polled, posted, &mut LocalDocCache::default())
+}
+
+fn collect_candidates_cached(
+    documents: &Path,
+    inbox_items: &[InboxItem],
+    polled: &[Candidate],
+    posted: &[PostedItem],
+    cache: &mut LocalDocCache,
+) -> Vec<Candidate> {
     let mut all = Vec::new();
     let mut seen_ids = HashSet::new();
 
@@ -983,7 +1132,7 @@ pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &
     // duplicate due-time alerts emitted by `icloud reminders watch`.
     let mut reminder_titles: HashSet<String> = HashSet::new();
     let mut reminder_list_titles: HashSet<(String, String)> = HashSet::new();
-    for reminder in collect_reminders(documents) {
+    for reminder in collect_reminders_cached(documents, cache) {
         if seen_ids.insert(reminder.id.clone()) {
             let norm_title = reminder.title.to_ascii_lowercase();
             reminder_list_titles.insert((reminder.source.to_ascii_lowercase(), norm_title.clone()));
@@ -1055,7 +1204,7 @@ pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &
         });
     }
 
-    for note in collect_recent_notes(documents) {
+    for note in collect_recent_notes_cached(documents, cache) {
         if seen_ids.insert(note.id.clone()) {
             all.push(note);
         }
@@ -1347,7 +1496,7 @@ fn rank_ambient_items(items: Vec<ForYouItem>, now_ms: i64, today: &str) -> Vec<F
                 best_idx = idx;
             }
         }
-        let (_, bucket, chosen) = pool.remove(best_idx);
+        let (_, bucket, chosen) = pool.swap_remove(best_idx);
         counts[bucket] += 1;
         out.push(chosen);
     }
@@ -1359,15 +1508,23 @@ fn rank_ambient_items(items: Vec<ForYouItem>, now_ms: i64, today: &str) -> Vec<F
 fn thread_subject_key(title: &str) -> Option<String> {
     let mut rest = title.trim();
     loop {
-        let lower = rest.to_ascii_lowercase();
-        let stripped =
-            ["re:", "fwd:", "fw:", "sv:", "aw:"].iter().find_map(|prefix| lower.starts_with(prefix).then(|| rest[prefix.len()..].trim_start()));
+        let stripped = ["re:", "fwd:", "fw:", "sv:", "aw:"].iter().find_map(|prefix| {
+            rest.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)).then(|| rest[prefix.len()..].trim_start())
+        });
         match stripped {
             Some(next) => rest = next,
             None => break,
         }
     }
-    let norm: String = rest.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+    let mut norm = String::with_capacity(rest.len());
+    for (idx, word) in rest.split_whitespace().enumerate() {
+        if idx > 0 {
+            norm.push(' ');
+        }
+        for ch in word.chars() {
+            norm.push(ch.to_ascii_lowercase());
+        }
+    }
     (norm.len() >= 8).then_some(norm)
 }
 
@@ -1672,7 +1829,7 @@ impl ForYou {
             state.snapshot.model = saved["model"].as_str().map(str::to_string);
             state.snapshot.updated_at = saved["updatedAt"].as_str().map(str::to_string);
         }
-        Self { path, state: Mutex::new(state) }
+        Self { path, state: Mutex::new(state), doc_cache: Mutex::new(LocalDocCache::default()) }
     }
 
     fn save(&self, state: &State) {
@@ -1835,7 +1992,9 @@ impl ForYou {
         let mut state = self.state.lock().unwrap();
         if undo {
             let removed = state.dismissed.remove(id).is_some();
-            self.save(&state);
+            if removed {
+                self.save(&state);
+            }
             return removed;
         }
         // Remember the candidate's current fingerprint so updated content resurfaces later; fall back to "*" if unknown.
@@ -1877,6 +2036,7 @@ impl ForYou {
         &self,
         candidates: &[Candidate],
         has_decision_model: bool,
+        persist: bool,
         decide: &impl Fn(&DecisionRequest, &Abort) -> Result<DecisionResponse, String>,
         abort: &Abort,
     ) -> (HashMap<String, CachedScore>, Option<String>, bool, Option<String>) {
@@ -1928,12 +2088,18 @@ impl ForYou {
             return (known, None, false, Some(err));
         }
         Self::trim_caches(&mut state);
-        self.save(&state);
+        if persist {
+            state.dirty_disk = false;
+            self.save(&state);
+        } else {
+            state.dirty_disk = true;
+        }
         (known, Some(resp.model), true, first_error)
     }
 
     /// Evaluate and execute (or record in `dryRun` shadow mode) eligible autonomous source actions.
     /// Returns the set of item ids actually executed and removed so they leave the active feed immediately.
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_auto_actions(
         &self,
         active: &[Candidate],
@@ -1941,6 +2107,7 @@ impl ForYou {
         sources: &BTreeMap<String, SourceConfig>,
         env: &Env,
         owner_home: &Path,
+        persist: bool,
         abort: &Abort,
     ) -> HashSet<String> {
         let mut executed_ids = HashSet::new();
@@ -2036,7 +2203,12 @@ impl ForYou {
                 state.action_log.insert(0, entry);
             }
             Self::trim_caches(&mut state);
-            self.save(&state);
+            if persist {
+                state.dirty_disk = false;
+                self.save(&state);
+            } else {
+                state.dirty_disk = true;
+            }
         }
         executed_ids
     }
@@ -2201,23 +2373,27 @@ impl ForYou {
     ) -> (Snapshot, Option<String>) {
         let posted = self.posted();
         let polled = self.polled();
-        let raw = collect_candidates(ctx.documents, ctx.inbox_items, &polled, &posted);
+        let raw = {
+            let mut cache = self.doc_cache.lock().unwrap();
+            collect_candidates_cached(ctx.documents, ctx.inbox_items, &polled, &posted, &mut cache)
+        };
         let mut active: Vec<Candidate> =
             self.filter_dismissed(raw).into_iter().filter(|c| c.kind != "reminder" || is_due_soon(c.due.as_deref())).collect();
-        let (scores, model, filtered, decision_err) = self.ensure_ambient_scores(&active, ctx.has_decision_model, decide, abort);
+        let (scores, model, filtered, decision_err) = self.ensure_ambient_scores(&active, ctx.has_decision_model, false, decide, abort);
         let auto_executed =
-            if filtered { self.evaluate_auto_actions(&active, &scores, ctx.sources, ctx.env, ctx.owner_home, abort) } else { HashSet::new() };
+            if filtered { self.evaluate_auto_actions(&active, &scores, ctx.sources, ctx.env, ctx.owner_home, false, abort) } else { HashSet::new() };
 
         let now_ms = clock::now_ms();
         let today = today_ymd();
         {
             let mut state = self.state.lock().unwrap();
+            let state = &mut *state;
             for candidate in &mut active {
                 if candidate.at <= 0 {
-                    let ts = *state
-                        .first_seen
-                        .entry(candidate.id.clone())
-                        .or_insert_with(|| scores.get(&candidate.fingerprint).map(|s| s.scored_at).filter(|t| *t > 0).unwrap_or(now_ms));
+                    let ts = *state.first_seen.entry(candidate.id.clone()).or_insert_with(|| {
+                        state.dirty_disk = true;
+                        scores.get(&candidate.fingerprint).map(|s| s.scored_at).filter(|t| *t > 0).unwrap_or(now_ms)
+                    });
                     candidate.at = ts;
                 }
             }
@@ -2251,13 +2427,19 @@ impl ForYou {
                 }
             }
         }
-        kept.sort_by(|a, b| base_rank_score(b, now_ms, &today).total_cmp(&base_rank_score(a, now_ms, &today)).then_with(|| b.at.cmp(&a.at)));
+        let mut scored_kept: Vec<(f64, ForYouItem)> = kept.into_iter().map(|item| (base_rank_score(&item, now_ms, &today), item)).collect();
+        scored_kept.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.at.cmp(&a.1.at)));
+        let mut kept: Vec<ForYouItem> = scored_kept.into_iter().map(|(_, item)| item).collect();
         kept = collapse_series(kept);
         kept = rank_ambient_items(kept, now_ms, &today);
         kept.truncate(MAX_AMBIENT_ITEMS);
 
         let mut state = self.state.lock().unwrap();
+        let snoozed_before = state.snoozed.len();
         state.snoozed.retain(|_, until| *until > now_ms);
+        if state.snoozed.len() != snoozed_before {
+            state.dirty_disk = true;
+        }
         // Drop stale un-executed shadow proposals whose source no longer configures that action.
         let mut pruned_ids = HashSet::new();
         state.action_log.retain(|entry| {
@@ -2269,6 +2451,7 @@ impl ForYou {
         });
         if !pruned_ids.is_empty() {
             state.acted_fingerprints.retain(|_, act_id| !pruned_ids.contains(act_id));
+            state.dirty_disk = true;
         }
         let recent_actions: Vec<ActionEntry> = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
         let snoozed = active_snoozes(&state.snoozed, now_ms);
@@ -2279,9 +2462,19 @@ impl ForYou {
                 state.fingerprints.insert(candidate.id.clone(), candidate.fingerprint.clone());
             }
         }
+        let snapshot_changed = state.snapshot.updated_at.is_none()
+            || state.snapshot.items != snapshot.items
+            || state.snapshot.recent_actions != snapshot.recent_actions
+            || state.snapshot.snoozed != snapshot.snoozed
+            || state.snapshot.filtered != snapshot.filtered
+            || state.snapshot.filtered_count != snapshot.filtered_count
+            || state.snapshot.model != snapshot.model;
         state.snapshot = snapshot.clone();
         Self::trim_caches(&mut state);
-        self.save(&state);
+        if state.dirty_disk || snapshot_changed {
+            state.dirty_disk = false;
+            self.save(&state);
+        }
         (snapshot, decision_err)
     }
 
@@ -2308,7 +2501,11 @@ impl ForYou {
         let mut inbox_all = Vec::with_capacity(taken_inbox.len() + remaining_inbox.len());
         inbox_all.extend_from_slice(taken_inbox);
         inbox_all.extend_from_slice(remaining_inbox);
-        let active = self.filter_dismissed(collect_candidates(documents, &inbox_all, &polled, &posted));
+        let raw = {
+            let mut cache = self.doc_cache.lock().unwrap();
+            collect_candidates_cached(documents, &inbox_all, &polled, &posted, &mut cache)
+        };
+        let active = self.filter_dismissed(raw);
         if active.is_empty() {
             return Some(String::new());
         }
@@ -2331,7 +2528,7 @@ impl ForYou {
         }
         let _finish = FinishTimer(finished);
 
-        let (scores, _model, ok, _err) = self.ensure_ambient_scores(&active, true, decide, &bounded);
+        let (scores, _model, ok, _err) = self.ensure_ambient_scores(&active, true, true, decide, &bounded);
         if !ok || bounded.is_aborted() {
             return None;
         }
@@ -2602,7 +2799,7 @@ mod tests {
         let scratch = Scratch::new();
         let file = scratch.docs().join("Reminders/Personal.md");
         std::fs::write(&file, "- [ ] Pay rent 📅 2026-12-12\n  Check IBAN\n- [ ] Buy milk\n").unwrap();
-        let reminders = collect_reminders(&scratch.docs());
+        let reminders = collect_reminders_cached(&scratch.docs(), &mut LocalDocCache::default());
         assert_eq!(reminders.len(), 2);
         let rent = reminders.iter().find(|r| r.title == "Pay rent").unwrap();
         assert_eq!(rent.open, Some(OpenTarget::File(file.to_string_lossy().into_owned())));
@@ -3450,5 +3647,35 @@ mod tests {
         assert_eq!(dismiss_snap.items[0].title, "Are you free for dinner tonight?");
         assert_eq!(dismiss_snap.filtered_count, 2);
         assert!(dismiss_snap.recent_actions.is_empty(), "`dismiss` must never trigger archive actions");
+    }
+
+    #[test]
+    fn clean_line_collapses_whitespace_and_controls_and_truncates_utf8() {
+        assert_eq!(clean_line("  a\x07\x07\tb \x7f c  ", 20), "a b c");
+        assert_eq!(clean_line("abcde f", 5), "abcd…");
+        assert_eq!(clean_line("abcd ef", 5), "abcd…");
+        assert_eq!(clean_line("ab cd", 5), "ab cd");
+        assert_eq!(clean_line("café\x07\x07  latte", 8), "café la…");
+        assert_eq!(clean_line("hello", 0), "…");
+        assert_eq!(clean_line("   ", 0), "");
+    }
+
+    #[test]
+    fn local_doc_cache_reloads_when_reminder_or_note_changes() {
+        let scratch = Scratch::new();
+        let rem = scratch.docs().join("Reminders/Work.md");
+        let note = scratch.docs().join("Notes/Trip.md");
+        std::fs::write(&rem, "- [ ] First task 📅 2026-12-12\n").unwrap();
+        std::fs::write(&note, "# Old heading\nBody one\n").unwrap();
+        let mut cache = LocalDocCache::default();
+        let first = collect_candidates_cached(&scratch.docs(), &[], &[], &[], &mut cache);
+        assert!(first.iter().any(|c| c.title == "First task"));
+        assert!(first.iter().any(|c| c.title == "Old heading"));
+
+        std::fs::write(&rem, "- [ ] Updated reminder task 📅 2026-12-12\n").unwrap();
+        std::fs::write(&note, "# Updated heading with extra words\nBody two\n").unwrap();
+        let second = collect_candidates_cached(&scratch.docs(), &[], &[], &[], &mut cache);
+        assert!(second.iter().any(|c| c.title == "Updated reminder task"));
+        assert!(second.iter().any(|c| c.title == "Updated heading with extra words"));
     }
 }

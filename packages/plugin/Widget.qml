@@ -45,6 +45,8 @@ BarWidget {
   // options: [{ value, label, description? }], questions: [...] }, unread, restartNeeded }.
   property var said: ({})
   property bool fresh: false
+  // Last parsed state.json payload excluding its heartbeat timestamp (`at`), so 30s heartbeats skip QML re-bindings.
+  property string lastStateBody: ""
   readonly property var validRuntimes: ["local", "agy", "claude", "codex"]
   readonly property var modelOrder: {
     var out = []
@@ -114,14 +116,22 @@ BarWidget {
   readonly property string state_: !fresh ? "away" : questionText !== "" ? "asking" : running ? "working" : unread ? "unread" : "idle"
 
   function read(text) {
-    try { root.said = JSON.parse(text) } catch (e) { root.said = {} }
-    if (!root.said || typeof root.said !== "object") root.said = {}
-    var left = Number(root.said.at) > 0 ? Math.min(root.oldAfter, Number(root.said.at) + root.oldAfter - Date.now() / 1000) : 0
-    root.fresh = left > 0
+    var parsed
+    try { parsed = JSON.parse(text) } catch (e) { parsed = {} }
+    if (!parsed || typeof parsed !== "object") parsed = {}
+    var at = Number(parsed.at)
+    var left = at > 0 ? Math.min(root.oldAfter, at + root.oldAfter - Date.now() / 1000) : 0
+    var nextFresh = left > 0
+    var body = String(text).replace(/"at"\s*:\s*\d+/, "\"at\":0")
+    if (!(nextFresh && root.fresh && body === root.lastStateBody)) {
+      root.lastStateBody = body
+      root.said = parsed
+      root.fresh = nextFresh
+    }
     // Nothing tells of a daemon that was killed, so the file's own age has
     // to: one timer, set for the moment it goes old, which a living
     // daemon's next word sets again long before it runs out.
-    if (root.fresh) {
+    if (nextFresh) {
       old.interval = Math.max(1000, Math.ceil(left * 1000))
       old.restart()
     } else {

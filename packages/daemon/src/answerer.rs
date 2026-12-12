@@ -475,9 +475,9 @@ impl Answerer for GhostAnswerer {
     }
 
     fn runtimes(&self) -> Vec<RuntimeSummary> {
-        let active_rt = self.answering().and_then(|a| a.runtime).and_then(|r| RuntimeKind::parse(&r));
         let order = self.order.lock().unwrap().clone();
-        order
+        let chosen = self.named.lock().unwrap().clone();
+        let mut summaries: Vec<RuntimeSummary> = order
             .into_iter()
             .map(|id| {
                 let available = self.runtime_available(id);
@@ -485,14 +485,35 @@ impl Answerer for GhostAnswerer {
                 RuntimeSummary {
                     id,
                     available,
-                    active: active_rt == Some(id),
+                    active: false,
                     exhausted: available && quota.exhausted,
                     remaining_percent: quota.remaining_percent,
                     resets_at: quota.resets_at,
                     tier: quota.tier,
                 }
             })
-            .collect()
+            .collect();
+        let active_rt = match classify(chosen.as_deref()) {
+            ModelTarget::Default => {
+                summaries.iter().find(|s| s.available && !s.exhausted).or_else(|| summaries.iter().find(|s| s.available)).map(|s| s.id)
+            }
+            ModelTarget::LocalAuto => summaries.iter().find(|s| s.id == RuntimeKind::Local && s.available).map(|s| s.id),
+            ModelTarget::LocalOmarchy(recipe) => self.local.answering(LocalChoice::Omarchy(recipe), None).map(|_| RuntimeKind::Local),
+            ModelTarget::LocalLlama(id) => self.local.answering(LocalChoice::Llama(id), None).map(|_| RuntimeKind::Local),
+            ModelTarget::AgyDefault | ModelTarget::AgyModel(_) => summaries.iter().find(|s| s.id == RuntimeKind::Agy && s.available).map(|s| s.id),
+            ModelTarget::ClaudeDefault | ModelTarget::ClaudeModel(_) => {
+                summaries.iter().find(|s| s.id == RuntimeKind::Claude && s.available).map(|s| s.id)
+            }
+            ModelTarget::CodexDefault | ModelTarget::CodexModel(_) => {
+                summaries.iter().find(|s| s.id == RuntimeKind::Codex && s.available).map(|s| s.id)
+            }
+        };
+        if let Some(active_rt) = active_rt
+            && let Some(entry) = summaries.iter_mut().find(|s| s.id == active_rt)
+        {
+            entry.active = true;
+        }
+        summaries
     }
 
     fn warm_session(&self, cwd: &Path, persona: &str) {
