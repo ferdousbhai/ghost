@@ -15,8 +15,9 @@
 use crate::clock;
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, ElicitationReply, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard, read_session_file,
-    remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+    Answering, CANCEL_GRACE, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, b64_standard,
+    read_session_file, remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line,
+    write_session_file,
 };
 use crate::xdg::documents_dir;
 use serde_json::{Map, Value, json};
@@ -41,8 +42,8 @@ pub fn find_claude(env: &Env) -> Option<PathBuf> {
     which("claude", env)
 }
 
-pub fn has_session(cwd: &Path) -> bool {
-    read_session_file(cwd, SESSION_FILE).is_some()
+pub fn has_session_for(cwd: &Path, lane: &str) -> bool {
+    read_session_file(cwd, &crate::lanes::session_file(SESSION_FILE, lane)).is_some()
 }
 
 /// One selectable Claude model reported by `initialize`.
@@ -679,7 +680,7 @@ impl ClaudeClient {
                 Some("system") => {
                     if let Some(sid) = msg["session_id"].as_str().filter(|s| !s.is_empty()) {
                         self.session_id = Some(sid.to_string());
-                        write_session_file(&input.cwd, SESSION_FILE, sid);
+                        write_session_file(&input.cwd, &crate::lanes::session_file(SESSION_FILE, &input.lane), sid);
                     }
                     if let Some(m) = msg["model"].as_str().filter(|s| !s.is_empty()) {
                         meta.lock().unwrap().active_model = Some(m.to_string());
@@ -948,7 +949,7 @@ impl ClaudeClient {
                     finished.store(true, Ordering::SeqCst);
                     if let Some(sid) = msg["session_id"].as_str().filter(|s| !s.is_empty()) {
                         self.session_id = Some(sid.to_string());
-                        write_session_file(&input.cwd, SESSION_FILE, sid);
+                        write_session_file(&input.cwd, &crate::lanes::session_file(SESSION_FILE, &input.lane), sid);
                     }
                     meta.lock().unwrap().ingest_result(&msg);
                     if let Some(u) = msg["usage"].as_object() {
@@ -999,12 +1000,12 @@ pub struct ClaudeBackend {
     env: Env,
     owner_home: PathBuf,
     meta: Arc<Mutex<ClaudeMeta>>,
-    client: Mutex<Option<ClaudeClient>>,
+    clients: LanePool<ClaudeClient>,
 }
 
 impl ClaudeBackend {
     pub fn new(env: Env, owner_home: PathBuf) -> Self {
-        Self { env, owner_home, meta: Arc::new(Mutex::new(ClaudeMeta::default())), client: Mutex::new(None) }
+        Self { env, owner_home, meta: Arc::new(Mutex::new(ClaudeMeta::default())), clients: LanePool::default() }
     }
 
     pub fn turn(&self, model_id: Option<&str>, prompt_text: &str, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
@@ -1012,9 +1013,11 @@ impl ClaudeBackend {
             return Err(NO_MODEL.to_string());
         };
         let documents = documents_dir(&input.env, &self.owner_home);
-        let mut guard = self.client.lock().unwrap();
+        let session_file = crate::lanes::session_file(SESSION_FILE, &input.lane);
+        let slot = self.clients.slot(&input.lane);
+        let mut guard = slot.lock().unwrap();
 
-        let disk_session = read_session_file(&input.cwd, SESSION_FILE);
+        let disk_session = read_session_file(&input.cwd, &session_file);
         let can_reuse = guard.as_mut().is_some_and(|c| {
             c.is_alive()
                 && c.claude_path == claude
@@ -1057,7 +1060,7 @@ impl ClaudeBackend {
                 }
                 // If resuming a vanished session failed before producing output, start fresh once.
                 if disk_session.is_some() && !saw_output && !input.abort.is_aborted() && looks_like_missing_session(&err) {
-                    remove_session_file(&input.cwd, SESSION_FILE);
+                    remove_session_file(&input.cwd, &session_file);
                     *guard = None;
                     let fresh = ClaudeClient::spawn(&claude, &documents, None, model_id, input, &self.meta)?;
                     *guard = Some(fresh);
@@ -1099,11 +1102,11 @@ impl ClaudeBackend {
     }
 
     pub fn reset_session(&self) {
-        *self.client.lock().unwrap() = None;
+        self.clients.clear();
     }
 
     pub fn shut_down(&self) {
-        *self.client.lock().unwrap() = None;
+        self.clients.clear();
     }
 }
 
@@ -1245,6 +1248,8 @@ for line in sys.stdin:
         let prompt = format!("![image]({att_rel})\nCheck this");
         let input = PassInput {
             prompt: prompt.clone(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: "Be concise.".into(),
             cwd: conv.clone(),
@@ -1334,6 +1339,8 @@ for line in sys.stdin:
         // Owner types revision feedback -> ExitPlanMode is denied with feedback.
         let revise_input = PassInput {
             prompt: "Plan it".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: "Brief.".into(),
             cwd: conv.clone(),

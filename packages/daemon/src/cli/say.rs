@@ -8,6 +8,7 @@ use crate::client::{Client, ClientError};
 use crate::turn::{OwnerQuestion, call_shown, format_steps_lines, steps_of};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -279,6 +280,10 @@ const FOLLOW_UP_RETRY: std::time::Duration = std::time::Duration::from_millis(if
 
 pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     let follow_up = ctx.parsed.boolean("follow-up");
+    let aside = ctx.parsed.boolean("aside");
+    if follow_up && aside {
+        return Err(CliError::usage("--follow-up and --aside cannot be used together."));
+    }
     let text = message_text(ctx)?;
     if text.trim().is_empty() {
         return Err(CliError::usage("Message text cannot be empty."));
@@ -294,10 +299,20 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
 
     let mut stopper = client.clone();
     let mut answer_client = client.clone();
+    let active_lane: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let stop_lane = active_lane.clone();
     let watch = InterruptWatch::install(move || {
-        let _ = stopper.request("POST", "/api/conversation/stop", Some(&json!({})), timeout);
+        let body = match stop_lane.lock().unwrap().clone() {
+            Some(lane) => json!({ "lane": lane }),
+            None => json!({}),
+        };
+        let _ = stopper.request("POST", "/api/conversation/stop", Some(&body), timeout);
     });
     let mut turn = Turn::default();
+    let mut req_body = json!({ "prompt": text });
+    if aside {
+        req_body["aside"] = json!(true);
+    }
     loop {
         if follow_up {
             match client.request("POST", "/api/conversation/queue", Some(&json!({ "text": text })), timeout) {
@@ -315,9 +330,14 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
                 Err(error) => return Err(error.into()),
             }
         }
-        match client
-            .stream("/api/messages", Some(&json!({ "prompt": text })), None, &mut |event| turn.on_event(ctx, &mut answer_client, timeout, event))
-        {
+        match client.stream("/api/messages", Some(&req_body), None, &mut |event| {
+            if event.get("type").and_then(Value::as_str) == Some("start")
+                && let Some(lane) = event.get("lane").and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                *active_lane.lock().unwrap() = Some(lane.to_string());
+            }
+            turn.on_event(ctx, &mut answer_client, timeout, event);
+        }) {
             Err(error) if patient(&error) && !watch.interrupted() => std::thread::sleep(FOLLOW_UP_RETRY),
             sent => break sent?,
         }

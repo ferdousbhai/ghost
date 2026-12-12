@@ -692,18 +692,52 @@ pub struct Usage {
     pub cost: f64,
 }
 
+/// Decision-routed runtime preference for automatic default mode (`ghost model default`):
+/// - `Auto`: walk `modelOrder` as-is (default; preserves privacy-first `local` order when unclassified).
+/// - `Local`: confidential/personal-data query — prefer `local` if available and never overflow a busy `local` slot to cloud.
+/// - `Cloud`: coding, deep reasoning, or general-knowledge query — prefer cloud runtimes in `modelOrder` before falling back to `local`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RoutePreference {
+    #[default]
+    Auto,
+    Local,
+    Cloud,
+}
+
+impl RoutePreference {
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Local => Some("local"),
+            Self::Cloud => Some("cloud"),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "local" => Some(Self::Local),
+            "cloud" => Some(Self::Cloud),
+            _ => None,
+        }
+    }
+}
+
 pub struct PassInput {
     /// What this pass answers: the owner's message (with optional `<for-you>` / `<inbox>` context).
     pub prompt: String,
-    /// Prior conversation messages in OpenAI chat format (for local turns; `agy` uses its ACP session).
+    /// Internal execution lane (`"main"` or side lane id like `"l2"`).
+    pub lane: String,
+    /// Decision-routed runtime preference for automatic default mode (ignored when the owner pinned a runtime/model).
+    pub route: RoutePreference,
+    /// Prior conversation messages in OpenAI chat format for this lane (local turns; CLIs use per-lane sessions).
     pub history: Vec<Value>,
     /// The ghost's whole system prompt.
     pub persona: String,
-    /// The conversation's directory, where commands run and `.agy-session` lives.
+    /// The conversation's directory, where commands run and session sidecars live.
     pub cwd: PathBuf,
     pub env: Env,
     pub abort: Abort,
-    /// Live mid-turn owner elicitation (`ask_question` across local and `agy` paths).
+    /// Live mid-turn owner elicitation (`ask_question` across all runtimes).
     pub elicit: Elicit,
 }
 
@@ -941,13 +975,17 @@ pub(crate) fn newest(mut messages: Vec<Value>, budget: usize) -> Vec<Value> {
     messages
 }
 
-/// Build a compact `<prior-conversation>` handoff slice from `.conversation.jsonl` up to the last
-/// assistant reply, used once when switching or failing over to a CLI runtime that has no session yet.
-pub(crate) fn handoff_context(cwd: &Path, max_chars: usize) -> Option<String> {
+/// Build a compact `<prior-conversation>` handoff slice from `.conversation.jsonl` for `lane` up to
+/// that lane's last assistant reply, used once when switching or failing over to a CLI runtime that has no session yet.
+pub(crate) fn handoff_context(cwd: &Path, lane: &str, max_chars: usize) -> Option<String> {
     let entries = crate::conversation_log::read_log(cwd).ok()??;
-    let last_assistant = entries.iter().rposition(|e| matches!(e, LogEntry::Assistant { .. }))?;
+    let last_assistant = entries.iter().rposition(|e| matches!(e, LogEntry::Assistant { .. }) && e.lane_id() == lane)?;
+    let primary = crate::lanes::is_primary(lane);
     let mut turns: Vec<String> = Vec::new();
     for entry in &entries[..=last_assistant] {
+        if entry.lane_id() != lane {
+            continue;
+        }
         match entry {
             LogEntry::User { text, origin: None, .. } | LogEntry::User { text, origin: Some(crate::conversation_log::Origin::FollowUp), .. } => {
                 let clean = text.trim();
@@ -955,7 +993,7 @@ pub(crate) fn handoff_context(cwd: &Path, max_chars: usize) -> Option<String> {
                     turns.push(format!("Owner: {clean}"));
                 }
             }
-            LogEntry::Command { command, output, excluded: false, .. } => {
+            LogEntry::Command { command, output, excluded: false, .. } if primary => {
                 let snippet = text::prefix(output.trim(), 400);
                 turns.push(format!("Owner ran `$ {command}`:\n{snippet}"));
             }
@@ -1015,11 +1053,61 @@ pub(crate) fn write_session_file(conversation_dir: &Path, file_name: &str, id: &
     if trimmed.is_empty() || trimmed.len() > 128 || trimmed.starts_with('-') {
         return;
     }
-    let _ = crate::private_file::write_text_atomic(&conversation_dir.join(file_name), &format!("{trimmed}\n"));
+    let path = conversation_dir.join(file_name);
+    if let Some(parent) = path.parent() {
+        let _ = crate::private_file::ensure_private_dir(parent);
+    }
+    let _ = crate::private_file::write_text_atomic(&path, &format!("{trimmed}\n"));
 }
 
 pub(crate) fn remove_session_file(conversation_dir: &Path, file_name: &str) {
     let _ = std::fs::remove_file(conversation_dir.join(file_name));
+}
+
+/// Per-lane persistent CLI subprocess pool with bounded warm process count (`MAX_RUNNING_LANES`).
+/// Looking up a lane locks the outer map only briefly; each lane locks its own slot independently
+/// so multiple lanes run in true parallel without blocking each other.
+pub(crate) struct LanePool<T> {
+    slots: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<Option<T>>>>>,
+}
+
+impl<T> Default for LanePool<T> {
+    fn default() -> Self {
+        Self { slots: std::sync::Mutex::new(std::collections::HashMap::new()) }
+    }
+}
+
+impl<T> LanePool<T> {
+    pub fn slot(&self, lane: &str) -> std::sync::Arc<std::sync::Mutex<Option<T>>> {
+        let key = crate::lanes::normalize_lane(Some(lane));
+        let mut map = self.slots.lock().unwrap();
+        if !map.contains_key(&key) && map.len() >= crate::lanes::MAX_RUNNING_LANES {
+            // Evict one idle lane slot (without blocking active lanes) to bound warm subprocesses.
+            let evict_key = map.iter().find_map(|(k, slot)| (k != &key && slot.try_lock().is_ok()).then(|| k.clone()));
+            if let Some(evict) = evict_key
+                && let Some(slot) = map.remove(&evict)
+                && let Ok(mut guard) = slot.try_lock()
+            {
+                *guard = None;
+            }
+        }
+        map.entry(key).or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(None))).clone()
+    }
+
+    pub fn for_each_clear(&self, mut before_drop: impl FnMut(&mut T)) {
+        let drained: Vec<_> = self.slots.lock().unwrap().drain().map(|(_, s)| s).collect();
+        for slot in drained {
+            let mut guard = slot.lock().unwrap();
+            if let Some(client) = guard.as_mut() {
+                before_drop(client);
+            }
+            *guard = None;
+        }
+    }
+
+    pub fn clear(&self) {
+        self.for_each_clear(|_| {});
+    }
 }
 
 pub(crate) fn spawn_retry(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {

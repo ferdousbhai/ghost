@@ -41,7 +41,7 @@ BarWidget {
   // What ghostd last said: { at, inbox, forYou, model: false | { where, runtime?, name, chosen },
   // modelOrder: [...], runtimes: [{ id, available, active, exhausted, remainingPercent?, resetsAt?, tier? }],
   // decisionModel: false | { where, name, chosen },
-  // running, doing, question: null | { id, text, multiSelect, allowOther,
+  // running, runningCount, doing, question: null | { id, text, multiSelect, allowOther,
   // options: [{ value, label, description? }], questions: [...] }, unread, restartNeeded }.
   property var said: ({})
   property bool fresh: false
@@ -87,6 +87,7 @@ BarWidget {
     return String(text).replace(/</g, "\u2039").replace(/>/g, "\u203a")
   }
   readonly property bool running: fresh && said.running === true
+  readonly property int runningCount: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.runningCount) || (running ? 1 : 0)))) : 0
   readonly property string doing: fresh ? clipped(said.doing, lineLength) : ""
   readonly property bool unread: fresh && said.unread === true
   // How many things arrived and wait for the owner's next message to the ghost.
@@ -775,7 +776,7 @@ BarWidget {
     tooltipText: root.hasHoverContent || root.popupOpen ? "" : [
       root.restartNeeded ? strings.t("tooltip.restart") : "",
       root.forYouCount > 0 ? strings.tn("card.foryou", root.forYouCount).arg(Commons.I18n.formatNumber(root.forYouCount)) : "",
-      root.state_ === "working" && root.doing !== "" ? root.unmarked(root.doing)
+      root.state_ === "working" && root.doing !== "" ? (root.runningCount > 1 ? root.runningCount + " · " + root.unmarked(root.doing) : root.unmarked(root.doing))
         : root.state_ === "idle" ? strings.t("tooltip.rest") : strings.t("tooltip.hint").arg(root.standing)
     ].filter(function(line) { return line !== "" }).join("\n")
     onPressed: function(mouseButton) {

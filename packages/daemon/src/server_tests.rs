@@ -358,7 +358,7 @@ fn read_json(path: &Path) -> Value {
 
 /// `GET /api/conversation` while nothing has been said.
 fn nothing_said() -> Value {
-    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "question": null })
+    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "running": false, "runningCount": 0, "question": null })
 }
 
 // ── GET /api/ghost, instructions ────────────────────────────────────────
@@ -841,7 +841,7 @@ fn flushes_the_accepted_stream_before_a_silent_turn_says_anything() {
     assert_eq!(opening, ": keepalive\n");
     let mut events = EventReader::new(body);
     let mut next = || events.next_event().unwrap().map(|data| serde_json::from_str::<Value>(&data).unwrap());
-    assert_eq!(next(), Some(json!({ "type": "start" })));
+    assert_eq!(next(), Some(json!({ "type": "start", "lane": "main", "runningCount": 1 })));
     assert_eq!(next(), Some(json!({ "type": "pass" })));
     daemon.fake.wait_for_calls(1);
     assert!(daemon.streaming());
@@ -918,7 +918,7 @@ fn queues_a_follow_up_during_a_live_turn_and_runs_it_as_the_next_pass_of_the_sam
 
     let queued = daemon.post(route, &json!({ "text": "  Keep the result understated. " }));
     assert_eq!(queued.status, 200);
-    let waiting = json!({ "streaming": true, "followUp": ["Keep the result understated."] });
+    let waiting = json!({ "streaming": true, "followUp": ["Keep the result understated."], "lane": "main" });
     assert_eq!(queued.json(), waiting);
     assert_eq!(daemon.get(route).json(), waiting);
 
@@ -933,7 +933,7 @@ fn queues_a_follow_up_during_a_live_turn_and_runs_it_as_the_next_pass_of_the_sam
     let owner = events.iter().position(|event| event["type"] == "owner_message").expect("the follow-up starts its pass");
     assert_eq!(events[owner], json!({ "type": "owner_message", "text": "Keep the result understated." }));
     assert!(events[owner..].iter().any(|event| event["type"] == "text_delta"));
-    assert!(events.contains(&json!({ "type": "queue", "followUp": ["Keep the result understated."] })));
+    assert!(events.contains(&json!({ "type": "queue", "lane": "main", "followUp": ["Keep the result understated."] })));
     assert_eq!(terminals(&events).len(), 1);
     assert_eq!(daemon.fake.prompts(), ["Set the type.", "Keep the result understated."]);
 
@@ -957,10 +957,13 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     // A client that arrives mid-turn sees it running, with what is logged so far: the prompt.
     let mut running = daemon.conversation();
     assert!(running.as_object_mut().unwrap().remove("updatedAt").is_some_and(|at| at.is_string()));
-    assert_eq!(running, json!({ "preview": "Who are you?", "messageCount": 1, "unread": true, "running": true, "question": null }));
+    assert_eq!(
+        running,
+        json!({ "preview": "Who are you?", "messageCount": 1, "unread": true, "running": true, "runningCount": 1, "question": null })
+    );
     let transcript = daemon.get("/api/conversation/transcript").json();
     assert_eq!((&transcript["total"], &transcript["messages"][0]["content"]), (&json!(1), &json!([{ "type": "text", "text": "Who are you?" }])));
-    assert_eq!(daemon.get("/api/conversation/queue").json(), json!({ "streaming": true, "followUp": [] }));
+    assert_eq!(daemon.get("/api/conversation/queue").json(), json!({ "streaming": true, "followUp": [], "lane": "main" }));
     gate.release();
     assert_eq!(finish(turn).events().last(), Some(&json!({ "type": "done" })));
     daemon.wait_settled();
@@ -968,7 +971,7 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     let mut row = daemon.conversation();
     let updated_at = row.as_object_mut().unwrap().remove("updatedAt").expect("an updatedAt");
     assert!(crate::clock::parse_iso(updated_at.as_str().unwrap()).is_some(), "{updated_at}");
-    assert_eq!(row, json!({ "preview": "Who are you?", "messageCount": 2, "unread": true, "running": false, "question": null }));
+    assert_eq!(row, json!({ "preview": "Who are you?", "messageCount": 2, "unread": true, "running": false, "runningCount": 0, "question": null }));
 }
 
 // ── PUT /api/conversation/read ──────────────────────────────────────────
@@ -1888,4 +1891,220 @@ fn refuses_a_subscription_that_is_not_a_browsers_push_service_or_has_bad_keys() 
         assert_eq!((refused.status, refused.json()["error"]["code"].clone()), (400, json!("invalid_request")), "{bad}");
     }
     assert!(!daemon.root.join(".state/ghost/push.json").exists());
+}
+
+#[test]
+fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_running_count() {
+    let gate_main = Gate::default();
+    let gate_l2 = Gate::default();
+    let gate_l3 = Gate::default();
+    let turns = vec![
+        FakeTurn { gate: Some(gate_main.clone()), ..says("Auth refactor done.") },
+        FakeTurn { gate: Some(gate_l2.clone()), ..says("NH848 tomorrow 10:15 AM.") },
+        FakeTurn { ..says("Terminal G.") },
+        FakeTurn { gate: Some(gate_l3.clone()), ..says("Sunny 22C.") },
+        FakeTurn { ..says("Token expiry checked.") },
+    ];
+    let daemon = Daemon::answering(turns);
+    daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+
+    // 1. First turn starts on "main" and holds at gate_main.
+    let main_resp = daemon.open_turn(&turn_body("Refactor auth middleware"));
+    daemon.fake.wait_for_calls(1);
+    assert_eq!(daemon.conversation()["runningCount"], 1);
+
+    // 2. While "main" is running, decision model picks "new" -> runs immediately in parallel on "l2"!
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "google/gemini-decision-1".into(),
+        cloud: true,
+        results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "new", "confidence": 0.99 } } })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let aside_resp = daemon.open_turn(&json!({ "prompt": "When is my flight to Tokyo?", "queueIfBusy": true }));
+    daemon.fake.wait_for_calls(2);
+    assert_eq!(daemon.conversation()["runningCount"], 2);
+
+    // Finish "l2" while "main" is STILL running.
+    gate_l2.release();
+    let aside_events = finish(aside_resp).events();
+    assert_eq!(aside_events[0], json!({ "type": "start", "lane": "l2", "runningCount": 2 }));
+    assert!(aside_events.iter().any(|e| e["delta"] == "NH848 tomorrow 10:15 AM."));
+    wait_for(|| (daemon.conversation()["runningCount"] == 1).then_some(()));
+
+    // 3. Follow-up to the aside ("What terminal?"): decision model routes back to idle "l2"!
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "google/gemini-decision-1".into(),
+        cloud: true,
+        results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "l2", "confidence": 0.98 } } })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let followup_l2 = daemon.post_turn(&json!({ "prompt": "What terminal?", "viewingLane": "l2", "queueIfBusy": true }));
+    assert_eq!(followup_l2.events()[0]["lane"], "l2");
+    assert!(followup_l2.events().iter().any(|e| e["delta"] == "Terminal G."));
+
+    // 4. Explicit `? ` aside starts "l3" in parallel without calling the decision model, while "main" still runs.
+    let l3_resp = daemon.open_turn(&json!({ "prompt": "? Weather in Tokyo" }));
+    daemon.fake.wait_for_calls(4);
+    assert_eq!(daemon.conversation()["runningCount"], 2);
+
+    // 5. Follow-up routed to running "main" with `queueIfBusy: true` emits one `queued` SSE event!
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "google/gemini-decision-1".into(),
+        cloud: true,
+        results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "main", "confidence": 0.97 } } })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let queued_resp = daemon.post_turn(&json!({ "prompt": "Also check token expiry", "queueIfBusy": true }));
+    assert_eq!(queued_resp.events(), vec![json!({ "type": "queued", "lane": "main", "followUp": ["Also check token expiry"] })]);
+
+    // 6. Targeted stop on "l3" stops ONLY "l3", leaving "main" running!
+    let stop_l3 = daemon.post("/api/conversation/stop", &json!({ "lane": "l3" }));
+    assert_eq!(stop_l3.status, 200);
+    let l3_events = finish(l3_resp).events();
+    assert_eq!(l3_events.last().unwrap()["reason"], "aborted");
+    wait_for(|| (daemon.conversation()["runningCount"] == 1).then_some(()));
+
+    // Release "main" and verify it runs its queued follow-up too.
+    gate_main.release();
+    let main_events = finish(main_resp).events();
+    assert!(main_events.iter().any(|e| e["delta"] == "Auth refactor done."));
+    assert!(main_events.iter().any(|e| e["type"] == "owner_message" && e["text"] == "Also check token expiry"));
+    assert!(main_events.iter().any(|e| e["delta"] == "Token expiry checked."));
+    daemon.wait_settled();
+
+    // Verify exact lanes passed to the answerer and projected onto the unified transcript.
+    let lanes: Vec<String> = daemon.fake.calls().into_iter().map(|c| c.lane).collect();
+    assert_eq!(lanes, vec!["main", "l2", "l2", "l3", "main"]);
+    let transcript = daemon.get("/api/conversation/transcript").json();
+    let msgs = transcript["messages"].as_array().unwrap();
+    assert!(msgs.iter().any(|m| m["lane"] == "l2" && m["content"][0]["text"] == "NH848 tomorrow 10:15 AM."));
+    assert!(msgs.iter().any(|m| m.get("lane").is_none() && m["content"][0]["text"] == "Auth refactor done."));
+}
+
+#[test]
+fn caps_parallel_lanes_at_max_running_and_routes_concurrent_questions_by_id() {
+    let gate_main = Gate::default();
+    let gate_l2 = Gate::default();
+    let gate_l3 = Gate::default();
+    let reply_main = Arc::new(Mutex::new(None));
+    let reply_l2 = Arc::new(Mutex::new(None));
+    let q_main = crate::turn::OwnerQuestion {
+        id: "q-main".into(),
+        text: "Keep old token format?".into(),
+        asked_at: "2026-12-12T00:00:00Z".into(),
+        questions: vec![crate::turn::QuestionItem {
+            id: "q1".into(),
+            text: "Keep old token format?".into(),
+            multi_select: false,
+            other_key: Some("q1_other".into()),
+            options: vec![
+                crate::turn::QuestionOption { value: "yes".into(), label: "Yes".into(), description: None },
+                crate::turn::QuestionOption { value: "no".into(), label: "No".into(), description: None },
+            ],
+        }],
+    };
+    let q_l2 = crate::turn::OwnerQuestion {
+        id: "q-l2".into(),
+        text: "Window or aisle?".into(),
+        asked_at: "2026-12-12T00:00:01Z".into(),
+        questions: vec![crate::turn::QuestionItem {
+            id: "q1".into(),
+            text: "Window or aisle?".into(),
+            multi_select: false,
+            other_key: Some("q1_other".into()),
+            options: vec![
+                crate::turn::QuestionOption { value: "window".into(), label: "Window".into(), description: None },
+                crate::turn::QuestionOption { value: "aisle".into(), label: "Aisle".into(), description: None },
+            ],
+        }],
+    };
+    let daemon = Daemon::answering(vec![
+        FakeTurn { elicit: Some(q_main), elicit_reply: Some(reply_main.clone()), ..says("Main done.") },
+        FakeTurn { elicit: Some(q_l2), elicit_reply: Some(reply_l2.clone()), ..says("Seat booked.") },
+        FakeTurn { gate: Some(gate_l3.clone()), ..says("Weather done.") },
+        FakeTurn { gate: Some(gate_main.clone()), ..says("Hold 1.") },
+        FakeTurn { gate: Some(gate_l2.clone()), ..says("Hold 2.") },
+    ]);
+
+    // 1. Launch 3 parallel lanes (the concurrency cap: MAX_RUNNING_LANES = 3).
+    // Lanes 1 and 2 block on live `ask_question` elicitations; lane 3 blocks on gate_l3.
+    let r1 = daemon.open_turn(&turn_body("Migrate auth"));
+    daemon.fake.wait_for_calls(1);
+    let r2 = daemon.open_turn(&json!({ "prompt": "Book seat", "aside": true }));
+    daemon.fake.wait_for_calls(2);
+    let r3 = daemon.open_turn(&json!({ "prompt": "? Weather" }));
+    daemon.fake.wait_for_calls(3);
+    assert_eq!(daemon.conversation()["runningCount"], 3);
+
+    // 2. A 4th concurrent aside hits the concurrency cap with 409 conversation_busy.
+    let fourth = daemon.post("/api/messages", &json!({ "prompt": "Fourth", "aside": true }));
+    assert_eq!((fourth.status, fourth.code().as_str()), (409, "conversation_busy"));
+
+    // 3. Both "main" and "l2" ask questions concurrently; answer each independently by id.
+    wait_for(|| daemon.conversation()["question"]["id"].as_str().is_some().then_some(()));
+    let ans_l2 = daemon.post("/api/conversation/answer", &json!({ "id": "q-l2", "text": "Window" }));
+    assert_eq!(ans_l2.status, 200);
+    let ans_main = daemon.post("/api/conversation/answer", &json!({ "id": "q-main", "text": "No" }));
+    assert_eq!(ans_main.status, 200);
+    wait_for(|| (reply_l2.lock().unwrap().is_some() && reply_main.lock().unwrap().is_some()).then_some(()));
+    assert!(matches!(&*reply_l2.lock().unwrap(), Some(crate::turn::ElicitationReply::Accept { summary, .. }) if summary == "Window"));
+    assert!(matches!(&*reply_main.lock().unwrap(), Some(crate::turn::ElicitationReply::Accept { summary, .. }) if summary == "No"));
+    assert!(finish(r1).events().iter().any(|e| e["delta"] == "Main done."));
+    assert!(finish(r2).events().iter().any(|e| e["delta"] == "Seat booked."));
+
+    // 4. Open 2 more held lanes alongside r3 and abort all 3 at once via `{ "all": true }`.
+    let r4 = daemon.open_turn(&json!({ "prompt": "Hold one", "aside": true }));
+    daemon.fake.wait_for_calls(4);
+    let r5 = daemon.open_turn(&json!({ "prompt": "Hold two", "aside": true }));
+    daemon.fake.wait_for_calls(5);
+    assert_eq!(daemon.conversation()["runningCount"], 3);
+
+    let stop_all = daemon.post("/api/conversation/stop", &json!({ "all": true }));
+    assert_eq!((stop_all.status, stop_all.json()), (200, json!({ "stopped": true })));
+    for resp in [r3, r4, r5] {
+        let evs = finish(resp).events();
+        assert_eq!(evs.last().unwrap()["reason"], "aborted");
+    }
+    daemon.wait_settled();
+    assert_eq!(daemon.conversation()["runningCount"], 0);
+}
+
+#[test]
+fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_default_mode() {
+    let daemon = Daemon::answering(vec![says("Passport is in Notes."), says("Here is the lock-free ring buffer.")]);
+    daemon.fake.set_local_available(true);
+    daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+
+    // 1. Confidential personal data question routes to Local on Turn 1.
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "google/gemini-decision-1".into(),
+        cloud: true,
+        results: vec![json!({ "ok": true, "answers": { "route": { "choice": "local", "confidence": 0.99 } } })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let r1 = daemon.post_turn(&turn_body("Look up my passport number in my notes"));
+    assert!(r1.events().iter().any(|e| e["delta"] == "Passport is in Notes."));
+
+    // 2. Unrelated coding question routes to a new lane + Cloud in ONE decision call.
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "google/gemini-decision-1".into(),
+        cloud: true,
+        results: vec![json!({
+            "ok": true,
+            "answers": {
+                "lane": { "choice": "new", "confidence": 0.98 },
+                "route": { "choice": "cloud", "confidence": 0.99 },
+            }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let r2 = daemon.post_turn(&turn_body("Write a lock-free ring buffer in Rust"));
+    assert!(r2.events().iter().any(|e| e["delta"] == "Here is the lock-free ring buffer."));
+
+    let calls = daemon.fake.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!((calls[0].lane.as_str(), calls[0].route), ("main", crate::turn::RoutePreference::Local));
+    assert_eq!((calls[1].lane.as_str(), calls[1].route), ("l2", crate::turn::RoutePreference::Cloud));
+    // Privacy boundary: the cloud coding turn did NOT receive the private local lane's summary in `<recent-asides>`!
+    assert!(!calls[1].prompt.contains("passport") && !calls[1].prompt.contains("Passport"), "{}", calls[1].prompt);
 }

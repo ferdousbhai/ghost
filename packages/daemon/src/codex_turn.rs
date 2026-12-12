@@ -16,7 +16,7 @@
 use crate::clock;
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, ElicitationReply, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, read_session_file,
+    Answering, CANCEL_GRACE, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage, read_session_file,
     remove_session_file, shutdown_child_group, spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
 };
 use serde_json::{Map, Value, json};
@@ -41,8 +41,8 @@ pub fn find_codex(env: &Env) -> Option<PathBuf> {
     which("codex", env)
 }
 
-pub fn has_session(cwd: &Path) -> bool {
-    read_session_file(cwd, SESSION_FILE).is_some()
+pub fn has_session_for(cwd: &Path, lane: &str) -> bool {
+    read_session_file(cwd, &crate::lanes::session_file(SESSION_FILE, lane)).is_some()
 }
 
 /// One selectable Codex model reported by `model/list`.
@@ -676,8 +676,8 @@ impl CodexClient {
         Value::Object(obj)
     }
 
-    fn ensure_thread(&mut self, persona: &str, model_id: Option<&str>, meta: &Arc<Mutex<CodexMeta>>) -> Result<String, String> {
-        let disk_thread = read_session_file(&self.cwd, SESSION_FILE);
+    fn ensure_thread(&mut self, session_file: &str, persona: &str, model_id: Option<&str>, meta: &Arc<Mutex<CodexMeta>>) -> Result<String, String> {
+        let disk_thread = read_session_file(&self.cwd, session_file);
         if let Some(open) = &self.thread_id
             && disk_thread.as_deref() == Some(open.as_str())
             && self.loaded_persona == persona
@@ -694,13 +694,13 @@ impl CodexClient {
                 Ok(res) => {
                     let resolved =
                         res["thread"]["id"].as_str().or_else(|| res["threadId"].as_str()).filter(|s| !s.is_empty()).unwrap_or(&tid).to_string();
-                    write_session_file(&self.cwd, SESSION_FILE, &resolved);
+                    write_session_file(&self.cwd, session_file, &resolved);
                     self.thread_id = Some(resolved.clone());
                     self.loaded_persona = persona.to_string();
                     return Ok(resolved);
                 }
                 Err(err) if looks_like_missing_thread(&err) => {
-                    remove_session_file(&self.cwd, SESSION_FILE);
+                    remove_session_file(&self.cwd, session_file);
                 }
                 Err(err) => return Err(err),
             }
@@ -714,7 +714,7 @@ impl CodexClient {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "`codex app-server` thread/start did not return a thread id.".to_string())?
             .to_string();
-        write_session_file(&self.cwd, SESSION_FILE, &tid);
+        write_session_file(&self.cwd, session_file, &tid);
         self.thread_id = Some(tid.clone());
         self.loaded_persona = persona.to_string();
         Ok(tid)
@@ -1202,12 +1202,12 @@ impl Drop for CodexClient {
 pub struct CodexBackend {
     env: Env,
     meta: Arc<Mutex<CodexMeta>>,
-    client: Mutex<Option<CodexClient>>,
+    clients: LanePool<CodexClient>,
 }
 
 impl CodexBackend {
     pub fn new(env: Env) -> Self {
-        Self { env, meta: Arc::new(Mutex::new(CodexMeta::default())), client: Mutex::new(None) }
+        Self { env, meta: Arc::new(Mutex::new(CodexMeta::default())), clients: LanePool::default() }
     }
 
     fn ensure_connected<'a>(
@@ -1230,14 +1230,16 @@ impl CodexBackend {
         let Some(codex) = find_codex(&self.env) else {
             return Err(NO_MODEL.to_string());
         };
-        let mut guard = self.client.lock().unwrap();
+        let session_file = crate::lanes::session_file(SESSION_FILE, &input.lane);
+        let slot = self.clients.slot(&input.lane);
+        let mut guard = slot.lock().unwrap();
         let client = Self::ensure_connected(&mut guard, &codex, &input.cwd, &input.env, &self.meta)?;
-        let thread_id = match client.ensure_thread(&input.persona, model_id, &self.meta) {
+        let thread_id = match client.ensure_thread(&session_file, &input.persona, model_id, &self.meta) {
             Ok(tid) => tid,
             Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
                 *guard = None;
                 let fresh = Self::ensure_connected(&mut guard, &codex, &input.cwd, &input.env, &self.meta)?;
-                fresh.ensure_thread(&input.persona, model_id, &self.meta)?
+                fresh.ensure_thread(&session_file, &input.persona, model_id, &self.meta)?
             }
             Err(err) => return Err(err),
         };
@@ -1271,11 +1273,11 @@ impl CodexBackend {
     }
 
     pub fn reset_session(&self) {
-        *self.client.lock().unwrap() = None;
+        self.clients.clear();
     }
 
     pub fn shut_down(&self) {
-        *self.client.lock().unwrap() = None;
+        self.clients.clear();
     }
 }
 
@@ -1392,6 +1394,8 @@ for line in sys.stdin:
         let prompt = format!("![image]({att_rel})\nCheck this");
         let input = PassInput {
             prompt: prompt.clone(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: "Be concise.".into(),
             cwd: conv.clone(),
@@ -1546,6 +1550,8 @@ for line in sys.stdin:
         // 1. Live async question answered via turn/steer (no duplicate prose, post-question sleep suppressed).
         let input_tea = PassInput {
             prompt: "async-steer".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: "Be brief.".into(),
             cwd: conv.clone(),
@@ -1570,6 +1576,8 @@ for line in sys.stdin:
         // 2. Async question when Codex's sleep timed out before turn/steer -> continuation turn/start.
         let input_coffee = PassInput {
             prompt: "async-timeout".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: "Be brief.".into(),
             cwd: conv.clone(),
@@ -1588,6 +1596,8 @@ for line in sys.stdin:
         // 3. turn/plan/updated -> update_steps checklist, item/mcpToolCall/progress -> ToolUpdate, mcpServer/elicitation/request -> ask_question.
         let input_mcp = PassInput {
             prompt: "plan-and-mcp".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
             persona: "Be brief.".into(),
             cwd: conv.clone(),

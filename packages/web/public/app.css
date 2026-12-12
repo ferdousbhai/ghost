@@ -170,6 +170,7 @@ main > * { max-width: 46rem; margin-inline: auto; }
 .pics a { display: block; flex: 1 1 8rem; max-width: 100%; }
 .pics img { display: block; width: 100%; max-height: 18rem; object-fit: cover; border-radius: .7rem; background: var(--deep); }
 .ghost { margin-left: 0; margin-right: auto; background: var(--surface); border-radius: 1rem 1rem 1rem .3rem; }
+.reply-to { font-family: var(--mono); font-size: .72rem; color: var(--faint); margin-bottom: .3rem; padding-left: .45rem; border-left: 2px solid var(--amber-line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A stop hook's word, what arrived while away, and working with no reply yet: a line in the thread, not a bubble. */
 .hook, .inbox, .ghost.bare { background: none; border-color: transparent; padding-block: 0; }
 .hook, .inbox { max-width: 100%; margin-inline: auto; }

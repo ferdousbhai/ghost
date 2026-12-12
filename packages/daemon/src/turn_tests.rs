@@ -211,7 +211,7 @@ fn conversation_messages_replays_history_escapes_output_and_slides_window_on_use
 
     let entries = vec![
         LogEntry::Conversation { created_at: "2026-12-11T00:00:00.000Z".into() },
-        LogEntry::User { at: "t1".into(), text: format!("![image]({att_rel})\nLook here"), origin: None },
+        LogEntry::User { at: "t1".into(), text: format!("![image]({att_rel})\nLook here"), origin: None, lane: None },
         LogEntry::Assistant {
             at: "t2".into(),
             content: vec![
@@ -227,10 +227,11 @@ fn conversation_messages_replays_history_escapes_output_and_slides_window_on_use
                 AssistantPart::Text { text: "Done.".into() },
             ],
             error: None,
+            lane: None,
         },
         LogEntry::Command { at: "t3".into(), command: "ls".into(), output: "file.md".into(), exit_code: Some(0), excluded: false },
         LogEntry::Command { at: "t4".into(), command: "secret".into(), output: "hidden".into(), exit_code: Some(0), excluded: true },
-        LogEntry::User { at: "t5".into(), text: "Next question".into(), origin: None },
+        LogEntry::User { at: "t5".into(), text: "Next question".into(), origin: None, lane: None },
     ];
 
     let msgs = conversation_messages(&entries, &dir);

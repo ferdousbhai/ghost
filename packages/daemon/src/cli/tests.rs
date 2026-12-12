@@ -219,7 +219,39 @@ fn stop_stops_the_running_turn_in_a_sentence_and_q_prints_nothing() {
     assert_eq!((quiet.code, quiet.stdout.as_str()), (0, ""));
     let json = daemon.run(&["stop", "--json"]);
     assert_eq!((json.code, json.stdout.as_str()), (0, "{\"stopped\":true}\n"));
-    assert_eq!(daemon.requests(), vec![sent("POST /api/conversation/stop", json!({})); 3]);
+    let all = daemon.run(&["stop", "--all"]);
+    assert_eq!((all.code, all.stdout.as_str()), (0, "Stopped.\n"));
+    assert_eq!(
+        daemon.requests(),
+        vec![
+            sent("POST /api/conversation/stop", json!({})),
+            sent("POST /api/conversation/stop", json!({})),
+            sent("POST /api/conversation/stop", json!({})),
+            sent("POST /api/conversation/stop", json!({ "all": true })),
+        ]
+    );
+}
+
+#[test]
+fn say_aside_sets_aside_flag_and_refuses_combining_with_follow_up() {
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "POST /api/messages" => events(
+            responder,
+            &[
+                json!({ "type": "start", "lane": "l2", "runningCount": 2 }),
+                json!({ "type": "text_delta", "delta": "9:10." }),
+                json!({ "type": "done" }),
+            ],
+        ),
+        _ => unexpected(responder),
+    });
+    let both = daemon.run(&["say", "--aside", "--follow-up", "hi"]);
+    assert_eq!((both.code, both.stderr.as_str()), (2, "ghost: --follow-up and --aside cannot be used together.\n"));
+    assert!(daemon.seen().is_empty());
+
+    let aside = daemon.run(&["say", "--aside", "ferry", "time?"]);
+    assert_eq!((aside.code, aside.stdout.as_str()), (0, "9:10.\n"));
+    assert_eq!(daemon.requests(), vec![sent("POST /api/messages", json!({ "prompt": "ferry time?", "aside": true }))]);
 }
 
 // Starting over is the one verb that discards something, so it asks nothing of the daemon until --yes is given.
@@ -488,7 +520,7 @@ fn help_is_available_without_contacting_the_daemon_for_every_command() {
     let say = offline(&["say", "-h"], &[]);
     assert_eq!(
         say.stdout,
-        "Usage: ghost say [text] [--follow-up] [--json] [-q]\n\nSend a turn, or follow up on the running one.\n\nExample: ghost say \"What is on today?\"\n"
+        "Usage: ghost say [text] [--follow-up] [--aside] [--json] [-q]\n\nSend a turn, queue a follow-up, or ask a parallel aside.\n\nExample: ghost say \"What is on today?\"\n"
     );
     let new = offline(&["new", "--help"], &[]);
     assert_eq!(
@@ -505,10 +537,15 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.starts_with("ghost — talk to your ghost through ghostd\n\nUsage:\n  ghost <verb> [args] [flags]\n"));
     // Every summary starts in one column, two spaces past the longest usage.
     let widest = commands().iter().map(|command| command.doc.usage.chars().count()).max().unwrap();
-    assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Stop the running turn.\n", "stop [--json] [-q]")), "{}", bare.stdout);
     assert!(
-        bare.stdout.contains(&format!("\n  {:<widest$}  Send a turn, or follow up on the running one.\n", "say [text] [--follow-up] [--json] [-q]"))
+        bare.stdout.contains(&format!("\n  {:<widest$}  Stop the running turn (or all running turns with --all).\n", "stop [--all] [--json] [-q]")),
+        "{}",
+        bare.stdout
     );
+    assert!(bare.stdout.contains(&format!(
+        "\n  {:<widest$}  Send a turn, queue a follow-up, or ask a parallel aside.\n",
+        "say [text] [--follow-up] [--aside] [--json] [-q]"
+    )));
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
@@ -540,7 +577,7 @@ fn refuses_a_malformed_verb_before_asking_the_daemon_anything() {
         assert_eq!(result.code, 2, "{args:?}: {}", result.stderr);
     }
     assert!(daemon.seen().is_empty());
-    assert_eq!(daemon.run(&["stop", "now"]).stderr, "ghost: Usage: ghost stop [--json] [-q]\n");
+    assert_eq!(daemon.run(&["stop", "now"]).stderr, "ghost: Usage: ghost stop [--all] [--json] [-q]\n");
     assert_eq!(daemon.run(&["say"]).stderr, "ghost: Message text cannot be empty.\n");
     assert_eq!(daemon.run(&["instructions", "edit"]).stderr, "ghost: ghost instructions takes `show` or `set <file>`\n");
     assert_eq!(daemon.run(&["show", "--limit", "many"]).stderr, "ghost: --limit must be a whole number.\n");
