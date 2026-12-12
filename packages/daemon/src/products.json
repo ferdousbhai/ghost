@@ -2,14 +2,14 @@
   "products": [
     {
       "id": "ghost",
-      "need": "Your ghost in the shell over your own data: mail, chats, calendar, notes, photos etc. Local model if your hardware supports it, with your existing AI subscription also supported",
+      "need": "Your ghost in the shell over your own data: mail, chats, calendar, notes, photos etc. Local model or your existing AI subscriptions",
       "name": "Ghost",
       "source": "https://github.com/ferdousbhai/ghost",
       "site": "/ghost",
       "cli": "ghost",
       "install": "omarchy pkg add ghost",
       "host": true,
-      "note": "then [turn it on for your login](https://github.com/ferdousbhai/ghost/blob/master/docs/getting-started.md)"
+      "note": "then follow [getting started](https://github.com/ferdousbhai/ghost/blob/master/docs/getting-started.md) to enable it"
     },
     {
       "id": "cloudmail",
@@ -23,7 +23,7 @@
     },
     {
       "id": "icloud",
-      "need": "Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one iCloud sign-in",
+      "need": "Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one sign-in",
       "name": "iCloud for Omarchy",
       "source": "https://github.com/ferdousbhai/icloud-for-omarchy",
       "cli": "icloud",
@@ -31,8 +31,8 @@
       "install": "curl -fsSL https://ferdousbhai.com/icloud/install.sh | sudo bash",
       "alone": "curl -fsSL https://ferdousbhai.com/{package}/install.sh | sudo bash",
       "site": "/icloud",
-      "replaces": "Notes, Reminders, Photos, Find My and iCloud Drive",
-      "note": "it installs every app, with one sign-in for all; [one app alone](https://ferdousbhai.com/icloud#notes): `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders` or `icloud-drive` in place of `icloud` in the address"
+      "replaces": "Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive",
+      "note": "for [one app alone](https://ferdousbhai.com/icloud#notes), replace `icloud` in the URL with `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders`, `icloud-drive`, `icloud-mail`, `icloud-calendar` or `icloud-contacts`"
     },
     {
       "id": "omacloud",
@@ -72,6 +72,7 @@
       "name": "Lastbook",
       "source": "https://github.com/ferdousbhai/lastbook-for-omarchy",
       "cli": "lastbook",
+      "skill": "lastbook",
       "install": "curl -fsSL https://ferdousbhai.com/lastbook/install.sh | sudo bash",
       "site": "/lastbook"
     },

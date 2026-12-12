@@ -162,13 +162,15 @@ mod tests {
         // One row as the table renders it: a skill named as its CLI, an install command and a note.
         let row = text.lines().find(|line| line.contains("[iCloud for Omarchy]")).expect("the iCloud row");
         assert!(row.starts_with(
-            "| Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one iCloud sign-in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud`) | `curl -fsSL https://ferdousbhai.com/icloud/install.sh \\| sudo bash`; it installs every app, with one sign-in for all; [one app alone](https://ferdousbhai.com/icloud#notes): `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders` or `icloud-drive` in place of `icloud` in the address |"
+            "| Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one sign-in | [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy) (`icloud`) | `curl -fsSL https://ferdousbhai.com/icloud/install.sh \\| sudo bash`; for [one app alone](https://ferdousbhai.com/icloud#notes), replace `icloud` in the URL with `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders`, `icloud-drive`, `icloud-mail`, `icloud-calendar` or `icloud-contacts` |"
         ));
         // Everything in iCloud is the one `icloud` command; the products it replaced are gone.
         assert!(text.contains("Everything in iCloud (mail, calendar,\ncontacts, notes, reminders, photos, Find My, Drive): `icloud`; `icloud schema`\nlists every command."));
-        for gone in ["cloud-calendar", "cloud-contacts", "Cloud Calendar", "Cloud Contacts", "icloud-session"] {
-            assert!(!text.contains(gone), "{gone}");
+        let without_icloud = text.replace("icloud-", "");
+        for gone in ["cloud-calendar", "cloud-contacts", "Cloud Calendar", "Cloud Contacts"] {
+            assert!(!without_icloud.contains(gone), "{gone}");
         }
+        assert!(!text.contains("icloud-session"), "icloud-session");
         // Google is the official `gwscli` alone: what it lacks is said, and the community `gws` is named nowhere.
         assert!(text.contains(
             "| Gmail, Google Calendar, Tasks, Drive, Docs, Sheets, Slides and Chat, and a search of Google Contacts | [Google Workspace CLI](https://developers.google.com/workspace/guides/workspace-cli) (`gwscli`) | `curl -fsSLO https://dl.google.com/workspace-cli/install.sh`, then `bash install.sh`; see gwscli below |\n"
