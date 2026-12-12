@@ -36,7 +36,7 @@
     },
     {
       "id": "omacloud",
-      "need": "Your files and settings on every Omarchy computer, end-to-end encrypted, with versions and machine migration",
+      "need": "Your files, settings, agents and keys, the same on every Omarchy computer, end-to-end encrypted (1 GB free at Omacloud, or free with your own Google Drive, Dropbox, S3 or drive)",
       "name": "Omacloud",
       "source": "https://github.com/ferdousbhai/omacloud",
       "cli": "omacloud",
