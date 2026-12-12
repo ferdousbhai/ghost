@@ -32,6 +32,8 @@ const WIDTH: i32 = 760;
 /// chosen (the last row of Claude Code's own question).
 const ASK: &str = "Chat with your ghost";
 const ANSWER: &str = "Type something";
+/// What a prompt sent while another client's turn runs on its lane says as it waits there.
+const QUEUED: &str = "Queued behind what the ghost is doing";
 /// What a machine with no model of its own is told: while its owner's other machines are asked for a ghost, over
 /// the ones found, and, with none, what is missing and how to get one.
 const NO_MODEL: &str = "No model on this machine";
@@ -130,9 +132,11 @@ struct Exchange {
     lane: String,
     asked: String,
     said: String,
-    /// This exchange's lane is still running in the background; `doing` says what it is up to.
+    /// This exchange's lane is still running in the background; `doing` says what it is up to, and `queued` is what
+    /// the owner sent that waits behind it.
     running: bool,
     doing: Option<String>,
+    queued: Vec<String>,
     /// The turn ended in a failure, which is the last of what it said.
     failed: bool,
     /// What the ghost looked at for it: the cards under the answer, and how many more it looked at.
@@ -234,7 +238,15 @@ struct TranscriptStamp {
     total: u64,
     read_through: Option<String>,
     last_entry_id: Option<String>,
-    active: Vec<(String, Option<String>)>,
+    active: Vec<Running>,
+}
+
+/// A lane running now, as the conversation lists it: what it is doing, and the owner's prompts queued on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Running {
+    lane: String,
+    doing: Option<String>,
+    queued: Vec<String>,
 }
 
 /// Active mid-turn `ask_question` elicitation state (supports single-select, multi-select, and multi-question).
@@ -396,8 +408,8 @@ fn dictate_tooltip(keys: Option<&[String]>) -> String {
 /// How long the bar takes to come onto the screen.
 const ARRIVE: Duration = Duration::from_millis(140);
 
-/// Active lanes from `GET /api/conversation`'s `activeLanes`, as `(lane_id, doing)`.
-fn active_lanes_of(conversation: Option<&Value>) -> Vec<(String, Option<String>)> {
+/// Active lanes from `GET /api/conversation`'s `activeLanes`: what each is doing, and the prompts queued on it.
+fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
     conversation
         .and_then(|c| c["activeLanes"].as_array())
         .into_iter()
@@ -405,14 +417,15 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<(String, Option<String>)
         .filter_map(|entry| {
             let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            Some((lane, doing))
+            let queued = entry["followUp"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+            Some(Running { lane, doing, queued })
         })
         .collect()
 }
 
 /// The transcript (`GET /api/conversation/transcript`) as exchanges in the order queries were sent:
 /// finished replies paired to their lane's prompt, plus still-running lanes showing what the ghost is doing.
-fn exchanges_of(transcript: &Value, active_lanes: &[(String, Option<String>)]) -> Vec<Exchange> {
+fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
     let mut exchanges: Vec<Exchange> = Vec::new();
     for message in transcript["messages"].as_array().into_iter().flatten() {
         let lane = message["lane"].as_str().filter(|s| !s.is_empty()).unwrap_or("main").to_string();
@@ -426,6 +439,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[(String, Option<String>)]) -
                     said: String::new(),
                     running: false,
                     doing: None,
+                    queued: Vec::new(),
                     failed: false,
                     sources: Vec::new(),
                     also: Vec::new(),
@@ -455,6 +469,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[(String, Option<String>)]) -
                             said: joined,
                             running: false,
                             doing: None,
+                            queued: Vec::new(),
                             failed: false,
                             sources: Vec::new(),
                             also: Vec::new(),
@@ -474,10 +489,11 @@ fn exchanges_of(transcript: &Value, active_lanes: &[(String, Option<String>)]) -
             _ => {}
         }
     }
-    for (lane, doing) in active_lanes {
-        if let Some(ex) = exchanges.iter_mut().rev().find(|ex| ex.lane == *lane && ex.said.is_empty()) {
+    for running in active_lanes {
+        if let Some(ex) = exchanges.iter_mut().rev().find(|ex| ex.lane == running.lane && ex.said.is_empty()) {
             ex.running = true;
-            ex.doing = doing.clone();
+            ex.doing = running.doing.clone();
+            ex.queued = running.queued.clone();
         }
     }
     exchanges.retain(|exchange| !exchange.said.is_empty() || exchange.running);
@@ -486,6 +502,16 @@ fn exchanges_of(transcript: &Value, active_lanes: &[(String, Option<String>)]) -
 
 /// One row offered under the panel (machine picker rows).
 type Offered = (String, Option<String>);
+
+/// What a running exchange says it is doing, and what the owner sent that waits behind it, each by its first line.
+fn running_note(exchange: &Exchange) -> String {
+    let doing = exchange.doing.as_deref().filter(|s| !s.is_empty()).unwrap_or("Thinking…");
+    if exchange.queued.is_empty() {
+        return doing.to_string();
+    }
+    let queued: Vec<&str> = exchange.queued.iter().map(|text| text.lines().next().unwrap_or_default().trim()).collect();
+    format!("{doing} · Queued: {}", queued.join(" · "))
+}
 
 /// A running call as the bar shows it: shared across all 15 default `agy` tools in `ghostd::turn::call_shown`.
 fn call_shown(event: &Value) -> String {
@@ -1228,7 +1254,7 @@ impl Bar {
             self.set_label(&self.asked, &exchange.asked);
             self.set_said("");
             self.set_cards(&[], &[]);
-            self.set_note(exchange.doing.as_deref().filter(|s| !s.is_empty()).unwrap_or("Thinking…"), false);
+            self.set_note(&running_note(exchange), false);
             self.shape();
             return;
         }
@@ -2069,17 +2095,18 @@ impl Bar {
             body["viewingLane"] = json!(viewing);
         }
 
-        // When a turn is already streaming on screen, ask the daemon to route the new prompt:
-        // `queued` keeps the live stream undisturbed; `start` swaps the foreground view while the prior turn runs on.
+        // A prompt that is not an aside waits behind a turn already running on the lane it is routed to, whoever
+        // started that turn: the daemon answers `queued`. `start` is a turn of its own; sent while a turn streams on
+        // screen, it swaps the foreground view while the prior turn runs on.
+        if !explicit_aside {
+            body["queueIfBusy"] = json!(true);
+        }
         let mid_turn = self.live.borrow().is_some();
         let mut active_gen: Option<u64> = None;
         let abort = Abort::new();
         if mid_turn {
             if self.busy_follow_up.replace(true) {
                 return;
-            }
-            if !explicit_aside {
-                body["queueIfBusy"] = json!(true);
             }
         } else {
             let gen_id = self.live_gen.get().wrapping_add(1);
@@ -2103,12 +2130,17 @@ impl Bar {
             loop {
                 match events.try_recv() {
                     Ok(Ok(event)) => {
+                        if event["type"] == "queued" {
+                            match active_gen {
+                                None => this.busy_follow_up.set(false),
+                                // Drawn as a turn of its own, it waits behind one another client started.
+                                Some(_) => this.waits(),
+                            }
+                            this.sent();
+                            return glib::ControlFlow::Break;
+                        }
                         if active_gen.is_none() {
                             this.busy_follow_up.set(false);
-                            if event["type"] == "queued" {
-                                this.sent();
-                                return glib::ControlFlow::Break;
-                            }
                             if let Some(prev) = this.live.borrow_mut().take() {
                                 prev.abort();
                             }
@@ -2168,6 +2200,15 @@ impl Bar {
             }
             glib::ControlFlow::Continue
         });
+    }
+
+    /// The prompt on screen waits behind a turn that this bar does not carry: it says so until the conversation, read
+    /// again, shows that turn with what waits behind it, and then its answer.
+    fn waits(self: &Rc<Self>) {
+        *self.live.borrow_mut() = None;
+        self.note(QUEUED, false);
+        let this = self.clone();
+        glib::spawn_future_local(async move { this.settle().await });
     }
 
     /// The prompt has done its work: clear what was sent, and keep the composer visible and focused for a follow-up or aside.
@@ -2379,6 +2420,7 @@ mod tests {
             said: said.into(),
             running: false,
             doing: None,
+            queued: Vec::new(),
             failed,
             sources: Vec::new(),
             also: Vec::new(),
@@ -2406,13 +2448,14 @@ mod tests {
             { "role": "user", "lane": "l2", "content": [{ "type": "text", "text": "Flight?" }] },
             { "role": "assistant", "lane": "l2", "content": [{ "type": "text", "text": "NH848." }] },
         ] });
-        let active = vec![("main".to_string(), Some("Running cargo test".to_string()))];
+        let active = vec![Running { lane: "main".into(), doing: Some("Running cargo test".into()), queued: vec!["And the docs".into()] }];
         let with_running = exchanges_of(&in_flight, &active);
         assert_eq!(with_running.len(), 2);
         assert_eq!(
             (with_running[0].lane.as_str(), with_running[0].asked.as_str(), with_running[0].running, with_running[0].doing.as_deref()),
             ("main", "Refactor auth", true, Some("Running cargo test"))
         );
+        assert_eq!(running_note(&with_running[0]), "Running cargo test · Queued: And the docs");
         assert_eq!(
             (with_running[1].lane.as_str(), with_running[1].asked.as_str(), with_running[1].running, with_running[1].said.as_str()),
             ("l2", "Flight?", false, "NH848.")

@@ -151,7 +151,7 @@ Every `/api/*` route requires either the mode-`0600` bearer token or verified Ta
 | `POST /api/for-you/dismiss` | `{ id, undo? }` -> `{ ok, dismissed }` |
 | `POST /api/for-you/snooze` | `{ id, hours?, undo? }` (`1`-`720`, default `24`) -> `{ ok, id, snoozed, until, changed }` |
 | `GET /api/events` | SSE `{ type: "conversation-updated", updatedAt }`; slow readers dropped |
-| `GET /api/conversation` | `{ preview, updatedAt, messageCount, unread, running, runningCount, activeLanes, question }` (`activeLanes`: `[{ lane, doing, question }]` for currently running lanes) |
+| `GET /api/conversation` | `{ preview, updatedAt, messageCount, unread, running, runningCount, activeLanes, question }` (`activeLanes`: `[{ lane, doing, question, followUp }]` for currently running lanes, `followUp` the prompts queued on each) |
 | `POST /api/conversation/answer` | `{ id?, answers?, text?, cancel? }` -> resolves/cancels active `ask_question` (`409 no_open_question`, `400 invalid_request`) |
 | `PUT /api/conversation/read` | `{ readThrough? }` (RFC 3339 <= now) -> `{ ok, readAt }` (monotonic; `404` if no conversation) |
 | `PUT\|DELETE /api/push/subscription` | Subscribe (`{ endpoint, p256dh, auth, vapidKey }`) or remove (`{ endpoint }`) |

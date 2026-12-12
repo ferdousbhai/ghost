@@ -24,7 +24,7 @@ Ghost's only desktop window: a single-instance GTK4 layer-shell prompt (`gtk4-la
 
 | Key | Action |
 |---|---|
-| `Enter` | Send prompt (while a turn runs, daemon routes as follow-up or unrelated parallel aside; send failures return text to prompt). On an empty prompt, opens the changed document linked in the answer. |
+| `Enter` | Send prompt (while a turn runs, from here or another device, daemon routes it: queued behind the running turn it belongs to, which then says `Queued: …`, or an unrelated parallel aside; send failures return text to prompt). On an empty prompt, opens the changed document linked in the answer. |
 | `Shift+Enter` or leading `? ` | Force a fresh parallel aside lane immediately without waiting on a running turn. |
 | `Escape` or click-away | Dismiss bar (shrinks to no-keyboard capsule mid-turn; hides when idle). Never stops a running turn. |
 | `Ctrl+C` | Stop running turn; if idle, clear prompt; if prompt empty, hide bar. |

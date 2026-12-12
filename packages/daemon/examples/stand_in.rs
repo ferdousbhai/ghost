@@ -4,7 +4,8 @@
 //!                                        that reasons, runs one shell command and streams one short reply without calling
 //!                                        any network model; told "Which pier?", it sends an ACP `elicitation/create`
 //!                                        `ask_question` prompt; told "Plan the picnic?", it sends `update_steps` plus a
-//!                                        multi-question + multi-select ACP `elicitation/create` prompt
+//!                                        multi-question + multi-select ACP `elicitation/create` prompt; told
+//!                                        "Wait for the ferry.", it holds its answer 12 s, as a long turn does
 //!   stand_in port                        a loopback port that is free now
 //!   stand_in serve <port> <to> <login>   what Tailscale Serve is to a daemon on loopback port <to>, but for the TLS:
 //!                                        every request to <port> is passed on, stamped as that tailnet login's
@@ -25,6 +26,10 @@ const ASK_FOR: &str = "Which pier?";
 const QUESTION: &str = "There are two piers. Which do you mean?";
 const ANSWERS: [&str; 3] = ["The north pier", "The south pier", "Neither"];
 const MULTI_FOR: &str = "Plan the picnic?";
+/// What the owner says to have it hold its answer, and for how long: a turn running long enough for a prompt to wait
+/// behind it.
+const WAIT_FOR: &str = "Wait for the ferry.";
+const WAIT: Duration = Duration::from_secs(12);
 
 /// The command its one tool call runs: a shell command that reads a note where
 /// the scratch home has one, and records two items in `$GHOST_SOURCES` for the bar's cards.
@@ -378,6 +383,12 @@ fn agy_acp() {
                 }
 
                 let noting = prompt.contains(NOTE_FOR);
+                if prompt.contains(WAIT_FOR) {
+                    let until = std::time::Instant::now() + WAIT;
+                    while std::time::Instant::now() < until && !cancelled.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
                 let (command, description) = if noting { (NOTE, "Noting the trip") } else { (COMMAND, "Reading the timetable") };
                 let thought_id = format!("thought-{step}");
                 for thought in ["The ferry note should say. ", "I will read it."] {

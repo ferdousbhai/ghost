@@ -408,6 +408,8 @@ fn a_follow_up_queued_during_a_pass_runs_right_after_it_in_the_same_stream() {
     fake.wait_for_calls(1);
     assert_eq!(host.queued_messages(), json!({ "streaming": true, "followUp": [], "lane": "main" }));
     assert_eq!(host.queue_message("two").unwrap(), json!({ "streaming": true, "followUp": ["two"], "lane": "main" }));
+    // Any client sees it wait there, the bar too when the turn is not the one it carries.
+    assert_eq!(conversation(&host)["activeLanes"], json!([{ "lane": "main", "doing": null, "question": null, "followUp": ["two"] }]));
     gate.release();
     running.join().unwrap();
     let events = events.all();
@@ -623,7 +625,7 @@ fn the_conversation_shows_an_owner_command_while_it_runs_and_after() {
     let mut only_running = nothing_said();
     only_running["running"] = json!(true);
     only_running["runningCount"] = json!(1);
-    only_running["activeLanes"] = json!([{ "lane": "main", "doing": null, "question": null }]);
+    only_running["activeLanes"] = json!([{ "lane": "main", "doing": null, "question": null, "followUp": [] }]);
     assert_eq!(conversation(&host), only_running);
     host.stop_turn().unwrap();
     running.join().unwrap();

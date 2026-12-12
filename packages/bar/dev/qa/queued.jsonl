@@ -1,0 +1,16 @@
+# A prompt sent while a turn another client started runs on its lane (dev/qa.sh asks it before the bar starts, and the
+# stand-in holds its answer): it waits behind that turn, as a follow-up does, and is answered after it.
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
+{"do":"wait","role":"label","name":"1 running in background","visible":true}
+{"do":"type","text":"Is the pier far?"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","text":"","focused":true}
+# On screen, the turn it waits behind says so, as long as it runs.
+{"do":"wait","role":"label","name":"Thinking… · Queued: Is the pier far?","visible":true}
+{"do":"shot","path":"qa-bar-queued.png"}
+# Once the turn it waited behind is done, it is asked and answered.
+{"do":"wait","role":"label","name":"Is the pier far?","visible":true,"timeout_ms":40000}
+{"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":40000}
+{"do":"quit"}
