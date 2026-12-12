@@ -5,12 +5,13 @@
 {"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
 {"do":"type","text":"When does the boat leave?"}
 {"do":"key","keys":"Return"}
-# Stays open on Enter: what was asked is visible and the capsule's Dismiss button is not.
+# Stays open on Enter: what was asked and the cleared prompt stay visible; the capsule's Dismiss button is not.
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
-{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":false}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":true,"focused":true}
 {"do":"wait","role":"button","name":"Dismiss","visible":false}
-# Pressing Escape while the turn runs shrinks it to the capsule.
+# Pressing Escape while the turn runs shrinks it to the capsule (hiding the prompt).
 {"do":"key","keys":"Escape"}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":false}
 {"do":"wait","role":"button","name":"Dismiss","visible":true,"timeout_ms":15000}
 {"do":"shot","path":"qa-bar-capsule.png"}
 {"do":"action","name":"app.summon"}

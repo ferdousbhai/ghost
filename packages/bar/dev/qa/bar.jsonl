@@ -1,5 +1,5 @@
-# The bar on the stand-in model (`stand_in model`): a question by Enter, the prompt gone and the whole answer
-# in its place, the conversation gone back through with Up and Down, and the bar put away. dev/qa.sh runs it.
+# The bar on the stand-in model (`stand_in model`): a question by Enter, the prompt cleared and ready for a follow-up
+# under the answer, the conversation gone back through with Up and Down, and the bar put away. dev/qa.sh runs it.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
 # The prompt has the keyboard from the start, and nothing is said yet.
@@ -10,9 +10,9 @@
 {"do":"type","text":"When does the boat leave?"}
 {"do":"wait","role":"label","name":"󰅣 Stand-in","visible":true}
 {"do":"key","keys":"Return"}
-# The prompt goes once the question is sent; what was asked stays above the answer.
+# After sending, what was asked stays above the answer while the prompt clears and stays ready for a follow-up or aside.
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
-{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":false}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":true,"focused":true}
 # All of the answer, as Markdown: its paragraph and each list item.
 {"do":"wait","role":"label","name":"The boat leaves at nine, from the north pier (Documents/Notes/Ferry trip.md).","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}
@@ -28,6 +28,7 @@
 # the Copy button appears in the answer panel's footer, and Up/Down step through exchanges with the counter on screen.
 {"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"button","name":"Copy","visible":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":true,"focused":true}
 
 # Up shows the turn counter in the panel footer; Down from the last returns to the conversation's end; Up brings it back.
 {"do":"key","keys":"Up"}
