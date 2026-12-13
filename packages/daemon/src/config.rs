@@ -519,10 +519,13 @@ pub fn decision_model_choice(said: &str) -> Option<Option<String>> {
     }
 }
 
-/// Set one top-level key of the file, or remove it (None), keeping every other key.
-/// The file and its directory are made when absent, private, and the file is replaced whole, through one rename.
-/// A file ghostd would refuse is not rewritten: the error says what is wrong with it.
-fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(), String> {
+/// Mutate the JSON config file under `CONFIG_WRITE_LOCK`, validating before and after,
+/// and atomically replacing it (mode 0600) only when `mutate` returns `Ok(true)`.
+fn update_config_document(
+    env: &Env,
+    home: &Path,
+    mutate: impl FnOnce(&mut serde_json::Map<String, Value>) -> Result<bool, String>,
+) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     let _guard = CONFIG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let raw_path = config_path(env, home);
@@ -550,17 +553,105 @@ fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(
         None => Value::Object(Default::default()),
     };
     let keys = document.as_object_mut().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    match value {
-        Some(value) => drop(keys.insert(key.to_string(), value)),
-        // Nothing to take out: the file is left as it is, or absent.
-        None if keys.shift_remove(key).is_none() => return Ok(()),
-        None => {}
+    if !mutate(keys)? {
+        return Ok(());
     }
+    validate_config(&document, &shown)?;
     let written = |error: std::io::Error| format!("Cannot write {shown}: {error}");
     if let Some(directory) = path.parent() {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(directory).map_err(written)?;
     }
     crate::private_file::write_json_atomic(&path, &document).map_err(written)
+}
+
+/// Set one top-level key of the file, or remove it (None), keeping every other key.
+/// The file and its directory are made when absent, private, and the file is replaced whole, through one rename.
+/// A file ghostd would refuse is not rewritten: the error says what is wrong with it.
+fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(), String> {
+    update_config_document(env, home, |keys| match value {
+        Some(value) => {
+            keys.insert(key.to_string(), value);
+            Ok(true)
+        }
+        // Nothing to take out: the file is left as it is, or absent.
+        None => Ok(keys.shift_remove(key).is_some()),
+    })
+}
+
+/// Merge `events` and `sources` entries into `config.json`, preserving all other keys
+/// (and keeping existing per-source customizations unless `overwrite_existing` is true).
+/// Returns `(written_events, written_sources)`.
+pub fn merge_events_and_sources(
+    env: &Env,
+    home: &Path,
+    events: &BTreeMap<String, Vec<String>>,
+    sources: &BTreeMap<String, Value>,
+    overwrite_existing: bool,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut added_events = Vec::new();
+    let mut added_sources = Vec::new();
+    update_config_document(env, home, |keys| {
+        let mut changed = false;
+        if !events.is_empty() {
+            let entry = keys.entry("events".to_string()).or_insert_with(|| Value::Object(Default::default()));
+            let map = entry.as_object_mut().ok_or_else(|| "\"events\" must be a JSON object.".to_string())?;
+            for (name, argv) in events {
+                let val = Value::Array(argv.iter().map(|s| Value::String(s.clone())).collect());
+                if (overwrite_existing || !map.contains_key(name)) && map.get(name) != Some(&val) {
+                    map.insert(name.clone(), val);
+                    added_events.push(name.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !sources.is_empty() {
+            let entry = keys.entry("sources".to_string()).or_insert_with(|| Value::Object(Default::default()));
+            let map = entry.as_object_mut().ok_or_else(|| "\"sources\" must be a JSON object.".to_string())?;
+            for (name, spec) in sources {
+                if (overwrite_existing || !map.contains_key(name)) && map.get(name) != Some(spec) {
+                    map.insert(name.clone(), spec.clone());
+                    added_sources.push(name.clone());
+                    changed = true;
+                }
+            }
+        }
+        Ok(changed)
+    })?;
+    Ok((added_events, added_sources))
+}
+
+/// Remove named entries from `events` and `sources` in `config.json`, dropping empty objects.
+/// Returns `(removed_events, removed_sources)`.
+pub fn remove_events_and_sources(env: &Env, home: &Path, event_names: &[&str], source_names: &[&str]) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut removed_events = Vec::new();
+    let mut removed_sources = Vec::new();
+    update_config_document(env, home, |keys| {
+        let mut changed = false;
+        if let Some(map) = keys.get_mut("events").and_then(Value::as_object_mut) {
+            for &name in event_names {
+                if map.shift_remove(name).is_some() {
+                    removed_events.push(name.to_string());
+                    changed = true;
+                }
+            }
+            if map.is_empty() {
+                keys.shift_remove("events");
+            }
+        }
+        if let Some(map) = keys.get_mut("sources").and_then(Value::as_object_mut) {
+            for &name in source_names {
+                if map.shift_remove(name).is_some() {
+                    removed_sources.push(name.to_string());
+                    changed = true;
+                }
+            }
+            if map.is_empty() {
+                keys.shift_remove("sources");
+            }
+        }
+        Ok(changed)
+    })?;
+    Ok((removed_events, removed_sources))
 }
 
 pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<DaemonConfig, String> {
@@ -1033,6 +1124,42 @@ mod tests {
             rewrite(&dir, json!({ "sources": wrong }));
             assert!(load(&dir, &env).is_err(), "{wrong}");
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn merges_and_removes_events_and_sources_preserving_customizations() {
+        let (dir, env) = scratch(Some(json!({
+            "port": 7000,
+            "sources": {
+                "github": { "command": ["gh", "api", "custom"], "every": "10m" }
+            }
+        })));
+        let events = BTreeMap::from([("whatsapp".to_string(), vec!["wacli".to_string(), "watch".to_string()])]);
+        let sources = BTreeMap::from([
+            ("github".to_string(), json!({ "command": ["gh", "api", "notifications?participating=true"], "every": "5m" })),
+            ("github-prs".to_string(), json!({ "command": ["gh", "search", "prs"], "every": "15m" })),
+        ]);
+        let (added_e, added_s) = merge_events_and_sources(&env, &dir, &events, &sources, false).unwrap();
+        assert_eq!(added_e, ["whatsapp"]);
+        assert_eq!(added_s, ["github-prs"]);
+        let path = load(&dir, &env).unwrap().config_path;
+        assert_eq!(read_events(&path).unwrap()["whatsapp"], ["wacli", "watch"]);
+        assert_eq!(read_sources(&path).unwrap()["github"].command, ["gh", "api", "custom"]);
+        assert_eq!(read_sources(&path).unwrap()["github-prs"].command, ["gh", "search", "prs"]);
+
+        // Overwrite replaces existing when requested.
+        let (_, over_s) = merge_events_and_sources(&env, &dir, &events, &sources, true).unwrap();
+        assert_eq!(over_s, ["github"]);
+        assert_eq!(read_sources(&path).unwrap()["github"].command, ["gh", "api", "notifications?participating=true"]);
+
+        // Removal cleans entries and drops empty maps.
+        let (rem_e, rem_s) = remove_events_and_sources(&env, &dir, &["whatsapp"], &["github", "github-prs"]).unwrap();
+        assert_eq!(rem_e, ["whatsapp"]);
+        assert_eq!(rem_s, ["github", "github-prs"]);
+        assert!(read_events(&path).unwrap().is_empty());
+        assert!(read_sources(&path).unwrap().is_empty());
+        assert_eq!(load(&dir, &env).unwrap().port, 7000);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

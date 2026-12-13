@@ -82,7 +82,7 @@ fn list_for_you(ctx: &mut Context) -> Result<i32, CliError> {
                 notes.push(format!("{} snoozed", snoozed.len()));
             }
             let human = if !filtered && notes.is_empty() {
-                "Nothing in For you. Set a decision model (`ghost decide model list`) to filter incoming mail, messages, reminders, notes, and workers.\n".to_string()
+                "Nothing in For you. Run `ghost setup` to set up the local decision model (or Google API) and connect your apps.\n".to_string()
             } else if !notes.is_empty() {
                 format!("Nothing urgent in For you ({}).\n", notes.join(", "))
             } else {

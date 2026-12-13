@@ -577,7 +577,10 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "show", "new", "answer", "inbox", "for-you", "instructions", "status", "use", "model", "decide", "help"]);
+    assert_eq!(
+        verbs,
+        ["say", "stop", "show", "new", "answer", "inbox", "for-you", "instructions", "status", "use", "model", "decide", "setup", "help"]
+    );
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -2063,4 +2066,154 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     assert_eq!(daemon.run(&["for-you", "weird"]).code, 2);
 
     drop(parent_guard);
+}
+
+#[test]
+fn setup_cli_reports_status_plans_one_command_installs_and_wires_for_you() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "GET /api/ghost" => responder.json(
+            200,
+            &json!({
+                "owner": "dous",
+                "machine": "casper",
+                "model": { "where": "local", "name": "Local Model", "chosen": "local" },
+                "decisionModel": false,
+                "notes": { "path": "/notes" },
+                "usage": { "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 }
+            }),
+        ),
+        "GET /api/for-you" => responder.json(200, &json!({ "filtered": false, "items": [], "filteredCount": 0, "snoozed": [] })),
+        "PUT /api/ghost/decision-model" => {
+            let model = request.body.as_ref().and_then(|b| b["model"].as_str()).unwrap_or("");
+            if model == "google/gemini-decision-1" {
+                responder.json(200, &json!({ "decisionModel": { "where": "cloud", "name": "Gemini Decision 1", "chosen": model } }))
+            } else {
+                responder.json(200, &json!({ "decisionModel": false }))
+            }
+        }
+        "POST /api/decide" => responder.json(
+            200,
+            &json!({
+                "model": "google/gemini-decision-1",
+                "where": "cloud",
+                "answers": { "needs_attention": { "type": "bool", "probability": 0.02 } },
+                "usage": { "input": 20, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.000002 }
+            }),
+        ),
+        "POST /api/for-you/refresh" => responder.json(
+            200,
+            &json!({
+                "filtered": true,
+                "model": "google/gemini-decision-1",
+                "items": [{ "id": "source:github:1", "source": "github", "from": "alice", "title": "Review PR #42" }],
+                "filteredCount": 7,
+                "snoozed": []
+            }),
+        ),
+        _ => unexpected(responder),
+    });
+
+    // Stub bin directory: only `wacli` (linked) and `gh` (signed in) exist; telegram/hey/cloudmail/etc are absent.
+    let bin_dir = daemon.dir.join("setup-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let write_stub = |name: &str, body: &str| {
+        let p = bin_dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_stub("wacli", "#!/bin/sh\necho '{\"ok\":true,\"data\":{\"accounts\":[{\"account\":\"+1\",\"linked\":true}],\"sync_running\":true}}'\n");
+    write_stub("gh", "#!/bin/sh\necho 'Logged in to github.com account octocat (keyring)'\n");
+
+    let mut env = daemon.env.clone();
+    env.insert("PATH".into(), format!("{}", bin_dir.display()));
+
+    // 1. Non-interactive bare `ghost setup --json` never hangs and returns structured status.
+    let status = run_with(&["setup", "--json"], &env, &daemon.dir, piped(""));
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    let sj: Value = serde_json::from_str(&status.stdout).unwrap();
+    assert_eq!(sj["daemon"]["reachable"], true);
+    let apps_arr = sj["apps"].as_array().unwrap();
+    assert_eq!(apps_arr.iter().find(|a| a["id"] == "whatsapp").unwrap()["authenticated"], true);
+    assert_eq!(apps_arr.iter().find(|a| a["id"] == "github").unwrap()["authenticated"], true);
+    assert_eq!(apps_arr.iter().find(|a| a["id"] == "telegram").unwrap()["installed"], false);
+
+    // 2. `--plan --json` generates a selective one-command install for ONLY the missing chosen apps.
+    let plan = run_with(&["setup", "--apps", "whatsapp,icloud,hey,github", "--decision", "local", "--plan", "--json"], &env, &daemon.dir, piped(""));
+    assert_eq!(plan.code, 0, "{}", plan.stderr);
+    let pj: Value = serde_json::from_str(&plan.stdout).unwrap();
+    assert_eq!(pj["decisionAction"], "download_and_start_local");
+    assert_eq!(pj["missingApps"], json!(["icloud", "hey"]));
+    let one_cmd = pj["oneCommandInstall"].as_str().unwrap();
+    assert!(one_cmd.contains("ferdousbhai.com/icloud/install.sh"));
+    assert!(one_cmd.contains("omarchy pkg add hey-cli"));
+    assert!(!one_cmd.contains("wacli") && !one_cmd.contains("tgcli") && !one_cmd.contains("github-cli"));
+
+    // 3. Non-interactive mutating setup requires `--yes`.
+    let no_yes = run_with(&["setup", "--apps", "whatsapp,github", "--decision", "none"], &env, &daemon.dir, piped(""));
+    assert_eq!(no_yes.code, 2);
+
+    // 4. One-command non-interactive setup with Google API key file + ready apps wires config and verifies For you live.
+    let key_input = daemon.dir.join("key.txt");
+    std::fs::write(&key_input, "AIzaSyTestSetupKey999\n").unwrap();
+    let run_go = run_with(
+        &["setup", "--apps", "whatsapp,github", "--decision", "google", "--gemini-key-file", &key_input.to_string_lossy(), "--yes", "--json"],
+        &env,
+        &daemon.dir,
+        piped(""),
+    );
+    assert_eq!(run_go.code, 0, "{}", run_go.stderr);
+    let rj: Value = serde_json::from_str(&run_go.stdout).unwrap();
+    assert_eq!(rj["decision"]["mode"], "google");
+    assert_eq!(rj["decision"]["verified"], true);
+    assert_eq!(rj["addedEvents"], json!(["whatsapp"]));
+    assert_eq!(rj["addedSources"], json!(["github", "github-prs"]));
+    assert_eq!(rj["forYou"]["itemCount"], 1);
+    assert_eq!(rj["forYou"]["filteredCount"], 7);
+
+    // Saved key is mode 0600, and config.json validates cleanly.
+    let stored_key = daemon.dir.join(".config/ghost/gemini-api-key");
+    assert_eq!(std::fs::metadata(&stored_key).unwrap().permissions().mode() & 0o777, 0o600);
+    let cfg_path = crate::config::config_path(&env, &daemon.dir);
+    assert!(crate::config::read_events(&cfg_path).unwrap().contains_key("whatsapp"));
+    assert!(crate::config::read_sources(&cfg_path).unwrap().contains_key("github"));
+
+    // 5. `--disconnect` cleanly reverses app wiring.
+    let disc = run_with(&["setup", "--disconnect", "whatsapp,github", "--json"], &env, &daemon.dir, piped(""));
+    assert_eq!(disc.code, 0, "{}", disc.stderr);
+    assert!(crate::config::read_events(&cfg_path).unwrap().is_empty());
+    assert!(crate::config::read_sources(&cfg_path).unwrap().is_empty());
+
+    // 6. Interactive TTY wizard walks through Steps 1-3 cleanly (skip decision -> press Enter for ready apps).
+    let (mut wiz_out, mut wiz_err) = (Vec::new(), Vec::new());
+    let wiz_code = ghost_cli(
+        &strings(&["setup"]),
+        CliRuntime {
+            env: &env,
+            home: &daemon.dir,
+            stdout: &mut wiz_out,
+            stderr: &mut wiz_err,
+            stdin: Stdin { reader: Box::new(Cursor::new("3\n\n".to_string())), is_tty: true },
+            stdout_is_tty: true,
+        },
+    );
+    let wiz_stdout = String::from_utf8(wiz_out).unwrap();
+    let wiz_stderr = String::from_utf8(wiz_err).unwrap();
+    assert_eq!(wiz_code, 0, "{wiz_stderr}");
+    assert!(wiz_stdout.contains("Step 1/3 · Decision model"), "{wiz_stdout}");
+    assert!(wiz_stdout.contains("Local ghost-decision-0.8b (default"), "{wiz_stdout}");
+    assert!(wiz_stdout.contains("Step 2/3 · Connect your apps"), "{wiz_stdout}");
+    assert!(wiz_stdout.contains("For you is live (filtered): 1 item surfaced, 7 filtered."), "{wiz_stdout}");
+    assert!(crate::config::read_events(&cfg_path).unwrap().contains_key("whatsapp"));
+    assert!(crate::config::read_sources(&cfg_path).unwrap().contains_key("github"));
+
+    // 7. `--remove-decision` is idempotent and exits 0.
+    let rem = run_with(&["setup", "--remove-decision", "--json"], &env, &daemon.dir, piped(""));
+    assert_eq!(rem.code, 0, "{}", rem.stderr);
+
+    // 8. Remote ghost refuses local setup with exit 2.
+    let mut remote_env = env.clone();
+    remote_env.insert("GHOST_AT".into(), "https://home.tailnet.ts.net".into());
+    assert_eq!(run_with(&["setup", "--status"], &remote_env, &daemon.dir, piped("")).code, 2);
 }

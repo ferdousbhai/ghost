@@ -10,6 +10,7 @@ mod decide;
 mod for_you;
 mod output;
 mod say;
+mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -313,6 +314,16 @@ fn commands() -> Vec<Command> {
             &["batch", "bool"],
             &["spec", "question", "choice", "score", "true", "false", "state"],
             decide::decide_command,
+        ),
+        command(
+            "setup",
+            "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--yes] [--json] [-q]",
+            "Guided or one-command setup for the optional decision model (local default or Google API) and For you apps.",
+            "ghost setup --apps whatsapp,icloud,github --decision local --yes",
+            (0, 0),
+            &["status", "plan", "yes", "force", "no-install", "no-auth", "remove-decision"],
+            &["decision", "apps", "disconnect", "gemini-key-file"],
+            setup::setup_command,
         ),
         command(
             "help",

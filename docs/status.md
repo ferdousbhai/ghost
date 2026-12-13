@@ -6,12 +6,14 @@ Current architecture (pivoted 2026-12-11) and verification boundary. Contracts l
 
 ## Direction
 
-- **Core moat**: pure-Rust decision engine (`decision_client.rs` over `libcurl`, zero Node.js) running local `llama.cpp` `/v1/systemone` models (port `9932` / `LLAMA_DECISION_BASE_URL`, multimodal `images`) or `google/gemini-decision-1` (`v1beta/decisions`), with no chat-model fallback. Powers `ghost decide`, `POST /api/decide`, and the **For you** bar badge, grouped card, 1-click reversible actions, and Undo ledger (`for_you.rs`, `sources_poll.rs`).
+- **Core moat**: pure-Rust decision engine (`decision_client.rs` over `libcurl`, zero Node.js) running local `ghost-decision-0.8b` (`ferdous/ghost-decision-0.8b-GGUF`, Apache-2.0, `774 MiB` Q8_0 via CPU `llama-server` `/v1/systemone` on `127.0.0.1:9932`, default via `ghost setup`) or cloud `google/gemini-decision-1` (`v1beta/decisions`), with no chat-model fallback. Powers `ghost decide`, `POST /api/decide`, lane/privacy routing (`lanes.rs`), and the **For you** bar badge, grouped card, 1-click reversible actions, and Undo ledger (`for_you.rs`, `sources_poll.rs`).
 - **Quota-aware multi-runtime turns**: pure-Rust 5-tool local agent (`local_turn.rs`, `omarchy_engine.rs`) + Omarchy-installed `agy` ACP, Claude Code `stream-json`, and Codex `app-server` in configurable `modelOrder` (`local -> agy -> claude -> codex`), skipping exhausted Omarchy quotas (`quota.rs`), failing over live, and partitioning the single conversation into up to 3 concurrent execution lanes (`lanes.rs`). Removed machinery (Node.js provider bridge, OAuth/login UX, custom handoffs, `session_stop` hooks, `ghost-job-*` workers) stays removed.
 - **Remote reach**: static `summonghost.com` (`packages/web`), RFC 8291/8292 Web Push (`push.rs`), and Tailscale multi-machine (`ghost use`, `remote.rs`).
-- **Next milestone**: benchmark/fine-tune a ~1B local Apache 2.0 decision GGUF (`labqoat/qev-0.8b` via CPU `llama-server` `/v1/systemone`, ~1 GiB RAM) alongside cloud `google/gemini-decision-1`, plus a shared local chat model + LoRA for the 5-tool agent.
+- **Next milestone**: fine-tune a shared local chat model + LoRA (`Inkling 2 Mini`) for the 5-tool local agent and quota-aware cloud offload.
 
 ## Proven on real data
+
+- **Local `ghost-decision-0.8b` v1 + `ghost setup` (2026-12-13)**: fine-tuned `labqoat/qev-0.8b` (Apache-2.0, Q8_0 `774 MiB`) scoring `196/200` (`140/140 = 100%` effective Ghost accuracy, `0` false auto-archives, `0` false blocks, `0` privacy leaks) on stock CPU `llama-server /v1/systemone` (`493 ms` median lane routing on M1 Max CPU), published to `ferdous/ghost-decision-0.8b-GGUF`, and verified end-to-end through `ghost setup` + `ghostd` + live `For you` triage.
 
 - **Multi-runtime + Omarchy quota canary (2026-12-12)**: verified `ghostd` + `ghost` against real `agy`, `claude` (`stream-json`), and `codex` (`app-server`), live quota reading + `ghost model order` + `state.json`, real tool calls with Sources cards, cross-runtime `<prior-conversation>` handoff, session persistence, and dynamic `## Decision model` prompt injection.
 - **`agy` ACP + `google/gemini-decision-1` + For you calibration (2026-12-11)**: verified real `agy acp` session create/resume, `read_file` over `Documents/Notes`, model switching, token accounting, and live For you calibration ($0.0025 / 32 items) separating promos from bank/2FA/invoice/human mail plus end-to-end `done`/`act`/`undo`.
@@ -20,7 +22,6 @@ Current architecture (pivoted 2026-12-11) and verification boundary. Contracts l
 ## Unproven
 
 - **Daily review (`ghost-review.timer`, `ghost help review`)**: not yet run end-to-end on the current `agy` + `ghost for-you` + `ghost decide --batch` stack.
-- **Local ~1B GGUF decision server**: `/v1/systemone` path (including multimodal `images` and port `9932`) is verified on mock servers only, not live GGUF hardware.
 - **Long-running watchers/pollers**: hot-reload and dedupe pass tests and short canaries; multi-day stability still to observe.
 - **Live desktop compositor**: Broadway QA (11 scenarios) and plugin tests pass; live dictation, focus-loss hide, completion edge glow, widget For you actions/Undo drawer, and failure notifications are untested on a real desktop.
 - **Remote `ghost-bar`**: tested on stand-ins only.

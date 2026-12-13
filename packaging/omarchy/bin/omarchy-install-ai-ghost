@@ -52,3 +52,11 @@ echo "Ghost is installed. The ghost in your bar, Ghost in your app launcher, or 
 echo ""
 echo "Or talk to your ghost from a terminal:  ghost say \"hello\"   (what answers: ghost model)"
 echo "Is your ghost on another of your machines? Summon the bar, or run:  ghost use"
+
+if [[ -t 0 && -t 1 ]] && command -v ghost >/dev/null 2>&1; then
+  echo ""
+  ghost setup || true
+else
+  echo ""
+  echo "Optional: run  ghost setup  to install the local decision model (default) and connect your apps for For you."
+fi

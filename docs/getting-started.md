@@ -6,7 +6,7 @@ Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`. Full con
 
 - **Omarchy** (no generic Arch/Hyprland support promise).
 - At least one conversational backend: a local model (`omarchy models use best text` or `llama.cpp` on `127.0.0.1:9931`) and/or an installed CLI (`agy`, `claude`, or `codex`). Without one, `ghost-bar` offers any ghost running on your other tailnet machines.
-- Optional decision model for **For you** triage: local `llama.cpp` `/v1/systemone` server or `GEMINI_API_KEY` (`google/gemini-decision-1`).
+- Optional decision model for **For you** triage and local/cloud privacy routing: local `ghost-decision-0.8b` (`774 MiB` CPU, default via `ghost setup`) or cloud `google/gemini-decision-1` (`GEMINI_API_KEY`).
 
 ## 1. Install the package
 
@@ -23,9 +23,31 @@ echo "430cfaf8c4b6568554c0d7af8336877e6ce923ef50369e30dff4aa052cba8fdd  install.
 
 Installs from Omarchy's repo if current, else builds Omarchy's recipe locally with `makepkg` (so `omarchy update` takes over afterwards), and enables `ghostd.service`. To run from a source checkout instead, see [docs/self-maintenance.md](self-maintenance.md).
 
-## 2. Start and verify
+## 2. Guided setup (decision model + For you apps)
 
-If installed via `omarchy pkg add ghost` (rather than `install.sh`), enable the user unit:
+`install.sh` (and Omarchy's `Install > AI > Ghost` menu) launches `ghost setup` automatically when run in a terminal, or run it anytime yourself:
+
+```sh
+ghost setup
+```
+
+Everything in `ghost setup` is optional:
+
+1. **Decision model** (local `ghost-decision-0.8b` is the default — `774 MiB` download, ~1.1 GB RAM on CPU, private; `google/gemini-decision-1` via Google API key is offered as an alternative; or skip completely).
+2. **Only the apps you use** (`whatsapp`, `telegram`, `signal`, `icloud`, `gmail`, `hey`, `cloudmail`, `github` — Reminders and Notes in `~/Documents` always work automatically). Missing selected apps install in one batched command; unauthenticated apps walk through sign-in; Ghost writes `events` and `sources` (in safe `"dryRun": true` shadow mode) and verifies a live **For you** refresh.
+
+One-command / agent-friendly options:
+
+```sh
+ghost setup --status --json                                       # inspect what is installed and ready
+ghost setup --apps whatsapp,icloud,github --decision local --yes  # one-command install & configure
+ghost setup --apps gmail,github --decision google --yes           # cloud decision alternative
+ghost setup --apps whatsapp,icloud --plan                         # preview exact one-command install
+ghost setup --remove-decision                                     # stop & remove local decision model
+ghost setup --disconnect whatsapp,hey                             # remove wired watchers/sources
+```
+
+If installed via `omarchy pkg add ghost` without running `ghost setup`, start the daemon directly:
 
 ```sh
 systemctl --user enable --now ghostd.service
@@ -39,9 +61,9 @@ ghost status
 ## 3. Models and decision engine
 
 - **Conversational turns**: automatic default walks `modelOrder` (default `local -> agy -> claude -> codex`), skipping runtimes exhausted in Omarchy usage state and failing over live on quota rejections. Inspect/pin with `ghost model list`, `ghost model <target>` (`local`, `local/<recipe>`, `llama.cpp/<id>`, `agy`, `claude`, `codex`, `<runtime>/<id>`, or `default`), `ghost model order ...`, or the bar widget right-click menu.
-- **Decision model (For you + `ghost decide`)**: independent of `model`; never falls back to cloud silently.
-  - Cloud: set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key`) and run `ghost decide model google/gemini-decision-1`.
-  - Local: start a native `/v1/systemone` `llama.cpp` server on port `9932` (or `9931` / `LLAMA_DECISION_BASE_URL`) and run `ghost decide model local`.
+- **Decision model (For you + lane/privacy routing + `ghost decide`)**: independent of `model`; never falls back to cloud silently.
+  - Local (default): `ghost setup --decision local --yes` downloads `ferdous/ghost-decision-0.8b-GGUF` (Apache-2.0) and runs `ghost-decision.service` on `127.0.0.1:9932` (CPU). Undo with `ghost setup --remove-decision`.
+  - Cloud alternative: `ghost setup --decision google --yes` (or set `GEMINI_API_KEY` / mode-`0600` `~/.config/ghost/gemini-api-key` and run `ghost decide model google/gemini-decision-1`).
   - List reachable models with `ghost decide model list`.
 
 ## 4. Data, notes, and watchers
@@ -83,6 +105,8 @@ ghost new --yes                               # moves conversation/ to Trash
 | Path | Purpose |
 |---|---|
 | `~/.local/share/ghost/` | Ghost home: `instructions.md`, `inbox.json`, `for-you.json`, `conversation/` (log, attachments, session sidecars, `.lanes.json`) |
+| `~/.local/share/ghost/decision/` | Optional local decision model (`ghost-decision-0.8b-Q8_0.gguf`) and CPU `llama-server` runtime managed by `ghost setup` |
+| `~/.config/systemd/user/ghost-decision.service` | Optional local decision model user unit (`127.0.0.1:9932`; removed by `ghost setup --remove-decision`) |
 | `~/.config/ghost/config.json` | Optional config (`port`, `home`, `remote`, `model`, `modelOrder`, `decisionModel`, `events`, `sources`, `ghost`). Unknown keys or bad JSON error out. |
 | `~/.config/ghost/gemini-api-key` | Optional mode-`0600` API key for `google/gemini-decision-1` |
 | `~/.local/state/ghost/api-token` | Daemon bearer token (mode `0600`) |
