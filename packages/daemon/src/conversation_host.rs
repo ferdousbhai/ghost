@@ -215,6 +215,9 @@ pub struct ConversationHost {
 pub struct TurnOptions {
     /// Force a brand-new parallel lane without consulting the decision router.
     pub aside: bool,
+    /// Explicitly pin this prompt to a specific lane without consulting the decision router for lane choice
+    /// (e.g. when the owner browsed Up/Down to a past response or clicked a lane tab). Overridden by `aside`.
+    pub lane: Option<String>,
     /// Hint naming the lane currently displayed on screen (for short follow-up disambiguation).
     pub viewing_lane: Option<String>,
     /// If the routed lane is already running, queue atomically onto that lane instead of returning 409.
@@ -881,7 +884,8 @@ impl ConversationHost {
 
         let dir = self.dir();
         let now = clock::now_ms();
-        let (candidates, viewing_hint) = {
+        let pinned_lane = (!force_new).then(|| opts.lane.clone()).flatten();
+        let (candidates, viewing_hint, pinned_lane_route) = {
             let mut state = self.inner.state.lock().unwrap();
             if state.shutting_down {
                 return Err(GhostError::new("shutting_down", "ghostd is shutting down.", 503));
@@ -890,9 +894,10 @@ impl ConversationHost {
                 return Err(GhostError::new("conversation_busy", "The ghost is already answering.", 409));
             }
             let running_ids: std::collections::HashSet<String> = state.active.keys().cloned().collect();
-            let viewing = opts.viewing_lane.clone().or_else(|| state.foreground.clone());
+            let viewing = pinned_lane.clone().or_else(|| opts.viewing_lane.clone()).or_else(|| state.foreground.clone());
             let candidates = state.lanes.candidates(&dir, &running_ids, viewing.as_deref(), now);
-            (candidates, viewing)
+            let pinned_route = pinned_lane.as_deref().and_then(|id| state.lanes.lane_route(&dir, id));
+            (candidates, viewing, pinned_route)
         };
 
         let has_decision = self.deciding().is_some();
@@ -905,6 +910,8 @@ impl ConversationHost {
             crate::lanes::RouteInput {
                 prompt: &clean_prompt,
                 force_new,
+                pinned_lane: pinned_lane.as_deref(),
+                pinned_lane_route,
                 viewing_lane: viewing_hint.as_deref(),
                 candidates: &candidates,
                 has_decision_model: has_decision,

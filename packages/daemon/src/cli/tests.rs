@@ -2128,6 +2128,8 @@ fn setup_cli_reports_status_plans_one_command_installs_and_wires_for_you() {
 
     let mut env = daemon.env.clone();
     env.insert("PATH".into(), format!("{}", bin_dir.display()));
+    env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
+    env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
 
     // 1. Non-interactive bare `ghost setup --json` never hangs and returns structured status.
     let status = run_with(&["setup", "--json"], &env, &daemon.dir, piped(""));

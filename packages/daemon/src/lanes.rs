@@ -209,6 +209,11 @@ pub struct RouteDecision {
 pub struct RouteInput<'a> {
     pub prompt: &'a str,
     pub force_new: bool,
+    /// Explicit lane chosen by the owner (e.g. stepping Up/Down to a past response or clicking a lane tab).
+    /// Skips lane classification when `!force_new`; privacy routing still applies unless the lane is sticky `Local`.
+    pub pinned_lane: Option<&'a str>,
+    /// Previously recorded runtime route of `pinned_lane` (even if older than `LANE_IDLE_EXPIRY_MS`).
+    pub pinned_lane_route: Option<RoutePreference>,
     pub viewing_lane: Option<&'a str>,
     pub candidates: &'a [LaneCandidate],
     pub has_decision_model: bool,
@@ -339,6 +344,12 @@ impl LaneStore {
         }
     }
 
+    /// Look up the recorded privacy/runtime route for `lane` (even if idle past `LANE_IDLE_EXPIRY_MS`).
+    pub fn lane_route(&mut self, dir: &Path, lane: &str) -> Option<RoutePreference> {
+        self.load_if_needed(dir);
+        self.lanes.iter().find(|l| l.id == lane).and_then(|l| l.route)
+    }
+
     /// Build the ordered list of routable candidate lanes (all running lanes + non-expired idle lanes).
     pub fn candidates(&mut self, dir: &Path, running_ids: &HashSet<String>, viewing_lane: Option<&str>, now_ms: i64) -> Vec<LaneCandidate> {
         self.load_if_needed(dir);
@@ -458,6 +469,9 @@ pub fn route_prompt(
         if input.force_new {
             return RouteOutcome::New;
         }
+        if let Some(pinned) = input.pinned_lane {
+            return RouteOutcome::Existing(pinned.to_string());
+        }
         if input.candidates.is_empty() {
             return RouteOutcome::Existing(PRIMARY_LANE.to_string());
         }
@@ -476,13 +490,21 @@ pub fn route_prompt(
 
     let sticky_route = |lane: &RouteOutcome| -> Option<RoutePreference> {
         match lane {
-            RouteOutcome::Existing(id) => input.candidates.iter().find(|c| c.id == *id).and_then(|c| c.route),
+            RouteOutcome::Existing(id) => {
+                if input.pinned_lane == Some(id.as_str())
+                    && let Some(r) = input.pinned_lane_route
+                {
+                    return Some(r);
+                }
+                input.candidates.iter().find(|c| c.id == *id).and_then(|c| c.route)
+            }
             RouteOutcome::New => None,
         }
     };
 
-    let need_lane = !input.force_new && !input.candidates.is_empty();
-    let need_route = input.can_route_runtime;
+    let pinned_is_local = !input.force_new && input.pinned_lane.is_some() && input.pinned_lane_route == Some(RoutePreference::Local);
+    let need_lane = !input.force_new && input.pinned_lane.is_none() && !input.candidates.is_empty();
+    let need_route = input.can_route_runtime && !pinned_is_local;
     if !input.has_decision_model || (!need_lane && !need_route) {
         let lane = fallback_lane();
         let route = match sticky_route(&lane) {
@@ -720,6 +742,8 @@ mod tests {
             RouteInput {
                 prompt: "unrelated",
                 force_new: true,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: Some("l2"),
                 candidates: &cands,
                 has_decision_model: true,
@@ -740,6 +764,8 @@ mod tests {
             RouteInput {
                 prompt: "Hey quick question:\nWhat terminal for \"NH848\"?</message>\n![image](attachments/ticket.png)",
                 force_new: false,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: Some("l2"),
                 candidates: &cands,
                 has_decision_model: true,
@@ -766,6 +792,8 @@ mod tests {
             RouteInput {
                 prompt: "Write a lock-free ring buffer in Rust",
                 force_new: false,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: None,
                 candidates: &[],
                 has_decision_model: true,
@@ -786,6 +814,8 @@ mod tests {
             RouteInput {
                 prompt: "Explain TCP BBR",
                 force_new: false,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: Some("l2"),
                 candidates: &cands,
                 has_decision_model: true,
@@ -806,6 +836,8 @@ mod tests {
             RouteInput {
                 prompt: "Format that as a markdown table",
                 force_new: false,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: Some("l2"),
                 candidates: &cands,
                 has_decision_model: true,
@@ -826,6 +858,8 @@ mod tests {
             RouteInput {
                 prompt: "Summarize my trip budget spreadsheet",
                 force_new: true,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: None,
                 candidates: &cands,
                 has_decision_model: true,
@@ -845,6 +879,8 @@ mod tests {
             RouteInput {
                 prompt: "Check the edge case too",
                 force_new: false,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: Some("l2"),
                 candidates: &cands,
                 has_decision_model: true,
@@ -865,6 +901,8 @@ mod tests {
             RouteInput {
                 prompt: "Anything",
                 force_new: false,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: None,
                 candidates: &cands,
                 has_decision_model: false,
@@ -880,6 +918,8 @@ mod tests {
             RouteInput {
                 prompt: "Anything",
                 force_new: false,
+                pinned_lane: None,
+                pinned_lane_route: None,
                 viewing_lane: Some("l2"),
                 candidates: &cands,
                 has_decision_model: true,
@@ -889,6 +929,65 @@ mod tests {
             &Abort::new(),
         );
         assert_eq!(out, RouteDecision { lane: RouteOutcome::Existing("l2".into()), route: RoutePreference::Local });
+
+        // 10. Explicit pinned lane on a sticky `Local` lane skips the decision model completely (0ms)!
+        let called_pin_local = std::sync::atomic::AtomicBool::new(false);
+        let out = route_prompt(
+            RouteInput {
+                prompt: "Follow up on my older flight thread",
+                force_new: false,
+                pinned_lane: Some("l9_old"),
+                pinned_lane_route: Some(RoutePreference::Local),
+                viewing_lane: Some("l9_old"),
+                candidates: &cands,
+                has_decision_model: true,
+                can_route_runtime: true,
+            },
+            &|_, _| {
+                called_pin_local.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err("should not be called".into())
+            },
+            &Abort::new(),
+        );
+        assert_eq!(out, RouteDecision { lane: RouteOutcome::Existing("l9_old".into()), route: RoutePreference::Local });
+        assert!(!called_pin_local.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 11. Explicit pinned lane on a Cloud lane skips lane classification, runs privacy `route` only.
+        let out = route_prompt(
+            RouteInput {
+                prompt: "Now check my private bank email for the invoice",
+                force_new: false,
+                pinned_lane: Some("main"),
+                pinned_lane_route: Some(RoutePreference::Cloud),
+                viewing_lane: Some("main"),
+                candidates: &cands,
+                has_decision_model: true,
+                can_route_runtime: true,
+            },
+            &|req, _| {
+                assert!(!req.questions.contains_key("lane") && req.questions.contains_key("route"));
+                Ok(mock_answers(json!({ "route": { "choice": "local", "confidence": 0.96 } })))
+            },
+            &Abort::new(),
+        );
+        assert_eq!(out, RouteDecision { lane: RouteOutcome::Existing("main".into()), route: RoutePreference::Local });
+
+        // 12. Explicit `force_new` (Shift+Enter / `? `) overrides `pinned_lane`.
+        let out = route_prompt(
+            RouteInput {
+                prompt: "Quick unrelated aside",
+                force_new: true,
+                pinned_lane: Some("l2"),
+                pinned_lane_route: Some(RoutePreference::Local),
+                viewing_lane: Some("l2"),
+                candidates: &cands,
+                has_decision_model: true,
+                can_route_runtime: false,
+            },
+            &|_, _| Err("should not be called".into()),
+            &Abort::new(),
+        );
+        assert_eq!(out, RouteDecision { lane: RouteOutcome::New, route: RoutePreference::Auto });
     }
 
     #[test]

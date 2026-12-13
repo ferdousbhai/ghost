@@ -484,6 +484,9 @@ pub struct Bar {
     session_lanes: RefCell<Vec<String>>,
     /// Lane currently displayed on screen (when auto-shown or selected via tab / `--lane`).
     shown_lane: RefCell<Option<String>>,
+    /// Lane explicitly picked by the owner via Up/Down stepping, clicking a lane tab, or `--lane`.
+    /// Sent as `lane` on the next prompt (unless explicit aside) so `ghostd` skips lane routing.
+    pinned_lane: RefCell<Option<String>>,
     /// Lane whose live stream just ended in this bar so `settle()` marks only that lane read.
     last_live_lane: RefCell<Option<String>>,
     /// Lane explicitly requested via `--lane` / `open-lane` action.
@@ -1027,6 +1030,7 @@ impl Bar {
             active_lanes: RefCell::new(Vec::new()),
             session_lanes: RefCell::new(Vec::new()),
             shown_lane: RefCell::new(None),
+            pinned_lane: RefCell::new(None),
             last_live_lane: RefCell::new(None),
             pending_lane: RefCell::new(None),
             suppress_auto_show: Cell::new(false),
@@ -1502,6 +1506,7 @@ impl Bar {
     fn clear(self: &Rc<Self>) {
         self.at.set(None);
         *self.shown_lane.borrow_mut() = None;
+        *self.pinned_lane.borrow_mut() = None;
         self.failed.set(false);
         self.set_queue("", &[], &[]);
         self.set_cards(&[], &[]);
@@ -1582,6 +1587,7 @@ impl Bar {
         };
         self.at.set(Some(idx));
         *self.shown_lane.borrow_mut() = Some(lane.to_string());
+        *self.pinned_lane.borrow_mut() = Some(lane.to_string());
         self.seen.set(true);
         self.options.set_visible(false);
         self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
@@ -1923,6 +1929,7 @@ impl Bar {
                 let exchange = self.exchanges.borrow()[to].clone();
                 self.at.set(Some(to));
                 *self.shown_lane.borrow_mut() = Some(exchange.lane.clone());
+                *self.pinned_lane.borrow_mut() = Some(exchange.lane.clone());
                 self.seen.set(true);
                 self.options.set_visible(false);
                 self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
@@ -2038,6 +2045,7 @@ impl Bar {
             if let Some((idx, exchange)) = found {
                 self.at.set(Some(idx));
                 *self.shown_lane.borrow_mut() = Some(target_lane.clone());
+                *self.pinned_lane.borrow_mut() = Some(target_lane.clone());
                 self.seen.set(true);
                 self.present(&exchange, &exchange.said);
                 if visible_now
@@ -2605,9 +2613,13 @@ impl Bar {
     fn send(self: &Rc<Self>, prompt: String, aside: bool) {
         let explicit_aside = aside || prompt.trim().starts_with("? ");
         let display_prompt = prompt.trim().strip_prefix("? ").map(str::trim_start).filter(|s| !s.is_empty()).unwrap_or(&prompt).to_string();
+        let pinned = self.pinned_lane.borrow_mut().take();
         let mut body = json!({ "prompt": prompt });
         if aside {
             body["aside"] = json!(true);
+        }
+        if !explicit_aside && let Some(lane) = pinned {
+            body["lane"] = json!(lane);
         }
         if let Some(viewing) = self.viewing_lane() {
             body["viewingLane"] = json!(viewing);

@@ -2199,3 +2199,33 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     assert!(!calls[1].prompt.contains("passport") && !calls[1].prompt.contains("Passport"), "{}", calls[1].prompt);
     assert!(!calls[1].prompt.contains("Private tax receipt") && !calls[1].prompt.contains("<for-you>"), "{}", calls[1].prompt);
 }
+
+#[test]
+fn explicit_lane_on_post_messages_pins_that_lane_without_lane_routing_and_aside_overrides_it() {
+    let daemon = Daemon::answering(vec![says("Main reply."), says("Aside reply."), says("Pinned reply."), says("Fresh aside reply.")]);
+    daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+
+    // Create two lanes: "main" and "l2" (via aside).
+    let _ = daemon.post_turn(&turn_body("First topic"));
+    let _ = daemon.post_turn(&json!({ "prompt": "Second topic", "aside": true }));
+
+    // Even if the decision model would fail/split, explicit `lane: "main"` pins directly to "main" without consulting it.
+    daemon.fake.set_decision_reply(Err("decision model should not be called for pinned lane".into()));
+    let r3 = daemon.post_turn(&json!({ "prompt": "Follow up directly on first topic", "lane": "main" }));
+    assert!(r3.events().iter().any(|e| e["delta"] == "Pinned reply."));
+
+    // Explicit `aside: true` overrides `lane` and starts a brand-new lane ("l3").
+    let r4 = daemon.post_turn(&json!({ "prompt": "Actually something brand new", "lane": "main", "aside": true }));
+    assert!(r4.events().iter().any(|e| e["delta"] == "Fresh aside reply."));
+
+    // Invalid lane id ("new") is rejected with 400.
+    let bad = daemon.post("/api/messages", &json!({ "prompt": "Hi", "lane": "new" }));
+    assert_eq!(bad.status, 400);
+
+    let calls = daemon.fake.calls();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].lane, "main");
+    assert_eq!(calls[1].lane, "l2");
+    assert_eq!(calls[2].lane, "main");
+    assert_eq!(calls[3].lane, "l3");
+}

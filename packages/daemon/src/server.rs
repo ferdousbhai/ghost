@@ -528,6 +528,7 @@ impl Shared {
                 let prompt = prompt.ok_or_else(|| GhostError::invalid("\"prompt\" must be non-empty text."))?;
                 let opts = TurnOptions {
                     aside: body.get("aside").and_then(Value::as_bool).unwrap_or(false),
+                    lane: optional_lane_field(&body, "lane")?,
                     viewing_lane: optional_lane_field(&body, "viewingLane")?,
                     queue_if_busy: body.get("queueIfBusy").and_then(Value::as_bool).unwrap_or(false),
                 };
