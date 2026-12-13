@@ -294,7 +294,15 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
             json!({
                 "command": ["hey", "box", "view", "imbox", "--json"],
                 "every": "30m",
-                "on": "hey"
+                "on": "hey",
+                "actions": {
+                    "archive": ["hey", "seen", "{id}"],
+                    "undo_archive": ["hey", "unseen", "{id}"],
+                    "spam": ["hey", "spam", "{id}"],
+                    "trash": ["hey", "trash", "{id}"]
+                },
+                "auto": { "archive": 0.90 },
+                "dryRun": true
             }),
         )]),
         "cloudmail" => BTreeMap::from([(
