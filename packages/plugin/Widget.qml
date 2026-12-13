@@ -1,13 +1,14 @@
 // Ghost in the bar: neutral at rest, breathing yellow while working, urgent
 // red when Ghost needs your attention in chat (a question, an unread reply, or
-// an error), and accent-lit when curated For you items wait while chat is calm.
+// an error), and a corner red dot on neutral foreground when curated For you
+// items wait while chat is calm.
 // ghostd says how it stands in one small file in the session's runtime
 // directory, whenever that changes and every half minute, and this watches
 // the file: nothing here polls the daemon. A file gone old means the daemon is gone.
 //
 // Left click on urgent red / idle / working summons ghost-bar (opening directly
-// to any unread reply, error, or open question). Left click on accent-lit For you
-// toggles the pinned For you popover (with a Chat button to summon ghost-bar).
+// to any unread reply, error, or open question). Left click on neutral + red dot
+// For you toggles the pinned For you popover (with a Chat button to summon ghost-bar).
 // Hovering when replies, For you items, a question, or an update wait opens the
 // compact popover. Right click opens the Ghost settings card (Card.qml).
 import QtQuick
@@ -114,8 +115,8 @@ BarWidget {
   // away: no daemon. asking: it waits on you. working: a turn runs.
   // failed: a turn ended in error. unread: it answered and you have not looked. idle: at rest.
   readonly property string state_: !fresh ? "away" : questionText !== "" ? "asking" : running ? "working" : failed ? "failed" : unread ? "unread" : "idle"
-  // Urgent red is reserved for conversation attention (questions, unread replies, errors);
-  // curated For you items use a distinct non-red accent cue while chat is idle.
+  // Full urgent-red glyph is reserved for conversation attention (questions, unread replies, errors);
+  // curated For you items show a corner red dot next to the neutral glyph while chat is idle.
   readonly property bool conversationUrgent: fresh && (questionText !== "" || unread || failed)
   readonly property bool forYouWaiting: fresh && !running && !conversationUrgent && forYouCount > 0
 
@@ -191,7 +192,7 @@ BarWidget {
   // The card, open or not; the shell closes it by close() on a click
   // anywhere else. `hoverPreview` shows the compact popover (unread replies,
   // questions, For you, update notice); `pinnedForYou` keeps it open after a
-  // left click on an accent-lit For you icon until dismissed or clicked again.
+  // left click on the For you dot state until dismissed or clicked again.
   property bool popupOpen: false
   property bool hoverPreview: false
   property bool pinnedForYou: false
@@ -837,14 +838,12 @@ BarWidget {
     bar: root.bar
     // The ghost; in outline while it works; struck through when there is none.
     text: root.state_ === "away" ? "󰧵" : root.state_ === "working" ? "󱙝" : "󰊠"
-    // Breathing yellow while working, urgent red for conversation attention (asking, unread, error),
-    // and accent when curated For you items wait while chat is idle.
-    active: root.state_ === "working" || root.conversationUrgent || root.forYouWaiting
+    // Breathing yellow while working, full urgent red for conversation attention (asking, unread, error),
+    // and neutral foreground with a corner red dot when curated For you items wait while chat is idle.
+    active: root.state_ === "working" || root.conversationUrgent
     activeColor: root.state_ === "working"
       ? Qt.rgba(Commons.Color.warning.r, Commons.Color.warning.g, Commons.Color.warning.b, root.breath)
-      : root.conversationUrgent
-        ? (root.bar ? root.bar.urgent : Commons.Color.urgent)
-        : Commons.Color.accent
+      : (root.bar ? root.bar.urgent : Commons.Color.urgent)
     dimmed: root.state_ === "away"
     tooltipText: root.hasHoverContent || root.popupOpen ? ""
       : root.state_ === "working" && root.doing !== ""
@@ -873,6 +872,31 @@ BarWidget {
           }
         } else {
           root.summon()
+        }
+      }
+    }
+
+    Item {
+      anchors.centerIn: parent
+      width: button.iconPaintedWidth > 0 ? button.iconPaintedWidth : Style.bar.iconSize
+      height: button.iconPaintedHeight > 0 ? button.iconPaintedHeight : Style.bar.iconSize
+      scale: button.pressScale
+
+      Rectangle {
+        id: forYouDot
+        readonly property real size: Math.max(4, Math.round(Style.bar.iconSize * 0.34))
+        width: size
+        height: size
+        radius: width / 2
+        anchors.top: parent.top
+        anchors.topMargin: -Math.round(size * 0.45)
+        anchors.right: parent.right
+        anchors.rightMargin: -Math.round(size * 0.85)
+        color: root.bar ? root.bar.urgent : Commons.Color.urgent
+        opacity: root.forYouWaiting ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity {
+          NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
         }
       }
     }

@@ -107,8 +107,9 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--lane", clean]"#));
     assert!(!widget.contains("Handle For you item:"));
     assert!(!card.contains("Qt.LeftButton | Qt.RightButton"));
-    // Conversation urgency (red) is distinct from For you waiting (accent), and unread replies have a dedicated section.
-    assert!(widget.contains("conversationUrgent") && widget.contains("forYouWaiting") && widget.contains("Commons.Color.accent"));
+    // Full urgent-red glyph is distinct from For you waiting (neutral glyph + corner red dot), and unread replies have a dedicated section.
+    assert!(widget.contains("conversationUrgent") && widget.contains("forYouWaiting") && widget.contains("id: forYouDot"));
+    assert!(!widget.contains("Commons.Color.accent"));
     assert!(card.contains("card.widget.unreadLanes") && card.contains("card.widget.openLane"));
     assert!(widget.contains(r#"/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider)"#));

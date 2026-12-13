@@ -89,7 +89,7 @@ ghost new --yes                               # moves conversation/ to Trash
 
 - `ghost say` streams tool output to stderr so stdout stays the answer. `--json` prints raw API JSON / JSONL; `-q` keeps primary output only; `ghost help exit-codes` lists exit codes.
 - In `ghost-bar`, `Esc` / click-away mid-turn shrinks to a capsule (never stops the turn); `Ctrl+C` stops; `Shift+Enter` or leading `? ` starts a parallel aside. Full keys in [packages/bar/README.md](../packages/bar/README.md).
-- Bar widget: red signals conversation attention (unread reply, error, or question — click opens `ghost-bar` straight to output + input); accent signals **For you** items waiting while chat is idle (click pins the **For you** popover, with a **Chat** button); hover previews waiting replies (click jumps to that parallel lane) and **For you** items (with visible hover **Ask Ghost**, Snooze, and Done/Archive/Dismiss icons); right-click opens settings and model pickers.
+- Bar widget: a solid red ghost signals conversation attention (unread reply, error, or question — click opens `ghost-bar` straight to output + input); a neutral ghost with a top-right red dot signals **For you** items waiting while chat is idle (click pins the **For you** popover, with a **Chat** button); hover previews waiting replies (click jumps to that parallel lane) and **For you** items (with visible hover **Ask Ghost**, Snooze, and Done/Archive/Dismiss icons); right-click opens settings and model pickers.
 - Dictation uses Omarchy's own dictation key; browser automation uses `agent-browser` (`ghost help browser`).
 
 ### From another machine
