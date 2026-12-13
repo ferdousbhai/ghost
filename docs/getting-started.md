@@ -17,8 +17,8 @@ omarchy pkg add ghost
 Omarchy's repo lags GitHub releases by several hours. To install the latest release immediately (as your user):
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.20.0/install.sh
-echo "430cfaf8c4b6568554c0d7af8336877e6ce923ef50369e30dff4aa052cba8fdd  install.sh" | sha256sum -c && bash install.sh
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.23.0/install.sh
+echo "8be5d6b8da29e9217aacd4fb19c8a857366a056e2e9b855ea41aadd339e01c17  install.sh" | sha256sum -c && bash install.sh
 ```
 
 Installs from Omarchy's repo if current, else builds Omarchy's recipe locally with `makepkg` (so `omarchy update` takes over afterwards), and enables `ghostd.service`. To run from a source checkout instead, see [docs/self-maintenance.md](self-maintenance.md).
