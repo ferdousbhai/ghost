@@ -12,16 +12,6 @@
       "note": "then follow [getting started](https://github.com/ferdousbhai/ghost/blob/master/docs/getting-started.md) to enable it"
     },
     {
-      "id": "cloudmail",
-      "need": "Email on your own domains, through Cloudflare",
-      "name": "Cloudmail",
-      "source": "https://github.com/ferdousbhai/cloud-mail",
-      "cli": "cloudmail",
-      "skill": "cloudmail",
-      "install": "curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash",
-      "site": "/cloudmail"
-    },
-    {
       "id": "icloud",
       "need": "Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one sign-in",
       "name": "iCloud for Omarchy",
@@ -35,16 +25,6 @@
       "note": "for [one app alone](https://ferdousbhai.com/icloud#notes), replace `icloud` in the URL with `icloud-notes`, `icloud-photos`, `icloud-findmy`, `icloud-reminders`, `icloud-drive`, `icloud-mail`, `icloud-calendar` or `icloud-contacts`"
     },
     {
-      "id": "omacloud",
-      "need": "Your files, settings, agents and keys, the same on every Omarchy computer, end-to-end encrypted (1 GB free at Omacloud, or free with your own Google Drive, Dropbox, S3 or drive)",
-      "name": "Omacloud",
-      "source": "https://github.com/ferdousbhai/omacloud",
-      "cli": "omacloud",
-      "skill": "omacloud",
-      "install": "curl -fsSL https://ferdousbhai.com/omacloud/install.sh | sudo bash",
-      "site": "https://omacloud.computer"
-    },
-    {
       "id": "messages",
       "need": "WhatsApp, Telegram and Signal in one window, every chat saved as a plain folder on your computer, with a Screener for people you don't know",
       "name": "Messages",
@@ -54,6 +34,26 @@
       "install": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash",
       "alone": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash -s -- {package}",
       "site": "/messages"
+    },
+    {
+      "id": "cloudmail",
+      "need": "Email on your own domains, through Cloudflare",
+      "name": "Cloudmail",
+      "source": "https://github.com/ferdousbhai/cloud-mail",
+      "cli": "cloudmail",
+      "skill": "cloudmail",
+      "install": "curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash",
+      "site": "/cloudmail"
+    },
+    {
+      "id": "omacloud",
+      "need": "Your files, settings, agents and keys, the same on every Omarchy computer, end-to-end encrypted (1 GB free at Omacloud, or free with your own Google Drive, Dropbox, S3 or drive)",
+      "name": "Omacloud",
+      "source": "https://github.com/ferdousbhai/omacloud",
+      "cli": "omacloud",
+      "skill": "omacloud",
+      "install": "curl -fsSL https://ferdousbhai.com/omacloud/install.sh | sudo bash",
+      "site": "https://omacloud.computer"
     },
     {
       "id": "recall",
