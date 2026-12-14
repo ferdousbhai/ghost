@@ -26,7 +26,7 @@ Current architecture (pivoted 2026-12-11) and verification boundary. Contracts l
 - **Live desktop compositor**: Broadway QA (11 scenarios) and plugin tests pass; live dictation, focus-loss hide, completion edge glow, widget For you actions/Undo drawer, and failure notifications are untested on a real desktop.
 - **Remote `ghost-bar`**: tested on stand-ins only.
 - **Phone page (`packages/web`)**: last published at `0.22.0` (Sources, For you drawer, cloud composer label, lanes, Steer on a queued message); none of it is checked on a real phone yet. Remaining items in [packages/web/README.md](../packages/web/README.md#not-yet-verified).
-- **Upstream Arch recipe**: `omacom/omarchy-pkgs`'s `pkgbuilds/ghost/PKGBUILD` needs to drop `pi-coding-agent`/`nodejs`/`npm` and add `optdepends` matching `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in`.
+- **Upstream Arch recipe**: `omacom/omarchy-pkgs#5522` brings `pkgbuilds/ghost/PKGBUILD` in line with `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in` (drops `pi-coding-agent`/`nodejs`/`npm`, updates `pkgdesc`/`optdepends`; awaiting maintainer merge).
 
 ## Compatibility and packaging notes
 
