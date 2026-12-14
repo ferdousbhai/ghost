@@ -920,6 +920,10 @@ impl Bar {
         panel.append(&panel_footer);
         // The prompt: two-row composer card so the text entry always has the full width, over a quiet metadata row.
         let initial_machine = api::machine();
+        if let Some(settings) = gtk::Settings::default() {
+            // Never auto-select the entire prompt when focus returns (re-summon, turn completion, or prompt click).
+            settings.set_gtk_entry_select_on_focus(false);
+        }
         let entry = gtk::Entry::builder().placeholder_text(asking(initial_machine.as_deref())).width_chars(12).hexpand(true).build();
         let prompt = gtk::Box::new(gtk::Orientation::Vertical, 8);
         prompt.add_css_class("bar-entry");
@@ -1069,7 +1073,7 @@ impl Bar {
             if this.choosing() {
                 this.choose(isize::MAX);
             }
-            this.entry.grab_focus();
+            this.entry.grab_focus_without_selecting();
         });
         bar.prompt.add_controller(focus_prompt);
 
@@ -1291,7 +1295,7 @@ impl Bar {
         self.shape();
         // Presented, not only shown: a bar that was sent off the screen is given the keyboard again.
         self.window.present();
-        self.entry.grab_focus();
+        self.entry.grab_focus_without_selecting();
         if self.microphone.is_some() {
             let this = self.clone();
             glib::spawn_future_local(async move { this.hint().await });
@@ -1316,8 +1320,8 @@ impl Bar {
         self.suppress_auto_show.set(true);
         self.summon();
         self.entry.set_text(text);
+        self.entry.grab_focus_without_selecting();
         self.entry.set_position(-1);
-        self.entry.grab_focus();
     }
 
     /// Summon the bar directly onto a specific parallel lane (e.g. clicking an unread reply in the bar popover).
@@ -2276,7 +2280,7 @@ impl Bar {
         self.entry.set_placeholder_text(Some(ANSWER));
         if !self.away.get() {
             self.entry.set_visible(true);
-            self.entry.grab_focus();
+            self.entry.grab_focus_without_selecting();
         }
         self.shape();
         self.tell();
@@ -2709,11 +2713,11 @@ impl Bar {
                             // What was not sent is the owner's to send again: another turn was running, or no daemon.
                             if !taken {
                                 this.entry.set_text(&prompt);
-                                this.entry.set_position(-1);
                                 if !this.away.get() {
                                     this.entry.set_visible(true);
-                                    this.entry.grab_focus();
+                                    this.entry.grab_focus_without_selecting();
                                 }
+                                this.entry.set_position(-1);
                             }
                         }
                     }
@@ -2754,7 +2758,7 @@ impl Bar {
         self.entry.set_text("");
         if !self.away.get() {
             self.entry.set_visible(true);
-            self.entry.grab_focus();
+            self.entry.grab_focus_without_selecting();
         }
     }
 
@@ -2775,7 +2779,7 @@ impl Bar {
         self.seen.set(visible);
         if visible {
             self.entry.set_visible(true);
-            self.entry.grab_focus();
+            self.entry.grab_focus_without_selecting();
         }
         let this = self.clone();
         glib::spawn_future_local(async move { this.settle().await });

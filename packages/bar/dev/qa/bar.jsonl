@@ -43,6 +43,12 @@
 {"do":"wait","role":"button","name":"Copy","visible":true}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true}
 
+# Re-summoning the bar while text is in the entry keeps the draft unselected so typing continues.
+{"do":"type","text":"Keep "}
+{"do":"action","name":"app.summon"}
+{"do":"type","text":"typing"}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","text":"Keep typing"}
+
 # Escape puts the bar away.
 {"do":"key","keys":"Escape"}
 {"do":"wait","role":"window","name":"Ghost","visible":false}

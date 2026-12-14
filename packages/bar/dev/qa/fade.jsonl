@@ -18,9 +18,15 @@
 {"do":"wait","role":"window","name":"Ghost","visible":true}
 # What was asked, the whole answer, and the prompt again for the next thing.
 {"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":true,"focused":true}
+# Typing a follow-up while the turn finishes must not select-and-replace the draft when `ended()` runs.
+{"do":"type","text":"Keep "}
 {"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}
 {"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
-{"do":"wait","role":"text-box","name":"Chat with your ghost","visible":true}
+{"do":"type","text":"typing"}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","text":"Keep typing"}
+{"do":"key","keys":"<Control>c"}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","text":""}
 # In the prompt footer, the one non-obvious cue (`↑ earlier`) sits beside the model; Copy lives in the answer panel footer.
 {"do":"wait","role":"label","name":"↑ earlier","visible":true}
 {"do":"wait","role":"button","name":"Copy","visible":true}
