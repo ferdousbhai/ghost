@@ -208,9 +208,14 @@ BarWidget {
   // loaded on demand from `ghost status --json` (state.json carries no message prose).
   property var unreadLanes: []
   property string questionSaid: ""
+  property var questionDraft: null
   onQuestionIdChanged: {
-    if (questionId === "") questionSaid = ""
-    else if (popupOpen && !reaching.running) reaching.running = true
+    if (questionId === "") {
+      questionSaid = ""
+      questionDraft = null
+    } else if (popupOpen && !reaching.running) {
+      reaching.running = true
+    }
   }
   onUnreadChanged: {
     if (!unread && !failed) unreadLanes = []
@@ -720,6 +725,7 @@ BarWidget {
     var activeSet = {}
     var rows = []
     var saidForQuestion = ""
+    var draftForQuestion = null
     for (var i = 0; i < active.length && rows.length < 6; i++) {
       var a = active[i] && typeof active[i] === "object" ? active[i] : {}
       var lid = root.cleanLaneId(a.lane)
@@ -727,9 +733,17 @@ BarWidget {
       activeSet[lid] = true
       if (a.question && typeof a.question === "object") {
         var qid = root.clipped(a.question.id, 128)
-        // Skip the foreground question already rendered inline in the "It asks" card; capture its in-flight prose instead.
+        // Skip the foreground question already rendered inline in the "It asks" card; capture its in-flight prose/draft instead.
         if (qid !== "" && qid === root.questionId) {
           saidForQuestion = root.clipped(a.said || "", root.questionLength)
+          if (a.draft && typeof a.draft === "object") {
+            var dApp = String(a.draft.app || "").trim()
+            var dId = String(a.draft.id || "").trim()
+            var dText = root.clipped(a.draft.text || "", root.questionLength)
+            if (["wacli", "tgcli", "sigcli", "cloudmail", "icloud"].indexOf(dApp) >= 0 && dId !== "" && dId.length <= 1000 && !dId.startsWith("-") && !/[\x00-\x1f\x7f]/.test(dId) && dText !== "") {
+              draftForQuestion = { app: dApp, id: dId, title: root.clipped(a.draft.title || dApp, 80), text: dText }
+            }
+          }
           continue
         }
         rows.push({
@@ -755,6 +769,7 @@ BarWidget {
       })
     }
     root.questionSaid = saidForQuestion
+    root.questionDraft = draftForQuestion
     root.unreadLanes = rows
   }
   Process {
@@ -775,6 +790,7 @@ BarWidget {
         } catch (e) {
           root.reach = { on: false, host: "", link: "" }
           root.questionSaid = ""
+          root.questionDraft = null
           root.unreadLanes = []
         }
       }
@@ -819,6 +835,16 @@ BarWidget {
     close()
     answerProc.command = cmd
     answerProc.running = true
+  }
+  Process { id: openingDraft }
+  function openDraft() {
+    if (!questionDraft || openingDraft.running) return
+    var dApp = String(questionDraft.app || "")
+    var dId = String(questionDraft.id || "")
+    if (["wacli", "tgcli", "sigcli", "cloudmail", "icloud"].indexOf(dApp) < 0 || dId === "" || dId.startsWith("-") || /[\x00-\x1f\x7f]/.test(dId)) return
+    close()
+    openingDraft.command = [dApp, "open", dId]
+    openingDraft.running = true
   }
   Process { id: stopping; command: ["ghost", "stop", "-q"] }
   function stop() { stopping.running = true }

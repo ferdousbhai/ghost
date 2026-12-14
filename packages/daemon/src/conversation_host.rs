@@ -83,6 +83,8 @@ struct ActiveLane {
     doing: Option<String>,
     /// Assistant prose streamed so far in the current running pass (so reconnecting clients see context before `ask_question`).
     said: String,
+    /// Unsent draft created or edited during the current running pass (for clickable app open & inline editing).
+    draft: Option<crate::sources::DraftCard>,
     /// Monotonic admission order across active lanes (avoids same-millisecond ordering ties).
     started_seq: u64,
 }
@@ -943,6 +945,7 @@ impl ConversationHost {
                     question: None,
                     doing: None,
                     said: String::new(),
+                    draft: None,
                     started_seq,
                 },
             );
@@ -1068,6 +1071,7 @@ impl ConversationHost {
                         question: None,
                         doing: None,
                         said: String::new(),
+                        draft: None,
                         started_seq,
                     },
                 );
@@ -1177,6 +1181,7 @@ impl ConversationHost {
             }
             if let Some(active) = self.inner.state.lock().unwrap().active.get_mut(lane) {
                 active.said.clear();
+                active.draft = None;
             }
             let wants_history = route == RoutePreference::Local
                 || (route == RoutePreference::Auto && self.inner.answerer.as_ref().is_some_and(|a| a.needs_history()));
@@ -1555,11 +1560,30 @@ impl ConversationHost {
                 }
                 // The whole of what the call returned, as the model is given it.
                 event["output"] = json!(output);
-                if let AssistantPart::ToolCall { failed, output: logged, .. } = &mut content[part] {
+                let mut tool_command: Option<String> = None;
+                if let AssistantPart::ToolCall { arguments, failed, output: logged, .. } = &mut content[part] {
                     *failed = is_error;
-                    *logged = Some(output);
+                    tool_command = arguments["command"].as_str().map(str::to_string);
+                    *logged = Some(output.clone());
                 }
                 emit(event);
+                if !is_error && let Some(cmd) = tool_command.as_deref() {
+                    match crate::sources::draft_update(cmd, &output) {
+                        crate::sources::DraftUpdate::Set(card) => {
+                            if let Some(active) = self.inner.state.lock().unwrap().active.get_mut(lane) {
+                                active.draft = Some(card.clone());
+                            }
+                            emit(json!({ "type": "draft", "lane": lane, "draft": card.to_json() }));
+                        }
+                        crate::sources::DraftUpdate::Clear => {
+                            let cleared = self.inner.state.lock().unwrap().active.get_mut(lane).and_then(|active| active.draft.take()).is_some();
+                            if cleared {
+                                emit(json!({ "type": "draft", "lane": lane, "draft": Value::Null }));
+                            }
+                        }
+                        crate::sources::DraftUpdate::None => {}
+                    }
+                }
                 // What the command did to the owner's documents and the ghost's own is shown where it happened: the
                 // lines added and removed, under the document's name, which opens it. Skip walking `Documents/`
                 // after strictly read-only tools.
@@ -1982,6 +2006,9 @@ impl ConversationHost {
                     if !a.said.is_empty() {
                         entry["said"] = json!(a.said);
                     }
+                    if let Some(draft) = &a.draft {
+                        entry["draft"] = draft.to_json();
+                    }
                     entry
                 })
                 .collect();
@@ -2046,14 +2073,19 @@ impl ConversationHost {
             return ElicitationReply::Cancel;
         }
         let reply = Arc::new((Mutex::new(None::<ElicitationReply>), Condvar::new()));
-        {
+        let draft = {
             let mut state = self.inner.state.lock().unwrap();
             let Some(active) = state.active.get_mut(lane) else { return ElicitationReply::Cancel };
             active.question = Some(PendingQuestion { question: question.clone(), reply: reply.clone() });
             active.doing = Some("Asking you".to_string());
-        }
+            active.draft.clone()
+        };
         self.announce();
-        emit(json!({ "type": "question", "lane": lane, "question": question.to_json() }));
+        let mut q_event = json!({ "type": "question", "lane": lane, "question": question.to_json() });
+        if let Some(draft) = draft {
+            q_event["draft"] = draft.to_json();
+        }
+        emit(q_event);
 
         let cancel_reply = reply.clone();
         let _abort_guard = abort.on_abort(move || {

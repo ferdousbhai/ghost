@@ -153,7 +153,7 @@ Every `/api/*` route requires either the mode-`0600` bearer token or verified Ta
 | `POST /api/for-you/dismiss` | `{ id, undo? }` -> `{ ok, dismissed }` |
 | `POST /api/for-you/snooze` | `{ id, hours?, undo? }` (`1`-`720`, default `24`) -> `{ ok, id, snoozed, until, changed }` |
 | `GET /api/events` | SSE `{ type: "conversation-updated", updatedAt }`; slow readers dropped |
-| `GET /api/conversation` | `{ preview, updatedAt, messageCount, unread, failed, unreadLanes, running, runningCount, activeLanes, question }` (`unreadLanes`: `[{ lane, title, preview, updatedAt, failed }]` sorted newest-completion first; `activeLanes`: `[{ lane, asked, doing, said?, question, followUp, steering }]` for currently running lanes) |
+| `GET /api/conversation` | `{ preview, updatedAt, messageCount, unread, failed, unreadLanes, running, runningCount, activeLanes, question }` (`unreadLanes`: `[{ lane, title, preview, updatedAt, failed }]` sorted newest-completion first; `activeLanes`: `[{ lane, asked, doing, said?, draft?, question, followUp, steering }]` for currently running lanes) |
 | `POST /api/conversation/answer` | `{ id?, answers?, text?, cancel? }` -> resolves/cancels active `ask_question` (`409 no_open_question`, `400 invalid_request`) |
 | `PUT /api/conversation/read` | `{ readThrough?, lane? }` (RFC 3339 <= now; optional `lane` marks only that lane read) -> `{ ok, readAt }` (monotonic; `404` if no conversation) |
 | `PUT\|DELETE /api/push/subscription` | Subscribe (`{ endpoint, p256dh, auth, vapidKey }`) or remove (`{ endpoint }`) |
@@ -172,7 +172,7 @@ Every `/api/*` route requires either the mode-`0600` bearer token or verified Ta
 ### Turn wire
 
 SSE event union ([`conversation_host.rs`](packages/daemon/src/conversation_host.rs), [`server.rs`](packages/daemon/src/server.rs)); clients MUST ignore unknown event types:
-- `start` (`lane`, `runningCount`) or single `queued` (`lane`, `followUp`) when `queueIfBusy: true` hits a busy lane; then ordered `pass`, `text_*`, `thinking`, `tool_execution_start`/`update`/`end`, `question`, `question_answered`, `queue`, `owner_message`, `sources`, and exactly one terminal `done` or `error`.
+- `start` (`lane`, `runningCount`) or single `queued` (`lane`, `followUp`) when `queueIfBusy: true` hits a busy lane; then ordered `pass`, `text_*`, `thinking`, `tool_execution_start`/`update`/`end`, `draft`, `question`, `question_answered`, `queue`, `owner_message`, `sources`, and exactly one terminal `done` or `error`.
 - Equivalent tools across `local`, `agy`, `claude`, and `codex` normalize to shared names (`bash`, `read_file`, `write_file`, `edit_file`, `search_web`, `ask_question`, `update_steps`, `manage_task`, `define_subagent`, `invoke_subagent`, `manage_subagents`, `send_message`, `schedule`, `run_workflow`, `swarm`, `<server>:<tool>` MCP, plus runtime tools like `Grep`/`Glob`/`WebFetch`/`Skill`/`LSP`/`Monitor`/worktrees/plan/`image_generation`/`review_mode`).
 - Slow SSE readers (>8 MiB backlog or 30 s stalled write) are dropped while the turn finishes into the log. The HTTP response closes only after the lane releases so immediate re-posts never race `409 conversation_busy`. Failed turns also send `omarchy-notification-send` (`Your ghost is stuck`).
 

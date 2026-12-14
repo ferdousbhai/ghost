@@ -45,7 +45,7 @@ mod running_source;
 mod server;
 mod setup;
 mod sidecars;
-mod sources;
+pub mod sources;
 mod sources_poll;
 mod text;
 pub mod token;

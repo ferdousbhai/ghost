@@ -303,6 +303,131 @@ fn items(value: &Value, app: &str, listed: bool, depth: usize, found: &mut Vec<S
     }
 }
 
+/// An unsent message or email draft created/edited during a pass (shown inline during `ask_question`
+/// so the owner can open it in the app's composer or edit it directly inside `ghost-bar`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DraftCard {
+    /// App CLI command name (`wacli`, `tgcli`, `sigcli`, `cloudmail`, `icloud`).
+    pub app: String,
+    /// Single validated argument for `<app> open <id>`.
+    pub id: String,
+    /// Recipient or subject line.
+    pub title: String,
+    /// Full draft text (newlines preserved, up to 4,000 chars).
+    pub text: String,
+}
+
+impl DraftCard {
+    pub fn to_json(&self) -> Value {
+        json!({ "app": self.app, "id": self.id, "title": self.title, "text": self.text })
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let app = value.get("app")?.as_str()?.trim();
+        let id = value.get("id")?.as_str()?.trim();
+        let title = value.get("title")?.as_str()?.trim();
+        let text = value.get("text")?.as_str()?;
+        Self::new(app, id, title, text)
+    }
+
+    fn new(app: &str, id: &str, title: &str, body: &str) -> Option<Self> {
+        if !matches!(app, "wacli" | "tgcli" | "sigcli" | "cloudmail" | "icloud") {
+            return None;
+        }
+        if id.is_empty() || id.len() > 1_000 || id.starts_with('-') || id.chars().any(char::is_control) {
+            return None;
+        }
+        let body = body.trim();
+        if body.is_empty() {
+            return None;
+        }
+        let title = Source::clip(title, 160).unwrap_or_else(|| app.to_string());
+        Some(Self { app: app.to_string(), id: id.to_string(), title, text: text::prefix(body, 4_000).to_string() })
+    }
+}
+
+/// Effect of one finished shell command on a running lane's active draft card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DraftUpdate {
+    Set(DraftCard),
+    Clear,
+    None,
+}
+
+fn first_json_value(output: &str) -> Option<Value> {
+    let starts = std::iter::once(0).chain(output.match_indices('\n').map(|(at, _)| at + 1));
+    let json_tail = starts.map(|at| &output[at..]).find(|rest| rest.starts_with(['{', '['])).filter(|rest| rest.len() <= OUTPUT)?;
+    serde_json::Deserializer::from_str(json_tail).into_iter().next().and_then(Result::ok)
+}
+
+fn draft_object(value: &Value) -> Option<&Value> {
+    if let Some(data) = value.get("data") {
+        if data.is_object() {
+            return Some(data);
+        }
+        if let Some(first) = data.as_array().and_then(|arr| arr.first())
+            && first.is_object()
+        {
+            return Some(first);
+        }
+    }
+    value.is_object().then_some(value)
+}
+
+fn draft_text_field(obj: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// Inspect a finished command and its stdout for native CLI draft creation/editing/sending/deletion.
+pub fn draft_update(command: &str, output: &str) -> DraftUpdate {
+    let tokens = words(last_step(command));
+    let sets =
+        |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    let mut iter = tokens.iter().skip_while(|word| sets(word));
+    let Some(app) = iter.next().and_then(|word| word.rsplit('/').next()) else { return DraftUpdate::None };
+    let rest: Vec<&str> = iter.map(String::as_str).collect();
+    let subs: Vec<&str> = rest.iter().copied().filter(|w| !w.starts_with('-')).collect();
+    let is_draft_set = match app {
+        "wacli" | "tgcli" | "sigcli" => match (subs.first().copied(), subs.get(1).copied()) {
+            (Some("draft"), Some("create" | "edit" | "show")) => true,
+            (Some("draft"), Some("send" | "delete")) => return DraftUpdate::Clear,
+            _ => false,
+        },
+        "cloudmail" => match (subs.first().copied(), subs.get(1).copied()) {
+            (Some("draft"), Some("create" | "edit" | "show")) => true,
+            (Some("draft"), Some("send" | "delete")) => return DraftUpdate::Clear,
+            (Some("forward"), _) if rest.contains(&"--draft") => true,
+            _ => false,
+        },
+        "icloud" => match (subs.first().copied(), subs.get(1).copied(), subs.get(2).copied()) {
+            (Some("mail"), Some("draft"), Some("add" | "create" | "edit" | "show")) => true,
+            (Some("mail"), Some("draft"), Some("send" | "delete")) => return DraftUpdate::Clear,
+            _ => false,
+        },
+        _ => false,
+    };
+    if !is_draft_set {
+        return DraftUpdate::None;
+    }
+    let Some(parsed) = first_json_value(output) else { return DraftUpdate::None };
+    let Some(obj) = draft_object(&parsed) else { return DraftUpdate::None };
+    let raw_id = match obj.get("id") {
+        Some(Value::String(id)) => id.trim().to_string(),
+        Some(Value::Number(id)) => id.to_string(),
+        _ => return DraftUpdate::None,
+    };
+    if raw_id.is_empty() {
+        return DraftUpdate::None;
+    }
+    let id = if app == "icloud" && !raw_id.starts_with("mail:") { format!("mail:{raw_id}") } else { raw_id };
+    let title = ["name", "subject", "to", "chat"].iter().find_map(|key| obj.get(*key).and_then(words_of)).unwrap_or_else(|| id.clone());
+    let Some(body) = draft_text_field(obj, &["text", "body", "caption", "message"]) else { return DraftUpdate::None };
+    match DraftCard::new(app, &id, &title, &body) {
+        Some(card) => DraftUpdate::Set(card),
+        None => DraftUpdate::None,
+    }
+}
+
 /// The items in what a command printed, where that is JSON, one value or a value a line: of any program, by
 /// the names programs give an item's fields and by nothing of the program. One item that is the whole of the
 /// output was read; items of a list, or more than one, were listed. Output that is not JSON, or holds no item,
@@ -609,5 +734,42 @@ mod tests {
         // No more items of one command than there is room for.
         let many: Vec<Value> = (0..200).map(|n| json!({ "id": n, "title": "Item" })).collect();
         assert_eq!(printed("tool list", &json!(many).to_string()).len(), ITEMS);
+    }
+
+    #[test]
+    fn draft_update_extracts_and_clears_native_message_and_mail_drafts() {
+        let wa = draft_update(
+            r#"wacli draft create --to "Pak Kadek" -m "Pagi Pak Kadek""#,
+            r#"{"ok":true,"data":{"id":"+1437/62819@s.whatsapp.net","name":"Pak Kadek","text":"Pagi Pak Kadek\nTerima kasih"}}"#,
+        );
+        assert_eq!(
+            wa,
+            DraftUpdate::Set(DraftCard {
+                app: "wacli".into(),
+                id: "+1437/62819@s.whatsapp.net".into(),
+                title: "Pak Kadek".into(),
+                text: "Pagi Pak Kadek\nTerima kasih".into(),
+            })
+        );
+        let cm = draft_update(
+            "cloudmail draft edit d_123 -m 'Updated'",
+            r#"{"ok":true,"data":{"id":"d_123","subject":"Re: Renewal","body":"Sounds good."}}"#,
+        );
+        assert_eq!(
+            cm,
+            DraftUpdate::Set(DraftCard { app: "cloudmail".into(), id: "d_123".into(), title: "Re: Renewal".into(), text: "Sounds good.".into() })
+        );
+        let ic = draft_update(
+            "icloud mail draft add --quiet --reply-to t1 -m 'Friday works.'",
+            r#"{"id":"draft:77","subject":"Dinner","body":"Friday works."}"#,
+        );
+        assert_eq!(
+            ic,
+            DraftUpdate::Set(DraftCard { app: "icloud".into(), id: "mail:draft:77".into(), title: "Dinner".into(), text: "Friday works.".into() })
+        );
+        assert_eq!(draft_update("wacli draft send +1437/62819@s.whatsapp.net", r#"{"ok":true}"#), DraftUpdate::Clear);
+        assert_eq!(draft_update("cloudmail draft delete d_123 --yes", r#"{"ok":true}"#), DraftUpdate::Clear);
+        assert_eq!(draft_update("icloud mail draft send draft:77 --yes", r#"{"ok":true}"#), DraftUpdate::Clear);
+        assert_eq!(draft_update("wacli draft list --json", r#"{"ok":true,"data":[]}"#), DraftUpdate::None);
     }
 }

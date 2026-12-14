@@ -145,6 +145,37 @@ button.bar-lane-tab.active {
 }
 .bar-option-meaning { color: @om_dim_text; font-size: 0.92em; }
 
+/* Embedded unsent draft preview & inline editor during ask_question. */
+.bar-draft {
+  background: alpha(@om_text, 0.045);
+  border: 1px solid alpha(@om_border, 0.55);
+  border-radius: 14px;
+  padding: 10px 14px;
+}
+.bar-draft-title { color: @om_dim_text; font-size: 0.88em; font-weight: 600; }
+.bar-draft-body { color: @om_text; font-size: 0.96em; line-height: 1.35; }
+.bar-draft-btn {
+  background: alpha(@om_text, 0.06);
+  border: 1px solid alpha(@om_border, 0.5);
+  border-radius: 999px;
+  box-shadow: none;
+  color: @om_text;
+  font-size: 0.82em;
+  min-height: 0;
+  padding: 2px 10px;
+}
+.bar-draft-btn:hover { background: alpha(@om_text, 0.12); border-color: alpha(@om_accent, 0.6); }
+.bar-draft-btn.primary { border-color: alpha(@om_accent, 0.75); background: alpha(@om_accent, 0.16); font-weight: 600; }
+.bar-draft-editor {
+  background: alpha(@om_bg, 0.8);
+  border: 1px solid alpha(@om_accent, 0.55);
+  border-radius: 10px;
+  color: @om_text;
+  font-size: 0.95em;
+  padding: 8px 10px;
+}
+.bar-draft-editor text { background: transparent; color: @om_text; }
+
 /* What the bar shrinks to while the ghost works: the ghost, what it is doing, and a way to send it off. */
 .bar-capsule {
   background: alpha(@om_bg, 0.95);

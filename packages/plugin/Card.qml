@@ -391,6 +391,11 @@ Column {
           onClicked: card.submitMulti()
         }
         PillButton {
+          visible: card.widget.questionDraft !== null
+          text: card.words.t("card.open")
+          onClicked: card.widget.openDraft()
+        }
+        PillButton {
           text: card.widget.questionCount > 1 ? card.words.t("card.answer.open") : card.words.t("card.type")
           onClicked: card.widget.summon()
         }
@@ -402,9 +407,9 @@ Column {
       }
     }
     Plain {
-      visible: card.widget.questionSaid !== ""
+      visible: card.widget.questionDraft !== null || card.widget.questionSaid !== ""
       width: parent.width
-      text: card.widget.questionSaid
+      text: card.widget.questionDraft !== null ? card.widget.questionDraft.text : card.widget.questionSaid
       font.pixelSize: Style.font.caption
       opacity: card.faint
       wrapMode: Text.WordWrap

@@ -21,6 +21,7 @@ use ghostd::{
     abort::Abort,
     env,
     ghosts::{Ghost, GhostAddress, Tailnet},
+    sources::DraftCard,
     turn::{OwnerQuestion, StepItem, steps_of},
     xdg,
 };
@@ -162,6 +163,8 @@ struct Exchange {
     sources: Vec<Card>,
     /// What else it looked at, folded under the cards.
     also: Vec<Card>,
+    /// Unsent draft attached to a running/asking turn, if any.
+    draft: Option<DraftCard>,
 }
 
 /// One item the ghost looked at (`sources` in the transcript and the turn's stream), as its card shows it.
@@ -214,6 +217,17 @@ enum Open {
 /// The apps whose `open` command takes one of their items and shows it in their window. `icloud`'s item is
 /// `<app>:<id>`, which `icloud open` takes whole.
 const OPENS: [&str; 6] = ["cloudmail", "icloud", "lastbook", "sigcli", "tgcli", "wacli"];
+
+fn draft_app_label(app: &str) -> &'static str {
+    match app {
+        "wacli" => "WhatsApp",
+        "tgcli" => "Telegram",
+        "sigcli" => "Signal",
+        "cloudmail" => "Cloudmail",
+        "icloud" => "iCloud Mail",
+        _ => "App",
+    }
+}
 
 /// What a card opens: a file of the owner's (Recall's item is a file too), or its app's item where the app has a
 /// command for that. Nothing for a ghost on another machine, whose files and windows are not here.
@@ -301,6 +315,7 @@ struct Running {
     asked: String,
     doing: Option<String>,
     said: String,
+    draft: Option<DraftCard>,
     question_id: Option<String>,
     queued: Vec<String>,
     steering: Vec<String>,
@@ -450,6 +465,17 @@ pub struct Bar {
     question_header: gtk::Box,
     question_step: gtk::Label,
     question_label: gtk::Label,
+    /// Embedded draft card shown during `ask_question` with Open-in-app and inline Edit controls.
+    draft_box: gtk::Box,
+    draft_title: gtk::Label,
+    draft_edit_btn: gtk::Button,
+    draft_open_btn: gtk::Button,
+    draft_view_scroll: gtk::ScrolledWindow,
+    draft_view_label: gtk::Label,
+    draft_edit_box: gtk::Box,
+    draft_editor: gtk::TextView,
+    active_draft: RefCell<Option<DraftCard>>,
+    draft_editing: Cell<bool>,
     options_scroll: gtk::ScrolledWindow,
     options: gtk::Box,
     /// Quiet bottom row of the answer panel: turn counter on the left, copy button on the right.
@@ -625,12 +651,14 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
             let asked = entry["asked"].as_str().unwrap_or_default().to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let said = entry["said"].as_str().unwrap_or_default().to_string();
+            let draft = entry.get("draft").and_then(DraftCard::from_json);
             let question_id = entry["question"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
             Some(Running {
                 lane,
                 asked,
                 doing,
                 said,
+                draft,
                 question_id,
                 queued: string_array(entry, "followUp"),
                 steering: string_array(entry, "steering"),
@@ -662,6 +690,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                     failed: false,
                     sources: Vec::new(),
                     also: Vec::new(),
+                    draft: None,
                 });
             }
             // A handoff is the ghost's own housekeeping, said to no one.
@@ -694,6 +723,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                             failed: false,
                             sources: Vec::new(),
                             also: Vec::new(),
+                            draft: None,
                         }),
                     }
                 }
@@ -718,6 +748,9 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
             ex.steering = running.steering.clone();
             if !running.said.is_empty() {
                 ex.said = running.said.clone();
+            }
+            if running.draft.is_some() {
+                ex.draft = running.draft.clone();
             }
         }
     }
@@ -924,6 +957,58 @@ impl Bar {
         let question_label = line("bar-question-text");
         question_header.append(&question_step);
         question_header.append(&question_label);
+
+        let draft_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        draft_box.add_css_class("bar-draft");
+        draft_box.set_visible(false);
+        let draft_head = gtk::CenterBox::new();
+        let draft_title = gtk::Label::builder()
+            .css_classes(["bar-draft-title"])
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .valign(gtk::Align::Center)
+            .build();
+        let draft_head_btns = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let draft_edit_btn = gtk::Button::builder().label("Edit").css_classes(["bar-draft-btn"]).focus_on_click(false).build();
+        let draft_open_btn = gtk::Button::builder().label("Open").css_classes(["bar-draft-btn"]).focus_on_click(false).build();
+        draft_head_btns.append(&draft_edit_btn);
+        draft_head_btns.append(&draft_open_btn);
+        draft_head.set_start_widget(Some(&draft_title));
+        draft_head.set_end_widget(Some(&draft_head_btns));
+        let draft_view_label = gtk::Label::builder()
+            .css_classes(["bar-draft-body"])
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .build();
+        let draft_view_scroll = scrolled(&draft_view_label, true);
+        draft_view_scroll.set_max_content_height(140);
+        let draft_edit_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        draft_edit_box.set_visible(false);
+        let draft_editor = gtk::TextView::builder().css_classes(["bar-draft-editor"]).wrap_mode(gtk::WrapMode::WordChar).accepts_tab(false).build();
+        let draft_editor_scroll = scrolled(&draft_editor, true);
+        draft_editor_scroll.set_min_content_height(78);
+        draft_editor_scroll.set_max_content_height(160);
+        let draft_edit_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        draft_edit_actions.set_halign(gtk::Align::End);
+        let draft_cancel_btn = gtk::Button::builder().label("Cancel").css_classes(["bar-draft-btn"]).focus_on_click(false).build();
+        let draft_save_btn = gtk::Button::builder().label("Save draft").css_classes(["bar-draft-btn"]).focus_on_click(false).build();
+        let draft_send_btn = gtk::Button::builder()
+            .label("Send edited")
+            .css_classes(["bar-draft-btn", "primary"])
+            .tooltip_text("Ctrl+Enter")
+            .focus_on_click(false)
+            .build();
+        draft_edit_actions.append(&draft_cancel_btn);
+        draft_edit_actions.append(&draft_save_btn);
+        draft_edit_actions.append(&draft_send_btn);
+        draft_edit_box.append(&draft_editor_scroll);
+        draft_edit_box.append(&draft_edit_actions);
+        draft_box.append(&draft_head);
+        draft_box.append(&draft_view_scroll);
+        draft_box.append(&draft_edit_box);
+
         let options = gtk::Box::new(gtk::Orientation::Vertical, 4);
         options.add_css_class("bar-options");
         options.set_visible(false);
@@ -943,6 +1028,7 @@ impl Bar {
         queue.set_visible(false);
         panel.append(&queue);
         panel.append(&question_header);
+        panel.append(&draft_box);
         panel.append(&options_scroll);
         // Quiet panel footer: turn counter on the left while stepping through history, copy button on the right.
         let panel_footer = gtk::CenterBox::builder().css_classes(["bar-panel-footer"]).visible(false).build();
@@ -1056,6 +1142,16 @@ impl Bar {
             question_header,
             question_step,
             question_label,
+            draft_box,
+            draft_title,
+            draft_edit_btn,
+            draft_open_btn,
+            draft_view_scroll,
+            draft_view_label,
+            draft_edit_box,
+            draft_editor,
+            active_draft: RefCell::new(None),
+            draft_editing: Cell::new(false),
             options_scroll,
             options,
             panel_footer,
@@ -1112,6 +1208,16 @@ impl Bar {
 
         let this = bar.clone();
         bar.copy_button.connect_clicked(move |_| this.copy());
+        let this = bar.clone();
+        bar.draft_open_btn.connect_clicked(move |_| this.open_active_draft());
+        let this = bar.clone();
+        bar.draft_edit_btn.connect_clicked(move |_| this.set_draft_editing(true));
+        let this = bar.clone();
+        draft_cancel_btn.connect_clicked(move |_| this.set_draft_editing(false));
+        let this = bar.clone();
+        draft_save_btn.connect_clicked(move |_| this.submit_edited_draft(false));
+        let this = bar.clone();
+        draft_send_btn.connect_clicked(move |_| this.submit_edited_draft(true));
 
         // Clicking the prompt card moves off any highlighted option chip so typing (including digits) enters the prompt.
         let focus_prompt = gtk::GestureClick::new();
@@ -1144,6 +1250,17 @@ impl Bar {
             let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
             let other = modifiers.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK);
+            if this.draft_editing.get() {
+                if key == gdk::Key::Escape {
+                    this.set_draft_editing(false);
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter) && control && !other {
+                    this.submit_edited_draft(true);
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
             // A question's answers are numbered: while an option row is active and nothing is typed, its number picks (or toggles) it.
             // Once moved onto the prompt row (Down past the last option, or clicking the prompt), digits type normally.
             let numbered = key.to_unicode().and_then(|key| key.to_digit(10)).and_then(|digit| (digit as usize).checked_sub(1));
@@ -1282,6 +1399,7 @@ impl Bar {
         let status_h = if self.status.get_visible() { self.status.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let queue_h = if self.queue.get_visible() { self.queue.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let qhead_h = if self.question_header.get_visible() { self.question_header.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
+        let draft_h = if self.draft_box.get_visible() { self.draft_box.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let options_natural = if self.options.get_visible() { self.options.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let footer_h = if self.panel_footer.get_visible() { self.panel_footer.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let scroll_visible = self.scroll.get_visible();
@@ -1294,14 +1412,23 @@ impl Bar {
             self.status.get_visible(),
             self.queue.get_visible(),
             self.question_header.get_visible(),
+            self.draft_box.get_visible(),
             self.options.get_visible(),
             self.panel_footer.get_visible(),
         ]
         .into_iter()
         .filter(|visible| *visible)
         .count() as i32;
-        let fixed_h =
-            PANEL_CHROME_Y + PANEL_GAP * (visible_sections - 1).max(0) + lanes_h + asked_h + steps_h + status_h + queue_h + qhead_h + footer_h;
+        let fixed_h = PANEL_CHROME_Y
+            + PANEL_GAP * (visible_sections - 1).max(0)
+            + lanes_h
+            + asked_h
+            + steps_h
+            + status_h
+            + queue_h
+            + qhead_h
+            + draft_h
+            + footer_h;
         let (sources_cap, options_cap, scroll_cap) =
             panel_heights(high, self.window.is_layer_window(), prompt_h, fixed_h, sources_natural, options_natural, scroll_visible);
         let set_scroll_bounds = |scroller: &gtk::ScrolledWindow, min_h: i32, max_h: i32| {
@@ -1546,12 +1673,94 @@ impl Bar {
         self.question_header.set_visible(false);
         self.set_label(&self.question_step, "");
         self.set_label(&self.question_label, "");
+        self.set_draft(None);
         if self.machines.borrow().is_empty() {
             omui::clear(&self.options);
             self.options.set_visible(false);
             self.offered.borrow_mut().clear();
         }
         self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+    }
+
+    /// Show or hide the embedded draft preview card (with Open-in-app and inline Edit controls).
+    fn set_draft(&self, draft: Option<DraftCard>) {
+        if *self.active_draft.borrow() == draft {
+            if draft.is_some() {
+                self.draft_edit_btn.set_visible(self.has_question() && !self.draft_editing.get());
+            }
+            return;
+        }
+        self.draft_editing.set(false);
+        self.draft_edit_box.set_visible(false);
+        *self.active_draft.borrow_mut() = draft.clone();
+        let Some(draft) = draft else {
+            self.draft_box.set_visible(false);
+            self.draft_view_label.set_text("");
+            return;
+        };
+        let card_stub = Card { app: draft.app.clone(), id: draft.id.clone(), title: draft.title.clone(), about: String::new(), text: String::new() };
+        let title = format!("{} Draft · {}", glyph(&card_stub), draft.title);
+        self.draft_title.set_text(&title);
+        self.draft_view_label.set_text(&draft.text);
+        self.draft_view_scroll.set_visible(true);
+        let can_open = self.machine.borrow().is_none() && matches!(here(&card_stub), Some(Open::Item(_, _)));
+        self.draft_open_btn.set_label(&format!("Open in {}", draft_app_label(&draft.app)));
+        self.draft_open_btn.set_visible(can_open);
+        self.draft_edit_btn.set_visible(self.has_question());
+        self.draft_box.set_visible(true);
+    }
+
+    fn set_draft_editing(self: &Rc<Self>, editing: bool) {
+        if editing {
+            let Some(draft) = self.active_draft.borrow().clone() else { return };
+            self.draft_editing.set(true);
+            self.draft_editor.buffer().set_text(&draft.text);
+            self.draft_view_scroll.set_visible(false);
+            self.draft_edit_btn.set_visible(false);
+            self.draft_edit_box.set_visible(true);
+            self.shape();
+            self.draft_editor.grab_focus();
+        } else {
+            self.draft_editing.set(false);
+            self.draft_edit_box.set_visible(false);
+            self.draft_view_scroll.set_visible(self.active_draft.borrow().is_some());
+            self.draft_edit_btn.set_visible(self.active_draft.borrow().is_some() && self.has_question());
+            self.shape();
+            if self.entry.get_visible() {
+                self.entry.grab_focus_without_selecting();
+            }
+        }
+    }
+
+    fn open_active_draft(self: &Rc<Self>) {
+        if self.machine.borrow().is_some() {
+            return;
+        }
+        let Some(draft) = self.active_draft.borrow().clone() else { return };
+        let card_stub = Card { app: draft.app, id: draft.id, title: draft.title, about: String::new(), text: String::new() };
+        if let Some(Open::Item(app, id)) = here(&card_stub) {
+            let _ = gio::Subprocess::newv(
+                &[OsStr::new(&app), OsStr::new("open"), OsStr::new(&id)],
+                gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+            );
+            self.put_away();
+        }
+    }
+
+    fn submit_edited_draft(self: &Rc<Self>, send_now: bool) {
+        let buffer = self.draft_editor.buffer();
+        let edited = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().to_string();
+        if edited.is_empty() || !self.has_question() {
+            return;
+        }
+        self.draft_editing.set(false);
+        self.draft_edit_box.set_visible(false);
+        let reply = if send_now {
+            format!("Update the draft to this exact text and send it:\n\n{edited}")
+        } else {
+            format!("Update the draft to this exact text and keep it as a draft (do not send):\n\n{edited}")
+        };
+        self.record_step_answer(Vec::new(), Some(reply));
     }
 
     /// What the capsule says: urgent red when asking or stuck, yellow while working.
@@ -1698,12 +1907,14 @@ impl Bar {
             self.failed.set(false);
             self.set_label(&self.asked, &exchange.asked);
             self.set_said(said);
+            self.set_draft(exchange.draft.clone());
             self.set_cards(&[], &[]);
             self.set_note(&running_note(exchange), false);
             self.set_queue(&exchange.lane, &exchange.queued, &exchange.steering);
             self.shape();
             return;
         }
+        self.set_draft(None);
         self.set_queue("", &[], &[]);
         self.failed.set(exchange.failed);
         self.set_label(&self.asked, &exchange.asked);
@@ -1886,6 +2097,7 @@ impl Bar {
             self.queue.upcast_ref(),
             self.sources.upcast_ref(),
             self.question_header.upcast_ref(),
+            self.draft_box.upcast_ref(),
             self.options.upcast_ref(),
         ]
         .iter()
@@ -2259,7 +2471,12 @@ impl Bar {
         // A live mid-turn `ask_question` waiting from another client: present it right in the bar unless the owner
         // explicitly stepped onto a different exchange to read earlier history.
         if !browsing_other_exchange && let Some(question) = live_question {
+            let q_draft =
+                q_lane.and_then(|ql| active_lanes.iter().find(|r| r.lane == ql)).or_else(|| active_lanes.first()).and_then(|r| r.draft.clone());
             self.show_question(question);
+            if q_draft.is_some() {
+                self.set_draft(q_draft);
+            }
         } else {
             self.clear_question();
         }
@@ -2354,6 +2571,9 @@ impl Bar {
         self.set_label(&self.question_step, &step_label);
         self.set_label(&self.question_label, &q_text);
         self.question_header.set_visible(true);
+        if self.active_draft.borrow().is_some() {
+            self.draft_edit_btn.set_visible(!self.draft_editing.get());
+        }
 
         omui::clear(&self.options);
         let mut labels = Vec::with_capacity(options.len());
@@ -2977,9 +3197,17 @@ impl Bar {
                     self.note(&call_shown(event), false);
                 }
             }
+            "draft" => {
+                self.set_draft(event.get("draft").and_then(DraftCard::from_json));
+                self.shape();
+            }
             "question" => {
                 if let Some(question) = OwnerQuestion::from_json(&event["question"]) {
                     self.show_question(question);
+                    if let Some(draft) = event.get("draft").and_then(DraftCard::from_json) {
+                        self.set_draft(Some(draft));
+                        self.shape();
+                    }
                 }
             }
             "question_answered" => {
@@ -3118,6 +3346,7 @@ mod tests {
             failed,
             sources: Vec::new(),
             also: Vec::new(),
+            draft: None,
         };
         assert_eq!(
             exchanges_of(&transcript, &[]),
@@ -3147,6 +3376,7 @@ mod tests {
             asked: "Refactor auth".into(),
             doing: Some("Running cargo test".into()),
             said: "Draft ready to send.".into(),
+            draft: None,
             question_id: None,
             queued: vec!["And the docs".into()],
             steering: Vec::new(),
@@ -3384,6 +3614,7 @@ mod tests {
             failed: false,
             sources: Vec::new(),
             also: Vec::new(),
+            draft: None,
         };
         // Window slid forward by 1 when a new running turn appended: `e2` moved from index 1 -> 0.
         let shifted = vec![mk("e2", "main", "Prev", false), mk("e3", "l2", "Running", true)];
