@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 const LLAMA_PROBE_TTL: Duration = Duration::from_secs(5);
 const DEFAULT_CONTEXT_WINDOW: u64 = 32_768;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+const BASH_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
+const MAX_LOCAL_ROUNDS: usize = 40;
+const ROUND_WARN_REMAINING: usize = 5;
 const MAX_ERROR_BODY: u64 = 64 * 1024;
 const MAX_RETRIES: usize = 2;
 const LATEST_CHARS: usize = 4_000;
@@ -299,8 +302,52 @@ fn history_char_budget(context_tokens: u64, persona: &str) -> usize {
     available_tokens.saturating_mul(3)
 }
 
+/// Default calibrated reasoning effort for local models whose templates accept `reasoning_effort`.
+/// Inkling 2 Mini defaults to high effort unless calibrated; `"low"` matches accuracy at ~40% fewer tokens.
+fn default_reasoning_effort(endpoint: &LocalEndpoint) -> Option<&'static str> {
+    let is_inkling = endpoint.model_id.to_ascii_lowercase().contains("inkling") || endpoint.name.to_ascii_lowercase().contains("inkling");
+    is_inkling.then_some("low")
+}
+
+/// Prefix `msg` with a one-line notice when earlier turns were omitted, preserving strict user/assistant role
+/// alternation and multimodal content arrays.
+fn prepend_omission_notice(msg: &mut Value, context_tokens: u64) {
+    const PREFIX: &str = "[Earlier conversation turns were omitted";
+    let ctx = if context_tokens == 0 { DEFAULT_CONTEXT_WINDOW } else { context_tokens };
+    let marker = format!("{PREFIX} to fit the {ctx}-token context window.]");
+    match msg.get_mut("content") {
+        Some(Value::String(text)) => {
+            if !text.starts_with(PREFIX) {
+                *text = if text.is_empty() { marker } else { format!("{marker}\n\n{text}") };
+            }
+        }
+        Some(Value::Array(parts)) => {
+            let already = parts.iter().any(|p| {
+                p.get("type").and_then(Value::as_str) == Some("text") && p.get("text").and_then(Value::as_str).is_some_and(|t| t.starts_with(PREFIX))
+            });
+            if !already {
+                parts.insert(0, json!({ "type": "text", "text": marker }));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Trim `messages` to `budget`, annotating the first kept user turn when earlier turns were omitted so the model
+/// sees the real context boundary rather than losing history silently.
+fn fit_history_window(messages: Vec<Value>, budget: usize, context_tokens: u64) -> Vec<Value> {
+    let before = messages.len();
+    let mut trimmed = newest(messages, budget);
+    if trimmed.len() < before
+        && let Some(first) = trimmed.first_mut()
+    {
+        prepend_omission_notice(first, context_tokens);
+    }
+    trimmed
+}
+
 /// Core multi-round local tool loop: replays history within a sliding window, streams each round,
-/// executes any requested tool calls, and loops until the model finishes or the turn is aborted.
+/// executes any requested tool calls, and loops until the model finishes, hits the hard round backstop, or aborts.
 pub(crate) fn run_local_loop(
     endpoint: &LocalEndpoint,
     owner_home: &Path,
@@ -310,10 +357,11 @@ pub(crate) fn run_local_loop(
     let mut budget = history_char_budget(endpoint.context, &input.persona);
     let mut messages = input.history.clone();
     messages.push(openai_user_message(&input.cwd, &input.prompt));
-    messages = newest(messages, budget);
+    messages = fit_history_window(messages, budget, endpoint.context);
 
     let tools = local_tools();
     let mut include_stream_options = true;
+    let mut reasoning_effort = default_reasoning_effort(endpoint);
     let mut round = 0usize;
     struct SpillCleanup(Vec<PathBuf>);
     impl Drop for SpillCleanup {
@@ -330,28 +378,47 @@ pub(crate) fn run_local_loop(
             return Ok(());
         }
         round += 1;
+        if round > MAX_LOCAL_ROUNDS {
+            return Err(format!("Stopped after {MAX_LOCAL_ROUNDS} tool rounds without a final answer."));
+        }
         if characters(&messages) > budget {
-            messages = newest(messages, budget);
+            messages = fit_history_window(messages, budget, endpoint.context);
         }
 
         let mut overflow_retries = 0usize;
         let reply = loop {
-            match stream_round_with_retry(endpoint, &input.persona, &messages, &tools, include_stream_options, round, &input.abort, on_event) {
+            match stream_round_with_retry(
+                endpoint,
+                &input.persona,
+                &messages,
+                &tools,
+                include_stream_options,
+                reasoning_effort,
+                round,
+                &input.abort,
+                on_event,
+            ) {
                 Ok(reply) => break reply,
                 Err(StreamError::UnsupportedStreamOptions) if include_stream_options => {
                     include_stream_options = false;
+                }
+                Err(StreamError::UnsupportedReasoningEffort) if reasoning_effort.is_some() => {
+                    reasoning_effort = None;
                 }
                 Err(StreamError::ContextOverflow(detail)) => {
                     if overflow_retries < 2 && messages.len() > 1 {
                         overflow_retries += 1;
                         let current = characters(&messages);
                         budget = (budget.min(current) * 3) / 5;
-                        let mut trimmed = newest(messages.clone(), budget.max(1));
+                        let mut trimmed = fit_history_window(messages.clone(), budget.max(1), endpoint.context);
                         // If one huge message prevented shrinking by char budget alone, drop the oldest turn directly.
-                        if trimmed.len() == messages.len()
+                        if trimmed.len() >= messages.len()
                             && let Some(next_user) = messages.iter().skip(1).position(|m| m["role"] == "user")
                         {
                             trimmed = messages[next_user + 1..].to_vec();
+                            if let Some(first) = trimmed.first_mut() {
+                                prepend_omission_notice(first, endpoint.context);
+                            }
                         }
                         if trimmed.len() < messages.len() {
                             messages = trimmed;
@@ -360,7 +427,7 @@ pub(crate) fn run_local_loop(
                     }
                     return Err(format!("{NO_FIT} ({detail})."));
                 }
-                Err(StreamError::UnsupportedStreamOptions) => {
+                Err(StreamError::UnsupportedStreamOptions | StreamError::UnsupportedReasoningEffort) => {
                     return Err("Local model server rejected request options.".to_string());
                 }
                 Err(StreamError::Aborted) => return Ok(()),
@@ -398,7 +465,9 @@ pub(crate) fn run_local_loop(
         let content_val = if reply.text.is_empty() { Value::Null } else { Value::String(reply.text) };
         messages.push(json!({ "role": "assistant", "content": content_val, "tool_calls": wire_calls }));
 
-        for (call, args, parse_err) in parsed_calls {
+        let total_calls = parsed_calls.len();
+        let rounds_left = MAX_LOCAL_ROUNDS.saturating_sub(round);
+        for (call_idx, (call, args, parse_err)) in parsed_calls.into_iter().enumerate() {
             if input.abort.is_aborted() {
                 return Ok(());
             }
@@ -408,7 +477,13 @@ pub(crate) fn run_local_loop(
             } else {
                 execute_local_tool(&call.id, &call.name, &args, owner_home, input, &mut spills.0, on_event)
             };
-            let model_output = tool_model_content(&call.name, &display_output, is_error);
+            let mut model_output = tool_model_content(&call.name, &display_output, is_error);
+            if call_idx + 1 == total_calls && rounds_left > 0 && rounds_left <= ROUND_WARN_REMAINING {
+                if !model_output.is_empty() && !model_output.ends_with('\n') {
+                    model_output.push('\n');
+                }
+                model_output.push_str(&format!("[Tool-round budget: {rounds_left} left; wrap up and report what is done or blocked.]"));
+            }
             on_event(PassEvent::ToolEnd { id: call.id.clone(), is_error, output: display_output });
             messages.push(json!({
                 "role": "tool",
@@ -450,6 +525,7 @@ enum StreamError {
     Aborted,
     ContextOverflow(String),
     UnsupportedStreamOptions,
+    UnsupportedReasoningEffort,
     Other(String),
 }
 
@@ -498,13 +574,14 @@ fn stream_round_with_retry(
     messages: &[Value],
     tools: &Value,
     include_stream_options: bool,
+    reasoning_effort: Option<&str>,
     round: usize,
     abort: &Abort,
     on_event: &mut dyn FnMut(PassEvent),
 ) -> Result<RoundReply, StreamError> {
     let mut attempt = 0usize;
     loop {
-        match stream_round_once(endpoint, persona, messages, tools, include_stream_options, round, abort, on_event) {
+        match stream_round_once(endpoint, persona, messages, tools, include_stream_options, reasoning_effort, round, abort, on_event) {
             Ok(reply) => return Ok(reply),
             Err(StreamOutcome::Fatal(err)) => return Err(err),
             Err(StreamOutcome::Retryable(why)) if attempt < MAX_RETRIES && !abort.is_aborted() => {
@@ -533,6 +610,7 @@ fn stream_round_once(
     messages: &[Value],
     tools: &Value,
     include_stream_options: bool,
+    reasoning_effort: Option<&str>,
     round: usize,
     abort: &Abort,
     on_event: &mut dyn FnMut(PassEvent),
@@ -557,6 +635,9 @@ fn stream_round_once(
     });
     if include_stream_options {
         payload["stream_options"] = json!({ "include_usage": true });
+    }
+    if let Some(effort) = reasoning_effort {
+        payload["reasoning_effort"] = json!(effort);
     }
     let body = serde_json::to_vec(&payload).map_err(|e| StreamOutcome::Fatal(StreamError::Other(format!("Failed to encode request: {e}"))))?;
 
@@ -590,6 +671,9 @@ fn stream_round_once(
         let detail = extract_http_error(&text, status);
         if status == 400 && detail.to_ascii_lowercase().contains("stream_options") {
             return Err(StreamOutcome::Fatal(StreamError::UnsupportedStreamOptions));
+        }
+        if status == 400 && detail.to_ascii_lowercase().contains("reasoning_effort") {
+            return Err(StreamOutcome::Fatal(StreamError::UnsupportedReasoningEffort));
         }
         if matches!(status, 400 | 413) && looks_like_context_overflow(&detail) {
             return Err(StreamOutcome::Fatal(StreamError::ContextOverflow(detail)));
@@ -1015,7 +1099,7 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Ve
             cwd: &input.cwd,
             env: &input.env,
             abort: &input.abort,
-            timeout: None,
+            timeout: Some(BASH_TOOL_TIMEOUT),
             stdin: None,
             merge_stderr: true,
             tick: false,
@@ -1058,10 +1142,14 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Ve
     let is_error = exit.code != Some(0);
     let mut display = bound_bash_output_with_spill(&cleaned, Some(spills));
     if is_error && !input.abort.is_aborted() {
-        let suffix = match (exit.code, exit.signal) {
-            (Some(code), _) => format!("[exit {code}]"),
-            (None, Some(sig)) => format!("[sig {sig}]"),
-            (None, None) => "[failed]".to_string(),
+        let suffix = if exit.timed_out {
+            format!("[timed out after {}s]", BASH_TOOL_TIMEOUT.as_secs())
+        } else {
+            match (exit.code, exit.signal) {
+                (Some(code), _) => format!("[exit {code}]"),
+                (None, Some(sig)) => format!("[sig {sig}]"),
+                (None, None) => "[failed]".to_string(),
+            }
         };
         if !display.is_empty() && !display.ends_with('\n') {
             display.push('\n');
@@ -1672,5 +1760,41 @@ mod tests {
         let (err, slice) = run_read_file(&json!({ "path": "long.txt", "start_line": 201, "end_line": 203 }), &scratch.0, &scratch.0);
         assert!(!err);
         assert_eq!(slice, "[L201-203/250]\nrow-201\nrow-202\nrow-203");
+    }
+
+    #[test]
+    fn resource_signals_expose_history_trim_and_inkling_effort() {
+        let msgs = vec![
+            json!({ "role": "user", "content": "a".repeat(200) }),
+            json!({ "role": "assistant", "content": "b".repeat(200) }),
+            json!({ "role": "user", "content": "latest" }),
+        ];
+        let full = fit_history_window(msgs.clone(), 10_000, 32_768);
+        assert_eq!(full.len(), 3);
+        let trimmed = fit_history_window(msgs, 50, 32_768);
+        assert_eq!(trimmed.len(), 1);
+        let content = trimmed[0]["content"].as_str().unwrap();
+        assert!(content.contains("Earlier conversation turns were omitted") && content.contains("32768"));
+        assert!(content.ends_with("\n\nlatest"));
+
+        let multimodal = vec![
+            json!({ "role": "user", "content": "a".repeat(200) }),
+            json!({ "role": "user", "content": [{ "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } }, { "type": "text", "text": "describe" }] }),
+        ];
+        let mm_trimmed = fit_history_window(multimodal, 50, 32_768);
+        assert_eq!(mm_trimmed.len(), 1);
+        let parts = mm_trimmed[0]["content"].as_array().unwrap();
+        assert!(parts[0]["text"].as_str().is_some_and(|s| s.contains("Earlier conversation turns were omitted")));
+
+        let inkling = LocalEndpoint {
+            url: "http://127.0.0.1:8080/v1".into(),
+            api_key: None,
+            model_id: "inkling-2-mini".into(),
+            name: "Inkling 2 Mini".into(),
+            context: 65_536,
+        };
+        let other = LocalEndpoint { model_id: "qwen3".into(), name: "Qwen3".into(), ..inkling.clone() };
+        assert_eq!(default_reasoning_effort(&inkling), Some("low"));
+        assert_eq!(default_reasoning_effort(&other), None);
     }
 }
