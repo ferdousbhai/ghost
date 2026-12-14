@@ -35,6 +35,9 @@ use std::thread::JoinHandle;
 /// Sidecar inside `conversation/` holding the `agy` ACP session UUID for resume.
 pub const SESSION_FILE: &str = ".agy-session";
 
+/// Clear message when `agy acp` has no fetched model catalog (e.g. started offline) and rejects `session/set_model`.
+const AGY_MODEL_LIST_UNREACHABLE: &str = "agy could not reach its model list (offline or not signed in).";
+
 /// Locate the agent binary (`$GHOST_AGENT` override, else `agy` on `PATH`).
 pub fn find_agent(env: &Env) -> Option<PathBuf> {
     if let Some(explicit) = var(env, "GHOST_AGENT") {
@@ -202,6 +205,11 @@ fn looks_like_missing_conversation(msg: &str) -> bool {
         && (lower.contains("not found") || lower.contains("unknown") || lower.contains("does not exist"))
 }
 
+fn looks_like_unknown_model(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unknown model") || lower.contains("model not found")
+}
+
 fn format_rpc_error(error: &Value) -> String {
     let code = error["code"].as_i64();
     let msg = error["message"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -321,6 +329,7 @@ struct AcpClient {
     loaded_persona: String,
     applied_model: Option<String>,
     default_model_id: Option<String>,
+    has_model_catalog: bool,
 }
 
 impl AcpClient {
@@ -360,6 +369,7 @@ impl AcpClient {
             loaded_persona: String::new(),
             applied_model: None,
             default_model_id: None,
+            has_model_catalog: false,
         };
 
         client.call_control(
@@ -530,6 +540,7 @@ impl AcpClient {
             }
             if let Some((sid, res)) = opened {
                 meta.lock().unwrap().ingest_session(&res);
+                self.has_model_catalog = res["models"]["availableModels"].as_array().is_some_and(|a| !a.is_empty());
                 self.default_model_id = res["models"]["currentModelId"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
                 self.session_id = Some(sid.clone());
                 self.loaded_persona = persona.to_string();
@@ -543,8 +554,13 @@ impl AcpClient {
         let desired = chosen_model.map(str::to_string);
         if desired != self.applied_model {
             let target = desired.as_deref().or(self.default_model_id.as_deref());
-            if let Some(model_id) = target {
-                self.call_control("session/set_model", json!({ "sessionId": sid, "modelId": model_id }), meta, abort)?;
+            if let Some(model_id) = target
+                && let Err(err) = self.call_control("session/set_model", json!({ "sessionId": sid, "modelId": model_id }), meta, abort)
+            {
+                if !self.has_model_catalog && looks_like_unknown_model(&err) {
+                    return Err(AGY_MODEL_LIST_UNREACHABLE.to_string());
+                }
+                return Err(err);
             }
             self.applied_model = desired;
         }
@@ -825,14 +841,14 @@ impl AgyBackend {
         documents: &Path,
         env: &Env,
         meta: &Arc<Mutex<AcpMeta>>,
-    ) -> Result<&'a mut AcpClient, String> {
+    ) -> Result<(&'a mut AcpClient, bool), String> {
         let reuse = guard.as_mut().is_some_and(|c| c.is_alive() && c.agent_path == agent && c.cwd == cwd && c.documents_dir == documents);
         if !reuse {
             *guard = None;
             let spawned = AcpClient::spawn(agent, cwd, documents, env, meta)?;
             *guard = Some(spawned);
         }
-        Ok(guard.as_mut().expect("just connected"))
+        Ok((guard.as_mut().expect("just connected"), reuse))
     }
 
     #[cfg(test)]
@@ -855,19 +871,31 @@ impl AgyBackend {
         let slot = self.clients.slot(&input.lane);
         let mut guard = slot.lock().unwrap();
 
-        let client = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
+        let (client, reused) = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
         let session_id = match client.ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort)) {
             Ok(Some(sid)) => sid,
             Ok(None) => return Err("Could not open an ACP session.".to_string()),
-            Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
-                // Transparently respawn once if an idle ACP subprocess died before handling this pass.
+            Err(err) if !input.abort.is_aborted() && (!client.is_alive() || (reused && err == AGY_MODEL_LIST_UNREACHABLE)) => {
+                // Transparently respawn once if an idle ACP subprocess died or was warmed offline with an empty catalog.
                 *guard = None;
-                let fresh = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
-                fresh
-                    .ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort))?
-                    .ok_or_else(|| "Could not open an ACP session.".to_string())?
+                let (fresh, _) = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
+                match fresh.ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort)) {
+                    Ok(Some(sid)) => sid,
+                    Ok(None) => return Err("Could not open an ACP session.".to_string()),
+                    Err(err) => {
+                        if err == AGY_MODEL_LIST_UNREACHABLE {
+                            *guard = None;
+                        }
+                        return Err(err);
+                    }
+                }
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if err == AGY_MODEL_LIST_UNREACHABLE {
+                    *guard = None;
+                }
+                return Err(err);
+            }
         };
 
         let result = guard.as_mut().expect("connected").run_prompt(&session_id, prompt_text, input, &self.meta, on_event);
@@ -911,8 +939,11 @@ impl AgyBackend {
         let documents = documents_dir(&self.env, &self.owner_home);
         let slot = self.clients.slot(crate::lanes::PRIMARY_LANE);
         let mut guard = slot.lock().unwrap();
-        if let Ok(client) = Self::ensure_connected(&mut guard, &agent, cwd, &documents, &self.env, &self.meta) {
-            let _ = client.ensure_session(SESSION_FILE, persona, model_id, false, &self.meta, None);
+        if let Ok((client, _)) = Self::ensure_connected(&mut guard, &agent, cwd, &documents, &self.env, &self.meta) {
+            let ready = client.ensure_session(SESSION_FILE, persona, model_id, false, &self.meta, None).is_ok() && client.has_model_catalog;
+            if !ready {
+                *guard = None;
+            }
         }
     }
 
@@ -1362,5 +1393,98 @@ for msg in requests:
         assert_eq!(b64_standard(b"fo"), "Zm8=");
         assert_eq!(b64_standard(b"foo"), "Zm9v");
         assert_eq!(b64_standard(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn offline_empty_model_catalog_explains_reachability_retires_stale_worker_and_preserves_real_unknown_models() {
+        let scratch = Scratch::new();
+        let mode_file = scratch.0.join("mode.txt");
+        let spawn_log = scratch.0.join("spawns.txt");
+        let stub = write_script(
+            &scratch.0,
+            "fake-agy-offline",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, pathlib, sys
+mode = pathlib.Path({mode:?}).read_text().strip()
+with open({spawns:?}, "a") as f:
+    f.write(mode + "\n")
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m in ("session/new", "session/resume"):
+        res = {{"sessionId": "s-offline"}}
+        if mode == "online":
+            res["models"] = {{
+                "availableModels": [{{"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"}}],
+                "currentModelId": "gemini-4-neon-xhigh",
+            }}
+        emit({{"jsonrpc": "2.0", "id": rid, "result": res}})
+    elif m == "session/set_model":
+        wanted = msg["params"]["modelId"]
+        if mode == "online" and wanted == "gemini-4-neon-xhigh":
+            emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+        else:
+            emit({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32602, "message": f"Unknown model ID: {{wanted}}"}}}})
+    elif m == "session/prompt":
+        emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "s-offline", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "online ok"}}, "messageId": "m1"}}}}}})
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+    elif rid is not None:
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+"#,
+                mode = mode_file.to_string_lossy(),
+                spawns = spawn_log.to_string_lossy(),
+            ),
+        );
+        let env = Env::from([("GHOST_AGENT".into(), stub.to_string_lossy().into_owned()), ("PATH".into(), "/usr/bin:/bin".into())]);
+        let backend = AgyBackend::new(env.clone(), scratch.0.clone());
+        let conv = scratch.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+        let input = PassInput {
+            prompt: "Daily review".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            persona: String::new(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+
+        // 1. Offline warm_session and turn: empty model catalog translates misleading `Unknown model ID` and retires the offline worker.
+        std::fs::write(&mode_file, "offline").unwrap();
+        write_session_file(&conv, SESSION_FILE, "s-offline");
+        backend.warm_session(&conv, "", Some("gemini-4-neon-xhigh"));
+        let err = backend.turn(Some("gemini-4-neon-xhigh"), &input, &mut |_| {}).unwrap_err();
+        assert_eq!(err, AGY_MODEL_LIST_UNREACHABLE);
+
+        // 2. Network returns: next turn spawns a fresh online `agy acp` and succeeds instead of reusing a stale offline worker.
+        std::fs::write(&mode_file, "online").unwrap();
+        let mut text = String::new();
+        backend
+            .turn(Some("gemini-4-neon-xhigh"), &input, &mut |ev| {
+                if let PassEvent::Text { delta, .. } = ev {
+                    text.push_str(&delta);
+                }
+            })
+            .unwrap();
+        assert_eq!(text, "online ok");
+
+        // 3. Online with a genuinely bogus model ID: real `Unknown model ID` error still surfaces.
+        let bad = backend.turn(Some("nonexistent-model"), &input, &mut |_| {}).unwrap_err();
+        assert!(bad.contains("Unknown model ID: nonexistent-model"), "{bad}");
+
+        let spawns: Vec<String> = std::fs::read_to_string(&spawn_log).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(spawns, vec!["offline", "offline", "online"]);
+        backend.shut_down();
     }
 }
