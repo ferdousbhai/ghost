@@ -102,6 +102,11 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(card.contains(r#"glyph: fyRow.entry.kind === "reminder" ? "󰄬" : fyRow.entry.canArchive === true ? "󱉚" : "󰅖""#));
     assert!(widget.contains(r#"actingForYou.command = ["ghost", "for-you", "act", "-q", "--", cleanId, cleanAction]"#));
     assert!(widget.contains(r#"undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]"#));
+    assert!(
+        widget
+            .contains(r#"handlingForYou.command = ["ghost", "say", "--aside", "-q", "--", "Handle all For you items: follow `ghost help review`."]"#)
+    );
+    assert!(card.contains("card.widget.handleAllForYou()"));
     // Visible Ask Ghost icon prefills ghost-bar (never hidden right-click auto-sending `ghost say`).
     assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--prefill", "Regarding For you item " + cleanId + ": "]"#));
     assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--lane", clean]"#));

@@ -567,6 +567,7 @@ function renderForYou(host, data) {
   }
   const filtered = Number(data?.filteredCount) || 0;
   title.textContent = `For you · ${items.length}` + (filtered > 0 ? ` (${filtered} filtered)` : "");
+  $("for-you-handle-all").hidden = items.length === 0;
   const nodes = items.slice(0, 12).map((item) => {
     const row = el("div", "fy-item");
     const body = el("button", "fy-body");
@@ -1417,6 +1418,7 @@ async function send(host, message, unlock, opts = {}) {
     }
   }
   const body = { prompt: message };
+  if (opts.aside) body.aside = true;
   if (opts.viewingLane) body.viewingLane = opts.viewingLane;
   if (opts.queueIfBusy) body.queueIfBusy = true;
   let response;
@@ -1464,7 +1466,7 @@ async function send(host, message, unlock, opts = {}) {
     else scheduleDraw();
   };
   const clearComposer = () => {
-    if (route === host) {
+    if (!opts.keepComposer && route === host) {
       prompt.value = "";
       grow();
       clearTray();
@@ -1539,6 +1541,26 @@ prompt.onkeydown = (event) => {
   }
 };
 $("composer").onsubmit = (event) => { event.preventDefault(); submit().catch(show); };
+$("for-you-handle-all").onclick = (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  if (sending || !route || !owner()) return;
+  const host = route;
+  $("for-you").open = false;
+  sending = true;
+  let unlocked = false;
+  const unlock = () => {
+    if (unlocked) return;
+    unlocked = true;
+    sending = false;
+    refresh();
+  };
+  show("");
+  refresh();
+  send(host, "Handle all For you items: follow `ghost help review`.", unlock, { aside: true, keepComposer: true })
+    .catch(show)
+    .finally(unlock);
+};
 $("for-you-refresh").onclick = (event) => {
   event.preventDefault();
   event.stopPropagation();

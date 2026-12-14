@@ -592,6 +592,35 @@ BarWidget {
     undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]
     undoingForYou.running = true
   }
+  // Launch Ghost's built-in For you review in a parallel aside lane (`ghost help review` preps safely
+  // and asks once via ask_question before sending or mutating anything). Static prompt only: never interpolates item text.
+  readonly property bool forYouHandling: handlingForYou.running
+  Process {
+    id: handlingForYou
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        var msg = String(text || "").trim().replace(/\s+/g, " ")
+        if (msg !== "") handlingForYou.lastErr = root.clipped(msg, 160)
+      }
+    }
+    onExited: function(code) {
+      if (code !== 0) {
+        root.forYouError = handlingForYou.lastErr || ("Handle all failed (exit " + code + ")")
+      } else {
+        root.forYouError = ""
+      }
+      if (root.popupOpen) loadingForYou.running = true
+    }
+  }
+  function handleAllForYou() {
+    if (!fresh || forYouCount <= 0 || answering === "" || handlingForYou.running) return
+    forYouError = ""
+    handlingForYou.lastErr = ""
+    close()
+    handlingForYou.command = ["ghost", "say", "--aside", "-q", "--", "Handle all For you items: follow `ghost help review`."]
+    handlingForYou.running = true
+  }
   // Open ghost-bar prefilled with only the validated item id so the owner states what to do
   // without ever placing untrusted item text into a command or auto-sending a prompt.
   Process { id: launchingBar }

@@ -669,6 +669,12 @@ Column {
         spacing: Style.space(8)
 
         PillButton {
+          visible: card.widget.forYouCount > 0 && card.widget.answering !== ""
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.widget.forYouHandling ? "…" : card.words.t("card.foryou.handleAll")
+          onClicked: card.widget.handleAllForYou()
+        }
+        PillButton {
           visible: card.widget.unreadLanes.length === 0
           anchors.verticalCenter: parent.verticalCenter
           text: card.words.t("card.chat")
