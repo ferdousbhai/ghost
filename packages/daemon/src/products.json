@@ -77,6 +77,16 @@
       "site": "/lastbook"
     },
     {
+      "id": "algorave",
+      "need": "Native live-coding music studio with Strudel Web Audio, a time-aware AI DJ (local model or default Omarchy agent) and agent CLI",
+      "name": "Algorave",
+      "source": "https://github.com/ferdousbhai/algorave",
+      "cli": "algorave",
+      "skill": "algorave",
+      "install": "curl -fsSL https://ferdousbhai.com/algorave/install.sh | sudo bash",
+      "site": "/algorave"
+    },
+    {
       "id": "omdrop",
       "need": "AirDrop with nearby Apple devices",
       "name": "Omdrop",
