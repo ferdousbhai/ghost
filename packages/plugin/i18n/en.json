@@ -20,6 +20,7 @@
   "card.chat": "Chat",
   "card.foryou": { "one": "%1 item for you", "other": "%1 items for you" },
   "card.foryou.handleAll": "Handle all",
+  "card.foryou.handling": "Handling…",
   "card.foryou.ask": "Ask Ghost",
   "card.foryou.snooze": "Snooze 24h",
   "card.foryou.done": "Mark done",

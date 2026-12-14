@@ -721,7 +721,8 @@ Column {
         PillButton {
           visible: card.widget.forYouCount > 0 && card.widget.answering !== ""
           anchors.verticalCenter: parent.verticalCenter
-          text: card.widget.forYouHandling ? "…" : card.words.t("card.foryou.handleAll")
+          opacity: card.widget.forYouHandling ? card.faint : 1
+          text: card.widget.forYouHandling ? card.words.t("card.foryou.handling") : card.words.t("card.foryou.handleAll")
           onClicked: card.widget.handleAllForYou()
         }
         PillButton {
