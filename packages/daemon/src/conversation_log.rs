@@ -858,6 +858,54 @@ pub struct TranscriptSearch {
     pub total_messages: usize,
 }
 
+/// One `(session, date, lane)` bucket in `ghost show --index`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptBucket {
+    pub session: Option<String>,
+    pub date: String,
+    pub lane: Option<String>,
+    pub messages: usize,
+    pub first_offset: usize,
+    pub last_offset: usize,
+    pub first_at: String,
+    pub last_at: String,
+    pub preview: String,
+}
+
+impl TranscriptBucket {
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "date": self.date,
+            "messages": self.messages,
+            "firstOffset": self.first_offset,
+            "lastOffset": self.last_offset,
+            "firstAt": self.first_at,
+            "lastAt": self.last_at,
+            "preview": self.preview,
+        });
+        if let Some(session) = &self.session {
+            obj["session"] = json!(session);
+        }
+        if let Some(lane) = self.lane.as_deref().filter(|l| !crate::lanes::is_primary(l)) {
+            obj["lane"] = json!(lane);
+        }
+        obj
+    }
+}
+
+/// Timeline/lane summary over one or more conversation logs (`ghost show --index`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranscriptIndex {
+    pub buckets: Vec<TranscriptBucket>,
+    pub total_buckets: usize,
+    pub total_messages: usize,
+}
+
+/// Valid `--role` values accepted by transcript search.
+pub fn is_valid_search_role(role: &str) -> bool {
+    matches!(role, "user" | "assistant" | "command" | "inbox" | "hook")
+}
+
 fn push_searchable(out: &mut String, piece: &str) {
     let trimmed = piece.trim();
     if trimmed.is_empty() {
@@ -869,7 +917,7 @@ fn push_searchable(out: &mut String, piece: &str) {
     out.push_str(trimmed);
 }
 
-fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &'static str, String)> {
+fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &'static str, bool, String)> {
     match entry {
         LogEntry::User { text, origin, .. } => {
             let role = match origin {
@@ -877,7 +925,7 @@ fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &
                 Some(Origin::Inbox) => Role::Inbox.as_str(),
                 _ => Role::User.as_str(),
             };
-            vec![(entry_id.to_string(), role, text.clone())]
+            vec![(entry_id.to_string(), role, false, text.clone())]
         }
         LogEntry::Assistant { content, error, .. } => {
             let mut text = String::new();
@@ -918,11 +966,11 @@ fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &
             if let Some(err) = error {
                 push_searchable(&mut text, err);
             }
-            vec![(entry_id.to_string(), Role::Assistant.as_str(), text)]
+            vec![(entry_id.to_string(), Role::Assistant.as_str(), false, text)]
         }
         LogEntry::Command { command, output, excluded: false, .. } => vec![
-            (entry_id.to_string(), Role::User.as_str(), format!("!{command}")),
-            (format!("{entry_id}o"), Role::Assistant.as_str(), output.clone()),
+            (entry_id.to_string(), Role::User.as_str(), true, format!("!{command}")),
+            (format!("{entry_id}o"), Role::Assistant.as_str(), true, output.clone()),
         ],
         _ => Vec::new(),
     }
@@ -932,14 +980,172 @@ fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn match_snippet(raw: &str, terms: &[String], max_chars: usize) -> String {
+/// Lightweight ASCII English stemmer for words >= 4 letters (`moved`/`moving`/`move` -> `mov`,
+/// `invoices`/`invoiced`/`invoice` -> `invoic`, `cities`/`city` -> `cit`). Both query and document
+/// words must be >= 4 ASCII letters so short words like `not` never collide with `note`/`notes`.
+fn ascii_stem(word: &str) -> Option<&str> {
+    if word.len() < 4 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut s = word;
+    if s.len() >= 6 && (s.ends_with("ies") || s.ends_with("ied")) {
+        s = &s[..s.len() - 3];
+    } else if s.len() >= 6 && s.ends_with("ing") {
+        s = &s[..s.len() - 3];
+        let b = s.as_bytes();
+        if b.len() >= 4 && b[b.len() - 1] == b[b.len() - 2] {
+            s = &s[..b.len() - 1];
+        }
+    } else if s.len() >= 5 && (s.ends_with("ed") || s.ends_with("es")) {
+        s = &s[..s.len() - 2];
+        let b = s.as_bytes();
+        if b.len() >= 4 && b[b.len() - 1] == b[b.len() - 2] {
+            s = &s[..b.len() - 1];
+        }
+    } else if s.len() >= 4 && s.ends_with('s') && !s.ends_with("ss") {
+        s = &s[..s.len() - 1];
+    }
+    if s.len() >= 4 && (s.ends_with('e') || s.ends_with('y')) {
+        s = &s[..s.len() - 1];
+    }
+    (s.len() >= 3).then_some(s)
+}
+
+#[derive(Debug, Default)]
+struct QueryClause {
+    phrases: Vec<String>,
+    terms: Vec<String>,
+    neg_phrases: Vec<String>,
+    neg_terms: Vec<String>,
+}
+
+impl QueryClause {
+    fn is_empty(&self) -> bool {
+        self.phrases.is_empty() && self.terms.is_empty() && self.neg_phrases.is_empty() && self.neg_terms.is_empty()
+    }
+}
+
+/// Parse query into `OR`-separated clauses supporting `"quoted phrases"`, `-term`, and `-"quoted phrase"`.
+fn parse_query_clauses(query: &str) -> Vec<QueryClause> {
+    let mut clauses: Vec<QueryClause> = Vec::new();
+    let mut current = QueryClause::default();
+    let chars: Vec<char> = query.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        // Quoted phrase or negated quoted phrase (`-"..."`).
+        let negated = chars[i] == '-' && i + 1 < chars.len() && !chars[i + 1].is_whitespace();
+        if negated {
+            i += 1;
+        }
+        if i < chars.len() && chars[i] == '"' {
+            i += 1;
+            let start = i;
+            while i < chars.len() && chars[i] != '"' {
+                i += 1;
+            }
+            let phrase: String = chars[start..i].iter().collect();
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+            }
+            let norm = collapse_whitespace(&phrase).to_lowercase();
+            if !norm.is_empty() {
+                if negated {
+                    current.neg_phrases.push(norm);
+                } else {
+                    current.phrases.push(norm);
+                }
+            }
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let raw: String = chars[start..i].iter().collect();
+        if !negated && raw == "OR" {
+            if !current.is_empty() {
+                clauses.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let lower = raw.to_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if negated {
+            current.neg_terms.push(lower);
+        } else {
+            current.terms.push(lower);
+        }
+    }
+    if !current.is_empty() {
+        clauses.push(current);
+    }
+    clauses
+}
+
+/// Score one parsed clause against lowercased text, returning `(score, matched_needles)` for snippet centering.
+fn score_clause(clause: &QueryClause, lower: &str, role: &str) -> Option<(usize, Vec<String>)> {
+    if clause.neg_phrases.iter().any(|p| lower.contains(p.as_str())) || clause.neg_terms.iter().any(|t| lower.contains(t.as_str())) {
+        return None;
+    }
+    for phrase in &clause.phrases {
+        if !lower.contains(phrase.as_str()) {
+            return None;
+        }
+    }
+    let mut matched_needles: Vec<String> = clause.phrases.clone();
+    let mut score = clause.phrases.len() * 12;
+    if !clause.terms.is_empty() {
+        let mut doc_words: Option<Vec<&str>> = None;
+        let mut matched = 0usize;
+        for term in &clause.terms {
+            if lower.contains(term.as_str()) {
+                matched += 1;
+                let hits = lower.matches(term.as_str()).count().min(4);
+                score += hits * 3;
+                matched_needles.push(term.clone());
+            } else if let Some(q_stem) = ascii_stem(term) {
+                let words = doc_words.get_or_insert_with(|| lower.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4).collect());
+                if let Some(&hit_word) = words.iter().find(|&&w| ascii_stem(w) == Some(q_stem)) {
+                    matched += 1;
+                    score += 2;
+                    matched_needles.push(hit_word.to_string());
+                }
+            }
+        }
+        let required = if clause.terms.len() <= 2 { clause.terms.len() } else { clause.terms.len().div_ceil(2) };
+        if matched < required {
+            return None;
+        }
+        if matched == clause.terms.len() {
+            score += 20;
+            if clause.terms.len() > 1 {
+                let joined = clause.terms.join(" ");
+                if lower.contains(&joined) {
+                    score += 10;
+                }
+            }
+        }
+    }
+    let role_bonus = usize::from(role == "user" || role == "assistant");
+    Some((score + role_bonus + 1, matched_needles))
+}
+
+fn match_snippet(raw: &str, needles: &[String], max_chars: usize) -> String {
     let flat = collapse_whitespace(raw);
     let chars: Vec<char> = flat.chars().collect();
     if chars.len() <= max_chars {
         return flat;
     }
     let lower = flat.to_lowercase();
-    let first_byte = terms.iter().filter_map(|t| lower.find(t.as_str())).min().unwrap_or(0);
+    let first_byte = needles.iter().filter_map(|t| lower.find(t.as_str())).min().unwrap_or(0);
     let center_char = lower[..first_byte].chars().count();
     let half = max_chars / 2;
     let start = center_char.saturating_sub(half).min(chars.len().saturating_sub(max_chars));
@@ -973,19 +1179,29 @@ fn matches_date_window(at: &str, since: Option<&str>, until: Option<&str>) -> bo
     true
 }
 
-/// Search or filter one or more sessions (each tagged with an optional session ID) by query terms,
-/// lane, and/or ISO date bounds, ranked by match strength then timestamp then offset.
+fn matches_role_filter(wanted: Option<&str>, role: &str, is_command: bool) -> bool {
+    match wanted {
+        None => true,
+        Some("command") => is_command,
+        Some(target) => !is_command && role == target,
+    }
+}
+
+/// Search or filter one or more sessions (each tagged with an optional session ID) by flexible query
+/// (`"phrases"`, `OR`, `-exclude`, inflection-aware term matching), lane, role, and/or ISO date bounds,
+/// ranked by match strength then timestamp then offset.
+#[allow(clippy::too_many_arguments)]
 pub fn search_sessions(
     sessions: &[(Option<&str>, &[LogEntry])],
     query: &str,
     lane: Option<&str>,
+    role_filter: Option<&str>,
     since: Option<&str>,
     until: Option<&str>,
     limit: usize,
 ) -> TranscriptSearch {
-    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).filter(|t| !t.is_empty()).collect();
-    let has_filter = lane.is_some() || since.is_some() || until.is_some();
-    let phrase = terms.join(" ");
+    let clauses = parse_query_clauses(query);
+    let has_filter = lane.is_some() || role_filter.is_some() || since.is_some() || until.is_some();
     let mut total_messages = 0usize;
     let mut hits: Vec<TranscriptHit> = Vec::new();
 
@@ -996,7 +1212,7 @@ pub fn search_sessions(
             let first = session_offset;
             session_offset += count;
             total_messages += count;
-            if count == 0 || (terms.is_empty() && !has_filter) {
+            if count == 0 || (clauses.is_empty() && !has_filter) {
                 continue;
             }
             if let Some(wanted) = lane
@@ -1009,18 +1225,18 @@ pub fn search_sessions(
                 continue;
             }
             let entry_lane = (!crate::lanes::is_primary(entry.lane_id())).then(|| entry.lane_id().to_string());
-            for (rel, (entry_id, role, text)) in entry_searchable_messages(entry, &format!("e{index}")).into_iter().enumerate() {
-                let score = if terms.is_empty() {
-                    1
+            for (rel, (entry_id, role, is_command, text)) in entry_searchable_messages(entry, &format!("e{index}")).into_iter().enumerate() {
+                if !matches_role_filter(role_filter, role, is_command) {
+                    continue;
+                }
+                let (score, needles) = if clauses.is_empty() {
+                    (1, Vec::new())
                 } else {
                     let lower = text.to_lowercase();
-                    if !terms.iter().all(|t| lower.contains(t.as_str())) {
+                    let Some(best) = clauses.iter().filter_map(|c| score_clause(c, &lower, role)).max_by_key(|(s, _)| *s) else {
                         continue;
-                    }
-                    let phrase_bonus = usize::from(terms.len() > 1 && lower.contains(&phrase)) * 8;
-                    let term_hits: usize = terms.iter().map(|t| lower.matches(t.as_str()).count().min(4)).sum();
-                    let role_bonus = usize::from(role == "user" || role == "assistant");
-                    phrase_bonus + term_hits + role_bonus
+                    };
+                    best
                 };
                 hits.push(TranscriptHit {
                     session: session_id.map(str::to_string),
@@ -1029,7 +1245,7 @@ pub fn search_sessions(
                     at: at.to_string(),
                     role,
                     lane: entry_lane.clone(),
-                    snippet: match_snippet(&text, &terms, 180),
+                    snippet: match_snippet(&text, &needles, 180),
                     score,
                 });
             }
@@ -1042,8 +1258,84 @@ pub fn search_sessions(
     TranscriptSearch { matches: hits, total_matches, total_messages }
 }
 
-/// Search or filter a single conversation log: matches messages containing all whitespace-separated
-/// query terms (case-insensitive) and/or matching optional `lane`, `since`, and `until` bounds.
+/// Group messages across one or more sessions into `(session, YYYY-MM-DD, lane)` timeline buckets
+/// with exact offset ranges and first-prompt previews (`ghost show --index`).
+pub fn index_sessions(
+    sessions: &[(Option<&str>, &[LogEntry])],
+    lane: Option<&str>,
+    since: Option<&str>,
+    until: Option<&str>,
+    limit: usize,
+) -> TranscriptIndex {
+    let mut total_messages = 0usize;
+    let mut map: BTreeMap<(Option<String>, String, Option<String>), TranscriptBucket> = BTreeMap::new();
+
+    for &(session_id, entries) in sessions {
+        let mut session_offset = 0usize;
+        for entry in entries {
+            let count = message_count(entry);
+            let first = session_offset;
+            session_offset += count;
+            total_messages += count;
+            if count == 0 {
+                continue;
+            }
+            if let Some(wanted) = lane
+                && entry.lane_id() != wanted
+            {
+                continue;
+            }
+            let at = entry.at().unwrap_or_default();
+            if !matches_date_window(at, since, until) {
+                continue;
+            }
+            let day = at.get(..10).filter(|d| d.len() == 10).unwrap_or("undated").to_string();
+            let entry_lane = (!crate::lanes::is_primary(entry.lane_id())).then(|| entry.lane_id().to_string());
+            let key = (session_id.map(str::to_string), day.clone(), entry_lane.clone());
+            let candidate_preview = match entry {
+                LogEntry::User { text, origin: None, .. } => prompt_title(text),
+                LogEntry::Command { command, excluded: false, .. } => first_line(format!("!{command}").split('\n')),
+                _ => None,
+            };
+            let last_offset = first + count - 1;
+            map.entry(key)
+                .and_modify(|b| {
+                    b.messages += count;
+                    b.last_offset = last_offset;
+                    if !at.is_empty() {
+                        if b.first_at.is_empty() {
+                            b.first_at = at.to_string();
+                        }
+                        b.last_at = at.to_string();
+                    }
+                    if b.preview.is_empty()
+                        && let Some(p) = &candidate_preview
+                    {
+                        b.preview = p.clone();
+                    }
+                })
+                .or_insert_with(|| TranscriptBucket {
+                    session: session_id.map(str::to_string),
+                    date: day,
+                    lane: entry_lane,
+                    messages: count,
+                    first_offset: first,
+                    last_offset,
+                    first_at: at.to_string(),
+                    last_at: at.to_string(),
+                    preview: candidate_preview.unwrap_or_default(),
+                });
+        }
+    }
+
+    let mut buckets: Vec<TranscriptBucket> = map.into_values().collect();
+    let total_buckets = buckets.len();
+    buckets.sort_by(|a, b| b.last_at.cmp(&a.last_at).then_with(|| b.date.cmp(&a.date)).then_with(|| b.last_offset.cmp(&a.last_offset)));
+    buckets.truncate(limit);
+    TranscriptIndex { buckets, total_buckets, total_messages }
+}
+
+/// Search or filter a single conversation log by flexible query terms, lane, role, and/or ISO date bounds.
 #[cfg(test)]
 pub fn search_transcript(
     entries: &[LogEntry],
@@ -1053,7 +1345,7 @@ pub fn search_transcript(
     until: Option<&str>,
     limit: usize,
 ) -> TranscriptSearch {
-    search_sessions(&[(None, entries)], query, lane, since, until, limit)
+    search_sessions(&[(None, entries)], query, lane, None, since, until, limit)
 }
 
 #[cfg(test)]

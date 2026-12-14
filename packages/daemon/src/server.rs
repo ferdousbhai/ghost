@@ -739,10 +739,16 @@ impl Shared {
                 let q = context.request.query("q").map(str::trim).filter(|s| !s.is_empty());
                 let session = context.request.query("session").map(str::trim).filter(|s| !s.is_empty());
                 let all = matches!(context.request.query("all").map(str::trim), Some("1" | "true"));
+                let index = matches!(context.request.query("index").map(str::trim), Some("1" | "true"));
                 let lane = match context.request.query("lane").map(str::trim).filter(|s| !s.is_empty()) {
                     None => None,
                     Some(s) if crate::lanes::is_valid_lane_id(s) => Some(s),
                     Some(_) => return Err(GhostError::invalid("\"lane\" must be a valid lane identifier.")),
+                };
+                let role = match context.request.query("role").map(str::trim).filter(|s| !s.is_empty()) {
+                    None => None,
+                    Some(s) if crate::conversation_log::is_valid_search_role(s) => Some(s),
+                    Some(_) => return Err(GhostError::invalid("\"role\" must be one of user, assistant, command, inbox, hook.")),
                 };
                 let date_param = |key: &str| -> Result<Option<&str>> {
                     match context.request.query(key).map(str::trim).filter(|s| !s.is_empty()) {
@@ -760,8 +766,11 @@ impl Shared {
                 };
                 let since = date_param("since")?;
                 let until = date_param("until")?;
-                if q.is_some() || lane.is_some() || since.is_some() || until.is_some() || all {
-                    return ok(host.search_transcript_scoped(q.unwrap_or(""), lane, since, until, session, all, limit)?);
+                if index {
+                    return ok(host.index_transcript_scoped(lane, since, until, session, all, limit)?);
+                }
+                if q.is_some() || lane.is_some() || role.is_some() || since.is_some() || until.is_some() || all {
+                    return ok(host.search_transcript_scoped(q.unwrap_or(""), lane, role, since, until, session, all, limit)?);
                 }
                 let read_through = crate::clock::now_iso();
                 let mut transcript = host.read_transcript_for(session, limit, count_param(&context.request, "offset")?)?;

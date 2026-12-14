@@ -12,6 +12,12 @@ fn items<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
+fn fenced_block(body: &str) -> String {
+    let longest = body.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
+    format!("{fence}\n{body}\n{fence}")
+}
+
 fn transcript_markdown(body: &Value) -> String {
     let message = |message: &Value| {
         let heading = match message.get("role").and_then(Value::as_str) {
@@ -64,16 +70,16 @@ fn transcript_markdown(body: &Value) -> String {
                 (Some("toolCall"), Some("bash"), Some(command)) => {
                     let output = part.get("output").and_then(Value::as_str).map_or_else(String::new, |output| format!("\n{}", output.trim_end()));
                     let failed = if part["failed"] == true { " ✗" } else { "" };
-                    let body = format!("$ {command}{failed}{output}");
-                    let longest = body.split(|ch| ch != '`').map(str::len).max().unwrap_or(0);
-                    let fence = "`".repeat(longest.max(2) + 1);
-                    format!("{fence}\n{body}\n{fence}")
+                    fenced_block(&format!("$ {command}{failed}{output}"))
                 }
                 (Some("toolCall"), name, _) => {
                     let args = part.get("arguments").unwrap_or(&Value::Null);
                     let label = crate::turn::call_shown(name.unwrap_or("tool"), args);
                     let failed = if part["failed"] == true { " ✗" } else { "" };
-                    format!("> ⚙ {label}{failed}")
+                    match part.get("output").and_then(Value::as_str).map(str::trim_end).filter(|s| !s.is_empty()) {
+                        Some(out) => format!("> ⚙ {label}{failed}\n{}", fenced_block(out)),
+                        None => format!("> ⚙ {label}{failed}"),
+                    }
                 }
                 _ => text.to_string(),
             }
@@ -160,16 +166,19 @@ pub fn archive_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
 }
 
-/// `ghost show`: the conversation as Markdown, session listing (`--sessions`), or ranked search/filter hits.
+/// `ghost show`: the conversation as Markdown, session listing (`--sessions`), timeline/lane index (`--index`),
+/// or ranked search/filter hits (`--search`, `--lane`, `--role`, `--since`, `--until`, `--all`).
 /// Without --offset or --around, prints the newest page; `--around <n>` reads a verbatim window centered on message `n`.
 pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
     if ctx.parsed.boolean("sessions") {
         return emit_sessions(ctx);
     }
     let (limit, offset, around) = (ctx.parsed.number("limit")?, ctx.parsed.number("offset")?, ctx.parsed.number("around")?);
+    let index = ctx.parsed.boolean("index");
     let search = ctx.parsed.string("search").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let session = ctx.parsed.string("session").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let lane = ctx.parsed.string("lane").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let role = ctx.parsed.string("role").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let since = ctx.parsed.string("since").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let until = ctx.parsed.string("until").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let all = ctx.parsed.boolean("all");
@@ -179,11 +188,15 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
     if all && session.is_some() {
         return Err(CliError::usage("Use either --all or --session <id>, not both."));
     }
-    if search.is_some() || lane.is_some() || since.is_some() || until.is_some() || all {
-        let mut pairs = Vec::new();
-        if let Some(q) = &search {
-            pairs.push(format!("q={}", percent_encode_query(q)));
-        }
+    if index && (search.is_some() || role.is_some() || around.is_some() || offset.is_some()) {
+        return Err(CliError::usage("`ghost show --index` cannot be combined with --search, --role, --around, or --offset."));
+    }
+    if let Some(r) = &role
+        && !crate::conversation_log::is_valid_search_role(r)
+    {
+        return Err(CliError::usage("--role must be one of user, assistant, command, inbox, hook."));
+    }
+    let push_scope_params = |pairs: &mut Vec<String>| {
         if all {
             pairs.push("all=1".to_string());
         } else if let Some(s) = &session {
@@ -201,6 +214,53 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
         if let Some(n) = limit {
             pairs.push(format!("limit={n}"));
         }
+    };
+    if index {
+        let mut pairs = vec!["index=1".to_string()];
+        push_scope_params(&mut pairs);
+        let response = ctx.request("GET", &format!("/api/conversation/transcript?{}", pairs.join("&")), None)?;
+        ctx.emit(&response, || {
+            let buckets = items(&response, "buckets");
+            let total_buckets = response["totalBuckets"].as_u64().unwrap_or(buckets.len() as u64);
+            let total = response["total"].as_u64().unwrap_or(0);
+            if buckets.is_empty() {
+                return Rendered::Both { human: format!("No matching timeline buckets ({total} messages).\n"), quiet: String::new() };
+            }
+            let lines: Vec<String> = buckets
+                .iter()
+                .map(|b| {
+                    let date = b["date"].as_str().unwrap_or("undated");
+                    let first = b["firstOffset"].as_u64().unwrap_or(0);
+                    let last = b["lastOffset"].as_u64().unwrap_or(first);
+                    let msgs = b["messages"].as_u64().unwrap_or(0);
+                    let session_tag = b["session"].as_str().filter(|s| *s != "current").map(|s| format!(" ({s})")).unwrap_or_default();
+                    let lane_tag = b["lane"].as_str().map(|l| format!(" [{l}]")).unwrap_or_default();
+                    let preview = b["preview"].as_str().unwrap_or("");
+                    format!("{date}{session_tag}{lane_tag}  #{first}..#{last} ({msgs} msgs)  {preview}")
+                })
+                .collect();
+            let quiet = format!("{}\n", lines.join("\n"));
+            let shown = if total_buckets > buckets.len() as u64 {
+                format!("showing {} of {total_buckets} buckets", buckets.len())
+            } else {
+                format!("{total_buckets} bucket{}", if total_buckets == 1 { "" } else { "s" })
+            };
+            let hint =
+                if all || session.is_some() { "ghost show [--session <id>] --offset <n> --limit <k>" } else { "ghost show --offset <n> --limit <k>" };
+            let human = format!("{quiet}\n({shown} across {total} messages; inspect with `{hint}`)\n");
+            Rendered::Both { human, quiet }
+        });
+        return Ok(EXIT_SUCCESS);
+    }
+    if search.is_some() || lane.is_some() || role.is_some() || since.is_some() || until.is_some() || all {
+        let mut pairs = Vec::new();
+        if let Some(q) = &search {
+            pairs.push(format!("q={}", percent_encode_query(q)));
+        }
+        if let Some(r) = &role {
+            pairs.push(format!("role={}", percent_encode_query(r)));
+        }
+        push_scope_params(&mut pairs);
         let response = ctx.request("GET", &format!("/api/conversation/transcript?{}", pairs.join("&")), None)?;
         ctx.emit(&response, || {
             let matches = items(&response, "matches");

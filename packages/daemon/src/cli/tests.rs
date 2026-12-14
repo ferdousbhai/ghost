@@ -97,7 +97,7 @@ fn fake(handle: impl Fn(&Seen, Responder) + Send + Sync + 'static) -> Fake {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
     let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut request: Request, responder| {
-        let query: Vec<String> = ["q", "all", "session", "lane", "since", "until", "limit", "offset"]
+        let query: Vec<String> = ["index", "q", "all", "session", "lane", "role", "since", "until", "limit", "offset"]
             .iter()
             .filter_map(|key| Some(format!("{key}={}", request.query(key)?)))
             .collect();
@@ -468,6 +468,35 @@ fn show_search_encodes_query_and_renders_offsets_for_context_jumps() {
     assert_eq!(listed.code, 0);
     assert!(listed.stdout.contains("current (live)") && listed.stdout.contains("2026-12-10T08-00-00Z"));
     let wiped = answering(json!({ "ok": true, "deleted": 1, "id": "2026-12-10T08-00-00Z" }));
+
+    // `--role` filter, `--index` timeline buckets, and verbatim non-bash tool outputs.
+    let role_out = daemon.run(&["show", "--search", "invoice", "--role", "command"]);
+    assert_eq!(role_out.code, 0);
+    assert_eq!(daemon.seen.lock().unwrap().last().unwrap().query.as_str(), "q=invoice&role=command");
+    assert_ne!(daemon.run(&["show", "--search", "invoice", "--role", "bogus"]).code, 0);
+
+    let indexed = answering(json!({
+        "all": true,
+        "totalBuckets": 1,
+        "total": 20,
+        "buckets": [
+            { "session": "current", "date": "2026-12-10", "lane": "l2", "messages": 8, "firstOffset": 12, "lastOffset": 19, "firstAt": "2026-12-10T08:00:00Z", "lastAt": "2026-12-10T09:00:00Z", "preview": "Lisbon flat" }
+        ]
+    }));
+    let idx_out = indexed.run(&["show", "--index", "--all", "--since", "2026-12-01"]);
+    assert_eq!(idx_out.code, 0);
+    assert_eq!(indexed.seen.lock().unwrap()[0].query.as_str(), "index=1&all=1&since=2026-12-01");
+    assert!(idx_out.stdout.contains("2026-12-10 [l2]  #12..#19 (8 msgs)  Lisbon flat"));
+    assert_ne!(indexed.run(&["show", "--index", "--search", "foo"]).code, 0);
+
+    let with_tool_out = answering(json!({ "total": 1, "truncated": false, "readThrough": null, "messages": [
+        { "role": "assistant", "content": [
+            { "type": "toolCall", "name": "read_file", "arguments": { "Path": "/tmp/a.md" }, "output": "exact line 42\n" }
+        ] }
+    ] }));
+    let tool_shown = with_tool_out.run(&["show", "--around", "0"]);
+    assert_eq!(tool_shown.code, 0);
+    assert!(tool_shown.stdout.contains("> ⚙ Reading a.md\n```\nexact line 42\n```"), "{}", tool_shown.stdout);
     assert_ne!(wiped.run(&["archive", "delete", "2026-12-10T08-00-00Z"]).code, 0);
     let ok_wipe = wiped.run(&["archive", "delete", "2026-12-10T08-00-00Z", "--yes"]);
     assert_eq!(ok_wipe.code, 0);

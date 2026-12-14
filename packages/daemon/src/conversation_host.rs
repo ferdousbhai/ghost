@@ -7,8 +7,8 @@ use crate::attachments::{Attachment, read_attachment, save_attachment};
 use crate::clock;
 use crate::conversation_log::{
     AssistantPart, LogEntry, LogState, Origin, append_log, archive_log_file, archive_session_path, bounded_entry, delete_all_archived_sessions,
-    delete_archived_session, is_valid_session_id, list_archived_sessions, log_path, log_state, new_conversation_entry, read_log, read_log_file,
-    search_sessions, summarize_session, transcript_page,
+    delete_archived_session, index_sessions, is_valid_session_id, list_archived_sessions, log_path, log_state, new_conversation_entry, read_log,
+    read_log_file, search_sessions, summarize_session, transcript_page,
 };
 use crate::env::Env;
 use crate::error::{GhostError, Result};
@@ -2250,13 +2250,34 @@ impl ConversationHost {
         Ok(obj)
     }
 
-    /// Search or filter live and/or archived conversation logs by query terms, lane, and/or ISO date bounds,
+    fn load_scoped_sessions(&self, session: Option<&str>, all: bool) -> Result<Vec<(Option<String>, Vec<LogEntry>)>> {
+        if all {
+            let (live_entries, _) = self.cached_log()?;
+            let archived_meta = list_archived_sessions(&self.archive_dir())
+                .map_err(|err| GhostError::internal(format!("Could not list archived sessions: {err}")))?;
+            let mut out = Vec::with_capacity(archived_meta.len() + 1);
+            out.push((Some("current".to_string()), (*live_entries).clone()));
+            for meta in archived_meta {
+                if let Ok(Some(entries)) = read_log_file(&archive_session_path(&self.archive_dir(), &meta.id)) {
+                    out.push((Some(meta.id), entries));
+                }
+            }
+            Ok(out)
+        } else {
+            let entries = self.read_session_entries(session)?;
+            let tag = session.filter(|s| *s != "current").map(str::to_string);
+            Ok(vec![(tag, entries)])
+        }
+    }
+
+    /// Search or filter live and/or archived conversation logs by query terms, lane, role, and/or ISO date bounds,
     /// returning ranked snippets with exact `offset` (and `session` when cross-session/archived) indices.
     #[allow(clippy::too_many_arguments)]
     pub fn search_transcript_scoped(
         &self,
         query: &str,
         lane: Option<&str>,
+        role: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
         session: Option<&str>,
@@ -2264,33 +2285,38 @@ impl ConversationHost {
         limit: Option<usize>,
     ) -> Result<Value> {
         let limit = limit.unwrap_or(20).clamp(1, MAX_TRANSCRIPT_LIMIT);
-        let found = if all {
-            let (live_entries, _) = self.cached_log()?;
-            let archived_meta = list_archived_sessions(&self.archive_dir())
-                .map_err(|err| GhostError::internal(format!("Could not list archived sessions: {err}")))?;
-            let mut loaded: Vec<(String, Vec<LogEntry>)> = Vec::with_capacity(archived_meta.len());
-            for meta in archived_meta {
-                if let Ok(Some(entries)) = read_log_file(&archive_session_path(&self.archive_dir(), &meta.id)) {
-                    loaded.push((meta.id, entries));
-                }
-            }
-            let mut refs: Vec<(Option<&str>, &[LogEntry])> = Vec::with_capacity(loaded.len() + 1);
-            refs.push((Some("current"), live_entries.as_slice()));
-            for (id, entries) in &loaded {
-                refs.push((Some(id.as_str()), entries.as_slice()));
-            }
-            search_sessions(&refs, query, lane, since, until, limit)
-        } else {
-            let entries = self.read_session_entries(session)?;
-            let tag = session.filter(|s| *s != "current");
-            search_sessions(&[(tag, entries.as_slice())], query, lane, since, until, limit)
-        };
+        let loaded = self.load_scoped_sessions(session, all)?;
+        let refs: Vec<(Option<&str>, &[LogEntry])> = loaded.iter().map(|(id, e)| (id.as_deref(), e.as_slice())).collect();
+        let found = search_sessions(&refs, query, lane, role, since, until, limit);
         Ok(json!({
             "query": query,
             "all": all,
             "matches": found.matches.iter().map(crate::conversation_log::TranscriptHit::to_json).collect::<Vec<_>>(),
             "totalMatches": found.total_matches,
             "total": found.total_messages,
+        }))
+    }
+
+    /// Timeline/lane bucket index over live and/or archived conversation logs (`ghost show --index`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn index_transcript_scoped(
+        &self,
+        lane: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+        session: Option<&str>,
+        all: bool,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        let limit = limit.unwrap_or(40).clamp(1, MAX_TRANSCRIPT_LIMIT);
+        let loaded = self.load_scoped_sessions(session, all)?;
+        let refs: Vec<(Option<&str>, &[LogEntry])> = loaded.iter().map(|(id, e)| (id.as_deref(), e.as_slice())).collect();
+        let indexed = index_sessions(&refs, lane, since, until, limit);
+        Ok(json!({
+            "all": all,
+            "buckets": indexed.buckets.iter().map(crate::conversation_log::TranscriptBucket::to_json).collect::<Vec<_>>(),
+            "totalBuckets": indexed.total_buckets,
+            "total": indexed.total_messages,
         }))
     }
 

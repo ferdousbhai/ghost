@@ -314,7 +314,8 @@ fn default_reasoning_effort(endpoint: &LocalEndpoint) -> Option<&'static str> {
 fn prepend_omission_notice(msg: &mut Value, context_tokens: u64) {
     const PREFIX: &str = "[Earlier conversation turns were omitted";
     let ctx = if context_tokens == 0 { DEFAULT_CONTEXT_WINDOW } else { context_tokens };
-    let marker = format!("{PREFIX} to fit the {ctx}-token context window.]");
+    let marker =
+        format!("{PREFIX} to fit the {ctx}-token context window. Use `ghost show --search` or `ghost show --index` to inspect earlier turns.]");
     match msg.get_mut("content") {
         Some(Value::String(text)) => {
             if !text.starts_with(PREFIX) {

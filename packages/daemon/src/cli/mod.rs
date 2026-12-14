@@ -217,12 +217,12 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "show",
-            "show [--sessions] [--search <query>] [--all] [--session <id>] [--lane <id>] [--since <date>] [--until <date>] [--around <n>] [--limit <n>] [--offset <n>] [--json] [-q]",
-            "Print or search conversation history across the live log and archived sessions.",
+            "show [--sessions | --index] [--search <query>] [--all] [--session <id>] [--lane <id>] [--role <role>] [--since <date>] [--until <date>] [--around <n>] [--limit <n>] [--offset <n>] [--json] [-q]",
+            "Print, index, or search conversation history across the live log and archived sessions.",
             "ghost show --search \"invoice\" --all",
             (0, 0),
-            &["sessions", "all"],
-            &["search", "session", "lane", "since", "until", "around", "limit", "offset"],
+            &["sessions", "index", "all"],
+            &["search", "session", "lane", "role", "since", "until", "around", "limit", "offset"],
             commands::show_command,
         ),
         command(
