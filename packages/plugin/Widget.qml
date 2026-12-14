@@ -204,8 +204,14 @@ BarWidget {
     hoverPreview = false
     pinnedForYou = false
   }
-  // Unread/asking parallel lanes loaded on demand from `ghost status --json` (state.json carries no message prose).
+  // Unread/asking parallel lanes (excluding the foreground question already shown inline) and in-flight question context,
+  // loaded on demand from `ghost status --json` (state.json carries no message prose).
   property var unreadLanes: []
+  property string questionSaid: ""
+  onQuestionIdChanged: {
+    if (questionId === "") questionSaid = ""
+    else if (popupOpen && !reaching.running) reaching.running = true
+  }
   onUnreadChanged: {
     if (!unread && !failed) unreadLanes = []
     else if (popupOpen && !reaching.running) reaching.running = true
@@ -215,13 +221,13 @@ BarWidget {
     else if (popupOpen && !reaching.running) reaching.running = true
   }
   // Whether a phone can reach the ghost is asked of it when the full card
-  // opens (or unread lanes when unread/failed), never on a timer.
+  // opens (or unread lanes when unread/failed/asking), never on a timer.
   property var reach: null
   onPopupOpenChanged: {
     if (popupOpen && fresh) {
       if (hoverPreview) {
         if (forYouCount > 0 && !loadingForYou.running) loadingForYou.running = true
-        if ((unread || failed) && !reaching.running) reaching.running = true
+        if ((unread || failed || questionText !== "") && !reaching.running) reaching.running = true
       } else {
         reach = null
         reaching.running = true
@@ -713,12 +719,19 @@ BarWidget {
     var active = Array.isArray(conv.activeLanes) ? conv.activeLanes : []
     var activeSet = {}
     var rows = []
+    var saidForQuestion = ""
     for (var i = 0; i < active.length && rows.length < 6; i++) {
       var a = active[i] && typeof active[i] === "object" ? active[i] : {}
       var lid = root.cleanLaneId(a.lane)
       if (lid === "") continue
       activeSet[lid] = true
       if (a.question && typeof a.question === "object") {
+        var qid = root.clipped(a.question.id, 128)
+        // Skip the foreground question already rendered inline in the "It asks" card; capture its in-flight prose instead.
+        if (qid !== "" && qid === root.questionId) {
+          saidForQuestion = root.clipped(a.said || "", root.questionLength)
+          continue
+        }
         rows.push({
           lane: lid,
           title: root.clipped(a.asked || lid, 80),
@@ -741,6 +754,7 @@ BarWidget {
         asking: false
       })
     }
+    root.questionSaid = saidForQuestion
     root.unreadLanes = rows
   }
   Process {
@@ -760,6 +774,7 @@ BarWidget {
           root.parseReplies(status)
         } catch (e) {
           root.reach = { on: false, host: "", link: "" }
+          root.questionSaid = ""
           root.unreadLanes = []
         }
       }

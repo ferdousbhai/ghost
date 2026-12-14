@@ -354,6 +354,9 @@ Column {
     card.widget.answerMulti(chosen)
   }
 
+  // Only show the separate running-status row when work is happening outside a lone inline question.
+  readonly property bool showRunningRow: card.widget.running && (card.widget.questionText === "" || card.widget.runningCount > 1)
+
   // Its question, and the answers it offers: a click gives one (or toggles multi-select), or jump straight to Ghost.
   Column {
     visible: card.widget.questionText !== ""
@@ -391,7 +394,21 @@ Column {
           text: card.widget.questionCount > 1 ? card.words.t("card.answer.open") : card.words.t("card.type")
           onClicked: card.widget.summon()
         }
+        PillButton {
+          visible: card.widget.running && !card.showRunningRow
+          text: card.words.t("card.stop")
+          onClicked: card.widget.stop()
+        }
       }
+    }
+    Plain {
+      visible: card.widget.questionSaid !== ""
+      width: parent.width
+      text: card.widget.questionSaid
+      font.pixelSize: Style.font.caption
+      opacity: card.faint
+      wrapMode: Text.WordWrap
+      maximumLineCount: 6
     }
     Plain {
       width: parent.width
@@ -456,13 +473,13 @@ Column {
 
   // Live status banners: running turn (inline Stop) and pending update (inline Restart) under one divider.
   Column {
-    visible: card.widget.running || card.widget.restartNeeded
+    visible: card.showRunningRow || card.widget.restartNeeded
     width: parent.width
     spacing: Style.space(4)
 
     PanelSeparator { visible: !card.compact || card.widget.questionText !== ""; foreground: card.ink }
     Item {
-      visible: card.widget.running
+      visible: card.showRunningRow
       width: parent.width
       height: Math.max(doingLine.implicitHeight, stopBtn.implicitHeight)
 
@@ -520,7 +537,7 @@ Column {
     spacing: Style.space(4)
 
     PanelSeparator {
-      visible: !card.compact || card.widget.questionText !== "" || card.widget.running || card.widget.restartNeeded
+      visible: !card.compact || card.widget.questionText !== "" || card.showRunningRow || card.widget.restartNeeded
       foreground: card.ink
     }
     Item {
@@ -624,7 +641,7 @@ Column {
     spacing: Style.space(4)
 
     PanelSeparator {
-      visible: card.widget.questionText !== "" || card.widget.running || card.widget.restartNeeded || card.widget.unreadLanes.length > 0
+      visible: card.widget.questionText !== "" || card.showRunningRow || card.widget.restartNeeded || card.widget.unreadLanes.length > 0
       foreground: card.ink
     }
     Item {
