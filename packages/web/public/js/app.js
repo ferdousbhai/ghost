@@ -8,7 +8,7 @@ import { renderMarkdown } from "./markdown.js";
 import { api, base, label, normalizeHost, request, seg, shortName, tailnetOf } from "./net.js";
 import * as push from "./push.js";
 import { load, save } from "./store.js";
-import { asking, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, worked } from "./thread.js";
+import { activeBubbles, asking, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, worked } from "./thread.js";
 import { stepsOf, toolCall } from "./tool-call.js";
 
 const $ = (id) => document.getElementById(id);
@@ -877,7 +877,7 @@ function draw() {
   cancelScheduledDraw();
   // Where the reader is now, not only where the last scroll event left them.
   const stick = following && atBottom();
-  const live = liveHere() ? thread((turn.prior || []).concat(turn.messages)) : [];
+  const live = liveHere() ? thread((turn.prior || []).concat(turn.messages)) : activeBubbles(conv()?.activeLanes);
   const items = asking(pageThread(), openQuestion()).concat(live);
   // A turn that just ended comes back from the transcript under its own keys: what was open in it stays open.
   const ended = live.length ? [] : [...nodes].filter(([key]) => key.startsWith("live")).map(([, node]) => !!node.work?.open);

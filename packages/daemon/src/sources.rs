@@ -188,9 +188,8 @@ fn words(command: &str) -> Vec<String> {
     out
 }
 
-/// The last of a command's steps (`cd there && tool list` is `tool list`): what is after its last `&&` or `;`
-/// outside quotes.
-fn last_step(command: &str) -> &str {
+/// Split a command into its sequential shell steps (`&&` or `;` outside quotes).
+fn shell_steps(command: &str) -> Vec<&str> {
     let (mut steps, mut start, mut quote, mut skip) = (Vec::new(), 0, None::<char>, false);
     for (at, c) in command.char_indices() {
         let cut = match (quote, c) {
@@ -209,7 +208,13 @@ fn last_step(command: &str) -> &str {
         }
     }
     steps.push(&command[start.min(command.len())..]);
-    steps.into_iter().rev().find(|step| !step.trim().is_empty()).unwrap_or(command)
+    steps
+}
+
+/// The last of a command's steps (`cd there && tool list` is `tool list`): what is after its last `&&` or `;`
+/// outside quotes.
+fn last_step(command: &str) -> &str {
+    shell_steps(command).into_iter().rev().find(|step| !step.trim().is_empty()).unwrap_or(command)
 }
 
 /// The program a command runs: of its last step, the first word that sets no variable, without its folder.
@@ -416,27 +421,84 @@ fn draft_text_field(obj: &Value, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
 }
 
-/// Inspect a finished command and its stdout for native CLI draft creation/editing/sending/deletion.
-pub fn draft_update(command: &str, output: &str) -> DraftUpdate {
-    let tokens = words(last_step(command));
+/// Positional words in `rest`, skipping flags and the argument of common value-taking options (`--rev 2`, `--account foo`, ...).
+fn positional_args<'a>(rest: &[&'a str]) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut skip_next = false;
+    let mut after_ddash = false;
+    for &tok in rest {
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
+        if !after_ddash && tok == "--" {
+            after_ddash = true;
+            continue;
+        }
+        if !after_ddash && tok.starts_with('-') {
+            if !tok.contains('=')
+                && matches!(
+                    tok,
+                    "--rev"
+                        | "-r"
+                        | "--account"
+                        | "-a"
+                        | "--to"
+                        | "--chat"
+                        | "--file"
+                        | "--caption"
+                        | "--message"
+                        | "-m"
+                        | "--subject"
+                        | "-s"
+                        | "--reply-to"
+                        | "--folder"
+                        | "--format"
+                        | "--output"
+                        | "--profile"
+                        | "--timeout"
+                )
+            {
+                skip_next = true;
+            }
+            continue;
+        }
+        out.push(tok);
+    }
+    out
+}
+
+/// Inspect one shell step and the command's stdout for native CLI draft creation/editing/sending/deletion.
+fn draft_update_step(step: &str, output: &str) -> DraftUpdate {
+    let tokens = words(step);
     let sets =
         |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
     let mut iter = tokens.iter().skip_while(|word| sets(word));
     let Some(app) = iter.next().and_then(|word| word.rsplit('/').next()) else { return DraftUpdate::None };
     let rest: Vec<&str> = iter.map(String::as_str).collect();
-    let subs: Vec<&str> = rest.iter().copied().filter(|w| !w.starts_with('-')).collect();
+    let subs = positional_args(&rest);
+    let output_id = || {
+        first_json_value(output).and_then(|parsed| {
+            draft_object(&parsed).and_then(|obj| match obj.get("id") {
+                Some(Value::String(id)) if !id.trim().is_empty() => Some(id.trim().to_string()),
+                Some(Value::Number(id)) => Some(id.to_string()),
+                _ => None,
+            })
+        })
+    };
     let is_draft_set = match app {
         "wacli" | "tgcli" | "sigcli" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
             (Some("draft"), Some("send" | "delete")) => {
-                return DraftUpdate::Clear { app: app.to_string(), id: subs.get(2).map(|s| (*s).to_string()) };
+                let id = subs.get(2).map(|s| (*s).to_string()).or_else(output_id);
+                return DraftUpdate::Clear { app: app.to_string(), id };
             }
             _ => false,
         },
         "cloudmail" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
             (Some("draft"), Some("send" | "delete")) => {
-                return DraftUpdate::Clear { app: app.to_string(), id: subs.get(2).map(|s| (*s).to_string()) };
+                let id = subs.get(2).map(|s| (*s).to_string()).or_else(output_id);
+                return DraftUpdate::Clear { app: app.to_string(), id };
             }
             (Some("forward"), _) if rest.contains(&"--draft") => true,
             _ => false,
@@ -444,7 +506,8 @@ pub fn draft_update(command: &str, output: &str) -> DraftUpdate {
         "icloud" => match (subs.first().copied(), subs.get(1).copied(), subs.get(2).copied()) {
             (Some("mail"), Some("draft"), Some("add" | "create" | "edit" | "show")) => true,
             (Some("mail"), Some("draft"), Some("send" | "delete")) => {
-                let id = subs.get(3).map(|s| if s.starts_with("mail:") { (*s).to_string() } else { format!("mail:{s}") });
+                let id =
+                    subs.get(3).map(|s| (*s).to_string()).or_else(output_id).map(|s| if s.starts_with("mail:") { s } else { format!("mail:{s}") });
                 return DraftUpdate::Clear { app: "icloud".to_string(), id };
             }
             _ => false,
@@ -471,6 +534,22 @@ pub fn draft_update(command: &str, output: &str) -> DraftUpdate {
         Some(card) => DraftUpdate::Set(card),
         None => DraftUpdate::None,
     }
+}
+
+/// Inspect all sequential shell steps of a finished command for native CLI draft updates.
+pub fn draft_updates(command: &str, output: &str) -> Vec<DraftUpdate> {
+    shell_steps(command)
+        .into_iter()
+        .filter(|step| !step.trim().is_empty())
+        .map(|step| draft_update_step(step, output))
+        .filter(|update| !matches!(update, DraftUpdate::None))
+        .collect()
+}
+
+/// Inspect a finished command and its stdout for native CLI draft creation/editing/sending/deletion.
+#[cfg(test)]
+pub fn draft_update(command: &str, output: &str) -> DraftUpdate {
+    draft_updates(command, output).into_iter().last().unwrap_or(DraftUpdate::None)
 }
 
 /// The items in what a command printed, where that is JSON, one value or a value a line: of any program, by
@@ -823,6 +902,14 @@ mod tests {
         assert_eq!(
             draft_update("icloud mail draft send draft:77 --yes", r#"{"ok":true}"#),
             DraftUpdate::Clear { app: "icloud".into(), id: Some("mail:draft:77".into()) }
+        );
+        assert_eq!(
+            draft_update("wacli draft send --rev 2 +1437/62819@s.whatsapp.net", r#"{"ok":true}"#),
+            DraftUpdate::Clear { app: "wacli".into(), id: Some("+1437/62819@s.whatsapp.net".into()) }
+        );
+        assert_eq!(
+            draft_updates("wacli draft send +1437/62819@s.whatsapp.net --rev 1 && ghost for-you dismiss inbox:wa:1", r#"{"ok":true}"#,),
+            vec![DraftUpdate::Clear { app: "wacli".into(), id: Some("+1437/62819@s.whatsapp.net".into()) }]
         );
         assert_eq!(draft_update("wacli draft list --json", r#"{"ok":true,"data":[]}"#), DraftUpdate::None);
 

@@ -1787,3 +1787,129 @@ fn act_for_you_settles_cleanly_when_item_was_already_handled_elsewhere() {
     control.join();
     host.shut_down();
 }
+
+#[test]
+fn push_bounded_tail_retains_newest_text_on_utf8_and_line_boundaries() {
+    let mut buf = String::new();
+    super::push_bounded_tail(&mut buf, "line 1 — αβγ", true, 32);
+    super::push_bounded_tail(&mut buf, "line 2 — δϵζ\nline 3 — newest", true, 32);
+    assert!(buf.len() <= 32, "len={} buf={buf:?}", buf.len());
+    assert!(buf.ends_with("line 3 — newest"), "{buf:?}");
+    assert!(!buf.contains("line 1"), "{buf:?}");
+}
+
+#[test]
+fn sequential_questions_scope_question_said_and_drafts_per_decision_and_exclude_diffs() {
+    struct ReviewAnswerer {
+        reminder_path: std::path::PathBuf,
+    }
+    impl Answerer for ReviewAnswerer {
+        fn answering(&self) -> Option<crate::turn::Answering> {
+            Some(crate::turn::Answering {
+                cloud: false,
+                runtime: Some("fake".into()),
+                name: Some("fake".into()),
+                context: None,
+                tier: None,
+                chosen: None,
+            })
+        }
+        fn turn(&self, input: &crate::turn::PassInput, on_event: &mut dyn FnMut(PassEvent)) -> std::result::Result<(), String> {
+            let opt = |value: &str, label: &str| QuestionOption { value: value.into(), label: label.into(), description: None };
+            // 1. Prep edits a reminder (produces an inline diff) and stages draft #1 for Decision 1/2.
+            on_event(PassEvent::ToolStart { id: "t-rem".into(), name: "bash".into(), args: json!({ "command": "edit reminder" }) });
+            std::fs::create_dir_all(self.reminder_path.parent().unwrap()).unwrap();
+            std::fs::write(&self.reminder_path, "- [ ] Pay Villa float 📅 2026-12-15\n").unwrap();
+            on_event(PassEvent::ToolEnd { id: "t-rem".into(), is_error: false, output: "ok".into() });
+
+            on_event(PassEvent::ToolStart {
+                id: "t-d1".into(),
+                name: "bash".into(),
+                args: json!({ "command": r#"wacli draft create --to "Martine" -m "Topping up""# }),
+            });
+            on_event(PassEvent::ToolEnd {
+                id: "t-d1".into(),
+                is_error: false,
+                output: r#"{"ok":true,"data":{"id":"+1437/martine@g.us","name":"Martine","text":"Topping up float"}}"#.into(),
+            });
+            on_event(PassEvent::Text { block: "b1".into(), delta: "Decision 1/2 context: Martine float is in red.".into() });
+            let q1 =
+                OwnerQuestion::single("q-one", "Decision 1/2: Martine float", vec![opt("1", "Send"), opt("2", "Snooze")], "2026-12-14T10:00:00Z");
+            let _ = (input.elicit)(q1);
+
+            // 2. Owner snoozed Decision 1/2 (draft #1 stays on disk). Now stage draft #2 for Decision 2/2.
+            on_event(PassEvent::ToolStart {
+                id: "t-d2".into(),
+                name: "bash".into(),
+                args: json!({ "command": r#"wacli draft create --to "Sara" -m "Sounds good""# }),
+            });
+            on_event(PassEvent::ToolEnd {
+                id: "t-d2".into(),
+                is_error: false,
+                output: r#"{"ok":true,"data":{"id":"+62821/sara@s.whatsapp.net","name":"Sara","text":"Sounds good tonight"}}"#.into(),
+            });
+            on_event(PassEvent::Text { block: "b2".into(), delta: "Decision 2/2 context: Sara asked about Yunita and SKTT papers.".into() });
+            let q2 = OwnerQuestion::single(
+                "q-two",
+                "Decision 2/2: Sara Adolfsen",
+                vec![opt("1", "Handle in person"), opt("2", "Send draft")],
+                "2026-12-14T10:05:00Z",
+            );
+            let _ = (input.elicit)(q2);
+            on_event(PassEvent::Text { block: "b3".into(), delta: "Review complete.".into() });
+            Ok(())
+        }
+    }
+
+    let home = Scratch::new();
+    let reminder_path = home.owner_home().join("Documents/Reminders/Bills.md");
+    let mut opts = home.options(None);
+    opts.answerer = Some(Arc::new(ReviewAnswerer { reminder_path }));
+    let host = ConversationHost::new(opts);
+    let admitted = host.admit_turn("Run review").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let handle = std::thread::spawn(move || {
+        admitted.run(Arc::new(move |ev| sink.lock().unwrap().push(ev)));
+    });
+
+    let wait_question = |expected_id: &str| -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let conv = conversation(&host);
+            if conv["question"]["id"].as_str() == Some(expected_id) {
+                return conv;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {expected_id}: {conv}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+
+    // Decision 1/2: questionSaid has Decision 1/2 prose (without the Bills.md diff), drafts has Martine only.
+    let c1 = wait_question("q-one");
+    let lane1 = &c1["activeLanes"][0];
+    assert!(lane1["said"].as_str().unwrap().contains("Reminders/Bills.md"));
+    assert!(lane1["said"].as_str().unwrap().contains("Martine float is in red."));
+    assert_eq!(lane1["questionSaid"], "Decision 1/2 context: Martine float is in red.");
+    assert_eq!(lane1["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(lane1["drafts"][0]["title"], "Martine");
+    host.answer_question(json!({ "id": "q-one", "text": "2" }).as_object().unwrap()).unwrap();
+
+    // Decision 2/2: questionSaid and drafts reset after q-one, so ONLY Sara's context & draft appear (no Martine leak).
+    let c2 = wait_question("q-two");
+    let lane2 = &c2["activeLanes"][0];
+    assert_eq!(lane2["questionSaid"], "Decision 2/2 context: Sara asked about Yunita and SKTT papers.");
+    assert!(!lane2["questionSaid"].as_str().unwrap().contains("Martine"));
+    assert!(!lane2["questionSaid"].as_str().unwrap().contains("Bills.md"));
+    assert_eq!(lane2["drafts"].as_array().unwrap().len(), 1);
+    assert_eq!(lane2["drafts"][0]["title"], "Sara");
+    // Full pass `said` still retains both decisions for scrollable views like ghost-bar.
+    assert!(lane2["said"].as_str().unwrap().contains("Martine float is in red."));
+    assert!(lane2["said"].as_str().unwrap().contains("Sara asked about Yunita"));
+    host.answer_question(json!({ "id": "q-two", "text": "1" }).as_object().unwrap()).unwrap();
+
+    handle.join().unwrap();
+    let seen = events.lock().unwrap();
+    assert!(seen.iter().any(|e| e["type"] == "draft" && e["drafts"] == json!([])));
+    assert_eq!(seen.last().unwrap()["type"], "done");
+}

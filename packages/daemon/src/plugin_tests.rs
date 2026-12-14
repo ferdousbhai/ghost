@@ -117,6 +117,8 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(!widget.contains("Commons.Color.accent"));
     assert!(card.contains("card.widget.unreadLanes") && card.contains("card.widget.openLane"));
     assert!(card.contains("card.widget.questionDrafts") && card.contains("card.widget.openDraft(draftRow.modelData.app, draftRow.modelData.id)"));
+    assert!(widget.contains("formatQuestionContext(a.questionSaid || a.said || \"\")"));
+    assert!(card.contains("id: optionCol") && card.contains("maximumLineCount: 4"));
     assert!(widget.contains(r#"/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider)"#));
     // What arrived is read with one fixed command, and no word of an item is ever part of one.

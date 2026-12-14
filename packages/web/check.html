@@ -46,7 +46,7 @@ for (const name of scripts) document.write(`<script type="module" src="public/js
 import { renderMarkdown } from "./public/js/markdown.js";
 import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
 import { load, save } from "./public/js/store.js";
-import { asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
+import { activeBubbles, asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
 import { stepsOf, toolCall } from "./public/js/tool-call.js";
 
 const same = (got, want, what) => equal(JSON.stringify(got), JSON.stringify(want), what);
@@ -241,6 +241,23 @@ try {
   equal(asked[3].text, `Which pier?\n\n${listed}`, "the transcript's bubble is not changed");
   for (const none of [null, undefined, { text: "Which pier?", options: [] }]) same(asking(asked, none), asked, "no open question leaves the thread as it is");
   same(asking(asked.slice(0, 2), { text: "Which pier?", options: piers }), asked.slice(0, 2), "the owner's words are never cut");
+
+  // Reconnecting to an active lane from another client surfaces questionSaid (falling back to said) and staged draft cards.
+  const active = activeBubbles([
+    {
+      lane: "l4",
+      asked: "Handle all For you items",
+      said: "Full pass diff and overview...",
+      questionSaid: "Decision 3/8 — Sara asked about Yunita and Abri SKTT papers.",
+      drafts: [{ app: "wacli", id: "+62821/sara@s.whatsapp.net", title: "Sara Adolfsen", text: "Let's check tonight" }],
+    },
+    { lane: "l5", asked: "Quiet lane", said: "   " },
+  ]);
+  equal(active.length, 1, "active lane with context renders one ghost bubble");
+  equal(active[0].key, "active:l4", "active bubble key tracks lane");
+  equal(active[0].replyTo, "Handle all For you items", "active bubble names the prompt it answers");
+  equal(active[0].text, "Decision 3/8 — Sara asked about Yunita and Abri SKTT papers.", "questionSaid wins over full pass said");
+  same(active[0].sources, { cited: [{ app: "WhatsApp", title: "Draft · Sara Adolfsen", about: "", text: "Let's check tonight" }], also: [] }, "staged drafts render as read-only cards");
 
   // A running turn folds into the shape its transcript will have.
   const live = [];

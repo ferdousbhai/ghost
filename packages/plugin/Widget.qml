@@ -33,7 +33,9 @@ BarWidget {
   // is trusted to be short.
   readonly property int nameLength: 64
   readonly property int lineLength: 200
+  readonly property int optionLength: 400
   readonly property int questionLength: 600
+  readonly property int contextLength: 2400
   readonly property int optionsShown: 8
 
   // What ghostd last said: { at, inbox, forYou, model: false | { where, runtime?, name, chosen },
@@ -106,9 +108,9 @@ BarWidget {
     var out = []
     var offered = question && Array.isArray(question.options) ? question.options : []
     for (let i = 0; i < offered.length && out.length < optionsShown; i++) {
-      const label = offered[i] ? clipped(offered[i].label, lineLength) : ""
-      const value = offered[i] && typeof offered[i].value === "string" && offered[i].value !== "" ? clipped(offered[i].value, lineLength) : label
-      if (label !== "") out.push({ value: value, label: label, description: clipped(offered[i].description, lineLength) })
+      const label = offered[i] ? clipped(offered[i].label, optionLength) : ""
+      const value = offered[i] && typeof offered[i].value === "string" && offered[i].value !== "" ? clipped(offered[i].value, optionLength) : label
+      if (label !== "") out.push({ value: value, label: label, description: clipped(offered[i].description, optionLength) })
     }
     return out
   }
@@ -209,21 +211,28 @@ BarWidget {
   property var unreadLanes: []
   property string questionSaid: ""
   property var questionDrafts: []
-  onQuestionIdChanged: {
-    if (questionId === "") {
-      questionSaid = ""
-      questionDrafts = []
-    } else if (popupOpen && !reaching.running) {
+  property bool reachPending: false
+  function refreshStatus() {
+    if (!fresh) return
+    if (reaching.running) {
+      reachPending = true
+    } else {
+      reachPending = false
       reaching.running = true
     }
   }
+  onQuestionIdChanged: {
+    questionSaid = ""
+    questionDrafts = []
+    if (questionId !== "" && popupOpen) refreshStatus()
+  }
   onUnreadChanged: {
     if (!unread && !failed) unreadLanes = []
-    else if (popupOpen && !reaching.running) reaching.running = true
+    else if (popupOpen) refreshStatus()
   }
   onFailedChanged: {
     if (!unread && !failed) unreadLanes = []
-    else if (popupOpen && !reaching.running) reaching.running = true
+    else if (popupOpen) refreshStatus()
   }
   // Whether a phone can reach the ghost is asked of it when the full card
   // opens (or unread lanes when unread/failed/asking), never on a timer.
@@ -232,10 +241,10 @@ BarWidget {
     if (popupOpen && fresh) {
       if (hoverPreview) {
         if (forYouCount > 0 && !loadingForYou.running) loadingForYou.running = true
-        if ((unread || failed || questionText !== "") && !reaching.running) reaching.running = true
+        if (unread || failed || questionText !== "") refreshStatus()
       } else {
         reach = null
-        reaching.running = true
+        refreshStatus()
       }
     } else if (!popupOpen) {
       hoverOpenTimer.stop()
@@ -250,7 +259,7 @@ BarWidget {
   onHoverPreviewChanged: {
     if (popupOpen && !hoverPreview && fresh) {
       reach = null
-      reaching.running = true
+      refreshStatus()
     }
   }
   Timer {
@@ -280,7 +289,7 @@ BarWidget {
       if (!root.popupOpen && root.hasHoverContent) {
         if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
         if (root.forYouCount > 0 && !loadingForYou.running) loadingForYou.running = true
-        if ((root.unread || root.failed) && !reaching.running) reaching.running = true
+        if (root.unread || root.failed || root.questionText !== "") root.refreshStatus()
         hoverOpenTimer.restart()
       }
     } else {
@@ -748,6 +757,28 @@ BarWidget {
     choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]
     choosingDecision.running = true
   }
+  // Turn raw markdown prose into compact, readable plain text focused on the active decision (never the stale head of a long turn).
+  function formatQuestionContext(raw) {
+    var text = String(raw || "").replace(/\r\n/g, "\n").trim()
+    if (text === "") return ""
+    // In multi-decision reviews (e.g. Overview + --- + Decision 1/8), prefer the trailing section after the last horizontal rule.
+    var parts = text.split(/\n[ \t]*-{3,}[ \t]*\n/)
+    if (parts.length > 1) {
+      var tailSection = parts[parts.length - 1].trim()
+      if (tailSection.length >= 60) text = tailSection
+    }
+    text = text.replace(/\[([^\]\n]+)\]\((?:file:\/\/|https?:\/\/)[^)\s]+\)/g, "$1")
+    text = text.replace(/^#{1,6}\s+/gm, "")
+    text = text.replace(/^([ \t]*)>\s?/gm, "$1")
+    text = text.replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    text = text.replace(/`([^`\n]+)`/g, "$1")
+    text = text.replace(/\n{3,}/g, "\n\n").trim()
+    if (text.length <= root.contextLength) return text
+    var tail = text.slice(text.length - root.contextLength)
+    var nl = tail.indexOf("\n")
+    if (nl > 0 && nl < 240) tail = tail.slice(nl + 1).trimStart()
+    return "\u2026" + tail
+  }
   function parseReplies(status) {
     var conv = status && typeof status.conversation === "object" && status.conversation ? status.conversation : {}
     var active = Array.isArray(conv.activeLanes) ? conv.activeLanes : []
@@ -764,14 +795,14 @@ BarWidget {
         var qid = root.clipped(a.question.id, 128)
         // Skip the foreground question already rendered inline in the "It asks" card; capture its in-flight prose/drafts instead.
         if (qid !== "" && qid === root.questionId) {
-          saidForQuestion = root.clipped(a.said || "", root.questionLength)
+          saidForQuestion = root.formatQuestionContext(a.questionSaid || a.said || "")
           var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (a.draft && typeof a.draft === "object" ? [a.draft] : [])
           for (var k = 0; k < rawDrafts.length && draftsForQuestion.length < 8; k++) {
             var d = rawDrafts[k] && typeof rawDrafts[k] === "object" ? rawDrafts[k] : null
             if (!d) continue
             var dApp = String(d.app || "").trim()
             var dId = String(d.id || "").trim()
-            var dText = root.clipped(d.text || "", root.questionLength)
+            var dText = root.clipped(d.text || "", root.contextLength)
             if (["wacli", "tgcli", "sigcli", "cloudmail", "icloud"].indexOf(dApp) >= 0 && dId !== "" && dId.length <= 1000 && !dId.startsWith("-") && !/[\x00-\x1f\x7f]/.test(dId) && dText !== "") {
               draftsForQuestion.push({ app: dApp, id: dId, title: root.clipped(d.title || dApp, 80), text: dText })
             }
@@ -807,6 +838,12 @@ BarWidget {
   Process {
     id: reaching
     command: ["ghost", "status", "--json"]
+    onExited: {
+      if (root.reachPending && root.fresh) {
+        root.reachPending = false
+        reaching.running = true
+      }
+    }
     stdout: StdioCollector {
       onStreamFinished: {
         try {
@@ -838,7 +875,7 @@ BarWidget {
   Process { id: answerProc }
   function cleanAnswerArg(raw) {
     var value = String(raw || "").trim()
-    return value !== "" && value.length <= 160 && !/[\x00-\x1f\x7f]/.test(value) ? value : ""
+    return value !== "" && value.length <= root.optionLength && !/[\x00-\x1f\x7f]/.test(value) ? value : ""
   }
   function answer(value) {
     var cleanVal = cleanAnswerArg(value)

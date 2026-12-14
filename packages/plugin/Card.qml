@@ -402,13 +402,34 @@ Column {
       }
     }
     Plain {
-      visible: card.widget.questionSaid !== ""
       width: parent.width
-      text: card.widget.questionSaid
-      font.pixelSize: Style.font.caption
-      opacity: card.faint
+      text: card.widget.questionText
+      font.pixelSize: Style.font.bodySmall
+      font.bold: true
       wrapMode: Text.WordWrap
-      maximumLineCount: 8
+      maximumLineCount: 6
+    }
+    Rectangle {
+      visible: card.widget.questionSaid !== ""
+      width: card.width
+      height: contextText.implicitHeight + Style.space(10)
+      radius: Style.cornerRadius
+      color: Qt.alpha(card.ink, 0.04)
+      border.width: 1
+      border.color: Qt.alpha(card.ink, 0.14)
+
+      Plain {
+        id: contextText
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.margins: Style.space(6)
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.widget.questionSaid
+        font.pixelSize: Style.font.caption
+        opacity: 0.9
+        wrapMode: Text.WordWrap
+        maximumLineCount: 30
+      }
     }
     Repeater {
       model: card.widget.questionDrafts
@@ -460,17 +481,10 @@ Column {
             font.pixelSize: Style.font.caption
             opacity: card.faint
             wrapMode: Text.WordWrap
-            maximumLineCount: card.widget.questionDrafts.length > 1 ? 3 : 6
+            maximumLineCount: card.widget.questionDrafts.length > 1 ? 4 : 8
           }
         }
       }
-    }
-    Plain {
-      width: parent.width
-      text: card.widget.questionText
-      font.pixelSize: Style.font.bodySmall
-      wrapMode: Text.WordWrap
-      maximumLineCount: 8
     }
     Repeater {
       model: card.widget.questionCount > 1 ? [] : card.widget.options
@@ -482,18 +496,20 @@ Column {
         readonly property bool isPicked: card.widget.questionMultiSelect && card.pickedOptions[option.modelData.value] === true
 
         width: card.width
-        height: label.implicitHeight + (meaning.visible ? meaning.implicitHeight : 0) + Style.space(8)
+        height: optionCol.implicitHeight + Style.space(8)
         radius: Style.cornerRadius
         color: option.isPicked ? Qt.alpha(Commons.Color.accent, 0.18) : optionMouse.containsMouse ? Style.hoverFill : "transparent"
         border.width: 1
         border.color: option.isPicked ? Qt.alpha(Commons.Color.accent, 0.7) : Qt.alpha(card.ink, optionMouse.containsMouse ? 0.45 : 0.18)
 
         Column {
+          id: optionCol
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.leftMargin: Style.spacing.controlPaddingX
           anchors.rightMargin: Style.spacing.controlPaddingX
           anchors.verticalCenter: parent.verticalCenter
+          spacing: meaning.visible ? Style.space(2) : 0
 
           Plain {
             id: label
@@ -502,6 +518,8 @@ Column {
             font.pixelSize: Style.font.bodySmall
             // The ghost lists the answer it recommends first.
             font.bold: option.index === 0 || option.isPicked
+            wrapMode: Text.WordWrap
+            maximumLineCount: 4
           }
           Plain {
             id: meaning
@@ -510,6 +528,8 @@ Column {
             text: option.modelData.description
             font.pixelSize: Style.font.caption
             opacity: card.faint
+            wrapMode: Text.WordWrap
+            maximumLineCount: 3
           }
         }
         MouseArea {

@@ -29,7 +29,9 @@ use std::time::{Duration, Instant};
 /// The live tail of a tool's output shown on its card.
 const TOOL_SUMMARY_MAX: usize = 800;
 /// Maximum in-flight assistant text retained per active lane for `GET /api/conversation` `activeLanes[].said`.
-const ACTIVE_SAID_MAX: usize = 16_000;
+const ACTIVE_SAID_MAX: usize = 32_768;
+/// Maximum assistant prose retained for the currently open `ask_question` (`activeLanes[].questionSaid`).
+const QUESTION_SAID_MAX: usize = 16_000;
 const DEFAULT_TRANSCRIPT_LIMIT: usize = 1_000;
 const MAX_TRANSCRIPT_LIMIT: usize = 2_000;
 
@@ -85,10 +87,42 @@ struct ActiveLane {
     doing: Option<String>,
     /// Assistant prose streamed so far in the current running pass (so reconnecting clients see context before `ask_question`).
     said: String,
-    /// Unsent drafts created or edited during the current running pass (for clickable app open & inline editing).
+    /// Assistant prose streamed since the pass began or since the previous `ask_question` was answered
+    /// (excludes raw document-change diffs so compact surfaces show the current decision's explanation).
+    question_said: String,
+    /// Unsent drafts created or edited for the current decision step (for clickable app open & inline editing).
     drafts: Vec<crate::sources::DraftCard>,
     /// Monotonic admission order across active lanes (avoids same-millisecond ordering ties).
     started_seq: u64,
+}
+
+/// Append `chunk` to a bounded rolling tail buffer so long multi-decision turns keep the newest prose
+/// instead of silently dropping text after hitting `max_bytes`.
+fn push_bounded_tail(buf: &mut String, chunk: &str, new_block: bool, max_bytes: usize) {
+    if chunk.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if new_block && !buf.is_empty() && !buf.ends_with("\n\n") {
+        buf.push_str("\n\n");
+    }
+    buf.push_str(chunk);
+    if buf.len() > max_bytes {
+        let mut cut = buf.len() - max_bytes;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        let mut window_end = (cut + 512).min(buf.len());
+        while window_end > cut && !buf.is_char_boundary(window_end) {
+            window_end -= 1;
+        }
+        let snapped = buf[cut..window_end]
+            .find("\n\n")
+            .map(|at| cut + at + 2)
+            .or_else(|| buf[cut..window_end].find('\n').map(|at| cut + at + 1))
+            .filter(|&pos| pos < buf.len())
+            .unwrap_or(cut);
+        buf.drain(..snapped);
+    }
 }
 
 /// A lane's `queue` event: what waits on it, and which of those were steered into its running pass.
@@ -826,26 +860,16 @@ impl ConversationHost {
 
     /// Append streamed text from the current pass onto the active lane so clients reconnecting mid-turn
     /// (especially while a live `ask_question` is waiting) still see what the ghost wrote above the question.
-    fn append_said(&self, lane: &str, chunk: &str, new_block: bool) {
+    /// Assistant prose (`is_prose = true`) also feeds `question_said` for the currently pending decision.
+    fn append_said(&self, lane: &str, chunk: &str, new_block: bool, is_prose: bool) {
         if chunk.is_empty() {
             return;
         }
         let mut state = self.inner.state.lock().unwrap();
         let Some(active) = state.active.get_mut(lane) else { return };
-        if new_block && !active.said.is_empty() && !active.said.ends_with("\n\n") {
-            active.said.push_str("\n\n");
-        }
-        let remaining = ACTIVE_SAID_MAX.saturating_sub(active.said.len());
-        if remaining > 0 {
-            if chunk.len() <= remaining {
-                active.said.push_str(chunk);
-            } else {
-                let mut end = remaining;
-                while end > 0 && !chunk.is_char_boundary(end) {
-                    end -= 1;
-                }
-                active.said.push_str(&chunk[..end]);
-            }
+        push_bounded_tail(&mut active.said, chunk, new_block, ACTIVE_SAID_MAX);
+        if is_prose {
+            push_bounded_tail(&mut active.question_said, chunk, new_block, QUESTION_SAID_MAX);
         }
     }
 
@@ -995,6 +1019,7 @@ impl ConversationHost {
                     question: None,
                     doing: None,
                     said: String::new(),
+                    question_said: String::new(),
                     drafts: Vec::new(),
                     started_seq,
                 },
@@ -1122,6 +1147,7 @@ impl ConversationHost {
                         question: None,
                         doing: None,
                         said: String::new(),
+                        question_said: String::new(),
                         drafts: Vec::new(),
                         started_seq,
                     },
@@ -1227,6 +1253,7 @@ impl ConversationHost {
             }
             if let Some(active) = self.inner.state.lock().unwrap().active.get_mut(lane) {
                 active.said.clear();
+                active.question_said.clear();
                 active.drafts.clear();
             }
             let wants_history = route == RoutePreference::Local
@@ -1582,7 +1609,7 @@ impl ConversationHost {
                 }
                 let current = open.as_mut().expect("just opened");
                 current.text.push_str(&delta);
-                self.append_said(lane, &delta, opened_new);
+                self.append_said(lane, &delta, opened_new, true);
                 self.doing_words(lane, "Writing", &current.text, &mut told);
                 emit(json!({ "type": "text_delta", "contentIndex": current.index, "delta": delta }));
             }
@@ -1620,14 +1647,17 @@ impl ConversationHost {
                 }
                 emit(event);
                 if !is_error && let Some(cmd) = tool_command.as_deref() {
-                    let update = crate::sources::draft_update(cmd, &output);
-                    if !matches!(update, crate::sources::DraftUpdate::None) {
+                    let updates = crate::sources::draft_updates(cmd, &output);
+                    if !updates.is_empty() {
                         let snapshot = {
                             let mut state = self.inner.state.lock().unwrap();
-                            state
-                                .active
-                                .get_mut(lane)
-                                .and_then(|active| crate::sources::apply_draft_update(&mut active.drafts, update).then(|| active.drafts.clone()))
+                            state.active.get_mut(lane).and_then(|active| {
+                                let mut changed = false;
+                                for update in updates {
+                                    changed |= crate::sources::apply_draft_update(&mut active.drafts, update);
+                                }
+                                changed.then(|| active.drafts.clone())
+                            })
                         };
                         if let Some(drafts) = snapshot {
                             let latest = drafts.last().map(crate::sources::DraftCard::to_json).unwrap_or(Value::Null);
@@ -1677,7 +1707,7 @@ impl ConversationHost {
                     close_block(&mut open, &mut content, emit);
                     let index = *blocks;
                     *blocks += 1;
-                    self.append_said(lane, &change.text, true);
+                    self.append_said(lane, &change.text, true, false);
                     emit(json!({ "type": "text_start", "contentIndex": index }));
                     emit(json!({ "type": "text_delta", "contentIndex": index, "delta": change.text }));
                     emit(json!({ "type": "text_end", "contentIndex": index, "content": change.text }));
@@ -2063,6 +2093,9 @@ impl ConversationHost {
                     if !a.said.is_empty() {
                         entry["said"] = json!(a.said);
                     }
+                    if a.question.is_some() && !a.question_said.is_empty() {
+                        entry["questionSaid"] = json!(a.question_said);
+                    }
                     if let Some(latest) = a.drafts.last() {
                         entry["draft"] = latest.to_json();
                         entry["drafts"] = Value::Array(a.drafts.iter().map(crate::sources::DraftCard::to_json).collect());
@@ -2167,7 +2200,7 @@ impl ConversationHost {
             slot.take().unwrap_or(ElicitationReply::Cancel)
         };
 
-        {
+        let cleared_drafts = {
             let mut state = self.inner.state.lock().unwrap();
             if let Some(active) = state.active.get_mut(lane) {
                 if active.question.as_ref().is_some_and(|p| p.question.id == question.id) {
@@ -2176,12 +2209,21 @@ impl ConversationHost {
                 if active.doing.as_deref() == Some("Asking you") {
                     active.doing = None;
                 }
+                active.question_said.clear();
+                let had_drafts = !active.drafts.is_empty();
+                active.drafts.clear();
+                had_drafts
+            } else {
+                false
             }
-        }
+        };
         self.announce();
         match &answer {
             ElicitationReply::Accept { summary, .. } => emit(json!({ "type": "question_answered", "id": question.id, "summary": summary })),
             ElicitationReply::Cancel => emit(json!({ "type": "question_answered", "id": question.id, "cancelled": true })),
+        }
+        if cleared_drafts {
+            emit(json!({ "type": "draft", "lane": lane, "draft": Value::Null, "drafts": [] }));
         }
         answer
     }

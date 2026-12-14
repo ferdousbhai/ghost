@@ -156,6 +156,34 @@ export function asking(items, question) {
   return items.slice(0, -1).concat({ ...last, text: withoutAnswers(last.text, question.options) });
 }
 
+/** In-flight ghost bubbles from `GET /api/conversation` `activeLanes` when this page is not streaming the turn itself. */
+export function activeBubbles(activeLanes) {
+  if (!Array.isArray(activeLanes)) return [];
+  const out = [];
+  for (const lane of activeLanes) {
+    if (!lane || typeof lane !== "object") continue;
+    const text = (typeof lane.questionSaid === "string" && lane.questionSaid.trim())
+      ? lane.questionSaid.trim()
+      : (typeof lane.said === "string" ? lane.said.trim() : "");
+    const drafts = Array.isArray(lane.drafts) ? lane.drafts : (lane.draft && typeof lane.draft === "object" ? [lane.draft] : []);
+    const cited = drafts
+      .filter((d) => d && typeof d.app === "string" && typeof d.title === "string" && typeof d.text === "string" && d.text.trim())
+      .map((d) => card({ app: d.app, id: d.id, title: `Draft · ${d.title}`, text: d.text }))
+      .filter(Boolean);
+    if (!text && !cited.length) continue;
+    const bubble = {
+      kind: "ghost",
+      key: "active:" + (typeof lane.lane === "string" && lane.lane ? lane.lane : out.length),
+      steps: [],
+      text,
+    };
+    if (typeof lane.asked === "string" && lane.asked.trim()) bubble.replyTo = replySnippet(lane.asked);
+    if (cited.length) bubble.sources = { cited, also: [] };
+    out.push(bubble);
+  }
+  return out;
+}
+
 /** The folded line over a bubble's working: "Thought, read 2 files, ran 3 commands, 1 failed". */
 export function worked(steps) {
   const calls = steps.filter((s) => s.type === "call" && !s.asks);

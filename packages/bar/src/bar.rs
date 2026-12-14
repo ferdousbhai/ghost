@@ -750,7 +750,7 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
             let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
             let asked = entry["asked"].as_str().unwrap_or_default().to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let said = entry["said"].as_str().unwrap_or_default().to_string();
+            let said = entry["said"].as_str().filter(|s| !s.is_empty()).or_else(|| entry["questionSaid"].as_str()).unwrap_or_default().to_string();
             let drafts = DraftCard::list_from_json(entry);
             let question_id = entry["question"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
             Some(Running {
@@ -852,6 +852,21 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
             if !running.drafts.is_empty() {
                 ex.drafts = running.drafts.clone();
             }
+        } else {
+            exchanges.push(Exchange {
+                id: String::new(),
+                lane: running.lane.clone(),
+                asked: running.asked.clone(),
+                said: running.said.clone(),
+                running: true,
+                doing: running.doing.clone(),
+                queued: running.queued.clone(),
+                steering: running.steering.clone(),
+                failed: false,
+                sources: Vec::new(),
+                also: Vec::new(),
+                drafts: running.drafts.clone(),
+            });
         }
     }
     exchanges.retain(|exchange| !exchange.said.is_empty() || exchange.running);
@@ -2078,7 +2093,8 @@ impl Bar {
         let prev_key = self.current_draft().map(|d| (d.app, d.id));
         self.draft_editing.set(false);
         self.draft_edit_box.set_visible(false);
-        let next_idx = prev_key.and_then(|(app, id)| drafts.iter().position(|d| d.app == app && d.id == id)).unwrap_or(0);
+        let next_idx =
+            prev_key.and_then(|(app, id)| drafts.iter().position(|d| d.app == app && d.id == id)).unwrap_or_else(|| drafts.len().saturating_sub(1));
         self.selected_draft.set(next_idx);
         *self.active_drafts.borrow_mut() = drafts;
         self.render_draft_panel();
@@ -2940,9 +2956,7 @@ impl Bar {
                 .map(|r| r.drafts.clone())
                 .unwrap_or_default();
             self.show_question(question);
-            if !q_drafts.is_empty() {
-                self.set_drafts(q_drafts);
-            }
+            self.set_drafts(q_drafts);
         } else {
             self.clear_question();
         }
@@ -3707,11 +3721,8 @@ impl Bar {
             "question" => {
                 if let Some(question) = OwnerQuestion::from_json(&event["question"]) {
                     self.show_question(question);
-                    let drafts = DraftCard::list_from_json(event);
-                    if !drafts.is_empty() {
-                        self.set_drafts(drafts);
-                        self.shape();
-                    }
+                    self.set_drafts(DraftCard::list_from_json(event));
+                    self.shape();
                 }
             }
             "question_answered" => {
@@ -4171,5 +4182,23 @@ mod tests {
         assert_eq!(lanes[0].drafts[1].title, "Rentokil");
         assert_eq!(lanes[1].drafts.len(), 1);
         assert_eq!(lanes[1].drafts[0].app, "cloudmail");
+
+        // Running lane with no unanswered user row in the transcript still synthesizes an exchange so context/drafts stay visible.
+        let synthetic = json!({
+            "activeLanes": [{
+                "lane": "l4",
+                "asked": "Review",
+                "doing": "Asking you",
+                "questionSaid": "Decision 3/8 context for Sara.",
+                "drafts": [{ "app": "wacli", "id": "c3", "title": "Sara", "text": "Sounds good" }]
+            }]
+        });
+        let running = active_lanes_of(Some(&synthetic));
+        assert_eq!(running[0].said, "Decision 3/8 context for Sara.");
+        let ex = exchanges_of(&json!({ "messages": [] }), &running);
+        assert_eq!(ex.len(), 1);
+        assert_eq!(ex[0].lane, "l4");
+        assert_eq!(ex[0].said, "Decision 3/8 context for Sara.");
+        assert_eq!(ex[0].drafts.len(), 1);
     }
 }
