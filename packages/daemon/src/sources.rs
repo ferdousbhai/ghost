@@ -330,6 +330,14 @@ impl DraftCard {
         Self::new(app, id, title, text)
     }
 
+    /// Parse all staged drafts from a payload carrying `"drafts": [...]` (falling back to single `"draft"`).
+    pub fn list_from_json(container: &Value) -> Vec<Self> {
+        if let Some(arr) = container.get("drafts").and_then(Value::as_array) {
+            return arr.iter().filter_map(Self::from_json).take(MAX_ACTIVE_DRAFTS).collect();
+        }
+        container.get("draft").and_then(Self::from_json).into_iter().collect()
+    }
+
     fn new(app: &str, id: &str, title: &str, body: &str) -> Option<Self> {
         if !matches!(app, "wacli" | "tgcli" | "sigcli" | "cloudmail" | "icloud") {
             return None;
@@ -346,12 +354,42 @@ impl DraftCard {
     }
 }
 
-/// Effect of one finished shell command on a running lane's active draft card.
+/// Maximum concurrent staged drafts tracked per running lane.
+pub const MAX_ACTIVE_DRAFTS: usize = 8;
+
+/// Effect of one finished shell command on a running lane's staged draft cards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DraftUpdate {
     Set(DraftCard),
-    Clear,
+    Clear { app: String, id: Option<String> },
     None,
+}
+
+/// Apply one `DraftUpdate` to a lane's staged drafts (deduped by `(app, id)`, bounded to `MAX_ACTIVE_DRAFTS`).
+/// Returns `true` when the list changed.
+pub fn apply_draft_update(drafts: &mut Vec<DraftCard>, update: DraftUpdate) -> bool {
+    match update {
+        DraftUpdate::Set(card) => {
+            if let Some(existing) = drafts.iter_mut().find(|d| d.app == card.app && d.id == card.id) {
+                if *existing == card {
+                    return false;
+                }
+                *existing = card;
+                return true;
+            }
+            if drafts.len() >= MAX_ACTIVE_DRAFTS {
+                drafts.remove(0);
+            }
+            drafts.push(card);
+            true
+        }
+        DraftUpdate::Clear { app, id } => {
+            let before = drafts.len();
+            drafts.retain(|d| !(d.app == app && (id.is_none() || id.as_deref() == Some(d.id.as_str()))));
+            drafts.len() != before
+        }
+        DraftUpdate::None => false,
+    }
 }
 
 fn first_json_value(output: &str) -> Option<Value> {
@@ -390,18 +428,25 @@ pub fn draft_update(command: &str, output: &str) -> DraftUpdate {
     let is_draft_set = match app {
         "wacli" | "tgcli" | "sigcli" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
-            (Some("draft"), Some("send" | "delete")) => return DraftUpdate::Clear,
+            (Some("draft"), Some("send" | "delete")) => {
+                return DraftUpdate::Clear { app: app.to_string(), id: subs.get(2).map(|s| (*s).to_string()) };
+            }
             _ => false,
         },
         "cloudmail" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
-            (Some("draft"), Some("send" | "delete")) => return DraftUpdate::Clear,
+            (Some("draft"), Some("send" | "delete")) => {
+                return DraftUpdate::Clear { app: app.to_string(), id: subs.get(2).map(|s| (*s).to_string()) };
+            }
             (Some("forward"), _) if rest.contains(&"--draft") => true,
             _ => false,
         },
         "icloud" => match (subs.first().copied(), subs.get(1).copied(), subs.get(2).copied()) {
             (Some("mail"), Some("draft"), Some("add" | "create" | "edit" | "show")) => true,
-            (Some("mail"), Some("draft"), Some("send" | "delete")) => return DraftUpdate::Clear,
+            (Some("mail"), Some("draft"), Some("send" | "delete")) => {
+                let id = subs.get(3).map(|s| if s.starts_with("mail:") { (*s).to_string() } else { format!("mail:{s}") });
+                return DraftUpdate::Clear { app: "icloud".to_string(), id };
+            }
             _ => false,
         },
         _ => false,
@@ -767,9 +812,33 @@ mod tests {
             ic,
             DraftUpdate::Set(DraftCard { app: "icloud".into(), id: "mail:draft:77".into(), title: "Dinner".into(), text: "Friday works.".into() })
         );
-        assert_eq!(draft_update("wacli draft send +1437/62819@s.whatsapp.net", r#"{"ok":true}"#), DraftUpdate::Clear);
-        assert_eq!(draft_update("cloudmail draft delete d_123 --yes", r#"{"ok":true}"#), DraftUpdate::Clear);
-        assert_eq!(draft_update("icloud mail draft send draft:77 --yes", r#"{"ok":true}"#), DraftUpdate::Clear);
+        assert_eq!(
+            draft_update("wacli draft send +1437/62819@s.whatsapp.net", r#"{"ok":true}"#),
+            DraftUpdate::Clear { app: "wacli".into(), id: Some("+1437/62819@s.whatsapp.net".into()) }
+        );
+        assert_eq!(
+            draft_update("cloudmail draft delete d_123 --yes", r#"{"ok":true}"#),
+            DraftUpdate::Clear { app: "cloudmail".into(), id: Some("d_123".into()) }
+        );
+        assert_eq!(
+            draft_update("icloud mail draft send draft:77 --yes", r#"{"ok":true}"#),
+            DraftUpdate::Clear { app: "icloud".into(), id: Some("mail:draft:77".into()) }
+        );
         assert_eq!(draft_update("wacli draft list --json", r#"{"ok":true,"data":[]}"#), DraftUpdate::None);
+
+        // Multi-draft staging keeps distinct recipients, updates in place, and clears only the sent/deleted draft.
+        let mut drafts = Vec::new();
+        let d1 = DraftCard::new("wacli", "c1", "Alice", "Hello Alice").unwrap();
+        let d2 = DraftCard::new("wacli", "c2", "Bob", "Hello Bob").unwrap();
+        assert!(apply_draft_update(&mut drafts, DraftUpdate::Set(d1.clone())));
+        assert!(apply_draft_update(&mut drafts, DraftUpdate::Set(d2.clone())));
+        assert_eq!(drafts.len(), 2);
+        let d1_edit = DraftCard::new("wacli", "c1", "Alice", "Updated Alice").unwrap();
+        assert!(apply_draft_update(&mut drafts, DraftUpdate::Set(d1_edit.clone())));
+        assert_eq!(drafts, vec![d1_edit.clone(), d2.clone()]);
+        assert!(apply_draft_update(&mut drafts, DraftUpdate::Clear { app: "wacli".into(), id: Some("c1".into()) }));
+        assert_eq!(drafts, vec![d2.clone()]);
+        assert_eq!(DraftCard::list_from_json(&json!({ "drafts": [d1_edit.to_json(), d2.to_json()] })), vec![d1_edit, d2.clone()]);
+        assert_eq!(DraftCard::list_from_json(&json!({ "draft": d2.to_json() })), vec![d2]);
     }
 }

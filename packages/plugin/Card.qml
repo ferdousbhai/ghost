@@ -391,11 +391,6 @@ Column {
           onClicked: card.submitMulti()
         }
         PillButton {
-          visible: card.widget.questionDraft !== null
-          text: card.words.t("card.open")
-          onClicked: card.widget.openDraft()
-        }
-        PillButton {
           text: card.widget.questionCount > 1 ? card.words.t("card.answer.open") : card.words.t("card.type")
           onClicked: card.widget.summon()
         }
@@ -407,13 +402,68 @@ Column {
       }
     }
     Plain {
-      visible: card.widget.questionDraft !== null || card.widget.questionSaid !== ""
+      visible: card.widget.questionSaid !== ""
       width: parent.width
-      text: card.widget.questionDraft !== null ? card.widget.questionDraft.text : card.widget.questionSaid
+      text: card.widget.questionSaid
       font.pixelSize: Style.font.caption
       opacity: card.faint
       wrapMode: Text.WordWrap
-      maximumLineCount: 6
+      maximumLineCount: 8
+    }
+    Repeater {
+      model: card.widget.questionDrafts
+
+      delegate: Rectangle {
+        id: draftRow
+        required property var modelData
+        width: card.width
+        height: draftCol.implicitHeight + Style.space(8)
+        radius: Style.cornerRadius
+        color: Qt.alpha(card.ink, 0.04)
+        border.width: 1
+        border.color: Qt.alpha(card.ink, 0.16)
+
+        Column {
+          id: draftCol
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.margins: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          spacing: Style.space(2)
+
+          Item {
+            width: parent.width
+            height: Math.max(draftName.implicitHeight, draftOpenBtn.implicitHeight)
+
+            Plain {
+              id: draftName
+              anchors.left: parent.left
+              anchors.right: draftOpenBtn.left
+              anchors.rightMargin: Style.space(6)
+              anchors.verticalCenter: parent.verticalCenter
+              text: draftRow.modelData.title
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              opacity: 0.85
+            }
+            PillButton {
+              id: draftOpenBtn
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              text: card.words.t("card.open")
+              onClicked: card.widget.openDraft(draftRow.modelData.app, draftRow.modelData.id)
+            }
+          }
+          Plain {
+            width: parent.width
+            text: draftRow.modelData.text
+            font.pixelSize: Style.font.caption
+            opacity: card.faint
+            wrapMode: Text.WordWrap
+            maximumLineCount: card.widget.questionDrafts.length > 1 ? 3 : 6
+          }
+        }
+      }
     }
     Plain {
       width: parent.width

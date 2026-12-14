@@ -253,8 +253,8 @@ struct Exchange {
     sources: Vec<Card>,
     /// What else it looked at, folded under the cards.
     also: Vec<Card>,
-    /// Unsent draft attached to a running/asking turn, if any.
-    draft: Option<DraftCard>,
+    /// Unsent drafts attached to a running/asking turn, if any.
+    drafts: Vec<DraftCard>,
 }
 
 /// One item the ghost looked at (`sources` in the transcript and the turn's stream), as its card shows it.
@@ -405,7 +405,7 @@ struct Running {
     asked: String,
     doing: Option<String>,
     said: String,
-    draft: Option<DraftCard>,
+    drafts: Vec<DraftCard>,
     question_id: Option<String>,
     queued: Vec<String>,
     steering: Vec<String>,
@@ -555,8 +555,9 @@ pub struct Bar {
     question_header: gtk::Box,
     question_step: gtk::Label,
     question_label: gtk::Label,
-    /// Embedded draft card shown during `ask_question` with Open-in-app and inline Edit controls.
+    /// Embedded draft card shown during `ask_question` with switcher tabs (when 2+ drafts), Open-in-app, and inline Edit controls.
     draft_box: gtk::Box,
+    draft_tabs: gtk::FlowBox,
     draft_title: gtk::Label,
     draft_edit_btn: gtk::Button,
     draft_open_btn: gtk::Button,
@@ -564,7 +565,8 @@ pub struct Bar {
     draft_view_label: gtk::Label,
     draft_edit_box: gtk::Box,
     draft_editor: gtk::TextView,
-    active_draft: RefCell<Option<DraftCard>>,
+    active_drafts: RefCell<Vec<DraftCard>>,
+    selected_draft: Cell<usize>,
     draft_editing: Cell<bool>,
     options_scroll: gtk::ScrolledWindow,
     options: gtk::Box,
@@ -749,14 +751,14 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
             let asked = entry["asked"].as_str().unwrap_or_default().to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let said = entry["said"].as_str().unwrap_or_default().to_string();
-            let draft = entry.get("draft").and_then(DraftCard::from_json);
+            let drafts = DraftCard::list_from_json(entry);
             let question_id = entry["question"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
             Some(Running {
                 lane,
                 asked,
                 doing,
                 said,
-                draft,
+                drafts,
                 question_id,
                 queued: string_array(entry, "followUp"),
                 steering: string_array(entry, "steering"),
@@ -788,7 +790,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                     failed: false,
                     sources: Vec::new(),
                     also: Vec::new(),
-                    draft: None,
+                    drafts: Vec::new(),
                 });
             }
             // A handoff is the ghost's own housekeeping, said to no one.
@@ -821,7 +823,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                             failed: false,
                             sources: Vec::new(),
                             also: Vec::new(),
-                            draft: None,
+                            drafts: Vec::new(),
                         }),
                     }
                 }
@@ -847,8 +849,8 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
             if !running.said.is_empty() {
                 ex.said = running.said.clone();
             }
-            if running.draft.is_some() {
-                ex.draft = running.draft.clone();
+            if !running.drafts.is_empty() {
+                ex.drafts = running.drafts.clone();
             }
         }
     }
@@ -1059,6 +1061,14 @@ impl Bar {
         let draft_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         draft_box.add_css_class("bar-draft");
         draft_box.set_visible(false);
+        let draft_tabs = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(false)
+            .column_spacing(6)
+            .row_spacing(4)
+            .max_children_per_line(8)
+            .visible(false)
+            .build();
         let draft_head = gtk::CenterBox::new();
         let draft_title = gtk::Label::builder()
             .css_classes(["bar-draft-title"])
@@ -1103,6 +1113,7 @@ impl Bar {
         draft_edit_actions.append(&draft_send_btn);
         draft_edit_box.append(&draft_editor_scroll);
         draft_edit_box.append(&draft_edit_actions);
+        draft_box.append(&draft_tabs);
         draft_box.append(&draft_head);
         draft_box.append(&draft_view_scroll);
         draft_box.append(&draft_edit_box);
@@ -1263,6 +1274,7 @@ impl Bar {
             question_step,
             question_label,
             draft_box,
+            draft_tabs,
             draft_title,
             draft_edit_btn,
             draft_open_btn,
@@ -1270,7 +1282,8 @@ impl Bar {
             draft_view_label,
             draft_edit_box,
             draft_editor,
-            active_draft: RefCell::new(None),
+            active_drafts: RefCell::new(Vec::new()),
+            selected_draft: Cell::new(0),
             draft_editing: Cell::new(false),
             options_scroll,
             options,
@@ -2027,7 +2040,7 @@ impl Bar {
         self.question_header.set_visible(false);
         self.set_label(&self.question_step, "");
         self.set_label(&self.question_label, "");
-        self.set_draft(None);
+        self.clear_drafts();
         if self.machines.borrow().is_empty() {
             omui::clear(&self.options);
             self.options.set_visible(false);
@@ -2036,24 +2049,93 @@ impl Bar {
         self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
     }
 
-    /// Show or hide the embedded draft preview card (with Open-in-app and inline Edit controls).
-    fn set_draft(&self, draft: Option<DraftCard>) {
-        if *self.active_draft.borrow() == draft {
-            if draft.is_some() {
+    fn clear_drafts(&self) {
+        self.draft_editing.set(false);
+        self.draft_edit_box.set_visible(false);
+        self.active_drafts.borrow_mut().clear();
+        self.selected_draft.set(0);
+        while let Some(child) = self.draft_tabs.first_child() {
+            self.draft_tabs.remove(&child);
+        }
+        self.draft_tabs.set_visible(false);
+        self.draft_box.set_visible(false);
+        self.draft_view_label.set_text("");
+    }
+
+    fn current_draft(&self) -> Option<DraftCard> {
+        let drafts = self.active_drafts.borrow();
+        drafts.get(self.selected_draft.get()).or_else(|| drafts.first()).cloned()
+    }
+
+    /// Show or hide embedded staged draft cards (compact pill switcher when 2+ drafts, Open-in-app, and inline Edit).
+    fn set_drafts(self: &Rc<Self>, drafts: Vec<DraftCard>) {
+        if *self.active_drafts.borrow() == drafts {
+            if !drafts.is_empty() {
                 self.draft_edit_btn.set_visible(self.has_question() && !self.draft_editing.get());
             }
             return;
         }
+        let prev_key = self.current_draft().map(|d| (d.app, d.id));
         self.draft_editing.set(false);
         self.draft_edit_box.set_visible(false);
-        *self.active_draft.borrow_mut() = draft.clone();
-        let Some(draft) = draft else {
+        let next_idx = prev_key.and_then(|(app, id)| drafts.iter().position(|d| d.app == app && d.id == id)).unwrap_or(0);
+        self.selected_draft.set(next_idx);
+        *self.active_drafts.borrow_mut() = drafts;
+        self.render_draft_panel();
+    }
+
+    fn select_draft(self: &Rc<Self>, index: usize) {
+        if index >= self.active_drafts.borrow().len() || self.selected_draft.get() == index {
+            return;
+        }
+        self.draft_editing.set(false);
+        self.draft_edit_box.set_visible(false);
+        self.selected_draft.set(index);
+        self.render_draft_panel();
+        self.shape();
+    }
+
+    fn render_draft_panel(self: &Rc<Self>) {
+        let drafts = self.active_drafts.borrow().clone();
+        while let Some(child) = self.draft_tabs.first_child() {
+            self.draft_tabs.remove(&child);
+        }
+        if drafts.is_empty() {
+            self.draft_tabs.set_visible(false);
             self.draft_box.set_visible(false);
             self.draft_view_label.set_text("");
             return;
-        };
+        }
+        let selected = self.selected_draft.get().min(drafts.len() - 1);
+        self.selected_draft.set(selected);
+        if drafts.len() > 1 {
+            for (idx, d) in drafts.iter().enumerate() {
+                let text = format!("{}/{} · {}", idx + 1, drafts.len(), d.title);
+                let label =
+                    gtk::Label::builder().label(&text).single_line_mode(true).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(24).build();
+                let btn = gtk::Button::builder().child(&label).css_classes(["bar-lane-tab"]).focus_on_click(false).build();
+                if idx == selected {
+                    btn.add_css_class("active");
+                }
+                let this = Rc::downgrade(self);
+                btn.connect_clicked(move |_| {
+                    if let Some(this) = this.upgrade() {
+                        this.select_draft(idx);
+                    }
+                });
+                self.draft_tabs.append(&btn);
+            }
+            self.draft_tabs.set_visible(true);
+        } else {
+            self.draft_tabs.set_visible(false);
+        }
+        let draft = &drafts[selected];
         let card_stub = Card { app: draft.app.clone(), id: draft.id.clone(), title: draft.title.clone(), about: String::new(), text: String::new() };
-        let title = format!("{} Draft · {}", glyph(&card_stub), draft.title);
+        let title = if drafts.len() > 1 {
+            format!("{} Draft {}/{} · {}", glyph(&card_stub), selected + 1, drafts.len(), draft.title)
+        } else {
+            format!("{} Draft · {}", glyph(&card_stub), draft.title)
+        };
         self.draft_title.set_text(&title);
         self.draft_view_label.set_text(&draft.text);
         self.draft_view_scroll.set_visible(true);
@@ -2066,7 +2148,7 @@ impl Bar {
 
     fn set_draft_editing(self: &Rc<Self>, editing: bool) {
         if editing {
-            let Some(draft) = self.active_draft.borrow().clone() else { return };
+            let Some(draft) = self.current_draft() else { return };
             self.draft_editing.set(true);
             self.draft_editor.buffer().set_text(&draft.text);
             self.draft_view_scroll.set_visible(false);
@@ -2075,10 +2157,11 @@ impl Bar {
             self.shape();
             self.draft_editor.grab_focus();
         } else {
+            let has_draft = self.current_draft().is_some();
             self.draft_editing.set(false);
             self.draft_edit_box.set_visible(false);
-            self.draft_view_scroll.set_visible(self.active_draft.borrow().is_some());
-            self.draft_edit_btn.set_visible(self.active_draft.borrow().is_some() && self.has_question());
+            self.draft_view_scroll.set_visible(has_draft);
+            self.draft_edit_btn.set_visible(has_draft && self.has_question());
             self.shape();
             if self.entry.get_visible() {
                 self.entry.grab_focus_without_selecting();
@@ -2090,7 +2173,7 @@ impl Bar {
         if self.machine.borrow().is_some() {
             return;
         }
-        let Some(draft) = self.active_draft.borrow().clone() else { return };
+        let Some(draft) = self.current_draft() else { return };
         let card_stub = Card { app: draft.app, id: draft.id, title: draft.title, about: String::new(), text: String::new() };
         if let Some(Open::Item(app, id)) = here(&card_stub) {
             let _ = gio::Subprocess::newv(
@@ -2107,12 +2190,17 @@ impl Bar {
         if edited.is_empty() || !self.has_question() {
             return;
         }
+        let target = if self.active_drafts.borrow().len() > 1 {
+            self.current_draft().map(|d| format!(" to {} ({} {})", d.title, d.app, d.id)).unwrap_or_default()
+        } else {
+            String::new()
+        };
         self.draft_editing.set(false);
         self.draft_edit_box.set_visible(false);
         let reply = if send_now {
-            format!("Update the draft to this exact text and send it:\n\n{edited}")
+            format!("Update the draft{target} to this exact text and send it:\n\n{edited}")
         } else {
-            format!("Update the draft to this exact text and keep it as a draft (do not send):\n\n{edited}")
+            format!("Update the draft{target} to this exact text and keep it as a draft (do not send):\n\n{edited}")
         };
         self.record_step_answer(Vec::new(), Some(reply));
     }
@@ -2261,14 +2349,14 @@ impl Bar {
             self.failed.set(false);
             self.set_label(&self.asked, &format_asked_display(&exchange.asked));
             self.set_said(said);
-            self.set_draft(exchange.draft.clone());
+            self.set_drafts(exchange.drafts.clone());
             self.set_cards(&[], &[]);
             self.set_note(&running_note(exchange), false);
             self.set_queue(&exchange.lane, &exchange.queued, &exchange.steering);
             self.shape();
             return;
         }
-        self.set_draft(None);
+        self.set_drafts(Vec::new());
         self.set_queue("", &[], &[]);
         self.failed.set(exchange.failed);
         self.set_label(&self.asked, &format_asked_display(&exchange.asked));
@@ -2846,11 +2934,14 @@ impl Bar {
         // A live mid-turn `ask_question` waiting from another client: present it right in the bar unless the owner
         // explicitly stepped onto a different exchange to read earlier history.
         if !browsing_other_exchange && let Some(question) = live_question {
-            let q_draft =
-                q_lane.and_then(|ql| active_lanes.iter().find(|r| r.lane == ql)).or_else(|| active_lanes.first()).and_then(|r| r.draft.clone());
+            let q_drafts = q_lane
+                .and_then(|ql| active_lanes.iter().find(|r| r.lane == ql))
+                .or_else(|| active_lanes.first())
+                .map(|r| r.drafts.clone())
+                .unwrap_or_default();
             self.show_question(question);
-            if q_draft.is_some() {
-                self.set_draft(q_draft);
+            if !q_drafts.is_empty() {
+                self.set_drafts(q_drafts);
             }
         } else {
             self.clear_question();
@@ -2946,7 +3037,7 @@ impl Bar {
         self.set_label(&self.question_step, &step_label);
         self.set_label(&self.question_label, &q_text);
         self.question_header.set_visible(true);
-        if self.active_draft.borrow().is_some() {
+        if !self.active_drafts.borrow().is_empty() {
             self.draft_edit_btn.set_visible(!self.draft_editing.get());
         }
 
@@ -3610,14 +3701,15 @@ impl Bar {
                 }
             }
             "draft" => {
-                self.set_draft(event.get("draft").and_then(DraftCard::from_json));
+                self.set_drafts(DraftCard::list_from_json(event));
                 self.shape();
             }
             "question" => {
                 if let Some(question) = OwnerQuestion::from_json(&event["question"]) {
                     self.show_question(question);
-                    if let Some(draft) = event.get("draft").and_then(DraftCard::from_json) {
-                        self.set_draft(Some(draft));
+                    let drafts = DraftCard::list_from_json(event);
+                    if !drafts.is_empty() {
+                        self.set_drafts(drafts);
                         self.shape();
                     }
                 }
@@ -3758,7 +3850,7 @@ mod tests {
             failed,
             sources: Vec::new(),
             also: Vec::new(),
-            draft: None,
+            drafts: Vec::new(),
         };
         assert_eq!(
             exchanges_of(&transcript, &[]),
@@ -3788,7 +3880,7 @@ mod tests {
             asked: "Refactor auth".into(),
             doing: Some("Running cargo test".into()),
             said: "Draft ready to send.".into(),
-            draft: None,
+            drafts: Vec::new(),
             question_id: None,
             queued: vec!["And the docs".into()],
             steering: Vec::new(),
@@ -4026,7 +4118,7 @@ mod tests {
             failed: false,
             sources: Vec::new(),
             also: Vec::new(),
-            draft: None,
+            drafts: Vec::new(),
         };
         // Window slid forward by 1 when a new running turn appended: `e2` moved from index 1 -> 0.
         let shifted = vec![mk("e2", "main", "Prev", false), mk("e3", "l2", "Running", true)];
@@ -4050,5 +4142,34 @@ mod tests {
         assert_eq!(format_asked_display(&composed), "What is this error?  [2 images]");
         assert_eq!(format_asked_display("![image](attachments/a.png)"), "[Image]");
         assert_eq!(format_asked_display("Just text"), "Just text");
+    }
+
+    #[test]
+    fn active_lanes_of_parses_multiple_staged_drafts_and_falls_back_to_single_draft() {
+        let conv = json!({
+            "activeLanes": [
+                {
+                    "lane": "l3",
+                    "asked": "Review",
+                    "doing": "Asking you",
+                    "drafts": [
+                        { "app": "wacli", "id": "c1", "title": "Emy", "text": "Photo of envelope?" },
+                        { "app": "wacli", "id": "c2", "title": "Rentokil", "text": "Update on lamps?" }
+                    ]
+                },
+                {
+                    "lane": "main",
+                    "asked": "Legacy",
+                    "draft": { "app": "cloudmail", "id": "d1", "title": "Invoice", "text": "Attached." }
+                }
+            ]
+        });
+        let lanes = active_lanes_of(Some(&conv));
+        assert_eq!(lanes.len(), 2);
+        assert_eq!(lanes[0].drafts.len(), 2);
+        assert_eq!(lanes[0].drafts[0].title, "Emy");
+        assert_eq!(lanes[0].drafts[1].title, "Rentokil");
+        assert_eq!(lanes[1].drafts.len(), 1);
+        assert_eq!(lanes[1].drafts[0].app, "cloudmail");
     }
 }

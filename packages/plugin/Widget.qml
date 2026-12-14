@@ -208,11 +208,11 @@ BarWidget {
   // loaded on demand from `ghost status --json` (state.json carries no message prose).
   property var unreadLanes: []
   property string questionSaid: ""
-  property var questionDraft: null
+  property var questionDrafts: []
   onQuestionIdChanged: {
     if (questionId === "") {
       questionSaid = ""
-      questionDraft = null
+      questionDrafts = []
     } else if (popupOpen && !reaching.running) {
       reaching.running = true
     }
@@ -754,7 +754,7 @@ BarWidget {
     var activeSet = {}
     var rows = []
     var saidForQuestion = ""
-    var draftForQuestion = null
+    var draftsForQuestion = []
     for (var i = 0; i < active.length && rows.length < 6; i++) {
       var a = active[i] && typeof active[i] === "object" ? active[i] : {}
       var lid = root.cleanLaneId(a.lane)
@@ -762,15 +762,18 @@ BarWidget {
       activeSet[lid] = true
       if (a.question && typeof a.question === "object") {
         var qid = root.clipped(a.question.id, 128)
-        // Skip the foreground question already rendered inline in the "It asks" card; capture its in-flight prose/draft instead.
+        // Skip the foreground question already rendered inline in the "It asks" card; capture its in-flight prose/drafts instead.
         if (qid !== "" && qid === root.questionId) {
           saidForQuestion = root.clipped(a.said || "", root.questionLength)
-          if (a.draft && typeof a.draft === "object") {
-            var dApp = String(a.draft.app || "").trim()
-            var dId = String(a.draft.id || "").trim()
-            var dText = root.clipped(a.draft.text || "", root.questionLength)
+          var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (a.draft && typeof a.draft === "object" ? [a.draft] : [])
+          for (var k = 0; k < rawDrafts.length && draftsForQuestion.length < 8; k++) {
+            var d = rawDrafts[k] && typeof rawDrafts[k] === "object" ? rawDrafts[k] : null
+            if (!d) continue
+            var dApp = String(d.app || "").trim()
+            var dId = String(d.id || "").trim()
+            var dText = root.clipped(d.text || "", root.questionLength)
             if (["wacli", "tgcli", "sigcli", "cloudmail", "icloud"].indexOf(dApp) >= 0 && dId !== "" && dId.length <= 1000 && !dId.startsWith("-") && !/[\x00-\x1f\x7f]/.test(dId) && dText !== "") {
-              draftForQuestion = { app: dApp, id: dId, title: root.clipped(a.draft.title || dApp, 80), text: dText }
+              draftsForQuestion.push({ app: dApp, id: dId, title: root.clipped(d.title || dApp, 80), text: dText })
             }
           }
           continue
@@ -798,7 +801,7 @@ BarWidget {
       })
     }
     root.questionSaid = saidForQuestion
-    root.questionDraft = draftForQuestion
+    root.questionDrafts = draftsForQuestion
     root.unreadLanes = rows
   }
   Process {
@@ -819,7 +822,7 @@ BarWidget {
         } catch (e) {
           root.reach = { on: false, host: "", link: "" }
           root.questionSaid = ""
-          root.questionDraft = null
+          root.questionDrafts = []
           root.unreadLanes = []
         }
       }
@@ -866,11 +869,11 @@ BarWidget {
     answerProc.running = true
   }
   Process { id: openingDraft }
-  function openDraft() {
-    if (!questionDraft || openingDraft.running) return
-    var dApp = String(questionDraft.app || "")
-    var dId = String(questionDraft.id || "")
-    if (["wacli", "tgcli", "sigcli", "cloudmail", "icloud"].indexOf(dApp) < 0 || dId === "" || dId.startsWith("-") || /[\x00-\x1f\x7f]/.test(dId)) return
+  function openDraft(app, id) {
+    if (openingDraft.running) return
+    var dApp = String(app || "").trim()
+    var dId = String(id || "").trim()
+    if (["wacli", "tgcli", "sigcli", "cloudmail", "icloud"].indexOf(dApp) < 0 || dId === "" || dId.length > 1000 || dId.startsWith("-") || /[\x00-\x1f\x7f]/.test(dId)) return
     close()
     openingDraft.command = [dApp, "open", dId]
     openingDraft.running = true
