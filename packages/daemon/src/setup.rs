@@ -292,12 +292,12 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
         "hey" => BTreeMap::from([(
             "hey".into(),
             json!({
-                "command": ["hey", "box", "view", "imbox", "--json"],
+                "command": ["hey", "box", "view", "imbox", "--quiet", "--jq", "[.postings[] | select(.seen != true)]"],
                 "every": "30m",
                 "on": "hey",
                 "actions": {
-                    "archive": ["hey", "seen", "{id}"],
-                    "undo_archive": ["hey", "unseen", "{id}"],
+                    "archive": ["hey", "move", "--to", "feed", "{id}"],
+                    "undo_archive": ["hey", "move", "--to", "imbox", "{id}"],
                     "spam": ["hey", "spam", "{id}"],
                     "trash": ["hey", "trash", "{id}"]
                 },
