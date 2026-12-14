@@ -6,8 +6,9 @@ use crate::abort::Abort;
 use crate::attachments::{Attachment, read_attachment, save_attachment};
 use crate::clock;
 use crate::conversation_log::{
-    AssistantPart, LogEntry, LogState, Origin, append_log, bounded_entry, log_path, log_state, new_conversation_entry, read_log, search_transcript,
-    transcript_page,
+    AssistantPart, LogEntry, LogState, Origin, append_log, archive_log_file, archive_session_path, bounded_entry, delete_all_archived_sessions,
+    delete_archived_session, is_valid_session_id, list_archived_sessions, log_path, log_state, new_conversation_entry, read_log, read_log_file,
+    search_sessions, summarize_session, transcript_page,
 };
 use crate::env::Env;
 use crate::error::{GhostError, Result};
@@ -2204,39 +2205,131 @@ impl ConversationHost {
         read_attachment(&self.dir(), name)
     }
 
-    /// `{ messages, total, truncated }`: one page of the renderable history,
-    /// `limit` messages (the default when None, at least one, at most the
-    /// maximum) from the `offset`th.
+    fn archive_dir(&self) -> PathBuf {
+        self.inner.ghost.archive_dir()
+    }
+
+    fn read_session_entries(&self, session: Option<&str>) -> Result<Vec<LogEntry>> {
+        match session {
+            None | Some("current") => {
+                let (entries, _) = self.cached_log()?;
+                Ok((*entries).clone())
+            }
+            Some(id) => {
+                if !is_valid_session_id(id) {
+                    return Err(GhostError::invalid("\"session\" must be a valid session identifier."));
+                }
+                let path = archive_session_path(&self.archive_dir(), id);
+                read_log_file(&path)
+                    .map_err(|err| GhostError::internal(format!("Could not read archived session: {err}")))?
+                    .ok_or_else(|| GhostError::not_found(format!("Archived session '{id}' not found.")))
+            }
+        }
+    }
+
+    /// `{ messages, total, truncated }`: one page of the live conversation history.
+    #[cfg(test)]
     pub fn read_transcript(&self, limit: Option<usize>, offset: Option<usize>) -> Result<Value> {
+        self.read_transcript_for(None, limit, offset)
+    }
+
+    /// `{ messages, total, truncated }`: one page of the renderable history for `session`
+    /// (`None` or `"current"` for the live conversation, or an archived session id).
+    pub fn read_transcript_for(&self, session: Option<&str>, limit: Option<usize>, offset: Option<usize>) -> Result<Value> {
         let limit = limit.unwrap_or(DEFAULT_TRANSCRIPT_LIMIT).clamp(1, MAX_TRANSCRIPT_LIMIT);
-        let (entries, _) = self.cached_log()?;
+        let entries = self.read_session_entries(session)?;
         let page = transcript_page(&entries, offset.unwrap_or(0), limit);
-        Ok(json!({
+        let mut obj = json!({
             "messages": page.messages.iter().map(|message| message.to_json()).collect::<Vec<_>>(),
             "total": page.total,
             "truncated": page.messages.len() < page.total,
-        }))
+        });
+        if let Some(id) = session.filter(|s| *s != "current") {
+            obj["session"] = json!(id);
+        }
+        Ok(obj)
     }
 
-    /// Search or filter the immutable conversation log by query terms, lane, and/or ISO date bounds,
-    /// returning ranked snippets with exact `offset` indices for `read_transcript` / `ghost show --around`.
-    pub fn search_transcript(
+    /// Search or filter live and/or archived conversation logs by query terms, lane, and/or ISO date bounds,
+    /// returning ranked snippets with exact `offset` (and `session` when cross-session/archived) indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_transcript_scoped(
         &self,
         query: &str,
         lane: Option<&str>,
         since: Option<&str>,
         until: Option<&str>,
+        session: Option<&str>,
+        all: bool,
         limit: Option<usize>,
     ) -> Result<Value> {
         let limit = limit.unwrap_or(20).clamp(1, MAX_TRANSCRIPT_LIMIT);
-        let (entries, _) = self.cached_log()?;
-        let found = search_transcript(&entries, query, lane, since, until, limit);
+        let found = if all {
+            let (live_entries, _) = self.cached_log()?;
+            let archived_meta = list_archived_sessions(&self.archive_dir())
+                .map_err(|err| GhostError::internal(format!("Could not list archived sessions: {err}")))?;
+            let mut loaded: Vec<(String, Vec<LogEntry>)> = Vec::with_capacity(archived_meta.len());
+            for meta in archived_meta {
+                if let Ok(Some(entries)) = read_log_file(&archive_session_path(&self.archive_dir(), &meta.id)) {
+                    loaded.push((meta.id, entries));
+                }
+            }
+            let mut refs: Vec<(Option<&str>, &[LogEntry])> = Vec::with_capacity(loaded.len() + 1);
+            refs.push((Some("current"), live_entries.as_slice()));
+            for (id, entries) in &loaded {
+                refs.push((Some(id.as_str()), entries.as_slice()));
+            }
+            search_sessions(&refs, query, lane, since, until, limit)
+        } else {
+            let entries = self.read_session_entries(session)?;
+            let tag = session.filter(|s| *s != "current");
+            search_sessions(&[(tag, entries.as_slice())], query, lane, since, until, limit)
+        };
         Ok(json!({
             "query": query,
+            "all": all,
             "matches": found.matches.iter().map(crate::conversation_log::TranscriptHit::to_json).collect::<Vec<_>>(),
             "totalMatches": found.total_matches,
             "total": found.total_messages,
         }))
+    }
+
+    /// List the live conversation (when non-empty) and all immutable archived sessions newest-first.
+    pub fn list_sessions(&self) -> Result<Value> {
+        let mut sessions = Vec::new();
+        let (live_entries, live_state) = self.cached_log()?;
+        if live_state.message_count > 0 {
+            let bytes = std::fs::metadata(log_path(&self.dir())).map(|m| m.len()).unwrap_or(0);
+            sessions.push(summarize_session("current".to_string(), true, &live_entries, bytes).to_json());
+        }
+        let archived =
+            list_archived_sessions(&self.archive_dir()).map_err(|err| GhostError::internal(format!("Could not list archived sessions: {err}")))?;
+        sessions.extend(archived.into_iter().map(|s| s.to_json()));
+        Ok(json!({ "sessions": sessions }))
+    }
+
+    /// Permanently delete one archived session (`Some(id)`) or all archived sessions (`None`) for privacy wipes.
+    pub fn delete_archived_session(&self, id: Option<&str>) -> Result<Value> {
+        match id {
+            Some(id) => {
+                if !is_valid_session_id(id) {
+                    return Err(GhostError::invalid("\"session\" must be a valid archived session identifier."));
+                }
+                let deleted = delete_archived_session(&self.archive_dir(), id)
+                    .map_err(|err| GhostError::internal(format!("Could not delete archived session: {err}")))?;
+                if !deleted {
+                    return Err(GhostError::not_found(format!("Archived session '{id}' not found.")));
+                }
+                self.inner.logger.info("deleted archived session", json!({ "session": id }));
+                Ok(json!({ "ok": true, "deleted": 1, "id": id }))
+            }
+            None => {
+                let count = delete_all_archived_sessions(&self.archive_dir())
+                    .map_err(|err| GhostError::internal(format!("Could not delete archived sessions: {err}")))?;
+                self.inner.logger.info("cleared archived sessions", json!({ "deleted": count }));
+                Ok(json!({ "ok": true, "deleted": count }))
+            }
+        }
     }
 
     /// Start over: move the conversation directory, log, attachments, sidecars
@@ -2260,6 +2353,9 @@ impl ConversationHost {
         if let Some(answerer) = &self.inner.answerer {
             answerer.reset_session();
         }
+        // Keep an immutable read-only copy of the raw L2 event log before resetting the live conversation.
+        let archived = archive_log_file(&self.dir(), &self.archive_dir(), crate::clock::now_ms())
+            .map_err(|err| GhostError::internal(format!("Could not archive the conversation log: {err}")))?;
         // The environment `gio trash` resolves the owner's Trash from.
         let mut env = self.inner.env.clone();
         env.insert("HOME".to_string(), self.inner.owner_home.to_string_lossy().into_owned());
@@ -2270,7 +2366,7 @@ impl ConversationHost {
             state.foreground = None;
         }
         *self.inner.log_cache.lock().unwrap() = LogCache::default();
-        self.inner.logger.info("trashed the conversation", json!({}));
+        self.inner.logger.info("trashed the conversation", json!({ "archivedSession": archived }));
         self.announce();
         Ok(())
     }

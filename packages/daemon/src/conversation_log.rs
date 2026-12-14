@@ -363,15 +363,178 @@ pub fn append_log(conversation_dir: &Path, entries: &[LogEntry]) -> io::Result<(
     std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(log_path(conversation_dir))?.write_all(lines.as_bytes())
 }
 
-/// Every well-formed entry, or None when the conversation has no log; a torn last line from a crash is skipped.
-pub fn read_log(conversation_dir: &Path) -> io::Result<Option<Vec<LogEntry>>> {
-    let bytes = match std::fs::read(log_path(conversation_dir)) {
+/// Every well-formed entry from `path`, or None when absent; a torn last line from a crash is skipped.
+pub fn read_log_file(path: &Path) -> io::Result<Option<Vec<LogEntry>>> {
+    let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
     // A partial line is what a crash mid-append leaves; the rest stands.
     Ok(Some(bytes.split(|byte| *byte == b'\n').filter_map(parse_entry).collect()))
+}
+
+/// Every well-formed entry, or None when the conversation has no log; a torn last line from a crash is skipped.
+pub fn read_log(conversation_dir: &Path) -> io::Result<Option<Vec<LogEntry>>> {
+    read_log_file(&log_path(conversation_dir))
+}
+
+/// Valid archived session IDs: safe portable filename stems (never `"current"`, never starting with `.`).
+pub fn is_valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 80
+        && id != "current"
+        && !id.starts_with('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn archive_session_path(archive_dir: &Path, id: &str) -> PathBuf {
+    archive_dir.join(format!("{id}.jsonl"))
+}
+
+/// Metadata summary of a live or archived conversation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub id: String,
+    pub current: bool,
+    pub created_at: Option<String>,
+    pub updated_at: Option<String>,
+    pub message_count: usize,
+    pub preview: Option<String>,
+    pub bytes: u64,
+}
+
+impl SessionSummary {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "current": self.current,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+            "messageCount": self.message_count,
+            "preview": self.preview,
+            "bytes": self.bytes,
+        })
+    }
+}
+
+/// Derive a `SessionSummary` directly from parsed entries (no sidecar index required).
+pub fn summarize_session(id: String, current: bool, entries: &[LogEntry], bytes: u64) -> SessionSummary {
+    let state = log_state(entries);
+    let created_at = entries.iter().find_map(|entry| match entry {
+        LogEntry::Conversation { created_at } => Some(created_at.clone()),
+        _ => entry.at().map(str::to_string),
+    });
+    SessionSummary { id, current, created_at, updated_at: state.active_at, message_count: state.message_count, preview: state.preview, bytes }
+}
+
+fn session_stem_from_iso(iso: &str) -> String {
+    let core = iso.get(..19).unwrap_or(iso);
+    let stem: String = core
+        .chars()
+        .map(|ch| match ch {
+            ':' => '-',
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') => c,
+            _ => '-',
+        })
+        .collect();
+    if stem.is_empty() { "session".to_string() } else { format!("{stem}Z") }
+}
+
+/// Copy a non-empty conversation log into `archive_dir/<session_id>.jsonl` atomically with mode 0600.
+/// Returns `Ok(None)` when the conversation has no renderable messages.
+pub fn archive_log_file(src_conversation_dir: &Path, archive_dir: &Path, now_ms: i64) -> io::Result<Option<String>> {
+    let src = log_path(src_conversation_dir);
+    let raw = match std::fs::read(&src) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let entries: Vec<LogEntry> = raw.split(|b| *b == b'\n').filter_map(parse_entry).collect();
+    let summary = summarize_session(String::new(), false, &entries, raw.len() as u64);
+    if summary.message_count == 0 {
+        return Ok(None);
+    }
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(archive_dir)?;
+    let base_iso = summary.created_at.unwrap_or_else(|| crate::clock::iso(now_ms));
+    let base_id = session_stem_from_iso(&base_iso);
+    let mut id = base_id.clone();
+    let mut suffix = 2usize;
+    while archive_session_path(archive_dir, &id).exists() {
+        id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+    let dst = archive_session_path(archive_dir, &id);
+    let tmp = archive_dir.join(format!(".{id}.tmp.{}", std::process::id()));
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(&raw)?;
+    std::fs::rename(&tmp, &dst)?;
+    Ok(Some(id))
+}
+
+/// List archived sessions in `archive_dir`, sorted newest-first.
+pub fn list_archived_sessions(archive_dir: &Path) -> io::Result<Vec<SessionSummary>> {
+    let dir = match std::fs::read_dir(archive_dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut sessions = Vec::new();
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        let Some(id) = name.strip_suffix(".jsonl") else { continue };
+        if !is_valid_session_id(id) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        if let Ok(Some(entries)) = read_log_file(&path) {
+            sessions.push(summarize_session(id.to_string(), false, &entries, meta.len()));
+        }
+    }
+    sessions.sort_by(|a, b| {
+        b.updated_at
+            .as_deref()
+            .unwrap_or("")
+            .cmp(a.updated_at.as_deref().unwrap_or(""))
+            .then_with(|| b.created_at.as_deref().unwrap_or("").cmp(a.created_at.as_deref().unwrap_or("")))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(sessions)
+}
+
+/// Permanently remove one archived session file (privacy wipe). Returns `true` if deleted.
+pub fn delete_archived_session(archive_dir: &Path, id: &str) -> io::Result<bool> {
+    if !is_valid_session_id(id) {
+        return Ok(false);
+    }
+    match std::fs::remove_file(archive_session_path(archive_dir, id)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Permanently remove all archived session files (privacy wipe). Returns count removed.
+pub fn delete_all_archived_sessions(archive_dir: &Path) -> io::Result<usize> {
+    let dir = match std::fs::read_dir(archive_dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let mut removed = 0usize;
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_name().and_then(|s| s.to_str()).and_then(|n| n.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        if is_valid_session_id(id) && std::fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// The first line of a new log.
@@ -653,10 +816,12 @@ pub fn transcript_page(entries: &[LogEntry], offset: usize, limit: usize) -> Tra
     page
 }
 
-/// One matching transcript message from searching the immutable conversation log.
+/// One matching transcript message from searching live or archived conversation logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptHit {
-    /// 0-based message offset matching `transcript_page()` and `ghost show --offset <offset>`.
+    /// Session ID when searching across sessions or a non-current archive (`"current"` or archive stem).
+    pub session: Option<String>,
+    /// 0-based message offset matching `transcript_page()` and `ghost show [--session <id>] --around <offset>`.
     pub offset: usize,
     pub entry_id: String,
     pub at: String,
@@ -675,6 +840,9 @@ impl TranscriptHit {
             "role": self.role,
             "snippet": self.snippet,
         });
+        if let Some(session) = &self.session {
+            obj["session"] = json!(session);
+        }
         if let Some(lane) = self.lane.as_deref().filter(|l| !crate::lanes::is_primary(l)) {
             obj["lane"] = json!(lane);
         }
@@ -805,11 +973,10 @@ fn matches_date_window(at: &str, since: Option<&str>, until: Option<&str>) -> bo
     true
 }
 
-/// Search or filter the conversation log: matches messages containing all whitespace-separated
-/// query terms (case-insensitive) and/or matching optional `lane`, `since`, and `until` bounds.
-/// Ranked by match strength then recency; when `query` is empty, returns newest matching messages first.
-pub fn search_transcript(
-    entries: &[LogEntry],
+/// Search or filter one or more sessions (each tagged with an optional session ID) by query terms,
+/// lane, and/or ISO date bounds, ranked by match strength then timestamp then offset.
+pub fn search_sessions(
+    sessions: &[(Option<&str>, &[LogEntry])],
     query: &str,
     lane: Option<&str>,
     since: Option<&str>,
@@ -822,52 +989,71 @@ pub fn search_transcript(
     let mut total_messages = 0usize;
     let mut hits: Vec<TranscriptHit> = Vec::new();
 
-    for (index, entry) in entries.iter().enumerate() {
-        let count = message_count(entry);
-        let first = total_messages;
-        total_messages += count;
-        if count == 0 || (terms.is_empty() && !has_filter) {
-            continue;
-        }
-        if let Some(wanted) = lane
-            && entry.lane_id() != wanted
-        {
-            continue;
-        }
-        let at = entry.at().unwrap_or_default();
-        if !matches_date_window(at, since, until) {
-            continue;
-        }
-        let entry_lane = (!crate::lanes::is_primary(entry.lane_id())).then(|| entry.lane_id().to_string());
-        for (rel, (entry_id, role, text)) in entry_searchable_messages(entry, &format!("e{index}")).into_iter().enumerate() {
-            let score = if terms.is_empty() {
-                1
-            } else {
-                let lower = text.to_lowercase();
-                if !terms.iter().all(|t| lower.contains(t.as_str())) {
-                    continue;
-                }
-                let phrase_bonus = usize::from(terms.len() > 1 && lower.contains(&phrase)) * 8;
-                let term_hits: usize = terms.iter().map(|t| lower.matches(t.as_str()).count().min(4)).sum();
-                let role_bonus = usize::from(role == "user" || role == "assistant");
-                phrase_bonus + term_hits + role_bonus
-            };
-            hits.push(TranscriptHit {
-                offset: first + rel,
-                entry_id,
-                at: at.to_string(),
-                role,
-                lane: entry_lane.clone(),
-                snippet: match_snippet(&text, &terms, 180),
-                score,
-            });
+    for &(session_id, entries) in sessions {
+        let mut session_offset = 0usize;
+        for (index, entry) in entries.iter().enumerate() {
+            let count = message_count(entry);
+            let first = session_offset;
+            session_offset += count;
+            total_messages += count;
+            if count == 0 || (terms.is_empty() && !has_filter) {
+                continue;
+            }
+            if let Some(wanted) = lane
+                && entry.lane_id() != wanted
+            {
+                continue;
+            }
+            let at = entry.at().unwrap_or_default();
+            if !matches_date_window(at, since, until) {
+                continue;
+            }
+            let entry_lane = (!crate::lanes::is_primary(entry.lane_id())).then(|| entry.lane_id().to_string());
+            for (rel, (entry_id, role, text)) in entry_searchable_messages(entry, &format!("e{index}")).into_iter().enumerate() {
+                let score = if terms.is_empty() {
+                    1
+                } else {
+                    let lower = text.to_lowercase();
+                    if !terms.iter().all(|t| lower.contains(t.as_str())) {
+                        continue;
+                    }
+                    let phrase_bonus = usize::from(terms.len() > 1 && lower.contains(&phrase)) * 8;
+                    let term_hits: usize = terms.iter().map(|t| lower.matches(t.as_str()).count().min(4)).sum();
+                    let role_bonus = usize::from(role == "user" || role == "assistant");
+                    phrase_bonus + term_hits + role_bonus
+                };
+                hits.push(TranscriptHit {
+                    session: session_id.map(str::to_string),
+                    offset: first + rel,
+                    entry_id,
+                    at: at.to_string(),
+                    role,
+                    lane: entry_lane.clone(),
+                    snippet: match_snippet(&text, &terms, 180),
+                    score,
+                });
+            }
         }
     }
 
     let total_matches = hits.len();
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.offset.cmp(&a.offset)));
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.at.cmp(&a.at)).then_with(|| b.offset.cmp(&a.offset)));
     hits.truncate(limit);
     TranscriptSearch { matches: hits, total_matches, total_messages }
+}
+
+/// Search or filter a single conversation log: matches messages containing all whitespace-separated
+/// query terms (case-insensitive) and/or matching optional `lane`, `since`, and `until` bounds.
+#[cfg(test)]
+pub fn search_transcript(
+    entries: &[LogEntry],
+    query: &str,
+    lane: Option<&str>,
+    since: Option<&str>,
+    until: Option<&str>,
+    limit: usize,
+) -> TranscriptSearch {
+    search_sessions(&[(None, entries)], query, lane, since, until, limit)
 }
 
 #[cfg(test)]

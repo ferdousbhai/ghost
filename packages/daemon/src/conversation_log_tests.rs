@@ -387,3 +387,34 @@ fn search_transcript_matches_across_roles_tools_lanes_and_aligns_with_page_offse
     assert_eq!(cmd.total_matches, 1);
     assert_eq!((cmd.matches[0].offset, cmd.matches[0].entry_id.as_str()), (2, "e2o"));
 }
+
+#[test]
+fn archive_log_file_saves_unique_sessions_lists_newest_first_searches_across_and_deletes() {
+    let root = Scratch::new();
+    let conv = root.0.join("conversation");
+    let archive = root.0.join("archive");
+
+    // Empty conversation produces no archive file.
+    assert_eq!(archive_log_file(&conv, &archive, 0).unwrap(), None);
+
+    let s1 = [new_conversation_entry(1_765_000_000_000), user_at("2026-12-06T05:00:00Z", "First session blue bottle")];
+    append_log(&conv, &s1).unwrap();
+    let id1 = archive_log_file(&conv, &archive, 1_765_000_000_000).unwrap().expect("archived s1");
+    assert!(is_valid_session_id(&id1));
+    // Archiving the exact same second produces a distinct suffixed ID without overwriting.
+    let id2 = archive_log_file(&conv, &archive, 1_765_000_000_000).unwrap().expect("archived s2");
+    assert_ne!(id1, id2);
+    assert_eq!(list_archived_sessions(&archive).unwrap().len(), 2);
+
+    let live = [new_conversation_entry(1_765_500_000_000), user_at("2026-12-12T10:00:00Z", "Live session blue bottle")];
+    let arch_entries = read_log_file(&archive_session_path(&archive, &id1)).unwrap().unwrap();
+    let cross = search_sessions(&[(Some("current"), &live), (Some(&id1), &arch_entries)], "blue bottle", None, None, None, 10);
+    assert_eq!(cross.total_matches, 2);
+    assert_eq!(cross.matches[0].session.as_deref(), Some("current"));
+    assert_eq!(cross.matches[1].session.as_deref(), Some(id1.as_str()));
+
+    assert!(delete_archived_session(&archive, &id1).unwrap());
+    assert!(!delete_archived_session(&archive, &id1).unwrap());
+    assert_eq!(delete_all_archived_sessions(&archive).unwrap(), 1);
+    assert!(list_archived_sessions(&archive).unwrap().is_empty());
+}

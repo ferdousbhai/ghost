@@ -134,6 +134,9 @@ enum Route {
     AttachmentSave,
     AttachmentRead(String),
     Transcript,
+    SessionsList,
+    SessionsDeleteAll,
+    SessionDelete(String),
     Stop,
     Answer,
     QueueGet,
@@ -144,6 +147,7 @@ enum Route {
 enum Matched<'a> {
     Found(Route),
     Attachment(&'a str),
+    SessionDelete(&'a str),
     NotFound,
     MethodNotAllowed,
 }
@@ -204,6 +208,8 @@ routes! {
     ["api", "conversation", "attachments"] => { "POST" => Matched::Found(Route::AttachmentSave) },
     ["api", "conversation", "attachments", :file] => { "GET" => Matched::Attachment(file) },
     ["api", "conversation", "transcript"] => { "GET" => Matched::Found(Route::Transcript) },
+    ["api", "conversation", "sessions"] => { "GET" => Matched::Found(Route::SessionsList), "DELETE" => Matched::Found(Route::SessionsDeleteAll) },
+    ["api", "conversation", "sessions", :id] => { "DELETE" => Matched::SessionDelete(id) },
     ["api", "conversation", "stop"] => { "POST" => Matched::Found(Route::Stop) },
     ["api", "conversation", "answer"] => { "POST" => Matched::Found(Route::Answer) },
     ["api", "conversation", "queue"] => { "GET" => Matched::Found(Route::QueueGet), "POST" => Matched::Found(Route::QueuePost) },
@@ -731,6 +737,8 @@ impl Shared {
             Route::Transcript => {
                 let limit = count_param(&context.request, "limit")?;
                 let q = context.request.query("q").map(str::trim).filter(|s| !s.is_empty());
+                let session = context.request.query("session").map(str::trim).filter(|s| !s.is_empty());
+                let all = matches!(context.request.query("all").map(str::trim), Some("1" | "true"));
                 let lane = match context.request.query("lane").map(str::trim).filter(|s| !s.is_empty()) {
                     None => None,
                     Some(s) if crate::lanes::is_valid_lane_id(s) => Some(s),
@@ -752,14 +760,17 @@ impl Shared {
                 };
                 let since = date_param("since")?;
                 let until = date_param("until")?;
-                if q.is_some() || lane.is_some() || since.is_some() || until.is_some() {
-                    return ok(host.search_transcript(q.unwrap_or(""), lane, since, until, limit)?);
+                if q.is_some() || lane.is_some() || since.is_some() || until.is_some() || all {
+                    return ok(host.search_transcript_scoped(q.unwrap_or(""), lane, since, until, session, all, limit)?);
                 }
                 let read_through = crate::clock::now_iso();
-                let mut transcript = host.read_transcript(limit, count_param(&context.request, "offset")?)?;
+                let mut transcript = host.read_transcript_for(session, limit, count_param(&context.request, "offset")?)?;
                 transcript["readThrough"] = json!(read_through);
                 ok(transcript)
             }
+            Route::SessionsList => ok(host.list_sessions()?),
+            Route::SessionsDeleteAll => ok(host.delete_archived_session(None)?),
+            Route::SessionDelete(id) => ok(host.delete_archived_session(Some(&id))?),
             Route::Stop => {
                 let body = context.optional_body()?;
                 let lane = optional_lane_field(&body, "lane")?;
@@ -802,6 +813,10 @@ impl Shared {
             Matched::Attachment(file) => {
                 let decoded = percent_decode(file).ok_or_else(|| GhostError::invalid("URL path segments must use valid percent-encoding."))?;
                 Route::AttachmentRead(decoded)
+            }
+            Matched::SessionDelete(id) => {
+                let decoded = percent_decode(id).ok_or_else(|| GhostError::invalid("URL path segments must use valid percent-encoding."))?;
+                Route::SessionDelete(decoded)
             }
             Matched::NotFound => return Err(GhostError::not_found("Not found.")),
             Matched::MethodNotAllowed => {

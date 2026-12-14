@@ -71,6 +71,11 @@ impl Home {
         self.dir.join("conversation")
     }
 
+    /// Immutable read-only copies of prior conversations saved across `ghost new --yes` resets.
+    pub(crate) fn archive_dir(&self) -> PathBuf {
+        self.dir.join("archive")
+    }
+
     pub(crate) fn instructions_file(&self) -> PathBuf {
         self.dir.join(INSTRUCTIONS_FILENAME)
     }

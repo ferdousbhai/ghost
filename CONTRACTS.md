@@ -158,7 +158,9 @@ Every `/api/*` route requires either the mode-`0600` bearer token or verified Ta
 | `PUT /api/conversation/read` | `{ readThrough?, lane? }` (RFC 3339 <= now; optional `lane` marks only that lane read) -> `{ ok, readAt }` (monotonic; `404` if no conversation) |
 | `PUT\|DELETE /api/push/subscription` | Subscribe (`{ endpoint, p256dh, auth, vapidKey }`) or remove (`{ endpoint }`) |
 | `POST /api/push/test` | `{ endpoint }` -> `{ ok, delivered, reason? }` |
-| `GET /api/conversation/transcript` | `{ messages, total, truncated, readThrough }` (`?limit=` default 1000 / max 2000, `?offset=` from oldest; `entryId`: `e<n>`, `e<n>o`; non-main entries include `lane`) |
+| `GET /api/conversation/transcript` | `{ messages, total, truncated, readThrough, session? }` (`?limit=` default 1000 / max 2000, `?offset=` from oldest, `?session=` archived id; `entryId`: `e<n>`, `e<n>o`; non-main entries include `lane`), or search/filter `{ query, all, matches, totalMatches, total }` when `?q=`, `?lane=`, `?since=`, `?until=`, or `?all=1` is set |
+| `GET\|DELETE /api/conversation/sessions` | List live + immutable archived sessions (`{ sessions: [{ id, current, createdAt, updatedAt, messageCount, preview, bytes }] }`) or permanently wipe all archived sessions (`{ ok, deleted }`) |
+| `DELETE /api/conversation/sessions/:id` | Permanently wipe one archived session (`{ ok, deleted, id }`; `404` if absent) |
 | `POST /api/conversation/attachments` | Raw image body (<=20 MiB PNG/JPEG/GIF/WebP) -> `201 { path: "attachments/<file>" }` |
 | `GET /api/conversation/attachments/:file` | Serve stored attachment |
 | `POST /api/conversation/stop` | `{ lane?, all? }` -> abort target/all/foreground lane (`409 conversation_not_streaming`) |

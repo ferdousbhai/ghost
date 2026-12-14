@@ -97,8 +97,10 @@ fn fake(handle: impl Fn(&Seen, Responder) + Send + Sync + 'static) -> Fake {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
     let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut request: Request, responder| {
-        let query: Vec<String> =
-            ["q", "lane", "since", "until", "limit", "offset"].iter().filter_map(|key| Some(format!("{key}={}", request.query(key)?))).collect();
+        let query: Vec<String> = ["q", "all", "session", "lane", "since", "until", "limit", "offset"]
+            .iter()
+            .filter_map(|key| Some(format!("{key}={}", request.query(key)?)))
+            .collect();
         let request = Seen {
             method: request.method.clone(),
             path: request.path.clone(),
@@ -440,6 +442,36 @@ fn show_search_encodes_query_and_renders_offsets_for_context_jumps() {
     assert_eq!(seen[0].query.as_str(), "limit=7&offset=7");
     drop(seen);
     assert_ne!(window.run(&["show", "--around", "10", "--offset", "2"]).code, 0);
+
+    // Cross-session `--all`, `--sessions`, and `ghost archive delete` privacy wipes.
+    let multi = answering(json!({
+        "query": "invoice",
+        "all": true,
+        "totalMatches": 1,
+        "total": 100,
+        "matches": [
+            { "session": "2026-12-10T08-00-00Z", "offset": 4, "entryId": "e5", "at": "2026-12-10T08:05:00Z", "role": "user", "snippet": "invoice paid" }
+        ]
+    }));
+    let all_out = multi.run(&["show", "--search", "invoice", "--all"]);
+    assert_eq!(all_out.code, 0);
+    assert_eq!(multi.seen.lock().unwrap()[0].query.as_str(), "q=invoice&all=1");
+    assert!(all_out.stdout.contains("#4 (2026-12-10T08-00-00Z)"));
+
+    let sessions = answering(json!({
+        "sessions": [
+            { "id": "current", "current": true, "updatedAt": "2026-12-14T03:00:00Z", "messageCount": 12, "preview": "today", "bytes": 1024 },
+            { "id": "2026-12-10T08-00-00Z", "current": false, "updatedAt": "2026-12-10T09:00:00Z", "messageCount": 8, "preview": "earlier", "bytes": 512 }
+        ]
+    }));
+    let listed = sessions.run(&["show", "--sessions"]);
+    assert_eq!(listed.code, 0);
+    assert!(listed.stdout.contains("current (live)") && listed.stdout.contains("2026-12-10T08-00-00Z"));
+    let wiped = answering(json!({ "ok": true, "deleted": 1, "id": "2026-12-10T08-00-00Z" }));
+    assert_ne!(wiped.run(&["archive", "delete", "2026-12-10T08-00-00Z"]).code, 0);
+    let ok_wipe = wiped.run(&["archive", "delete", "2026-12-10T08-00-00Z", "--yes"]);
+    assert_eq!(ok_wipe.code, 0);
+    assert_eq!(wiped.lines(), ["DELETE /api/conversation/sessions/2026-12-10T08-00-00Z"]);
 }
 
 #[test]
@@ -612,7 +644,7 @@ fn prints_the_usage_screen_with_no_verb() {
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
     assert_eq!(
         verbs,
-        ["say", "stop", "show", "new", "answer", "inbox", "for-you", "instructions", "status", "use", "model", "decide", "setup", "help"]
+        ["say", "stop", "show", "archive", "new", "answer", "inbox", "for-you", "instructions", "status", "use", "model", "decide", "setup", "help"]
     );
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(

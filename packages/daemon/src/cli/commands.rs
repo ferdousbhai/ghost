@@ -96,21 +96,98 @@ fn percent_encode_query(value: &str) -> String {
     out
 }
 
-/// `ghost show`: the conversation as Markdown, or ranked search/filter hits (`--search`/`--lane`/`--since`/`--until`).
+fn emit_sessions(ctx: &mut Context) -> Result<i32, CliError> {
+    let response = ctx.request("GET", "/api/conversation/sessions", None)?;
+    ctx.emit(&response, || {
+        let list = items(&response, "sessions");
+        if list.is_empty() {
+            return Rendered::Both { human: "No sessions.\n".to_string(), quiet: String::new() };
+        }
+        let rows: Vec<Vec<String>> = list
+            .iter()
+            .map(|s| {
+                let id = s["id"].as_str().unwrap_or("");
+                let tag = if s["current"] == true { format!("{id} (live)") } else { id.to_string() };
+                let updated = s["updatedAt"].as_str().or_else(|| s["createdAt"].as_str()).unwrap_or("").get(..16).unwrap_or("").replace('T', " ");
+                let count = s["messageCount"].as_u64().unwrap_or(0).to_string();
+                let preview = s["preview"].as_str().unwrap_or("");
+                vec![tag, updated, format!("{count} msgs"), preview.to_string()]
+            })
+            .collect();
+        let quiet = list.iter().filter_map(|s| s["id"].as_str()).collect::<Vec<_>>().join("\n") + "\n";
+        let human = format!(
+            "{}\n(read a session with `ghost show --session <id> --limit 20`, or search all with `ghost show --search <q> --all`)\n",
+            table(&rows, Some(&["SESSION", "UPDATED", "SIZE", "PREVIEW"]))
+        );
+        Rendered::Both { human, quiet }
+    });
+    Ok(EXIT_SUCCESS)
+}
+
+/// `ghost archive [list | delete <id|--all> --yes]`: list or permanently wipe archived sessions.
+pub fn archive_command(ctx: &mut Context) -> Result<i32, CliError> {
+    let pos = ctx.parsed.positionals.clone();
+    match pos.first().map(String::as_str) {
+        None | Some("list") if pos.len() <= 1 => {
+            if ctx.parsed.boolean("yes") || ctx.parsed.boolean("all") {
+                return Err(CliError::usage("`ghost archive list` takes no --all or --yes flags."));
+            }
+            emit_sessions(ctx)
+        }
+        Some("delete") => {
+            if !ctx.parsed.boolean("yes") {
+                return Err(CliError::usage("`ghost archive delete` permanently removes archived logs and requires --yes."));
+            }
+            let all = ctx.parsed.boolean("all");
+            let id = pos.get(1).map(String::as_str);
+            let (path, label) = match (all, id) {
+                (true, None) => ("/api/conversation/sessions".to_string(), "all archived sessions".to_string()),
+                (false, Some(id)) => (format!("/api/conversation/sessions/{}", percent_encode_query(id)), format!("archived session {id}")),
+                _ => return Err(CliError::usage("Use either `ghost archive delete <id> --yes` or `ghost archive delete --all --yes`.")),
+            };
+            let response = ctx.request("DELETE", &path, None)?;
+            let count = response["deleted"].as_u64().unwrap_or(0);
+            ctx.emit(&response, || {
+                Rendered::Secondary(if all {
+                    format!("Deleted {count} archived session{}.\n", if count == 1 { "" } else { "s" })
+                } else {
+                    format!("Deleted {label}.\n")
+                })
+            });
+            Ok(EXIT_SUCCESS)
+        }
+        _ => Err(CliError::usage("ghost archive takes `list` or `delete <id|--all> --yes`")),
+    }
+}
+
+/// `ghost show`: the conversation as Markdown, session listing (`--sessions`), or ranked search/filter hits.
 /// Without --offset or --around, prints the newest page; `--around <n>` reads a verbatim window centered on message `n`.
 pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
+    if ctx.parsed.boolean("sessions") {
+        return emit_sessions(ctx);
+    }
     let (limit, offset, around) = (ctx.parsed.number("limit")?, ctx.parsed.number("offset")?, ctx.parsed.number("around")?);
     let search = ctx.parsed.string("search").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let session = ctx.parsed.string("session").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let lane = ctx.parsed.string("lane").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let since = ctx.parsed.string("since").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let until = ctx.parsed.string("until").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let all = ctx.parsed.boolean("all");
     if around.is_some() && offset.is_some() {
         return Err(CliError::usage("Use either --offset or --around, not both."));
     }
-    if search.is_some() || lane.is_some() || since.is_some() || until.is_some() {
+    if all && session.is_some() {
+        return Err(CliError::usage("Use either --all or --session <id>, not both."));
+    }
+    if search.is_some() || lane.is_some() || since.is_some() || until.is_some() || all {
         let mut pairs = Vec::new();
         if let Some(q) = &search {
             pairs.push(format!("q={}", percent_encode_query(q)));
+        }
+        if all {
+            pairs.push("all=1".to_string());
+        } else if let Some(s) = &session {
+            pairs.push(format!("session={}", percent_encode_query(s)));
         }
         if let Some(l) = &lane {
             pairs.push(format!("lane={}", percent_encode_query(l)));
@@ -139,9 +216,10 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
                     let off = hit["offset"].as_u64().unwrap_or(0);
                     let at = hit["at"].as_str().unwrap_or("").get(..16).unwrap_or("").replace('T', " ");
                     let role = hit["role"].as_str().unwrap_or("message");
+                    let session_tag = hit["session"].as_str().filter(|s| *s != "current").map(|s| format!(" ({s})")).unwrap_or_default();
                     let lane_tag = hit["lane"].as_str().map(|l| format!(" [{l}]")).unwrap_or_default();
                     let snippet = hit["snippet"].as_str().unwrap_or("");
-                    format!("#{off}  {at}{lane_tag}  {role}: {snippet}")
+                    format!("#{off}{session_tag}  {at}{lane_tag}  {role}: {snippet}")
                 })
                 .collect();
             let quiet = format!("{}\n", lines.join("\n"));
@@ -150,7 +228,8 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
             } else {
                 format!("{total_matches} match{}", if total_matches == 1 { "" } else { "es" })
             };
-            let human = format!("{quiet}\n({shown} across {total} messages; read context with `ghost show --around <n>`)\n");
+            let hint = if all || session.is_some() { "ghost show [--session <id>] --around <n>" } else { "ghost show --around <n>" };
+            let human = format!("{quiet}\n({shown} across {total} messages; read context with `{hint}`)\n");
             Rendered::Both { human, quiet }
         });
         return Ok(EXIT_SUCCESS);
@@ -163,8 +242,15 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
         None => (limit, offset),
     };
     let page = |ctx: &mut Context, from: Option<u64>| {
-        let pairs: Vec<String> =
-            [("limit", limit), ("offset", from)].iter().filter_map(|(key, value)| Some(format!("{key}={}", (*value)?))).collect();
+        let mut pairs: Vec<String> = Vec::new();
+        if let Some(s) = &session {
+            pairs.push(format!("session={}", percent_encode_query(s)));
+        }
+        for (key, value) in [("limit", limit), ("offset", from)] {
+            if let Some(v) = value {
+                pairs.push(format!("{key}={v}"));
+            }
+        }
         let query = if pairs.is_empty() { String::new() } else { format!("?{}", pairs.join("&")) };
         ctx.request("GET", &format!("/api/conversation/transcript{query}"), None)
     };

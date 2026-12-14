@@ -1083,6 +1083,22 @@ fn starting_over_moves_the_conversation_to_recoverable_trash_and_the_next_messag
     assert_eq!(transcript["total"], 2);
     assert_eq!(transcript["messages"][0]["content"], json!([{ "type": "text", "text": "the second conversation" }]));
     assert_eq!(daemon.conversation()["preview"], "the second conversation");
+
+    // The first conversation was preserved in the immutable archive and stays searchable with `all=1`.
+    let sessions = daemon.get("/api/conversation/sessions").json();
+    let list = sessions["sessions"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0]["id"], "current");
+    let archived_id = list[1]["id"].as_str().unwrap().to_string();
+    let cross = daemon.get("/api/conversation/transcript?q=first+conversation&all=1").json();
+    assert_eq!(cross["totalMatches"], 1);
+    assert_eq!(cross["matches"][0]["session"], json!(archived_id));
+    let archived_page = daemon.get(&format!("/api/conversation/transcript?session={archived_id}")).json();
+    assert_eq!(archived_page["messages"][0]["content"], json!([{ "type": "text", "text": "the first conversation" }]));
+    // Explicit privacy wipe removes the archived session permanently.
+    let wiped = daemon.delete(&format!("/api/conversation/sessions/{archived_id}"));
+    assert_eq!(wiped.status, 200);
+    assert_eq!(daemon.get("/api/conversation/sessions").json()["sessions"].as_array().unwrap().len(), 1);
 }
 
 // ── GET /api/conversation/transcript ────────────────────────────────────
@@ -1197,6 +1213,8 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/conversation/attachments", &["POST"]),
     ("/api/conversation/attachments/:file", &["GET"]),
     ("/api/conversation/transcript", &["GET"]),
+    ("/api/conversation/sessions", &["GET", "DELETE"]),
+    ("/api/conversation/sessions/:id", &["DELETE"]),
     ("/api/conversation/stop", &["POST"]),
     ("/api/conversation/answer", &["POST"]),
     ("/api/conversation/queue", &["GET", "POST"]),
@@ -1269,7 +1287,7 @@ fn answers_exactly_the_contracts_route_table_and_405s_every_other_method_on_it()
 
     let daemon = Daemon::start();
     for (path, allowed) in ROUTE_TABLE {
-        let target = path.replace(":file", "x.png");
+        let target = path.replace(":file", "x.png").replace(":id", "2026-12-14T00-00-00Z");
         for method in METHODS {
             let response = daemon.open(method, &target, &[JSON], (method != "GET").then_some(b"{}"));
             let status = response.status;
@@ -1498,7 +1516,7 @@ fn accepts_the_scheme_case_insensitively_as_rfc_7235_requires() {
 fn guards_every_route_not_just_the_mutating_ones() {
     let daemon = guarded();
     for (pattern, methods) in ROUTES {
-        let path = pattern.replace("/:name", "/x.png");
+        let path = pattern.replace("/:name", "/x.png").replace("/:file", "/x.png").replace("/:id", "/2026-12-14T00-00-00Z");
         for method in *methods {
             let body = matches!(*method, "POST" | "PUT").then_some(b"{}" as &[u8]);
             let headers = if body.is_some() { vec![("content-type", "application/json")] } else { Vec::new() };
