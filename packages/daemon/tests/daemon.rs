@@ -41,6 +41,7 @@ impl Scratch {
             ("XDG_STATE_HOME", self.path("state")),
             ("XDG_CACHE_HOME", self.path("cache")),
             ("XDG_DATA_HOME", self.path("data")),
+            ("LLAMA_BASE_URL", "http://127.0.0.1:1".to_string()),
         ] {
             command.env(name, value);
         }
