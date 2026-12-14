@@ -8,6 +8,7 @@ mod api;
 mod bar;
 mod dictation;
 mod md;
+mod screen;
 
 use omui::gtk::{gio, glib, prelude::*};
 use std::os::unix::fs::MetadataExt;

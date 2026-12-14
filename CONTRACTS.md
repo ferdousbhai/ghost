@@ -142,7 +142,7 @@ Every `/api/*` route requires either the mode-`0600` bearer token or verified Ta
 | `GET\|PUT /api/instructions` | Read (even if oversize so owner can trim) or atomically replace `instructions.md` (write enforces size cap) |
 | `POST /api/decide` | Single `{ state, images?, questions }` or batch `{ items, questions }` (<=4 MiB, 1-200 items, 1-64 `choice`/`bool`/`score` questions). Runs without conversation admission (`409 no_decision_model`, `502 decision_failed`) |
 | `GET\|DELETE /api/decide/audit` | Read (`{ total, entries }`) or clear (`{ ok, cleared }`) the capped 500-entry local decision-audit ring buffer in `for-you.json` pairing scored states with owner outcomes (`undone`, `dismissed`, `manual_*`) |
-| `POST /api/messages` | `{ prompt, aside?, lane?, viewingLane?, queueIfBusy? }` -> routes to lane (pinning `lane` directly when given without `aside`; max 3 concurrent) and streams Turn wire (`queued` SSE if `queueIfBusy: true` on busy lane, else `409 conversation_busy`) |
+| `POST /api/messages` | `{ prompt, aside?, lane?, viewingLane?, queueIfBusy?, screen? }` -> routes to lane (pinning `lane` directly when given without `aside`; max 3 concurrent) and streams Turn wire (`queued` SSE if `queueIfBusy: true` on busy lane, else `409 conversation_busy`; optional `screen` passes untrusted desktop window metadata) |
 | `GET /api/inbox` | `{ watching, items, dropped }` (read-only) |
 | `GET\|POST /api/for-you` | GET feed (`?refresh=1` forces scan+rescore); POST adds item (`201 { item }`) |
 | `POST /api/for-you/refresh` | Parallel source poll + rescore -> snapshot |

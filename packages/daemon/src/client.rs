@@ -162,16 +162,15 @@ impl Client {
     /// again once, found afresh, after a 401, since the token may have been
     /// replaced, and after a request that reached nothing, when it has moved
     /// to another port. A ghost on another machine is asked once.
-    fn open(
+    fn open_raw(
         &mut self,
         method: &str,
         target: &str,
-        body: Option<&Value>,
+        body: Option<(&str, &[u8])>,
         accept: &str,
         timeout: Option<Duration>,
         abort: Option<&Abort>,
     ) -> Result<ClientResponse, ClientError> {
-        let body = body.map(|body| body.to_string().into_bytes());
         let mut found_again = false;
         loop {
             let (address, bearer) = match &self.found {
@@ -179,13 +178,14 @@ impl Client {
                 Found::Elsewhere(address) => (Address::Named { host: &address.host, port: address.port, tls: address.tls }, None),
             };
             let mut headers = vec![("accept", accept)];
-            if body.is_some() {
-                headers.push(("content-type", "application/json"));
+            if let Some((content_type, _)) = body {
+                headers.push(("content-type", content_type));
             }
             if let Some(bearer) = &bearer {
                 headers.push(("authorization", bearer));
             }
-            let result = send(ClientRequest { address, method, target, headers: &headers, body: body.as_deref(), timeout, abort });
+            let raw_body = body.map(|(_, bytes)| bytes);
+            let result = send(ClientRequest { address, method, target, headers: &headers, body: raw_body, timeout, abort });
             // A request that timed out may have been taken; only one that never connected is sent again.
             let refused = match &result {
                 Ok(response) => response.status == 401,
@@ -215,6 +215,25 @@ impl Client {
                 }
             };
         }
+    }
+
+    fn open(
+        &mut self,
+        method: &str,
+        target: &str,
+        body: Option<&Value>,
+        accept: &str,
+        timeout: Option<Duration>,
+        abort: Option<&Abort>,
+    ) -> Result<ClientResponse, ClientError> {
+        let bytes = body.map(|body| body.to_string().into_bytes());
+        self.open_raw(method, target, bytes.as_deref().map(|b| ("application/json", b)), accept, timeout, abort)
+    }
+
+    /// Upload raw binary bytes (such as an image attachment) with an explicit `Content-Type`.
+    pub fn upload(&mut self, path: &str, content_type: &str, bytes: &[u8], timeout: Option<Duration>) -> Result<Value, ClientError> {
+        let mut response = self.open_raw("POST", path, Some((content_type, bytes)), "application/json", timeout, None)?;
+        self.body_of(&mut response)
     }
 
     /// A JSON round-trip. `timeout` bounds connecting and the wait for the

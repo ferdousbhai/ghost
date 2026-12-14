@@ -546,11 +546,26 @@ impl Shared {
                 let body = context.body()?;
                 let prompt = body.get("prompt").and_then(Value::as_str).map(str::trim).filter(|prompt| !prompt.is_empty());
                 let prompt = prompt.ok_or_else(|| GhostError::invalid("\"prompt\" must be non-empty text."))?;
+                let screen = match body.get("screen") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else if crate::text::len(trimmed) > 2_000 {
+                            return Err(GhostError::invalid("\"screen\" must be at most 2000 characters."));
+                        } else {
+                            Some(trimmed.to_string())
+                        }
+                    }
+                    Some(_) => return Err(GhostError::invalid("\"screen\" must be a string.")),
+                };
                 let opts = TurnOptions {
                     aside: body.get("aside").and_then(Value::as_bool).unwrap_or(false),
                     lane: optional_lane_field(&body, "lane")?,
                     viewing_lane: optional_lane_field(&body, "viewingLane")?,
                     queue_if_busy: body.get("queueIfBusy").and_then(Value::as_bool).unwrap_or(false),
+                    screen,
                 };
                 let abort = caller_gone(responder);
                 match host.admit_turn_with_options(prompt, opts, &abort)? {

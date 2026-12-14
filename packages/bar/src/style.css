@@ -43,7 +43,7 @@ button.bar-lane-tab.active {
 /* Quiet metadata row under the answer: turn counter on the left, copy icon on the right. */
 .bar-panel-footer { margin-top: 2px; }
 .bar-panel-meta { color: alpha(@om_text, 0.45); font-size: 0.82em; }
-.bar-panel-action, .bar-microphone {
+.bar-panel-action, .bar-microphone, .bar-capture {
   background: none;
   border: none;
   box-shadow: none;
@@ -55,7 +55,8 @@ button.bar-lane-tab.active {
 }
 .bar-panel-action { padding: 3px 5px; margin-right: -5px; }
 .bar-microphone { padding: 2px 4px; margin-right: -4px; }
-.bar-panel-action:hover, .bar-microphone:hover { color: @om_text; background: alpha(@om_text, 0.08); }
+.bar-capture { padding: 2px 4px; }
+.bar-panel-action:hover, .bar-microphone:hover, .bar-capture:hover { color: @om_text; background: alpha(@om_text, 0.08); }
 .bar-panel-action.copied { color: @om_success; }
 .bar-status { color: @om_dim_text; font-family: monospace; font-size: 0.92em; }
 /* The prompt: a two-row composer card matching the answer panel, with the input row over a quiet meta footer. */
@@ -73,6 +74,29 @@ button.bar-lane-tab.active {
 }
 /* Full-width input line: ghost glyph and text entry alone, never crowded by hints or metadata. */
 .bar-input { font-size: 1.3em; }
+/* Pending image attachment chips above the text entry (matching agy's inline attachment strip). */
+.bar-attachments { margin-bottom: 2px; }
+.bar-attachments > flowboxchild { padding: 0; margin: 0; background: none; border: none; outline: none; }
+.bar-attach-chip {
+  background: alpha(@om_text, 0.07);
+  border: 1px solid alpha(@om_border, 0.55);
+  border-radius: 10px;
+  padding: 3px 6px 3px 5px;
+  font-size: 0.85em;
+  color: alpha(@om_text, 0.88);
+}
+.bar-attach-thumb { border-radius: 5px; }
+.bar-attach-remove {
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-height: 0;
+  min-width: 0;
+  padding: 0 3px;
+  color: alpha(@om_text, 0.48);
+  border-radius: 4px;
+}
+.bar-attach-remove:hover { color: @om_danger; background: alpha(@om_danger, 0.12); }
 /* The ghost, at the prompt's head: whose prompt this is. */
 .bar-ghost { color: @om_accent; font-size: 1.1em; margin-right: 2px; transition: color 200ms ease-out; }
 /* As the desktop's widget shows it: yellow and breathing while it works, red while its question waits. */

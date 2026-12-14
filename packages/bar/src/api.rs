@@ -135,6 +135,18 @@ pub async fn call(method: &'static str, path: String, body: Option<Value>) -> Re
     }
 }
 
+/// Upload an image attachment (PNG/JPEG/GIF/WebP) to the daemon, returning `"attachments/<file>"`.
+pub async fn upload_attachment(content_type: String, bytes: Vec<u8>) -> Result<String, String> {
+    let upload = move || {
+        let resp = client()?.upload("/api/conversation/attachments", &content_type, &bytes, Some(CONTROL_TIMEOUT))?;
+        resp["path"].as_str().map(str::to_string).ok_or_else(|| ClientError::Protocol("Attachment upload returned no path.".into()))
+    };
+    match gio::spawn_blocking(upload).await {
+        Ok(answer) => answer.map_err(|error| error.to_string()),
+        Err(_) => Err("The upload was lost.".to_string()),
+    }
+}
+
 /// Post `body` and hand over the turn's events (CONTRACTS.md "Turn wire") one by one, or why they stopped coming.
 /// The channel closes when the daemon ends the stream, or when `abort` is aborted, which ends the reading alone:
 /// the turn is stopped through the API.

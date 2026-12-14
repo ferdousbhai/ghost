@@ -42,7 +42,97 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use omui::gtk::{self, accessible::Property, gdk, gio, glib, prelude::*};
 use serde_json::{Value, json};
 
-use crate::{api, dictation, md};
+use crate::{api, dictation, md, screen};
+
+const MAX_ATTACHMENTS: usize = 6;
+const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+struct PendingAttachment {
+    id: u64,
+    label: String,
+    content_type: String,
+    bytes: Vec<u8>,
+    texture: Option<gdk::Texture>,
+}
+
+/// Sniff supported image formats matching `ghostd`'s `/api/conversation/attachments` magic-byte check.
+fn image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn is_attachment_markdown_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix("![")
+        .and_then(|rest| rest.split_once("](attachments/"))
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .is_some_and(|name| !name.is_empty() && !name.chars().any(char::is_whitespace))
+}
+
+/// Format an owner prompt for display in the `asked` header, collapsing raw `![image](attachments/...)` lines
+/// into compact `[Image]` / `[N images]` markers.
+fn format_asked_display(raw: &str) -> String {
+    let mut text_lines = Vec::new();
+    let mut images = 0usize;
+    for line in raw.lines() {
+        if is_attachment_markdown_line(line) {
+            images += 1;
+        } else {
+            text_lines.push(line);
+        }
+    }
+    if images == 0 {
+        return raw.to_string();
+    }
+    let body = text_lines.join("\n").trim().to_string();
+    let badge = if images == 1 { "[Image]".to_string() } else { format!("[{images} images]") };
+    if body.is_empty() { badge } else { format!("{body}  {badge}") }
+}
+
+fn compose_prompt_with_attachments(prompt: &str, paths: &[String]) -> String {
+    let mut parts = Vec::new();
+    let trimmed = prompt.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_string());
+    }
+    for path in paths {
+        parts.push(format!("![image]({path})"));
+    }
+    parts.join("\n\n")
+}
+
+fn clipboard_has_image(formats: &gdk::ContentFormats) -> bool {
+    formats.contains_type(gdk::Texture::static_type())
+        || ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/tiff"].iter().any(|mime| formats.contain_mime_type(mime))
+}
+
+fn clipboard_has_text(formats: &gdk::ContentFormats) -> bool {
+    ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"].iter().any(|mime| formats.contain_mime_type(mime))
+}
+
+fn read_local_image_file(path: &Path) -> Result<(String, String, Vec<u8>), String> {
+    let meta = std::fs::metadata(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err("Only image files can be attached.".to_string());
+    }
+    if meta.len() as usize > MAX_ATTACHMENT_BYTES {
+        return Err("Image is larger than 20 MiB.".to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+    let mime = image_mime_from_bytes(&bytes).ok_or_else(|| "Only PNG, JPEG, GIF, and WebP images are supported.".to_string())?;
+    let label = path.file_name().and_then(OsStr::to_str).filter(|s| !s.is_empty()).unwrap_or("Image").to_string();
+    Ok((label, mime.to_string(), bytes))
+}
 
 const WIDTH: i32 = 760;
 /// What the empty prompt says: to chat, and, under the ghost's open question, that an answer can be typed instead of
@@ -488,8 +578,15 @@ pub struct Bar {
     /// Key of the transcript last parsed into `exchanges`: `(total, readThrough, lastEntryId)`.
     last_transcript: RefCell<Option<TranscriptStamp>>,
     prompt: gtk::Box,
+    attachments_bar: gtk::FlowBox,
+    attachments: RefCell<Vec<PendingAttachment>>,
+    next_attachment_id: Cell<u64>,
     prompt_meta: gtk::CenterBox,
     entry: gtk::Entry,
+    /// Active-window capture button (`Alt+S`) in the prompt footer when `grim` + Hyprland are present.
+    capture_button: Option<gtk::Button>,
+    /// Ambient Hyprland window metadata captured on summon (window titles + geometry only; zero pixels).
+    screen_snapshot: RefCell<Option<screen::ScreenSnapshot>>,
     /// The dictation button in the prompt footer, when dictation is installed (its tooltip holds the Hyprland key).
     microphone: Option<gtk::Button>,
     /// The one contextual key cue in the prompt footer, when something non-obvious applies.
@@ -550,6 +647,7 @@ pub struct Bar {
     busy_use: Cell<bool>,
     busy_follow_up: Cell<bool>,
     busy_answer: Cell<bool>,
+    busy_upload: Cell<bool>,
     /// The ghost at the prompt's head, which takes the colour of what it is doing.
     ghost: gtk::Label,
     /// The model that answers, in the prompt footer.
@@ -1059,6 +1157,16 @@ impl Bar {
         let entry = gtk::Entry::builder().placeholder_text(asking(initial_machine.as_deref())).width_chars(12).hexpand(true).build();
         let prompt = gtk::Box::new(gtk::Orientation::Vertical, 8);
         prompt.add_css_class("bar-entry");
+        let attachments_bar = gtk::FlowBox::builder()
+            .css_classes(["bar-attachments"])
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(false)
+            .row_spacing(6)
+            .column_spacing(6)
+            .max_children_per_line(6)
+            .visible(false)
+            .build();
+        prompt.append(&attachments_bar);
         let input = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         input.add_css_class("bar-input");
         // The ghost at the prompt's head: Omarchy's own glyph for it, as the desktop's widget draws it.
@@ -1086,6 +1194,18 @@ impl Bar {
             .visible(false)
             .build();
         meta_end.append(&hints);
+        let capture_button = if screen::grim_installed() && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            let btn = gtk::Button::from_icon_name(omui::icons::name::CAMERA);
+            btn.add_css_class("bar-capture");
+            btn.set_focus_on_click(false);
+            btn.set_valign(gtk::Align::Center);
+            btn.set_tooltip_text(Some("Attach active window (Alt+S)"));
+            btn.update_property(&[Property::Label("Attach active window")]);
+            meta_end.append(&btn);
+            Some(btn)
+        } else {
+            None
+        };
         let microphone = if dictation::installed() {
             let microphone = gtk::Button::from_icon_name(omui::icons::name::MICROPHONE);
             microphone.add_css_class("bar-microphone");
@@ -1162,8 +1282,13 @@ impl Bar {
             scroll_pending: Cell::new(false),
             last_transcript: RefCell::new(None),
             prompt,
+            attachments_bar,
+            attachments: RefCell::new(Vec::new()),
+            next_attachment_id: Cell::new(0),
             prompt_meta,
             entry,
+            capture_button,
+            screen_snapshot: RefCell::new(None),
             microphone,
             hints,
             offered: RefCell::new(Vec::new()),
@@ -1195,6 +1320,7 @@ impl Bar {
             busy_use: Cell::new(false),
             busy_follow_up: Cell::new(false),
             busy_answer: Cell::new(false),
+            busy_upload: Cell::new(false),
             ghost,
             model,
             capsule,
@@ -1218,6 +1344,20 @@ impl Bar {
         draft_save_btn.connect_clicked(move |_| this.submit_edited_draft(false));
         let this = bar.clone();
         draft_send_btn.connect_clicked(move |_| this.submit_edited_draft(true));
+        if let Some(btn) = &bar.capture_button {
+            let this = bar.clone();
+            btn.connect_clicked(move |_| this.capture_screen_attachment());
+        }
+        // Drag-and-drop image files onto the prompt card (matching agy's media drop UX).
+        let drop_target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let this = bar.clone();
+        drop_target.connect_drop(move |_, value, _, _| {
+            if let Ok(list) = value.get::<gdk::FileList>() {
+                return this.attach_gio_files(&list.files());
+            }
+            false
+        });
+        bar.prompt.add_controller(drop_target);
 
         // Clicking the prompt card moves off any highlighted option chip so typing (including digits) enters the prompt.
         let focus_prompt = gtk::GestureClick::new();
@@ -1249,6 +1389,8 @@ impl Bar {
         keys.connect_key_pressed(move |_, key, _, modifiers| {
             let control = modifiers.contains(gdk::ModifierType::CONTROL_MASK);
             let shift = modifiers.contains(gdk::ModifierType::SHIFT_MASK);
+            let alt = modifiers.contains(gdk::ModifierType::ALT_MASK);
+            let super_mod = modifiers.contains(gdk::ModifierType::SUPER_MASK);
             let other = modifiers.intersects(gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK);
             if this.draft_editing.get() {
                 if key == gdk::Key::Escape {
@@ -1287,7 +1429,37 @@ impl Bar {
                 gdk::Key::c | gdk::Key::C if control && !shift && !other && !this.entry.text().is_empty() && this.entry.get_visible() => {
                     this.entry.set_text("")
                 }
+                gdk::Key::c | gdk::Key::C if control && !shift && !other && !this.attachments.borrow().is_empty() && this.entry.get_visible() => {
+                    this.clear_attachments()
+                }
                 gdk::Key::c | gdk::Key::C if control && !shift && !other => this.put_away(),
+                // Ctrl+V / Ctrl+Shift+V / Super+V / Shift+Insert: attach clipboard screenshots or image files
+                // (matching agy); plain text falls through to gtk::Entry's normal paste handler.
+                gdk::Key::v | gdk::Key::V
+                    if this.entry.get_visible()
+                        && ((control && !other) || (super_mod && !control && !alt))
+                        && this.clipboard_prefers_attachment() =>
+                {
+                    this.paste_from_clipboard()
+                }
+                gdk::Key::Insert if shift && !control && !other && this.entry.get_visible() && this.clipboard_prefers_attachment() => {
+                    this.paste_from_clipboard()
+                }
+                // Alt+S: capture the focused window behind Ghost directly into an attachment chip.
+                gdk::Key::s | gdk::Key::S if alt && !control && !shift && !super_mod && this.entry.get_visible() && this.capture_button.is_some() => {
+                    this.capture_screen_attachment()
+                }
+                // Backspace on an empty prompt pops the last attached image chip (matching agy).
+                gdk::Key::BackSpace
+                    if !control
+                        && !shift
+                        && !other
+                        && this.entry.get_visible()
+                        && this.entry.text().is_empty()
+                        && !this.attachments.borrow().is_empty() =>
+                {
+                    this.pop_attachment()
+                }
                 gdk::Key::q | gdk::Key::Q if control && !other => this.window.application().iter().for_each(|app| app.quit()),
                 // The ghost's question is open and nothing is typed: the arrows are on its answers, and Enter gives
                 // the one they are on. Page Up and Page Down still go through the conversation.
@@ -1484,7 +1656,189 @@ impl Bar {
             glib::spawn_future_local(async move { this.hint().await });
         }
         let this = self.clone();
+        glib::spawn_future_local(async move { this.refresh_screen().await });
+        let this = self.clone();
         glib::spawn_future_local(async move { this.settle().await });
+    }
+
+    /// Capture desktop window metadata (no pixels) behind the bar so Ghost knows what app/window is open.
+    async fn refresh_screen(&self) {
+        if self.machine.borrow().is_some() {
+            *self.screen_snapshot.borrow_mut() = None;
+            return;
+        }
+        let snap = screen::snapshot().await;
+        if let Some(btn) = &self.capture_button {
+            let tip = snap
+                .as_ref()
+                .map(|s| format!("Attach {} window (Alt+S)", s.active_label))
+                .unwrap_or_else(|| "Attach active window (Alt+S)".to_string());
+            btn.set_tooltip_text(Some(&tip));
+        }
+        *self.screen_snapshot.borrow_mut() = snap;
+    }
+
+    fn clipboard_prefers_attachment(&self) -> bool {
+        let formats = self.window.clipboard().formats();
+        clipboard_has_image(&formats)
+            || formats.contains_type(gdk::FileList::static_type())
+            || formats.contain_mime_type("text/uri-list")
+            || !clipboard_has_text(&formats)
+    }
+
+    fn render_attachments(self: &Rc<Self>) {
+        while let Some(child) = self.attachments_bar.first_child() {
+            self.attachments_bar.remove(&child);
+        }
+        let items = self.attachments.borrow();
+        let has_any = !items.is_empty();
+        for item in items.iter() {
+            let chip = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            chip.add_css_class("bar-attach-chip");
+            chip.set_valign(gtk::Align::Center);
+            if let Some(tex) = &item.texture {
+                let pic = gtk::Picture::for_paintable(tex);
+                pic.add_css_class("bar-attach-thumb");
+                pic.set_size_request(20, 20);
+                pic.set_content_fit(gtk::ContentFit::Cover);
+                pic.set_can_shrink(true);
+                chip.append(&pic);
+            }
+            let lbl = gtk::Label::builder()
+                .label(&item.label)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .max_width_chars(20)
+                .single_line_mode(true)
+                .build();
+            chip.append(&lbl);
+            let remove = gtk::Button::builder().label("\u{d7}").css_classes(["bar-attach-remove"]).focus_on_click(false).build();
+            remove.update_property(&[Property::Label(&format!("Remove {}", item.label))]);
+            let this = self.clone();
+            let id = item.id;
+            remove.connect_clicked(move |_| this.remove_attachment(id));
+            chip.append(&remove);
+            self.attachments_bar.append(&chip);
+        }
+        drop(items);
+        self.attachments_bar.set_visible(has_any);
+        self.shape();
+    }
+
+    fn add_attachment(self: &Rc<Self>, label: Option<String>, content_type: String, bytes: Vec<u8>, texture: Option<gdk::Texture>) {
+        if bytes.is_empty() || bytes.len() > MAX_ATTACHMENT_BYTES {
+            self.set_note("Image is empty or larger than 20 MiB.", true);
+            return;
+        }
+        let Some(sniffed) = image_mime_from_bytes(&bytes) else {
+            self.set_note("Only PNG, JPEG, GIF, and WebP images can be attached.", true);
+            return;
+        };
+        if self.attachments.borrow().len() >= MAX_ATTACHMENTS {
+            self.set_note(&format!("At most {MAX_ATTACHMENTS} images per message."), true);
+            return;
+        }
+        let id = self.next_attachment_id.get() + 1;
+        self.next_attachment_id.set(id);
+        let label = label.unwrap_or_else(|| format!("Image {}", self.attachments.borrow().len() + 1));
+        let texture = texture.or_else(|| gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes.clone())).ok());
+        self.attachments.borrow_mut().push(PendingAttachment {
+            id,
+            label,
+            content_type: if content_type.starts_with("image/") { content_type } else { sniffed.to_string() },
+            bytes,
+            texture,
+        });
+        self.render_attachments();
+        self.entry.grab_focus_without_selecting();
+    }
+
+    fn remove_attachment(self: &Rc<Self>, id: u64) {
+        self.attachments.borrow_mut().retain(|a| a.id != id);
+        self.render_attachments();
+        self.entry.grab_focus_without_selecting();
+    }
+
+    fn pop_attachment(self: &Rc<Self>) {
+        self.attachments.borrow_mut().pop();
+        self.render_attachments();
+    }
+
+    fn clear_attachments(self: &Rc<Self>) {
+        self.attachments.borrow_mut().clear();
+        self.render_attachments();
+    }
+
+    fn attach_gio_files(self: &Rc<Self>, files: &[gio::File]) -> bool {
+        let mut attached = false;
+        for file in files {
+            let Some(path) = file.path() else { continue };
+            match read_local_image_file(&path) {
+                Ok((label, mime, bytes)) => {
+                    self.add_attachment(Some(label), mime, bytes, None);
+                    attached = true;
+                }
+                Err(err) => {
+                    self.set_note(&err, true);
+                }
+            }
+        }
+        attached
+    }
+
+    fn paste_from_clipboard(self: &Rc<Self>) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let clipboard = this.window.clipboard();
+            let formats = clipboard.formats();
+            if (formats.contains_type(gdk::FileList::static_type()) || formats.contain_mime_type("text/uri-list"))
+                && let Ok(val) = clipboard.read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT).await
+                && let Ok(list) = val.get::<gdk::FileList>()
+                && this.attach_gio_files(&list.files())
+            {
+                return;
+            }
+            if clipboard_has_image(&formats)
+                && let Ok(Some(tex)) = clipboard.read_texture_future().await
+            {
+                let png = tex.save_to_png_bytes().as_ref().to_vec();
+                this.add_attachment(None, "image/png".to_string(), png, Some(tex));
+                return;
+            }
+            if let Some((mime, bytes)) = screen::clipboard_image_via_wl_paste().await {
+                this.add_attachment(None, mime, bytes, None);
+                return;
+            }
+            // Fallback: if clipboard held text after all, insert it cleanly at the cursor.
+            if let Ok(Some(text)) = clipboard.read_text_future().await {
+                let text = text.as_str();
+                if !text.is_empty() {
+                    let mut pos = this.entry.position();
+                    this.entry.insert_text(text, &mut pos);
+                    this.entry.set_position(pos);
+                }
+            }
+        });
+    }
+
+    fn capture_screen_attachment(self: &Rc<Self>) {
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let cached = this.screen_snapshot.borrow().clone();
+            let snap = match cached {
+                Some(s) => Some(s),
+                None => screen::snapshot().await,
+            };
+            let (geom, monitor, label) = match &snap {
+                Some(s) => (s.capture_geom.clone(), s.capture_monitor.clone(), s.active_label.clone()),
+                None => (None, None, "Screen".to_string()),
+            };
+            match screen::capture_window(geom, monitor).await {
+                Ok(png) => this.add_attachment(Some(label), "image/png".to_string(), png, None),
+                Err(err) => {
+                    this.set_note(&err, true);
+                }
+            }
+        });
     }
 
     /// Put Hyprland's dictation shortcut in the microphone button's tooltip (`Dictate (Alt+Space)`), or plain
@@ -1905,7 +2259,7 @@ impl Bar {
     fn present(self: &Rc<Self>, exchange: &Exchange, said: &str) {
         if exchange.running {
             self.failed.set(false);
-            self.set_label(&self.asked, &exchange.asked);
+            self.set_label(&self.asked, &format_asked_display(&exchange.asked));
             self.set_said(said);
             self.set_draft(exchange.draft.clone());
             self.set_cards(&[], &[]);
@@ -1917,7 +2271,7 @@ impl Bar {
         self.set_draft(None);
         self.set_queue("", &[], &[]);
         self.failed.set(exchange.failed);
-        self.set_label(&self.asked, &exchange.asked);
+        self.set_label(&self.asked, &format_asked_display(&exchange.asked));
         self.set_said(said);
         self.set_cards(&exchange.sources, &exchange.also);
         self.set_note("", false);
@@ -2094,7 +2448,8 @@ impl Bar {
         let hint = prompt_hint(live, viewing_running, options_visible, multi_select, turns, at, self.running_count.get());
         self.set_label(&self.hints, &hint);
         self.model.set_visible(!self.model.text().is_empty());
-        self.prompt_meta.set_visible(self.model.get_visible() || self.hints.get_visible() || self.microphone.is_some());
+        self.prompt_meta
+            .set_visible(self.model.get_visible() || self.hints.get_visible() || self.microphone.is_some() || self.capture_button.is_some());
 
         // Answer panel footer: turn counter on the left while stepping, Copy button on the right on settled answers.
         let counter = turn_counter(at, turns);
@@ -2940,14 +3295,15 @@ impl Bar {
 
     fn ask_aside(self: &Rc<Self>) {
         let prompt = self.entry.text().trim().to_string();
-        if prompt.is_empty() {
+        if prompt.is_empty() && self.attachments.borrow().is_empty() {
             return;
         }
-        self.send(prompt, true);
+        self.submit_prompt(prompt, true);
     }
 
     fn ask(self: &Rc<Self>) {
         let prompt = self.entry.text().trim().to_string();
+        let has_attachments = !self.attachments.borrow().is_empty();
         if self.has_question() {
             if self.is_multi_select() {
                 self.confirm_multi_step();
@@ -2959,10 +3315,10 @@ impl Bar {
             return;
         }
         // Enter on the machine picker with nothing typed picks the highlighted machine.
-        if prompt.is_empty() && self.choosing() && !self.machines.borrow().is_empty() {
+        if prompt.is_empty() && !has_attachments && self.choosing() && !self.machines.borrow().is_empty() {
             return self.pick(self.choice.get());
         }
-        if prompt.is_empty() {
+        if prompt.is_empty() && !has_attachments {
             // Nothing to send: Enter opens the document the answer on screen changed, in the owner's program for it,
             // as a click on its name does. A ghost on another machine changed a file that is not here, and while a
             // question is open an empty prompt waits for the owner's answer.
@@ -2975,7 +3331,38 @@ impl Bar {
             }
             return;
         }
-        self.send(prompt, false);
+        self.submit_prompt(prompt, false);
+    }
+
+    fn submit_prompt(self: &Rc<Self>, prompt: String, aside: bool) {
+        if self.attachments.borrow().is_empty() {
+            self.send(prompt, aside);
+            return;
+        }
+        if self.busy_upload.replace(true) {
+            return;
+        }
+        let pending = std::mem::take(&mut *self.attachments.borrow_mut());
+        self.render_attachments();
+        self.set_note("Uploading image…", false);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let mut uploaded = Vec::with_capacity(pending.len());
+            for item in &pending {
+                match api::upload_attachment(item.content_type.clone(), item.bytes.clone()).await {
+                    Ok(path) => uploaded.push(path),
+                    Err(err) => {
+                        this.busy_upload.set(false);
+                        *this.attachments.borrow_mut() = pending;
+                        this.render_attachments();
+                        this.set_note(&err, true);
+                        return;
+                    }
+                }
+            }
+            this.busy_upload.set(false);
+            this.send(compose_prompt_with_attachments(&prompt, &uploaded), aside);
+        });
     }
 
     fn reset_live_panel(self: &Rc<Self>, display_prompt: &str) {
@@ -2989,7 +3376,7 @@ impl Bar {
         self.machines.borrow_mut().clear();
         self.clear_question();
         self.seen.set(false);
-        self.set_label(&self.asked, display_prompt);
+        self.set_label(&self.asked, &format_asked_display(display_prompt));
         self.set_note("Thinking…", false);
         self.sent();
         self.scroll.update_property(&[Property::Label("Answering")]);
@@ -3008,6 +3395,11 @@ impl Bar {
         }
         if let Some(viewing) = self.viewing_lane() {
             body["viewingLane"] = json!(viewing);
+        }
+        if self.machine.borrow().is_none()
+            && let Some(snap) = self.screen_snapshot.borrow().as_ref()
+        {
+            body["screen"] = json!(snap.context);
         }
 
         // A prompt that is not an aside waits behind a turn already running on the lane it is routed to, whoever
@@ -3643,5 +4035,20 @@ mod tests {
         assert_eq!(relocate_exchange(&shifted, "", "main", "Prev"), Some(0));
         // An exchange that dropped off the window returns None.
         assert_eq!(relocate_exchange(&shifted, "e1", "main", "Oldest"), None);
+    }
+
+    #[test]
+    fn image_attachment_sniffing_composing_and_asked_formatting() {
+        assert_eq!(image_mime_from_bytes(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(image_mime_from_bytes(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        assert_eq!(image_mime_from_bytes(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(image_mime_from_bytes(b"RIFF1234WEBP"), Some("image/webp"));
+        assert_eq!(image_mime_from_bytes(b"plain text"), None);
+
+        let composed = compose_prompt_with_attachments("What is this error?", &["attachments/a.png".into(), "attachments/b.jpg".into()]);
+        assert_eq!(composed, "What is this error?\n\n![image](attachments/a.png)\n\n![image](attachments/b.jpg)");
+        assert_eq!(format_asked_display(&composed), "What is this error?  [2 images]");
+        assert_eq!(format_asked_display("![image](attachments/a.png)"), "[Image]");
+        assert_eq!(format_asked_display("Just text"), "Just text");
     }
 }
