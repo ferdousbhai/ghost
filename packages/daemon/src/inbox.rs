@@ -166,6 +166,39 @@ fn remove_waiting(state: &mut State, source: &str, id: &str) -> bool {
     state.waiting.len() != before
 }
 
+/// Remove waiting items in `source` belonging to the same chat/thread as `line` (used for both
+/// `kind == "gone"` and outbound `from_me: true` replies from the owner's phone or any agent).
+/// When `up_to_at` is set, only messages at or before that timestamp are cleared.
+fn remove_waiting_for_chat(state: &mut State, source: &str, line: &Value, up_to_at: Option<i64>) -> bool {
+    let account = field(line, &["account"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let thread = field(line, &["thread"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let chat = field(line, &["chat"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let id_thread = line_id(line).and_then(|raw| raw.contains('/').then(|| raw.split('#').next().unwrap_or(&raw).to_string()));
+    if thread.is_none() && chat.is_none() && id_thread.is_none() {
+        return false;
+    }
+    let full_thread = match (account, thread) {
+        (Some(acc), Some(t)) => Some(format!("{acc}/{t}")),
+        _ => id_thread,
+    };
+    let suffix = chat.map(|c| format!(" ({c})"));
+    let before = state.waiting.len();
+    state.waiting.retain(|w| {
+        if w.source != source || up_to_at.is_some_and(|at| w.at > at) {
+            return true;
+        }
+        let match_full = full_thread.as_deref().is_some_and(|ft| {
+            let hash = format!("{ft}#");
+            w.open_id.as_deref().is_some_and(|oid| oid == ft || oid.starts_with(&hash)) || w.id == ft || w.id.starts_with(&hash)
+        });
+        let match_thread = thread
+            .is_some_and(|t| w.open_id.as_deref().is_some_and(|oid| oid == t || oid.ends_with(&format!("/{t}")) || oid.contains(&format!("/{t}#"))));
+        let match_chat = chat.is_some_and(|c| w.from == c) || suffix.as_deref().is_some_and(|s| w.from.ends_with(s));
+        !(match_full || match_thread || match_chat)
+    });
+    state.waiting.len() != before
+}
+
 fn target_ref_id(line: &Value, suffix: &str) -> Option<String> {
     if let Some(val) = field(line, &["of"]) {
         match val {
@@ -295,11 +328,27 @@ impl Inbox {
     /// Take in one line from a watcher command (`app`, optional `subcommand`).
     pub fn take_in_from(&self, source: &str, line: &str, app: Option<&str>, subcommand: Option<&str>) -> TakeOutcome {
         let Ok(line) = serde_json::from_str::<Value>(line.trim()) else { return TakeOutcome::default() };
-        if !line.is_object() || line.get("event").is_some_and(|event| event == "error") || field(&line, &["from_me"]) == Some(&json!(true)) {
+        if !line.is_object() || line.get("event").is_some_and(|event| event == "error") {
             return TakeOutcome::default();
         }
         let now = crate::clock::now_ms();
         let at_opt = line_at_ms(&line);
+
+        // An outbound message sent by the owner (from phone, Ghost, or any other agent) clears
+        // earlier waiting incoming messages in that same chat thread so For you stays current.
+        if field(&line, &["from_me"]) == Some(&json!(true)) {
+            let kind = line.get("kind").and_then(Value::as_str);
+            if matches!(kind, Some("react" | "delete" | "edit" | "gone")) {
+                return TakeOutcome::default();
+            }
+            let mut state = self.state.lock().unwrap();
+            let since_changed = bump_since(&mut state, source, at_opt, now);
+            let removed = remove_waiting_for_chat(&mut state, source, &line, at_opt);
+            if removed || since_changed {
+                self.save(&state);
+            }
+            return TakeOutcome { inbox_changed: removed, activity: true };
+        }
 
         // State-change & removal notices from `cloudmail watch` (`event: "deleted" | "updated"`).
         if let Some(event) = line.get("event").and_then(Value::as_str) {
@@ -371,23 +420,7 @@ impl Inbox {
                 "gone" => {
                     let mut state = self.state.lock().unwrap();
                     let since_changed = bump_since(&mut state, source, at_opt, now);
-                    let chat = field(&line, &["chat"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                    let thread = field(&line, &["thread"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                    let before = state.waiting.len();
-                    if chat.is_some() || thread.is_some() {
-                        let suffix = chat.map(|c| format!(" ({c})"));
-                        state.waiting.retain(|w| {
-                            if w.source != source {
-                                return true;
-                            }
-                            let match_chat = chat.is_some_and(|c| w.from == c) || suffix.as_deref().is_some_and(|s| w.from.ends_with(s));
-                            let match_thread = thread.is_some_and(|t| {
-                                w.open_id.as_deref().is_some_and(|oid| oid == t || oid.ends_with(&format!("/{t}")) || oid.contains(&format!("/{t}#")))
-                            });
-                            !(match_chat || match_thread)
-                        });
-                    }
-                    let removed = state.waiting.len() != before;
+                    let removed = remove_waiting_for_chat(&mut state, source, &line, None);
                     if removed || since_changed {
                         self.save(&state);
                     }
@@ -1004,5 +1037,39 @@ mod tests {
         let cal_del = r#"{"source":"calendar","change":"deleted","id":"home/ev1","event":"home/ev1","at":1761281040000}"#;
         assert_eq!(inbox.take_in_from("calendar", cal_del, Some("icloud"), Some("calendar")), TakeOutcome { inbox_changed: true, activity: true });
         assert_eq!(inbox.count(), 0);
+
+        // 6. Outbound `from_me: true` replies (from phone, Ghost, or any other agent) clear earlier waiting messages
+        // in that same chat thread while leaving other chats, newer messages, and emoji reactions untouched.
+        let wa_emy = json!({
+            "source": "whatsapp", "account": "+1437", "thread": "6281@s.whatsapp.net", "chat": "Emy",
+            "id": "m1", "at": 1_761_281_050_000i64, "from": "Emy", "from_me": false, "kind": "text", "text": "Letter arrived"
+        })
+        .to_string();
+        let wa_bob = json!({
+            "source": "whatsapp", "account": "+1437", "thread": "6282@s.whatsapp.net", "chat": "Bob",
+            "id": "m2", "at": 1_761_281_051_000i64, "from": "Bob", "from_me": false, "kind": "text", "text": "Still on?"
+        })
+        .to_string();
+        assert!(inbox.take_in_from("whatsapp", &wa_emy, Some("wacli"), Some("watch")).inbox_changed);
+        assert!(inbox.take_in_from("whatsapp", &wa_bob, Some("wacli"), Some("watch")).inbox_changed);
+        assert_eq!(inbox.count(), 2);
+        // Emoji reaction from owner does not clear the waiting message.
+        let wa_react = json!({
+            "source": "whatsapp", "account": "+1437", "thread": "6281@s.whatsapp.net", "chat": "Emy",
+            "id": "m1:react", "at": 1_761_281_055_000i64, "from_me": true, "kind": "react", "text": "👍"
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("whatsapp", &wa_react, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: false, activity: false });
+        assert_eq!(inbox.count(), 2);
+        // Real reply from owner (phone or another agent) clears Emy's earlier message and keeps Bob's waiting.
+        let wa_reply = json!({
+            "source": "whatsapp", "account": "+1437", "thread": "6281@s.whatsapp.net", "chat": "Emy",
+            "id": "m3", "at": 1_761_281_060_000i64, "from_me": true, "kind": "text", "text": "Thanks!"
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("whatsapp", &wa_reply, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        let remaining = inbox.waiting().0;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "m2");
     }
 }
