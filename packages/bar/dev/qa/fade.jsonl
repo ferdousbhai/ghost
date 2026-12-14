@@ -31,4 +31,15 @@
 {"do":"wait","role":"label","name":"↑ earlier","visible":true}
 {"do":"wait","role":"button","name":"Copy","visible":true}
 {"do":"shot","path":"qa-bar-fade.png"}
+# Starting a second turn and pressing Up mid-turn detaches into history while the new turn keeps running in the background.
+{"do":"type","text":"Second question?"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"Second question?","visible":true}
+{"do":"key","keys":"Up"}
+{"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
+{"do":"wait","role":"label","name":"Bring the tickets.","visible":true}
+{"do":"wait","role":"label","name":"1 running in background","visible":true,"timeout_ms":10000}
+{"do":"wait","role":"label","name":"1 / 2","visible":true,"timeout_ms":10000}
+{"do":"key","keys":"Down"}
+{"do":"wait","role":"label","name":"Second question?","visible":true}
 {"do":"quit"}

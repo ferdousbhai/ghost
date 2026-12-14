@@ -145,6 +145,8 @@ fn panel_heights(
 /// One exchange of the conversation: what the owner asked, and all the ghost said to it (or what it is doing while running).
 #[derive(Clone, Debug, PartialEq)]
 struct Exchange {
+    /// Transcript `entryId` of this exchange's opening message (stable across sliding-window `settle()` refreshes).
+    id: String,
     lane: String,
     asked: String,
     said: String,
@@ -633,11 +635,13 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
     let mut exchanges: Vec<Exchange> = Vec::new();
     for message in transcript["messages"].as_array().into_iter().flatten() {
         let lane = message["lane"].as_str().filter(|s| !s.is_empty()).unwrap_or("main").to_string();
+        let entry_id = message["entryId"].as_str().unwrap_or_default().to_string();
         let parts = message["content"].as_array().into_iter().flatten();
         match message["role"].as_str() {
             Some("user") => {
                 let asked = parts.filter_map(|part| part["text"].as_str()).collect::<Vec<_>>().join(" ").trim().to_string();
                 exchanges.push(Exchange {
+                    id: entry_id,
                     lane,
                     asked,
                     said: String::new(),
@@ -669,6 +673,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                         Some(idx) if exchanges[idx].said.is_empty() => exchanges[idx].said = joined,
                         Some(idx) => exchanges[idx].said = format!("{}\n\n{joined}", exchanges[idx].said),
                         None => exchanges.push(Exchange {
+                            id: entry_id,
                             lane: lane.clone(),
                             asked: String::new(),
                             said: joined,
@@ -705,6 +710,16 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
     }
     exchanges.retain(|exchange| !exchange.said.is_empty() || exchange.running);
     exchanges
+}
+
+/// Re-find a previously viewed exchange after `settle()` refreshes `exchanges` (stable across `PAGE` window shifts).
+fn relocate_exchange(exchanges: &[Exchange], id: &str, lane: &str, asked: &str) -> Option<usize> {
+    if !id.is_empty()
+        && let Some(idx) = exchanges.iter().position(|ex| ex.id == id)
+    {
+        return Some(idx);
+    }
+    exchanges.iter().rposition(|ex| ex.lane == lane && ex.asked == asked)
 }
 
 /// One row offered under the panel (machine picker rows).
@@ -1958,32 +1973,91 @@ impl Bar {
         self.tell();
     }
 
-    /// Back (`-1`) or on (`1`) one exchange. Past the last is the conversation's end again: nothing but the prompt.
-    fn step(self: &Rc<Self>, by: isize) {
-        if self.live.borrow().is_some() {
-            return;
+    /// Display exchange `to`, pin its lane for a follow-up reply, and keep background status polling alive when needed.
+    fn show_step(self: &Rc<Self>, to: usize, trigger_settle: bool) {
+        let Some(exchange) = self.exchanges.borrow().get(to).cloned() else { return };
+        let is_running = exchange.running;
+        self.at.set(Some(to));
+        *self.shown_lane.borrow_mut() = Some(exchange.lane.clone());
+        *self.pinned_lane.borrow_mut() = Some(exchange.lane.clone());
+        self.seen.set(true);
+        self.set_steps(&[]);
+        self.clear_question();
+        self.options.set_visible(false);
+        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+        self.set_note("", false);
+        self.present(&exchange, &exchange.said);
+        self.render_lane_tabs();
+        self.shape();
+        if trigger_settle || is_running {
+            self.ensure_bg_poll();
+            let this = self.clone();
+            glib::spawn_future_local(async move { this.settle().await });
         }
+    }
+
+    /// Back (`-1`) or on (`1`) one exchange. Past the last is the conversation's end again: nothing but the prompt.
+    /// Stepping back while a turn streams live detaches the foreground stream (leaving the turn running on `ghostd`)
+    /// so the owner can browse earlier turns and step Down back into the running turn anytime.
+    fn step(self: &Rc<Self>, by: isize) {
+        let detached_live = if self.live.borrow().is_some() {
+            if by >= 0 {
+                return;
+            }
+            if self.exchanges.borrow().is_empty() {
+                if self.last_transcript.borrow().is_some() {
+                    return;
+                }
+                self.detach_live();
+                self.set_steps(&[]);
+                self.clear_question();
+                if self.running_count.get() == 0 {
+                    self.running_count.set(1);
+                }
+                let this = self.clone();
+                glib::spawn_future_local(async move {
+                    this.settle().await;
+                    if this.live.borrow().is_none() && this.at.get().is_none() {
+                        let count = this.exchanges.borrow().len();
+                        let target = match this.exchanges.borrow().last() {
+                            Some(last) if last.running && count >= 2 => Some(count - 2),
+                            Some(_) => count.checked_sub(1),
+                            None => None,
+                        };
+                        if let Some(idx) = target {
+                            this.show_step(idx, false);
+                        }
+                    }
+                });
+                return;
+            }
+            self.detach_live();
+            self.set_steps(&[]);
+            self.clear_question();
+            if self.running_count.get() == 0 {
+                self.running_count.set(1);
+            }
+            true
+        } else {
+            false
+        };
         let count = self.exchanges.borrow().len();
-        // From the conversation's end, back is its last exchange.
+        // From the conversation's end, back is its last exchange — unless the last exchange is a running/asking turn
+        // already displayed on screen and an earlier exchange exists, in which case one keypress steps right before it.
         let to = match self.at.get() {
             Some(at) => at.checked_add_signed(by),
-            None if by < 0 => count.checked_sub(1),
+            None if by < 0 => {
+                let showing_last_running = !detached_live
+                    && count >= 2
+                    && self.exchanges.borrow().last().is_some_and(|last| {
+                        last.running && self.shown_lane.borrow().as_deref() == Some(last.lane.as_str()) && self.asked.text().as_str() == last.asked
+                    });
+                if showing_last_running { Some(count - 2) } else { count.checked_sub(1) }
+            }
             None => None,
         };
         match to.filter(|to| *to < count) {
-            Some(to) => {
-                let exchange = self.exchanges.borrow()[to].clone();
-                self.at.set(Some(to));
-                *self.shown_lane.borrow_mut() = Some(exchange.lane.clone());
-                *self.pinned_lane.borrow_mut() = Some(exchange.lane.clone());
-                self.seen.set(true);
-                self.options.set_visible(false);
-                self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
-                self.set_note("", false);
-                self.present(&exchange, &exchange.said);
-                self.render_lane_tabs();
-                self.shape();
-            }
+            Some(to) => self.show_step(to, detached_live),
             None if by > 0 && self.at.get().is_some() => self.clear(),
             None => {}
         }
@@ -2059,7 +2133,13 @@ impl Bar {
         };
         let mut updated_exchanges = false;
         if self.last_transcript.borrow().as_ref() != Some(&transcript_key) {
-            *self.exchanges.borrow_mut() = exchanges_of(&transcript, &active_lanes);
+            let prev_anchor =
+                self.at.get().and_then(|at| self.exchanges.borrow().get(at).map(|ex| (ex.id.clone(), ex.lane.clone(), ex.asked.clone())));
+            let next = exchanges_of(&transcript, &active_lanes);
+            if let Some((prev_id, prev_lane, prev_asked)) = prev_anchor {
+                self.at.set(relocate_exchange(&next, &prev_id, &prev_lane, &prev_asked));
+            }
+            *self.exchanges.borrow_mut() = next;
             *self.last_transcript.borrow_mut() = Some(transcript_key);
             updated_exchanges = true;
         }
@@ -2083,6 +2163,12 @@ impl Bar {
         let shown_latest = !self.text.borrow().trim().is_empty() || self.status.has_css_class("error");
         let mut mark_read_body: Option<(Option<String>, Option<String>)> = None;
 
+        let q_lane = live_question
+            .as_ref()
+            .and_then(|question| active_lanes.iter().find(|r| r.question_id.as_deref() == Some(question.id.as_str())).map(|r| r.lane.as_str()));
+        let browsing_other_exchange =
+            self.at.get().is_some_and(|idx| self.exchanges.borrow().get(idx).is_some_and(|ex| !ex.running || q_lane.is_some_and(|ql| ex.lane != ql)));
+
         if let Some(target_lane) = pending_lane {
             let found = {
                 let exchanges = self.exchanges.borrow();
@@ -2101,9 +2187,8 @@ impl Bar {
                     mark_read_body = Some((Some(target_lane), Some(u.updated_at.clone())));
                 }
             }
-        } else if let Some(question) = live_question.as_ref() {
+        } else if !browsing_other_exchange && live_question.is_some() {
             // Show the asking lane's prompt and any partial reply above the question so the owner always has context.
-            let q_lane = active_lanes.iter().find(|r| r.question_id.as_deref() == Some(question.id.as_str())).map(|r| r.lane.as_str());
             let needs_context = self.asked.text().is_empty() || (q_lane.is_some() && self.shown_lane.borrow().as_deref() != q_lane);
             if needs_context {
                 let exchange = {
@@ -2158,8 +2243,9 @@ impl Bar {
             mark_read_body = Some((Some(lane), Some(u.updated_at.clone())));
         }
 
-        // A live mid-turn `ask_question` waiting from another client: present it right in the bar.
-        if let Some(question) = live_question {
+        // A live mid-turn `ask_question` waiting from another client: present it right in the bar unless the owner
+        // explicitly stepped onto a different exchange to read earlier history.
+        if !browsing_other_exchange && let Some(question) = live_question {
             self.show_question(question);
         } else {
             self.clear_question();
@@ -3008,6 +3094,7 @@ mod tests {
             { "role": "user", "content": [{ "type": "text", "text": "Unanswered" }] },
         ] });
         let exchange = |asked: &str, said: &str, failed: bool| Exchange {
+            id: String::new(),
             lane: "main".into(),
             asked: asked.into(),
             said: said.into(),
@@ -3261,5 +3348,29 @@ mod tests {
         assert!(within_typing_grace(Some(now), now));
         assert!(within_typing_grace(Some(now), now + CLICK_OFF_GRACE - Duration::from_millis(1)));
         assert!(!within_typing_grace(Some(now), now + CLICK_OFF_GRACE));
+    }
+
+    #[test]
+    fn relocate_exchange_tracks_stepped_turn_by_entry_id_across_sliding_page_shifts() {
+        let mk = |id: &str, lane: &str, asked: &str, running: bool| Exchange {
+            id: id.into(),
+            lane: lane.into(),
+            asked: asked.into(),
+            said: if running { String::new() } else { "done".into() },
+            running,
+            doing: running.then(|| "Thinking…".into()),
+            queued: Vec::new(),
+            steering: Vec::new(),
+            failed: false,
+            sources: Vec::new(),
+            also: Vec::new(),
+        };
+        // Window slid forward by 1 when a new running turn appended: `e2` moved from index 1 -> 0.
+        let shifted = vec![mk("e2", "main", "Prev", false), mk("e3", "l2", "Running", true)];
+        assert_eq!(relocate_exchange(&shifted, "e2", "main", "Prev"), Some(0));
+        // Fallback by `(lane, asked)` still works when a mock transcript omits `entryId`.
+        assert_eq!(relocate_exchange(&shifted, "", "main", "Prev"), Some(0));
+        // An exchange that dropped off the window returns None.
+        assert_eq!(relocate_exchange(&shifted, "e1", "main", "Oldest"), None);
     }
 }
