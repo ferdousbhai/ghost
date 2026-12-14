@@ -124,7 +124,7 @@ One continuous conversation on every surface (no thread list or manual switching
 
 ### Daily review
 
-Optional systemd user timer (`ghost-review.timer` / `ghost-review.service` in `packages/daemon/contrib`, disabled by default) sends `Daily review: follow \`ghost help review\`.` at 09:00 or next login, and optional `forYou.autoReviewAt` triggers the same recipe when waiting filtered For you items reach the configured threshold. `ghost help review` preps safely (read-only + Reminders), walks through actionable items one by one (most urgent first, staging each item's draft and showing full details in visible text before calling `ask_question` with a recommended option, alternatives, snooze/skip, and stop-early), and executes only approved steps.
+Optional systemd user timer (`ghost-review.timer` / `ghost-review.service` in `packages/daemon/contrib`, disabled by default) sends `Daily review: follow \`ghost help review\`.` at 09:00 or next login, and optional `forYou.autoReviewAt` triggers the same recipe when waiting filtered For you items reach the configured threshold. `ghost help review` reviews and cross-checks all open items together first (read-only + Reminders), opens with a brief overview noting related items, then walks through decisions one at a time (most urgent first, staging each item's draft and showing full details in visible text before calling `ask_question` with a recommended option, alternatives, snooze/skip, and stop-early), executing only approved steps.
 
 ## Daemon HTTP API
 
