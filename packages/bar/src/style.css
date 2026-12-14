@@ -7,14 +7,14 @@
 .bar-root { padding: 28px; }
 /* What the ghost said: a card of the prompt's own ground, lifted off whatever is behind it. */
 .bar-panel {
-  background: alpha(@om_bg, 0.95);
-  border: 1px solid alpha(@om_border, 0.55);
+  background: alpha(@om_canvas, 0.96);
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: 22px;
-  padding: 18px 24px;
-  box-shadow: 0 14px 40px alpha(black, 0.42);
+  padding: 20px 24px;
+  box-shadow: 0 16px 44px @om_shadow, 0 2px 6px alpha(@om_shadow, 0.5);
 }
 /* A turn that failed: the card says so before it is read. */
-.bar-panel.failed { border-color: alpha(@om_danger, 0.6); background: mix(alpha(@om_bg, 0.95), @om_danger, 0.07); }
+.bar-panel.failed { border-color: alpha(@om_danger, 0.55); background: mix(alpha(@om_canvas, 0.96), @om_danger, 0.06); }
 .bar-panel.failed .bar-said { color: mix(@om_text, @om_danger, 0.35); }
 .bar-asked { color: @om_dim_text; }
 .bar-said { font-size: 1.08em; }
@@ -22,7 +22,7 @@
 .bar-lanes { margin-bottom: 2px; }
 button.bar-lane-tab {
   background: alpha(@om_text, 0.04);
-  border: 1px solid alpha(@om_border, 0.45);
+  border: 1px solid alpha(@om_text, 0.09);
   border-radius: 999px;
   box-shadow: none;
   color: @om_dim_text;
@@ -34,8 +34,8 @@ button.bar-lane-tab {
 button.bar-lane-tab:hover { color: @om_text; background: alpha(@om_text, 0.08); }
 button.bar-lane-tab.active {
   color: @om_text;
-  border-color: alpha(@om_accent, 0.7);
-  background: alpha(@om_accent, 0.14);
+  border-color: alpha(@om_accent, 0.65);
+  background: alpha(@om_accent, 0.12);
 }
 .bar-lane-dot { font-size: 0.65em; color: alpha(@om_text, 0.35); }
 .bar-lane-dot.urgent { color: @om_danger; }
@@ -61,16 +61,16 @@ button.bar-lane-tab.active {
 .bar-status { color: @om_dim_text; font-family: monospace; font-size: 0.92em; }
 /* The prompt: a two-row composer card matching the answer panel, with the input row over a quiet meta footer. */
 .bar-entry {
-  background: alpha(@om_bg, 0.95);
+  background: alpha(@om_canvas, 0.96);
   border: 1px solid alpha(@om_accent, 0.45);
   border-radius: 22px;
   padding: 14px 24px 11px 24px;
-  box-shadow: 0 0 0 1px alpha(@om_accent, 0.10), 0 0 22px alpha(@om_accent, 0.22), 0 14px 40px alpha(black, 0.42);
+  box-shadow: 0 0 0 1px alpha(@om_accent, 0.10), 0 0 22px alpha(@om_accent, 0.20), 0 16px 44px @om_shadow;
   transition: box-shadow 160ms ease-out, border-color 160ms ease-out;
 }
 .bar-entry:focus-within {
-  border-color: alpha(@om_accent, 0.85);
-  box-shadow: 0 0 0 1px alpha(@om_accent, 0.22), 0 0 34px alpha(@om_accent, 0.38), 0 14px 40px alpha(black, 0.42);
+  border-color: alpha(@om_accent, 0.82);
+  box-shadow: 0 0 0 1px alpha(@om_accent, 0.20), 0 0 32px alpha(@om_accent, 0.34), 0 16px 44px @om_shadow;
 }
 /* Full-width input line: ghost glyph and text entry alone, never crowded by hints or metadata. */
 .bar-input { font-size: 1.3em; }
@@ -78,8 +78,8 @@ button.bar-lane-tab.active {
 .bar-attachments { margin-bottom: 2px; }
 .bar-attachments > flowboxchild { padding: 0; margin: 0; background: none; border: none; outline: none; }
 .bar-attach-chip {
-  background: alpha(@om_text, 0.07);
-  border: 1px solid alpha(@om_border, 0.55);
+  background: alpha(@om_text, 0.06);
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: 10px;
   padding: 3px 6px 3px 5px;
   font-size: 0.85em;
@@ -117,21 +117,20 @@ button.bar-lane-tab.active {
   padding: 0;
 }
 
-.md-p, .md-li { line-height: 1.35; }
-.md-h { font-weight: 700; font-size: 1.08em; margin-top: 6px; }
-.md-marker { color: @om_accent; font-weight: 650; }
+.md-p, .md-li, .md-marker { line-height: 1.48; }
+.md-h { font-weight: 600; font-size: 1.08em; margin-top: 6px; }
+.md-marker { color: @om_accent; font-weight: 600; }
 .md-code {
-  font-family: monospace;
   background: alpha(@om_text, 0.05);
-  border: 1px solid alpha(@om_border, 0.5);
-  border-radius: 5px;
+  border: 1px solid alpha(@om_text, 0.09);
+  border-radius: 6px;
   padding: 8px 10px;
 }
 
 /* Live checklist rendered from `update_steps` while a turn runs. */
-.bar-steps { margin-top: 2px; padding: 6px 10px; border-radius: 10px; background: alpha(@om_text, 0.04); border: 1px solid alpha(@om_border, 0.35); }
+.bar-steps { margin-top: 2px; padding: 8px 12px; border-radius: 10px; background: alpha(@om_text, 0.04); border: 1px solid alpha(@om_text, 0.08); }
 .bar-step-row { font-size: 0.9em; }
-.bar-step-glyph { font-family: monospace; font-weight: 700; min-width: 14px; }
+.bar-step-glyph { font-weight: 600; min-width: 14px; }
 .bar-step-glyph.step-done { color: @om_success; }
 .bar-step-glyph.step-active { color: @om_accent; }
 .bar-step-glyph.step-pending { color: alpha(@om_text, 0.45); }
@@ -144,43 +143,44 @@ button.bar-lane-tab.active {
 
 /* The ghost's live `ask_question` header and option chips (single-select, multi-select, and multi-question). */
 .bar-question-head { margin-top: 2px; }
-.bar-question-step { color: @om_accent; font-family: monospace; font-size: 0.85em; font-weight: 650; }
+.bar-question-step { color: @om_accent; font-size: 0.84em; font-weight: 600; }
 .bar-question-text { font-size: 1.04em; font-weight: 600; color: @om_text; }
-.bar-options > button.chip { padding: 8px 14px; border-radius: 12px; }
-.bar-options > button.chip.selected { border-color: alpha(@om_accent, 0.8); background: alpha(@om_accent, 0.16); }
-.bar-options > button.bar-question-submit { margin-top: 4px; border-color: alpha(@om_accent, 0.65); background: alpha(@om_accent, 0.14); font-weight: 650; }
+.bar-options > button.chip { padding: 9px 14px; border-radius: 12px; }
+.bar-options > button.chip.active,
+.bar-options > button.chip.selected { border-color: alpha(@om_accent, 0.68); background: alpha(@om_accent, 0.14); color: @om_text; }
+.bar-options > button.bar-question-submit { margin-top: 4px; border-color: alpha(@om_accent, 0.65); background: alpha(@om_accent, 0.14); font-weight: 600; }
 /* What the owner sent that waits behind the running turn: a row each, with Steer. */
 .bar-queue label { color: alpha(@om_text, 0.75); }
 .bar-queue button.chip { padding: 2px 12px; border-radius: 10px; }
-.bar-option-key { color: alpha(@om_text, 0.5); border: 1px solid alpha(@om_border, 0.45); border-radius: 5px; font-size: 0.8em; padding: 0 6px; }
+.bar-option-key { color: alpha(@om_text, 0.5); border: 1px solid alpha(@om_text, 0.14); border-radius: 5px; font-size: 0.8em; padding: 0 6px; }
 .bar-option-check {
   min-width: 16px;
   min-height: 16px;
-  border: 1.5px solid alpha(@om_border, 0.65);
+  border: 1.5px solid alpha(@om_text, 0.28);
   border-radius: 4px;
   font-size: 0.78em;
-  font-weight: 700;
+  font-weight: 600;
   color: transparent;
 }
 .bar-option-check.checked {
   background: @om_accent;
   border-color: @om_accent;
-  color: @om_bg;
+  color: @om_accent_fg;
 }
 .bar-option-meaning { color: @om_dim_text; font-size: 0.92em; }
 
 /* Embedded unsent draft preview & inline editor during ask_question. */
 .bar-draft {
   background: alpha(@om_text, 0.045);
-  border: 1px solid alpha(@om_border, 0.55);
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: 14px;
   padding: 10px 14px;
 }
 .bar-draft-title { color: @om_dim_text; font-size: 0.88em; font-weight: 600; }
-.bar-draft-body { color: @om_text; font-size: 0.96em; line-height: 1.35; }
+.bar-draft-body { color: @om_text; font-size: 0.96em; line-height: 1.45; }
 .bar-draft-btn {
   background: alpha(@om_text, 0.06);
-  border: 1px solid alpha(@om_border, 0.5);
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: 999px;
   box-shadow: none;
   color: @om_text;
@@ -189,7 +189,7 @@ button.bar-lane-tab.active {
   padding: 2px 10px;
 }
 .bar-draft-btn:hover { background: alpha(@om_text, 0.12); border-color: alpha(@om_accent, 0.6); }
-.bar-draft-btn.primary { border-color: alpha(@om_accent, 0.75); background: alpha(@om_accent, 0.16); font-weight: 600; }
+.bar-draft-btn.primary { border-color: alpha(@om_accent, 0.75); background: alpha(@om_accent, 0.14); font-weight: 600; }
 .bar-draft-editor {
   background: alpha(@om_bg, 0.8);
   border: 1px solid alpha(@om_accent, 0.55);
@@ -202,11 +202,11 @@ button.bar-lane-tab.active {
 
 /* What the bar shrinks to while the ghost works: the ghost, what it is doing, and a way to send it off. */
 .bar-capsule {
-  background: alpha(@om_bg, 0.95);
-  border: 1px solid alpha(@om_border, 0.55);
+  background: alpha(@om_canvas, 0.96);
+  border: 1px solid alpha(@om_text, 0.10);
   border-radius: 999px;
   padding: 6px 8px 6px 16px;
-  box-shadow: 0 10px 28px alpha(black, 0.42);
+  box-shadow: 0 12px 32px @om_shadow;
 }
 .bar-doing { color: @om_dim_text; font-size: 0.92em; }
 .bar-dismiss {
@@ -225,7 +225,7 @@ button.bar-lane-tab.active {
 .bar-sources {
   margin-top: 6px;
   padding-top: 8px;
-  border-top: 1px solid alpha(@om_border, 0.32);
+  border-top: 1px solid alpha(@om_text, 0.08);
 }
 .bar-source-flow flowboxchild { padding: 0; background: none; }
 .bar-source-pill {
