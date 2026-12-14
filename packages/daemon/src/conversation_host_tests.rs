@@ -1559,17 +1559,20 @@ fn local_agent_end_to_end_updates_notes_emits_diff_and_sources_and_answers_live_
         let n = round_srv.fetch_add(1, Ordering::SeqCst);
         let mut stream = responder.event_stream().unwrap();
         let chunks: Vec<Value> = match n {
-            0 => vec![json!({
-                "choices": [{
-                    "delta": {
-                        "tool_calls": [
-                            { "index": 0, "id": "r1", "function": { "name": "read_file", "arguments": json!({ "path": note_arg }).to_string() } },
-                            { "index": 1, "id": "r2", "function": { "name": "read_file", "arguments": json!({ "path": guide_arg }).to_string() } },
-                            { "index": 2, "id": "q1", "function": { "name": "ask_question", "arguments": json!({ "questions": [{ "question": "Which pier?", "options": ["(Recommended) North pier", "South pier"] }] }).to_string() } }
-                        ]
-                    }
-                }]
-            })],
+            0 => vec![
+                json!({ "choices": [{ "delta": { "content": "Found North and South pier options." } }] }),
+                json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [
+                                { "index": 0, "id": "r1", "function": { "name": "read_file", "arguments": json!({ "path": note_arg }).to_string() } },
+                                { "index": 1, "id": "r2", "function": { "name": "read_file", "arguments": json!({ "path": guide_arg }).to_string() } },
+                                { "index": 2, "id": "q1", "function": { "name": "ask_question", "arguments": json!({ "questions": [{ "question": "Which pier?", "options": ["(Recommended) North pier", "South pier"] }] }).to_string() } }
+                            ]
+                        }
+                    }]
+                }),
+            ],
             1 => vec![json!({
                 "choices": [{
                     "delta": {
@@ -1618,6 +1621,7 @@ fn local_agent_end_to_end_updates_notes_emits_diff_and_sources_and_answers_live_
             && let Some(q) = crate::turn::OwnerQuestion::from_json(&conv["question"])
         {
             assert_eq!(q.text, "Which pier?");
+            assert_eq!(conv["activeLanes"][0]["said"], "Found North and South pier options.");
             turn_host.answer_question(json!({ "text": "2" }).as_object().unwrap()).unwrap();
             break;
         }

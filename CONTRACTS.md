@@ -153,7 +153,7 @@ Every `/api/*` route requires either the mode-`0600` bearer token or verified Ta
 | `POST /api/for-you/dismiss` | `{ id, undo? }` -> `{ ok, dismissed }` |
 | `POST /api/for-you/snooze` | `{ id, hours?, undo? }` (`1`-`720`, default `24`) -> `{ ok, id, snoozed, until, changed }` |
 | `GET /api/events` | SSE `{ type: "conversation-updated", updatedAt }`; slow readers dropped |
-| `GET /api/conversation` | `{ preview, updatedAt, messageCount, unread, failed, unreadLanes, running, runningCount, activeLanes, question }` (`unreadLanes`: `[{ lane, title, preview, updatedAt, failed }]` sorted newest-completion first; `activeLanes`: `[{ lane, asked, doing, question, followUp, steering }]` for currently running lanes) |
+| `GET /api/conversation` | `{ preview, updatedAt, messageCount, unread, failed, unreadLanes, running, runningCount, activeLanes, question }` (`unreadLanes`: `[{ lane, title, preview, updatedAt, failed }]` sorted newest-completion first; `activeLanes`: `[{ lane, asked, doing, said?, question, followUp, steering }]` for currently running lanes) |
 | `POST /api/conversation/answer` | `{ id?, answers?, text?, cancel? }` -> resolves/cancels active `ask_question` (`409 no_open_question`, `400 invalid_request`) |
 | `PUT /api/conversation/read` | `{ readThrough?, lane? }` (RFC 3339 <= now; optional `lane` marks only that lane read) -> `{ ok, readAt }` (monotonic; `404` if no conversation) |
 | `PUT\|DELETE /api/push/subscription` | Subscribe (`{ endpoint, p256dh, auth, vapidKey }`) or remove (`{ endpoint }`) |

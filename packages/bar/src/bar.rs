@@ -300,6 +300,7 @@ struct Running {
     lane: String,
     asked: String,
     doing: Option<String>,
+    said: String,
     question_id: Option<String>,
     queued: Vec<String>,
     steering: Vec<String>,
@@ -623,8 +624,17 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
             let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
             let asked = entry["asked"].as_str().unwrap_or_default().to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let said = entry["said"].as_str().unwrap_or_default().to_string();
             let question_id = entry["question"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
-            Some(Running { lane, asked, doing, question_id, queued: string_array(entry, "followUp"), steering: string_array(entry, "steering") })
+            Some(Running {
+                lane,
+                asked,
+                doing,
+                said,
+                question_id,
+                queued: string_array(entry, "followUp"),
+                steering: string_array(entry, "steering"),
+            })
         })
         .collect()
 }
@@ -706,6 +716,9 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
             ex.doing = running.doing.clone();
             ex.queued = running.queued.clone();
             ex.steering = running.steering.clone();
+            if !running.said.is_empty() {
+                ex.said = running.said.clone();
+            }
         }
     }
     exchanges.retain(|exchange| !exchange.said.is_empty() || exchange.running);
@@ -1684,7 +1697,7 @@ impl Bar {
         if exchange.running {
             self.failed.set(false);
             self.set_label(&self.asked, &exchange.asked);
-            self.set_said("");
+            self.set_said(said);
             self.set_cards(&[], &[]);
             self.set_note(&running_note(exchange), false);
             self.set_queue(&exchange.lane, &exchange.queued, &exchange.steering);
@@ -2189,19 +2202,19 @@ impl Bar {
             }
         } else if !browsing_other_exchange && live_question.is_some() {
             // Show the asking lane's prompt and any partial reply above the question so the owner always has context.
+            let exchange = {
+                let exchanges = self.exchanges.borrow();
+                q_lane.and_then(|l| exchanges.iter().rfind(|ex| ex.lane == l)).or_else(|| exchanges.last()).cloned()
+            };
             let needs_context = self.asked.text().is_empty() || (q_lane.is_some() && self.shown_lane.borrow().as_deref() != q_lane);
-            if needs_context {
-                let exchange = {
-                    let exchanges = self.exchanges.borrow();
-                    q_lane.and_then(|l| exchanges.iter().rfind(|ex| ex.lane == l)).or_else(|| exchanges.last()).cloned()
-                };
-                if let Some(ex) = exchange {
+            if let Some(ex) = exchange {
+                if needs_context {
                     *self.shown_lane.borrow_mut() = Some(ex.lane.clone());
                     self.set_label(&self.asked, &ex.asked);
-                    if !ex.said.is_empty() {
-                        self.set_said(&ex.said);
-                    }
                     self.seen.set(true);
+                }
+                if !ex.said.is_empty() && self.copyable.borrow().as_str() != ex.said.as_str() {
+                    self.set_said(&ex.said);
                 }
             }
         } else if let Some(live_lane) = finished_live_lane {
@@ -3133,6 +3146,7 @@ mod tests {
             lane: "main".into(),
             asked: "Refactor auth".into(),
             doing: Some("Running cargo test".into()),
+            said: "Draft ready to send.".into(),
             question_id: None,
             queued: vec!["And the docs".into()],
             steering: Vec::new(),
@@ -3140,8 +3154,14 @@ mod tests {
         let with_running = exchanges_of(&in_flight, &active);
         assert_eq!(with_running.len(), 2);
         assert_eq!(
-            (with_running[0].lane.as_str(), with_running[0].asked.as_str(), with_running[0].running, with_running[0].doing.as_deref()),
-            ("main", "Refactor auth", true, Some("Running cargo test"))
+            (
+                with_running[0].lane.as_str(),
+                with_running[0].asked.as_str(),
+                with_running[0].running,
+                with_running[0].doing.as_deref(),
+                with_running[0].said.as_str()
+            ),
+            ("main", "Refactor auth", true, Some("Running cargo test"), "Draft ready to send.")
         );
         assert_eq!(running_note(&with_running[0]), "Running cargo test");
         assert_eq!(with_running[0].queued, ["And the docs"]);

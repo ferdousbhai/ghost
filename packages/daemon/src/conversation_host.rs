@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 /// The live tail of a tool's output shown on its card.
 const TOOL_SUMMARY_MAX: usize = 800;
+/// Maximum in-flight assistant text retained per active lane for `GET /api/conversation` `activeLanes[].said`.
+const ACTIVE_SAID_MAX: usize = 16_000;
 const DEFAULT_TRANSCRIPT_LIMIT: usize = 1_000;
 const MAX_TRANSCRIPT_LIMIT: usize = 2_000;
 
@@ -79,6 +81,8 @@ struct ActiveLane {
     question: Option<PendingQuestion>,
     /// What this lane is doing right now, for the desktop widget.
     doing: Option<String>,
+    /// Assistant prose streamed so far in the current running pass (so reconnecting clients see context before `ask_question`).
+    said: String,
     /// Monotonic admission order across active lanes (avoids same-millisecond ordering ties).
     started_seq: u64,
 }
@@ -768,6 +772,31 @@ impl ConversationHost {
         let _ = crate::private_file::write_json_atomic(&path, &said);
     }
 
+    /// Append streamed text from the current pass onto the active lane so clients reconnecting mid-turn
+    /// (especially while a live `ask_question` is waiting) still see what the ghost wrote above the question.
+    fn append_said(&self, lane: &str, chunk: &str, new_block: bool) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut state = self.inner.state.lock().unwrap();
+        let Some(active) = state.active.get_mut(lane) else { return };
+        if new_block && !active.said.is_empty() && !active.said.ends_with("\n\n") {
+            active.said.push_str("\n\n");
+        }
+        let remaining = ACTIVE_SAID_MAX.saturating_sub(active.said.len());
+        if remaining > 0 {
+            if chunk.len() <= remaining {
+                active.said.push_str(chunk);
+            } else {
+                let mut end = remaining;
+                while end > 0 && !chunk.is_char_boundary(end) {
+                    end -= 1;
+                }
+                active.said.push_str(&chunk[..end]);
+            }
+        }
+    }
+
     /// What the running lane is doing, said at once.
     fn doing(&self, lane: &str, what: Option<String>) {
         {
@@ -913,6 +942,7 @@ impl ConversationHost {
                     emit: None,
                     question: None,
                     doing: None,
+                    said: String::new(),
                     started_seq,
                 },
             );
@@ -1037,6 +1067,7 @@ impl ConversationHost {
                         emit: None,
                         question: None,
                         doing: None,
+                        said: String::new(),
                         started_seq,
                     },
                 );
@@ -1143,6 +1174,9 @@ impl ConversationHost {
         while let Some((text, origin)) = next.take() {
             if abort.is_aborted() {
                 break;
+            }
+            if let Some(active) = self.inner.state.lock().unwrap().active.get_mut(lane) {
+                active.said.clear();
             }
             let wants_history = route == RoutePreference::Local
                 || (route == RoutePreference::Auto && self.inner.answerer.as_ref().is_some_and(|a| a.needs_history()));
@@ -1479,7 +1513,8 @@ impl ConversationHost {
                 if delta.is_empty() {
                     return;
                 }
-                if open.as_ref().is_none_or(|current| current.key != block) {
+                let opened_new = open.as_ref().is_none_or(|current| current.key != block);
+                if opened_new {
                     close_block(&mut open, &mut content, emit);
                     thinking = None;
                     let index = *blocks;
@@ -1490,6 +1525,7 @@ impl ConversationHost {
                 }
                 let current = open.as_mut().expect("just opened");
                 current.text.push_str(&delta);
+                self.append_said(lane, &delta, opened_new);
                 self.doing_words(lane, "Writing", &current.text, &mut told);
                 emit(json!({ "type": "text_delta", "contentIndex": current.index, "delta": delta }));
             }
@@ -1560,6 +1596,7 @@ impl ConversationHost {
                     close_block(&mut open, &mut content, emit);
                     let index = *blocks;
                     *blocks += 1;
+                    self.append_said(lane, &change.text, true);
                     emit(json!({ "type": "text_start", "contentIndex": index }));
                     emit(json!({ "type": "text_delta", "contentIndex": index, "delta": change.text }));
                     emit(json!({ "type": "text_end", "contentIndex": index, "content": change.text }));
@@ -1934,14 +1971,18 @@ impl ConversationHost {
             let active_lanes: Vec<Value> = lanes
                 .into_iter()
                 .map(|a| {
-                    json!({
+                    let mut entry = json!({
                         "lane": a.id,
                         "asked": a.asked,
                         "doing": a.doing,
                         "question": a.question.as_ref().map(|pending| pending.question.to_json()),
                         "followUp": a.follow_ups,
                         "steering": a.steering,
-                    })
+                    });
+                    if !a.said.is_empty() {
+                        entry["said"] = json!(a.said);
+                    }
+                    entry
                 })
                 .collect();
             (state.active.len(), active_lanes, state.active_question().map(|pending| pending.question.to_json()))
