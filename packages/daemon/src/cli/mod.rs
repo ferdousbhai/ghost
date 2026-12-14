@@ -307,12 +307,12 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "decide",
-            "decide [model [local|<provider>/<model>|list]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
-            "Classify one item or a batch with the decision model, or say/choose which decision model runs.",
-            "ghost decide model google/gemini-decision-1",
+            "decide [model [local|<provider>/<model>|list] | audit [--teacher] [--sample <n>] [--source <name>] [--redact] [--clear]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
+            "Classify one item or a batch with the decision model, inspect/choose the decision model, or audit real-world triage accuracy.",
+            "ghost decide audit --teacher",
             (0, usize::MAX),
-            &["batch", "bool"],
-            &["spec", "question", "choice", "score", "true", "false", "state"],
+            &["batch", "bool", "teacher", "clear", "redact"],
+            &["spec", "question", "choice", "score", "true", "false", "state", "teacher-model", "sample", "source"],
             decide::decide_command,
         ),
         command(

@@ -1183,6 +1183,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/ghost/model-order", &["PUT"]),
     ("/api/ghost/decision-model", &["PUT"]),
     ("/api/decide", &["POST"]),
+    ("/api/decide/audit", &["GET", "DELETE"]),
     ("/api/messages", &["POST"]),
     ("/api/events", &["GET"]),
     ("/api/conversation", &["GET", "DELETE"]),

@@ -2219,3 +2219,127 @@ fn setup_cli_reports_status_plans_one_command_installs_and_wires_for_you() {
     remote_env.insert("GHOST_AT".into(), "https://home.tailnet.ts.net".into());
     assert_eq!(run_with(&["setup", "--status"], &remote_env, &daemon.dir, piped("")).code, 2);
 }
+
+#[test]
+fn decide_audit_reports_local_corrections_redacts_json_diffs_against_teacher_and_clears() {
+    let audit_entries = Arc::new(Mutex::new(vec![
+        json!({
+            "fingerprint": "fp-auto-1",
+            "itemId": "source:gmail:m1",
+            "kind": "source",
+            "source": "gmail",
+            "title": "Stripe webhook delivery failed",
+            "from": "Stripe <notifications@stripe.com>",
+            "snippet": "Your webhook endpoint returned HTTP 500 for 3 hours.",
+            "model": "llama.cpp/ghost-decision-0.8b",
+            "scoredAt": 1_700_000_000_000i64,
+            "state": { "today": "2026-12-14", "kind": "source", "source": "gmail", "from": "Stripe", "title": "Stripe webhook delivery failed", "snippet": "HTTP 500" },
+            "keep": 0.08,
+            "action": "archive",
+            "confidence": 0.94,
+            "autoClear": 0.95,
+            "priority": 0.3,
+            "safetyRisk": 0.05,
+            "blockProb": 0.01,
+            "kept": false,
+            "autoAction": "archive",
+            "outcome": "undone",
+            "outcomeAt": 1_700_000_100_000i64
+        }),
+        json!({
+            "fingerprint": "fp-keep-2",
+            "itemId": "source:hey:h2",
+            "kind": "source",
+            "source": "hey",
+            "title": "Product Digest #42",
+            "from": "Digest <news@example.com>",
+            "snippet": "This week in links.",
+            "model": "llama.cpp/ghost-decision-0.8b",
+            "scoredAt": 1_700_000_000_001i64,
+            "state": { "today": "2026-12-14", "kind": "source", "source": "hey", "from": "Digest", "title": "Product Digest #42", "snippet": "Links" },
+            "keep": 0.72,
+            "action": "fyi",
+            "confidence": 0.74,
+            "autoClear": 0.12,
+            "priority": 1.6,
+            "safetyRisk": 0.25,
+            "blockProb": 0.01,
+            "kept": true,
+            "outcome": "dismissed",
+            "outcomeAt": 1_700_000_200_000i64
+        }),
+    ]));
+
+    let store = audit_entries.clone();
+    let daemon = fake(move |req, responder| match req.line().as_str() {
+        "GET /api/decide/audit" => {
+            let items = store.lock().unwrap().clone();
+            responder.json(200, &json!({ "total": items.len(), "entries": items }))
+        }
+        "DELETE /api/decide/audit" => {
+            let mut items = store.lock().unwrap();
+            let n = items.len();
+            items.clear();
+            responder.json(200, &json!({ "ok": true, "cleared": n }))
+        }
+        _ => unexpected(responder),
+    });
+
+    // 1. Local summary surfaces both owner corrections (no teacher network calls).
+    let local = daemon.run(&["decide", "audit"]);
+    assert_eq!(local.code, 0, "{}", local.stderr);
+    assert!(local.stdout.contains("Decision audit: 2 scored (1 kept, 1 filtered, 1 auto-acted, 1 undone, 1 dismissed"), "{}", local.stdout);
+    assert!(local.stdout.contains("Owner corrections (2):"), "{}", local.stdout);
+    assert!(local.stdout.contains("Stripe webhook delivery failed"), "{}", local.stdout);
+
+    // 2. `--redact --json` omits raw title/from/snippet/state.
+    let red = daemon.run(&["decide", "audit", "--redact", "--json"]);
+    assert_eq!(red.code, 0, "{}", red.stderr);
+    let red_json: Value = serde_json::from_str(&red.stdout).unwrap();
+    assert_eq!(red_json["total"], 2);
+    assert_eq!(red_json["undone"], 1);
+    assert!(red_json["entries"][0].get("title").is_none() && red_json["entries"][0].get("state").is_none());
+
+    // 3. `--teacher` shadow diff against a mock local google/gemini-decision-1 endpoint detects both silent FN & unsafe auto-clear.
+    let teacher_srv = crate::http::Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+        let raw = String::from_utf8_lossy(&req.read_body(1 << 20).unwrap()).into_owned();
+        let answers = if raw.contains("Stripe") {
+            json!({
+                "needs_attention": { "type": "noul", "noul": 0.94 },
+                "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.91, "fyi": 0.06, "dismiss": 0.01, "archive": 0.01, "junk": 0.01 }, "confidence": 0.91 },
+                "auto_clear": { "type": "noul", "noul": 0.02 },
+                "loss_risk": { "type": "noul", "noul": 0.96 },
+                "block_sender": { "type": "noul", "noul": 0.01 },
+                "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+            })
+        } else {
+            json!({
+                "needs_attention": { "type": "noul", "noul": 0.05 },
+                "action": { "type": "choice", "choice": "archive", "probabilities": { "handle": 0.01, "fyi": 0.04, "dismiss": 0.05, "archive": 0.89, "junk": 0.01 }, "confidence": 0.89 },
+                "auto_clear": { "type": "noul", "noul": 0.92 },
+                "loss_risk": { "type": "noul", "noul": 0.04 },
+                "block_sender": { "type": "noul", "noul": 0.01 },
+                "priority": { "type": "score", "score": 0.2, "confidence": 0.9 }
+            })
+        };
+        responder.json(200, &json!({ "answers": answers, "usage": { "total_input_tokens": 500, "total_cached_tokens": 0, "total_output_tokens": 0 } }));
+    })
+    .unwrap();
+    let mut env = daemon.env.clone();
+    env.insert("GEMINI_API_KEY".into(), "test-key".into());
+    env.insert("GOOGLE_DECISIONS_BASE_URL".into(), format!("http://{}/v1beta", teacher_srv.address));
+    let diff = run_with(&["decide", "audit", "--teacher", "--json"], &env, &daemon.dir, piped(""));
+    assert_eq!(diff.code, 0, "{}", diff.stderr);
+    let diff_json: Value = serde_json::from_str(&diff.stdout).unwrap();
+    assert_eq!(diff_json["teacher"]["sampled"], 2);
+    assert_eq!(diff_json["teacher"]["silentFalseNegatives"], 1);
+    assert_eq!(diff_json["teacher"]["falsePositiveKeeps"], 1);
+    assert_eq!(diff_json["teacher"]["unsafeAutoClears"], 1);
+
+    // 4. `--clear` empties the audit buffer.
+    let cleared = daemon.run(&["decide", "audit", "--clear"]);
+    assert_eq!(cleared.code, 0, "{}", cleared.stderr);
+    assert!(cleared.stdout.contains("Cleared 2 local decision-audit entries."), "{}", cleared.stdout);
+    let after = daemon.run(&["decide", "audit", "-q"]);
+    assert_eq!(after.stdout, "0\n");
+}

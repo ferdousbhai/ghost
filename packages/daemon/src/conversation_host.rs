@@ -586,6 +586,16 @@ impl ConversationHost {
         self.inner.for_you.action_log()
     }
 
+    /// Recent locally scored decision-model audit entries (newest first, capped at 500).
+    pub fn decision_audit(&self) -> Vec<crate::for_you::DecisionAuditEntry> {
+        self.inner.for_you.decision_audit()
+    }
+
+    /// Clear the local decision-model audit ring buffer; returns the count removed.
+    pub fn clear_decision_audit(&self) -> usize {
+        self.inner.for_you.clear_decision_audit()
+    }
+
     /// Execute a configured source action (`archive`, `spam`, `trash`, `block`) on a For you item.
     pub fn act_for_you(&self, id: &str, action: &str, abort: &Abort) -> Result<crate::for_you::ActionEntry> {
         let sources = self.configured_sources();

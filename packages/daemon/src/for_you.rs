@@ -181,6 +181,7 @@ const TURN_RELEVANCE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_TITLE: usize = 160;
 const MAX_FROM: usize = 80;
 const MAX_SNIPPET: usize = 200;
+const MAX_AUDIT_ENTRIES: usize = 500;
 
 /// Where the For you state lives: `for-you.json` in the ghost home.
 pub fn path(ghost_home: &Path) -> PathBuf {
@@ -209,16 +210,16 @@ const FAILED_ACTION_BACKOFF_MS: i64 = 15 * 60 * 1_000;
 
 /// Cached ambient triage score for one candidate fingerprint.
 #[derive(Clone, Debug, PartialEq)]
-struct CachedScore {
-    version: u8,
-    keep: f64,
-    action: String,
-    confidence: f64,
-    auto_clear: Option<f64>,
-    priority: f64,
-    safety_risk: f64,
-    block_prob: f64,
-    scored_at: i64,
+pub(crate) struct CachedScore {
+    pub(crate) version: u8,
+    pub(crate) keep: f64,
+    pub(crate) action: String,
+    pub(crate) confidence: f64,
+    pub(crate) auto_clear: Option<f64>,
+    pub(crate) priority: f64,
+    pub(crate) safety_risk: f64,
+    pub(crate) block_prob: f64,
+    pub(crate) scored_at: i64,
 }
 
 impl CachedScore {
@@ -254,9 +255,13 @@ impl CachedScore {
     }
 
     fn passes_ambient(&self, candidate: &Candidate) -> bool {
-        match candidate.kind.as_str() {
+        self.passes_ambient_kind(&candidate.kind, candidate.due.as_deref())
+    }
+
+    pub(crate) fn passes_ambient_kind(&self, kind: &str, due: Option<&str>) -> bool {
+        match kind {
             "reminder" => {
-                if !is_due_soon(candidate.due.as_deref()) {
+                if !is_due_soon(due) {
                     return false;
                 }
                 self.keep >= 0.40 || self.priority >= 2.0 || self.action == "handle"
@@ -270,6 +275,113 @@ impl CachedScore {
                 self.keep >= 0.45 || self.priority >= 2.0 || self.action == "handle"
             }
         }
+    }
+}
+
+/// One local ring-buffer entry pairing a decision-model triage result with any owner feedback
+/// (`undone`, `dismissed`, `manual_*`) so `ghost decide audit` can measure real-world accuracy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecisionAuditEntry {
+    pub fingerprint: String,
+    pub item_id: String,
+    pub kind: String,
+    pub source: String,
+    pub title: String,
+    pub from: String,
+    pub snippet: String,
+    pub due: Option<String>,
+    pub model: String,
+    pub scored_at: i64,
+    pub state: Value,
+    pub keep: f64,
+    pub action: String,
+    pub confidence: f64,
+    pub auto_clear: Option<f64>,
+    pub priority: f64,
+    pub safety_risk: f64,
+    pub block_prob: f64,
+    pub kept: bool,
+    pub auto_action: Option<String>,
+    pub outcome: Option<String>,
+    pub outcome_at: Option<i64>,
+}
+
+impl DecisionAuditEntry {
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "fingerprint": self.fingerprint,
+            "itemId": self.item_id,
+            "kind": self.kind,
+            "source": self.source,
+            "title": self.title,
+            "from": self.from,
+            "snippet": self.snippet,
+            "model": self.model,
+            "scoredAt": self.scored_at,
+            "state": self.state,
+            "keep": self.keep,
+            "action": self.action,
+            "confidence": self.confidence,
+            "priority": self.priority,
+            "safetyRisk": self.safety_risk,
+            "blockProb": self.block_prob,
+            "kept": self.kept,
+        });
+        if let Some(due) = &self.due {
+            obj["due"] = json!(due);
+        }
+        if let Some(clear) = self.auto_clear {
+            obj["autoClear"] = json!(clear);
+        }
+        if let Some(auto) = &self.auto_action {
+            obj["autoAction"] = json!(auto);
+        }
+        if let Some(outcome) = &self.outcome {
+            obj["outcome"] = json!(outcome);
+        }
+        if let Some(at) = self.outcome_at {
+            obj["outcomeAt"] = json!(at);
+        }
+        obj
+    }
+
+    pub fn to_redacted_json(&self) -> Value {
+        let mut obj = self.to_json();
+        if let Some(map) = obj.as_object_mut() {
+            map.remove("title");
+            map.remove("from");
+            map.remove("snippet");
+            map.remove("state");
+        }
+        obj
+    }
+
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let s = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_string);
+        Some(Self {
+            fingerprint: s("fingerprint")?,
+            item_id: s("itemId")?,
+            kind: s("kind")?,
+            source: s("source")?,
+            title: s("title").unwrap_or_default(),
+            from: s("from").unwrap_or_default(),
+            snippet: s("snippet").unwrap_or_default(),
+            due: s("due"),
+            model: s("model").unwrap_or_default(),
+            scored_at: value["scoredAt"].as_i64().unwrap_or(0),
+            state: value.get("state").cloned().unwrap_or(Value::Null),
+            keep: value["keep"].as_f64()?,
+            action: s("action")?,
+            confidence: value["confidence"].as_f64().unwrap_or(0.0),
+            auto_clear: value["autoClear"].as_f64(),
+            priority: value["priority"].as_f64().unwrap_or(1.0),
+            safety_risk: value["safetyRisk"].as_f64().unwrap_or(1.0),
+            block_prob: value["blockProb"].as_f64().unwrap_or(0.0),
+            kept: value["kept"].as_bool().unwrap_or(false),
+            auto_action: s("autoAction"),
+            outcome: s("outcome"),
+            outcome_at: value["outcomeAt"].as_i64(),
+        })
     }
 }
 
@@ -516,6 +628,7 @@ struct State {
     posted: Vec<PostedItem>,
     polled: BTreeMap<String, Vec<Candidate>>,
     action_log: Vec<ActionEntry>,
+    decision_audit: Vec<DecisionAuditEntry>,
     acted_fingerprints: HashMap<String, String>,
     failed_actions: HashMap<String, i64>,
     protected_senders: HashSet<String>,
@@ -1265,7 +1378,7 @@ fn candidate_state(candidate: &Candidate, today: &str) -> Value {
     })
 }
 
-fn ambient_questions() -> Map<String, Value> {
+pub(crate) fn ambient_questions() -> Map<String, Value> {
     json!({
         "needs_attention": {
             "type": "bool",
@@ -1396,7 +1509,7 @@ fn action_from_value<'a>(from: &'a str, from_address: Option<&'a str>) -> &'a st
     }
 }
 
-fn parse_ambient_score(result: &Value, now: i64) -> Option<CachedScore> {
+pub(crate) fn parse_ambient_score(result: &Value, now: i64) -> Option<CachedScore> {
     if result["ok"] != Value::Bool(true) {
         return None;
     }
@@ -1917,6 +2030,9 @@ impl ForYou {
             if let Some(log) = saved["actionLog"].as_array() {
                 state.action_log = log.iter().filter_map(ActionEntry::from_json).take(MAX_ACTION_LOG).collect();
             }
+            if let Some(audit) = saved["decisionAudit"].as_array() {
+                state.decision_audit = audit.iter().filter_map(DecisionAuditEntry::from_json).take(MAX_AUDIT_ENTRIES).collect();
+            }
             if let Some(acted) = saved["actedFingerprints"].as_object() {
                 for (fp, act_id) in acted {
                     if let Some(act_id) = act_id.as_str() {
@@ -1959,6 +2075,7 @@ impl ForYou {
             "firstSeen": first_seen,
             "posted": state.posted.iter().map(PostedItem::to_json).collect::<Vec<_>>(),
             "actionLog": state.action_log.iter().map(ActionEntry::to_json).collect::<Vec<_>>(),
+            "decisionAudit": state.decision_audit.iter().map(DecisionAuditEntry::to_json).collect::<Vec<_>>(),
             "actedFingerprints": acted,
             "protectedSenders": protected,
             "items": state.snapshot.items.iter().map(ForYouItem::to_json).collect::<Vec<_>>(),
@@ -2006,6 +2123,9 @@ impl ForYou {
         if state.action_log.len() > MAX_ACTION_LOG {
             state.action_log.truncate(MAX_ACTION_LOG);
         }
+        if state.decision_audit.len() > MAX_AUDIT_ENTRIES {
+            state.decision_audit.truncate(MAX_AUDIT_ENTRIES);
+        }
         if state.acted_fingerprints.len() > MAX_CACHED_SCORES {
             let live_ids: HashSet<&str> = state.action_log.iter().map(|e| e.id.as_str()).collect();
             let extra = state.acted_fingerprints.len() - MAX_CACHED_SCORES;
@@ -2029,6 +2149,22 @@ impl ForYou {
     /// Recent auto-executed and shadow-mode (`dryRun`) action ledger entries, newest first.
     pub fn action_log(&self) -> Vec<ActionEntry> {
         self.state.lock().unwrap().action_log.clone()
+    }
+
+    /// Recent locally scored decision-model audit entries (newest first, capped at 500).
+    pub fn decision_audit(&self) -> Vec<DecisionAuditEntry> {
+        self.state.lock().unwrap().decision_audit.clone()
+    }
+
+    /// Clear the local decision-model audit ring buffer; returns the count removed.
+    pub fn clear_decision_audit(&self) -> usize {
+        let mut state = self.state.lock().unwrap();
+        let removed = state.decision_audit.len();
+        if removed > 0 {
+            state.decision_audit.clear();
+            self.save(&state);
+        }
+        removed
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -2115,6 +2251,10 @@ impl ForYou {
         if undo {
             let removed = state.dismissed.remove(id).is_some();
             if removed {
+                if let Some(entry) = state.decision_audit.iter_mut().find(|e| e.item_id == id && e.outcome.as_deref() == Some("dismissed")) {
+                    entry.outcome = None;
+                    entry.outcome_at = None;
+                }
                 self.save(&state);
             }
             return removed;
@@ -2129,6 +2269,10 @@ impl ForYou {
             })
             .unwrap_or_else(|| "*".to_string());
         state.dismissed.insert(id.to_string(), fp);
+        if let Some(entry) = state.decision_audit.iter_mut().find(|e| e.item_id == id) {
+            entry.outcome = Some("dismissed".to_string());
+            entry.outcome_at = Some(clock::now_ms());
+        }
         state.posted.retain(|p| p.id != id);
         state.snapshot.items.retain(|item| item.id != id);
         Self::trim_caches(&mut state);
@@ -2198,6 +2342,35 @@ impl ForYou {
         let mut state = self.state.lock().unwrap();
         for (candidate, result) in missing.iter().zip(resp.results.iter()) {
             if let Some(score) = parse_ambient_score(result, now) {
+                let kept = score.passes_ambient(candidate);
+                state.decision_audit.retain(|e| e.fingerprint != candidate.fingerprint);
+                state.decision_audit.insert(
+                    0,
+                    DecisionAuditEntry {
+                        fingerprint: candidate.fingerprint.clone(),
+                        item_id: candidate.id.clone(),
+                        kind: candidate.kind.clone(),
+                        source: candidate.source.clone(),
+                        title: candidate.title.clone(),
+                        from: candidate.from.clone(),
+                        snippet: candidate.snippet.clone(),
+                        due: candidate.due.clone(),
+                        model: resp.model.clone(),
+                        scored_at: now,
+                        state: candidate_state(candidate, &today),
+                        keep: score.keep,
+                        action: score.action.clone(),
+                        confidence: score.confidence,
+                        auto_clear: score.auto_clear,
+                        priority: score.priority,
+                        safety_risk: score.safety_risk,
+                        block_prob: score.block_prob,
+                        kept,
+                        auto_action: None,
+                        outcome: None,
+                        outcome_at: None,
+                    },
+                );
                 known.insert(candidate.fingerprint.clone(), score.clone());
                 state.scores.insert(candidate.fingerprint.clone(), score);
                 succeeded += 1;
@@ -2337,6 +2510,9 @@ impl ForYou {
             }
             for (fp, entry, executed) in new_entries {
                 state.failed_actions.remove(&fp);
+                if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.fingerprint == fp) {
+                    audit.auto_action = Some(if entry.dry_run { format!("{} (dryRun)", entry.action) } else { entry.action.clone() });
+                }
                 state.acted_fingerprints.insert(fp, entry.id.clone());
                 if executed && let Some(items) = state.polled.get_mut(&entry.source) {
                     items.retain(|c| c.id != entry.item_id);
@@ -2447,6 +2623,10 @@ impl ForYou {
             state.action_log.insert(0, entry.clone());
             entry
         };
+        if let Some(audit) = state.decision_audit.iter_mut().find(|e| fp_opt.as_deref() == Some(e.fingerprint.as_str()) || e.item_id == item_id) {
+            audit.outcome = Some(format!("manual_{action}"));
+            audit.outcome_at = Some(clock::now_ms());
+        }
         if let Some(fp) = fp_opt {
             state.acted_fingerprints.insert(fp, entry.id.clone());
         }
@@ -2496,6 +2676,10 @@ impl ForYou {
         }
         if let Some(key) = sender_key(&updated.source, &updated.from, updated.from_address.as_deref()) {
             state.protected_senders.insert(key);
+        }
+        if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.item_id == updated.item_id) {
+            audit.outcome = Some("undone".to_string());
+            audit.outcome_at = Some(clock::now_ms());
         }
         state.dismissed.remove(&updated.item_id);
         state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
@@ -3944,5 +4128,102 @@ mod tests {
         assert_eq!(snap.recent_actions.len(), 1);
         assert_eq!(snap.recent_actions[0].item_id, "source:mail:high_block_prob");
         assert_eq!(snap.recent_actions[0].action, "block");
+    }
+
+    #[test]
+    fn decision_audit_records_scores_auto_actions_owner_outcomes_persists_and_clears() {
+        let scratch = Scratch::new();
+        let store_path = path(&scratch.0);
+        let store = ForYou::open(store_path.clone());
+        let mk = |id: &str, title: &str| Candidate {
+            id: format!("source:mail:{id}"),
+            kind: "source".into(),
+            source: "mail".into(),
+            title: title.into(),
+            from: "sender@example.com".into(),
+            from_address: Some("sender@example.com".into()),
+            raw_id: Some(id.into()),
+            snippet: "body snippet".into(),
+            due: None,
+            at: 1_000,
+            fingerprint: fnv1a_hex(&[id]),
+            open: None,
+        };
+        store.replace_source("mail", vec![mk("keep1", "Invoice due today"), mk("auto1", "Weekly promo newsletter")]);
+        let sources = BTreeMap::from([(
+            "mail".to_string(),
+            SourceConfig {
+                command: vec!["true".into()],
+                every: Duration::from_secs(300),
+                on: Vec::new(),
+                app: None,
+                open_url: None,
+                actions: BTreeMap::from([
+                    ("archive".to_string(), vec!["true".into(), "{id}".into()]),
+                    ("undo_archive".to_string(), vec!["true".into(), "{id}".into()]),
+                ]),
+                auto: BTreeMap::from([("archive".to_string(), 0.90)]),
+                dry_run: false,
+            },
+        )]);
+        let decider = |req: &DecisionRequest, _: &Abort| -> Result<DecisionResponse, String> {
+            let results = req
+                .items
+                .iter()
+                .map(|item| {
+                    if item.state["title"].as_str() == Some("Invoice due today") {
+                        json!({ "ok": true, "answers": {
+                            "needs_attention": { "type": "bool", "probability": 0.92 },
+                            "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.91 },
+                            "auto_clear": { "type": "bool", "probability": 0.02 },
+                            "loss_risk": { "type": "bool", "probability": 0.95 },
+                            "block_sender": { "type": "bool", "probability": 0.01 },
+                            "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+                        }})
+                    } else {
+                        json!({ "ok": true, "answers": {
+                            "needs_attention": { "type": "bool", "probability": 0.04 },
+                            "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.96 },
+                            "auto_clear": { "type": "bool", "probability": 0.96 },
+                            "loss_risk": { "type": "bool", "probability": 0.02 },
+                            "block_sender": { "type": "bool", "probability": 0.01 },
+                            "priority": { "type": "score", "score": 0.2, "confidence": 0.9 }
+                        }})
+                    }
+                })
+                .collect();
+            Ok(DecisionResponse { model: "llama.cpp/ghost-decision-0.8b".into(), cloud: false, results, usage: Usage::default() })
+        };
+        let env = Env::new();
+        let docs = scratch.docs();
+        let ctx =
+            RefreshContext { documents: &docs, inbox_items: &[], sources: &sources, env: &env, owner_home: &scratch.0, has_decision_model: true };
+        let (snap, err) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(err.is_none());
+        assert_eq!(snap.recent_actions.len(), 1);
+        let auto_act_id = snap.recent_actions[0].id.clone();
+
+        // Owner dismisses kept item, then undoes the auto-archive.
+        assert!(store.dismiss("source:mail:keep1", false));
+        store.undo(&auto_act_id, &sources, &env, &scratch.0, &Abort::new()).unwrap();
+
+        // Reload from disk to verify persistence and redacted JSON.
+        let reloaded = ForYou::open(store_path);
+        let audit = reloaded.decision_audit();
+        assert_eq!(audit.len(), 2);
+        let kept_e = audit.iter().find(|e| e.item_id == "source:mail:keep1").unwrap();
+        assert!(kept_e.kept);
+        assert_eq!(kept_e.outcome.as_deref(), Some("dismissed"));
+        assert_eq!(kept_e.model, "llama.cpp/ghost-decision-0.8b");
+        let redacted = kept_e.to_redacted_json();
+        assert!(redacted.get("title").is_none() && redacted.get("from").is_none() && redacted.get("state").is_none());
+
+        let auto_e = audit.iter().find(|e| e.item_id == "source:mail:auto1").unwrap();
+        assert!(!auto_e.kept);
+        assert_eq!(auto_e.auto_action.as_deref(), Some("archive"));
+        assert_eq!(auto_e.outcome.as_deref(), Some("undone"));
+
+        assert_eq!(reloaded.clear_decision_audit(), 2);
+        assert!(reloaded.decision_audit().is_empty());
     }
 }

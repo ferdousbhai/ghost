@@ -118,6 +118,7 @@ const DECIDE_LINES: &[&str] = &[
     r"4. First do safe read-only prep for `handle` items: look up context, draft replies through the app's skill, and add due items to `Reminders` (`ghost help memory`).",
     r"5. Group proposed actions (`archive`, `spam`, `block`) with sender, subject, and count, and ask the owner once with `ask_question` before archiving, marking spam, or blocking senders, unless their standing instructions explicitly allow an action unasked.",
     r"6. While a decision model is active, Ghost also curates incoming mail, messages, due Reminders, and recent Notes snippets into `<for-you>` context automatically (`ghost for-you`, `ghost for-you --refresh`, `ghost for-you act <id> <action>`, `ghost for-you undo <action-id>`, `ghost for-you log`, `ghost for-you snooze <id>`, `ghost for-you dismiss <id>`). Sources with declarative `actions` and `auto` thresholds default to `dryRun: true` shadow mode until the owner sets `dryRun: false`.",
+    r"7. Measure real-world decision accuracy locally with `ghost decide audit` (shows source rates, undone auto-actions, and dismissed kept items from the 500-item local ring buffer; `--clear` resets it, `--redact` strips item text in `--json`). Pass `--teacher` (or `--teacher-model <provider>/<model>`, default `google/gemini-decision-1`) to shadow-diff a stratified sample against a cloud teacher and catch silent false negatives.",
 ];
 
 #[cfg(test)]
