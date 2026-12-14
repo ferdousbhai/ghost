@@ -27,8 +27,8 @@ Ghost's only desktop window: a single-instance GTK4 layer-shell prompt (`gtk4-la
 |---|---|
 | `Enter` | Send prompt (while a turn runs, from here or another device, daemon routes it: queued behind the running turn it belongs to, which then shows it as a `Queued: …` row with a `Steer` button that sends it into that turn now (agy, Claude Code and Codex take it mid-turn; the local model when the turn ends), or an unrelated parallel aside; send failures return text to prompt). On an empty prompt, opens the changed document linked in the answer. |
 | `Shift+Enter` or leading `? ` | Force a fresh parallel aside lane immediately without waiting on a running turn. |
-| `Escape` or click-away | Dismiss bar (shrinks to no-keyboard capsule mid-turn; hides when idle). Never stops a running turn. |
-| `Ctrl+C` | Stop running turn; if idle, clear prompt; if prompt empty, hide bar. |
+| `Escape` or click-away | Dismiss bar (shrinks to no-keyboard capsule mid-turn; hides when idle; click-away ignores stray taps within 500 ms of typing). Never stops a running turn. |
+| `Ctrl+C` | Copy selected text when a selection is active; otherwise stop running turn, clear prompt, or hide bar if prompt is empty. |
 | `Up` / `Down` (`Page Up` / `Page Down`) | Step through recent exchanges. With an open question and empty prompt, arrow keys (`Left`/`Right` too) navigate options while page keys still browse history. |
 | `1`-`9` / `Space` | Pick single-select option or toggle multi-select option (`Enter` confirms multi-select) when prompt is empty. |
 | `Ctrl+Shift+C` | Copy current answer as raw Markdown. |

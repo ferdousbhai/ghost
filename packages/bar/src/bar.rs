@@ -14,7 +14,7 @@ use std::{
     path::{Component, Path},
     rc::Rc,
     sync::{Mutex, mpsc::TryRecvError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use ghostd::{
@@ -536,12 +536,30 @@ pub struct Bar {
     failed: Cell<bool>,
     /// What the answer on screen is, as Markdown: what Copy and Ctrl+Shift+C copy.
     copyable: RefCell<String>,
+    /// Last time the owner typed or edited in the prompt, for the click-off palm-tap grace window.
+    last_typed: Cell<Option<Instant>>,
 }
 
 /// How long a capsule that says the ghost stopped stays on the screen.
 const DONE_FOR: Duration = Duration::from_secs(4);
 /// How long the Copy button shows a check mark after copying an answer.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
+/// How long after typing in the prompt a click off the bar is ignored so a stray palm tap does not dismiss a draft.
+const CLICK_OFF_GRACE: Duration = Duration::from_millis(500);
+
+fn is_typing_key(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    if modifiers
+        .intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::META_MASK)
+    {
+        return false;
+    }
+    matches!(key, gdk::Key::BackSpace | gdk::Key::Delete | gdk::Key::Left | gdk::Key::Right | gdk::Key::Home | gdk::Key::End)
+        || key.to_unicode().is_some_and(|ch| !ch.is_control())
+}
+
+fn within_typing_grace(last_typed: Option<Instant>, now: Instant) -> bool {
+    last_typed.is_some_and(|at| now.saturating_duration_since(at) < CLICK_OFF_GRACE)
+}
 
 /// The one contextual key cue in the prompt footer: only what is non-obvious and applies right now.
 fn prompt_hint(
@@ -1061,6 +1079,7 @@ impl Bar {
             away: Cell::new(false),
             failed: Cell::new(false),
             copyable: RefCell::new(String::new()),
+            last_typed: Cell::new(None),
         });
 
         let this = bar.clone();
@@ -1086,9 +1105,10 @@ impl Bar {
                 this.choose(isize::MAX);
             }
         });
-        // Escape puts the bar away and stops nothing. Ctrl+C is a terminal's: it stops the turn that is running; with
-        // none it empties the prompt; with nothing to empty it puts the bar away. Up and Down go through the
-        // conversation an exchange at a time. Ctrl+Q ends the bar itself, which the next `ghost-bar` starts anew.
+        // Escape puts the bar away and stops nothing. Ctrl+C copies when text is selected; otherwise it is a
+        // terminal's: it stops the turn that is running; with none it empties the prompt; with nothing to empty it
+        // puts the bar away. Up and Down go through the conversation an exchange at a time. Ctrl+Q ends the bar
+        // itself, which the next `ghost-bar` starts anew.
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let this = bar.clone();
@@ -1112,6 +1132,8 @@ impl Bar {
                 gdk::Key::Escape => this.put_away(),
                 // Ctrl+Shift+C, as a terminal has it: the answer on screen, as the ghost wrote it.
                 gdk::Key::c | gdk::Key::C if control && shift && !other => this.copy(),
+                // Let Ctrl+C / Omarchy Super+C copy when the user has selected text in the prompt or answer.
+                gdk::Key::c | gdk::Key::C if control && !shift && !other && this.has_text_selection() => return glib::Propagation::Proceed,
                 gdk::Key::c | gdk::Key::C
                     if control && !shift && !other && (this.live.borrow().is_some() || this.viewed_running_lane().is_some()) =>
                 {
@@ -1130,17 +1152,23 @@ impl Bar {
                 gdk::Key::Return | gdk::Key::KP_Enter if !control && !other && this.choosing() => this.ask(),
                 gdk::Key::Up | gdk::Key::Page_Up if !control && !other => this.step(-1),
                 gdk::Key::Down | gdk::Key::Page_Down if !control && !other => this.step(1),
-                _ => return glib::Propagation::Proceed,
+                _ => {
+                    if this.entry.get_visible() && is_typing_key(key, modifiers) {
+                        this.last_typed.set(Some(Instant::now()));
+                    }
+                    return glib::Propagation::Proceed;
+                }
             }
             glib::Propagation::Stop
         });
         bar.window.add_controller(keys);
         // A click off the bar puts it away, as Escape does: the clear screen around it is the bar's own surface.
+        // Ignore clicks immediately after typing so a stray trackpad palm tap does not dismiss the bar mid-sentence.
         let off = gtk::GestureClick::new();
         let this = bar.clone();
         off.connect_pressed(move |_, _, x, y| {
             let on_bar = this.window.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|picked| picked != *this.window.upcast_ref::<gtk::Widget>());
-            if !on_bar {
+            if !on_bar && !within_typing_grace(this.last_typed.get(), Instant::now()) {
                 this.put_away();
             }
         });
@@ -1278,7 +1306,7 @@ impl Bar {
                 root.set_opacity(1.0);
             } else {
                 root.set_opacity(0.0);
-                let (this, started) = (self.clone(), std::time::Instant::now());
+                let (this, started) = (self.clone(), Instant::now());
                 glib::timeout_add_local(Duration::from_millis(16), move || {
                     let shown = (started.elapsed().as_secs_f64() / ARRIVE.as_secs_f64()).min(1.0);
                     // Put away or sent off meanwhile: that stands, and the next arrival starts clear.
@@ -1352,6 +1380,7 @@ impl Bar {
     /// Off the screen. While a turn is running, shrinks to the capsule so the screen is the owner's while the ghost
     /// works; an answer that had ended is hidden, though Up brings it back.
     fn put_away(self: &Rc<Self>) {
+        self.last_typed.set(None);
         // A turn this bar is reading keeps its capsule.
         if self.live.borrow().is_some() {
             return self.shrink();
@@ -1386,6 +1415,7 @@ impl Bar {
 
     /// The capsule off the screen too: the turn runs on, and the desktop's widget says the rest.
     fn dismiss(self: &Rc<Self>) {
+        self.last_typed.set(None);
         self.whole();
         self.shown.set(self.shown.get() + 1);
         self.hidden.set(true);
@@ -1430,6 +1460,18 @@ impl Bar {
 
     fn is_failed(&self) -> bool {
         self.failed.get() || self.status.has_css_class("error")
+    }
+
+    /// Whether text is selected in the prompt or in a focused answer label, so Ctrl+C / Super+C copies instead of
+    /// clearing or dismissing the bar.
+    fn has_text_selection(&self) -> bool {
+        if self.entry.get_visible() && self.entry.selection_bounds().is_some_and(|(start, end)| start != end) {
+            return true;
+        }
+        RootExt::focus(&self.window)
+            .and_then(|widget| widget.downcast::<gtk::Label>().ok())
+            .and_then(|label| label.selection_bounds())
+            .is_some_and(|(start, end)| start != end)
     }
 
     fn has_question(&self) -> bool {
@@ -3197,5 +3239,27 @@ mod tests {
         assert_eq!(after_read.len(), 2);
         assert_eq!((after_read[0].lane.as_str(), after_read[0].urgent, after_read[0].active), ("main", true, false));
         assert_eq!((after_read[1].lane.as_str(), after_read[1].urgent, after_read[1].active), ("l2", false, true));
+    }
+
+    #[test]
+    fn typing_grace_guards_click_off_briefly_after_typing_keys() {
+        let none = gdk::ModifierType::empty();
+        assert!(is_typing_key(gdk::Key::a, none));
+        assert!(is_typing_key(gdk::Key::A, gdk::ModifierType::SHIFT_MASK));
+        assert!(is_typing_key(gdk::Key::space, none));
+        assert!(is_typing_key(gdk::Key::BackSpace, none));
+        assert!(is_typing_key(gdk::Key::Delete, none));
+        assert!(is_typing_key(gdk::Key::Left, none));
+        assert!(!is_typing_key(gdk::Key::Escape, none));
+        assert!(!is_typing_key(gdk::Key::Return, none));
+        assert!(!is_typing_key(gdk::Key::Shift_L, none));
+        assert!(!is_typing_key(gdk::Key::a, gdk::ModifierType::CONTROL_MASK));
+        assert!(!is_typing_key(gdk::Key::g, gdk::ModifierType::ALT_MASK));
+
+        let now = Instant::now();
+        assert!(!within_typing_grace(None, now));
+        assert!(within_typing_grace(Some(now), now));
+        assert!(within_typing_grace(Some(now), now + CLICK_OFF_GRACE - Duration::from_millis(1)));
+        assert!(!within_typing_grace(Some(now), now + CLICK_OFF_GRACE));
     }
 }

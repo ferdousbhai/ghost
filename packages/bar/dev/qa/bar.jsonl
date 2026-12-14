@@ -48,6 +48,13 @@
 {"do":"action","name":"app.summon"}
 {"do":"type","text":"typing"}
 {"do":"wait","role":"text-box","name":"Chat with your ghost","text":"Keep typing"}
+# Ctrl+C copies when prompt text is selected rather than clearing it; with no selection it clears the prompt.
+{"do":"key","keys":"<Control>a"}
+{"do":"key","keys":"<Control>c"}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","text":"Keep typing"}
+{"do":"key","keys":"Right"}
+{"do":"key","keys":"<Control>c"}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","text":""}
 
 # Escape puts the bar away.
 {"do":"key","keys":"Escape"}
