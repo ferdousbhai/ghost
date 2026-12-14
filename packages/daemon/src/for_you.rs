@@ -2307,6 +2307,11 @@ impl ForYou {
         self.state.lock().unwrap().polled.values().flatten().cloned().collect()
     }
 
+    /// Look up one currently polled candidate by For you item id.
+    pub fn polled_candidate(&self, id: &str) -> Option<Candidate> {
+        self.state.lock().unwrap().polled.values().flatten().find(|c| c.id == id).cloned()
+    }
+
     /// Replace one polled source's snapshot; returns true when the source's items changed.
     #[cfg(test)]
     pub fn replace_source(&self, source: &str, items: Vec<Candidate>) -> bool {

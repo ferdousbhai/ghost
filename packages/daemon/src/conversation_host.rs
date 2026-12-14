@@ -640,7 +640,7 @@ impl ConversationHost {
     /// Tick off an open Reminder item in `<Documents>/Reminders/<List>.md` and refresh For you.
     pub fn complete_for_you_reminder(&self, id: &str) -> Result<bool> {
         let ticked = crate::for_you::tick_reminder(&self.documents_dir(), id).map_err(GhostError::internal)?;
-        if ticked {
+        if ticked || self.inner.for_you.snapshot().items.iter().any(|item| item.id == id) {
             let _ = self.refresh_for_you_cached(&Abort::new());
             self.announce();
         }
@@ -663,13 +663,45 @@ impl ConversationHost {
     }
 
     /// Execute a configured source action (`archive`, `spam`, `trash`, `block`) on a For you item.
+    /// If the CLI fails because the item was already archived, moved, or deleted in another app
+    /// before the periodic poll noticed, re-poll that source synchronously and settle cleanly once
+    /// confirmed absent from the live source.
     pub fn act_for_you(&self, id: &str, action: &str, abort: &Abort) -> Result<crate::for_you::ActionEntry> {
         let sources = self.configured_sources();
-        let entry = self.inner.for_you.act(id, action, &sources, &self.inner.env, &self.inner.owner_home, abort).map_err(|err| match err {
-            crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
-            crate::for_you::ActError::Unconfigured(msg) => GhostError::new("action_unconfigured", msg, 409),
-            crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
-        })?;
+        let prior = self.inner.for_you.polled_candidate(id);
+        let entry = match self.inner.for_you.act(id, action, &sources, &self.inner.env, &self.inner.owner_home, abort) {
+            Ok(entry) => entry,
+            Err(crate::for_you::ActError::Failed(msg)) => {
+                if !msg.contains("ALLOW_ALWAYS")
+                    && let (Some(cand), Some(control)) = (prior, self.poll_control())
+                    && control.refresh_source(&cand.source, abort, Duration::from_secs(5))
+                {
+                    let _ = self.refresh_for_you_cached(abort);
+                    self.publish();
+                    self.announce();
+                    if self.inner.for_you.polled_candidate(id).is_none() {
+                        return Ok(crate::for_you::ActionEntry {
+                            id: "already-handled".to_string(),
+                            item_id: cand.id,
+                            raw_id: cand.raw_id.unwrap_or_default(),
+                            source: cand.source,
+                            action: action.to_string(),
+                            title: cand.title,
+                            from: cand.from,
+                            from_address: cand.from_address,
+                            confidence: 1.0,
+                            dry_run: false,
+                            undone: false,
+                            can_undo: false,
+                            at: clock::now_ms(),
+                        });
+                    }
+                }
+                return Err(GhostError::new("action_failed", msg, 502));
+            }
+            Err(crate::for_you::ActError::NotFound(msg)) => return Err(GhostError::new("not_found", msg, 404)),
+            Err(crate::for_you::ActError::Unconfigured(msg)) => return Err(GhostError::new("action_unconfigured", msg, 409)),
+        };
         self.publish();
         self.announce();
         Ok(entry)

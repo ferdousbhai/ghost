@@ -1717,3 +1717,73 @@ fn mutated_source_apps_detects_cli_writes_and_skips_reads() {
     );
     assert_eq!(mutated_source_apps("icloud mail list --unread --quiet"), []);
 }
+
+#[test]
+fn act_for_you_settles_cleanly_when_item_was_already_handled_elsewhere() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Scratch::new();
+    let payload = home.root.join("payload.json");
+    let poll_script = home.root.join("poll.sh");
+    let fail_script = home.root.join("fail.sh");
+    std::fs::write(&payload, json!([{ "id": "m1", "subject": "Old promo", "from": "news@example.com" }]).to_string()).unwrap();
+    std::fs::write(&poll_script, format!("#!/bin/sh\ncat '{}'\n", payload.display())).unwrap();
+    std::fs::write(&fail_script, "#!/bin/sh\necho '404 Not Found' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&poll_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&fail_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_path = home.root.join("config.json");
+    std::fs::write(
+        &cfg_path,
+        json!({
+            "sources": {
+                "mail": {
+                    "command": [poll_script.to_string_lossy()],
+                    "every": "1h",
+                    "actions": { "archive": [fail_script.to_string_lossy(), "{id}"] }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut opts = home.options(None);
+    opts.env.insert("GHOSTD_CONFIG".into(), cfg_path.display().to_string());
+    opts.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let host = ConversationHost::new(opts);
+
+    let stop = Abort::new();
+    let polled_host = host.clone();
+    let pollers = crate::sources_poll::Pollers {
+        for_you: host.for_you_store(),
+        inbox: None,
+        env: Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+        home: home.root.clone(),
+        changed: Arc::new(move || polled_host.sources_changed()),
+        logger: crate::log::Logger::silent(),
+    };
+    let control = crate::sources_poll::watch(pollers, cfg_path.clone(), stop.clone());
+    host.set_poll_control(control.clone());
+
+    let until = |pred: &dyn Fn() -> bool| (0..60).any(|_| pred() || (std::thread::sleep(std::time::Duration::from_millis(50)), false).1);
+    assert!(until(&|| host.for_you_store().polled_candidate("source:mail:m1").is_some()));
+
+    // 1. Item STILL exists in the live source: a failing action surfaces the error and keeps the item.
+    let err = host.act_for_you("source:mail:m1", "archive", &Abort::new()).unwrap_err();
+    assert_eq!(err.code, "action_failed");
+    assert!(host.for_you_store().polled_candidate("source:mail:m1").is_some());
+
+    // 2. Item was ALREADY archived/deleted elsewhere: the CLI fails 404, Ghost re-polls `mail`,
+    // confirms `m1` is gone, settles cleanly with `already-handled` (no fake undo), and clears For you.
+    std::fs::write(&payload, "[]").unwrap();
+    let settled = host.act_for_you("source:mail:m1", "archive", &Abort::new()).expect("already-handled settles cleanly");
+    assert_eq!(settled.id, "already-handled");
+    assert!(!settled.can_undo);
+    assert!(host.for_you_store().polled_candidate("source:mail:m1").is_none());
+    assert!(host.for_you_actions().is_empty());
+
+    stop.abort();
+    control.join();
+    host.shut_down();
+}

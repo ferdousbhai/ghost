@@ -550,6 +550,25 @@ impl PollControl {
         }
     }
 
+    /// Trigger one named poller and wait up to `timeout` (or `abort`) for its fresh snapshot.
+    pub fn refresh_source(&self, source: &str, abort: &Abort, timeout: Duration) -> bool {
+        let Some(handle) = self.handles.lock().unwrap().get(source).cloned() else {
+            return false;
+        };
+        let target = handle.request(None);
+        let deadline = Instant::now() + timeout;
+        let mut slot = handle.state.lock().unwrap();
+        while slot.completed_gen < target && !slot.stopped && !abort.is_aborted() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let step = left.min(Duration::from_millis(100));
+            let (guard, _) = handle.wake.wait_timeout(slot, step).unwrap();
+            slot = guard;
+        }
+        slot.completed_gen >= target
+    }
+
     /// Trigger all active pollers in parallel and wait up to `timeout` (or `abort`) for fresh snapshots.
     pub fn refresh_all(&self, abort: &Abort, timeout: Duration) {
         let targets: Vec<(Arc<PollerHandle>, u64)> = self
