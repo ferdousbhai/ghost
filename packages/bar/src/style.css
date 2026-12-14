@@ -197,13 +197,28 @@ button.bar-lane-tab.active {
 }
 .bar-dismiss:hover { color: @om_text; background: alpha(@om_text, 0.08); }
 
-/* What the ghost looked at for the answer: a row an item, quieter than the answer over it. */
-.bar-sources { margin-top: 6px; }
-.bar-source { background: alpha(@om_text, 0.04); border: 1px solid alpha(@om_border, 0.45); border-radius: 12px; padding: 7px 12px; box-shadow: none; min-height: 0; }
-button.bar-source:hover { background: alpha(@om_accent, 0.12); border-color: alpha(@om_accent, 0.5); }
-.bar-source-kind { color: @om_accent; font-size: 1.05em; }
-.bar-source-title { font-weight: 650; }
-.bar-source-about, .bar-source-text, .bar-source-also { color: @om_dim_text; font-size: 0.9em; }
-.bar-source-also { margin-left: 4px; }
-.bar-source-also .bar-source { font-size: 1.1em; padding: 4px 10px; }
-.bar-source-rest { margin-top: 4px; }
+/* Citation pills under the answer: compact wrapping footnote chips under a hairline, distinct from ask_question options. */
+.bar-sources {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid alpha(@om_border, 0.32);
+}
+.bar-source-flow flowboxchild { padding: 0; background: none; }
+.bar-source-pill {
+  background: alpha(@om_text, 0.045);
+  border: none;
+  border-radius: 999px;
+  box-shadow: none;
+  color: @om_dim_text;
+  font-size: 0.86em;
+  min-height: 0;
+  padding: 4px 11px;
+  transition: background-color 140ms ease-out, color 140ms ease-out;
+}
+button.bar-source-pill:hover { background: alpha(@om_accent, 0.14); color: @om_text; }
+.bar-source-kind { color: alpha(@om_accent, 0.85); font-size: 0.96em; }
+.bar-source-title { font-weight: 500; }
+.bar-source-arrow { color: alpha(@om_text, 0.35); font-size: 0.85em; transition: color 140ms ease-out; }
+button.bar-source-pill:hover .bar-source-arrow { color: @om_accent; }
+.bar-source-also { color: @om_dim_text; font-size: 0.86em; margin-top: 2px; }
+.bar-source-rest { margin-top: 6px; }

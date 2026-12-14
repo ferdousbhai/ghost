@@ -1924,8 +1924,8 @@ impl Bar {
         self.shape();
     }
 
-    /// The cards under the answer: a row for each item the ghost looked at for it, with its kind, its title, who
-    /// it is from or where and when, and its first words; then how many more it looked at. A file's card opens it.
+    /// Citation pills under the answer: compact wrapping chips under a quiet top divider so they never resemble
+    /// `ask_question` option rows. Hover shows sender/date/snippet; clicking opens the local file or app item.
     fn set_cards(self: &Rc<Self>, cards: &[Card], also: &[Card]) {
         let local = self.machine.borrow().is_none();
         {
@@ -1944,30 +1944,38 @@ impl Bar {
             self.sources.set_visible(false);
             return;
         }
-        let line = |text: &str, class: &str| {
-            gtk::Label::builder().label(text).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).css_classes([class]).build()
-        };
-        // A card: what kind of thing, its title and what it is about, and its first words where it is shown whole.
-        let card_of = |card: &Card, whole: bool| -> gtk::Widget {
-            let words = gtk::Box::new(gtk::Orientation::Vertical, 1);
-            words.set_hexpand(true);
-            let title = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-            title.append(&line(&card.title, "bar-source-title"));
+        let tooltip_of = |card: &Card| -> String {
+            let mut tip = card.title.clone();
             if !card.about.is_empty() {
-                title.append(&line(&card.about, "bar-source-about"));
+                tip.push_str(" · ");
+                tip.push_str(&card.about);
             }
-            words.append(&title);
-            if whole && !card.text.is_empty() {
-                words.append(&line(&card.text, "bar-source-text"));
+            if !card.text.is_empty() {
+                tip.push('\n');
+                tip.push_str(&card.text);
             }
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            let kind = gtk::Label::builder().label(glyph(card)).valign(gtk::Align::Start).css_classes(["bar-source-kind"]).build();
+            tip
+        };
+        let chip_of = |card: &Card| -> gtk::Widget {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let kind = gtk::Label::builder().label(glyph(card)).valign(gtk::Align::Center).css_classes(["bar-source-kind"]).build();
             kind.set_accessible_role(gtk::AccessibleRole::Presentation);
+            let title = gtk::Label::builder()
+                .label(&card.title)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .max_width_chars(28)
+                .css_classes(["bar-source-title"])
+                .build();
             row.append(&kind);
-            row.append(&words);
+            row.append(&title);
+            let tip = tooltip_of(card);
             match local.then(|| here(card)).flatten() {
                 Some(open) => {
-                    let button = gtk::Button::builder().child(&row).css_classes(["bar-source"]).focus_on_click(false).build();
+                    let arrow = gtk::Label::builder().label("↗").valign(gtk::Align::Center).css_classes(["bar-source-arrow"]).build();
+                    arrow.set_accessible_role(gtk::AccessibleRole::Presentation);
+                    row.append(&arrow);
+                    let button = gtk::Button::builder().child(&row).css_classes(["bar-source-pill"]).tooltip_text(&tip).focus_on_click(false).build();
                     button.update_property(&[Property::Label(&card.title)]);
                     button.connect_clicked(move |_| match &open {
                         Open::File(uri, require_docs) => {
@@ -1986,21 +1994,33 @@ impl Bar {
                     button.upcast()
                 }
                 None => {
-                    row.add_css_class("bar-source");
+                    row.add_css_class("bar-source-pill");
+                    row.set_tooltip_text(Some(&tip));
                     row.upcast()
                 }
             }
         };
-        for card in cards {
-            self.sources.append(&card_of(card, true));
-        }
-        // The rest is folded: a line that opens to each, a row an item.
-        if !also.is_empty() {
-            let rest = gtk::Box::new(gtk::Orientation::Vertical, 4);
-            rest.add_css_class("bar-source-rest");
-            for card in also {
-                rest.append(&card_of(card, false));
+        let make_flow = |items: &[Card]| -> gtk::FlowBox {
+            let flow = gtk::FlowBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .homogeneous(false)
+                .row_spacing(6)
+                .column_spacing(6)
+                .max_children_per_line(8)
+                .css_classes(["bar-source-flow"])
+                .build();
+            for card in items {
+                let child = gtk::FlowBoxChild::builder().child(&chip_of(card)).focusable(false).build();
+                child.set_halign(gtk::Align::Start);
+                flow.append(&child);
             }
+            flow
+        };
+        self.sources.append(&make_flow(cards));
+        // The rest is folded under a quiet disclosure row.
+        if !also.is_empty() {
+            let rest = make_flow(also);
+            rest.add_css_class("bar-source-rest");
             let label = format!("and {} more looked at", also.len());
             let fold = gtk::Expander::builder().label(&label).child(&rest).css_classes(["bar-source-also"]).build();
             let this = Rc::downgrade(self);
