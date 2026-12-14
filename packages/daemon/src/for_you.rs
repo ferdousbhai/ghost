@@ -1953,6 +1953,17 @@ fn substitute_template(template: &[String], raw_id: &str, from_val: &str) -> Res
     Ok(out)
 }
 
+fn format_action_failure(argv: &[&str], exit_code: Option<i32>, raw_output: &str) -> String {
+    let prog = argv.first().copied().unwrap_or("action");
+    if raw_output.contains("ALLOW_ONCE") || raw_output.contains("ALLOW_ALWAYS") || raw_output.contains("DENY_ONCE") {
+        let sub: Vec<&str> = argv.iter().skip(1).take_while(|w| !w.starts_with('-')).take(2).copied().collect();
+        let cmd = if sub.is_empty() { prog.to_string() } else { format!("{prog} {}", sub.join(" ")) };
+        return format!("{prog} needs terminal approval: run `{cmd}` once in a terminal and pick ALLOW_ALWAYS.");
+    }
+    let detail = clean_line(raw_output, 160);
+    format!("Action command {prog} failed (exit {exit_code:?}): {detail}")
+}
+
 fn run_action_template(template: &[String], raw_id: &str, from_val: &str, cwd: &Path, env: &Env, abort: &Abort) -> Result<(), String> {
     let argv_owned = substitute_template(template, raw_id, from_val)?;
     let argv: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
@@ -1974,8 +1985,8 @@ fn run_action_template(template: &[String], raw_id: &str, from_val: &str, cwd: &
     if exit.timed_out {
         return Err(format!("Action command {} timed out.", argv[0]));
     }
-    let detail = clean_line(if output.trim().is_empty() { &exit.stderr } else { &output }, 160);
-    Err(format!("Action command {} failed (exit {:?}): {detail}", argv[0], exit.code))
+    let raw = if output.trim().is_empty() { &exit.stderr } else { &output };
+    Err(format_action_failure(&argv, exit.code, raw))
 }
 
 fn escape_for_you_tag(text: &str) -> String {
@@ -4465,5 +4476,15 @@ mod tests {
         assert!(changed2);
         assert_eq!(vanished2.len(), 1);
         assert_eq!(vanished2[0].raw_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn action_failure_explains_interactive_hitl_approval_prompts() {
+        let hitl = "**From:** ads@example.com\n**Subject:** Promo\nType ALLOW_ONCE or DENY_ONCE to continue:";
+        let msg = format_action_failure(&["gwscli", "gmail", "unlabel_thread", "--threadId", "t1", "--labelIds", "INBOX"], Some(1), hitl);
+        assert_eq!(msg, "gwscli needs terminal approval: run `gwscli gmail unlabel_thread` once in a terminal and pick ALLOW_ALWAYS.");
+
+        let normal = format_action_failure(&["gh", "api", "-X", "PATCH"], Some(1), "HTTP 403 Forbidden");
+        assert_eq!(normal, "Action command gh failed (exit Some(1)): HTTP 403 Forbidden");
     }
 }
