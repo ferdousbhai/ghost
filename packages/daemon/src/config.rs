@@ -181,6 +181,26 @@ pub struct SourceConfig {
 const DEFAULT_SOURCE_EVERY: Duration = Duration::from_secs(5 * 60);
 const MIN_SOURCE_EVERY_SECS: u64 = 30;
 const MAX_SOURCE_EVERY_SECS: u64 = 24 * 60 * 60;
+pub const DEFAULT_AUTO_REVIEW_COOLDOWN_SECS: u64 = 4 * 60 * 60;
+const MIN_AUTO_REVIEW_AT: usize = 1;
+const MAX_AUTO_REVIEW_AT: usize = 100;
+const MIN_AUTO_REVIEW_COOLDOWN_HOURS: u64 = 1;
+const MAX_AUTO_REVIEW_COOLDOWN_HOURS: u64 = 168;
+
+/// Optional For you thresholds in `config.json` (`forYou`, CONTRACTS.md "For you").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForYouConfig {
+    /// Launch a review turn when at least this many filtered For you items wait (`None` = off).
+    pub auto_review_at: Option<usize>,
+    /// Minimum spacing between automatic threshold reviews (default 4 h).
+    pub auto_review_cooldown: Duration,
+}
+
+impl Default for ForYouConfig {
+    fn default() -> Self {
+        Self { auto_review_at: None, auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS) }
+    }
+}
 
 #[derive(Default)]
 struct ConfigFile {
@@ -194,6 +214,7 @@ struct ConfigFile {
     ghost: Option<GhostAddress>,
     events: BTreeMap<String, Vec<String>>,
     sources: BTreeMap<String, SourceConfig>,
+    for_you: ForYouConfig,
 }
 
 fn valid_source_name(source: &str) -> bool {
@@ -337,9 +358,32 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
     Ok(events)
 }
 
+fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String> {
+    let obj = raw.as_object().ok_or_else(|| format!("{path}: \"forYou\" must be a JSON object."))?;
+    only_keys(obj, &["autoReviewAt", "autoReviewCooldownHours"], "forYou.", path)?;
+    let mut cfg = ForYouConfig::default();
+    if let Some(at) = obj.get("autoReviewAt") {
+        let count = at.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (MIN_AUTO_REVIEW_AT..=MAX_AUTO_REVIEW_AT).contains(n));
+        cfg.auto_review_at =
+            Some(count.ok_or_else(|| {
+                format!("{path}: \"forYou.autoReviewAt\" must be a whole number from {MIN_AUTO_REVIEW_AT} to {MAX_AUTO_REVIEW_AT}.")
+            })?);
+    }
+    if let Some(hours) = obj.get("autoReviewCooldownHours") {
+        let count = hours.as_u64().filter(|n| (MIN_AUTO_REVIEW_COOLDOWN_HOURS..=MAX_AUTO_REVIEW_COOLDOWN_HOURS).contains(n));
+        let valid = count.ok_or_else(|| {
+            format!(
+                "{path}: \"forYou.autoReviewCooldownHours\" must be a whole number from {MIN_AUTO_REVIEW_COOLDOWN_HOURS} to {MAX_AUTO_REVIEW_COOLDOWN_HOURS}."
+            )
+        })?;
+        cfg.auto_review_cooldown = Duration::from_secs(valid * 3600);
+    }
+    Ok(cfg)
+}
+
 fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    only_keys(file, &["port", "home", "remote", "model", "modelOrder", "decisionModel", "ghost", "events", "sources"], "", shown)?;
+    only_keys(file, &["port", "home", "remote", "model", "modelOrder", "decisionModel", "ghost", "events", "sources", "forYou"], "", shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
         let port = port.as_u64().and_then(|port| u16::try_from(port).ok());
@@ -385,6 +429,9 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     if let Some(sources) = file.get("sources") {
         config.sources = parse_sources(sources, shown)?;
     }
+    if let Some(for_you) = file.get("forYou") {
+        config.for_you = parse_for_you_config(for_you, shown)?;
+    }
     if let Some(ghost) = file.get("ghost") {
         let address = ghost.as_str().and_then(GhostAddress::parse);
         config.ghost = Some(address.ok_or_else(|| {
@@ -418,6 +465,11 @@ pub fn read_events(path: &Path) -> Result<BTreeMap<String, Vec<String>>, String>
 /// `sources` in the config file at `path`: periodic snapshot commands feeding For you (`sources_poll::watch`).
 pub fn read_sources(path: &Path) -> Result<BTreeMap<String, SourceConfig>, String> {
     Ok(read_config_file(path)?.map(|file| file.sources).unwrap_or_default())
+}
+
+/// `forYou` settings in the config file at `path` (auto-review threshold and cooldown).
+pub fn read_for_you_config(path: &Path) -> Result<ForYouConfig, String> {
+    Ok(read_config_file(path)?.map(|file| file.for_you).unwrap_or_default())
 }
 
 pub fn saved_ghost(env: &Env, home: &Path) -> Result<Option<GhostAddress>, String> {
@@ -1030,7 +1082,7 @@ mod tests {
         // A key ghostd does not read is named, with the ones it does, wherever it is.
         assert_eq!(
             refused(json!({ "host": "0.0.0.0", "prot": 1 })),
-            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"modelOrder\", \"decisionModel\", \"ghost\", \"events\", \"sources\"."
+            "unknown \"host\", \"prot\"; the keys are \"port\", \"home\", \"remote\", \"model\", \"modelOrder\", \"decisionModel\", \"ghost\", \"events\", \"sources\", \"forYou\"."
         );
         assert_eq!(refused(json!({ "remote": { "port": 443 } })), "unknown \"remote.port\"; the keys are \"remote.owner\", \"remote.apps\".");
         assert_eq!(refused(json!({ "home": 7 })), "\"home\" must be a string.");
@@ -1160,6 +1212,39 @@ mod tests {
         assert!(read_events(&path).unwrap().is_empty());
         assert!(read_sources(&path).unwrap().is_empty());
         assert_eq!(load(&dir, &env).unwrap().port, 7000);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reads_and_validates_for_you_auto_review_config() {
+        let (dir, env) = scratch(None);
+        let path = load(&dir, &env).unwrap().config_path;
+        assert_eq!(read_for_you_config(&path).unwrap(), ForYouConfig::default());
+
+        rewrite(&dir, json!({ "forYou": { "autoReviewAt": 6 } }));
+        assert_eq!(
+            read_for_you_config(&path).unwrap(),
+            ForYouConfig { auto_review_at: Some(6), auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS) }
+        );
+
+        rewrite(&dir, json!({ "forYou": { "autoReviewAt": 10, "autoReviewCooldownHours": 8 } }));
+        assert_eq!(
+            read_for_you_config(&path).unwrap(),
+            ForYouConfig { auto_review_at: Some(10), auto_review_cooldown: Duration::from_secs(8 * 3600) }
+        );
+
+        for bad in [
+            json!([]),
+            json!({ "autoReviewAt": 0 }),
+            json!({ "autoReviewAt": 101 }),
+            json!({ "autoReviewAt": "6" }),
+            json!({ "autoReviewCooldownHours": 0 }),
+            json!({ "autoReviewCooldownHours": 169 }),
+            json!({ "extra": true }),
+        ] {
+            rewrite(&dir, json!({ "forYou": bad }));
+            assert!(load(&dir, &env).is_err(), "{bad}");
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

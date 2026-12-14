@@ -3,6 +3,7 @@ use crate::abort::Abort;
 use crate::env::Env;
 use crate::turn::{Answerer, PassEvent, PassInput};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -106,6 +107,7 @@ pub(crate) struct FakeCall {
 /// Call n plays entry n of the script, or its last.
 pub(crate) struct Fake {
     script: Mutex<Vec<FakeTurn>>,
+    next_call: AtomicUsize,
     calls: Arc<Seen<FakeCall>>,
     /// The model the owner named (`<model>`), or None for default.
     named: Mutex<Option<String>>,
@@ -123,6 +125,7 @@ impl Fake {
     pub(crate) fn new(turns: Vec<FakeTurn>) -> Arc<Self> {
         Arc::new(Self {
             script: Mutex::new(turns),
+            next_call: AtomicUsize::new(0),
             calls: Seen::new(),
             named: Mutex::new(None),
             order: Mutex::new(crate::quota::DEFAULT_ORDER.to_vec()),
@@ -161,7 +164,7 @@ impl Fake {
     /// Record a call and take its turn, held while its gate is.
     /// The call's turn, once its gate opens, with what the owner sent to it meanwhile if it takes that.
     fn enter(&self, call: FakeCall, input: &PassInput) -> Result<(FakeTurn, Vec<String>), String> {
-        let n = self.calls.push(call);
+        let n = self.next_call.fetch_add(1, Ordering::SeqCst);
         let turn = {
             let script = self.script.lock().unwrap();
             script.get(n.min(script.len().saturating_sub(1))).cloned().unwrap_or_default()
@@ -174,6 +177,8 @@ impl Fake {
                 true
             })
         });
+        // Publish the call only after the steer acceptor is registered so `wait_for_calls` never races `steer_message`.
+        self.calls.push(call);
         if let Some(gate) = &turn.gate {
             gate.hold(&input.abort)?;
         }

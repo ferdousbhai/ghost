@@ -871,6 +871,7 @@ fn say_renders_agy_tools_and_answers_live_questions_on_tty() {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let stdin = Stdin { reader: Box::new(Cursor::new("2\n")), is_tty: true };
+    let _signals = SIGNALS.read().unwrap();
     let runtime = CliRuntime { env: &daemon.env, home: &daemon.dir, stdout: &mut stdout, stderr: &mut stderr, stdin, stdout_is_tty: true };
     let code = ghost_cli(&["say".into(), "book".into(), "the".into(), "boat".into()], runtime);
     let out = String::from_utf8(stdout).unwrap();

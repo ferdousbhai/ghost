@@ -67,6 +67,7 @@ Scoring, ranking, and actions:
 - **Declarative actions & auto-triage**: `actions` maps `archive`/`spam`/`trash`/`block` (plus `undo_*`) to argv templates with `{id}`/`{from}` (single-pass substitution, never substituting `argv[0]`, never a shell); `auto` sets confidence thresholds (`0.50`-`1.00`). `dryRun` defaults to `true` (shadow mode). Autonomous execution is serialized with 15 min failure backoff and runs only during ambient refresh when `auto_clear` was explicitly scored, confidence >= threshold (and `block_prob.min(confidence) >= threshold` for `block`), `safety_risk` (defaulting fail-closed to `1.0`) `< 0.15` for `archive` (`< 0.10` for `spam`/`trash`/`block`), and sender is not Undo-protected. Ledger keeps up to 200 entries (`recentActions`; stale `dryRun` proposals for removed actions prune on refresh). Undo runs `undo_<action>`, refreshes the source, and protects the sender from future auto-actions.
 - **Item operations**: `open` (`app`/`url`/`file`; local only), `done` (atomically flips `- [ ]` to `- [x]` in `Reminders/<List>.md`, refusing symlinks on both file and directory), `dismiss` (hides until content changes or `undo: true`), `snooze` (1-720 h, default 24 h; resurfaces on 30 s heartbeat or `undo: true`).
 - **Turn-time relevance**: at owner turn start (never follow-ups, and skipped on privacy-split `cloud` turns), a ~3 s bounded decision pass selects prompt-relevant + urgent ambient items into `<for-you>...</for-you>` (logged as `origin: "inbox"`). Falls back silently to `<inbox>` on timeout/failure or when unconfigured.
+- **Auto-review threshold (`forYou` in `config.json`)**: optional `{ "autoReviewAt"?: 1..100, "autoReviewCooldownHours"?: 1..168 }` (off by default, cooldown default `4` h). After a filtered refresh with `>= autoReviewAt` items and at least one unreviewed/changed fingerprint (persisted in `for-you.json`), `ghostd` launches an aside turn (`For you has N items waiting: follow \`ghost help review\`.`) if a model is ready, no `ask_question` is open, and a lane is free; running any `ghost help review` turn also updates the seen set and cooldown timestamp.
 
 ### The widget
 
@@ -123,7 +124,7 @@ One continuous conversation on every surface (no thread list or manual switching
 
 ### Daily review
 
-Optional systemd user timer (`ghost-review.timer` / `ghost-review.service` in `packages/daemon/contrib`, disabled by default) sends `Daily review: follow \`ghost help review\`.` at 09:00 or next login. No dedicated daemon code/settings/API.
+Optional systemd user timer (`ghost-review.timer` / `ghost-review.service` in `packages/daemon/contrib`, disabled by default) sends `Daily review: follow \`ghost help review\`.` at 09:00 or next login, and optional `forYou.autoReviewAt` triggers the same recipe when waiting filtered For you items reach the configured threshold. `ghost help review` preps safely (read-only + drafts + Reminders), builds a numbered Action Plan, calls `ask_question` once with a recommended option and alternatives, and executes only approved steps.
 
 ## Daemon HTTP API
 

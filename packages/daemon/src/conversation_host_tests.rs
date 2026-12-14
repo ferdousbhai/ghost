@@ -1652,3 +1652,50 @@ fn local_agent_end_to_end_updates_notes_emits_diff_and_sources_and_answers_live_
 
     server.close();
 }
+
+#[test]
+fn for_you_auto_review_threshold_launches_one_aside_review_and_respects_cooldown() {
+    let home = Scratch::new();
+    let cfg_path = home.root.join("config.json");
+    std::fs::write(&cfg_path, r#"{"forYou":{"autoReviewAt":2,"autoReviewCooldownHours":4}}"#).unwrap();
+
+    let fake = Fake::new(vec![says("Review plan ready.")]);
+    fake.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
+    let mut opts = home.options(Some(fake.clone()));
+    opts.env.insert("GHOSTD_CONFIG".into(), cfg_path.display().to_string());
+    let host = ConversationHost::new(opts);
+
+    let mk = |id: &str, title: &str| crate::for_you::Candidate {
+        id: format!("source:mail:{id}"),
+        kind: "source".into(),
+        source: "mail".into(),
+        title: title.into(),
+        from: "alice@example.com".into(),
+        from_address: Some("alice@example.com".into()),
+        raw_id: Some(id.into()),
+        snippet: "Can you confirm by 5pm?".into(),
+        due: None,
+        at: crate::clock::now_ms(),
+        fingerprint: crate::for_you::fnv1a_hex(&[id]),
+        open: None,
+    };
+
+    // One item stays below autoReviewAt=2.
+    host.for_you_store().replace_source("mail", vec![mk("m1", "Confirm dinner")]);
+    host.sources_changed();
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    assert_eq!(fake.calls().len(), 0);
+
+    // Reaching 2 filtered items triggers exactly one aside review turn.
+    host.for_you_store().replace_source("mail", vec![mk("m1", "Confirm dinner"), mk("m2", "Sign contract")]);
+    host.sources_changed();
+    fake.wait_for_calls(1);
+    let first = &fake.calls()[0];
+    assert!(first.prompt.contains("For you has 2 items waiting: follow `ghost help review`."), "{}", first.prompt);
+
+    // A subsequent refresh during cooldown does not re-trigger.
+    host.sources_changed();
+    std::thread::sleep(std::time::Duration::from_millis(180));
+    assert_eq!(fake.calls().len(), 1);
+    host.shut_down();
+}

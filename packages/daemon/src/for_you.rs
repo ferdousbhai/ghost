@@ -632,8 +632,23 @@ struct State {
     acted_fingerprints: HashMap<String, String>,
     failed_actions: HashMap<String, i64>,
     protected_senders: HashSet<String>,
+    auto_review_last_at: i64,
+    auto_review_seen: HashMap<String, String>,
     snapshot: Snapshot,
     dirty_disk: bool,
+}
+
+/// Rollback token returned by [`ForYou::claim_auto_review`] when a host cannot launch the turn.
+#[derive(Clone, Debug)]
+pub struct AutoReviewClaim {
+    pub count: usize,
+    pub new_count: usize,
+    prev_last_at: i64,
+    prev_seen: HashMap<String, String>,
+}
+
+fn item_review_token(state: &State, item: &ForYouItem) -> String {
+    state.fingerprints.get(&item.id).cloned().unwrap_or_else(|| fnv1a_hex(&[&item.id, &item.title, &item.snippet]))
 }
 
 #[derive(Default)]
@@ -2045,6 +2060,16 @@ impl ForYou {
                     state.protected_senders.insert(entry.to_string());
                 }
             }
+            if let Some(review) = saved["autoReview"].as_object() {
+                state.auto_review_last_at = review.get("lastAt").and_then(Value::as_i64).unwrap_or(0).max(0);
+                if let Some(seen) = review.get("seen").and_then(Value::as_object) {
+                    for (id, fp) in seen {
+                        if let Some(fp) = fp.as_str() {
+                            state.auto_review_seen.insert(id.clone(), fp.to_string());
+                        }
+                    }
+                }
+            }
             if let Some(items) = saved["items"].as_array() {
                 state.snapshot.items = items.iter().filter_map(ForYouItem::from_json).collect();
             }
@@ -2068,6 +2093,7 @@ impl ForYou {
         let acted: Map<String, Value> = state.acted_fingerprints.iter().map(|(fp, id)| (fp.clone(), Value::String(id.clone()))).collect();
         let mut protected: Vec<&String> = state.protected_senders.iter().collect();
         protected.sort();
+        let auto_review_seen: Map<String, Value> = state.auto_review_seen.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
         let body = json!({
             "scores": scores,
             "dismissed": dismissed,
@@ -2078,6 +2104,7 @@ impl ForYou {
             "decisionAudit": state.decision_audit.iter().map(DecisionAuditEntry::to_json).collect::<Vec<_>>(),
             "actedFingerprints": acted,
             "protectedSenders": protected,
+            "autoReview": { "lastAt": state.auto_review_last_at, "seen": auto_review_seen },
             "items": state.snapshot.items.iter().map(ForYouItem::to_json).collect::<Vec<_>>(),
             "filtered": state.snapshot.filtered,
             "filteredCount": state.snapshot.filtered_count,
@@ -2144,6 +2171,69 @@ impl ForYou {
                 state.protected_senders.remove(&key);
             }
         }
+        if state.auto_review_seen.len() > MAX_DISMISSED {
+            let extra = state.auto_review_seen.len() - MAX_DISMISSED;
+            let mut keys: Vec<String> = state.auto_review_seen.keys().cloned().collect();
+            keys.sort();
+            for key in keys.into_iter().take(extra) {
+                state.auto_review_seen.remove(&key);
+            }
+        }
+    }
+
+    /// Claim an automatic For you review when at least `threshold` decision-filtered items wait,
+    /// at least one is new or changed since the last review, and `cooldown` has elapsed.
+    pub fn claim_auto_review(&self, threshold: usize, cooldown: Duration) -> Option<AutoReviewClaim> {
+        if threshold == 0 {
+            return None;
+        }
+        let mut state = self.state.lock().unwrap();
+        if !state.snapshot.filtered || state.snapshot.items.len() < threshold {
+            return None;
+        }
+        let now = clock::now_ms();
+        let cooldown_ms = cooldown.as_millis().min(i64::MAX as u128) as i64;
+        if state.auto_review_last_at > 0 && now.saturating_sub(state.auto_review_last_at) < cooldown_ms {
+            return None;
+        }
+        let tokens: Vec<(String, String)> = state.snapshot.items.iter().map(|item| (item.id.clone(), item_review_token(&state, item))).collect();
+        let new_count = tokens.iter().filter(|(id, tok)| state.auto_review_seen.get(id).is_none_or(|seen| seen != tok)).count();
+        if new_count == 0 {
+            return None;
+        }
+        let claim =
+            AutoReviewClaim { count: tokens.len(), new_count, prev_last_at: state.auto_review_last_at, prev_seen: state.auto_review_seen.clone() };
+        state.auto_review_last_at = now;
+        for (id, tok) in tokens {
+            state.auto_review_seen.insert(id, tok);
+        }
+        Self::trim_caches(&mut state);
+        self.save(&state);
+        Some(claim)
+    }
+
+    /// Roll back an auto-review claim when no lane was available to run it.
+    pub fn unclaim_auto_review(&self, claim: AutoReviewClaim) {
+        let mut state = self.state.lock().unwrap();
+        state.auto_review_last_at = claim.prev_last_at;
+        state.auto_review_seen = claim.prev_seen;
+        self.save(&state);
+    }
+
+    /// Record that a review (`ghost help review`) just ran over the current filtered items so
+    /// automatic threshold reviews do not double-trigger right after a daily or manual review.
+    pub fn mark_auto_reviewed(&self) {
+        let mut state = self.state.lock().unwrap();
+        if !state.snapshot.filtered || state.snapshot.items.is_empty() {
+            return;
+        }
+        let tokens: Vec<(String, String)> = state.snapshot.items.iter().map(|item| (item.id.clone(), item_review_token(&state, item))).collect();
+        state.auto_review_last_at = clock::now_ms();
+        for (id, tok) in tokens {
+            state.auto_review_seen.insert(id, tok);
+        }
+        Self::trim_caches(&mut state);
+        self.save(&state);
     }
 
     /// Recent auto-executed and shadow-mode (`dryRun`) action ledger entries, newest first.
@@ -4225,5 +4315,76 @@ mod tests {
 
         assert_eq!(reloaded.clear_decision_audit(), 2);
         assert!(reloaded.decision_audit().is_empty());
+    }
+
+    #[test]
+    fn auto_review_claim_checks_threshold_dedup_cooldown_rollback_and_persistence() {
+        let scratch = Scratch::new();
+        let store_path = path(&scratch.0);
+        let store = ForYou::open(store_path.clone());
+        let mk = |id: &str, title: &str| ForYouItem {
+            id: id.into(),
+            kind: "source".into(),
+            source: "mail".into(),
+            title: title.into(),
+            from: "sender@example.com".into(),
+            snippet: "body".into(),
+            due: None,
+            at: 1_000,
+            scored: true,
+            action: "handle".into(),
+            priority: 2.0,
+            keep: 0.9,
+            confidence: 0.9,
+            safety_risk: 0.9,
+            open: None,
+            actions: Vec::new(),
+            recommended_action: None,
+        };
+        {
+            let mut st = store.state.lock().unwrap();
+            st.snapshot.filtered = false;
+            st.snapshot.items = (1..=6).map(|i| mk(&format!("item:{i}"), &format!("Msg {i}"))).collect();
+        }
+        // Never triggers on unfiltered items.
+        assert!(store.claim_auto_review(6, Duration::from_secs(3600)).is_none());
+
+        // Below threshold never triggers.
+        {
+            let mut st = store.state.lock().unwrap();
+            st.snapshot.filtered = true;
+            st.snapshot.items.truncate(5);
+        }
+        assert!(store.claim_auto_review(6, Duration::from_secs(3600)).is_none());
+
+        // Reaching threshold claims once, rolls back cleanly, then re-claims.
+        {
+            let mut st = store.state.lock().unwrap();
+            st.snapshot.items.push(mk("item:6", "Msg 6"));
+        }
+        let claim = store.claim_auto_review(6, Duration::from_secs(3600)).expect("claim at 6");
+        assert_eq!((claim.count, claim.new_count), (6, 6));
+        store.unclaim_auto_review(claim);
+        let claim2 = store.claim_auto_review(6, Duration::from_secs(3600)).expect("re-claim after rollback");
+        assert_eq!((claim2.count, claim2.new_count), (6, 6));
+
+        // Cooldown blocks immediate re-trigger even with a new item.
+        {
+            let mut st = store.state.lock().unwrap();
+            st.snapshot.items.push(mk("item:7", "Msg 7"));
+        }
+        assert!(store.claim_auto_review(6, Duration::from_secs(3600)).is_none());
+
+        // Reload from disk: identical seen items never re-trigger even with 0s cooldown.
+        let reloaded = ForYou::open(store_path);
+        assert!(reloaded.claim_auto_review(6, Duration::ZERO).is_none());
+
+        // A genuinely new item triggers once cooldown has elapsed.
+        {
+            let mut st = reloaded.state.lock().unwrap();
+            st.snapshot.items.push(mk("item:8", "Msg 8"));
+        }
+        let claim3 = reloaded.claim_auto_review(6, Duration::ZERO).expect("claim with new item");
+        assert_eq!((claim3.count, claim3.new_count), (7, 1));
     }
 }

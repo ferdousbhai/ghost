@@ -481,6 +481,7 @@ impl ConversationHost {
                 }
                 let _ = host.refresh_for_you_cached(&Abort::new());
                 host.announce();
+                host.maybe_trigger_for_you_review();
                 let mut state = host.inner.state.lock().unwrap();
                 if !state.for_you_dirty || state.shutting_down {
                     state.for_you_refreshing = false;
@@ -520,6 +521,47 @@ impl ConversationHost {
         let snapshot = self.refresh_for_you_cached(abort);
         self.announce();
         snapshot
+    }
+
+    /// Launch a dedicated-lane review turn when `forYou.autoReviewAt` is configured and at least that many
+    /// filtered For you items wait with at least one unreviewed/changed item.
+    fn maybe_trigger_for_you_review(&self) {
+        let cfg_path = crate::config::config_path(&self.inner.env, &self.inner.owner_home);
+        let Ok(cfg) = crate::config::read_for_you_config(&cfg_path) else { return };
+        let Some(threshold) = cfg.auto_review_at else { return };
+        if self.answering().is_none() {
+            return;
+        }
+        {
+            let state = self.inner.state.lock().unwrap();
+            if state.shutting_down
+                || state.reserved
+                || state.active_question().is_some()
+                || state.active.len() >= crate::lanes::MAX_RUNNING_LANES
+                || state.active.values().any(|lane| lane.asked.contains("ghost help review"))
+            {
+                return;
+            }
+        }
+        let Some(claim) = self.inner.for_you.claim_auto_review(threshold, cfg.auto_review_cooldown) else { return };
+        let prompt = format!("For you has {} items waiting: follow `ghost help review`.", claim.count);
+        let opts = TurnOptions { aside: true, lane: None, viewing_lane: None, queue_if_busy: false };
+        match self.admit_turn_with_options(&prompt, opts, &Abort::new()) {
+            Ok(AdmitOutcome::Turn(admission)) => {
+                self.inner.logger.info(
+                    "auto-review triggered for waiting For you items",
+                    json!({ "count": claim.count, "newCount": claim.new_count, "threshold": threshold }),
+                );
+                std::thread::spawn(move || {
+                    admission.run(Arc::new(|_| {}));
+                });
+            }
+            Ok(AdmitOutcome::Queued { .. }) => unreachable!("queue_if_busy is false"),
+            Err(err) => {
+                self.inner.for_you.unclaim_auto_review(claim);
+                self.inner.logger.warn("auto-review skipped", json!({ "error": err.message }));
+            }
+        }
     }
 
     /// Current For you snapshot; refreshes once on first read or runs a full source refresh when `force_refresh` is set.
@@ -1094,6 +1136,9 @@ impl ConversationHost {
         let dir = self.dir();
         let mut blocks = 0usize;
         let mut terminal = json!({ "type": "done" });
+        if prompt.contains("ghost help review") {
+            self.inner.for_you.mark_auto_reviewed();
+        }
         let mut next: Option<(String, Option<Origin>)> = Some((prompt.to_string(), None));
         while let Some((text, origin)) = next.take() {
             if abort.is_aborted() {
