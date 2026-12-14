@@ -219,9 +219,9 @@ pub fn parse_app_selection(raw: &str, ready_ids: &[String]) -> Result<Vec<&'stat
 pub fn default_events_for(app_id: &str) -> BTreeMap<String, Vec<String>> {
     let v = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect();
     match app_id {
-        "whatsapp" => BTreeMap::from([("whatsapp".into(), v(&["wacli", "watch"]))]),
-        "telegram" => BTreeMap::from([("telegram".into(), v(&["tgcli", "watch"]))]),
-        "signal" => BTreeMap::from([("signal".into(), v(&["sigcli", "watch"]))]),
+        "whatsapp" => BTreeMap::from([("whatsapp".into(), v(&["wacli", "watch", "--include-mine"]))]),
+        "telegram" => BTreeMap::from([("telegram".into(), v(&["tgcli", "watch", "--include-mine"]))]),
+        "signal" => BTreeMap::from([("signal".into(), v(&["sigcli", "watch", "--include-mine"]))]),
         "icloud" => BTreeMap::from([
             ("icloud-mail".into(), v(&["icloud", "mail", "watch"])),
             ("icloud-calendar".into(), v(&["icloud", "calendar", "watch"])),
@@ -245,7 +245,7 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
                 "icloud-mail".into(),
                 json!({
                     "command": ["icloud", "mail", "list", "--unread", "--quiet"],
-                    "every": "30m",
+                    "every": "5m",
                     "on": "icloud-mail",
                     "actions": {
                         "archive": ["icloud", "mail", "edit", "{id}", "--mailbox", "archive"],

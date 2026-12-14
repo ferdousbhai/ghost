@@ -1703,3 +1703,17 @@ fn for_you_auto_review_threshold_launches_one_aside_review_and_respects_cooldown
     assert_eq!(fake.calls().len(), 1);
     host.shut_down();
 }
+
+#[test]
+fn mutated_source_apps_detects_cli_writes_and_skips_reads() {
+    assert_eq!(mutated_source_apps("gwscli gmail unlabel_thread --threadId t1 --labelIds INBOX"), [("gwscli", Some("gmail"))]);
+    assert_eq!(mutated_source_apps("gwscli gmail search_threads --query 'is:unread'"), []);
+    assert_eq!(mutated_source_apps("gwscli gmail create_draft --to a@b.com"), []);
+    assert_eq!(mutated_source_apps("gh api -X PATCH notifications/threads/42"), [("gh", None)]);
+    assert_eq!(mutated_source_apps("gh api notifications"), []);
+    assert_eq!(
+        mutated_source_apps("hey move --to feed 71 && icloud mail edit m1 --mailbox archive && cloudmail thread archive t1"),
+        [("hey", None), ("icloud", Some("mail")), ("cloudmail", None)]
+    );
+    assert_eq!(mutated_source_apps("icloud mail list --unread --quiet"), []);
+}

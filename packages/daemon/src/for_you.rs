@@ -651,9 +651,15 @@ fn item_review_token(state: &State, item: &ForYouItem) -> String {
     state.fingerprints.get(&item.id).cloned().unwrap_or_else(|| fnv1a_hex(&[&item.id, &item.title, &item.snippet]))
 }
 
+struct CachedReminders {
+    stamp: (i64, u64),
+    open: Vec<Candidate>,
+    done: Vec<String>,
+}
+
 #[derive(Default)]
 struct LocalDocCache {
-    reminders: HashMap<PathBuf, ((i64, u64), Vec<Candidate>)>,
+    reminders: HashMap<PathBuf, CachedReminders>,
     notes: HashMap<PathBuf, ((i64, u64), Candidate)>,
 }
 
@@ -905,12 +911,13 @@ fn read_utf8_capped(path: &Path, max_bytes: u64) -> Option<String> {
     }
 }
 
-fn parse_reminder_file(list: &str, file_path: &Path, mtime: i64) -> Option<Vec<Candidate>> {
+fn parse_reminder_file(list: &str, file_path: &Path, mtime: i64) -> Option<(Vec<Candidate>, Vec<String>)> {
     let content = read_utf8_capped(file_path, MAX_REMINDER_FILE_BYTES)?;
     let path_str = file_path.to_string_lossy().into_owned();
     let open_target = valid_open_arg(&path_str).then_some(OpenTarget::File(path_str));
     let lines: Vec<&str> = content.lines().collect();
     let mut found = Vec::new();
+    let mut completed = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let trimmed = lines[i].trim_start();
@@ -950,16 +957,21 @@ fn parse_reminder_file(list: &str, file_path: &Path, mtime: i64) -> Option<Vec<C
                 });
             }
             i = j;
+        } else if let Some(rest) = trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] ")) {
+            if let Some((_, title, _)) = reminder_id_for_line(list, rest) {
+                completed.push(title.to_ascii_lowercase());
+            }
+            i += 1;
         } else {
             i += 1;
         }
     }
-    Some(found)
+    Some((found, completed))
 }
 
-fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> Vec<Candidate> {
+fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> (Vec<Candidate>, Vec<(String, String)>) {
     let dir = documents.join("Reminders");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return (Vec::new(), Vec::new()) };
     let mut files: Vec<(String, PathBuf, i64, u64)> = entries
         .flatten()
         .filter_map(|entry| {
@@ -977,19 +989,23 @@ fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> Vec<
     files.truncate(20);
 
     let mut found = Vec::new();
+    let mut completed = Vec::new();
     let mut active_paths = HashSet::with_capacity(files.len());
     for (list, file_path, mtime, len) in files {
         let stamp = (mtime, len);
+        let list_lower = list.to_ascii_lowercase();
         active_paths.insert(file_path.clone());
-        if let Some((cached_stamp, items)) = cache.reminders.get(&file_path)
-            && *cached_stamp == stamp
+        if let Some(entry) = cache.reminders.get(&file_path)
+            && entry.stamp == stamp
         {
-            found.extend(items.iter().cloned());
+            found.extend(entry.open.iter().cloned());
+            completed.extend(entry.done.iter().map(|t| (list_lower.clone(), t.clone())));
             continue;
         }
-        if let Some(items) = parse_reminder_file(&list, &file_path, mtime) {
+        if let Some((items, done_titles)) = parse_reminder_file(&list, &file_path, mtime) {
             found.extend(items.iter().cloned());
-            cache.reminders.insert(file_path, (stamp, items));
+            completed.extend(done_titles.iter().map(|t| (list_lower.clone(), t.clone())));
+            cache.reminders.insert(file_path, CachedReminders { stamp, open: items, done: done_titles });
         }
     }
     cache.reminders.retain(|path, _| active_paths.contains(path));
@@ -1001,7 +1017,7 @@ fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> Vec<
         (None, None) => b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)),
     });
     found.truncate(MAX_REMINDERS);
-    found
+    (found, completed)
 }
 
 fn parse_note_file(rel: String, path: &Path, mtime_ms: i64) -> Option<Candidate> {
@@ -1287,10 +1303,16 @@ fn collect_candidates_cached(
     }
 
     // Open Reminders come before `events` inbox items so tickable `Reminders/*.md` entries win over
-    // duplicate due-time alerts emitted by `icloud reminders watch`.
+    // duplicate due-time alerts emitted by `icloud reminders watch`; completed `- [x]` titles are also
+    // indexed so ticked-off reminders never resurface from stale watcher entries.
     let mut reminder_titles: HashSet<String> = HashSet::new();
     let mut reminder_list_titles: HashSet<(String, String)> = HashSet::new();
-    for reminder in collect_reminders_cached(documents, cache) {
+    let (open_reminders, done_reminders) = collect_reminders_cached(documents, cache);
+    for (list_lower, norm_title) in done_reminders {
+        reminder_list_titles.insert((list_lower, norm_title.clone()));
+        reminder_titles.insert(norm_title);
+    }
+    for reminder in open_reminders {
         if seen_ids.insert(reminder.id.clone()) {
             let norm_title = reminder.title.to_ascii_lowercase();
             reminder_list_titles.insert((reminder.source.to_ascii_lowercase(), norm_title.clone()));
@@ -2275,15 +2297,30 @@ impl ForYou {
     }
 
     /// Replace one polled source's snapshot; returns true when the source's items changed.
+    #[cfg(test)]
     pub fn replace_source(&self, source: &str, items: Vec<Candidate>) -> bool {
+        self.replace_source_diff(source, items).0
+    }
+
+    /// Replace one polled source's snapshot, returning `(changed, vanished)` where `vanished` holds
+    /// candidates that were in the previous snapshot for `source` and are absent from the new one.
+    pub fn replace_source_diff(&self, source: &str, items: Vec<Candidate>) -> (bool, Vec<Candidate>) {
         let mut state = self.state.lock().unwrap();
-        let changed = state.polled.get(source).is_none_or(|prev| prev != &items);
+        let prev = state.polled.get(source);
+        let changed = prev.is_none_or(|p| p != &items);
+        let vanished = match prev {
+            Some(prev_items) if changed => {
+                let keep_ids: HashSet<&str> = items.iter().map(|c| c.id.as_str()).collect();
+                prev_items.iter().filter(|c| !keep_ids.contains(c.id.as_str())).cloned().collect()
+            }
+            _ => Vec::new(),
+        };
         if items.is_empty() {
             state.polled.remove(source);
         } else {
             state.polled.insert(source.to_string(), items);
         }
-        changed
+        (changed, vanished)
     }
 
     /// Drop a polled source removed from `config.json`; returns true when it held items.
@@ -3214,7 +3251,7 @@ mod tests {
         let scratch = Scratch::new();
         let file = scratch.docs().join("Reminders/Personal.md");
         std::fs::write(&file, "- [ ] Pay rent 📅 2026-12-12\n  Check IBAN\n- [ ] Buy milk\n").unwrap();
-        let reminders = collect_reminders_cached(&scratch.docs(), &mut LocalDocCache::default());
+        let (reminders, _) = collect_reminders_cached(&scratch.docs(), &mut LocalDocCache::default());
         assert_eq!(reminders.len(), 2);
         let rent = reminders.iter().find(|r| r.title == "Pay rent").unwrap();
         assert_eq!(rent.open, Some(OpenTarget::File(file.to_string_lossy().into_owned())));
@@ -4386,5 +4423,47 @@ mod tests {
         }
         let claim3 = reloaded.claim_auto_review(6, Duration::ZERO).expect("claim with new item");
         assert_eq!((claim3.count, claim3.new_count), (7, 1));
+    }
+
+    #[test]
+    fn completed_reminders_suppress_stale_watcher_alerts_and_replace_source_diff_reports_vanished() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.docs().join("Reminders/Bills.md"), "- [x] Pay Rentokil 📅 2026-12-02\n- [ ] File annual return 📅 2026-12-15\n")
+            .unwrap();
+        let stale_done = InboxItem {
+            source: "reminders".into(),
+            id: "r1|1797200000000".into(),
+            at: 1_797_200_000_000,
+            from: "Bills".into(),
+            line: "Pay Rentokil".into(),
+            app: Some("icloud".into()),
+            open_id: Some("reminders:r1".into()),
+            url: None,
+        };
+        let cands = collect_candidates(&scratch.docs(), &[stale_done], &[], &[]);
+        assert!(!cands.iter().any(|c| c.title.contains("Pay Rentokil")), "completed reminder resurfaced: {cands:?}");
+        assert!(cands.iter().any(|c| c.kind == "reminder" && c.title.contains("File annual return")));
+
+        let store = ForYou::open(path(&scratch.0));
+        let mk = |id: &str| Candidate {
+            id: format!("source:icloud-mail:{id}"),
+            kind: "source".into(),
+            source: "icloud-mail".into(),
+            title: format!("Msg {id}"),
+            from: "Alice".into(),
+            from_address: None,
+            raw_id: Some(id.into()),
+            snippet: String::new(),
+            due: None,
+            at: 1_000,
+            fingerprint: id.into(),
+            open: None,
+        };
+        let (changed1, vanished1) = store.replace_source_diff("icloud-mail", vec![mk("a"), mk("b")]);
+        assert!(changed1 && vanished1.is_empty());
+        let (changed2, vanished2) = store.replace_source_diff("icloud-mail", vec![mk("b")]);
+        assert!(changed2);
+        assert_eq!(vanished2.len(), 1);
+        assert_eq!(vanished2[0].raw_id.as_deref(), Some("a"));
     }
 }

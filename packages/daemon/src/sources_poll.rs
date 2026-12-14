@@ -162,12 +162,61 @@ enum ObjectMatch {
     Candidate(Box<Candidate>, bool),
 }
 
+fn latest_message_from_me(object: &Value) -> bool {
+    let Some(msg) = object.get("messages").and_then(Value::as_array).and_then(|arr| arr.last()) else {
+        return false;
+    };
+    if msg.get("from_me") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    // Gmail threads matching `is:unread in:inbox` stay unread if the owner or another agent
+    // replies via CLI without marking earlier messages read; skip when the newest message is
+    // our own `SENT` reply (and not an unread self-email or draft).
+    let Some(labels) = msg.get("labelIds").and_then(Value::as_array) else { return false };
+    let has = |want: &str| labels.iter().any(|l| l.as_str() == Some(want));
+    has("SENT") && !has("UNREAD") && !has("DRAFT")
+}
+
+fn event_end_ms(field: &Value) -> Option<i64> {
+    match field {
+        Value::Number(_) => when_ms(field),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            let ms = when_ms(field)?;
+            // Date-only exclusive calendar end dates (`YYYY-MM-DD`) carry no timezone offset:
+            // wait 12 h past UTC midnight so all-day events stay visible through midnight in UTC-12.
+            if trimmed.len() == 10 && trimmed.as_bytes()[4] == b'-' && trimmed.as_bytes()[7] == b'-' {
+                Some(ms.saturating_add(12 * 3_600_000))
+            } else {
+                Some(ms)
+            }
+        }
+        Value::Object(_) => field.get("dateTime").and_then(event_end_ms).or_else(|| field.get("date").and_then(event_end_ms)),
+        _ => None,
+    }
+}
+
+fn is_cancelled_or_ended_event(map: &serde_json::Map<String, Value>) -> bool {
+    if map.get("status").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("cancelled")) {
+        return true;
+    }
+    if !(map.contains_key("start") || map.contains_key("starts_at")) {
+        return false;
+    }
+    let Some(end_ms) = ["end", "ends_at"].iter().find_map(|k| map.get(*k).and_then(event_end_ms)) else {
+        return false;
+    };
+    end_ms < crate::clock::now_ms()
+}
+
 fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
     let Some(map) = object.as_object() else { return ObjectMatch::None };
     if map.get("event").is_some_and(|v| v == "error")
         || map.get("from_me") == Some(&Value::Bool(true))
         || map.get("done") == Some(&Value::Bool(true))
         || map.get("ok") == Some(&Value::Bool(false))
+        || latest_message_from_me(object)
+        || is_cancelled_or_ended_event(map)
     {
         return ObjectMatch::Skipped;
     }
@@ -365,6 +414,9 @@ pub fn extract_polled_items(source: &str, command: &[String], app_override: Opti
 #[derive(Clone)]
 pub struct Pollers {
     pub for_you: Arc<ForYou>,
+    /// Optional shared `Inbox` so items that disappear from a polled source snapshot are also
+    /// pruned from `inbox.waiting` and never resurface from stale watcher copies.
+    pub inbox: Option<Arc<crate::inbox::Inbox>>,
     pub env: Env,
     pub home: PathBuf,
     pub changed: Arc<dyn Fn() + Send + Sync>,
@@ -592,7 +644,8 @@ pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) -> PollControl {
 }
 
 fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc<PollerHandle>, stop: Abort) {
-    let Pollers { for_you, env, home, changed, logger } = pollers.clone();
+    let Pollers { for_you, inbox, env, home, changed, logger } = pollers.clone();
+    let (spec_app, _) = command_app_parts(&spec.command, spec.app.as_deref());
     std::thread::spawn(move || {
         let on_stop = handle.clone();
         let _wake_on_abort = stop.on_abort(move || on_stop.mark_stopped());
@@ -632,7 +685,15 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
             if !stop.is_aborted() {
                 if outcome.code == Some(0) && outcome.signal.is_none() && outcome.spawn_error.is_none() && !outcome.timed_out {
                     let items = extract_polled_items(&source, &spec.command, spec.app.as_deref(), spec.open_url.as_deref(), &stdout);
-                    if for_you.replace_source(&source, items) {
+                    let (source_changed, vanished) = for_you.replace_source_diff(&source, items);
+                    let pruned = if !vanished.is_empty()
+                        && let Some(inbox) = &inbox
+                    {
+                        inbox.prune_vanished(&source, spec_app.as_deref(), &vanished)
+                    } else {
+                        false
+                    };
+                    if source_changed || pruned {
                         changed();
                     }
                 } else {
@@ -980,6 +1041,7 @@ mod tests {
         let hits_cb = hits.clone();
         let pollers = Pollers {
             for_you: for_you.clone(),
+            inbox: None,
             env: Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
             home: scratch.0.clone(),
             changed: Arc::new(move || {
@@ -1052,6 +1114,7 @@ mod tests {
         let stop = Abort::new();
         let pollers = Pollers {
             for_you: for_you.clone(),
+            inbox: None,
             env: Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
             home: scratch.0.clone(),
             changed: Arc::new(|| {}),
@@ -1104,5 +1167,54 @@ mod tests {
         });
         stop.abort();
         assert!(fired, "inotify reminder watcher did not fire after writing Work.md");
+    }
+
+    #[test]
+    fn skips_replied_gmail_threads_and_cancelled_or_ended_calendar_events() {
+        let gmail_cmd: Vec<String> = ["gwscli", "gmail", "search_threads"].map(str::to_string).to_vec();
+        let gmail = json!({
+            "threads": [
+                {
+                    "id": "th_replied",
+                    "messages": [
+                        { "id": "m1", "subject": "Invoice?", "sender": "bob@example.com", "labelIds": ["UNREAD", "INBOX"] },
+                        { "id": "m2", "subject": "Re: Invoice?", "sender": "me@example.com", "labelIds": ["SENT", "INBOX"] }
+                    ]
+                },
+                {
+                    "id": "th_self_unread",
+                    "messages": [
+                        { "id": "m3", "subject": "Note to self", "sender": "me@example.com", "labelIds": ["UNREAD", "SENT", "INBOX"] }
+                    ]
+                },
+                {
+                    "id": "th_followup",
+                    "messages": [
+                        { "id": "m4", "subject": "Re: Invoice?", "sender": "me@example.com", "labelIds": ["SENT"] },
+                        { "id": "m5", "subject": "Re: Invoice?", "sender": "bob@example.com", "labelIds": ["UNREAD", "INBOX"] }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let items = extract_polled_items("gmail", &gmail_cmd, None, None, &gmail);
+        let ids: Vec<&str> = items.iter().filter_map(|c| c.raw_id.as_deref()).collect();
+        assert_eq!(ids, ["th_self_unread", "th_followup"]);
+
+        let gcal_cmd: Vec<String> = ["gwscli", "calendar", "list_events"].map(str::to_string).to_vec();
+        let future_end = crate::clock::iso(crate::clock::now_ms() + 3_600_000);
+        let past_end = crate::clock::iso(crate::clock::now_ms() - 3_600_000);
+        let gcal = json!({
+            "events": [
+                { "id": "e_cancelled", "status": "cancelled", "summary": "Cancelled call", "start": { "dateTime": future_end }, "end": { "dateTime": future_end } },
+                { "id": "e_ended", "status": "confirmed", "summary": "Past standup", "start": { "dateTime": past_end }, "end": { "dateTime": past_end } },
+                { "id": "e_past_allday", "status": "confirmed", "summary": "Last year", "start": { "date": "2020-01-01" }, "end": { "date": "2020-01-02" } },
+                { "id": "e_upcoming", "status": "confirmed", "summary": "Dentist", "start": { "dateTime": future_end }, "end": { "dateTime": future_end } }
+            ]
+        })
+        .to_string();
+        let cal_items = extract_polled_items("gcal", &gcal_cmd, None, None, &gcal);
+        let cal_ids: Vec<&str> = cal_items.iter().filter_map(|c| c.raw_id.as_deref()).collect();
+        assert_eq!(cal_ids, ["e_upcoming"]);
     }
 }

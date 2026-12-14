@@ -1603,6 +1603,11 @@ impl ConversationHost {
                             emit(json!({ "type": "draft", "lane": lane, "draft": latest, "drafts": all }));
                         }
                     }
+                    if let Some(control) = self.poll_control() {
+                        for (app, sub) in mutated_source_apps(cmd) {
+                            control.notify_event("", Some(app), sub);
+                        }
+                    }
                 }
                 // What the command did to the owner's documents and the ghost's own is shown where it happened: the
                 // lines added and removed, under the document's name, which opens it. Skip walking `Documents/`
@@ -2473,6 +2478,82 @@ impl TurnAdmission {
             host.alert(&lane, &terminal, &abort);
         });
     }
+}
+
+/// Identify polled `sources` CLIs mutated by a shell command (`gwscli`, `gh`, `hey`, `icloud`,
+/// `cloudmail`) so `PollControl::notify_event` can immediately refresh matching snapshots after Ghost
+/// archives, replies, or marks items read instead of waiting for the next periodic poll.
+fn mutated_source_apps(cmd: &str) -> Vec<(&'static str, Option<&'static str>)> {
+    let mut found: Vec<(&'static str, Option<&'static str>)> = Vec::new();
+    let mut push = |entry: (&'static str, Option<&'static str>)| {
+        if !found.contains(&entry) {
+            found.push(entry);
+        }
+    };
+    let is_env_assign = |w: &str| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    let has_gh_write_method = |args: &[&str]| {
+        args.windows(2)
+            .any(|pair| matches!(pair[0], "-X" | "--method") && matches!(pair[1].to_ascii_uppercase().as_str(), "PATCH" | "PUT" | "DELETE" | "POST"))
+            || args.iter().any(|a| {
+                a.strip_prefix("--method=")
+                    .or_else(|| a.strip_prefix("-X"))
+                    .is_some_and(|m| matches!(m.to_ascii_uppercase().as_str(), "PATCH" | "PUT" | "DELETE" | "POST"))
+            })
+    };
+    for segment in cmd.split([';', '\n', '|']).flat_map(|s| s.split("&&")) {
+        let mut words = segment.split_whitespace().peekable();
+        while words.peek().is_some_and(|w| is_env_assign(w) || matches!(*w, "env" | "command")) {
+            words.next();
+        }
+        let words: Vec<&str> = words.collect();
+        let Some(first) = words.first() else { continue };
+        let bin = first.rsplit('/').next().unwrap_or(first);
+        let sub = words.get(1).copied().unwrap_or("");
+        let verb = words.get(2).copied().unwrap_or("");
+        match bin {
+            "gwscli" if matches!(sub, "gmail" | "calendar") => {
+                let is_read = verb.is_empty()
+                    || verb.starts_with('-')
+                    || verb.starts_with("list")
+                    || verb.starts_with("get")
+                    || verb.starts_with("search")
+                    || verb.starts_with("show")
+                    || verb.starts_with("help")
+                    || verb == "create_draft";
+                if !is_read {
+                    push(("gwscli", Some(if sub == "gmail" { "gmail" } else { "calendar" })));
+                }
+            }
+            "gh" => {
+                if (sub == "api" && has_gh_write_method(&words[2..]))
+                    || (matches!(sub, "pr" | "issue") && matches!(verb, "close" | "merge" | "review" | "comment" | "edit" | "reopen"))
+                {
+                    push(("gh", None));
+                }
+            }
+            "hey" if matches!(sub, "move" | "spam" | "trash" | "reply" | "send" | "screen" | "seen" | "archive" | "delete" | "complete" | "done") => {
+                push(("hey", None));
+            }
+            "icloud"
+                if matches!(sub, "mail" | "calendar")
+                    && matches!(verb, "edit" | "delete" | "move" | "send" | "reply" | "create" | "update" | "archive" | "trash" | "mark") =>
+            {
+                push(("icloud", Some(if sub == "mail" { "mail" } else { "calendar" })));
+            }
+            "cloudmail"
+                if matches!(sub, "send" | "reply")
+                    || (matches!(sub, "thread" | "screener")
+                        && matches!(
+                            verb,
+                            "archive" | "unarchive" | "delete" | "trash" | "spam" | "block" | "approve" | "read" | "unread" | "move" | "mark"
+                        )) =>
+            {
+                push(("cloudmail", None));
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 #[cfg(test)]

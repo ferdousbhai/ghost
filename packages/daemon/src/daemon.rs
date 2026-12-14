@@ -221,9 +221,12 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     // The owner's apps say what arrives; the ghost is handed it with the owner's next message (`inbox.rs`).
     // `events` in the config names them, and `sources` pollers wake immediately when a matching watcher fires.
     let watching = crate::abort::Abort::new();
+    let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
+    host.set_inbox(inbox.clone());
     let polled_host = host.clone();
     let pollers = crate::sources_poll::Pollers {
         for_you: host.for_you_store(),
+        inbox: Some(inbox.clone()),
         env: env.clone(),
         home: home.to_path_buf(),
         changed: Arc::new(move || polled_host.sources_changed()),
@@ -231,8 +234,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     };
     let poll_control = crate::sources_poll::watch(pollers, config.config_path.clone(), watching.clone());
     host.set_poll_control(poll_control.clone());
-    let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
-    host.set_inbox(inbox.clone());
     let told = host.clone();
     let event_polls = poll_control.clone();
     let watchers = crate::inbox::Watchers {

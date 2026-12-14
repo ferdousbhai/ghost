@@ -405,6 +405,18 @@ impl Inbox {
             }
         }
 
+        // Any watcher reporting a mail/thread as already read (`unread: false`, e.g. `icloud mail watch`)
+        // clears it from waiting rather than keeping or adding a read item.
+        if field(&line, &["unread"]) == Some(&Value::Bool(false)) {
+            let mut state = self.state.lock().unwrap();
+            let since_changed = bump_since(&mut state, source, at_opt, now);
+            let removed = line_id(&line).is_some_and(|id| remove_waiting(&mut state, source, &id));
+            if removed || since_changed {
+                self.save(&state);
+            }
+            return TakeOutcome { inbox_changed: removed, activity: true };
+        }
+
         // Message edit / delete / gone-chat events from chat watchers (`wacli`, `tgcli`, `sigcli`).
         if let Some(kind) = line.get("kind").and_then(Value::as_str) {
             match kind {
@@ -546,22 +558,85 @@ impl Inbox {
         Self::format_handed(&handed, more)
     }
 
+    /// Prune waiting inbox items matching candidates that just vanished from an authoritative polled
+    /// source snapshot (read, archived, deleted, or closed in another app/device), so stale `events`
+    /// copies never resurface in For you once the polled snapshot drops them.
+    pub fn prune_vanished(&self, source: &str, app: Option<&str>, vanished: &[crate::for_you::Candidate]) -> bool {
+        if vanished.is_empty() {
+            return false;
+        }
+        let mut open_keys: HashSet<String> = HashSet::new();
+        let mut raw_ids: HashSet<&str> = HashSet::new();
+        let mut title_from: HashSet<(String, String)> = HashSet::new();
+        for cand in vanished {
+            if let Some(open) = &cand.open {
+                let key = match open {
+                    crate::for_you::OpenTarget::App { app, id } => format!("app:{app}:{id}"),
+                    crate::for_you::OpenTarget::Url(u) => format!("url:{u}"),
+                    crate::for_you::OpenTarget::File(p) => format!("file:{p}"),
+                };
+                open_keys.insert(key);
+            }
+            if let Some(rid) = cand.raw_id.as_deref() {
+                raw_ids.insert(rid);
+            }
+            if !cand.title.is_empty() && !cand.from.is_empty() {
+                title_from.insert((cand.title.to_ascii_lowercase(), cand.from.to_ascii_lowercase()));
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        let before = state.waiting.len();
+        state.waiting.retain(|w| {
+            let same_origin = w.source == source || (app.is_some() && w.app.as_deref() == app);
+            if !same_origin {
+                return true;
+            }
+            let open_match = match (&w.app, &w.open_id) {
+                (Some(a), Some(oid)) => open_keys.contains(&format!("app:{a}:{oid}")),
+                _ => w.url.as_deref().is_some_and(|u| open_keys.contains(&format!("url:{u}"))),
+            };
+            let id_match = raw_ids.contains(w.id.as_str()) || w.id.split_once('|').is_some_and(|(base, _)| raw_ids.contains(base));
+            let title_match =
+                !w.line.is_empty() && !w.from.is_empty() && title_from.contains(&(w.line.to_ascii_lowercase(), w.from.to_ascii_lowercase()));
+            !(open_match || id_match || title_match)
+        });
+        let changed = state.waiting.len() != before;
+        if changed {
+            self.save(&state);
+        }
+        changed
+    }
+
     /// Where `source`'s watcher starts again: the newest time it has printed, in Unix milliseconds.
     fn since(&self, source: &str) -> Option<i64> {
         self.state.lock().unwrap().since.get(source).copied()
     }
 }
 
+/// True for messaging CLI watchers (`wacli watch`, `tgcli watch`, `sigcli watch`) that require
+/// `--include-mine` to emit outbound `from_me: true` replies from the owner's phone or another agent.
+fn is_chat_watcher(command: &[String]) -> bool {
+    let Some(first) = command.first() else { return false };
+    let bin = first.rsplit('/').next().unwrap_or(first);
+    matches!(bin, "wacli" | "tgcli" | "sigcli") && command.get(1).map(String::as_str) == Some("watch")
+}
+
 /// A watcher's words for one run: `--since` and the newest time it has printed, in Unix milliseconds, once there
 /// is one. A command that has the word `{since}` is given that time there and in words (RFC 3339), now when it
-/// has printed nothing yet.
+/// has printed nothing yet. Chat watchers (`wacli`/`tgcli`/`sigcli watch`) also receive `--include-mine` so
+/// outbound replies from any device or agent clear waiting threads automatically.
 fn run_of(command: &[String], since: Option<i64>) -> Vec<String> {
-    if command.iter().any(|word| word == SINCE) {
+    let mut argv = if command.iter().any(|word| word == SINCE) {
         let since = crate::clock::iso(since.unwrap_or_else(crate::clock::now_ms));
-        return command.iter().map(|word| if word == SINCE { since.clone() } else { word.clone() }).collect();
+        command.iter().map(|word| if word == SINCE { since.clone() } else { word.clone() }).collect()
+    } else {
+        let mut argv = command.to_vec();
+        argv.extend(since.into_iter().flat_map(|since| ["--since".to_string(), since.to_string()]));
+        argv
+    };
+    if is_chat_watcher(command) && !argv.iter().any(|word| word == "--include-mine") {
+        argv.push("--include-mine".to_string());
     }
-    let mut argv = command.to_vec();
-    argv.extend(since.into_iter().flat_map(|since| ["--since".to_string(), since.to_string()]));
     argv
 }
 
@@ -1071,5 +1146,69 @@ mod tests {
         let remaining = inbox.waiting().0;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "m2");
+    }
+
+    #[test]
+    fn chat_watchers_add_include_mine_and_read_or_vanished_items_are_pruned() {
+        let v = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // Chat watchers automatically receive `--include-mine` (once) so outbound replies clear threads.
+        assert_eq!(run_of(&v(&["wacli", "watch"]), None), ["wacli", "watch", "--include-mine"]);
+        assert_eq!(run_of(&v(&["tgcli", "watch"]), Some(123)), ["tgcli", "watch", "--since", "123", "--include-mine"]);
+        assert_eq!(run_of(&v(&["sigcli", "watch", "--include-mine"]), Some(456)), ["sigcli", "watch", "--include-mine", "--since", "456"]);
+        assert_eq!(run_of(&v(&["cloudmail", "watch"]), None), ["cloudmail", "watch"]);
+
+        // `unread: false` from a watcher (`icloud mail watch`) clears waiting items instead of keeping them.
+        let scratch = Scratch::new();
+        let inbox = Inbox::open(path(&scratch.0));
+        let icloud_new = json!({
+            "source": "mail", "id": "m10", "at": 1_761_280_900_000i64,
+            "from": "Dana", "subject": "Flight time", "unread": true
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("icloud-mail", &icloud_new, Some("icloud"), Some("mail")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.count(), 1);
+        let icloud_read = json!({
+            "source": "mail", "id": "m10", "at": 1_761_280_910_000i64,
+            "from": "Dana", "subject": "Flight time", "unread": false
+        })
+        .to_string();
+        assert_eq!(
+            inbox.take_in_from("icloud-mail", &icloud_read, Some("icloud"), Some("mail")),
+            TakeOutcome { inbox_changed: true, activity: true }
+        );
+        assert_eq!(inbox.count(), 0);
+
+        // `prune_vanished` clears stale watcher copies for candidates that disappeared from a polled source
+        // without touching unrelated sources or non-vanished items (such as Cloudmail Screener).
+        let icloud_two = json!({
+            "source": "mail", "id": "m11", "at": 1_761_280_920_000i64,
+            "from": "Sam", "subject": "Invoice", "unread": true
+        })
+        .to_string();
+        let screener = json!({
+            "event": "thread",
+            "thread": { "id": "scr_1", "folder": "screener", "from": { "name": "New" }, "subject": "Hi", "last_at": 1_761_280_930_000i64 }
+        })
+        .to_string();
+        assert!(inbox.take_in_from("icloud-mail", &icloud_two, Some("icloud"), Some("mail")).inbox_changed);
+        assert!(inbox.take_in_from("mail", &screener, Some("cloudmail"), Some("watch")).inbox_changed);
+        let vanished = vec![crate::for_you::Candidate {
+            id: "source:icloud-mail:m11".into(),
+            kind: "source".into(),
+            source: "icloud-mail".into(),
+            title: "Invoice".into(),
+            from: "Sam".into(),
+            from_address: None,
+            raw_id: Some("m11".into()),
+            snippet: String::new(),
+            due: None,
+            at: 1_761_280_920_000,
+            fingerprint: "fp".into(),
+            open: Some(crate::for_you::OpenTarget::App { app: "icloud".into(), id: "mail:m11".into() }),
+        }];
+        assert!(inbox.prune_vanished("icloud-mail", Some("icloud"), &vanished));
+        let left = inbox.waiting().0;
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "scr_1");
     }
 }
