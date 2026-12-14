@@ -97,7 +97,8 @@ fn fake(handle: impl Fn(&Seen, Responder) + Send + Sync + 'static) -> Fake {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
     let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut request: Request, responder| {
-        let query: Vec<String> = ["limit", "offset"].iter().filter_map(|key| Some(format!("{key}={}", request.query(key)?))).collect();
+        let query: Vec<String> =
+            ["q", "lane", "since", "until", "limit", "offset"].iter().filter_map(|key| Some(format!("{key}={}", request.query(key)?))).collect();
         let request = Seen {
             method: request.method.clone(),
             path: request.path.clone(),
@@ -407,6 +408,38 @@ fn show_renders_tool_calls_hook_messages_and_an_empty_conversation() {
     assert_eq!(daemon.lines(), ["GET /api/conversation/transcript"]);
     let empty = answering(json!({ "total": 0, "truncated": false, "readThrough": null, "messages": [] })).run(&["show"]);
     assert_eq!((empty.code, empty.stdout.as_str()), (0, "No messages.\n"));
+}
+
+#[test]
+fn show_search_encodes_query_and_renders_offsets_for_context_jumps() {
+    let daemon = answering(json!({
+        "query": "blue bottle",
+        "totalMatches": 1,
+        "total": 42,
+        "matches": [
+            { "offset": 7, "entryId": "e8", "at": "2026-12-10T08:00:00Z", "role": "user", "lane": "l2", "snippet": "Still using Blue Bottle when out early." }
+        ]
+    }));
+    let out = daemon.run(&["show", "--search", "blue bottle", "--lane", "l2", "--since", "2026-12-01", "--until", "2026-12-14", "--limit", "5"]);
+    assert_eq!(out.code, 0);
+    let seen = daemon.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        (seen[0].line(), seen[0].query.as_str()),
+        ("GET /api/conversation/transcript".to_string(), "q=blue bottle&lane=l2&since=2026-12-01&until=2026-12-14&limit=5")
+    );
+    drop(seen);
+    assert!(out.stdout.contains("#7  2026-12-10 08:00 [l2]  user: Still using Blue Bottle when out early."));
+    assert!(out.stdout.contains("ghost show --around <n>"));
+
+    // `--around 10` requests a centered 7-message verbatim window (offset=7, limit=7).
+    let window = answering(json!({ "total": 42, "truncated": true, "readThrough": null, "messages": [] }));
+    let res = window.run(&["show", "--around", "10"]);
+    assert_eq!(res.code, 0);
+    let seen = window.seen.lock().unwrap();
+    assert_eq!(seen[0].query.as_str(), "limit=7&offset=7");
+    drop(seen);
+    assert_ne!(window.run(&["show", "--around", "10", "--offset", "2"]).code, 0);
 }
 
 #[test]

@@ -84,11 +84,84 @@ fn transcript_markdown(body: &Value) -> String {
     items(body, "messages").iter().map(message).collect::<Vec<_>>().join("\n\n")
 }
 
-/// `ghost show`: the conversation as Markdown. Without --offset, the newest
-/// page: the daemon pages from the oldest, so a conversation longer than one
-/// page is fetched again from its last page.
+fn percent_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// `ghost show`: the conversation as Markdown, or ranked search/filter hits (`--search`/`--lane`/`--since`/`--until`).
+/// Without --offset or --around, prints the newest page; `--around <n>` reads a verbatim window centered on message `n`.
 pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let (limit, offset) = (ctx.parsed.number("limit")?, ctx.parsed.number("offset")?);
+    let (limit, offset, around) = (ctx.parsed.number("limit")?, ctx.parsed.number("offset")?, ctx.parsed.number("around")?);
+    let search = ctx.parsed.string("search").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let lane = ctx.parsed.string("lane").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let since = ctx.parsed.string("since").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let until = ctx.parsed.string("until").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if around.is_some() && offset.is_some() {
+        return Err(CliError::usage("Use either --offset or --around, not both."));
+    }
+    if search.is_some() || lane.is_some() || since.is_some() || until.is_some() {
+        let mut pairs = Vec::new();
+        if let Some(q) = &search {
+            pairs.push(format!("q={}", percent_encode_query(q)));
+        }
+        if let Some(l) = &lane {
+            pairs.push(format!("lane={}", percent_encode_query(l)));
+        }
+        if let Some(s) = &since {
+            pairs.push(format!("since={}", percent_encode_query(s)));
+        }
+        if let Some(u) = &until {
+            pairs.push(format!("until={}", percent_encode_query(u)));
+        }
+        if let Some(n) = limit {
+            pairs.push(format!("limit={n}"));
+        }
+        let response = ctx.request("GET", &format!("/api/conversation/transcript?{}", pairs.join("&")), None)?;
+        ctx.emit(&response, || {
+            let matches = items(&response, "matches");
+            let total_matches = response["totalMatches"].as_u64().unwrap_or(matches.len() as u64);
+            let total = response["total"].as_u64().unwrap_or(0);
+            if matches.is_empty() {
+                let what = search.as_deref().map(|q| format!(" for \"{q}\"")).unwrap_or_default();
+                return Rendered::Both { human: format!("No matches{what} ({total} messages).\n"), quiet: String::new() };
+            }
+            let lines: Vec<String> = matches
+                .iter()
+                .map(|hit| {
+                    let off = hit["offset"].as_u64().unwrap_or(0);
+                    let at = hit["at"].as_str().unwrap_or("").get(..16).unwrap_or("").replace('T', " ");
+                    let role = hit["role"].as_str().unwrap_or("message");
+                    let lane_tag = hit["lane"].as_str().map(|l| format!(" [{l}]")).unwrap_or_default();
+                    let snippet = hit["snippet"].as_str().unwrap_or("");
+                    format!("#{off}  {at}{lane_tag}  {role}: {snippet}")
+                })
+                .collect();
+            let quiet = format!("{}\n", lines.join("\n"));
+            let shown = if total_matches > matches.len() as u64 {
+                format!("showing {} of {total_matches} matches", matches.len())
+            } else {
+                format!("{total_matches} match{}", if total_matches == 1 { "" } else { "es" })
+            };
+            let human = format!("{quiet}\n({shown} across {total} messages; read context with `ghost show --around <n>`)\n");
+            Rendered::Both { human, quiet }
+        });
+        return Ok(EXIT_SUCCESS);
+    }
+    let (limit, offset) = match around {
+        Some(center) => {
+            let window = limit.unwrap_or(7).max(1);
+            (Some(window), Some(center.saturating_sub(window / 2)))
+        }
+        None => (limit, offset),
+    };
     let page = |ctx: &mut Context, from: Option<u64>| {
         let pairs: Vec<String> =
             [("limit", limit), ("offset", from)].iter().filter_map(|(key, value)| Some(format!("{key}={}", (*value)?))).collect();

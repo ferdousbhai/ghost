@@ -337,3 +337,53 @@ fn skips_records_it_does_not_write() {
     let state = log_state(&read);
     assert_eq!((state.active_at.as_deref(), state.message_count), (Some("2026-10-15T00:00:00Z"), 1));
 }
+
+#[test]
+fn search_transcript_matches_across_roles_tools_lanes_and_aligns_with_page_offsets() {
+    let entries = [
+        new_conversation_entry(0),
+        user_at("2026-12-10T08:00:00Z", "Still using Blue Bottle when out early."),
+        command("2026-12-10T08:05:00Z", "echo invoice-77", "invoice-77 paid", Some(0), false),
+        LogEntry::Assistant {
+            at: "2026-12-11T09:15:00Z".into(),
+            content: vec![
+                AssistantPart::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: json!({ "command": "grep blue bottle notes" }),
+                    failed: false,
+                    output: Some("matched 🧬 blue bottle cafe".into()),
+                },
+                AssistantPart::text("Checked the cafe note."),
+            ],
+            error: None,
+            lane: Some("l2".into()),
+        },
+        LogEntry::User { at: "2026-12-12T10:00:00Z".into(), text: "blue bottle order".into(), origin: None, lane: Some("l2".into()) },
+    ];
+
+    let found = search_transcript(&entries, "blue bottle", None, None, None, 10);
+    assert_eq!(found.total_messages, 5);
+    assert_eq!(found.total_matches, 3);
+    // Exact offsets align 1:1 with `transcript_page()` so callers can jump straight to context.
+    for hit in &found.matches {
+        let page = transcript_page(&entries, hit.offset, 1);
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].entry_id, hit.entry_id);
+    }
+
+    // Lane filter scopes results to l2 only.
+    let l2 = search_transcript(&entries, "blue bottle", Some("l2"), None, None, 10);
+    assert_eq!(l2.total_matches, 2);
+    assert!(l2.matches.iter().all(|h| h.lane.as_deref() == Some("l2")));
+
+    // Date-window filter works both with a query and as a pure temporal listing.
+    let dec11 = search_transcript(&entries, "", None, Some("2026-12-11"), Some("2026-12-11"), 10);
+    assert_eq!(dec11.total_matches, 1);
+    assert_eq!(dec11.matches[0].entry_id, "e3");
+
+    // Command output half lands at offset 2 (entry_id e2o).
+    let cmd = search_transcript(&entries, "invoice-77 paid", None, None, None, 10);
+    assert_eq!(cmd.total_matches, 1);
+    assert_eq!((cmd.matches[0].offset, cmd.matches[0].entry_id.as_str()), (2, "e2o"));
+}

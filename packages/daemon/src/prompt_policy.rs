@@ -15,7 +15,7 @@ const GHOST_POLICY: &str = "## Ghost\n- Find facts yourself. Use `ask_question` 
 /// The owner's own directory: deliverables and the ghost's notes.
 fn render_owner_context_policy(documents_dir: &Path) -> String {
     format!(
-        "## Owner context\nDocuments dir: {} (default destination for created files).\n- `Notes/` (Markdown): your only lasting memory. Read the existing note before acting, update it in the same turn as facts or progress arrive, and avoid duplicate notes.\n- `Reminders/<List>.md` (`- [ ] text 📅 YYYY-MM-DD`): owner's to-do list; add waiting items and check off done ones.\nNever store secrets in Notes or Reminders.",
+        "## Owner context\nDocuments dir: {} (default destination for created files).\n- `Notes/` & project notes (Markdown): durable state + source pointers. Read first, update in place, avoid duplicates. Search `ghost show --search` or raw logs for missing details.\n- `Reminders/<List>.md` (`- [ ] text 📅 YYYY-MM-DD`): owner's to-do list; add waiting items, check off done ones.\nNever store secrets in Notes or Reminders.",
         quoted_path(documents_dir)
     )
 }
@@ -107,7 +107,7 @@ mod tests {
 
     /// The exact rendered size of each when its ceiling was last set.
     const CEILINGS: [(&str, usize); 5] =
-        [("Instructions file", 157), ("Ghost", 683), ("Owner context", 425), ("First meeting", 267), ("Decision model", 184)];
+        [("Instructions file", 157), ("Ghost", 683), ("Owner context", 433), ("First meeting", 267), ("Decision model", 184)];
 
     /// The instructions-file section is internal to the prompt builder, so it is
     /// measured where it is shipped: in a prompt built with an unwritten

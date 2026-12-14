@@ -729,8 +729,34 @@ impl Shared {
                 Ok(Reply::Image { content_type: attachment.content_type, body: attachment.bytes })
             }
             Route::Transcript => {
+                let limit = count_param(&context.request, "limit")?;
+                let q = context.request.query("q").map(str::trim).filter(|s| !s.is_empty());
+                let lane = match context.request.query("lane").map(str::trim).filter(|s| !s.is_empty()) {
+                    None => None,
+                    Some(s) if crate::lanes::is_valid_lane_id(s) => Some(s),
+                    Some(_) => return Err(GhostError::invalid("\"lane\" must be a valid lane identifier.")),
+                };
+                let date_param = |key: &str| -> Result<Option<&str>> {
+                    match context.request.query(key).map(str::trim).filter(|s| !s.is_empty()) {
+                        None => Ok(None),
+                        Some(s)
+                            if s.len() >= 10
+                                && s.as_bytes()[4] == b'-'
+                                && s.as_bytes()[7] == b'-'
+                                && s.bytes().take(10).enumerate().all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit()) =>
+                        {
+                            Ok(Some(s))
+                        }
+                        Some(_) => Err(GhostError::invalid(format!("\"{key}\" must start with YYYY-MM-DD."))),
+                    }
+                };
+                let since = date_param("since")?;
+                let until = date_param("until")?;
+                if q.is_some() || lane.is_some() || since.is_some() || until.is_some() {
+                    return ok(host.search_transcript(q.unwrap_or(""), lane, since, until, limit)?);
+                }
                 let read_through = crate::clock::now_iso();
-                let mut transcript = host.read_transcript(count_param(&context.request, "limit")?, count_param(&context.request, "offset")?)?;
+                let mut transcript = host.read_transcript(limit, count_param(&context.request, "offset")?)?;
                 transcript["readThrough"] = json!(read_through);
                 ok(transcript)
             }

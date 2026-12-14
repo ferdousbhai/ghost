@@ -1125,6 +1125,12 @@ fn pages_with_limit_and_offset_and_rejects_what_is_not_a_count() {
     assert_eq!((page["messages"].as_array().unwrap().len(), &page["total"], &page["truncated"]), (1, &json!(4), &json!(true)));
     let page = daemon.get("/api/conversation/transcript?offset=4").json();
     assert_eq!((&page["messages"], &page["total"], &page["truncated"]), (&json!([]), &json!(4), &json!(true)));
+    // Search returns matching offsets that map straight back to transcript pages, and rejects invalid lane/date bounds.
+    let found = daemon.get("/api/conversation/transcript?q=second&limit=5").json();
+    assert_eq!((&found["totalMatches"], &found["total"]), (&json!(1), &json!(4)));
+    assert_eq!(found["matches"][0]["offset"], json!(2));
+    assert_eq!(daemon.get("/api/conversation/transcript?q=second&lane=bad%20lane").status, 400);
+    assert_eq!(daemon.get("/api/conversation/transcript?since=yesterday").status, 400);
     for (query, key) in [
         ("limit=many", "limit"),
         ("offset=later", "offset"),

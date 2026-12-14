@@ -653,6 +653,223 @@ pub fn transcript_page(entries: &[LogEntry], offset: usize, limit: usize) -> Tra
     page
 }
 
+/// One matching transcript message from searching the immutable conversation log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptHit {
+    /// 0-based message offset matching `transcript_page()` and `ghost show --offset <offset>`.
+    pub offset: usize,
+    pub entry_id: String,
+    pub at: String,
+    pub role: &'static str,
+    pub lane: Option<String>,
+    pub snippet: String,
+    score: usize,
+}
+
+impl TranscriptHit {
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "offset": self.offset,
+            "entryId": self.entry_id,
+            "at": self.at,
+            "role": self.role,
+            "snippet": self.snippet,
+        });
+        if let Some(lane) = self.lane.as_deref().filter(|l| !crate::lanes::is_primary(l)) {
+            obj["lane"] = json!(lane);
+        }
+        obj
+    }
+}
+
+/// Ranked results from searching `.conversation.jsonl` by keyword terms.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TranscriptSearch {
+    pub matches: Vec<TranscriptHit>,
+    pub total_matches: usize,
+    pub total_messages: usize,
+}
+
+fn push_searchable(out: &mut String, piece: &str) {
+    let trimmed = piece.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(trimmed);
+}
+
+fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &'static str, String)> {
+    match entry {
+        LogEntry::User { text, origin, .. } => {
+            let role = match origin {
+                Some(Origin::Hook) => Role::Hook.as_str(),
+                Some(Origin::Inbox) => Role::Inbox.as_str(),
+                _ => Role::User.as_str(),
+            };
+            vec![(entry_id.to_string(), role, text.clone())]
+        }
+        LogEntry::Assistant { content, error, .. } => {
+            let mut text = String::new();
+            for part in content {
+                match part {
+                    AssistantPart::Text { text: t } | AssistantPart::Thinking { text: t } => push_searchable(&mut text, t),
+                    AssistantPart::Change { text: t, path, .. } => {
+                        push_searchable(&mut text, path);
+                        push_searchable(&mut text, t);
+                    }
+                    AssistantPart::Handoff { text: t, notes, .. } => {
+                        push_searchable(&mut text, t);
+                        if let Some(n) = notes {
+                            push_searchable(&mut text, n);
+                        }
+                    }
+                    AssistantPart::ToolCall { name, arguments, output, .. } => {
+                        push_searchable(&mut text, name);
+                        push_searchable(&mut text, &arguments.to_string());
+                        if let Some(out) = output {
+                            push_searchable(&mut text, out);
+                        }
+                    }
+                    AssistantPart::Sources { cited, also } => {
+                        for src in cited.iter().chain(also.iter()) {
+                            push_searchable(&mut text, &src.title);
+                            push_searchable(&mut text, &src.id);
+                            if let Some(from) = &src.from {
+                                push_searchable(&mut text, from);
+                            }
+                            if let Some(snippet) = &src.text {
+                                push_searchable(&mut text, snippet);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = error {
+                push_searchable(&mut text, err);
+            }
+            vec![(entry_id.to_string(), Role::Assistant.as_str(), text)]
+        }
+        LogEntry::Command { command, output, excluded: false, .. } => vec![
+            (entry_id.to_string(), Role::User.as_str(), format!("!{command}")),
+            (format!("{entry_id}o"), Role::Assistant.as_str(), output.clone()),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn match_snippet(raw: &str, terms: &[String], max_chars: usize) -> String {
+    let flat = collapse_whitespace(raw);
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() <= max_chars {
+        return flat;
+    }
+    let lower = flat.to_lowercase();
+    let first_byte = terms.iter().filter_map(|t| lower.find(t.as_str())).min().unwrap_or(0);
+    let center_char = lower[..first_byte].chars().count();
+    let half = max_chars / 2;
+    let start = center_char.saturating_sub(half).min(chars.len().saturating_sub(max_chars));
+    let end = (start + max_chars).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(&chars[start..end]);
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn matches_date_window(at: &str, since: Option<&str>, until: Option<&str>) -> bool {
+    if let Some(s) = since
+        && (at.is_empty() || at < s)
+    {
+        return false;
+    }
+    if let Some(u) = until {
+        if at.is_empty() {
+            return false;
+        }
+        let within = if u.len() == 10 { at.get(..10).is_some_and(|day| day <= u) } else { at <= u };
+        if !within {
+            return false;
+        }
+    }
+    true
+}
+
+/// Search or filter the conversation log: matches messages containing all whitespace-separated
+/// query terms (case-insensitive) and/or matching optional `lane`, `since`, and `until` bounds.
+/// Ranked by match strength then recency; when `query` is empty, returns newest matching messages first.
+pub fn search_transcript(
+    entries: &[LogEntry],
+    query: &str,
+    lane: Option<&str>,
+    since: Option<&str>,
+    until: Option<&str>,
+    limit: usize,
+) -> TranscriptSearch {
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).filter(|t| !t.is_empty()).collect();
+    let has_filter = lane.is_some() || since.is_some() || until.is_some();
+    let phrase = terms.join(" ");
+    let mut total_messages = 0usize;
+    let mut hits: Vec<TranscriptHit> = Vec::new();
+
+    for (index, entry) in entries.iter().enumerate() {
+        let count = message_count(entry);
+        let first = total_messages;
+        total_messages += count;
+        if count == 0 || (terms.is_empty() && !has_filter) {
+            continue;
+        }
+        if let Some(wanted) = lane
+            && entry.lane_id() != wanted
+        {
+            continue;
+        }
+        let at = entry.at().unwrap_or_default();
+        if !matches_date_window(at, since, until) {
+            continue;
+        }
+        let entry_lane = (!crate::lanes::is_primary(entry.lane_id())).then(|| entry.lane_id().to_string());
+        for (rel, (entry_id, role, text)) in entry_searchable_messages(entry, &format!("e{index}")).into_iter().enumerate() {
+            let score = if terms.is_empty() {
+                1
+            } else {
+                let lower = text.to_lowercase();
+                if !terms.iter().all(|t| lower.contains(t.as_str())) {
+                    continue;
+                }
+                let phrase_bonus = usize::from(terms.len() > 1 && lower.contains(&phrase)) * 8;
+                let term_hits: usize = terms.iter().map(|t| lower.matches(t.as_str()).count().min(4)).sum();
+                let role_bonus = usize::from(role == "user" || role == "assistant");
+                phrase_bonus + term_hits + role_bonus
+            };
+            hits.push(TranscriptHit {
+                offset: first + rel,
+                entry_id,
+                at: at.to_string(),
+                role,
+                lane: entry_lane.clone(),
+                snippet: match_snippet(&text, &terms, 180),
+                score,
+            });
+        }
+    }
+
+    let total_matches = hits.len();
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.offset.cmp(&a.offset)));
+    hits.truncate(limit);
+    TranscriptSearch { matches: hits, total_matches, total_messages }
+}
+
 #[cfg(test)]
 #[path = "conversation_log_tests.rs"]
 mod tests;

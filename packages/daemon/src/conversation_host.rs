@@ -6,7 +6,8 @@ use crate::abort::Abort;
 use crate::attachments::{Attachment, read_attachment, save_attachment};
 use crate::clock;
 use crate::conversation_log::{
-    AssistantPart, LogEntry, LogState, Origin, append_log, bounded_entry, log_path, log_state, new_conversation_entry, read_log, transcript_page,
+    AssistantPart, LogEntry, LogState, Origin, append_log, bounded_entry, log_path, log_state, new_conversation_entry, read_log, search_transcript,
+    transcript_page,
 };
 use crate::env::Env;
 use crate::error::{GhostError, Result};
@@ -2214,6 +2215,27 @@ impl ConversationHost {
             "messages": page.messages.iter().map(|message| message.to_json()).collect::<Vec<_>>(),
             "total": page.total,
             "truncated": page.messages.len() < page.total,
+        }))
+    }
+
+    /// Search or filter the immutable conversation log by query terms, lane, and/or ISO date bounds,
+    /// returning ranked snippets with exact `offset` indices for `read_transcript` / `ghost show --around`.
+    pub fn search_transcript(
+        &self,
+        query: &str,
+        lane: Option<&str>,
+        since: Option<&str>,
+        until: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Value> {
+        let limit = limit.unwrap_or(20).clamp(1, MAX_TRANSCRIPT_LIMIT);
+        let (entries, _) = self.cached_log()?;
+        let found = search_transcript(&entries, query, lane, since, until, limit);
+        Ok(json!({
+            "query": query,
+            "matches": found.matches.iter().map(crate::conversation_log::TranscriptHit::to_json).collect::<Vec<_>>(),
+            "totalMatches": found.total_matches,
+            "total": found.total_messages,
         }))
     }
 

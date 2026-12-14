@@ -217,12 +217,12 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "show",
-            "show [--limit <n>] [--offset <n>] [--json] [-q]",
-            "Print the conversation as Markdown: its newest page, or the page from --offset (counted from the oldest).",
-            "ghost show --limit 20",
+            "show [--search <query>] [--lane <id>] [--since <date>] [--until <date>] [--around <n>] [--limit <n>] [--offset <n>] [--json] [-q]",
+            "Print the conversation as Markdown (newest page, from --offset, or around --around), or search/filter past turns.",
+            "ghost show --search \"invoice\" --since 2026-12-01",
             (0, 0),
             none,
-            &["limit", "offset"],
+            &["search", "lane", "since", "until", "around", "limit", "offset"],
             commands::show_command,
         ),
         command(
