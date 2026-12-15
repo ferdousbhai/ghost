@@ -1,4 +1,4 @@
-//! `ghost for-you`: inspect, refresh, post to, open locally, tick off reminders,
+//! `ghost for-you`: inspect, refresh, post to, open locally, mark items done,
 //! or dismiss items from the decision-filtered For you feed (CONTRACTS.md "For you").
 use super::output::Rendered;
 use super::{CliError, Context, EXIT_NOT_FOUND, EXIT_SUCCESS};
@@ -125,13 +125,16 @@ fn add_for_you(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn done_for_you(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you done")?;
+    reject_flags(ctx, &["refresh", "hours", "source", "from", "snippet", "kind", "id", "url"], "ghost for-you done")?;
     if ctx.parsed.positionals.len() != 2 {
-        return Err(CliError::usage("ghost for-you done <id>"));
+        return Err(CliError::usage("ghost for-you done <id> [--undo]"));
     }
     let id = ctx.parsed.positionals[1].clone();
-    let body = ctx.request("POST", "/api/for-you/done", Some(&json!({ "id": id })))?;
-    ctx.emit(&body, || Rendered::Secondary(format!("Completed {id}.\n")));
+    let undo = ctx.parsed.boolean("undo");
+    let payload = if undo { json!({ "id": id, "undo": true }) } else { json!({ "id": id }) };
+    let body = ctx.request("POST", "/api/for-you/done", Some(&payload))?;
+    let sentence = if undo { format!("Restored {id}.\n") } else { format!("Completed {id}.\n") };
+    ctx.emit(&body, || Rendered::Secondary(sentence));
     Ok(EXIT_SUCCESS)
 }
 
@@ -174,11 +177,14 @@ fn format_action_line(entry: &Value) -> String {
         action.to_string()
     };
     let source = entry["source"].as_str().unwrap_or("");
-    let conf = (entry["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
     let from = entry["from"].as_str().unwrap_or("");
     let who = if from.is_empty() { String::new() } else { format!("{from}: ") };
     let title = entry["title"].as_str().unwrap_or("");
     let id = entry["id"].as_str().unwrap_or("");
+    if action == "done" && !dry {
+        return format!("[{state} · {source}] {who}{title}  ({id})");
+    }
+    let conf = (entry["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
     format!("[{state} · {source} · {conf}%] {who}{title}  ({id})")
 }
 

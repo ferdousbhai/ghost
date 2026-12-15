@@ -671,14 +671,29 @@ impl ConversationHost {
         }
     }
 
-    /// Tick off an open Reminder item in `<Documents>/Reminders/<List>.md` and refresh For you.
-    pub fn complete_for_you_reminder(&self, id: &str) -> Result<bool> {
-        let ticked = crate::for_you::tick_reminder(&self.documents_dir(), id).map_err(GhostError::internal)?;
-        if ticked || self.inner.for_you.snapshot().items.iter().any(|item| item.id == id) {
-            let _ = self.refresh_for_you_cached(&Abort::new());
-            self.announce();
+    /// Mark any For you item done (ticks `- [ ]` -> `- [x]` for Markdown reminders, or clears any
+    /// item by fingerprint with an undoable `"done"` ledger entry) or restore it when `undo` is true.
+    pub fn complete_for_you(&self, id: &str, undo: bool) -> Result<crate::for_you::DoneOutcome> {
+        if undo {
+            let changed = self.inner.for_you.uncomplete(id, &self.documents_dir()).map_err(GhostError::internal)?;
+            if changed {
+                let _ = self.refresh_for_you_cached(&Abort::new());
+                self.publish();
+                self.announce();
+            }
+            return Ok(crate::for_you::DoneOutcome::Undone { changed });
         }
-        Ok(ticked)
+        let entry = self.inner.for_you.complete(id, &self.documents_dir()).map_err(|err| match err {
+            crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
+            crate::for_you::ActError::Unconfigured(msg) => GhostError::new("action_unconfigured", msg, 409),
+            crate::for_you::ActError::Failed(msg) => GhostError::internal(msg),
+        })?;
+        if id.starts_with("reminder:") {
+            let _ = self.refresh_for_you_cached(&Abort::new());
+        }
+        self.publish();
+        self.announce();
+        Ok(crate::for_you::DoneOutcome::Done(Box::new(entry)))
     }
 
     /// Recent auto-executed and shadow-mode (`dryRun`) For you actions.
@@ -728,6 +743,7 @@ impl ConversationHost {
                             undone: false,
                             can_undo: false,
                             at: clock::now_ms(),
+                            member_ids: Vec::new(),
                         });
                     }
                 }
@@ -741,15 +757,21 @@ impl ConversationHost {
         Ok(entry)
     }
 
-    /// Reverse a logged For you action via `undo_<action>` (or dismiss a shadow proposal) and protect its sender.
+    /// Reverse a logged For you action (restores `"done"` items immediately, or runs `undo_<action>`
+    /// / dismisses a shadow proposal for declarative source actions and protects their sender).
     pub fn undo_for_you(&self, action_id: &str, abort: &Abort) -> Result<crate::for_you::ActionEntry> {
         let sources = self.configured_sources();
-        let entry = self.inner.for_you.undo(action_id, &sources, &self.inner.env, &self.inner.owner_home, abort).map_err(|err| match err {
-            crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
-            crate::for_you::ActError::Unconfigured(msg) => GhostError::new("undo_unavailable", msg, 409),
-            crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
-        })?;
-        if !entry.dry_run
+        let entry =
+            self.inner.for_you.undo(action_id, &self.documents_dir(), &sources, &self.inner.env, &self.inner.owner_home, abort).map_err(|err| {
+                match err {
+                    crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
+                    crate::for_you::ActError::Unconfigured(msg) => GhostError::new("undo_unavailable", msg, 409),
+                    crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
+                }
+            })?;
+        if entry.action == "done" {
+            let _ = self.refresh_for_you_cached(abort);
+        } else if !entry.dry_run
             && let Some(control) = self.poll_control()
         {
             control.trigger(&entry.source);

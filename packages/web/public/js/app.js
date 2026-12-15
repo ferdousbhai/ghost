@@ -597,22 +597,24 @@ function renderForYou(host, data) {
     };
     actions.append(snooze);
     const canArchive = Array.isArray(item.actions) && item.actions.includes("archive");
-    const [primaryLabel, primaryAria] = item.kind === "reminder"
-      ? ["✓", "Mark reminder done"]
-      : canArchive
-        ? ["Archive", "Archive in app"]
-        : ["×", "Clear from For you"];
-    const done = el("button", "fy-btn", primaryLabel);
+    if (canArchive) {
+      const archive = el("button", "fy-btn", "Archive");
+      archive.type = "button";
+      archive.setAttribute("aria-label", "Archive in app");
+      archive.onclick = () => {
+        row.remove();
+        api(host, "/for-you/act", { method: "POST", body: { id: item.id, action: "archive" } })
+          .catch(show)
+          .finally(() => loadForYou(host, null, false));
+      };
+      actions.append(archive);
+    }
+    const done = el("button", "fy-btn", "✓");
     done.type = "button";
-    done.setAttribute("aria-label", primaryAria);
+    done.setAttribute("aria-label", "Mark done");
     done.onclick = () => {
       row.remove();
-      const [path, payload] = item.kind === "reminder"
-        ? ["/for-you/done", { id: item.id }]
-        : canArchive
-          ? ["/for-you/act", { id: item.id, action: "archive" }]
-          : ["/for-you/dismiss", { id: item.id }];
-      api(host, path, { method: "POST", body: payload })
+      api(host, "/for-you/done", { method: "POST", body: { id: item.id } })
         .catch(show)
         .finally(() => loadForYou(host, null, false));
     };
@@ -630,12 +632,18 @@ function renderForYou(host, data) {
   });
   if (recentActions.length) {
     const handled = el("details", "fy-handled");
-    handled.append(el("summary", "", `Handled by Ghost · ${recentActions.length}`));
+    handled.append(el("summary", "", `Handled · ${recentActions.length}`));
     for (const act of recentActions.slice(0, 8)) {
       const row = el("div", "fy-act-row");
       const info = el("div", "fy-body");
       const pct = Math.round((Number(act.confidence) || 0) * 100);
-      const status = act.undone ? `Undone · ${act.source}` : act.dryRun ? `Would ${act.action} · ${act.source} · ${pct}%` : `${act.action} · ${act.source} · ${pct}%`;
+      const status = act.undone
+        ? `Undone · ${act.source}`
+        : act.dryRun
+          ? `Would ${act.action} · ${act.source} · ${pct}%`
+          : act.action === "done"
+            ? `Done · ${act.source}`
+            : `${act.action} · ${act.source} · ${pct}%`;
       info.append(el("span", "fy-title", act.title || ""), el("span", "fy-sub", status));
       const btns = el("div", "fy-actions");
       if (act.dryRun && !act.undone) {

@@ -382,7 +382,7 @@ BarWidget {
     }
   }
   // Curated For you items (`ghost for-you --json`), loaded when the card opens, ranked by freshness × importance,
-  // with direct Open, visible Ask Ghost prefill, 24h Snooze, honest capability icons (complete / archive / clear), Refresh, and Undo ledger.
+  // with direct Open, visible Ask Ghost prefill, 24h Snooze, Archive (when configured), universal Mark done, Refresh, and Undo ledger.
   property var forYouItems: []
   property var forYouActions: []
   property bool forYouActionsOpen: false
@@ -392,6 +392,10 @@ BarWidget {
   function validForYouAction(name) {
     var clean = String(name || "").trim()
     return ["archive", "spam", "trash", "block"].indexOf(clean) !== -1 ? clean : ""
+  }
+  function validForYouLoggedAction(name) {
+    var clean = String(name || "").trim()
+    return clean === "done" ? "done" : validForYouAction(clean)
   }
   function parseForYou(text) {
     var kept = [], logged = [], all = 0
@@ -420,7 +424,7 @@ BarWidget {
       for (var j = 0; Array.isArray(actions) && j < actions.length && logged.length < 8; j++) {
         var act = actions[j] && typeof actions[j] === "object" ? actions[j] : {}
         var actId = root.clipped(act.id, 64)
-        var actName = root.validForYouAction(act.action)
+        var actName = root.validForYouLoggedAction(act.action)
         if (actId === "" || actName === "") continue
         var conf = Math.max(0, Math.min(100, Math.round((Number(act.confidence) || 0) * 100)))
         logged.push({
@@ -452,7 +456,10 @@ BarWidget {
     if (forYouCount === 0) {
       forYouItems = []
       forYouMore = 0
-      if (popupOpen && hoverPreview && !hasHoverContent && forYouActions.length === 0) close()
+      if (popupOpen && !updatingItem.running && itemQueue.length === 0) {
+        if (hoverPreview && !hasHoverContent && forYouActions.length === 0) close()
+        else loadingForYou.running = true
+      }
     } else if (popupOpen) {
       loadingForYou.running = true
     }
@@ -518,30 +525,22 @@ BarWidget {
     updatingItem.lastErr = ""
     updatingItem.command = next.op === "snooze"
       ? ["ghost", "for-you", "snooze", "-q", "--", next.id]
-      : next.op === "done"
-        ? ["ghost", "for-you", "done", "-q", "--", next.id]
-        : next.op === "archive"
-          ? ["ghost", "for-you", "act", "-q", "--", next.id, "archive"]
-          : ["ghost", "for-you", "dismiss", "-q", "--", next.id]
+      : next.op === "archive"
+        ? ["ghost", "for-you", "act", "-q", "--", next.id, "archive"]
+        : ["ghost", "for-you", "done", "-q", "--", next.id]
     updatingItem.running = true
   }
-  function doneForYou(id, kind, canArchive) {
+  function queueForYou(id, op) {
     var clean = cleanForYouId(id)
     if (clean === "") return
     forYouError = ""
     root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
-    var op = kind === "reminder" ? "done" : canArchive ? "archive" : "dismiss"
     itemQueue = itemQueue.concat([{ id: clean, op: op }])
     drainItemQueue()
   }
-  function snoozeForYou(id) {
-    var clean = cleanForYouId(id)
-    if (clean === "") return
-    forYouError = ""
-    root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
-    itemQueue = itemQueue.concat([{ id: clean, op: "snooze" }])
-    drainItemQueue()
-  }
+  function doneForYou(id) { queueForYou(id, "done") }
+  function archiveForYou(id) { queueForYou(id, "archive") }
+  function snoozeForYou(id) { queueForYou(id, "snooze") }
   Process {
     id: actingForYou
     property bool failed: false

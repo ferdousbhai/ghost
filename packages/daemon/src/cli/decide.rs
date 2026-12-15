@@ -148,6 +148,7 @@ struct SourceAuditStats {
     auto_acted: usize,
     undone: usize,
     dismissed: usize,
+    done: usize,
     manual: usize,
     borderline: usize,
 }
@@ -157,7 +158,7 @@ fn is_borderline(entry: &DecisionAuditEntry) -> bool {
 }
 
 fn is_owner_correction(entry: &DecisionAuditEntry) -> bool {
-    entry.outcome.as_deref() == Some("undone") || (entry.kept && entry.outcome.is_some())
+    entry.outcome.as_deref() == Some("undone") || (entry.kept && matches!(entry.outcome.as_deref(), Some(o) if o != "done"))
 }
 
 /// Pick a stratified sample prioritizing undone auto-actions, dismissed kept items, borderline scores,
@@ -184,7 +185,7 @@ fn stratified_audit_sample(entries: &[DecisionAuditEntry], limit: usize) -> Vec<
     let hidden_cap = (limit / 2).max(1);
     let borderline_cap = (limit / 3).max(1);
     take_matching(&|e| e.outcome.as_deref() == Some("undone"), limit);
-    take_matching(&|e| e.kept && e.outcome.is_some(), limit);
+    take_matching(&|e| e.kept && matches!(e.outcome.as_deref(), Some(o) if o != "done"), limit);
     take_matching(&is_borderline, borderline_cap);
     take_matching(&|e| !e.kept || e.auto_action.is_some(), hidden_cap);
     take_matching(&|_| true, limit);
@@ -259,6 +260,7 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
             match entry.outcome.as_deref() {
                 Some("undone") => bucket.undone += 1,
                 Some("dismissed") => bucket.dismissed += 1,
+                Some("done") => bucket.done += 1,
                 Some(other) if other.starts_with("manual_") => bucket.manual += 1,
                 _ => {}
             }
@@ -406,6 +408,7 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
                     "autoActed": s.auto_acted,
                     "undone": s.undone,
                     "dismissed": s.dismissed,
+                    "done": s.done,
                     "manual": s.manual,
                     "borderline": s.borderline,
                 }),
@@ -423,6 +426,7 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         "autoActed": total_stats.auto_acted,
         "undone": total_stats.undone,
         "dismissed": total_stats.dismissed,
+        "done": total_stats.done,
         "manual": total_stats.manual,
         "borderline": total_stats.borderline,
         "bySource": source_summary,
@@ -438,13 +442,14 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
             return Rendered::Both { human: "No local decision-audit entries recorded yet.\n".to_string(), quiet: "0\n".to_string() };
         }
         let mut out = format!(
-            "Decision audit: {} scored ({} kept, {} filtered, {} auto-acted, {} undone, {} dismissed, {} manual, {} borderline)\n",
+            "Decision audit: {} scored ({} kept, {} filtered, {} auto-acted, {} undone, {} dismissed, {} done, {} manual, {} borderline)\n",
             total_stats.total,
             total_stats.kept,
             total_stats.filtered,
             total_stats.auto_acted,
             total_stats.undone,
             total_stats.dismissed,
+            total_stats.done,
             total_stats.manual,
             total_stats.borderline,
         );

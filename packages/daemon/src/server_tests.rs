@@ -605,12 +605,29 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     std::fs::write(docs.join("Notes/Ferry.md"), "# Ferry\nMoved to 10:30 from south pier.\n").unwrap();
     assert!(daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
 
-    // Completing a reminder ticks `- [ ]` to `- [x]` atomically and drops it from For you.
+    // Completing a reminder ticks `- [ ]` to `- [x]` atomically, records an undoable `"done"` entry,
+    // drops it from For you, and reverses cleanly via `/api/for-you/undo` and `/api/for-you/done { undo: true }`.
     let done = daemon.post("/api/for-you/done", &json!({ "id": reminder_id }));
-    assert_eq!((done.status, done.json()["ok"].clone()), (200, json!(true)));
+    assert_eq!((done.status, done.json()["ok"].clone(), done.json()["done"].clone()), (200, json!(true), json!(true)));
+    let done_act_id = done.json()["entry"]["id"].as_str().unwrap().to_string();
+    assert_eq!((done.json()["entry"]["action"].as_str(), done.json()["entry"]["canUndo"].as_bool()), (Some("done"), Some(true)));
     assert_eq!(std::fs::read_to_string(docs.join("Reminders/Trips.md")).unwrap(), format!("- [x] Confirm ferry tickets 📅 {today}\n"));
     assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == reminder_id));
     assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": reminder_id })).status, 404);
+    let undo_rem = daemon.post("/api/for-you/undo", &json!({ "id": done_act_id }));
+    assert_eq!((undo_rem.status, undo_rem.json()["entry"]["undone"].clone()), (200, json!(true)));
+    assert_eq!(std::fs::read_to_string(docs.join("Reminders/Trips.md")).unwrap(), format!("- [ ] Confirm ferry tickets 📅 {today}\n"));
+    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == reminder_id));
+    assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": reminder_id })).status, 200);
+
+    // Checking off a non-reminder item (note) clears it by fingerprint, records an undoable `"done"` entry,
+    // and restores cleanly via `done { undo: true }`.
+    let note_done = daemon.post("/api/for-you/done", &json!({ "id": "note:Ferry.md" }));
+    assert_eq!((note_done.status, note_done.json()["done"].clone()), (200, json!(true)));
+    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+    let note_undone = daemon.post("/api/for-you/done", &json!({ "id": "note:Ferry.md", "undo": true }));
+    assert_eq!((note_undone.status, note_undone.json()["done"].clone(), note_undone.json()["changed"].clone()), (200, json!(false), json!(true)));
+    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
 
     // End-to-end declarative action + undo via HTTP against a configured source in config.json.
     let act_script = daemon.root.join("act.sh");

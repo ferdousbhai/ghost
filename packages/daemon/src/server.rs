@@ -634,10 +634,10 @@ impl Shared {
                     return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
                 }
                 let clean = id.trim();
-                if host.complete_for_you_reminder(clean)? {
-                    ok(json!({ "ok": true, "id": clean }))
-                } else {
-                    Err(GhostError::new("not_found", format!("No open reminder matches {clean}."), 404))
+                let undo = body.get("undo").and_then(Value::as_bool).unwrap_or(false);
+                match host.complete_for_you(clean, undo)? {
+                    crate::for_you::DoneOutcome::Done(entry) => ok(json!({ "ok": true, "id": clean, "done": true, "entry": entry.to_json() })),
+                    crate::for_you::DoneOutcome::Undone { changed } => ok(json!({ "ok": true, "id": clean, "done": false, "changed": changed })),
                 }
             }
             Route::ForYouAct => {

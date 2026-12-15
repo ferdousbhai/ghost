@@ -72,6 +72,7 @@ Column {
     if (name === "spam") return card.words.t("action.spam")
     if (name === "trash") return card.words.t("action.trash")
     if (name === "block") return card.words.t("action.block")
+    if (name === "done") return card.words.t("action.done")
     return ""
   }
 
@@ -116,7 +117,7 @@ Column {
     }
   }
 
-  // Rounded-square icon action button shown on For you row hover (Ask Ghost, Snooze 24h, Done/Archive/Dismiss).
+  // Rounded-square icon action button shown on For you row hover (Ask Ghost, Snooze 24h, Archive, Mark done).
   component IconTile: Rectangle {
     id: tile
     required property string glyph
@@ -148,7 +149,7 @@ Column {
   }
 
   // One curated For you row: full-width clickable body (opens in app/browser/editor, or prefills ghost-bar
-  // if no direct open target exists), and hover-revealed Ask Ghost, Snooze (24h), and Done/Archive/Dismiss icons.
+  // if no direct open target exists), and hover-revealed Ask Ghost, Snooze (24h), Archive (when configured), and Mark done icons.
   component ForYouRow: Item {
     id: fyRow
     required property var item
@@ -240,15 +241,21 @@ Column {
         tooltip: card.words.t("card.foryou.snooze")
         onClicked: if (fyRow.entry.id) card.widget.snoozeForYou(fyRow.entry.id)
       }
-      // Honest capability icon: ✓ completes a reminder, 󱉚 archives in the app, × clears from For you only.
+      // Archive in app: shown only for sources that configure a native archive action.
+      IconTile {
+        visible: fyHover.hovered && fyRow.entry.canArchive === true
+        anchors.verticalCenter: parent.verticalCenter
+        glyph: "󱉚"
+        tooltip: card.words.t("card.foryou.archive")
+        onClicked: if (fyRow.entry.id) card.widget.archiveForYou(fyRow.entry.id)
+      }
+      // Mark done: ticks off a Markdown reminder or checks off any item handled on your own (undoable).
       IconTile {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
-        glyph: fyRow.entry.kind === "reminder" ? "󰄬" : fyRow.entry.canArchive === true ? "󱉚" : "󰅖"
-        tooltip: fyRow.entry.kind === "reminder" ? card.words.t("card.foryou.done")
-          : fyRow.entry.canArchive === true ? card.words.t("card.foryou.archive")
-          : card.words.t("card.foryou.dismiss")
-        onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id, fyRow.entry.kind, fyRow.entry.canArchive === true)
+        glyph: "󰄬"
+        tooltip: card.words.t("card.foryou.done")
+        onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id)
       }
     }
   }
@@ -801,7 +808,7 @@ Column {
       font.pixelSize: Style.font.caption
       opacity: card.faint
     }
-    // Collapsible Handled by Ghost drawer: recent auto-executed and shadow-mode (dryRun) actions with Apply/Undo.
+    // Collapsible Handled drawer: recent owner check-offs, auto-executed actions, and shadow-mode (dryRun) proposals with Apply/Undo.
     Column {
       visible: card.widget.forYouActions.length > 0
       width: parent.width
@@ -873,7 +880,9 @@ Column {
                 ? card.words.t("card.foryou.undone").arg(actRow.modelData.source)
                 : actRow.modelData.dryRun
                   ? card.words.t("card.foryou.would").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
-                  : card.words.t("card.foryou.acted").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
+                  : actRow.modelData.action === "done"
+                    ? card.words.t("card.foryou.actedPlain").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source)
+                    : card.words.t("card.foryou.acted").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
               font.pixelSize: Style.font.caption
               opacity: card.faint
             }

@@ -2026,7 +2026,8 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
         }
         "POST /api/for-you/done" => {
             let id = request.body.as_ref().and_then(|b| b["id"].as_str()).unwrap_or("");
-            responder.json(200, &json!({ "ok": true, "id": id }))
+            let undo = request.body.as_ref().and_then(|b| b["undo"].as_bool()).unwrap_or(false);
+            responder.json(200, &json!({ "ok": true, "id": id, "done": !undo, "changed": true }))
         }
         "POST /api/for-you/act" => {
             let body = request.body.as_ref().unwrap();
@@ -2040,7 +2041,8 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
             200,
             &json!({
                 "actions": [
-                    { "id": "act-1234", "itemId": "source:mail:1", "source": "mail", "action": "archive", "title": "Receipt", "from": "Uber", "confidence": 0.94, "dryRun": true, "undone": false, "canUndo": false, "at": 1000 }
+                    { "id": "act-1234", "itemId": "source:mail:1", "source": "mail", "action": "archive", "title": "Receipt", "from": "Uber", "confidence": 0.94, "dryRun": true, "undone": false, "canUndo": false, "at": 1000 },
+                    { "id": "act-5678", "itemId": "source:gcal:e1", "source": "gcal", "action": "done", "title": "Pak Kadek", "from": "", "confidence": 1.0, "dryRun": false, "undone": false, "canUndo": true, "at": 2000 }
                 ]
             }),
         ),
@@ -2095,6 +2097,9 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     let done = daemon.run(&["for-you", "done", "reminder:Trips:12345678"]);
     assert_eq!((done.code, done.stdout.as_str()), (0, "Completed reminder:Trips:12345678.\n"), "{}", done.stderr);
     assert_eq!(daemon.requests().last(), Some(&sent("POST /api/for-you/done", json!({ "id": "reminder:Trips:12345678" }))));
+    let done_undo = daemon.run(&["for-you", "done", "reminder:Trips:12345678", "--undo"]);
+    assert_eq!((done_undo.code, done_undo.stdout.as_str()), (0, "Restored reminder:Trips:12345678.\n"), "{}", done_undo.stderr);
+    assert_eq!(daemon.requests().last(), Some(&sent("POST /api/for-you/done", json!({ "id": "reminder:Trips:12345678", "undo": true }))));
 
     let acted = daemon.run(&["for-you", "act", "source:mail:1", "archive"]);
     assert_eq!((acted.code, acted.stdout.as_str()), (0, "Ran archive on source:mail:1 (act-1234).\n"), "{}", acted.stderr);
@@ -2107,6 +2112,7 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     let log = daemon.run(&["for-you", "log"]);
     assert_eq!(log.code, 0, "{}", log.stderr);
     assert!(log.stdout.contains("[would archive · mail · 94%] Uber: Receipt  (act-1234)"), "{}", log.stdout);
+    assert!(log.stdout.contains("[done · gcal] Pak Kadek  (act-5678)"), "{}", log.stdout);
 
     let dismissed = daemon.run(&["for-you", "dismiss", "worker:deploy"]);
     assert_eq!((dismissed.code, dismissed.stdout.as_str()), (0, "Dismissed worker:deploy.\n"));
@@ -2363,6 +2369,28 @@ fn decide_audit_reports_local_corrections_redacts_json_diffs_against_teacher_and
             "outcome": "dismissed",
             "outcomeAt": 1_700_000_200_000i64
         }),
+        json!({
+            "fingerprint": "fp-done-3",
+            "itemId": "source:gcal:e1",
+            "kind": "source",
+            "source": "gcal",
+            "title": "Pak Kadek",
+            "from": "owner@example.com",
+            "snippet": "Meeting",
+            "model": "llama.cpp/ghost-decision-0.8b",
+            "scoredAt": 1_700_000_000_002i64,
+            "state": { "today": "2026-12-14", "kind": "source", "source": "gcal", "from": "owner@example.com", "title": "Pak Kadek", "snippet": "Meeting" },
+            "keep": 0.90,
+            "action": "fyi",
+            "confidence": 0.92,
+            "autoClear": 0.01,
+            "priority": 2.4,
+            "safetyRisk": 0.95,
+            "blockProb": 0.01,
+            "kept": true,
+            "outcome": "done",
+            "outcomeAt": 1_700_000_300_000i64
+        }),
     ]));
 
     let store = audit_entries.clone();
@@ -2380,10 +2408,10 @@ fn decide_audit_reports_local_corrections_redacts_json_diffs_against_teacher_and
         _ => unexpected(responder),
     });
 
-    // 1. Local summary surfaces both owner corrections (no teacher network calls).
+    // 1. Local summary surfaces both owner corrections and counts owner `done` separately (not as a correction).
     let local = daemon.run(&["decide", "audit"]);
     assert_eq!(local.code, 0, "{}", local.stderr);
-    assert!(local.stdout.contains("Decision audit: 2 scored (1 kept, 1 filtered, 1 auto-acted, 1 undone, 1 dismissed"), "{}", local.stdout);
+    assert!(local.stdout.contains("Decision audit: 3 scored (2 kept, 1 filtered, 1 auto-acted, 1 undone, 1 dismissed, 1 done"), "{}", local.stdout);
     assert!(local.stdout.contains("Owner corrections (2):"), "{}", local.stdout);
     assert!(local.stdout.contains("Stripe webhook delivery failed"), "{}", local.stdout);
 
@@ -2391,8 +2419,10 @@ fn decide_audit_reports_local_corrections_redacts_json_diffs_against_teacher_and
     let red = daemon.run(&["decide", "audit", "--redact", "--json"]);
     assert_eq!(red.code, 0, "{}", red.stderr);
     let red_json: Value = serde_json::from_str(&red.stdout).unwrap();
-    assert_eq!(red_json["total"], 2);
+    assert_eq!(red_json["total"], 3);
     assert_eq!(red_json["undone"], 1);
+    assert_eq!(red_json["done"], 1);
+    assert_eq!(red_json["corrections"].as_array().unwrap().len(), 2);
     assert!(red_json["entries"][0].get("title").is_none() && red_json["entries"][0].get("state").is_none());
 
     // 3. `--teacher` shadow diff against a mock local google/gemini-decision-1 endpoint detects both silent FN & unsafe auto-clear.
@@ -2406,6 +2436,15 @@ fn decide_audit_reports_local_corrections_redacts_json_diffs_against_teacher_and
                 "loss_risk": { "type": "noul", "noul": 0.96 },
                 "block_sender": { "type": "noul", "noul": 0.01 },
                 "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+            })
+        } else if raw.contains("Pak Kadek") {
+            json!({
+                "needs_attention": { "type": "noul", "noul": 0.90 },
+                "action": { "type": "choice", "choice": "fyi", "probabilities": { "handle": 0.05, "fyi": 0.92, "dismiss": 0.01, "archive": 0.01, "junk": 0.01 }, "confidence": 0.92 },
+                "auto_clear": { "type": "noul", "noul": 0.01 },
+                "loss_risk": { "type": "noul", "noul": 0.95 },
+                "block_sender": { "type": "noul", "noul": 0.01 },
+                "priority": { "type": "score", "score": 2.4, "confidence": 0.9 }
             })
         } else {
             json!({
@@ -2426,7 +2465,7 @@ fn decide_audit_reports_local_corrections_redacts_json_diffs_against_teacher_and
     let diff = run_with(&["decide", "audit", "--teacher", "--json"], &env, &daemon.dir, piped(""));
     assert_eq!(diff.code, 0, "{}", diff.stderr);
     let diff_json: Value = serde_json::from_str(&diff.stdout).unwrap();
-    assert_eq!(diff_json["teacher"]["sampled"], 2);
+    assert_eq!(diff_json["teacher"]["sampled"], 3);
     assert_eq!(diff_json["teacher"]["silentFalseNegatives"], 1);
     assert_eq!(diff_json["teacher"]["falsePositiveKeeps"], 1);
     assert_eq!(diff_json["teacher"]["unsafeAutoClears"], 1);
@@ -2434,7 +2473,7 @@ fn decide_audit_reports_local_corrections_redacts_json_diffs_against_teacher_and
     // 4. `--clear` empties the audit buffer.
     let cleared = daemon.run(&["decide", "audit", "--clear"]);
     assert_eq!(cleared.code, 0, "{}", cleared.stderr);
-    assert!(cleared.stdout.contains("Cleared 2 local decision-audit entries."), "{}", cleared.stdout);
+    assert!(cleared.stdout.contains("Cleared 3 local decision-audit entries."), "{}", cleared.stdout);
     let after = daemon.run(&["decide", "audit", "-q"]);
     assert_eq!(after.stdout, "0\n");
 }

@@ -401,6 +401,7 @@ pub struct ActionEntry {
     pub undone: bool,
     pub can_undo: bool,
     pub at: i64,
+    pub member_ids: Vec<String>,
 }
 
 impl ActionEntry {
@@ -422,11 +423,16 @@ impl ActionEntry {
         if let Some(addr) = &self.from_address {
             obj["fromAddress"] = Value::String(addr.clone());
         }
+        if !self.member_ids.is_empty() {
+            obj["memberIds"] = json!(self.member_ids);
+        }
         obj
     }
 
     fn from_json(value: &Value) -> Option<Self> {
         let s = |key: &str| value[key].as_str().map(str::to_string);
+        let member_ids =
+            value["memberIds"].as_array().map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         Some(Self {
             id: s("id")?,
             item_id: s("itemId")?,
@@ -441,8 +447,16 @@ impl ActionEntry {
             undone: value["undone"].as_bool().unwrap_or(false),
             can_undo: value["canUndo"].as_bool().unwrap_or(false),
             at: value["at"].as_i64().unwrap_or(0),
+            member_ids,
         })
     }
+}
+
+/// Outcome of `POST /api/for-you/done` (`undo: false` marks done; `undo: true` restores).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DoneOutcome {
+    Done(Box<ActionEntry>),
+    Undone { changed: bool },
 }
 
 /// Failure modes when executing or reversing a declarative source action.
@@ -622,9 +636,11 @@ impl Snapshot {
 struct State {
     scores: HashMap<String, CachedScore>,
     dismissed: HashMap<String, String>,
+    done: HashMap<String, String>,
     snoozed: HashMap<String, i64>,
     first_seen: HashMap<String, i64>,
     fingerprints: HashMap<String, String>,
+    collapsed_members: HashMap<String, Vec<String>>,
     posted: Vec<PostedItem>,
     polled: BTreeMap<String, Vec<Candidate>>,
     action_log: Vec<ActionEntry>,
@@ -822,18 +838,19 @@ fn reminder_id_for_line(list: &str, rest: &str) -> Option<(String, String, Optio
     Some((format!("reminder:{list}:{}", &hash[..8]), title, due))
 }
 
-/// Atomically tick off one open reminder (`- [ ] ` → `- [x] `) inside `<documents>/Reminders/*.md`.
+/// Atomically flip one reminder checkbox (`- [ ] ` <-> `- [x] `) inside `<documents>/Reminders/*.md`.
 /// Refuses symlinks and preserves file permissions, indentation, and every other line.
-pub fn tick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
-    let Some(rest) = id.strip_prefix("reminder:") else { return Ok(false) };
-    let Some((list, _hash)) = rest.rsplit_once(':') else { return Ok(false) };
+/// Returns `Ok(Some((list, title)))` when a matching checkbox was updated, or `Ok(None)` when absent.
+fn set_reminder_checked(documents: &Path, id: &str, checked: bool) -> Result<Option<(String, String)>, String> {
+    let Some(rest) = id.strip_prefix("reminder:") else { return Ok(None) };
+    let Some((list, _hash)) = rest.rsplit_once(':') else { return Ok(None) };
     if list.is_empty() || list.starts_with('.') || list.contains('/') || list.contains('\\') {
-        return Ok(false);
+        return Ok(None);
     }
     let dir = documents.join("Reminders");
     let dir_meta = match std::fs::symlink_metadata(&dir) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("Cannot inspect Reminders directory: {err}")),
     };
     if !dir_meta.file_type().is_dir() {
@@ -842,7 +859,7 @@ pub fn tick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
     let file_path = dir.join(format!("{list}.md"));
     let meta = match std::fs::symlink_metadata(&file_path) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("Cannot inspect reminder file: {err}")),
     };
     if !meta.file_type().is_file() {
@@ -853,29 +870,32 @@ pub fn tick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
     }
     let raw = std::fs::read_to_string(&file_path).map_err(|err| format!("Cannot read reminder file: {err}"))?;
     let mut updated = String::with_capacity(raw.len());
-    let mut matched = false;
+    let mut matched_title: Option<String> = None;
     for chunk in raw.split_inclusive('\n') {
-        if !matched {
+        if matched_title.is_none() {
             let line_no_nl = chunk.trim_end_matches(['\r', '\n']);
             let trimmed = line_no_nl.trim_start();
             let indent = line_no_nl.len() - trimmed.len();
-            if let Some(body) = trimmed.strip_prefix("- [ ] ")
-                && reminder_id_for_line(list, body).is_some_and(|(cand_id, _, _)| cand_id == id)
+            let body =
+                if checked { trimmed.strip_prefix("- [ ] ") } else { trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] ")) };
+            if let Some(body) = body
+                && let Some((cand_id, title, _)) = reminder_id_for_line(list, body)
+                && cand_id == id
             {
                 let suffix = &chunk[line_no_nl.len()..];
                 updated.push_str(&line_no_nl[..indent]);
-                updated.push_str("- [x] ");
+                updated.push_str(if checked { "- [x] " } else { "- [ ] " });
                 updated.push_str(body);
                 updated.push_str(suffix);
-                matched = true;
+                matched_title = Some(title);
                 continue;
             }
         }
         updated.push_str(chunk);
     }
-    if !matched {
-        return Ok(false);
-    }
+    let Some(title) = matched_title else {
+        return Ok(None);
+    };
     let temp = dir.join(format!(".{list}.md.tmp.{}", crate::random::uuid()));
     let write_res = (|| -> std::io::Result<()> {
         use std::io::Write;
@@ -889,7 +909,20 @@ pub fn tick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
         let _ = std::fs::remove_file(&temp);
         return Err(format!("Cannot update reminder file: {err}"));
     }
-    Ok(true)
+    Ok(Some((list.to_string(), title)))
+}
+
+/// Atomically tick off one open reminder (`- [ ] ` -> `- [x] `) inside `<documents>/Reminders/*.md`.
+/// Refuses symlinks and preserves file permissions, indentation, and every other line.
+#[cfg(test)]
+pub fn tick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
+    set_reminder_checked(documents, id, true).map(|hit| hit.is_some())
+}
+
+/// Atomically re-open one ticked reminder (`- [x] ` -> `- [ ] `) inside `<documents>/Reminders/*.md`.
+#[cfg(test)]
+pub fn untick_reminder(documents: &Path, id: &str) -> Result<bool, String> {
+    set_reminder_checked(documents, id, false).map(|hit| hit.is_some())
 }
 
 fn read_utf8_capped(path: &Path, max_bytes: u64) -> Option<String> {
@@ -1242,6 +1275,48 @@ fn inbox_open_target(item: &InboxItem) -> Option<OpenTarget> {
     }
 }
 
+fn is_reminder_source(source: &str, open: Option<&OpenTarget>) -> bool {
+    matches!(source, "reminders" | "icloud-reminders")
+        || matches!(open, Some(OpenTarget::App { app, id }) if app == "icloud" && id.starts_with("reminders:"))
+}
+
+fn strip_reminder_due_suffix(title_lower: &str) -> &str {
+    for marker in [" · due", " · overdue"] {
+        if let Some((head, _)) = title_lower.rsplit_once(marker) {
+            return head.trim_end();
+        }
+    }
+    title_lower
+}
+
+/// True when a watcher or polled reminder title matches a Markdown `Reminders/*.md` title,
+/// accounting for `icloud reminders watch`'s `" · due <time>"` suffix and 160-char ellipsis truncation.
+fn reminder_title_matches(candidate_lower: &str, rem_title_lower: &str) -> bool {
+    if candidate_lower.is_empty() || rem_title_lower.is_empty() {
+        return false;
+    }
+    let cand = strip_reminder_due_suffix(candidate_lower);
+    if cand == rem_title_lower {
+        return true;
+    }
+    if cand.strip_prefix(rem_title_lower).is_some_and(|rest| rest.starts_with(" · ")) {
+        return true;
+    }
+    if let Some(stem) = cand.strip_suffix('…').map(str::trim_end)
+        && stem.chars().count() >= 20
+        && rem_title_lower.starts_with(stem)
+    {
+        return true;
+    }
+    if let Some(stem) = rem_title_lower.strip_suffix('…').map(str::trim_end)
+        && stem.chars().count() >= 20
+        && cand.starts_with(stem)
+    {
+        return true;
+    }
+    false
+}
+
 /// Gather all current candidates across posted items, polled sources, inbox, Reminders, and recent Notes.
 #[cfg(test)]
 pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &[Candidate], posted: &[PostedItem]) -> Vec<Candidate> {
@@ -1278,12 +1353,44 @@ fn collect_candidates_cached(
         }
     }
 
+    // Index open and completed `Reminders/*.md` titles first so tickable local reminders always win over
+    // duplicate due-time watcher alerts or polled `reminders` snapshots, and completed `- [x]` reminders
+    // never resurface from stale watcher/polled copies.
+    let mut reminder_by_list: HashMap<String, Vec<String>> = HashMap::new();
+    let mut all_reminder_titles: Vec<String> = Vec::new();
+    let (open_reminders, done_reminders) = collect_reminders_cached(documents, cache);
+    for (list_lower, norm_title) in done_reminders {
+        reminder_by_list.entry(list_lower).or_default().push(norm_title.clone());
+        all_reminder_titles.push(norm_title);
+    }
+    for reminder in &open_reminders {
+        let norm_title = reminder.title.to_ascii_lowercase();
+        reminder_by_list.entry(reminder.source.to_ascii_lowercase()).or_default().push(norm_title.clone());
+        all_reminder_titles.push(norm_title);
+    }
+    let matches_markdown_reminder = |source: &str, open: Option<&OpenTarget>, from_lower: &str, title_lower: &str| -> bool {
+        if title_lower.is_empty() {
+            return false;
+        }
+        if !from_lower.is_empty()
+            && reminder_by_list.get(from_lower).is_some_and(|titles| titles.iter().any(|t| reminder_title_matches(title_lower, t)))
+        {
+            return true;
+        }
+        is_reminder_source(source, open) && all_reminder_titles.iter().any(|t| reminder_title_matches(title_lower, t))
+    };
+
     // Polled sources come before `events` inbox items so live snapshot items (with actions & automatic removal)
     // win whenever both a `watch` stream and a `sources` poll cover the same mailbox or service.
     let mut polled_open: HashSet<String> = HashSet::new();
     let mut polled_raw_ids: HashSet<String> = HashSet::new();
     let mut polled_title_from: HashSet<(String, String)> = HashSet::new();
     for item in polled {
+        if is_reminder_source(&item.source, item.open.as_ref())
+            && matches_markdown_reminder(&item.source, item.open.as_ref(), &item.from.to_ascii_lowercase(), &item.title.to_ascii_lowercase())
+        {
+            continue;
+        }
         if seen_ids.insert(item.id.clone()) {
             if let Some(open) = &item.open {
                 polled_open.insert(match open {
@@ -1302,21 +1409,8 @@ fn collect_candidates_cached(
         }
     }
 
-    // Open Reminders come before `events` inbox items so tickable `Reminders/*.md` entries win over
-    // duplicate due-time alerts emitted by `icloud reminders watch`; completed `- [x]` titles are also
-    // indexed so ticked-off reminders never resurface from stale watcher entries.
-    let mut reminder_titles: HashSet<String> = HashSet::new();
-    let mut reminder_list_titles: HashSet<(String, String)> = HashSet::new();
-    let (open_reminders, done_reminders) = collect_reminders_cached(documents, cache);
-    for (list_lower, norm_title) in done_reminders {
-        reminder_list_titles.insert((list_lower, norm_title.clone()));
-        reminder_titles.insert(norm_title);
-    }
     for reminder in open_reminders {
         if seen_ids.insert(reminder.id.clone()) {
-            let norm_title = reminder.title.to_ascii_lowercase();
-            reminder_list_titles.insert((reminder.source.to_ascii_lowercase(), norm_title.clone()));
-            reminder_titles.insert(norm_title);
             all.push(reminder);
         }
     }
@@ -1337,9 +1431,7 @@ fn collect_candidates_cached(
         let dup_polled = open_key.as_ref().is_some_and(|k| polled_open.contains(k))
             || polled_raw_ids.contains(&item.id)
             || (!from.is_empty() && !title.is_empty() && polled_title_from.contains(&(norm_title.clone(), norm_from.clone())));
-        let dup_reminder = !title.is_empty()
-            && (reminder_list_titles.contains(&(norm_from, norm_title.clone()))
-                || (item.source == "reminders" && reminder_titles.contains(&norm_title)));
+        let dup_reminder = matches_markdown_reminder(&item.source, open.as_ref(), &norm_from, &norm_title);
         if dup_polled || dup_reminder {
             continue;
         }
@@ -1747,9 +1839,11 @@ fn thread_subject_key(title: &str) -> Option<String> {
 
 /// Collapse repeated identical-series notifications within the same `(kind, source, from)` and split
 /// email threads sharing the same normalized subject within `(kind, source)` onto the newest item,
-/// preserving distinct items untouched.
-fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
+/// preserving distinct items untouched. Also returns the collapsed member ids per representative item id
+/// so checking off a collapsed thread clears every folded member at once.
+fn collapse_series(items: Vec<ForYouItem>) -> (Vec<ForYouItem>, HashMap<String, Vec<String>>) {
     let mut kept: Vec<ForYouItem> = Vec::with_capacity(items.len());
+    let mut members_by_slot: Vec<Vec<String>> = Vec::with_capacity(items.len());
     let mut index_by_series: HashMap<(String, String, String, String), (usize, usize)> = HashMap::new();
     let mut index_by_subject: HashMap<(String, String, String), (usize, usize)> = HashMap::new();
     for item in items {
@@ -1760,6 +1854,7 @@ fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
             let key = (item.kind.clone(), item.source.clone(), item.from.to_ascii_lowercase(), base);
             if let Some((slot, extra)) = index_by_series.get_mut(&key) {
                 *extra += 1;
+                members_by_slot[*slot].push(item.id.clone());
                 if item.at > kept[*slot].at {
                     kept[*slot].id = item.id;
                     kept[*slot].title = item.title;
@@ -1778,6 +1873,7 @@ fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
             let key = (item.kind.clone(), item.source.clone(), subject);
             if let Some((slot, extra)) = index_by_subject.get_mut(&key) {
                 *extra += 1;
+                members_by_slot[*slot].push(item.id.clone());
                 if item.at > kept[*slot].at {
                     kept[*slot].id = item.id;
                     kept[*slot].title = item.title;
@@ -1794,6 +1890,7 @@ fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
             }
             index_by_subject.insert(key, (kept.len(), 0));
         }
+        members_by_slot.push(vec![item.id.clone()]);
         kept.push(item);
     }
     for (slot, extra) in index_by_series.into_values() {
@@ -1820,7 +1917,16 @@ fn collapse_series(items: Vec<ForYouItem>) -> Vec<ForYouItem> {
             }
         }
     }
-    kept
+    let mut collapsed_members = HashMap::new();
+    for (item, members) in kept.iter().zip(members_by_slot) {
+        if members.len() > 1 {
+            let others: Vec<String> = members.into_iter().filter(|m| m != &item.id).collect();
+            if !others.is_empty() {
+                collapsed_members.insert(item.id.clone(), others);
+            }
+        }
+    }
+    (kept, collapsed_members)
 }
 
 fn item_from_score(candidate: &Candidate, score: Option<&CachedScore>, sources: &BTreeMap<String, SourceConfig>) -> ForYouItem {
@@ -2058,6 +2164,13 @@ impl ForYou {
                     }
                 }
             }
+            if let Some(done) = saved["done"].as_object() {
+                for (id, fp) in done {
+                    if let Some(fp) = fp.as_str() {
+                        state.done.insert(id.clone(), fp.to_string());
+                    }
+                }
+            }
             if let Some(snoozed) = saved["snoozed"].as_object() {
                 for (id, until) in snoozed {
                     if let Some(until) = until.as_i64().filter(|t| *t > 0) {
@@ -2120,6 +2233,7 @@ impl ForYou {
         let now = clock::now_ms();
         let scores: Map<String, Value> = state.scores.iter().map(|(fp, score)| (fp.clone(), score.to_json())).collect();
         let dismissed: Map<String, Value> = state.dismissed.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
+        let done: Map<String, Value> = state.done.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
         let snoozed: Map<String, Value> =
             state.snoozed.iter().filter(|(_, until)| **until > now).map(|(id, until)| (id.clone(), json!(until))).collect();
         let first_seen: Map<String, Value> = state.first_seen.iter().map(|(id, ts)| (id.clone(), json!(ts))).collect();
@@ -2130,6 +2244,7 @@ impl ForYou {
         let body = json!({
             "scores": scores,
             "dismissed": dismissed,
+            "done": done,
             "snoozed": snoozed,
             "firstSeen": first_seen,
             "posted": state.posted.iter().map(PostedItem::to_json).collect::<Vec<_>>(),
@@ -2161,6 +2276,14 @@ impl ForYou {
             keys.sort();
             for key in keys.into_iter().take(extra) {
                 state.dismissed.remove(&key);
+            }
+        }
+        if state.done.len() > MAX_DISMISSED {
+            let extra = state.done.len() - MAX_DISMISSED;
+            let mut keys: Vec<String> = state.done.keys().cloned().collect();
+            keys.sort();
+            for key in keys.into_iter().take(extra) {
+                state.done.remove(&key);
             }
         }
         let now = clock::now_ms();
@@ -2356,8 +2479,9 @@ impl ForYou {
         state.posted.retain(|existing| existing.id != item.id);
         state.posted.insert(0, item.clone());
         state.posted.truncate(MAX_POSTED);
-        // Re-posting an updated item un-dismisses and un-snoozes it so the new update shows up.
+        // Re-posting an updated item un-dismisses, un-completes, and un-snoozes it so the new update shows up.
         state.dismissed.remove(&item.id);
+        state.done.remove(&item.id);
         state.snoozed.remove(&item.id);
         state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
         self.save(&state);
@@ -2423,18 +2547,127 @@ impl ForYou {
         true
     }
 
-    fn filter_dismissed(&self, candidates: Vec<Candidate>) -> Vec<Candidate> {
+    /// Check off any For you item as handled by the owner: atomically ticks `- [ ]` -> `- [x]` for
+    /// Markdown reminders, or remembers the item's fingerprint (plus any collapsed thread/series
+    /// members) so it stays cleared until content changes without mutating external apps. Always
+    /// appends an undoable `"done"` entry to the action ledger and records a `"done"` audit outcome.
+    pub fn complete(&self, id: &str, documents: &Path) -> Result<ActionEntry, ActError> {
+        let now = clock::now_ms();
+        let ticked_reminder = if id.starts_with("reminder:") { set_reminder_checked(documents, id, true).map_err(ActError::Failed)? } else { None };
+        let mut state = self.state.lock().unwrap();
+        let (source, title, from, from_address, fp_opt, member_ids) = if let Some((list, title)) = ticked_reminder {
+            (list, title, String::new(), None, None, Vec::new())
+        } else if let Some(item) = state.snapshot.items.iter().find(|i| i.id == id).cloned() {
+            let polled = state.polled.values().flatten().find(|c| c.id == id);
+            let fp = state
+                .fingerprints
+                .get(id)
+                .cloned()
+                .or_else(|| polled.map(|c| c.fingerprint.clone()))
+                .or_else(|| {
+                    state.posted.iter().find(|p| p.id == id).map(|p| fnv1a_hex(&["posted", &p.id, &p.kind, &p.source, &p.title, &p.from, &p.snippet]))
+                })
+                .or_else(|| state.decision_audit.iter().find(|e| e.item_id == id).map(|e| e.fingerprint.clone()))
+                .unwrap_or_else(|| "*".to_string());
+            let from_address = polled.and_then(|c| c.from_address.clone()).or_else(|| extract_email_addr(&item.from));
+            let members = state.collapsed_members.get(id).cloned().unwrap_or_default();
+            (item.source, item.title, item.from, from_address, Some(fp), members)
+        } else if let Some(cand) = state
+            .polled
+            .values()
+            .flatten()
+            .find(|c| c.id == id && state.done.get(id).is_none_or(|done_fp| done_fp != "*" && done_fp != &c.fingerprint))
+            .cloned()
+        {
+            let members = state.collapsed_members.get(id).cloned().unwrap_or_default();
+            (cand.source, cand.title, cand.from, cand.from_address, Some(cand.fingerprint), members)
+        } else if let Some((posted, fp)) = state.posted.iter().find_map(|p| {
+            if p.id != id {
+                return None;
+            }
+            let fp = fnv1a_hex(&["posted", &p.id, &p.kind, &p.source, &p.title, &p.from, &p.snippet]);
+            state.done.get(id).is_none_or(|done_fp| done_fp != "*" && done_fp != &fp).then(|| (p.clone(), fp))
+        }) {
+            let from_address = extract_email_addr(&posted.from);
+            (posted.source, posted.title, posted.from, from_address, Some(fp), Vec::new())
+        } else {
+            return Err(ActError::NotFound(format!("No open For you item matches {id}.")));
+        };
+        if let Some(ref fp) = fp_opt {
+            state.done.insert(id.to_string(), fp.clone());
+            for mid in &member_ids {
+                let mfp = state.fingerprints.get(mid).cloned().unwrap_or_else(|| "*".to_string());
+                state.done.insert(mid.clone(), mfp);
+                state.snoozed.remove(mid);
+            }
+        }
+        state.snoozed.remove(id);
+        if let Some(audit) = state.decision_audit.iter_mut().find(|e| fp_opt.as_deref() == Some(e.fingerprint.as_str()) || e.item_id == id) {
+            audit.outcome = Some("done".to_string());
+            audit.outcome_at = Some(now);
+        }
+        let entry = ActionEntry {
+            id: format!("act-{}", &crate::random::uuid()[..8]),
+            item_id: id.to_string(),
+            raw_id: String::new(),
+            source,
+            action: "done".to_string(),
+            title,
+            from,
+            from_address,
+            confidence: 1.0,
+            dry_run: false,
+            undone: false,
+            can_undo: true,
+            at: now,
+            member_ids,
+        };
+        state.snapshot.items.retain(|i| i.id != id);
+        state.action_log.insert(0, entry.clone());
+        state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+        state.snapshot.snoozed = active_snoozes(&state.snoozed, now);
+        Self::trim_caches(&mut state);
+        self.save(&state);
+        Ok(entry)
+    }
+
+    /// Restore an item previously marked done (unticking Markdown reminders and removing fingerprint
+    /// completion markers, plus any collapsed member ids recorded on its ledger entry).
+    pub fn uncomplete(&self, id: &str, documents: &Path) -> Result<bool, String> {
+        let unticked = if id.starts_with("reminder:") { set_reminder_checked(documents, id, false)?.is_some() } else { false };
+        let mut state = self.state.lock().unwrap();
+        let mut changed = unticked | state.done.remove(id).is_some();
+        let mut members = Vec::new();
+        if let Some(entry) = state.action_log.iter_mut().find(|e| e.item_id == id && e.action == "done" && !e.undone) {
+            entry.undone = true;
+            entry.can_undo = false;
+            members = entry.member_ids.clone();
+            changed = true;
+        }
+        for mid in members {
+            changed |= state.done.remove(&mid).is_some();
+        }
+        if changed {
+            if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.item_id == id && e.outcome.as_deref() == Some("done")) {
+                audit.outcome = None;
+                audit.outcome_at = None;
+            }
+            state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+            self.save(&state);
+        }
+        Ok(changed)
+    }
+
+    fn filter_hidden(&self, candidates: Vec<Candidate>) -> Vec<Candidate> {
         let now = clock::now_ms();
         let state = self.state.lock().unwrap();
         candidates
             .into_iter()
             .filter(|c| {
                 let snoozed = state.snoozed.get(&c.id).is_some_and(|&until| until > now);
-                !snoozed
-                    && match state.dismissed.get(&c.id) {
-                        None => true,
-                        Some(fp) => fp != "*" && fp != &c.fingerprint,
-                    }
+                let dismissed = state.dismissed.get(&c.id).is_some_and(|fp| fp == "*" || fp == &c.fingerprint);
+                let done = state.done.get(&c.id).is_some_and(|fp| fp == "*" || fp == &c.fingerprint);
+                !snoozed && !dismissed && !done
             })
             .collect()
     }
@@ -2620,6 +2853,7 @@ impl ForYou {
                     undone: false,
                     can_undo: false,
                     at: clock::now_ms(),
+                    member_ids: Vec::new(),
                 };
                 new_entries.push((candidate.fingerprint.clone(), entry, false));
             } else if run_action_template(template, raw_id, from_val, owner_home, env, abort).is_ok() {
@@ -2638,6 +2872,7 @@ impl ForYou {
                     undone: false,
                     can_undo,
                     at: clock::now_ms(),
+                    member_ids: Vec::new(),
                 };
                 executed_ids.insert(candidate.id.clone());
                 new_entries.push((candidate.fingerprint.clone(), entry, true));
@@ -2762,6 +2997,7 @@ impl ForYou {
                 undone: false,
                 can_undo,
                 at: clock::now_ms(),
+                member_ids: Vec::new(),
             };
             state.action_log.insert(0, entry.clone());
             entry
@@ -2783,10 +3019,13 @@ impl ForYou {
         Ok(entry)
     }
 
-    /// Reverse an executed action via `undo_<action>` (or dismiss a shadow proposal) and protect its sender.
+    /// Reverse an executed action: restores owner-checked-off `"done"` items (unticking Markdown
+    /// reminders and removing fingerprint completion markers), or runs `undo_<action>` (or dismisses
+    /// a shadow proposal) for declarative source actions and protects their sender.
     pub fn undo(
         &self,
         action_id: &str,
+        documents: &Path,
         sources: &BTreeMap<String, SourceConfig>,
         env: &Env,
         owner_home: &Path,
@@ -2799,6 +3038,31 @@ impl ForYou {
         .ok_or_else(|| ActError::NotFound(format!("No For you action matches {action_id}.")))?;
         if found.undone {
             return Ok(found);
+        }
+        if found.action == "done" {
+            if found.item_id.starts_with("reminder:") {
+                set_reminder_checked(documents, &found.item_id, false).map_err(ActError::Failed)?;
+            }
+            let mut state = self.state.lock().unwrap();
+            let mut updated = found.clone();
+            if let Some(entry) = state.action_log.iter_mut().find(|e| e.id == action_id) {
+                entry.undone = true;
+                entry.can_undo = false;
+                updated = entry.clone();
+            }
+            state.done.remove(&updated.item_id);
+            state.dismissed.remove(&updated.item_id);
+            for mid in &updated.member_ids {
+                state.done.remove(mid);
+            }
+            if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.item_id == updated.item_id && e.outcome.as_deref() == Some("done")) {
+                audit.outcome = None;
+                audit.outcome_at = None;
+            }
+            state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+            Self::trim_caches(&mut state);
+            self.save(&state);
+            return Ok(updated);
         }
         if !found.dry_run {
             let undo_key = format!("undo_{}", found.action);
@@ -2825,6 +3089,7 @@ impl ForYou {
             audit.outcome_at = Some(clock::now_ms());
         }
         state.dismissed.remove(&updated.item_id);
+        state.done.remove(&updated.item_id);
         state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
         Self::trim_caches(&mut state);
         self.save(&state);
@@ -2846,7 +3111,7 @@ impl ForYou {
             collect_candidates_cached(ctx.documents, ctx.inbox_items, &polled, &posted, &mut cache)
         };
         let mut active: Vec<Candidate> =
-            self.filter_dismissed(raw).into_iter().filter(|c| c.kind != "reminder" || is_due_soon(c.due.as_deref())).collect();
+            self.filter_hidden(raw).into_iter().filter(|c| c.kind != "reminder" || is_due_soon(c.due.as_deref())).collect();
         let (scores, model, filtered, decision_err) = self.ensure_ambient_scores(&active, ctx.has_decision_model, false, decide, abort);
         let auto_executed =
             if filtered { self.evaluate_auto_actions(&active, &scores, ctx.sources, ctx.env, ctx.owner_home, false, abort) } else { HashSet::new() };
@@ -2898,11 +3163,12 @@ impl ForYou {
         let mut scored_kept: Vec<(f64, ForYouItem)> = kept.into_iter().map(|item| (base_rank_score(&item, now_ms, &today), item)).collect();
         scored_kept.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.at.cmp(&a.1.at)));
         let mut kept: Vec<ForYouItem> = scored_kept.into_iter().map(|(_, item)| item).collect();
-        kept = collapse_series(kept);
-        kept = rank_ambient_items(kept, now_ms, &today);
+        let (collapsed, collapsed_members) = collapse_series(kept);
+        kept = rank_ambient_items(collapsed, now_ms, &today);
         kept.truncate(MAX_AMBIENT_ITEMS);
 
         let mut state = self.state.lock().unwrap();
+        state.collapsed_members = collapsed_members;
         let snoozed_before = state.snoozed.len();
         state.snoozed.retain(|_, until| *until > now_ms);
         if state.snoozed.len() != snoozed_before {
@@ -2973,7 +3239,7 @@ impl ForYou {
             let mut cache = self.doc_cache.lock().unwrap();
             collect_candidates_cached(documents, &inbox_all, &polled, &posted, &mut cache)
         };
-        let active = self.filter_dismissed(raw);
+        let active = self.filter_hidden(raw);
         if active.is_empty() {
             return Some(String::new());
         }
@@ -3274,8 +3540,11 @@ mod tests {
 
         assert_eq!(tick_reminder(&scratch.docs(), &rent.id), Ok(true));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "- [x] Pay rent 📅 2026-12-12\n  Check IBAN\n- [ ] Buy milk\n");
-        // Second tick on the already-completed item returns false.
+        // Second tick on the already-completed item returns false; unticking flips it back atomically.
         assert_eq!(tick_reminder(&scratch.docs(), &rent.id), Ok(false));
+        assert_eq!(untick_reminder(&scratch.docs(), &rent.id), Ok(true));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "- [ ] Pay rent 📅 2026-12-12\n  Check IBAN\n- [ ] Buy milk\n");
+        assert_eq!(untick_reminder(&scratch.docs(), &rent.id), Ok(false));
 
         // Symlink inside Reminders/ is refused.
         let outside = scratch.0.join("secret.md");
@@ -3432,7 +3701,7 @@ mod tests {
         assert!(!applied.dry_run && applied.can_undo);
         assert_eq!(std::fs::read_to_string(&act_log_file).unwrap(), "archive r1\n");
 
-        let undone = store.undo(&applied.id, &dry_sources, &env, &scratch.0, &Abort::new()).unwrap();
+        let undone = store.undo(&applied.id, &scratch.docs(), &dry_sources, &env, &scratch.0, &Abort::new()).unwrap();
         assert!(undone.undone);
         assert_eq!(std::fs::read_to_string(&act_log_file).unwrap(), "archive r1\nunarchive r1\n");
 
@@ -3981,7 +4250,7 @@ mod tests {
             actions: vec!["archive".into()],
             recommended_action: None,
         };
-        let collapsed = collapse_series(vec![
+        let (collapsed, collapsed_members) = collapse_series(vec![
             email("t1", 1_000, "Accountant", "Quarterly tax invoice"),
             email("t2", 2_000, "Accountant", "Re: Quarterly tax invoice"),
             email("t3", 3_000, "Partner", "Fwd: Re: Quarterly tax invoice"),
@@ -3990,6 +4259,7 @@ mod tests {
         assert_eq!(collapsed.len(), 2);
         let thread = collapsed.iter().find(|i| i.title.contains("Quarterly tax invoice")).unwrap();
         assert_eq!(thread.id, "source:gmail:t3");
+        assert_eq!(collapsed_members.get("source:gmail:t3").map(Vec::len), Some(2));
         assert_eq!(thread.from, "Partner · 3 in thread");
         assert!(thread.snippet.contains("+2 in thread"), "{}", thread.snippet);
 
@@ -4013,6 +4283,7 @@ mod tests {
                     undone: false,
                     can_undo: false,
                     at: 2_000,
+                    member_ids: Vec::new(),
                 },
                 ActionEntry {
                     id: "act-stale".into(),
@@ -4028,6 +4299,7 @@ mod tests {
                     undone: false,
                     can_undo: false,
                     at: 1_000,
+                    member_ids: Vec::new(),
                 },
             ];
             st.acted_fingerprints.insert("fp-stale".into(), "act-stale".into());
@@ -4348,7 +4620,7 @@ mod tests {
 
         // Owner dismisses kept item, then undoes the auto-archive.
         assert!(store.dismiss("source:mail:keep1", false));
-        store.undo(&auto_act_id, &sources, &env, &scratch.0, &Abort::new()).unwrap();
+        store.undo(&auto_act_id, &scratch.docs(), &sources, &env, &scratch.0, &Abort::new()).unwrap();
 
         // Reload from disk to verify persistence and redacted JSON.
         let reloaded = ForYou::open(store_path);
@@ -4491,5 +4763,241 @@ mod tests {
 
         let normal = format_action_failure(&["gh", "api", "-X", "PATCH"], Some(1), "HTTP 403 Forbidden");
         assert_eq!(normal, "Action command gh failed (exit Some(1)): HTTP 403 Forbidden");
+    }
+
+    #[test]
+    fn complete_and_undo_work_across_reminders_sources_collapsed_threads_and_posted_items() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let today = today_ymd();
+        let bills_file = docs.join("Reminders/Bills.md");
+        std::fs::write(&bills_file, format!("- [ ] Pay float 📅 {today}\n")).unwrap();
+        let store = ForYou::open(path(&scratch.0));
+        store.post_item(PostedItem {
+            id: "worker:ci".into(),
+            kind: "worker".into(),
+            source: "ci".into(),
+            title: "Build fixed".into(),
+            from: String::new(),
+            snippet: "All green".into(),
+            at: 2_000,
+            url: None,
+        });
+        store.replace_source(
+            "github",
+            vec![
+                Candidate {
+                    id: "source:github:n1".into(),
+                    kind: "source".into(),
+                    source: "github".into(),
+                    title: "CI workflow run failed for main branch".into(),
+                    from: "owner/repo".into(),
+                    from_address: None,
+                    raw_id: Some("n1".into()),
+                    snippet: "Run 1".into(),
+                    due: None,
+                    at: 1_000,
+                    fingerprint: "fp-gh-1".into(),
+                    open: None,
+                },
+                Candidate {
+                    id: "source:github:n2".into(),
+                    kind: "source".into(),
+                    source: "github".into(),
+                    title: "CI workflow run failed for main branch".into(),
+                    from: "owner/repo".into(),
+                    from_address: None,
+                    raw_id: Some("n2".into()),
+                    snippet: "Run 2".into(),
+                    due: None,
+                    at: 3_000,
+                    fingerprint: "fp-gh-2".into(),
+                    open: None,
+                },
+            ],
+        );
+
+        let decider = |req: &DecisionRequest, _abort: &Abort| -> Result<DecisionResponse, String> {
+            let results = req
+                .items
+                .iter()
+                .map(|_| {
+                    json!({
+                        "ok": true,
+                        "answers": {
+                            "needs_attention": { "type": "bool", "probability": 0.95 },
+                            "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.94 },
+                            "auto_clear": { "type": "bool", "probability": 0.01 },
+                            "loss_risk": { "type": "bool", "probability": 0.95 },
+                            "block_sender": { "type": "bool", "probability": 0.01 },
+                            "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+                        }
+                    })
+                })
+                .collect();
+            Ok(DecisionResponse { model: "llama.cpp/test".into(), cloud: false, results, usage: Usage::default() })
+        };
+        let empty_sources = BTreeMap::new();
+        let env = Env::new();
+        let ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &[],
+            sources: &empty_sources,
+            env: &env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+        let (snap, err) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(err.is_none());
+        let rem_id = snap.items.iter().find(|i| i.kind == "reminder").unwrap().id.clone();
+        assert!(snap.items.iter().any(|i| i.id == "source:github:n2" && i.from.contains("2 in thread")));
+        assert!(snap.items.iter().any(|i| i.id == "worker:ci"));
+
+        // 1. Checking off a Markdown reminder ticks it, logs an undoable `"done"` entry, sets audit outcome `"done"`,
+        // and undoing unticks `- [x]` back to `- [ ]` without protecting any sender.
+        let rem_act = store.complete(&rem_id, &docs).unwrap();
+        assert_eq!((rem_act.action.as_str(), rem_act.can_undo), ("done", true));
+        assert_eq!(std::fs::read_to_string(&bills_file).unwrap(), format!("- [x] Pay float 📅 {today}\n"));
+        assert!(store.decision_audit().iter().any(|e| e.item_id == rem_id && e.outcome.as_deref() == Some("done")));
+        let rem_undone = store.undo(&rem_act.id, &docs, &empty_sources, &env, &scratch.0, &Abort::new()).unwrap();
+        assert!(rem_undone.undone && !rem_undone.can_undo);
+        assert_eq!(std::fs::read_to_string(&bills_file).unwrap(), format!("- [ ] Pay float 📅 {today}\n"));
+        assert!(store.decision_audit().iter().any(|e| e.item_id == rem_id && e.outcome.is_none()));
+
+        // 2. Checking off a collapsed thread hides BOTH members so older runs never zombie-resurface,
+        // does not protect the sender on undo, and resurfaces cleanly when a brand-new run arrives.
+        let gh_act = store.complete("source:github:n2", &docs).unwrap();
+        assert_eq!(gh_act.member_ids, vec!["source:github:n1".to_string()]);
+        let (after_gh, _) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(!after_gh.items.iter().any(|i| i.source == "github"), "older collapsed item resurfaced: {:?}", after_gh.items);
+        store.undo(&gh_act.id, &docs, &empty_sources, &env, &scratch.0, &Abort::new()).unwrap();
+        assert!(store.state.lock().unwrap().protected_senders.is_empty());
+        let (restored_gh, _) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(restored_gh.items.iter().any(|i| i.id == "source:github:n2" && i.from.contains("2 in thread")));
+
+        // Check off again and verify a new fingerprint/run still surfaces.
+        store.complete("source:github:n2", &docs).unwrap();
+        store.replace_source(
+            "github",
+            vec![
+                Candidate {
+                    id: "source:github:n2".into(),
+                    kind: "source".into(),
+                    source: "github".into(),
+                    title: "CI workflow run failed for main branch".into(),
+                    from: "owner/repo".into(),
+                    from_address: None,
+                    raw_id: Some("n2".into()),
+                    snippet: "Run 2".into(),
+                    due: None,
+                    at: 3_000,
+                    fingerprint: "fp-gh-2".into(),
+                    open: None,
+                },
+                Candidate {
+                    id: "source:github:n3".into(),
+                    kind: "source".into(),
+                    source: "github".into(),
+                    title: "CI workflow run failed for main branch".into(),
+                    from: "owner/repo".into(),
+                    from_address: None,
+                    raw_id: Some("n3".into()),
+                    snippet: "Run 3".into(),
+                    due: None,
+                    at: 4_000,
+                    fingerprint: "fp-gh-3".into(),
+                    open: None,
+                },
+            ],
+        );
+        let (new_run, _) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(new_run.items.iter().any(|i| i.id == "source:github:n3"));
+
+        // 3. Checking off a posted worker item hides it across reload and `uncomplete` restores it intact.
+        store.complete("worker:ci", &docs).unwrap();
+        assert!(matches!(store.complete("worker:ci", &docs), Err(ActError::NotFound(_))));
+        let reloaded = ForYou::open(path(&scratch.0));
+        let (after_reload, _) = reloaded.refresh(&ctx, &decider, &Abort::new());
+        assert!(!after_reload.items.iter().any(|i| i.id == "worker:ci"));
+        assert_eq!(reloaded.uncomplete("worker:ci", &docs), Ok(true));
+        let (restored_worker, _) = reloaded.refresh(&ctx, &decider, &Abort::new());
+        assert!(restored_worker.items.iter().any(|i| i.id == "worker:ci"));
+    }
+
+    #[test]
+    fn reminder_dedup_handles_watcher_due_suffixes_truncated_long_titles_and_polled_reminders() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let long_title = format!("Top up Martine's Villa Expense Petulu float ({})", "x".repeat(130));
+        std::fs::write(docs.join("Reminders/Bills.md"), format!("- [ ] {long_title} 📅 2026-12-15\n- [x] Already paid invoice 📅 2026-12-10\n"))
+            .unwrap();
+        std::fs::write(docs.join("Reminders/PT Lokah compliance.md"), "- [ ] Pak Kadek: FY2025 annual report & SABH 📅 2026-12-15\n").unwrap();
+
+        let inbox = vec![
+            InboxItem {
+                source: "reminders".into(),
+                id: "r1|1797200000000".into(),
+                at: 1_000,
+                from: "Bills".into(),
+                line: format!("{long_title} · due 09:00"),
+                app: Some("icloud".into()),
+                open_id: Some("reminders:r1".into()),
+                url: None,
+            },
+            InboxItem {
+                source: "icloud-reminders".into(),
+                id: "r2|1797200000001".into(),
+                at: 1_001,
+                from: "PT Lokah compliance".into(),
+                line: "Pak Kadek: FY2025 annual report & SABH · due today".into(),
+                app: Some("icloud".into()),
+                open_id: Some("reminders:r2".into()),
+                url: None,
+            },
+            InboxItem {
+                source: "reminders".into(),
+                id: "r3|1797200000002".into(),
+                at: 1_002,
+                from: "Bills".into(),
+                line: "Already paid invoice · due 08:00".into(),
+                app: Some("icloud".into()),
+                open_id: Some("reminders:r3".into()),
+                url: None,
+            },
+            InboxItem {
+                source: "reminders".into(),
+                id: "r4|1797200000003".into(),
+                at: 1_003,
+                from: "Unsynced".into(),
+                line: "Only in iCloud · due 10:00".into(),
+                app: Some("icloud".into()),
+                open_id: Some("reminders:r4".into()),
+                url: None,
+            },
+        ];
+        let polled = vec![Candidate {
+            id: "source:reminders:p1".into(),
+            kind: "source".into(),
+            source: "reminders".into(),
+            title: "Pak Kadek: FY2025 annual report & SABH".into(),
+            from: "PT Lokah compliance".into(),
+            from_address: None,
+            raw_id: Some("p1".into()),
+            snippet: String::new(),
+            due: Some("2026-12-15".into()),
+            at: 2_000,
+            fingerprint: "fp-p1".into(),
+            open: Some(OpenTarget::App { app: "icloud".into(), id: "reminders:p1".into() }),
+        }];
+
+        let cands = collect_candidates(&docs, &inbox, &polled, &[]);
+        let float_hits: Vec<&Candidate> = cands.iter().filter(|c| c.title.contains("Martine's Villa")).collect();
+        assert_eq!(float_hits.len(), 1, "{float_hits:?}");
+        assert_eq!(float_hits[0].kind, "reminder");
+        let kadek_hits: Vec<&Candidate> = cands.iter().filter(|c| c.title.contains("Pak Kadek")).collect();
+        assert_eq!(kadek_hits.len(), 1, "{kadek_hits:?}");
+        assert_eq!(kadek_hits[0].kind, "reminder");
+        assert!(!cands.iter().any(|c| c.title.contains("Already paid invoice")));
+        assert!(cands.iter().any(|c| c.title.contains("Only in iCloud") && c.kind == "inbox"));
     }
 }
