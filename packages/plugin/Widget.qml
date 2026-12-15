@@ -434,6 +434,7 @@ BarWidget {
           action: actName,
           title: root.clipped(act.title, 140),
           confidence: conf,
+          evidence: root.clipped(act.evidence, 64),
           dryRun: act.dryRun === true,
           undone: act.undone === true,
           canUndo: act.canUndo === true

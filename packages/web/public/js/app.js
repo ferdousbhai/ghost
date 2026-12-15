@@ -642,7 +642,7 @@ function renderForYou(host, data) {
         : act.dryRun
           ? `Would ${act.action} · ${act.source} · ${pct}%`
           : act.action === "done"
-            ? `Done · ${act.source}`
+            ? (act.evidence ? `Auto-done · ${act.source} · ${act.evidence} · ${pct}%` : `Done · ${act.source}`)
             : `${act.action} · ${act.source} · ${pct}%`;
       info.append(el("span", "fy-title", act.title || ""), el("span", "fy-sub", status));
       const btns = el("div", "fy-actions");

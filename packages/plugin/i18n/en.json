@@ -32,6 +32,7 @@
   "card.foryou.would": "Would %1 · %2 · %3%",
   "card.foryou.acted": "%1 · %2 · %3%",
   "card.foryou.actedPlain": "%1 · %2",
+  "card.foryou.autoDone": "Auto-done · %1 · %2 · %3%",
   "card.foryou.undone": "Undone · %1",
   "card.foryou.apply": "Apply",
   "card.foryou.keep": "Keep",

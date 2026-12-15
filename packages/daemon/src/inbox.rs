@@ -110,14 +110,34 @@ pub struct Inbox {
     watching: std::sync::atomic::AtomicBool,
 }
 
+/// One outbound message or media attachment sent by the owner (`from_me: true`) observed by a
+/// chat watcher, used for cross-source completion detection (local OCR + decision model).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboundActivity {
+    pub id: String,
+    pub source: String,
+    pub chat: String,
+    pub text: String,
+    pub at: i64,
+    pub media_path: Option<PathBuf>,
+}
+
 /// Result of processing one JSON line emitted by a watcher.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TakeOutcome {
     /// Waiting items in `inbox.json` were added, updated, or removed.
     pub inbox_changed: bool,
     /// The watcher reported source activity (arrival, reply on seen thread, edit, delete, resync, or state change)
     /// that linked `sources` pollers should reconcile.
     pub activity: bool,
+    /// An outbound message/media sent by the owner (`from_me: true`), if substantive.
+    pub outbound: Option<OutboundActivity>,
+}
+
+impl TakeOutcome {
+    fn event(inbox_changed: bool, activity: bool) -> Self {
+        Self { inbox_changed, activity, outbound: None }
+    }
 }
 
 /// Signal emitted when a watcher line changes inbox state or reports source activity.
@@ -128,6 +148,7 @@ pub struct WatchSignal {
     pub subcommand: Option<String>,
     pub inbox_changed: bool,
     pub activity: bool,
+    pub outbound: Option<OutboundActivity>,
 }
 
 /// A field of an event line, where the app put it: at the top, or one object down (`thread`, `message`).
@@ -219,6 +240,48 @@ fn one_line(text: &str, max: usize) -> String {
         .find(|line| !line.is_empty())
         .unwrap_or_default();
     if text::len(&clean) > max { format!("{}…", text::prefix(&clean, max - 1).trim_end()) } else { clean }
+}
+
+const MAX_OUTBOUND_TEXT: usize = 400;
+const MAX_OUTBOUND_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+
+/// Resolve a watcher's `media` image file relative to its `ref` export path (`_chat.txt`, `result.json`,
+/// `main.jsonl`), refusing non-images, placeholders, `..` traversal, oversized files, and symlink escapes.
+fn resolve_outbound_media(line: &Value) -> Option<PathBuf> {
+    let media = field(line, &["media"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    if media.starts_with('(') || media.contains('\0') {
+        return None;
+    }
+    let media_path = Path::new(media);
+    if media_path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    let ext = media_path.extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tif" | "tiff" | "gif") {
+        return None;
+    }
+    let ref_str = field(line, &["ref"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let base_dir = Path::new(ref_str).parent()?;
+    let canonical_base = std::fs::canonicalize(base_dir).ok()?;
+    let candidate = if media_path.is_absolute() { media_path.to_path_buf() } else { base_dir.join(media_path) };
+    let canonical_media = std::fs::canonicalize(&candidate).ok()?;
+    if !canonical_media.starts_with(&canonical_base) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canonical_media).ok()?;
+    (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_OUTBOUND_IMAGE_BYTES).then_some(canonical_media)
+}
+
+fn extract_outbound_activity(source: &str, line: &Value, at: i64) -> Option<OutboundActivity> {
+    let words = |names: &[&str]| field(line, names).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let chat = words(&["chat"]).map(|c| one_line(c, MAX_FROM)).unwrap_or_default();
+    let text = words(&["text", "subject", "caption", "snippet"]).map(|t| one_line(t, MAX_OUTBOUND_TEXT)).unwrap_or_default();
+    let media_path = resolve_outbound_media(line);
+    if text.is_empty() && media_path.is_none() {
+        return None;
+    }
+    let raw_id = line_id(line).unwrap_or_else(|| at.to_string());
+    Some(OutboundActivity { id: format!("{source}:{raw_id}"), source: source.to_string(), chat, text, at, media_path })
 }
 
 /// An event line as an item: who it is from and its first line, by the names the apps use for them. None for a
@@ -335,10 +398,11 @@ impl Inbox {
         let at_opt = line_at_ms(&line);
 
         // An outbound message sent by the owner (from phone, Ghost, or any other agent) clears
-        // earlier waiting incoming messages in that same chat thread so For you stays current.
+        // earlier waiting incoming messages in that same chat thread and surfaces outbound evidence
+        // for cross-source completion detection (e.g. a transfer screenshot satisfying an open bill).
         if field(&line, &["from_me"]) == Some(&json!(true)) {
             let kind = line.get("kind").and_then(Value::as_str);
-            if matches!(kind, Some("react" | "delete" | "edit" | "gone")) {
+            if matches!(kind, Some("react" | "delete" | "edit" | "gone" | "system")) {
                 return TakeOutcome::default();
             }
             let mut state = self.state.lock().unwrap();
@@ -347,7 +411,8 @@ impl Inbox {
             if removed || since_changed {
                 self.save(&state);
             }
-            return TakeOutcome { inbox_changed: removed, activity: true };
+            let outbound = extract_outbound_activity(source, &line, at_opt.unwrap_or(now));
+            return TakeOutcome { inbox_changed: removed, activity: true, outbound };
         }
 
         // State-change & removal notices from `cloudmail watch` (`event: "deleted" | "updated"`).
@@ -360,7 +425,7 @@ impl Inbox {
                     if removed || since_changed {
                         self.save(&state);
                     }
-                    return TakeOutcome { inbox_changed: removed, activity: true };
+                    return TakeOutcome::event(removed, true);
                 }
                 "updated" => {
                     let mut state = self.state.lock().unwrap();
@@ -372,7 +437,7 @@ impl Inbox {
                     if removed || since_changed {
                         self.save(&state);
                     }
-                    return TakeOutcome { inbox_changed: removed, activity: true };
+                    return TakeOutcome::event(removed, true);
                 }
                 _ => {}
             }
@@ -387,7 +452,7 @@ impl Inbox {
                     if bump_since(&mut state, source, at_opt, now) {
                         self.save(&state);
                     }
-                    return TakeOutcome { inbox_changed: false, activity: true };
+                    return TakeOutcome::event(false, true);
                 }
                 "deleted" | "recording_deleted" | "updated" if change != "updated" || line.get("new") == Some(&Value::Bool(false)) => {
                     let mut state = self.state.lock().unwrap();
@@ -399,7 +464,7 @@ impl Inbox {
                     if removed || since_changed {
                         self.save(&state);
                     }
-                    return TakeOutcome { inbox_changed: removed, activity: true };
+                    return TakeOutcome::event(removed, true);
                 }
                 _ => {}
             }
@@ -414,7 +479,7 @@ impl Inbox {
             if removed || since_changed {
                 self.save(&state);
             }
-            return TakeOutcome { inbox_changed: removed, activity: true };
+            return TakeOutcome::event(removed, true);
         }
 
         // Message edit / delete / gone-chat events from chat watchers (`wacli`, `tgcli`, `sigcli`).
@@ -427,7 +492,7 @@ impl Inbox {
                     if removed || since_changed {
                         self.save(&state);
                     }
-                    return TakeOutcome { inbox_changed: removed, activity: true };
+                    return TakeOutcome::event(removed, true);
                 }
                 "gone" => {
                     let mut state = self.state.lock().unwrap();
@@ -436,7 +501,7 @@ impl Inbox {
                     if removed || since_changed {
                         self.save(&state);
                     }
-                    return TakeOutcome { inbox_changed: removed, activity: true };
+                    return TakeOutcome::event(removed, true);
                 }
                 "edit" => {
                     let mut state = self.state.lock().unwrap();
@@ -463,7 +528,7 @@ impl Inbox {
                     if updated || since_changed {
                         self.save(&state);
                     }
-                    return TakeOutcome { inbox_changed: updated, activity: true };
+                    return TakeOutcome::event(updated, true);
                 }
                 // A message's reactions changed (`tgcli`, `sigcli`): the line repeats the message, and nobody wrote anything new.
                 "react" => {
@@ -471,7 +536,7 @@ impl Inbox {
                     if bump_since(&mut state, source, at_opt, now) {
                         self.save(&state);
                     }
-                    return TakeOutcome { inbox_changed: false, activity: true };
+                    return TakeOutcome::event(false, true);
                 }
                 _ => {}
             }
@@ -503,7 +568,7 @@ impl Inbox {
             if since_changed || updated_waiting {
                 self.save(&state);
             }
-            return TakeOutcome { inbox_changed: updated_waiting, activity: since_changed };
+            return TakeOutcome::event(updated_waiting, since_changed);
         }
         state.seen_set.insert(seen.clone());
         state.seen.push_back(seen);
@@ -519,7 +584,7 @@ impl Inbox {
             state.dropped += extra;
         }
         self.save(&state);
-        TakeOutcome { inbox_changed: true, activity: true }
+        TakeOutcome::event(true, true)
     }
 
     /// What waits, oldest first, and how many went unread for want of room.
@@ -727,13 +792,14 @@ fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: 
                     while let Some(rel) = partial[pos..].find('\n') {
                         let line = &partial[pos..pos + rel];
                         let outcome = inbox.take_in_from(&source, line, app.as_deref(), subcommand.as_deref());
-                        if outcome.inbox_changed || outcome.activity {
+                        if outcome.inbox_changed || outcome.activity || outcome.outbound.is_some() {
                             on_event(WatchSignal {
                                 source: source.clone(),
                                 app: app.clone(),
                                 subcommand: subcommand.clone(),
                                 inbox_changed: outcome.inbox_changed,
                                 activity: outcome.activity,
+                                outbound: outcome.outbound,
                             });
                         }
                         pos += rel + 1;
@@ -1021,14 +1087,14 @@ mod tests {
         let inbox = Inbox::open(path(&scratch.0));
 
         // 1. Chat arrival -> edit updates in place -> delete removes it -> gone removes remaining chat items.
-        assert_eq!(inbox.take_in_from("whatsapp", CHAT, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("whatsapp", CHAT, Some("wacli"), Some("watch")), TakeOutcome::event(true, true));
         let edited = json!({
             "source": "whatsapp", "account": "Personal", "id": "3EB0:edit-1761280810000",
             "chat": "Book club", "at": 1_761_280_810_000i64, "from": "Sara", "from_me": false,
             "kind": "edit", "text": "Actually on time!"
         })
         .to_string();
-        assert_eq!(inbox.take_in_from("whatsapp", &edited, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("whatsapp", &edited, Some("wacli"), Some("watch")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 1);
         assert_eq!(inbox.waiting().0[0].line, "Actually on time!");
 
@@ -1039,7 +1105,7 @@ mod tests {
             "kind": "react", "text": "Actually on time!", "reactions": [{ "emoji": "👍", "count": 1, "from": ["Ana"] }]
         })
         .to_string();
-        assert_eq!(inbox.take_in_from("whatsapp", &reacted, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: false, activity: true });
+        assert_eq!(inbox.take_in_from("whatsapp", &reacted, Some("wacli"), Some("watch")), TakeOutcome::event(false, true));
         assert_eq!(inbox.count(), 1);
         assert_eq!(inbox.waiting().0[0].line, "Actually on time!");
 
@@ -1048,7 +1114,7 @@ mod tests {
             "at": 1_761_280_820_000i64, "kind": "delete"
         })
         .to_string();
-        assert_eq!(inbox.take_in_from("whatsapp", &deleted, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("whatsapp", &deleted, Some("wacli"), Some("watch")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 0);
 
         let other = json!({
@@ -1061,45 +1127,45 @@ mod tests {
             "source": "whatsapp", "chat": "Book club", "thread": "chat_99", "at": 1_761_280_840_000i64, "kind": "gone"
         })
         .to_string();
-        assert_eq!(inbox.take_in_from("whatsapp", &gone, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("whatsapp", &gone, Some("wacli"), Some("watch")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 0);
 
         // 2. HEY lifecycle notices (`ready`/`disconnected`) are ignored; `resync`, `deleted`, and `updated` (`new: false`)
         // reconcile waiting items and signal activity for linked snapshot sources.
         assert_eq!(
             inbox.take_in_from("hey", r#"{"change":"ready","at":"2025-10-24T04:39:33Z"}"#, Some("hey"), Some("watch")),
-            TakeOutcome { inbox_changed: false, activity: false }
+            TakeOutcome::default()
         );
         assert_eq!(
             inbox.take_in_from("hey", r#"{"change":"resync","at":"2025-10-24T04:39:34Z"}"#, Some("hey"), Some("watch")),
-            TakeOutcome { inbox_changed: false, activity: true }
+            TakeOutcome::event(false, true)
         );
         let hey_new = json!({
             "change": "added", "at": "2025-10-24T04:40:00Z", "posting_id": 71, "new": true,
             "posting": { "id": 71, "name": "Lunch?", "creator": { "name": "Dana" }, "summary": "Noon?" }
         })
         .to_string();
-        assert_eq!(inbox.take_in_from("hey", &hey_new, Some("hey"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("hey", &hey_new, Some("hey"), Some("watch")), TakeOutcome::event(true, true));
         let hey_read = json!({ "change": "updated", "at": "2025-10-24T04:41:00Z", "posting_id": 71, "new": false }).to_string();
-        assert_eq!(inbox.take_in_from("hey", &hey_read, Some("hey"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("hey", &hey_read, Some("hey"), Some("watch")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 0);
 
         // 3. A newer reply on an already-seen mail thread updates waiting text and signals activity,
         // while replaying the exact same timestamp signals neither.
-        assert_eq!(inbox.take_in_from("mail", MAIL, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
-        assert_eq!(inbox.take_in_from("mail", MAIL, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: false, activity: false });
+        assert_eq!(inbox.take_in_from("mail", MAIL, Some("cloudmail"), Some("watch")), TakeOutcome::event(true, true));
+        assert_eq!(inbox.take_in_from("mail", MAIL, Some("cloudmail"), Some("watch")), TakeOutcome::default());
         let mail_reply = r#"{"event":"thread","thread":{"id":"t_1","folder":"inbox","from":{"name":"Dana Putri"},"subject":"Re: Lunch tomorrow?","last_at":1761280999000}}"#;
-        assert_eq!(inbox.take_in_from("mail", mail_reply, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("mail", mail_reply, Some("cloudmail"), Some("watch")), TakeOutcome::event(true, true));
         assert_eq!(inbox.waiting().0[0].line, "Re: Lunch tomorrow?");
 
         // 4. `cloudmail watch` `updated` (marked read / archived) and `deleted` remove waiting items and signal activity.
         let mail_read = r#"{"event":"updated","thread":{"id":"t_1","folder":"inbox","unread":false,"last_at":1761281000000}}"#;
-        assert_eq!(inbox.take_in_from("mail", mail_read, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("mail", mail_read, Some("cloudmail"), Some("watch")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 0);
         let mail2 = r#"{"event":"thread","thread":{"id":"t_2","folder":"inbox","from":{"name":"Alex"},"subject":"Hello","last_at":1761281010000}}"#;
         assert!(inbox.take_in_from("mail", mail2, Some("cloudmail"), Some("watch")).inbox_changed);
         let mail_del = r#"{"event":"deleted","id":"t_2","folder":"inbox","at":1761281020000}"#;
-        assert_eq!(inbox.take_in_from("mail", mail_del, Some("cloudmail"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("mail", mail_del, Some("cloudmail"), Some("watch")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 0);
 
         // 5. `icloud` `change: "deleted"` removes mail threads, reminders, and calendar `<event>|...|lead` alerts.
@@ -1110,7 +1176,7 @@ mod tests {
         .to_string();
         assert!(inbox.take_in_from("calendar", &cal_lead, Some("icloud"), Some("calendar")).inbox_changed);
         let cal_del = r#"{"source":"calendar","change":"deleted","id":"home/ev1","event":"home/ev1","at":1761281040000}"#;
-        assert_eq!(inbox.take_in_from("calendar", cal_del, Some("icloud"), Some("calendar")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("calendar", cal_del, Some("icloud"), Some("calendar")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 0);
 
         // 6. Outbound `from_me: true` replies (from phone, Ghost, or any other agent) clear earlier waiting messages
@@ -1134,15 +1200,28 @@ mod tests {
             "id": "m1:react", "at": 1_761_281_055_000i64, "from_me": true, "kind": "react", "text": "👍"
         })
         .to_string();
-        assert_eq!(inbox.take_in_from("whatsapp", &wa_react, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: false, activity: false });
+        assert_eq!(inbox.take_in_from("whatsapp", &wa_react, Some("wacli"), Some("watch")), TakeOutcome::default());
         assert_eq!(inbox.count(), 2);
-        // Real reply from owner (phone or another agent) clears Emy's earlier message and keeps Bob's waiting.
+        // Real reply from owner (phone or another agent) clears Emy's earlier message, keeps Bob's waiting,
+        // and emits OutboundActivity for cross-source completion detection.
         let wa_reply = json!({
             "source": "whatsapp", "account": "+1437", "thread": "6281@s.whatsapp.net", "chat": "Emy",
             "id": "m3", "at": 1_761_281_060_000i64, "from_me": true, "kind": "text", "text": "Thanks!"
         })
         .to_string();
-        assert_eq!(inbox.take_in_from("whatsapp", &wa_reply, Some("wacli"), Some("watch")), TakeOutcome { inbox_changed: true, activity: true });
+        let reply_out = inbox.take_in_from("whatsapp", &wa_reply, Some("wacli"), Some("watch"));
+        assert!((reply_out.inbox_changed, reply_out.activity) == (true, true));
+        assert_eq!(
+            reply_out.outbound,
+            Some(OutboundActivity {
+                id: "whatsapp:m3".into(),
+                source: "whatsapp".into(),
+                chat: "Emy".into(),
+                text: "Thanks!".into(),
+                at: 1_761_281_060_000,
+                media_path: None,
+            })
+        );
         let remaining = inbox.waiting().0;
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, "m2");
@@ -1165,17 +1244,14 @@ mod tests {
             "from": "Dana", "subject": "Flight time", "unread": true
         })
         .to_string();
-        assert_eq!(inbox.take_in_from("icloud-mail", &icloud_new, Some("icloud"), Some("mail")), TakeOutcome { inbox_changed: true, activity: true });
+        assert_eq!(inbox.take_in_from("icloud-mail", &icloud_new, Some("icloud"), Some("mail")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 1);
         let icloud_read = json!({
             "source": "mail", "id": "m10", "at": 1_761_280_910_000i64,
             "from": "Dana", "subject": "Flight time", "unread": false
         })
         .to_string();
-        assert_eq!(
-            inbox.take_in_from("icloud-mail", &icloud_read, Some("icloud"), Some("mail")),
-            TakeOutcome { inbox_changed: true, activity: true }
-        );
+        assert_eq!(inbox.take_in_from("icloud-mail", &icloud_read, Some("icloud"), Some("mail")), TakeOutcome::event(true, true));
         assert_eq!(inbox.count(), 0);
 
         // `prune_vanished` clears stale watcher copies for candidates that disappeared from a polled source
@@ -1210,5 +1286,43 @@ mod tests {
         let left = inbox.waiting().0;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, "scr_1");
+    }
+
+    #[test]
+    fn outbound_media_resolves_local_chat_images_and_rejects_escapes_and_placeholders() {
+        let scratch = Scratch::new();
+        let inbox = Inbox::open(path(&scratch.0));
+        let chat_dir = scratch.0.join("WhatsApp/Personal/WhatsApp Chat - Martine");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let ref_file = chat_dir.join("_chat.txt");
+        std::fs::write(&ref_file, "").unwrap();
+        let img = chat_dir.join("0001-PHOTO.jpg");
+        std::fs::write(&img, b"\xff\xd8\xff\xe0fake-jpeg").unwrap();
+        let outside = scratch.0.join("secret.png");
+        std::fs::write(&outside, b"\x89PNGfake").unwrap();
+        let symlink = chat_dir.join("escape.png");
+        std::os::unix::fs::symlink(&outside, &symlink).unwrap();
+
+        let valid = json!({
+            "source": "whatsapp", "id": "p1", "chat": "Martine", "at": 1_761_281_100_000i64,
+            "from_me": true, "kind": "media", "text": "", "media": "0001-PHOTO.jpg",
+            "ref": ref_file.to_string_lossy()
+        })
+        .to_string();
+        let out = inbox.take_in_from("whatsapp", &valid, Some("wacli"), Some("watch"));
+        let act = out.outbound.expect("outbound image captured");
+        assert_eq!((act.id.as_str(), act.chat.as_str()), ("whatsapp:p1", "Martine"));
+        assert_eq!(act.media_path, Some(std::fs::canonicalize(&img).unwrap()));
+
+        // Symlink escape, parent traversal, non-image, and Telegram placeholders are rejected cleanly.
+        for bad_media in ["escape.png", "../../../secret.png", "notes.txt", "(File not included.)"] {
+            let line = json!({
+                "source": "whatsapp", "id": "bad", "chat": "Martine", "at": 1_761_281_101_000i64,
+                "from_me": true, "kind": "media", "text": "", "media": bad_media,
+                "ref": ref_file.to_string_lossy()
+            })
+            .to_string();
+            assert!(inbox.take_in_from("whatsapp", &line, Some("wacli"), Some("watch")).outbound.is_none(), "accepted {bad_media}");
+        }
     }
 }

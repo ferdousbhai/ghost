@@ -2042,7 +2042,8 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
             &json!({
                 "actions": [
                     { "id": "act-1234", "itemId": "source:mail:1", "source": "mail", "action": "archive", "title": "Receipt", "from": "Uber", "confidence": 0.94, "dryRun": true, "undone": false, "canUndo": false, "at": 1000 },
-                    { "id": "act-5678", "itemId": "source:gcal:e1", "source": "gcal", "action": "done", "title": "Pak Kadek", "from": "", "confidence": 1.0, "dryRun": false, "undone": false, "canUndo": true, "at": 2000 }
+                    { "id": "act-5678", "itemId": "source:gcal:e1", "source": "gcal", "action": "done", "title": "Pak Kadek", "from": "", "confidence": 1.0, "dryRun": false, "undone": false, "canUndo": true, "at": 2000 },
+                    { "id": "act-9999", "itemId": "reminder:Bills:abcd1234", "source": "Bills", "action": "done", "title": "Pay float", "from": "", "confidence": 0.96, "evidence": "whatsapp (Villa Petulu)", "dryRun": false, "undone": false, "canUndo": true, "at": 3000 }
                 ]
             }),
         ),
@@ -2113,6 +2114,7 @@ fn for_you_cli_lists_refreshes_posts_opens_completes_and_dismisses_items() {
     assert_eq!(log.code, 0, "{}", log.stderr);
     assert!(log.stdout.contains("[would archive · mail · 94%] Uber: Receipt  (act-1234)"), "{}", log.stdout);
     assert!(log.stdout.contains("[done · gcal] Pak Kadek  (act-5678)"), "{}", log.stdout);
+    assert!(log.stdout.contains("[auto-done · Bills · 96%] Pay float (via whatsapp (Villa Petulu))  (act-9999)"), "{}", log.stdout);
 
     let dismissed = daemon.run(&["for-you", "dismiss", "worker:deploy"]);
     assert_eq!((dismissed.code, dismissed.stdout.as_str()), (0, "Dismissed worker:deploy.\n"));

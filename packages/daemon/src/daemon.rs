@@ -241,6 +241,9 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         env: env.clone(),
         home: home.to_path_buf(),
         on_event: Arc::new(move |sig| {
+            if let Some(outbound) = sig.outbound {
+                told.record_outbound(outbound);
+            }
             if sig.inbox_changed {
                 told.arrived();
             }

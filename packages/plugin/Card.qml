@@ -881,7 +881,9 @@ Column {
                 : actRow.modelData.dryRun
                   ? card.words.t("card.foryou.would").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
                   : actRow.modelData.action === "done"
-                    ? card.words.t("card.foryou.actedPlain").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source)
+                    ? (actRow.modelData.evidence !== ""
+                      ? card.words.t("card.foryou.autoDone").arg(actRow.modelData.source).arg(actRow.modelData.evidence).arg(actRow.modelData.confidence)
+                      : card.words.t("card.foryou.actedPlain").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source))
                     : card.words.t("card.foryou.acted").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
               font.pixelSize: Style.font.caption
               opacity: card.faint

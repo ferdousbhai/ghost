@@ -492,6 +492,14 @@ impl ConversationHost {
         self.schedule_for_you_refresh();
     }
 
+    /// Record an outbound message/screenshot sent by the owner (`inbox.rs`) so ambient For you
+    /// refreshes can auto-detect cross-source completions via local OCR + the decision model.
+    pub fn record_outbound(&self, activity: crate::inbox::OutboundActivity) {
+        if self.inner.for_you.record_outbound(activity) {
+            self.schedule_for_you_refresh();
+        }
+    }
+
     fn documents_dir(&self) -> PathBuf {
         crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home)
     }
@@ -744,6 +752,7 @@ impl ConversationHost {
                             can_undo: false,
                             at: clock::now_ms(),
                             member_ids: Vec::new(),
+                            evidence: None,
                         });
                     }
                 }

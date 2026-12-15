@@ -181,7 +181,17 @@ fn format_action_line(entry: &Value) -> String {
     let who = if from.is_empty() { String::new() } else { format!("{from}: ") };
     let title = entry["title"].as_str().unwrap_or("");
     let id = entry["id"].as_str().unwrap_or("");
+    let evidence = entry["evidence"].as_str().filter(|s| !s.is_empty());
     if action == "done" && !dry {
+        if let Some(ev) = evidence {
+            let head = if undone {
+                format!("undone auto-done · {source}")
+            } else {
+                let conf = (entry["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
+                format!("auto-done · {source} · {conf}%")
+            };
+            return format!("[{head}] {who}{title} (via {ev})  ({id})");
+        }
         return format!("[{state} · {source}] {who}{title}  ({id})");
     }
     let conf = (entry["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
