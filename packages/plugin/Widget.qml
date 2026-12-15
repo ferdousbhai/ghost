@@ -36,7 +36,6 @@ BarWidget {
   readonly property int optionLength: 400
   readonly property int questionLength: 600
   readonly property int contextLength: 2400
-  readonly property int optionsShown: 8
 
   // What ghostd last said: { at, inbox, forYou, model: false | { where, runtime?, name, chosen },
   // modelOrder: [...], runtimes: [{ id, available, active, exhausted, remainingPercent?, resetsAt?, tier? }],
@@ -108,7 +107,7 @@ BarWidget {
 
     var nextRuntimes = []
     var rawRuntimes = isFresh && Array.isArray(parsed.runtimes) ? parsed.runtimes : []
-    for (var r = 0; r < rawRuntimes.length && nextRuntimes.length < 8; r++) {
+    for (var r = 0; r < rawRuntimes.length; r++) {
       var entry = rawRuntimes[r] && typeof rawRuntimes[r] === "object" ? rawRuntimes[r] : {}
       var rid = String(entry.id || "")
       if (validRuntimes.indexOf(rid) === -1) continue
@@ -131,7 +130,7 @@ BarWidget {
     var nextOptions = []
     var q = isFresh && parsed.question && typeof parsed.question === "object" ? parsed.question : null
     var offered = q && Array.isArray(q.options) ? q.options : []
-    for (var o = 0; o < offered.length && nextOptions.length < optionsShown; o++) {
+    for (var o = 0; o < offered.length; o++) {
       var label = offered[o] ? clipped(offered[o].label, optionLength) : ""
       var value = offered[o] && typeof offered[o].value === "string" && offered[o].value !== "" ? clipped(offered[o].value, optionLength) : label
       if (label !== "") nextOptions.push({ value: value, label: label, description: clipped(offered[o].description, optionLength) })
@@ -371,7 +370,7 @@ BarWidget {
         var kept = []
         try {
           var listed = JSON.parse(String(text)).models
-          for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 200; i++) {
+          for (var i = 0; Array.isArray(listed) && i < listed.length; i++) {
             var id = String(listed[i].id || "")
             var name = root.clipped(listed[i].name || id, 120)
             var cloud = listed[i].where === "cloud"
@@ -413,7 +412,7 @@ BarWidget {
         var kept = []
         try {
           var listed = JSON.parse(String(text)).latest
-          for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 400; i++) {
+          for (var i = 0; Array.isArray(listed) && i < listed.length; i++) {
             var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
             if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(model)) kept.push({ provider: provider, model: model })
           }
@@ -462,7 +461,7 @@ BarWidget {
         })
       }
       var actions = parsed.recentActions
-      for (var j = 0; Array.isArray(actions) && j < actions.length && logged.length < 8; j++) {
+      for (var j = 0; Array.isArray(actions) && j < actions.length; j++) {
         var act = actions[j] && typeof actions[j] === "object" ? actions[j] : {}
         var actId = root.clipped(act.id, 64)
         var actName = root.validForYouLoggedAction(act.action)
@@ -830,7 +829,7 @@ BarWidget {
     var rows = []
     var saidForQuestion = ""
     var draftsForQuestion = []
-    for (var i = 0; i < active.length && rows.length < 6; i++) {
+    for (var i = 0; i < active.length; i++) {
       var a = active[i] && typeof active[i] === "object" ? active[i] : {}
       var lid = root.cleanLaneId(a.lane)
       if (lid === "") continue
@@ -841,7 +840,7 @@ BarWidget {
         if (qid !== "" && qid === root.questionId) {
           saidForQuestion = root.formatQuestionContext(a.questionSaid || a.said || "")
           var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (a.draft && typeof a.draft === "object" ? [a.draft] : [])
-          for (var k = 0; k < rawDrafts.length && draftsForQuestion.length < 8; k++) {
+          for (var k = 0; k < rawDrafts.length; k++) {
             var d = rawDrafts[k] && typeof rawDrafts[k] === "object" ? rawDrafts[k] : null
             if (!d) continue
             var dApp = String(d.app || "").trim()
@@ -863,7 +862,7 @@ BarWidget {
       }
     }
     var unreadList = Array.isArray(conv.unreadLanes) ? conv.unreadLanes : []
-    for (var j = 0; j < unreadList.length && rows.length < 6; j++) {
+    for (var j = 0; j < unreadList.length; j++) {
       var u = unreadList[j] && typeof unreadList[j] === "object" ? unreadList[j] : {}
       var ulid = root.cleanLaneId(u.lane)
       if (ulid === "" || activeSet[ulid]) continue

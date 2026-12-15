@@ -17,17 +17,41 @@ use std::time::Duration;
 const DEFAULT_TEACHER_MODEL: &str = "google/gemini-decision-1";
 /// Default stratified sample size for `--teacher`.
 const DEFAULT_AUDIT_SAMPLE: usize = 40;
-/// Cap on `--sample` in one teacher audit run.
-const MAX_AUDIT_SAMPLE: usize = 200;
 
-/// Chunk size per HTTP `POST /api/decide` call when streaming large batches.
+/// Target item chunk size per HTTP `POST /api/decide` call when streaming large batches
+/// (also bounded dynamically by `MAX_DECIDE_BODY_BYTES`).
 const BATCH_CHUNK: usize = 100;
-/// Maximum items accepted in one CLI batch invocation.
-const MAX_CLI_BATCH_ITEMS: usize = 2_000;
 /// Generous HTTP wait for local decision-model batches.
 const DECIDE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Cap on stdin read for one CLI invocation (16 MiB).
 const MAX_STDIN_BYTES: u64 = 16 * 1_048_576;
+
+/// Split `items` into chunks that fit both `max_items` and `max_body_bytes` (including serialized `questions`).
+fn chunk_batch_items(items: &[Value], questions: &Map<String, Value>, max_items: usize, max_body_bytes: usize) -> Result<Vec<Vec<Value>>, String> {
+    let questions_bytes = serde_json::to_string(&Value::Object(questions.clone())).map_err(|e| format!("Failed to encode questions: {e}"))?.len();
+    let base_bytes = r#"{"items":[],"questions":}"#.len() + questions_bytes;
+    let mut chunks: Vec<Vec<Value>> = Vec::new();
+    let mut current: Vec<Value> = Vec::new();
+    let mut current_bytes = base_bytes;
+    for (idx, item) in items.iter().enumerate() {
+        let item_bytes = serde_json::to_string(item).map_err(|e| format!("Failed to encode item {idx}: {e}"))?.len();
+        if base_bytes + item_bytes > max_body_bytes {
+            return Err(format!("Batch item {idx} exceeds the {max_body_bytes}-byte /api/decide request body limit."));
+        }
+        let comma = usize::from(!current.is_empty());
+        if !current.is_empty() && (current.len() >= max_items || current_bytes + comma + item_bytes > max_body_bytes) {
+            chunks.push(std::mem::take(&mut current));
+            current_bytes = base_bytes;
+        }
+        let comma = usize::from(!current.is_empty());
+        current_bytes += comma + item_bytes;
+        current.push(item.clone());
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    Ok(chunks)
+}
 
 /// One sentence describing the configured decision model, matching `commands::answers`.
 pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
@@ -224,7 +248,7 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     let teacher_model = ctx.parsed.string("teacher-model").unwrap_or(DEFAULT_TEACHER_MODEL).to_string();
     let sample_limit = match ctx.parsed.number("sample")? {
         Some(0) => return Err(CliError::usage("--sample must be at least 1.")),
-        Some(n) => (n as usize).min(MAX_AUDIT_SAMPLE),
+        Some(n) => n as usize,
         None => DEFAULT_AUDIT_SAMPLE,
     };
     if run_teacher && crate::config::decision_model_choice(&teacher_model).is_none_or(|m| m.is_none()) {
@@ -473,7 +497,6 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
             out.push_str(&format!("\nOwner corrections ({}):\n", corrections.len()));
             let corr_rows: Vec<Vec<String>> = corrections
                 .iter()
-                .take(20)
                 .map(|e| {
                     vec![
                         e.source.clone(),
@@ -756,9 +779,7 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         if items.is_empty() {
             return Err(CliError::usage("\"items\" must contain at least one item."));
         }
-        if items.len() > MAX_CLI_BATCH_ITEMS {
-            return Err(CliError::usage(format!("Batch exceeds maximum of {MAX_CLI_BATCH_ITEMS} items.")));
-        }
+        let chunks = chunk_batch_items(&items, &questions, BATCH_CHUNK, crate::decision::MAX_DECIDE_BODY_BYTES).map_err(CliError::usage)?;
         let mut all_results: Vec<Value> = Vec::with_capacity(items.len());
         let mut total_input = 0u64;
         let mut total_cache_read = 0u64;
@@ -768,9 +789,9 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         let mut model_name = String::new();
         let mut where_str = String::new();
 
-        for chunk in items.chunks(BATCH_CHUNK) {
+        for chunk in chunks {
             let mut body = Map::new();
-            body.insert("items".to_string(), Value::Array(chunk.to_vec()));
+            body.insert("items".to_string(), Value::Array(chunk));
             body.insert("questions".to_string(), Value::Object(questions.clone()));
             let reply = post_decide(ctx, &Value::Object(body))?;
             if model_name.is_empty() {
@@ -849,4 +870,32 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         Rendered::Both { human, quiet }
     });
     Ok(EXIT_SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_batch_items_handles_large_counts_and_splits_by_body_bytes() {
+        let questions = json!({ "keep": { "type": "bool", "instructions": "Keep?" } }).as_object().unwrap().clone();
+        // > 2,000 items chunks cleanly without refusing.
+        let many: Vec<Value> = (0..2_500).map(|i| json!({ "id": i })).collect();
+        let chunks = chunk_batch_items(&many, &questions, BATCH_CHUNK, crate::decision::MAX_DECIDE_BODY_BYTES).unwrap();
+        assert_eq!(chunks.len(), 25);
+        assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), 2_500);
+
+        // Large items split dynamically by serialized byte limit so no request hits 413.
+        let big_items: Vec<Value> = (0..5).map(|i| json!({ "id": i, "body": "a".repeat(1_200_000) })).collect();
+        let byte_chunks = chunk_batch_items(&big_items, &questions, BATCH_CHUNK, crate::decision::MAX_DECIDE_BODY_BYTES).unwrap();
+        assert!(byte_chunks.len() >= 2);
+        for chunk in &byte_chunks {
+            let encoded = json!({ "items": chunk, "questions": questions }).to_string();
+            assert!(encoded.len() <= crate::decision::MAX_DECIDE_BODY_BYTES);
+        }
+
+        // One single item larger than MAX_DECIDE_BODY_BYTES fails cleanly before sending.
+        let huge = vec![json!({ "body": "a".repeat(crate::decision::MAX_DECIDE_BODY_BYTES) })];
+        assert!(chunk_batch_items(&huge, &questions, BATCH_CHUNK, crate::decision::MAX_DECIDE_BODY_BYTES).is_err());
+    }
 }

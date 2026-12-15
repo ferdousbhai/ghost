@@ -5,12 +5,8 @@
 use crate::turn::Usage;
 use serde_json::{Map, Value, json};
 
-/// Bounded body size for `POST /api/decide` (supports batches of up to 200 items).
+/// Bounded body size for `POST /api/decide` (bounds HTTP request allocation).
 pub const MAX_DECIDE_BODY_BYTES: usize = 4 * 1_048_576;
-/// Maximum items in one batch `POST /api/decide` request.
-pub const MAX_DECIDE_ITEMS: usize = 200;
-/// Maximum questions in one `POST /api/decide` request.
-pub const MAX_DECIDE_QUESTIONS: usize = 64;
 
 /// What a decision request fails with when neither a local nor a cloud decision model is available.
 pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: run `ghost setup` to install the local decision model (default, port 9932) or configure `GEMINI_API_KEY` for `google/gemini-decision-1` (`ghost decide model list` shows them).";
@@ -210,9 +206,6 @@ pub fn parse_request(body: &Map<String, Value>) -> Result<DecisionRequest, Strin
         .and_then(Value::as_object)
         .filter(|map| !map.is_empty())
         .ok_or_else(|| "\"questions\" must be a non-empty JSON object.".to_string())?;
-    if raw_questions.len() > MAX_DECIDE_QUESTIONS {
-        return Err(format!("At most {MAX_DECIDE_QUESTIONS} questions are allowed per request."));
-    }
     let mut questions = Map::new();
     for (id, question) in raw_questions {
         questions.insert(id.clone(), validate_question(id, question)?);
@@ -233,9 +226,6 @@ pub fn parse_request(body: &Map<String, Value>) -> Result<DecisionRequest, Strin
             .and_then(Value::as_array)
             .filter(|list| !list.is_empty())
             .ok_or_else(|| "\"items\" must be a non-empty list.".to_string())?;
-        if list.len() > MAX_DECIDE_ITEMS {
-            return Err(format!("At most {MAX_DECIDE_ITEMS} items are allowed per batch request."));
-        }
         let mut parsed = Vec::with_capacity(list.len());
         for (index, item) in list.iter().enumerate() {
             if item.is_null() {
@@ -320,5 +310,18 @@ mod tests {
         ] {
             assert!(parse_request(bad.as_object().unwrap()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn accepts_more_than_200_items_and_more_than_64_questions() {
+        let items: Vec<Value> = (0..250).map(|i| json!({ "id": i, "subject": format!("Item {i}") })).collect();
+        let mut questions = Map::new();
+        for i in 0..70 {
+            questions.insert(format!("q{i}"), json!({ "type": "bool", "instructions": format!("Check {i}?") }));
+        }
+        let req = parse_request(json!({ "items": items, "questions": questions }).as_object().unwrap()).unwrap();
+        assert!(req.batch);
+        assert_eq!(req.items.len(), 250);
+        assert_eq!(req.questions.len(), 70);
     }
 }

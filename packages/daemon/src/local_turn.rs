@@ -16,7 +16,7 @@ use crate::turn::{
 use crate::xdg::expand_home;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -26,8 +26,8 @@ const LLAMA_PROBE_TTL: Duration = Duration::from_secs(5);
 const DEFAULT_CONTEXT_WINDOW: u64 = 32_768;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const BASH_TOOL_TIMEOUT: Duration = Duration::from_secs(600);
-const MAX_LOCAL_ROUNDS: usize = 40;
-const ROUND_WARN_REMAINING: usize = 5;
+/// Consecutive identical all-failing tool rounds before breaking out of a stuck local-model loop.
+const MAX_IDENTICAL_FAIL_ROUNDS: usize = 5;
 const MAX_ERROR_BODY: u64 = 64 * 1024;
 const MAX_RETRIES: usize = 2;
 const LATEST_CHARS: usize = 4_000;
@@ -40,7 +40,6 @@ const READ_DEFAULT_LINES: usize = 200;
 const READ_DEFAULT_BYTES: usize = 12 * 1024;
 const READ_MAX_LINES: usize = 400;
 const READ_MAX_BYTES: usize = 24 * 1024;
-const READ_FILE_CAP_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Which local model source a turn targets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,7 +350,8 @@ fn fit_history_window(messages: Vec<Value>, budget: usize, context_tokens: u64) 
 }
 
 /// Core multi-round local tool loop: replays history within a sliding window, streams each round,
-/// executes any requested tool calls, and loops until the model finishes, hits the hard round backstop, or aborts.
+/// executes any requested tool calls, and loops until the model finishes, aborts, or repeats the exact
+/// same failing tool call without progress.
 pub(crate) fn run_local_loop(
     endpoint: &LocalEndpoint,
     owner_home: &Path,
@@ -367,6 +367,8 @@ pub(crate) fn run_local_loop(
     let mut include_stream_options = true;
     let mut reasoning_effort = default_reasoning_effort(endpoint);
     let mut round = 0usize;
+    let mut last_fail_sig: Option<Vec<(String, String, String)>> = None;
+    let mut repeated_fail_rounds = 0usize;
     struct SpillCleanup(Vec<PathBuf>);
     impl Drop for SpillCleanup {
         fn drop(&mut self) {
@@ -382,9 +384,6 @@ pub(crate) fn run_local_loop(
             return Ok(());
         }
         round += 1;
-        if round > MAX_LOCAL_ROUNDS {
-            return Err(format!("Stopped after {MAX_LOCAL_ROUNDS} tool rounds without a final answer."));
-        }
         if characters(&messages) > budget {
             messages = fit_history_window(messages, budget, endpoint.context);
         }
@@ -474,9 +473,9 @@ pub(crate) fn run_local_loop(
         let content_val = if reply.text.is_empty() { Value::Null } else { Value::String(reply.text) };
         messages.push(json!({ "role": "assistant", "content": content_val, "tool_calls": wire_calls }));
 
-        let total_calls = parsed_calls.len();
-        let rounds_left = MAX_LOCAL_ROUNDS.saturating_sub(round);
-        for (call_idx, (call, args, parse_err)) in parsed_calls.into_iter().enumerate() {
+        let mut all_failed = !parsed_calls.is_empty();
+        let mut fail_sig: Vec<(String, String, String)> = Vec::with_capacity(parsed_calls.len());
+        for (call, args, parse_err) in parsed_calls {
             if input.abort.is_aborted() {
                 return Ok(());
             }
@@ -486,19 +485,32 @@ pub(crate) fn run_local_loop(
             } else {
                 execute_local_tool(&call.id, &call.name, &args, owner_home, input, &mut spills.0, on_event)
             };
-            let mut model_output = tool_model_content(&call.name, &display_output, is_error);
-            if call_idx + 1 == total_calls && rounds_left > 0 && rounds_left <= ROUND_WARN_REMAINING {
-                if !model_output.is_empty() && !model_output.ends_with('\n') {
-                    model_output.push('\n');
-                }
-                model_output.push_str(&format!("[Tool-round budget: {rounds_left} left; wrap up and report what is done or blocked.]"));
+            if is_error {
+                fail_sig.push((call.name.clone(), args.to_string(), display_output.clone()));
+            } else {
+                all_failed = false;
             }
+            let model_output = tool_model_content(&call.name, &display_output, is_error);
             on_event(PassEvent::ToolEnd { id: call.id.clone(), is_error, output: display_output });
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": call.id,
                 "content": model_output,
             }));
+        }
+        if all_failed {
+            if last_fail_sig.as_ref() == Some(&fail_sig) {
+                repeated_fail_rounds += 1;
+                if repeated_fail_rounds >= MAX_IDENTICAL_FAIL_ROUNDS {
+                    return Err("Stopped: repeated the same failing tool call without progress.".to_string());
+                }
+            } else {
+                last_fail_sig = Some(fail_sig);
+                repeated_fail_rounds = 1;
+            }
+        } else {
+            last_fail_sig = None;
+            repeated_fail_rounds = 0;
         }
     }
 }
@@ -1002,16 +1014,19 @@ pub(crate) fn clean_terminal_output(raw: &str) -> String {
     lines.join("\n")
 }
 
-fn spill_bash_output(output: &str) -> Option<PathBuf> {
+fn open_spill_file() -> Option<(PathBuf, BufWriter<std::fs::File>)> {
     let spill = std::env::temp_dir().join(format!("ghost-bash-{}.log", crate::random::uuid()));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&spill)
-        .and_then(|mut file| file.write_all(output.as_bytes()))
-        .ok()
-        .map(|()| spill)
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&spill).ok().map(|file| (spill, BufWriter::new(file)))
+}
+
+fn spill_bash_output(output: &str) -> Option<PathBuf> {
+    let (spill, mut writer) = open_spill_file()?;
+    if writer.write_all(output.as_bytes()).and_then(|()| writer.flush()).is_ok() {
+        Some(spill)
+    } else {
+        let _ = std::fs::remove_file(&spill);
+        None
+    }
 }
 
 fn floor_char_boundary(s: &str, mut index: usize) -> usize {
@@ -1037,17 +1052,8 @@ pub(crate) fn bound_bash_output(output: &str) -> String {
     bound_bash_output_with_spill(output, None)
 }
 
-fn bound_bash_output_with_spill(output: &str, spills: Option<&mut Vec<PathBuf>>) -> String {
+fn format_bounded_with_note(output: &str, spill_note: &str) -> String {
     let lines: Vec<&str> = output.lines().collect();
-    if lines.len() <= BASH_MAX_LINES && output.len() <= BASH_MAX_BYTES {
-        return output.to_string();
-    }
-    let spill = spill_bash_output(output);
-    let spill_note = spill.as_ref().map_or_else(String::new, |p| format!("; full: {}", p.display()));
-    if let (Some(path), Some(track)) = (spill, spills) {
-        track.push(path);
-    }
-
     // Single huge line (e.g. minified JSON): keep head + tail byte slices.
     if lines.len() == 1 {
         let head_budget = BASH_MAX_BYTES / 3;
@@ -1100,8 +1106,80 @@ fn bound_bash_output_with_spill(output: &str, spills: Option<&mut Vec<PathBuf>>)
     }
 }
 
+fn bound_bash_output_with_spill(output: &str, spills: Option<&mut Vec<PathBuf>>) -> String {
+    let lines_count = output.lines().count();
+    if lines_count <= BASH_MAX_LINES && output.len() <= BASH_MAX_BYTES {
+        return output.to_string();
+    }
+    let spill = spill_bash_output(output);
+    let spill_note = spill.as_ref().map_or_else(String::new, |p| format!("; full: {}", p.display()));
+    if let (Some(path), Some(track)) = (spill, spills) {
+        track.push(path);
+    }
+    format_bounded_with_note(output, &spill_note)
+}
+
+fn format_streamed_head_tail(
+    head_raw: &str,
+    tail_raw: &str,
+    total_bytes: usize,
+    total_newlines: usize,
+    last_was_newline: bool,
+    spill_note: &str,
+) -> String {
+    let head_budget = BASH_MAX_BYTES / 3;
+    let tail_budget = (BASH_MAX_BYTES * 2) / 3;
+    let cleaned_head = clean_terminal_output(head_raw);
+    let tail_aligned = if total_newlines > 0 { tail_raw.find('\n').map_or(tail_raw, |idx| &tail_raw[idx + 1..]) } else { tail_raw };
+    let cleaned_tail = clean_terminal_output(tail_aligned);
+    let total_lines = total_newlines + usize::from(total_bytes > 0 && !last_was_newline);
+    if total_lines <= 1 {
+        let head = &cleaned_head[..floor_char_boundary(&cleaned_head, head_budget)];
+        let tail = &cleaned_tail[ceil_char_boundary(&cleaned_tail, cleaned_tail.len().saturating_sub(tail_budget))..];
+        let omitted = total_bytes.saturating_sub(head.len() + tail.len());
+        return format!("{head}\n[...{omitted}B omitted{spill_note}]\n{tail}");
+    }
+
+    let mut head_lines: Vec<&str> = Vec::new();
+    let mut head_bytes = 0usize;
+    for line in cleaned_head.lines().take(BASH_HEAD_LINES) {
+        let extra = line.len() + usize::from(!head_lines.is_empty());
+        if head_bytes + extra > head_budget {
+            break;
+        }
+        head_lines.push(line);
+        head_bytes += extra;
+    }
+
+    let mut tail_lines: Vec<&str> = Vec::new();
+    let mut tail_bytes = 0usize;
+    for line in cleaned_tail.lines().rev().take(BASH_TAIL_LINES) {
+        let extra = line.len() + usize::from(!tail_lines.is_empty());
+        if tail_bytes + extra > tail_budget && !tail_lines.is_empty() {
+            break;
+        }
+        tail_lines.push(line);
+        tail_bytes += extra;
+    }
+    tail_lines.reverse();
+
+    let omitted = total_lines.saturating_sub(head_lines.len() + tail_lines.len());
+    let mut tail_text = tail_lines.join("\n");
+    if tail_text.len() > tail_budget {
+        let cut = ceil_char_boundary(&tail_text, tail_text.len() - tail_budget);
+        tail_text = tail_text[cut..].to_string();
+    }
+
+    if head_lines.is_empty() {
+        format!("[...{omitted} lines omitted{spill_note}]\n{tail_text}")
+    } else if tail_text.is_empty() {
+        format!("{}\n[...{omitted} lines omitted{spill_note}]", head_lines.join("\n"))
+    } else {
+        format!("{}\n[...{omitted} lines omitted{spill_note}]\n{tail_text}", head_lines.join("\n"))
+    }
+}
+
 fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Vec<PathBuf>, on_event: &mut dyn FnMut(PassEvent)) -> (bool, String) {
-    const MAX_CAPTURE_BYTES: usize = 256 * 1024;
     const CAPTURE_HEAD_BYTES: usize = 64 * 1024;
     const CAPTURE_TAIL_BYTES: usize = 128 * 1024;
     let Some(command) = args.get("command").or_else(|| args.get("CommandLine")).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
@@ -1109,8 +1187,13 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Ve
     };
     let mut head = String::new();
     let mut tail = String::new();
-    let mut overflowed = false;
-    let mut dropped_bytes = 0usize;
+    let mut spill_path: Option<PathBuf> = None;
+    let mut spill_writer: Option<BufWriter<std::fs::File>> = None;
+    let mut spill_ok = true;
+    let mut mem_overflowed = false;
+    let mut total_bytes = 0usize;
+    let mut total_newlines = 0usize;
+    let mut last_was_newline = false;
     let mut last_update = Instant::now() - OUTPUT_UPDATE;
     let exit = run_process(
         ProcessOptions {
@@ -1124,14 +1207,38 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Ve
             tick: false,
         },
         |chunk| {
-            if !overflowed {
+            if !chunk.is_empty() {
+                total_bytes = total_bytes.saturating_add(chunk.len());
+                total_newlines = total_newlines.saturating_add(chunk.bytes().filter(|&b| b == b'\n').count());
+                last_was_newline = chunk.as_bytes().last() == Some(&b'\n');
+            }
+            // Once raw output exceeds the inline preview budget, stream every raw byte straight to the
+            // private spill file so the advertised `; full: <path>` log is genuinely complete.
+            if spill_writer.is_none() && spill_ok && total_bytes > BASH_MAX_BYTES {
+                if let Some((path, mut writer)) = open_spill_file() {
+                    if writer.write_all(head.as_bytes()).and_then(|()| writer.write_all(tail.as_bytes())).is_ok() {
+                        spill_path = Some(path);
+                        spill_writer = Some(writer);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                        spill_ok = false;
+                    }
+                } else {
+                    spill_ok = false;
+                }
+            }
+            if let Some(writer) = spill_writer.as_mut()
+                && writer.write_all(chunk.as_bytes()).is_err()
+            {
+                spill_ok = false;
+            }
+            if !mem_overflowed {
                 head.push_str(chunk);
-                if head.len() > MAX_CAPTURE_BYTES {
-                    overflowed = true;
+                if head.len() > CAPTURE_HEAD_BYTES + CAPTURE_TAIL_BYTES {
+                    mem_overflowed = true;
                     let head_cut = floor_char_boundary(&head, CAPTURE_HEAD_BYTES);
                     let tail_cut = ceil_char_boundary(&head, head.len().saturating_sub(CAPTURE_TAIL_BYTES));
                     if tail_cut > head_cut {
-                        dropped_bytes = dropped_bytes.saturating_add(tail_cut - head_cut);
                         tail = head[tail_cut..].to_string();
                         head.truncate(head_cut);
                     }
@@ -1140,26 +1247,55 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Ve
                 tail.push_str(chunk);
                 if tail.len() > CAPTURE_TAIL_BYTES * 2 {
                     let cut = ceil_char_boundary(&tail, tail.len() - CAPTURE_TAIL_BYTES);
-                    dropped_bytes = dropped_bytes.saturating_add(cut);
                     tail.drain(..cut);
                 }
             }
             if last_update.elapsed() >= OUTPUT_UPDATE {
                 last_update = Instant::now();
-                let source = if overflowed { &tail } else { &head };
+                let source = if mem_overflowed { &tail } else { &head };
                 let preview =
                     if crate::text::len(source) > LATEST_CHARS { crate::text::suffix(source, LATEST_CHARS).to_string() } else { source.clone() };
                 on_event(PassEvent::ToolUpdate { id: call_id.to_string(), output: preview });
             }
         },
     );
+    if let Some(mut writer) = spill_writer.take()
+        && writer.flush().is_err()
+    {
+        spill_ok = false;
+    }
+    if !spill_ok && let Some(path) = spill_path.take() {
+        let _ = std::fs::remove_file(&path);
+    }
     if let Some(err) = exit.spawn_error {
+        if let Some(path) = spill_path {
+            let _ = std::fs::remove_file(&path);
+        }
         return (true, format!("bash spawn failed: {err}"));
     }
-    let combined = if overflowed { format!("{head}\n[...{dropped_bytes}B dropped during capture...]\n{tail}") } else { head };
-    let cleaned = clean_terminal_output(&combined);
     let is_error = exit.code != Some(0);
-    let mut display = bound_bash_output_with_spill(&cleaned, Some(spills));
+    let mut display = if mem_overflowed {
+        let spill_note = spill_path.as_ref().map_or_else(String::new, |p| format!("; full: {}", p.display()));
+        if let Some(path) = spill_path {
+            spills.push(path);
+        }
+        format_streamed_head_tail(&head, &tail, total_bytes, total_newlines, last_was_newline, &spill_note)
+    } else {
+        let cleaned = clean_terminal_output(&head);
+        let fits = cleaned.lines().count() <= BASH_MAX_LINES && cleaned.len() <= BASH_MAX_BYTES;
+        if fits {
+            if let Some(path) = spill_path {
+                let _ = std::fs::remove_file(&path);
+            }
+            cleaned
+        } else if let Some(path) = spill_path {
+            let spill_note = format!("; full: {}", path.display());
+            spills.push(path);
+            format_bounded_with_note(&cleaned, &spill_note)
+        } else {
+            bound_bash_output_with_spill(&cleaned, Some(spills))
+        }
+    };
     if is_error && !input.abort.is_aborted() {
         let suffix = if exit.timed_out {
             format!("[timed out after {}s]", BASH_TOOL_TIMEOUT.as_secs())
@@ -1194,53 +1330,117 @@ fn run_read_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
     if !meta.is_file() {
         return (true, "not a regular file".to_string());
     }
-    if meta.len() > READ_FILE_CAP_BYTES {
-        return (true, format!("file too large ({}B > 4MiB); inspect with bash", meta.len()));
-    }
-    let mut bytes = Vec::new();
-    if let Err(err) = std::fs::File::open(&path).and_then(|f| f.take(READ_FILE_CAP_BYTES + 1).read_to_end(&mut bytes)) {
-        return (true, format!("read failed: {err}"));
-    }
-    if bytes.iter().take(8_192).any(|b| *b == 0) {
-        return (true, "binary file".to_string());
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.lines().collect();
-    let total = lines.len();
-    if total == 0 {
+    let mut file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(err) => return (true, format!("read failed: {err}")),
+    };
+    let mut probe = [0u8; 8_192];
+    let probe_len = match file.read(&mut probe) {
+        Ok(n) => n,
+        Err(err) => return (true, format!("read failed: {err}")),
+    };
+    if probe_len == 0 {
         return (false, "[empty]".to_string());
     }
+    if probe[..probe_len].contains(&0) {
+        return (true, "binary file".to_string());
+    }
+    if let Err(err) = file.seek(SeekFrom::Start(0)) {
+        return (true, format!("read failed: {err}"));
+    }
+
     let explicit_start = args.get("start_line").or_else(|| args.get("StartLine")).and_then(Value::as_u64);
     let explicit_end = args.get("end_line").or_else(|| args.get("EndLine")).and_then(Value::as_u64).map(|n| n as usize);
     let start_1 = explicit_start.map_or(1, |n| n.max(1) as usize);
-    if start_1 > total {
-        return (true, format!("start_line {start_1} past EOF ({total} lines)"));
-    }
     let sliced_request = explicit_start.is_some() || explicit_end.is_some();
     let max_span = if sliced_request { READ_MAX_LINES } else { READ_DEFAULT_LINES };
     let max_bytes = if sliced_request { READ_MAX_BYTES } else { READ_DEFAULT_BYTES };
-    let end_1 = explicit_end.map_or((start_1 + max_span - 1).min(total), |e| e.max(start_1).min(total).min(start_1 + max_span - 1));
+    let max_end_1 = explicit_end.map_or(start_1.saturating_add(max_span - 1), |e| e.max(start_1).min(start_1.saturating_add(max_span - 1)));
 
-    // Emit bare lines (no `N: ` per-line prefix) to save 2-3 tokens/line and prevent `edit_file` prefix mismatches.
+    // Stream lines sequentially so ranged reads work on arbitrarily large files in bounded memory.
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
+    let mut total = 0usize;
     let mut body = String::new();
-    let mut last_included = start_1 - 1;
-    for (offset, &line) in lines[start_1 - 1..end_1].iter().enumerate() {
-        let extra = line.len() + usize::from(!body.is_empty());
-        if body.len() + extra > max_bytes && !body.is_empty() {
+    let mut last_included = start_1.saturating_sub(1);
+    let mut stopped_collecting = false;
+    let mut truncated_single_line = false;
+    loop {
+        if stopped_collecting {
+            // Fast-count remaining lines without allocating per line.
+            let mut extra_newlines = 0usize;
+            let mut had_any = false;
+            let mut ended_with_nl = true;
+            loop {
+                let buf = match reader.fill_buf() {
+                    Ok(b) => b,
+                    Err(err) => return (true, format!("read failed: {err}")),
+                };
+                if buf.is_empty() {
+                    break;
+                }
+                had_any = true;
+                extra_newlines += buf.iter().filter(|&&b| b == b'\n').count();
+                ended_with_nl = buf.last() == Some(&b'\n');
+                let len = buf.len();
+                reader.consume(len);
+            }
+            if had_any {
+                total += extra_newlines + usize::from(!ended_with_nl);
+            }
             break;
         }
-        if !body.is_empty() {
-            body.push('\n');
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(n) => n,
+            Err(err) => return (true, format!("read failed: {err}")),
+        };
+        if n == 0 {
+            break;
         }
-        body.push_str(line);
-        last_included = start_1 + offset;
+        total += 1;
+        if total < start_1 {
+            continue;
+        }
+        if total <= max_end_1 {
+            if line_buf.last() == Some(&b'\n') {
+                line_buf.pop();
+                if line_buf.last() == Some(&b'\r') {
+                    line_buf.pop();
+                }
+            }
+            let line = String::from_utf8_lossy(&line_buf);
+            let extra = line.len() + usize::from(!body.is_empty());
+            if body.len() + extra > max_bytes && !body.is_empty() {
+                stopped_collecting = true;
+                continue;
+            }
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&line);
+            last_included = total;
+            if body.len() > max_bytes {
+                let cut = floor_char_boundary(&body, max_bytes);
+                body.truncate(cut);
+                body.push('…');
+                truncated_single_line = true;
+                stopped_collecting = true;
+            } else if total == max_end_1 {
+                stopped_collecting = true;
+            }
+        } else {
+            stopped_collecting = true;
+        }
     }
-    if body.len() > max_bytes {
-        let cut = floor_char_boundary(&body, max_bytes);
-        body.truncate(cut);
-        body.push('…');
+    if total == 0 {
+        return (false, "[empty]".to_string());
     }
-    let out = if start_1 > 1 || last_included < total { format!("[L{start_1}-{last_included}/{total}]\n{body}") } else { body };
+    if start_1 > total {
+        return (true, format!("start_line {start_1} past EOF ({total} lines)"));
+    }
+    let out =
+        if start_1 > 1 || last_included < total || truncated_single_line { format!("[L{start_1}-{last_included}/{total}]\n{body}") } else { body };
     (false, out)
 }
 
@@ -1307,17 +1507,7 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
     if !meta.is_file() {
         return (true, "not a regular file".to_string());
     }
-    if meta.len() > READ_FILE_CAP_BYTES {
-        return (true, format!("file too large ({}B > 4MiB); inspect with bash", meta.len()));
-    }
-    let mut bytes = Vec::new();
-    if let Err(err) = std::fs::File::open(&path).and_then(|f| f.take(READ_FILE_CAP_BYTES + 1).read_to_end(&mut bytes)) {
-        return (true, format!("read failed: {err}"));
-    }
-    if bytes.len() as u64 > READ_FILE_CAP_BYTES {
-        return (true, "file too large (> 4MiB)".to_string());
-    }
-    let mut text = match String::from_utf8(bytes) {
+    let mut text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(err) => return (true, format!("read failed: {err}")),
     };
@@ -1817,5 +2007,143 @@ mod tests {
         let other = LocalEndpoint { model_id: "qwen3".into(), name: "Qwen3".into(), ..inkling.clone() };
         assert_eq!(default_reasoning_effort(&inkling), Some("low"));
         assert_eq!(default_reasoning_effort(&other), None);
+    }
+
+    #[test]
+    fn local_loop_runs_past_forty_productive_rounds_and_stops_identical_failing_loops() {
+        let scratch = Scratch::new();
+        let round = Arc::new(AtomicUsize::new(0));
+        let round_srv = round.clone();
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+            let _ = req.read_body(4 * 1024 * 1024).unwrap();
+            let n = round_srv.fetch_add(1, Ordering::SeqCst);
+            let mut stream = responder.event_stream().unwrap();
+            let frames = if n < 45 {
+                let args = json!({ "command": format!("printf 'step-{n}'") }).to_string();
+                sse(&[json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("call-{n}"),
+                                "function": { "name": "bash", "arguments": args }
+                            }]
+                        }
+                    }]
+                })])
+            } else {
+                sse(&[json!({ "choices": [{ "delta": { "content": "Finished 45 rounds cleanly." } }] })])
+            };
+            stream.write(&frames).unwrap();
+        })
+        .unwrap();
+
+        let endpoint = LocalEndpoint {
+            url: format!("http://{}/v1", server.address),
+            api_key: None,
+            model_id: "local-test".into(),
+            name: "Local Test".into(),
+            context: 65_536,
+        };
+        let input = PassInput {
+            prompt: "Run a long review.".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            persona: "Be thorough.".into(),
+            cwd: scratch.0.clone(),
+            env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut said = String::new();
+        run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| {
+            if let PassEvent::Text { delta, .. } = ev {
+                said.push_str(&delta);
+            }
+        })
+        .unwrap();
+        server.close();
+        assert_eq!(said, "Finished 45 rounds cleanly.");
+        assert_eq!(round.load(Ordering::SeqCst), 46);
+
+        // Repeated identical failing tool calls still break cleanly instead of spinning forever.
+        let fail_server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+            let _ = req.read_body(1024 * 1024).unwrap();
+            let mut stream = responder.event_stream().unwrap();
+            let frames = sse(&[json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "stuck",
+                            "function": { "name": "read_file", "arguments": "{\"path\":\"missing.txt\"}" }
+                        }]
+                    }
+                }]
+            })]);
+            stream.write(&frames).unwrap();
+        })
+        .unwrap();
+        let fail_ep = LocalEndpoint { url: format!("http://{}/v1", fail_server.address), ..endpoint };
+        let err = run_local_loop(&fail_ep, &scratch.0, &input, &mut |_| {}).unwrap_err();
+        fail_server.close();
+        assert!(err.contains("repeated the same failing tool call"), "{err}");
+    }
+
+    #[test]
+    fn bash_spill_file_keeps_full_output_past_256kib_and_read_file_streams_files_over_4mib() {
+        let scratch = Scratch::new();
+        let input = PassInput {
+            prompt: "inspect".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            persona: String::new(),
+            cwd: scratch.0.clone(),
+            env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        // Emit > 320 KiB of numbered lines (past the old 256 KiB capture cap) with a unique middle marker.
+        let cmd = r#"awk 'BEGIN { for (i = 1; i <= 4000; i++) printf "row-%04d %075d\n", i, i }'"#;
+        let mut spills = Vec::new();
+        let (is_err, display) = run_bash_tool("c-big", &json!({ "command": cmd }), &input, &mut spills, &mut |_| {});
+        assert!(!is_err, "{display}");
+        assert!(display.starts_with("row-0001 "));
+        assert!(display.contains("lines omitted; full: "));
+        assert!(display.contains("row-4000 "));
+        assert_eq!(spills.len(), 1);
+        let spilled = std::fs::read_to_string(&spills[0]).unwrap();
+        assert!(spilled.len() > 320 * 1024, "spilled={}B", spilled.len());
+        assert!(spilled.contains("row-2000 "), "middle line must not be dropped from spill file");
+        assert_eq!(spilled.lines().count(), 4_000);
+        // `read_file` can read the middle range directly from the spill file.
+        let (read_err, mid) =
+            run_read_file(&json!({ "path": spills[0].to_string_lossy(), "start_line": 1999, "end_line": 2001 }), &scratch.0, &scratch.0);
+        assert!(!read_err, "{mid}");
+        assert!(mid.starts_with("[L1999-2001/4000]\nrow-1999 "), "{mid}");
+        assert!(mid.contains("row-2000 "));
+        for p in spills {
+            let _ = std::fs::remove_file(p);
+        }
+
+        // `read_file` streams files larger than 4 MiB without refusing them.
+        let huge = scratch.0.join("huge.log");
+        {
+            let mut writer = BufWriter::new(std::fs::File::create(&huge).unwrap());
+            let pad = "z".repeat(100);
+            for i in 1..=45_000 {
+                writeln!(writer, "line-{i:05} {pad}").unwrap();
+            }
+            writer.flush().unwrap();
+        }
+        assert!(std::fs::metadata(&huge).unwrap().len() > 4 * 1024 * 1024);
+        let (err, slice) = run_read_file(&json!({ "path": "huge.log", "start_line": 44_998, "end_line": 45_000 }), &scratch.0, &scratch.0);
+        assert!(!err, "{slice}");
+        assert!(slice.starts_with("[L44998-45000/45000]\nline-44998 "), "{slice}");
+        assert!(slice.contains("line-45000 "));
     }
 }

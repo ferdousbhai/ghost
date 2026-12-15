@@ -125,6 +125,12 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider)"#));
     // What arrived is read with one fixed command, and no word of an item is ever part of one.
     assert!(!widget.contains("item.line]") && !widget.contains("item.from]") && !widget.contains("arrived[") && !widget.contains("entry.title]"));
+    // No silent cutoffs on ask_question options, Handled actions, unread replies, drafts, or model pickers.
+    assert!(!widget.contains("optionsShown"));
+    assert!(!widget.contains("logged.length < 8"));
+    assert!(!widget.contains("rows.length < 6"));
+    assert!(!widget.contains("draftsForQuestion.length < 8"));
+    assert!(!widget.contains("kept.length < 200") && !widget.contains("kept.length < 400"));
     // What the ghost is doing reaches the bar's own tooltip, which the widget cannot make plain: angle brackets are neutralized.
     assert!(widget.contains("root.unmarked(root.doing)"));
     assert!(widget.contains(r#".replace(/</g, "\u2039").replace(/>/g, "\u203a")"#));

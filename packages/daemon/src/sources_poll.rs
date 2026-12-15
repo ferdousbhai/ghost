@@ -9,8 +9,8 @@ use crate::abort::Abort;
 use crate::config::SourceConfig;
 use crate::env::Env;
 use crate::for_you::{
-    Candidate, ForYou, OpenTarget, append_count_tag, clean_line, command_app_parts, derive_app_open_id, extract_email_addr, extract_https_url,
-    fnv1a_hex, valid_https_url, valid_open_arg,
+    Candidate, ForYou, MAX_FROM, MAX_SNIPPET, MAX_TITLE, OpenTarget, append_count_tag, clean_line, command_app_parts, derive_app_open_id,
+    extract_email_addr, extract_https_url, fnv1a_hex, valid_https_url, valid_open_arg,
 };
 use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
@@ -22,15 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_POLL_BYTES: usize = 512 * 1024;
-const MAX_POLL_ITEMS: usize = 50;
-const MAX_DEPTH: usize = 6;
 const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 const RELOAD: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(2) };
 const EVENT_COALESCE: Duration = if cfg!(test) { Duration::from_millis(80) } else { Duration::from_secs(1) };
-const MAX_TITLE: usize = 160;
-const MAX_FROM: usize = 80;
-const MAX_SNIPPET: usize = 200;
 
 const ID_KEYS: &[&str] = &["posting_id", "recording_id", "thread_id", "threadId", "id", "resourceName", "number"];
 const CONTAINER_ARRAY_KEYS: &[&str] =
@@ -318,96 +312,163 @@ fn record_candidate(cand: Candidate, seen: &mut HashMap<String, (usize, usize)>,
     }
 }
 
-fn collect_value(value: &Value, ctx: &ExtractCtx<'_>, depth: usize, seen: &mut HashMap<String, (usize, usize)>, out: &mut Vec<Candidate>) {
-    if depth > MAX_DEPTH || out.len() >= MAX_POLL_ITEMS {
-        return;
+fn collect_value(root: &Value, ctx: &ExtractCtx<'_>, seen: &mut HashMap<String, (usize, usize)>, out: &mut Vec<Candidate>) {
+    enum Frame<'a> {
+        Visit(&'a Value),
+        Fallback { before: usize, cand: Box<Candidate> },
     }
-    match value {
-        Value::Array(list) => {
-            for entry in list {
-                collect_value(entry, ctx, depth + 1, seen, out);
-            }
-        }
-        Value::Object(fields) => {
-            // Unwrap CLI response envelopes (`{ ok, data: { ... } }`, `{ data: [...] }`) before parsing.
-            if let Some(data) =
-                fields.get("data").filter(|v| v.is_array() || (v.is_object() && (fields.contains_key("ok") || has_container_array(v))))
-            {
-                collect_value(data, ctx, depth + 1, seen, out);
-                return;
-            }
-            // Descend into named collection arrays (`postings`, `threads`, `items`, `events`, etc.) without turning the wrapper into a fake item.
-            let containers: Vec<&Value> = CONTAINER_ARRAY_KEYS.iter().filter_map(|key| fields.get(*key).filter(|v| v.is_array())).collect();
-            if !containers.is_empty() {
-                for child in containers {
-                    collect_value(child, ctx, depth + 1, seen, out);
-                }
-                return;
-            }
-            // Skip empty calendar/feed metadata headers (e.g. Google Calendar omits `items` when 0 events match).
-            if fields.contains_key("defaultReminders") && fields.contains_key("accessRole") {
-                return;
-            }
-            let parsed = match candidate_from_object(value, ctx) {
-                ObjectMatch::Skipped => return,
-                ObjectMatch::Candidate(cand, true) => {
+    let mut stack = vec![Frame::Visit(root)];
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Fallback { before, cand } => {
+                if out.len() == before {
                     record_candidate(*cand, seen, out);
-                    return;
                 }
-                ObjectMatch::Candidate(cand, false) => Some(*cand),
-                ObjectMatch::None => None,
-            };
-            let before = out.len();
-            for child in fields.values().filter(|v| parsed.is_none() || v.is_array()) {
-                collect_value(child, ctx, depth + 1, seen, out);
             }
-            if out.len() == before
-                && let Some(cand) = parsed
-            {
-                record_candidate(cand, seen, out);
-            }
+            Frame::Visit(value) => match value {
+                Value::Array(list) => {
+                    for entry in list.iter().rev() {
+                        stack.push(Frame::Visit(entry));
+                    }
+                }
+                Value::Object(fields) => {
+                    // Unwrap CLI response envelopes (`{ ok, data: { ... } }`, `{ data: [...] }`) before parsing.
+                    if let Some(data) =
+                        fields.get("data").filter(|v| v.is_array() || (v.is_object() && (fields.contains_key("ok") || has_container_array(v))))
+                    {
+                        stack.push(Frame::Visit(data));
+                        continue;
+                    }
+                    // Descend into named collection arrays (`postings`, `threads`, `items`, `events`, etc.) without turning the wrapper into a fake item.
+                    let containers: Vec<&Value> = CONTAINER_ARRAY_KEYS.iter().filter_map(|key| fields.get(*key).filter(|v| v.is_array())).collect();
+                    if !containers.is_empty() {
+                        for child in containers.into_iter().rev() {
+                            stack.push(Frame::Visit(child));
+                        }
+                        continue;
+                    }
+                    // Skip empty calendar/feed metadata headers (e.g. Google Calendar omits `items` when 0 events match).
+                    if fields.contains_key("defaultReminders") && fields.contains_key("accessRole") {
+                        continue;
+                    }
+                    let parsed = match candidate_from_object(value, ctx) {
+                        ObjectMatch::Skipped => continue,
+                        ObjectMatch::Candidate(cand, true) => {
+                            record_candidate(*cand, seen, out);
+                            continue;
+                        }
+                        ObjectMatch::Candidate(cand, false) => Some(cand),
+                        ObjectMatch::None => None,
+                    };
+                    let before = out.len();
+                    let has_parsed = parsed.is_some();
+                    if let Some(cand) = parsed {
+                        stack.push(Frame::Fallback { before, cand });
+                    }
+                    let children: Vec<&Value> = fields.values().filter(|v| !has_parsed || v.is_array()).collect();
+                    for child in children.into_iter().rev() {
+                        stack.push(Frame::Visit(child));
+                    }
+                }
+                _ => {}
+            },
         }
-        _ => {}
     }
 }
 
-/// Parse stdout of a polled source command into generic `Candidate`s.
-pub fn extract_polled_items(source: &str, command: &[String], app_override: Option<&str>, open_url: Option<&str>, stdout: &str) -> Vec<Candidate> {
-    let starts = std::iter::once(0).chain(stdout.match_indices('\n').map(|(at, _)| at + 1));
-    let Some(json_text) = starts.map(|at| &stdout[at..]).find(|rest| rest.starts_with(['{', '['])) else {
-        return Vec::new();
-    };
-    let bounded = if json_text.len() > MAX_POLL_BYTES {
-        let mut end = MAX_POLL_BYTES;
-        while end > 0 && !json_text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &json_text[..end]
-    } else {
-        json_text
-    };
-    let (app, subcommand) = command_app_parts(command, app_override);
-    let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url };
-    let mut out = Vec::new();
-    let mut seen = HashMap::new();
-    for value in serde_json::Deserializer::from_str(bounded).into_iter::<Value>().map_while(Result::ok).take(MAX_POLL_ITEMS * 2) {
-        collect_value(&value, &ctx, 0, &mut seen, &mut out);
-        if out.len() >= MAX_POLL_ITEMS {
-            break;
+/// Incremental parser for polled CLI stdout: parses newline-delimited JSON objects line-by-line
+/// in bounded memory and buffers multi-line JSON arrays/envelopes until EOF without mid-document truncation.
+struct PollStreamParser<'a> {
+    ctx: ExtractCtx<'a>,
+    out: Vec<Candidate>,
+    seen: HashMap<String, (usize, usize)>,
+    line_buf: String,
+    pending_json: String,
+}
+
+impl<'a> PollStreamParser<'a> {
+    fn new(ctx: ExtractCtx<'a>) -> Self {
+        Self { ctx, out: Vec::new(), seen: HashMap::new(), line_buf: String::new(), pending_json: String::new() }
+    }
+
+    fn process_line(&mut self, line: &str) {
+        if self.pending_json.is_empty() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with(['{', '[']) {
+                return;
+            }
+            if trimmed.ends_with(['}', ']'])
+                && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+            {
+                collect_value(&value, &self.ctx, &mut self.seen, &mut self.out);
+                return;
+            }
+            self.pending_json.push_str(line);
+            self.pending_json.push('\n');
+        } else {
+            self.pending_json.push_str(line);
+            self.pending_json.push('\n');
         }
     }
-    for (slot, merged) in seen.into_values() {
-        if merged > 1 {
-            let cand = &mut out[slot];
-            if !cand.from.contains(" msgs") {
-                cand.from = append_count_tag(&cand.from, &format!(" · {merged} msgs"));
-                let due_str = cand.due.as_deref().unwrap_or("");
-                let clean_key = cand.id.strip_prefix(&format!("source:{source}:")).unwrap_or(&cand.id);
-                cand.fingerprint = fnv1a_hex(&["source", source, clean_key, &cand.title, &cand.from, &cand.snippet, due_str]);
+
+    fn push_chunk(&mut self, chunk: &str) {
+        self.line_buf.push_str(chunk);
+        while let Some(pos) = self.line_buf.find('\n') {
+            let line = self.line_buf[..pos].to_string();
+            self.line_buf.drain(..=pos);
+            self.process_line(&line);
+        }
+    }
+
+    fn finish(mut self) -> Result<Vec<Candidate>, String> {
+        if !self.line_buf.is_empty() {
+            let tail = std::mem::take(&mut self.line_buf);
+            self.process_line(&tail);
+        }
+        if !self.pending_json.trim().is_empty() {
+            for res in serde_json::Deserializer::from_str(&self.pending_json).into_iter::<Value>() {
+                match res {
+                    Ok(value) => collect_value(&value, &self.ctx, &mut self.seen, &mut self.out),
+                    Err(err) => return Err(format!("invalid JSON output: {err}")),
+                }
             }
         }
+        for (slot, merged) in self.seen.into_values() {
+            if merged > 1 {
+                let cand = &mut self.out[slot];
+                if !cand.from.contains(" msgs") {
+                    cand.from = append_count_tag(&cand.from, &format!(" · {merged} msgs"));
+                    let due_str = cand.due.as_deref().unwrap_or("");
+                    let clean_key = cand.id.strip_prefix(&format!("source:{}:", self.ctx.source)).unwrap_or(&cand.id);
+                    cand.fingerprint = fnv1a_hex(&["source", self.ctx.source, clean_key, &cand.title, &cand.from, &cand.snippet, due_str]);
+                }
+            }
+        }
+        Ok(self.out)
     }
-    out
+}
+
+/// Parse stdout of a polled source command into generic `Candidate`s, returning `Err` on malformed/truncated JSON
+/// so callers preserve the previous snapshot rather than replacing it with an empty list.
+#[cfg(test)]
+pub fn extract_polled_items_checked(
+    source: &str,
+    command: &[String],
+    app_override: Option<&str>,
+    open_url: Option<&str>,
+    stdout: &str,
+) -> Result<Vec<Candidate>, String> {
+    let (app, subcommand) = command_app_parts(command, app_override);
+    let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url };
+    let mut parser = PollStreamParser::new(ctx);
+    parser.push_chunk(stdout);
+    parser.finish()
+}
+
+/// Parse stdout of a polled source command into generic `Candidate`s.
+#[cfg(test)]
+pub fn extract_polled_items(source: &str, command: &[String], app_override: Option<&str>, open_url: Option<&str>, stdout: &str) -> Vec<Candidate> {
+    extract_polled_items_checked(source, command, app_override, open_url, stdout).unwrap_or_default()
 }
 
 /// Dependencies for the background source pollers.
@@ -676,7 +737,9 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
                 slot.started_gen
             };
             let argv: Vec<&str> = spec.command.iter().map(String::as_str).collect();
-            let mut stdout = String::new();
+            let (app, subcommand) = command_app_parts(&spec.command, spec.app.as_deref());
+            let ctx = ExtractCtx { source: &source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url: spec.open_url.as_deref() };
+            let mut parser = PollStreamParser::new(ctx);
             let outcome = run_process(
                 ProcessOptions {
                     argv: &argv,
@@ -688,32 +751,28 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
                     merge_stderr: false,
                     tick: false,
                 },
-                |chunk| {
-                    if stdout.len() < MAX_POLL_BYTES {
-                        let left = MAX_POLL_BYTES - stdout.len();
-                        let take = chunk.len().min(left);
-                        // Keep UTF-8 boundary when capping.
-                        let mut end = take;
-                        while end > 0 && !chunk.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        stdout.push_str(&chunk[..end]);
-                    }
-                },
+                |chunk| parser.push_chunk(chunk),
             );
             if !stop.is_aborted() {
                 if outcome.code == Some(0) && outcome.signal.is_none() && outcome.spawn_error.is_none() && !outcome.timed_out {
-                    let items = extract_polled_items(&source, &spec.command, spec.app.as_deref(), spec.open_url.as_deref(), &stdout);
-                    let (source_changed, vanished) = for_you.replace_source_diff(&source, items);
-                    let pruned = if !vanished.is_empty()
-                        && let Some(inbox) = &inbox
-                    {
-                        inbox.prune_vanished(&source, spec_app.as_deref(), &vanished)
-                    } else {
-                        false
-                    };
-                    if source_changed || pruned {
-                        changed();
+                    match parser.finish() {
+                        Ok(items) => {
+                            let (source_changed, vanished) = for_you.replace_source_diff(&source, items);
+                            let pruned = if !vanished.is_empty()
+                                && let Some(inbox) = &inbox
+                            {
+                                inbox.prune_vanished(&source, spec_app.as_deref(), &vanished)
+                            } else {
+                                false
+                            };
+                            if source_changed || pruned {
+                                changed();
+                            }
+                        }
+                        Err(error) => {
+                            logger
+                                .warn("source poll returned malformed JSON; keeping previous snapshot", json!({ "source": source, "error": error }));
+                        }
                     }
                 } else {
                     logger.warn(
@@ -1235,5 +1294,76 @@ mod tests {
         let cal_items = extract_polled_items("gcal", &gcal_cmd, None, None, &gcal);
         let cal_ids: Vec<&str> = cal_items.iter().filter_map(|c| c.raw_id.as_deref()).collect();
         assert_eq!(cal_ids, ["e_upcoming"]);
+    }
+
+    #[test]
+    fn parses_over_512kib_and_over_50_items_deep_envelopes_and_preserves_snapshot_on_truncated_json() {
+        let gmail_cmd: Vec<String> = ["gwscli", "gmail", "search_threads"].map(str::to_string).to_vec();
+        // 1) > 600 KiB JSON array with 70 items (past old 512 KiB and 50-item caps) parses whole.
+        let pad = "p".repeat(9_000);
+        let big_list: Vec<Value> = (0..70)
+            .map(|i| json!({ "id": format!("m{i}"), "subject": format!("Thread {i}"), "from": "alice@example.com", "body_blob": pad }))
+            .collect();
+        let big_json = serde_json::to_string(&big_list).unwrap();
+        assert!(big_json.len() > 600 * 1024);
+        let parsed = extract_polled_items_checked("gmail", &gmail_cmd, None, None, &big_json).unwrap();
+        assert_eq!(parsed.len(), 70);
+
+        // 2) JSONL stream with 120 skipped records followed by 5 actionable records keeps all 5 (past old take(100)).
+        let mut jsonl = String::new();
+        for i in 0..120 {
+            jsonl.push_str(&json!({ "id": format!("skip{i}"), "title": "Mine", "from_me": true }).to_string());
+            jsonl.push('\n');
+        }
+        for i in 0..5 {
+            jsonl.push_str(&json!({ "id": format!("keep{i}"), "title": format!("Action {i}"), "from": "bob@example.com" }).to_string());
+            jsonl.push('\n');
+        }
+        let stream_items = extract_polled_items_checked("mail", &gmail_cmd, None, None, &jsonl).unwrap();
+        assert_eq!(stream_items.len(), 5);
+
+        // 3) Deeply nested envelope (depth 10 > old MAX_DEPTH = 6) extracts items cleanly.
+        let mut deep = json!({ "id": "d1", "title": "Deep item", "from": "nested@example.com" });
+        for level in 0..10 {
+            deep = json!({ format!("wrap{level}"): deep });
+        }
+        let deep_items = extract_polled_items_checked("deep", &gmail_cmd, None, None, &deep.to_string()).unwrap();
+        assert_eq!(deep_items.len(), 1);
+        assert_eq!(deep_items[0].title, "Deep item");
+
+        // 4) Truncated JSON returns Err and run_poller preserves the previous snapshot rather than wiping it.
+        let truncated = &big_json[..big_json.len() / 2];
+        assert!(extract_polled_items_checked("gmail", &gmail_cmd, None, None, truncated).is_err());
+
+        let scratch = Scratch::new();
+        let for_you = Arc::new(ForYou::open(crate::for_you::path(&scratch.0)));
+        let script = scratch.0.join("poll.sh");
+        let payload = scratch.0.join("payload.json");
+        std::fs::write(&payload, json!([{ "id": "ok1", "title": "Keep me", "from": "a@b.com" }]).to_string()).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ncat '{}'\n", payload.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = scratch.0.join("config.json");
+        std::fs::write(&config, json!({ "sources": { "gmail": { "command": [script.to_string_lossy()], "every": "1h" } } }).to_string()).unwrap();
+        let stop = Abort::new();
+        let pollers = Pollers {
+            for_you: for_you.clone(),
+            inbox: None,
+            env: Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]),
+            home: scratch.0.clone(),
+            changed: Arc::new(|| {}),
+            logger: crate::log::Logger::silent(),
+        };
+        let control = watch(pollers, config, stop.clone());
+        let until = |pred: &dyn Fn() -> bool| (0..60).any(|_| pred() || (std::thread::sleep(Duration::from_millis(50)), false).1);
+        assert!(until(&|| for_you.polled().iter().any(|c| c.title == "Keep me")));
+
+        // Corrupt/truncate payload -> refresh keeps the previous snapshot intact!
+        std::fs::write(&payload, r#"[{"id":"broken","title":"half"#).unwrap();
+        assert!(control.refresh_source("gmail", &Abort::new(), Duration::from_secs(5)));
+        assert_eq!(for_you.polled().len(), 1);
+        assert_eq!(for_you.polled()[0].title, "Keep me");
+        stop.abort();
+        control.join();
     }
 }

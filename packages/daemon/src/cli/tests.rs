@@ -500,10 +500,13 @@ fn show_search_encodes_query_and_renders_offsets_for_context_jumps() {
             { "session": "current", "date": "2026-12-10", "lane": "l2", "messages": 8, "firstOffset": 12, "lastOffset": 19, "firstAt": "2026-12-10T08:00:00Z", "lastAt": "2026-12-10T09:00:00Z", "preview": "Lisbon flat" }
         ]
     }));
-    let idx_out = indexed.run(&["show", "--index", "--all", "--since", "2026-12-01"]);
+    let idx_out = indexed.run(&["show", "--index", "--all", "--since", "2026-12-01", "--offset", "2", "--limit", "5"]);
     assert_eq!(idx_out.code, 0);
-    assert_eq!(indexed.seen.lock().unwrap()[0].query.as_str(), "index=1&all=1&since=2026-12-01");
+    assert_eq!(indexed.seen.lock().unwrap()[0].query.as_str(), "index=1&all=1&since=2026-12-01&limit=5&offset=2");
     assert!(idx_out.stdout.contains("2026-12-10 [l2]  #12..#19 (8 msgs)  Lisbon flat"));
+    let search_paged = daemon.run(&["show", "--search", "invoice", "--offset", "10", "--limit", "5"]);
+    assert_eq!(search_paged.code, 0);
+    assert_eq!(daemon.seen.lock().unwrap().last().unwrap().query.as_str(), "q=invoice&limit=5&offset=10");
     assert_ne!(indexed.run(&["show", "--index", "--search", "foo"]).code, 0);
 
     let with_tool_out = answering(json!({ "total": 1, "truncated": false, "readThrough": null, "messages": [
@@ -2514,7 +2517,74 @@ fn decide_audit_reports_local_corrections_redacts_json_diffs_against_teacher_and
     assert_eq!(diff_json["teacher"]["falsePositiveKeeps"], 1);
     assert_eq!(diff_json["teacher"]["unsafeAutoClears"], 1);
 
-    // 4. `--clear` empties the audit buffer.
+    // 4. `--sample` above 200 is honored without silent clamping, and > 20 corrections are all printed.
+    let many_entries: Vec<Value> = (0..215)
+        .map(|i| {
+            json!({
+                "fingerprint": format!("fp-{i:03}"),
+                "itemId": format!("source:mail:m{i:03}"),
+                "kind": "source",
+                "source": "mail",
+                "title": format!("Correction item #{i:03}"),
+                "from": "sender@example.com",
+                "snippet": "body",
+                "model": "llama.cpp/test",
+                "scoredAt": 1_700_000_000_000i64 + i as i64,
+                "state": { "today": "2026-12-15", "title": format!("Correction item #{i:03}") },
+                "keep": 0.85,
+                "action": "handle",
+                "confidence": 0.9,
+                "autoClear": 0.05,
+                "priority": 2.0,
+                "safetyRisk": 0.8,
+                "blockProb": 0.0,
+                "kept": true,
+                "outcome": if i < 25 { Some("dismissed") } else { None::<&str> },
+                "outcomeAt": if i < 25 { Some(1_700_000_100_000i64) } else { None::<i64> },
+            })
+        })
+        .collect();
+    let many_daemon = fake(move |req, responder| match req.line().as_str() {
+        "GET /api/decide/audit" => responder.json(200, &json!({ "total": many_entries.len(), "entries": many_entries })),
+        _ => unexpected(responder),
+    });
+    let many_human = many_daemon.run(&["decide", "audit"]);
+    assert_eq!(many_human.code, 0, "{}", many_human.stderr);
+    assert!(many_human.stdout.contains("Owner corrections (25):"), "{}", many_human.stdout);
+    assert!(many_human.stdout.contains("Correction item #024"), "correction #25 must not be silently dropped: {}", many_human.stdout);
+
+    let sample_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sample_seen_srv = sample_seen.clone();
+    let sample_srv = crate::http::Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+        let _ = req.read_body(1 << 20).unwrap();
+        sample_seen_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        responder.json(
+            200,
+            &json!({
+                "answers": {
+                    "needs_attention": { "type": "noul", "noul": 0.9 },
+                    "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.9, "fyi": 0.1, "dismiss": 0.0, "archive": 0.0, "junk": 0.0 }, "confidence": 0.9 },
+                    "auto_clear": { "type": "noul", "noul": 0.02 },
+                    "loss_risk": { "type": "noul", "noul": 0.95 },
+                    "block_sender": { "type": "noul", "noul": 0.01 },
+                    "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+                },
+                "usage": { "total_input_tokens": 100 }
+            }),
+        );
+    })
+    .unwrap();
+    let sample_run = many_daemon.run_env(
+        &["decide", "audit", "--teacher", "--sample", "215", "--json"],
+        &[("GEMINI_API_KEY", "test-key"), ("GOOGLE_DECISIONS_BASE_URL", &format!("http://{}", sample_srv.address))],
+    );
+    sample_srv.close();
+    assert_eq!(sample_run.code, 0, "{}", sample_run.stderr);
+    let sample_json: Value = serde_json::from_str(&sample_run.stdout).unwrap();
+    assert_eq!(sample_json["teacher"]["sampled"], 215);
+    assert_eq!(sample_seen.load(std::sync::atomic::Ordering::SeqCst), 215);
+
+    // 5. `--clear` empties the audit buffer.
     let cleared = daemon.run(&["decide", "audit", "--clear"]);
     assert_eq!(cleared.code, 0, "{}", cleared.stderr);
     assert!(cleared.stdout.contains("Cleared 3 local decision-audit entries."), "{}", cleared.stdout);

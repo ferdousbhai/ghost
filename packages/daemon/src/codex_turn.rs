@@ -488,15 +488,17 @@ impl CodexMeta {
 }
 
 fn append_bounded_tool_output<'a>(tool_outputs: &'a mut HashMap<String, String>, item_id: &str, delta: &str) -> &'a str {
-    const MAX_TOOL_OUTPUT_BYTES: usize = 200 * 1024;
+    const MARKER: &str = "[...earlier output omitted...]\n";
+    let max_chars = crate::conversation_log::MAX_LOG_TEXT;
     let entry = tool_outputs.entry(item_id.to_string()).or_default();
     entry.push_str(delta);
-    if entry.len() > MAX_TOOL_OUTPUT_BYTES {
-        let mut cut = entry.len() - MAX_TOOL_OUTPUT_BYTES;
-        while cut < entry.len() && !entry.is_char_boundary(cut) {
-            cut += 1;
-        }
-        entry.drain(..cut);
+    if entry.len() > max_chars && crate::text::len(entry) > max_chars {
+        let body = entry.strip_prefix(MARKER).unwrap_or(entry.as_str());
+        let budget = max_chars.saturating_sub(crate::text::len(MARKER));
+        let tail = crate::text::suffix(body, budget).to_string();
+        entry.clear();
+        entry.push_str(MARKER);
+        entry.push_str(&tail);
     }
     entry.as_str()
 }
@@ -2200,5 +2202,19 @@ for line in sys.stdin:
         let appr: Value = serde_json::from_str(&std::fs::read_to_string(&approval_log).unwrap()).unwrap();
         assert_eq!(appr["decision"], "accept");
         backend.shut_down();
+    }
+
+    #[test]
+    fn append_bounded_tool_output_marks_omission_and_shares_max_log_text() {
+        let mut map = HashMap::new();
+        let big = "a".repeat(crate::conversation_log::MAX_LOG_TEXT + 5_000);
+        let first = append_bounded_tool_output(&mut map, "t1", &big).to_string();
+        assert!(first.starts_with("[...earlier output omitted...]\n"));
+        assert_eq!(crate::text::len(&first), crate::conversation_log::MAX_LOG_TEXT);
+        let second = append_bounded_tool_output(&mut map, "t1", "TAIL_END");
+        assert!(second.starts_with("[...earlier output omitted...]\n"));
+        assert!(second.ends_with("TAIL_END"));
+        assert_eq!(second.matches("[...earlier output omitted...]\n").count(), 1);
+        assert_eq!(crate::text::len(second), crate::conversation_log::MAX_LOG_TEXT);
     }
 }

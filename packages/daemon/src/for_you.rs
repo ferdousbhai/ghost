@@ -15,7 +15,7 @@ use crate::process::{ProcessOptions, run_process};
 use crate::text;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::Read;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -160,32 +160,27 @@ pub(crate) fn command_app_parts(command: &[String], app_override: Option<&str>) 
     (app, sub)
 }
 
-const MAX_REMINDERS: usize = 40;
 const MAX_NOTES: usize = 25;
-const MAX_NOTES_SCANNED: usize = 2_000;
 const MAX_NOTE_SNIPPET_BYTES: u64 = 2_048;
-const MAX_REMINDER_FILE_BYTES: u64 = 128 * 1_024;
-const MAX_POSTED: usize = 50;
 const MAX_CACHED_SCORES: usize = 1_000;
-const MAX_DISMISSED: usize = 1_000;
 const MAX_ACTION_LOG: usize = 200;
-const MAX_PROTECTED_SENDERS: usize = 500;
 const MAX_RECENT_ACTIONS: usize = 12;
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_AMBIENT_ITEMS: usize = 25;
-const MAX_UNSCORED_BATCH: usize = 80;
+const UNSCORED_CHUNK_SIZE: usize = 80;
 const MAX_TURN_CANDIDATES: usize = 40;
 const MAX_TURN_RELEVANT: usize = 6;
 const MAX_TURN_AMBIENT: usize = 6;
 const MAX_TURN_TOTAL: usize = 10;
 const TURN_RELEVANCE_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_TITLE: usize = 160;
-const MAX_FROM: usize = 80;
-const MAX_SNIPPET: usize = 200;
+/// Authoritative field character bounds shared across `for_you.rs`, `sources_poll.rs`, and `POST /api/for-you`.
+pub const MAX_TITLE: usize = 160;
+pub const MAX_SOURCE: usize = 64;
+pub const MAX_KIND: usize = 40;
+pub const MAX_FROM: usize = 80;
+pub const MAX_SNIPPET: usize = 200;
 const MAX_AUDIT_ENTRIES: usize = 500;
-const MAX_OUTBOUND: usize = 25;
 const OUTBOUND_WINDOW_MS: i64 = 48 * 3_600_000;
-const MAX_COMPLETION_BATCH: usize = 24;
+const COMPLETION_CHUNK_SIZE: usize = 24;
 const OCR_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_OCR_CHARS: usize = 600;
 const MAX_OCR_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
@@ -568,8 +563,8 @@ impl PostedItem {
         }
         Some(Self {
             id: text("id")?,
-            kind: clean_line(&text("kind").unwrap_or_else(|| "worker".to_string()), 40),
-            source: clean_line(&text("source").unwrap_or_else(|| "worker".to_string()), 40),
+            kind: clean_line(&text("kind").unwrap_or_else(|| "worker".to_string()), MAX_KIND),
+            source: clean_line(&text("source").unwrap_or_else(|| "worker".to_string()), MAX_SOURCE),
             title,
             from: clean_line(&text("from").unwrap_or_default(), MAX_FROM),
             snippet: clean_line(&text("snippet").unwrap_or_default(), MAX_SNIPPET),
@@ -698,8 +693,8 @@ impl Snapshot {
 #[derive(Default)]
 struct State {
     scores: HashMap<String, CachedScore>,
-    dismissed: HashMap<String, String>,
-    done: HashMap<String, String>,
+    dismissed: HashMap<String, (String, i64)>,
+    done: HashMap<String, (String, i64)>,
     snoozed: HashMap<String, i64>,
     first_seen: HashMap<String, i64>,
     fingerprints: HashMap<String, String>,
@@ -751,6 +746,7 @@ struct LocalDocCache {
 /// Persistent For you store in the ghost home.
 pub struct ForYou {
     path: PathBuf,
+    logger: Option<crate::log::Logger>,
     state: Mutex<State>,
     doc_cache: Mutex<LocalDocCache>,
     action_lock: Mutex<()>,
@@ -935,44 +931,72 @@ fn set_reminder_checked(documents: &Path, id: &str, checked: bool) -> Result<Opt
     if !meta.file_type().is_file() {
         return Err("Refusing to edit non-regular reminder file.".to_string());
     }
-    if meta.len() > MAX_REMINDER_FILE_BYTES {
-        return Err("Reminder file is too large to edit safely.".to_string());
-    }
-    let raw = std::fs::read_to_string(&file_path).map_err(|err| format!("Cannot read reminder file: {err}"))?;
-    let mut updated = String::with_capacity(raw.len());
-    let mut matched_title: Option<String> = None;
-    for chunk in raw.split_inclusive('\n') {
-        if matched_title.is_none() {
+    let find_match = || -> Result<Option<(usize, String)>, String> {
+        let file = std::fs::File::open(&file_path).map_err(|err| format!("Cannot read reminder file: {err}"))?;
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut line_idx = 0usize;
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf).map_err(|err| format!("Cannot read reminder file: {err}"))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let chunk = String::from_utf8_lossy(&buf);
             let line_no_nl = chunk.trim_end_matches(['\r', '\n']);
             let trimmed = line_no_nl.trim_start();
-            let indent = line_no_nl.len() - trimmed.len();
             let body =
                 if checked { trimmed.strip_prefix("- [ ] ") } else { trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] ")) };
             if let Some(body) = body
                 && let Some((cand_id, title, _)) = reminder_id_for_line(list, body)
                 && cand_id == id
             {
-                let suffix = &chunk[line_no_nl.len()..];
-                updated.push_str(&line_no_nl[..indent]);
-                updated.push_str(if checked { "- [x] " } else { "- [ ] " });
-                updated.push_str(body);
-                updated.push_str(suffix);
-                matched_title = Some(title);
-                continue;
+                return Ok(Some((line_idx, title)));
             }
+            line_idx += 1;
         }
-        updated.push_str(chunk);
-    }
-    let Some(title) = matched_title else {
+    };
+    let Some((matched_line, title)) = find_match()? else {
         return Ok(None);
     };
     let temp = dir.join(format!(".{list}.md.tmp.{}", crate::random::uuid()));
     let write_res = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
-        f.set_permissions(meta.permissions())?;
-        f.write_all(updated.as_bytes())?;
-        f.sync_all()?;
+        let src = std::fs::File::open(&file_path)?;
+        let mut reader = BufReader::new(src);
+        let out_file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        out_file.set_permissions(meta.permissions())?;
+        let mut writer = BufWriter::new(out_file);
+        let mut buf = Vec::new();
+        let mut line_idx = 0usize;
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if line_idx == matched_line {
+                let chunk = String::from_utf8_lossy(&buf);
+                let line_no_nl = chunk.trim_end_matches(['\r', '\n']);
+                let trimmed = line_no_nl.trim_start();
+                let indent = line_no_nl.len() - trimmed.len();
+                let body =
+                    if checked { trimmed.strip_prefix("- [ ] ") } else { trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] ")) };
+                if let Some(body) = body {
+                    let suffix = &chunk[line_no_nl.len()..];
+                    writer.write_all(&line_no_nl.as_bytes()[..indent])?;
+                    writer.write_all(if checked { b"- [x] " } else { b"- [ ] " })?;
+                    writer.write_all(body.as_bytes())?;
+                    writer.write_all(suffix.as_bytes())?;
+                } else {
+                    writer.write_all(&buf)?;
+                }
+            } else {
+                writer.write_all(&buf)?;
+            }
+            line_idx += 1;
+        }
+        writer.flush()?;
+        writer.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()?;
         std::fs::rename(&temp, &file_path)
     })();
     if let Err(err) = write_res {
@@ -1015,60 +1039,72 @@ fn read_utf8_capped(path: &Path, max_bytes: u64) -> Option<String> {
 }
 
 fn parse_reminder_file(list: &str, file_path: &Path, mtime: i64) -> Option<(Vec<Candidate>, Vec<String>)> {
-    let content = read_utf8_capped(file_path, MAX_REMINDER_FILE_BYTES)?;
+    let file = std::fs::File::open(file_path).ok()?;
+    let mut reader = BufReader::new(file);
     let path_str = file_path.to_string_lossy().into_owned();
     let open_target = valid_open_arg(&path_str).then_some(OpenTarget::File(path_str));
-    let lines: Vec<&str> = content.lines().collect();
     let mut found = Vec::new();
     let mut completed = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let trimmed = lines[i].trim_start();
-        let indent = lines[i].len() - trimmed.len();
+    struct PendingReminder {
+        id: String,
+        title: String,
+        due: Option<String>,
+        indent: usize,
+        note_parts: Vec<String>,
+    }
+    let flush_pending = |pending: Option<PendingReminder>, found: &mut Vec<Candidate>| {
+        if let Some(rem) = pending {
+            let snippet = clean_line(&rem.note_parts.join(" · "), MAX_SNIPPET);
+            let due_str = rem.due.as_deref().unwrap_or("");
+            let fp = fnv1a_hex(&["reminder", list, &rem.title, due_str, &snippet]);
+            found.push(Candidate {
+                id: rem.id,
+                kind: "reminder".to_string(),
+                source: list.to_string(),
+                title: rem.title,
+                from: String::new(),
+                from_address: None,
+                raw_id: None,
+                snippet,
+                due: rem.due,
+                at: mtime,
+                fingerprint: fp,
+                open: open_target.clone(),
+            });
+        }
+    };
+    let mut pending: Option<PendingReminder> = None;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if let Some(ref mut cur) = pending {
+            if !trimmed.is_empty() && indent > cur.indent {
+                if cur.note_parts.len() < 3 {
+                    cur.note_parts.push(trimmed.to_string());
+                }
+                continue;
+            }
+            flush_pending(pending.take(), &mut found);
+        }
         if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
-            let mut note_parts = Vec::new();
-            let mut j = i + 1;
-            while j < lines.len() {
-                let next = lines[j];
-                let next_trim = next.trim_start();
-                let next_indent = next.len() - next_trim.len();
-                if next_trim.is_empty() || next_indent <= indent {
-                    break;
-                }
-                if note_parts.len() < 3 {
-                    note_parts.push(next_trim);
-                }
-                j += 1;
-            }
             if let Some((id, title, due)) = reminder_id_for_line(list, rest) {
-                let snippet = clean_line(&note_parts.join(" · "), MAX_SNIPPET);
-                let due_str = due.as_deref().unwrap_or("");
-                let fp = fnv1a_hex(&["reminder", list, &title, due_str, &snippet]);
-                found.push(Candidate {
-                    id,
-                    kind: "reminder".to_string(),
-                    source: list.to_string(),
-                    title,
-                    from: String::new(),
-                    from_address: None,
-                    raw_id: None,
-                    snippet,
-                    due,
-                    at: mtime,
-                    fingerprint: fp,
-                    open: open_target.clone(),
-                });
+                pending = Some(PendingReminder { id, title, due, indent, note_parts: Vec::new() });
             }
-            i = j;
-        } else if let Some(rest) = trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] ")) {
-            if let Some((_, title, _)) = reminder_id_for_line(list, rest) {
-                completed.push(title.to_ascii_lowercase());
-            }
-            i += 1;
-        } else {
-            i += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("- [x] ").or_else(|| trimmed.strip_prefix("- [X] "))
+            && let Some((_, title, _)) = reminder_id_for_line(list, rest)
+        {
+            completed.push(title.to_ascii_lowercase());
         }
     }
+    flush_pending(pending.take(), &mut found);
     Some((found, completed))
 }
 
@@ -1091,7 +1127,6 @@ fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> (Vec
         })
         .collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    files.truncate(20);
 
     let mut found = Vec::new();
     let mut completed = Vec::new();
@@ -1120,7 +1155,6 @@ fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> (Vec
         (None, Some(_)) => std::cmp::Ordering::Greater,
         (None, None) => b.at.cmp(&a.at).then_with(|| a.id.cmp(&b.id)),
     });
-    found.truncate(MAX_REMINDERS);
     (found, completed)
 }
 
@@ -1168,27 +1202,30 @@ fn parse_note_file(rel: String, path: &Path, mtime_ms: i64) -> Option<Candidate>
 
 fn collect_recent_notes_cached(documents: &Path, cache: &mut LocalDocCache) -> Vec<Candidate> {
     let dir = crate::notes::dir(documents);
-    if !dir.is_dir() {
+    let Ok(root_meta) = std::fs::metadata(&dir) else {
+        return Vec::new();
+    };
+    if !root_meta.is_dir() {
         return Vec::new();
     }
     let mut files: Vec<(String, i64, FileStamp)> = Vec::new();
-    let mut stack = vec![(dir.clone(), String::new(), 0usize)];
-    let mut scanned = 0usize;
-    while let Some((folder, prefix, depth)) = stack.pop() {
+    let mut visited_dirs: HashSet<(u64, u64)> = HashSet::from([(root_meta.dev(), root_meta.ino())]);
+    let mut stack = vec![(dir.clone(), String::new())];
+    while let Some((folder, prefix)) = stack.pop() {
         let Ok(listing) = std::fs::read_dir(&folder) else { continue };
         for entry in listing.flatten() {
-            if scanned >= MAX_NOTES_SCANNED {
-                break;
-            }
-            scanned += 1;
             let Ok(name) = entry.file_name().into_string() else { continue };
             if name.starts_with('.') || name.contains('\n') {
                 continue;
             }
             let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_dir() && depth < 8 {
-                let next_prefix = if prefix.is_empty() { format!("{name}/") } else { format!("{prefix}{name}/") };
-                stack.push((entry.path(), next_prefix, depth + 1));
+            if kind.is_dir() {
+                if let Ok(meta) = entry.metadata()
+                    && visited_dirs.insert((meta.dev(), meta.ino()))
+                {
+                    let next_prefix = if prefix.is_empty() { format!("{name}/") } else { format!("{prefix}{name}/") };
+                    stack.push((entry.path(), next_prefix));
+                }
             } else if kind.is_file()
                 && name.ends_with(".md")
                 && let Ok(meta) = entry.metadata()
@@ -2296,7 +2333,7 @@ pub fn format_turn_block(items: &[ForYouItem], filtered_count: usize) -> Option<
     let mut lines: Vec<String> = items
         .iter()
         .map(|item| {
-            let source = clean_line(&item.source, 60);
+            let source = clean_line(&item.source, MAX_SOURCE);
             let tag = match item.kind.as_str() {
                 "inbox" | "source" => format!("{} · {source}", item.action),
                 "reminder" => match &item.due {
@@ -2334,11 +2371,45 @@ pub struct RefreshContext<'a> {
 
 impl ForYou {
     /// Load `for-you.json` from `path`; a missing or unreadable file starts empty.
+    #[cfg(test)]
     pub fn open(path: PathBuf) -> Self {
+        Self::open_with_logger(path, None)
+    }
+
+    /// Load `for-you.json` from `path`, logging any read, parse, or persistence error via `logger`.
+    pub fn open_with_logger(path: PathBuf, logger: Option<crate::log::Logger>) -> Self {
         let mut state = State::default();
-        if let Ok(Some(raw)) = crate::private_file::read_text(&path)
-            && let Ok(saved) = serde_json::from_str::<Value>(&raw)
-        {
+        let raw = match crate::private_file::read_state_text(&path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                if let Some(log) = &logger {
+                    log.warn("for-you state could not be read; starting empty", json!({ "path": path.display().to_string(), "error": error }));
+                }
+                None
+            }
+        };
+        let saved = raw.and_then(|raw| match serde_json::from_str::<Value>(&raw) {
+            Ok(val) => Some(val),
+            Err(error) => {
+                if let Some(log) = &logger {
+                    log.warn(
+                        "for-you state is invalid JSON; starting empty",
+                        json!({ "path": path.display().to_string(), "error": error.to_string() }),
+                    );
+                }
+                None
+            }
+        });
+        let parse_fp_entry = |val: &Value| -> Option<(String, i64)> {
+            if let Some(fp) = val.as_str() {
+                return Some((fp.to_string(), 0));
+            }
+            let obj = val.as_object()?;
+            let fp = obj.get("fp")?.as_str()?;
+            let at = obj.get("at").and_then(Value::as_i64).unwrap_or(0);
+            Some((fp.to_string(), at))
+        };
+        if let Some(saved) = saved {
             if let Some(scores) = saved["scores"].as_object() {
                 for (fp, val) in scores {
                     if let Some(score) = CachedScore::from_json(val) {
@@ -2347,16 +2418,16 @@ impl ForYou {
                 }
             }
             if let Some(dismissed) = saved["dismissed"].as_object() {
-                for (id, fp) in dismissed {
-                    if let Some(fp) = fp.as_str() {
-                        state.dismissed.insert(id.clone(), fp.to_string());
+                for (id, entry) in dismissed {
+                    if let Some(parsed) = parse_fp_entry(entry) {
+                        state.dismissed.insert(id.clone(), parsed);
                     }
                 }
             }
             if let Some(done) = saved["done"].as_object() {
-                for (id, fp) in done {
-                    if let Some(fp) = fp.as_str() {
-                        state.done.insert(id.clone(), fp.to_string());
+                for (id, entry) in done {
+                    if let Some(parsed) = parse_fp_entry(entry) {
+                        state.done.insert(id.clone(), parsed);
                     }
                 }
             }
@@ -2375,7 +2446,7 @@ impl ForYou {
                 }
             }
             if let Some(posted) = saved["posted"].as_array() {
-                state.posted = posted.iter().filter_map(PostedItem::from_json).take(MAX_POSTED).collect();
+                state.posted = posted.iter().filter_map(PostedItem::from_json).collect();
             }
             if let Some(log) = saved["actionLog"].as_array() {
                 state.action_log = log.iter().filter_map(ActionEntry::from_json).take(MAX_ACTION_LOG).collect();
@@ -2391,25 +2462,25 @@ impl ForYou {
                 }
             }
             if let Some(protected) = saved["protectedSenders"].as_array() {
-                for entry in protected.iter().filter_map(Value::as_str).take(MAX_PROTECTED_SENDERS) {
+                for entry in protected.iter().filter_map(Value::as_str) {
                     state.protected_senders.insert(entry.to_string());
                 }
             }
             if let Some(outbound) = saved["outbound"].as_array() {
-                state.outbound = outbound.iter().filter_map(OutboundEvidence::from_json).take(MAX_OUTBOUND).collect();
+                state.outbound = outbound.iter().filter_map(OutboundEvidence::from_json).collect();
             }
             if let Some(checked) = saved["checkedOutboundPairs"].as_array() {
-                for entry in checked.iter().filter_map(Value::as_str).take(MAX_CACHED_SCORES) {
+                for entry in checked.iter().filter_map(Value::as_str) {
                     state.checked_outbound_pairs.insert(entry.to_string());
                 }
             }
             if let Some(no_auto) = saved["noAutoComplete"].as_array() {
-                for entry in no_auto.iter().filter_map(Value::as_str).take(MAX_DISMISSED) {
+                for entry in no_auto.iter().filter_map(Value::as_str) {
                     state.no_auto_complete.insert(entry.to_string());
                 }
             }
             if let Some(dups) = saved["dupPairs"].as_object() {
-                for (key, is_dup) in dups.iter().take(MAX_CACHED_SCORES) {
+                for (key, is_dup) in dups {
                     if let Some(val) = is_dup.as_bool() {
                         state.dup_pairs.insert(key.clone(), val);
                     }
@@ -2437,6 +2508,7 @@ impl ForYou {
         }
         Self {
             path,
+            logger,
             state: Mutex::new(state),
             doc_cache: Mutex::new(LocalDocCache::default()),
             action_lock: Mutex::new(()),
@@ -2447,8 +2519,8 @@ impl ForYou {
     fn snapshot_json(state: &State) -> Value {
         let now = clock::now_ms();
         let scores: Map<String, Value> = state.scores.iter().map(|(fp, score)| (fp.clone(), score.to_json())).collect();
-        let dismissed: Map<String, Value> = state.dismissed.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
-        let done: Map<String, Value> = state.done.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
+        let dismissed: Map<String, Value> = state.dismissed.iter().map(|(id, (fp, at))| (id.clone(), json!({ "fp": fp, "at": at }))).collect();
+        let done: Map<String, Value> = state.done.iter().map(|(id, (fp, at))| (id.clone(), json!({ "fp": fp, "at": at }))).collect();
         let snoozed: Map<String, Value> =
             state.snoozed.iter().filter(|(_, until)| **until > now).map(|(id, until)| (id.clone(), json!(until))).collect();
         let first_seen: Map<String, Value> = state.first_seen.iter().map(|(id, ts)| (id.clone(), json!(ts))).collect();
@@ -2489,27 +2561,11 @@ impl ForYou {
         let body = Self::snapshot_json(&state);
         drop(state);
         let _io = self.save_lock.lock().unwrap();
-        let _ = crate::private_file::write_json_compact_atomic(&self.path, &body);
-    }
-
-    fn trim_map_lex<V>(map: &mut HashMap<String, V>, max: usize) {
-        if map.len() > max {
-            let extra = map.len() - max;
-            let mut keys: Vec<String> = map.keys().cloned().collect();
-            keys.sort();
-            for key in keys.into_iter().take(extra) {
-                map.remove(&key);
-            }
-        }
-    }
-
-    fn trim_set_lex(set: &mut HashSet<String>, max: usize) {
-        if set.len() > max {
-            let extra = set.len() - max;
-            let mut keys: Vec<String> = set.iter().cloned().collect();
-            keys.sort();
-            for key in keys.into_iter().take(extra) {
-                set.remove(&key);
+        if let Err(error) = crate::private_file::write_json_compact_atomic(&self.path, &body) {
+            if let Some(log) = &self.logger {
+                log.error("failed to persist for-you state", json!({ "path": self.path.display().to_string(), "error": error.to_string() }));
+            } else {
+                eprintln!("ghostd: failed to persist {}: {error}", self.path.display());
             }
         }
     }
@@ -2522,18 +2578,9 @@ impl ForYou {
                 state.scores.remove(&key);
             }
         }
-        Self::trim_map_lex(&mut state.dismissed, MAX_DISMISSED);
-        Self::trim_map_lex(&mut state.done, MAX_DISMISSED);
         let now = clock::now_ms();
         state.snoozed.retain(|_, until| *until > now);
         state.failed_actions.retain(|_, failed_at| now.saturating_sub(*failed_at) < FAILED_ACTION_BACKOFF_MS);
-        if state.snoozed.len() > MAX_DISMISSED {
-            let mut entries: Vec<(String, i64)> = state.snoozed.iter().map(|(k, v)| (k.clone(), *v)).collect();
-            entries.sort_by_key(|(_, until)| *until);
-            for (key, _) in entries.into_iter().take(state.snoozed.len() - MAX_DISMISSED) {
-                state.snoozed.remove(&key);
-            }
-        }
         if state.first_seen.len() > MAX_CACHED_SCORES {
             let mut entries: Vec<(String, i64)> = state.first_seen.iter().map(|(k, v)| (k.clone(), *v)).collect();
             entries.sort_by_key(|(_, ts)| *ts);
@@ -2557,15 +2604,13 @@ impl ForYou {
                 state.acted_fingerprints.remove(&key);
             }
         }
-        Self::trim_set_lex(&mut state.protected_senders, MAX_PROTECTED_SENDERS);
         state.outbound.retain(|ev| ev.at <= 0 || now.saturating_sub(ev.at) <= OUTBOUND_WINDOW_MS);
-        if state.outbound.len() > MAX_OUTBOUND {
-            state.outbound.truncate(MAX_OUTBOUND);
+        let live_outbound: HashSet<&str> = state.outbound.iter().map(|ev| ev.id.as_str()).collect();
+        state.checked_outbound_pairs.retain(|key| key.rsplit_once('|').is_some_and(|(_, ev_id)| live_outbound.contains(ev_id)));
+        if !state.scores.is_empty() || !state.fingerprints.is_empty() {
+            let live_fps: HashSet<&str> = state.scores.keys().chain(state.fingerprints.values()).map(String::as_str).collect();
+            state.dup_pairs.retain(|key, _| key.split_once('|').is_some_and(|(a, b)| live_fps.contains(a) && live_fps.contains(b)));
         }
-        Self::trim_set_lex(&mut state.checked_outbound_pairs, MAX_CACHED_SCORES);
-        Self::trim_set_lex(&mut state.no_auto_complete, MAX_DISMISSED);
-        Self::trim_map_lex(&mut state.dup_pairs, MAX_CACHED_SCORES);
-        Self::trim_map_lex(&mut state.auto_review_seen, MAX_DISMISSED);
     }
 
     /// Claim an automatic For you review when at least `threshold` decision-filtered items wait,
@@ -2700,8 +2745,8 @@ impl ForYou {
 
     /// Record a structured item posted by a sub-agent, worker, or script. Replaces any existing item with the same `id`.
     pub fn post_item(&self, mut item: PostedItem) -> PostedItem {
-        item.kind = clean_line(&item.kind, 40);
-        item.source = clean_line(&item.source, 40);
+        item.kind = clean_line(&item.kind, MAX_KIND);
+        item.source = clean_line(&item.source, MAX_SOURCE);
         item.title = clean_line(&item.title, MAX_TITLE);
         item.from = clean_line(&item.from, MAX_FROM);
         item.snippet = clean_line(&item.snippet, MAX_SNIPPET);
@@ -2709,7 +2754,6 @@ impl ForYou {
         let mut state = self.state.lock().unwrap();
         state.posted.retain(|existing| existing.id != item.id);
         state.posted.insert(0, item.clone());
-        state.posted.truncate(MAX_POSTED);
         // Re-posting an updated item un-dismisses, un-completes, and un-snoozes it so the new update shows up.
         state.dismissed.remove(&item.id);
         state.done.remove(&item.id);
@@ -2744,7 +2788,6 @@ impl ForYou {
                 ocr_text: String::new(),
             },
         );
-        state.outbound.truncate(MAX_OUTBOUND);
         self.save_and_unlock(state);
         true
     }
@@ -2796,10 +2839,11 @@ impl ForYou {
                 state.posted.iter().find(|p| p.id == id).map(|p| fnv1a_hex(&["posted", &p.id, &p.kind, &p.source, &p.title, &p.from, &p.snippet]))
             })
             .unwrap_or_else(|| "*".to_string());
-        state.dismissed.insert(id.to_string(), fp);
+        let now = clock::now_ms();
+        state.dismissed.insert(id.to_string(), (fp, now));
         if let Some(entry) = state.decision_audit.iter_mut().find(|e| e.item_id == id) {
             entry.outcome = Some("dismissed".to_string());
-            entry.outcome_at = Some(clock::now_ms());
+            entry.outcome_at = Some(now);
         }
         state.posted.retain(|p| p.id != id);
         state.snapshot.items.retain(|item| item.id != id);
@@ -2837,7 +2881,7 @@ impl ForYou {
             .polled
             .values()
             .flatten()
-            .find(|c| c.id == id && state.done.get(id).is_none_or(|done_fp| done_fp != "*" && done_fp != &c.fingerprint))
+            .find(|c| c.id == id && state.done.get(id).is_none_or(|(done_fp, _)| done_fp != "*" && done_fp != &c.fingerprint))
             .cloned()
         {
             let members = state.collapsed_members.get(id).cloned().unwrap_or_default();
@@ -2847,7 +2891,7 @@ impl ForYou {
                 return None;
             }
             let fp = fnv1a_hex(&["posted", &p.id, &p.kind, &p.source, &p.title, &p.from, &p.snippet]);
-            state.done.get(id).is_none_or(|done_fp| done_fp != "*" && done_fp != &fp).then(|| (p.clone(), fp))
+            state.done.get(id).is_none_or(|(done_fp, _)| done_fp != "*" && done_fp != &fp).then(|| (p.clone(), fp))
         }) {
             let from_address = extract_email_addr(&posted.from);
             (posted.source, posted.title, posted.from, from_address, Some(fp), Vec::new())
@@ -2855,10 +2899,10 @@ impl ForYou {
             return Err(ActError::NotFound(format!("No open For you item matches {id}.")));
         };
         if let Some(ref fp) = fp_opt {
-            state.done.insert(id.to_string(), fp.clone());
+            state.done.insert(id.to_string(), (fp.clone(), now));
             for mid in &member_ids {
                 let mfp = state.fingerprints.get(mid).cloned().unwrap_or_else(|| "*".to_string());
-                state.done.insert(mid.clone(), mfp);
+                state.done.insert(mid.clone(), (mfp, now));
                 state.snoozed.remove(mid);
             }
         }
@@ -2938,14 +2982,14 @@ impl ForYou {
             .into_iter()
             .filter(|c| {
                 let snoozed = state.snoozed.get(&c.id).is_some_and(|&until| until > now);
-                let dismissed = state.dismissed.get(&c.id).is_some_and(|fp| fp == "*" || fp == &c.fingerprint);
-                let done = state.done.get(&c.id).is_some_and(|fp| fp == "*" || fp == &c.fingerprint);
+                let dismissed = state.dismissed.get(&c.id).is_some_and(|(fp, _)| fp == "*" || fp == &c.fingerprint);
+                let done = state.done.get(&c.id).is_some_and(|(fp, _)| fp == "*" || fp == &c.fingerprint);
                 !snoozed && !dismissed && !done
             })
             .collect()
     }
 
-    /// Score any unscored candidates in `candidates` via `decide` (when a decision model is available),
+    /// Score all unscored candidates in `candidates` via `decide` in chunks (when a decision model is available),
     /// caching results by fingerprint, and return `(scores_map, model_used, filtered, error)`.
     fn ensure_ambient_scores(
         &self,
@@ -2970,72 +3014,89 @@ impl ForYou {
         if !has_decision_model {
             return (known, None, false, None);
         }
-        let missing: Vec<&Candidate> = candidates.iter().filter(|c| !known.contains_key(&c.fingerprint)).take(MAX_UNSCORED_BATCH).collect();
+        let mut seen_missing = HashSet::new();
+        let missing: Vec<&Candidate> =
+            candidates.iter().filter(|c| !known.contains_key(&c.fingerprint) && seen_missing.insert(c.fingerprint.as_str())).collect();
         if missing.is_empty() {
             let model = self.state.lock().unwrap().snapshot.model.clone();
             return (known, model, true, None);
         }
         let today = today_ymd();
-        let req = DecisionRequest {
-            items: missing.iter().map(|c| DecisionItem { state: candidate_state(c, &today), images: Vec::new() }).collect(),
-            questions: ambient_questions(),
-            batch: true,
-        };
-        let resp = match decide(&req, abort) {
-            Ok(resp) => resp,
-            Err(err) => return (known, None, false, Some(err)),
-        };
-        let now = clock::now_ms();
+        let questions = ambient_questions();
         let mut succeeded = 0usize;
         let mut first_error: Option<String> = None;
-        let mut state = self.state.lock().unwrap();
-        for (candidate, result) in missing.iter().zip(resp.results.iter()) {
-            if let Some(score) = parse_ambient_score(result, now) {
-                let kept = score.passes_ambient(candidate);
-                state.decision_audit.retain(|e| e.fingerprint != candidate.fingerprint);
-                state.decision_audit.push_front(DecisionAuditEntry {
-                    fingerprint: candidate.fingerprint.clone(),
-                    item_id: candidate.id.clone(),
-                    kind: candidate.kind.clone(),
-                    source: candidate.source.clone(),
-                    title: candidate.title.clone(),
-                    from: candidate.from.clone(),
-                    snippet: candidate.snippet.clone(),
-                    due: candidate.due.clone(),
-                    model: resp.model.clone(),
-                    scored_at: now,
-                    state: candidate_state(candidate, &today),
-                    keep: score.keep,
-                    action: score.action.clone(),
-                    confidence: score.confidence,
-                    auto_clear: score.auto_clear,
-                    priority: score.priority,
-                    safety_risk: score.safety_risk,
-                    block_prob: score.block_prob,
-                    kept,
-                    auto_action: None,
-                    outcome: None,
-                    outcome_at: None,
-                });
-                known.insert(candidate.fingerprint.clone(), score.clone());
-                state.scores.insert(candidate.fingerprint.clone(), score);
-                succeeded += 1;
-            } else if first_error.is_none() {
-                first_error = result["error"].as_str().map(str::to_string);
+        let mut last_model: Option<String> = None;
+        for chunk in missing.chunks(UNSCORED_CHUNK_SIZE) {
+            if abort.is_aborted() {
+                break;
+            }
+            let req = DecisionRequest {
+                items: chunk.iter().map(|c| DecisionItem { state: candidate_state(c, &today), images: Vec::new() }).collect(),
+                questions: questions.clone(),
+                batch: true,
+            };
+            let resp = match decide(&req, abort) {
+                Ok(resp) => resp,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    break;
+                }
+            };
+            let now = clock::now_ms();
+            let mut state = self.state.lock().unwrap();
+            for (candidate, result) in chunk.iter().zip(resp.results.iter()) {
+                if let Some(score) = parse_ambient_score(result, now) {
+                    let kept = score.passes_ambient(candidate);
+                    state.decision_audit.retain(|e| e.fingerprint != candidate.fingerprint);
+                    state.decision_audit.push_front(DecisionAuditEntry {
+                        fingerprint: candidate.fingerprint.clone(),
+                        item_id: candidate.id.clone(),
+                        kind: candidate.kind.clone(),
+                        source: candidate.source.clone(),
+                        title: candidate.title.clone(),
+                        from: candidate.from.clone(),
+                        snippet: candidate.snippet.clone(),
+                        due: candidate.due.clone(),
+                        model: resp.model.clone(),
+                        scored_at: now,
+                        state: candidate_state(candidate, &today),
+                        keep: score.keep,
+                        action: score.action.clone(),
+                        confidence: score.confidence,
+                        auto_clear: score.auto_clear,
+                        priority: score.priority,
+                        safety_risk: score.safety_risk,
+                        block_prob: score.block_prob,
+                        kept,
+                        auto_action: None,
+                        outcome: None,
+                        outcome_at: None,
+                    });
+                    known.insert(candidate.fingerprint.clone(), score.clone());
+                    state.scores.insert(candidate.fingerprint.clone(), score);
+                    succeeded += 1;
+                } else if first_error.is_none() {
+                    first_error = result["error"].as_str().map(str::to_string);
+                }
+            }
+            if succeeded > 0 {
+                last_model = Some(resp.model);
+                Self::trim_caches(&mut state);
+                state.dirty_disk = true;
             }
         }
         if succeeded == 0 {
             let err = first_error.unwrap_or_else(|| "decision model returned no valid scores".to_string());
             return (known, None, false, Some(err));
         }
-        Self::trim_caches(&mut state);
         if persist {
+            let mut state = self.state.lock().unwrap();
             state.dirty_disk = false;
             self.save_and_unlock(state);
-        } else {
-            state.dirty_disk = true;
         }
-        (known, Some(resp.model), true, first_error)
+        (known, last_model, true, first_error)
     }
 
     /// Evaluate and execute (or record in `dryRun` shadow mode) eligible autonomous source actions.
@@ -3442,15 +3503,9 @@ impl ForYou {
             kept.iter().map(|i| content_tokens(&format!("{} {} {} {}", i.title, i.source, i.from, i.snippet))).collect();
         let mut pairs: Vec<(usize, usize, String, String)> = Vec::new();
         for (ev_idx, ev) in recent_outbound.iter().enumerate() {
-            if pairs.len() >= MAX_COMPLETION_BATCH {
-                break;
-            }
             let ev_tokens = content_tokens(&format!("{} {} {}", ev.chat, ev.text, ev.ocr_text));
             let mut matched_for_ev = 0usize;
             for (item_idx, item) in kept.iter().enumerate() {
-                if pairs.len() >= MAX_COMPLETION_BATCH {
-                    break;
-                }
                 if item.kind == "note" || no_auto.contains(&item.id) {
                     continue;
                 }
@@ -3468,15 +3523,11 @@ impl ForYou {
                 }
             }
             // If a brand-new outbound screenshot has OCR text and has never matched or been checked yet,
-            // still check it against up to 8 open reminders or actionable items.
+            // check it against all open reminders and actionable (`handle`) items (without an 8-item cutoff).
             let ev_suffix = format!("|{}", ev.id);
             let any_checked_for_ev = checked_pairs.iter().any(|k| k.ends_with(&ev_suffix));
             if matched_for_ev == 0 && !any_checked_for_ev && !ev.ocr_text.is_empty() {
-                let mut fallback_added = 0usize;
                 for (item_idx, item) in kept.iter().enumerate() {
-                    if pairs.len() >= MAX_COMPLETION_BATCH || fallback_added >= 8 {
-                        break;
-                    }
                     if item.kind == "note" || no_auto.contains(&item.id) {
                         continue;
                     }
@@ -3492,65 +3543,70 @@ impl ForYou {
                         continue;
                     }
                     pairs.push((item_idx, ev_idx, item_fp, pair_key));
-                    fallback_added += 1;
                 }
             }
         }
         if pairs.is_empty() || abort.is_aborted() {
             return completed_ids;
         }
-        let req = DecisionRequest {
-            items: pairs
-                .iter()
-                .map(|(item_idx, ev_idx, _, _)| {
-                    let item = &kept[*item_idx];
-                    let ev = &recent_outbound[*ev_idx];
-                    DecisionItem {
-                        state: json!({
-                            "today": today,
-                            "openItem": {
-                                "kind": item.kind,
-                                "source": item.source,
-                                "from": item.from,
-                                "title": item.title,
-                                "snippet": item.snippet,
-                                "due": item.due,
-                            },
-                            "ownerOutbound": {
-                                "source": ev.source,
-                                "chat": ev.chat,
-                                "text": ev.text,
-                                "screenshotOcr": ev.ocr_text,
-                            }
-                        }),
-                        images: Vec::new(),
-                    }
-                })
-                .collect(),
-            questions: completion_questions(),
-            batch: true,
-        };
-        let Ok(resp) = decide(&req, abort) else {
-            return completed_ids;
-        };
+        let questions = completion_questions();
         let mut newly_checked = Vec::new();
         let mut best_by_item: HashMap<usize, (usize, f64, String)> = HashMap::new();
-        for ((item_idx, ev_idx, item_fp, pair_key), result) in pairs.into_iter().zip(resp.results.iter()) {
-            if result["ok"] != Value::Bool(true) {
-                continue;
+        for chunk in pairs.chunks(COMPLETION_CHUNK_SIZE) {
+            if abort.is_aborted() {
+                break;
             }
-            newly_checked.push(pair_key);
-            let handled = result["answers"]["handled"]["probability"].as_f64().unwrap_or(0.0);
-            let risk = result["answers"]["false_clear_risk"]["probability"].as_f64().unwrap_or(1.0);
-            if handled >= AUTO_COMPLETE_MIN_PROB && risk < AUTO_COMPLETE_MAX_RISK {
-                best_by_item
-                    .entry(item_idx)
-                    .and_modify(|cur| {
-                        if handled > cur.1 {
-                            *cur = (ev_idx, handled, item_fp.clone());
+            let req = DecisionRequest {
+                items: chunk
+                    .iter()
+                    .map(|(item_idx, ev_idx, _, _)| {
+                        let item = &kept[*item_idx];
+                        let ev = &recent_outbound[*ev_idx];
+                        DecisionItem {
+                            state: json!({
+                                "today": today,
+                                "openItem": {
+                                    "kind": item.kind,
+                                    "source": item.source,
+                                    "from": item.from,
+                                    "title": item.title,
+                                    "snippet": item.snippet,
+                                    "due": item.due,
+                                },
+                                "ownerOutbound": {
+                                    "source": ev.source,
+                                    "chat": ev.chat,
+                                    "text": ev.text,
+                                    "screenshotOcr": ev.ocr_text,
+                                }
+                            }),
+                            images: Vec::new(),
                         }
                     })
-                    .or_insert((ev_idx, handled, item_fp));
+                    .collect(),
+                questions: questions.clone(),
+                batch: true,
+            };
+            let Ok(resp) = decide(&req, abort) else {
+                break;
+            };
+            for ((item_idx, ev_idx, item_fp, pair_key), result) in chunk.iter().zip(resp.results.iter()) {
+                if result["ok"] != Value::Bool(true) {
+                    continue;
+                }
+                newly_checked.push(pair_key.clone());
+                let handled = result["answers"]["handled"]["probability"].as_f64().unwrap_or(0.0);
+                let risk = result["answers"]["false_clear_risk"]["probability"].as_f64().unwrap_or(1.0);
+                if handled >= AUTO_COMPLETE_MIN_PROB && risk < AUTO_COMPLETE_MAX_RISK {
+                    best_by_item
+                        .entry(*item_idx)
+                        .and_modify(|cur| {
+                            if handled > cur.1 {
+                                *cur = (*ev_idx, handled, item_fp.clone());
+                            }
+                        })
+                        .or_insert((*ev_idx, handled, item_fp.clone()));
+                }
             }
         }
         // Tick any matched Markdown reminders outside the mutex first.
@@ -3578,10 +3634,10 @@ impl ForYou {
                 let ev = &recent_outbound[ev_idx];
                 let member_ids = if ticked_file { Vec::new() } else { collapsed_members.get(&item.id).cloned().unwrap_or_default() };
                 if !ticked_file {
-                    state.done.insert(item.id.clone(), item_fp.clone());
+                    state.done.insert(item.id.clone(), (item_fp.clone(), done_at));
                     for mid in &member_ids {
                         let mfp = active_fps.get(mid).cloned().unwrap_or_else(|| "*".to_string());
-                        state.done.insert(mid.clone(), mfp);
+                        state.done.insert(mid.clone(), (mfp, done_at));
                         state.snoozed.remove(mid);
                     }
                 }
@@ -3814,7 +3870,6 @@ impl ForYou {
         let mut kept: Vec<ForYouItem> = scored_kept.into_iter().map(|(_, item)| item).collect();
         let (collapsed, mut collapsed_members) = collapse_series(kept);
         kept = rank_ambient_items(collapsed, now_ms, &today);
-        kept.truncate(MAX_AMBIENT_ITEMS);
 
         let active_fps: HashMap<String, String> = active.iter().map(|c| (c.id.clone(), c.fingerprint.clone())).collect();
         if filtered && kept.len() >= 2 {
@@ -5979,5 +6034,308 @@ mod tests {
         let (after_done, _) = store.refresh(&ctx, &decider, &Abort::new());
         assert_eq!(after_done.items.len(), 1);
         assert_eq!(after_done.items[0].id, "source:hey:other");
+    }
+
+    #[test]
+    fn preserves_large_state_safety_lists_posted_outbound_and_legacy_dismissed_format() {
+        let scratch = Scratch::new();
+        let store_path = path(&scratch.0);
+        // Seed legacy plain-string `dismissed`/`done` entries on disk to verify backwards-compatible read.
+        std::fs::write(&store_path, json!({ "dismissed": { "legacy-dis": "fp-old" }, "done": { "legacy-done": "fp-done" } }).to_string()).unwrap();
+
+        let store = ForYou::open(store_path.clone());
+        let now = clock::now_ms();
+        {
+            let mut st = store.state.lock().unwrap();
+            assert_eq!(st.dismissed.get("legacy-dis").map(|(fp, _)| fp.as_str()), Some("fp-old"));
+            assert_eq!(st.done.get("legacy-done").map(|(fp, _)| fp.as_str()), Some("fp-done"));
+            for i in 0..550 {
+                st.protected_senders.insert(format!("mail:a-protected-{i:04}@example.com"));
+            }
+            for i in 0..1_050 {
+                st.no_auto_complete.insert(format!("reminder:a-noauto-{i:04}"));
+                st.dismissed.insert(format!("source:mail:a-dis-{i:04}"), (format!("fp-d-{i}"), now));
+                st.done.insert(format!("source:mail:a-done-{i:04}"), (format!("fp-x-{i}"), now));
+            }
+            // Also populate 500 large audit entries so `for-you.json` easily exceeds 1 MiB.
+            for i in 0..500 {
+                st.decision_audit.push_back(DecisionAuditEntry {
+                    fingerprint: format!("fp-audit-{i:04}"),
+                    item_id: format!("source:mail:aud-{i:04}"),
+                    kind: "source".into(),
+                    source: "mail".into(),
+                    title: format!("Audit title {i} {}", "T".repeat(120)),
+                    from: format!("Sender {i} <sender{i}@example.com>"),
+                    snippet: "S".repeat(180),
+                    due: None,
+                    model: "llama.cpp/test".into(),
+                    scored_at: now - i as i64,
+                    state: json!({ "today": "2026-12-15", "title": "T".repeat(120), "snippet": "S".repeat(180), "extra": "E".repeat(1_200) }),
+                    keep: 0.9,
+                    action: "handle".into(),
+                    confidence: 0.9,
+                    auto_clear: Some(0.01),
+                    priority: 2.5,
+                    safety_risk: 0.9,
+                    block_prob: 0.0,
+                    kept: true,
+                    auto_action: None,
+                    outcome: None,
+                    outcome_at: None,
+                });
+            }
+            ForYou::trim_caches(&mut st);
+            store.save_and_unlock(st);
+        }
+        for i in 0..60 {
+            store.post_item(PostedItem {
+                id: format!("worker:job-{i:03}"),
+                kind: "worker".into(),
+                source: "ci".into(),
+                title: format!("Job {i}"),
+                from: String::new(),
+                snippet: String::new(),
+                at: now + i as i64,
+                url: None,
+            });
+        }
+        for i in 0..35 {
+            assert!(store.record_outbound(crate::inbox::OutboundActivity {
+                id: format!("wa:out-{i:03}"),
+                source: "whatsapp".into(),
+                chat: "Team".into(),
+                text: format!("Sent message {i}"),
+                at: now - (i as i64) * 1_000,
+                media_path: None,
+            }));
+        }
+
+        let file_bytes = std::fs::metadata(&store_path).unwrap().len();
+        assert!(file_bytes > 1_048_576, "expected for-you.json > 1 MiB, got {file_bytes}B");
+
+        let reloaded = ForYou::open(store_path);
+        let st = reloaded.state.lock().unwrap();
+        assert_eq!(st.protected_senders.len(), 550);
+        assert!(st.protected_senders.contains("mail:a-protected-0000@example.com"));
+        assert_eq!(st.no_auto_complete.len(), 1_050);
+        assert!(st.no_auto_complete.contains("reminder:a-noauto-0000"));
+        assert_eq!(st.dismissed.len(), 1_051);
+        assert_eq!(st.done.len(), 1_051);
+        assert_eq!(st.posted.len(), 60);
+        assert_eq!(st.outbound.len(), 35);
+        assert_eq!(st.decision_audit.len(), 500);
+    }
+
+    #[test]
+    fn scans_over_20_reminder_files_large_reminder_files_over_40_reminders_and_deep_many_notes() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let reminders_dir = docs.join("Reminders");
+        // 25 reminder files (past old 20-file cap), with the alphabetically last file (`ZWork.md`) > 160 KiB.
+        for i in 0..24 {
+            std::fs::write(
+                reminders_dir.join(format!("A{i:02}.md")),
+                format!("- [ ] Task A{i:02} 📅 2026-12-20\n- [ ] Task B{i:02} 📅 2026-12-21\n"),
+            )
+            .unwrap();
+        }
+        let mut big = String::new();
+        for i in 0..2_500 {
+            big.push_str(&format!("- [x] Completed archive entry number {i:04} with extra padding text\n"));
+        }
+        big.push_str("- [ ] Late open reminder after 150 KiB 📅 2026-12-15\n- [ ] Undated reminder after 48 dated tasks\n");
+        assert!(big.len() > 150 * 1_024);
+        let zwork = reminders_dir.join("ZWork.md");
+        std::fs::write(&zwork, &big).unwrap();
+
+        let (found, completed) = collect_reminders_cached(&docs, &mut LocalDocCache::default());
+        assert_eq!(found.len(), 50);
+        assert_eq!(completed.len(), 2_500);
+        let late = found.iter().find(|r| r.title == "Late open reminder after 150 KiB").expect("late open reminder");
+        assert!(found.iter().any(|r| r.title == "Undated reminder after 48 dated tasks"));
+
+        // Ticking and unticking a reminder inside a >150 KiB file succeeds atomically.
+        assert_eq!(tick_reminder(&docs, &late.id), Ok(true));
+        assert!(std::fs::read_to_string(&zwork).unwrap().contains("- [x] Late open reminder after 150 KiB 📅 2026-12-15\n"));
+        assert_eq!(untick_reminder(&docs, &late.id), Ok(true));
+        assert!(std::fs::read_to_string(&zwork).unwrap().contains("- [ ] Late open reminder after 150 KiB 📅 2026-12-15\n"));
+
+        // Notes nested 10 levels deep (past old depth < 8) and > 2,050 entries (past old MAX_NOTES_SCANNED = 2,000).
+        let notes_dir = docs.join("Notes");
+        for i in 0..2_050 {
+            std::fs::write(notes_dir.join(format!("old-{i:04}.md")), "# Old\nbody\n").unwrap();
+        }
+        let mut deep = notes_dir.clone();
+        for level in 0..10 {
+            deep = deep.join(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(deep.join("FreshDeep.md"), "# Fresh Deep Note\nFound past depth 8 and 2050 entries.\n").unwrap();
+
+        let notes = collect_recent_notes_cached(&docs, &mut LocalDocCache::default());
+        assert_eq!(notes.len(), MAX_NOTES);
+        assert!(notes.iter().any(|n| n.title == "Fresh Deep Note"), "deep note missed: {:?}", notes.iter().map(|n| &n.title).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn scores_past_80_candidates_keeps_past_25_ambient_items_and_triggers_auto_review_above_25() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let store = ForYou::open(path(&scratch.0));
+        let now = clock::now_ms();
+        let polled: Vec<Candidate> = (0..95)
+            .map(|i| Candidate {
+                id: format!("source:mail:m{i:03}"),
+                kind: "source".into(),
+                source: "mail".into(),
+                title: format!("Actionable request #{i:03}"),
+                from: format!("person{i}@example.com"),
+                from_address: Some(format!("person{i}@example.com")),
+                raw_id: Some(format!("m{i:03}")),
+                snippet: format!("Details for {i}"),
+                due: None,
+                at: now - (i as i64) * 1_000,
+                fingerprint: fnv1a_hex(&[&format!("m{i:03}")]),
+                open: None,
+            })
+            .collect();
+        store.replace_source("mail", polled);
+
+        let scoring_calls = std::sync::atomic::AtomicUsize::new(0);
+        let decider = |req: &DecisionRequest, _abort: &Abort| -> Result<DecisionResponse, String> {
+            let is_scoring = req.questions.contains_key("needs_attention");
+            if is_scoring {
+                scoring_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let results = req
+                .items
+                .iter()
+                .map(|_| {
+                    if is_scoring {
+                        json!({
+                            "ok": true,
+                            "answers": {
+                                "needs_attention": { "type": "bool", "probability": 0.92 },
+                                "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.92 },
+                                "auto_clear": { "type": "bool", "probability": 0.01 },
+                                "loss_risk": { "type": "bool", "probability": 0.95 },
+                                "block_sender": { "type": "bool", "probability": 0.01 },
+                                "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+                            }
+                        })
+                    } else {
+                        json!({ "ok": true, "answers": { "same_matter": { "type": "bool", "probability": 0.01 } } })
+                    }
+                })
+                .collect();
+            Ok(DecisionResponse { model: "llama.cpp/test".into(), cloud: false, results, usage: Usage::default() })
+        };
+
+        let empty_sources = BTreeMap::new();
+        let env = Env::new();
+        let ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &[],
+            sources: &empty_sources,
+            env: &env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+        let (snap, err) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(err.is_none());
+        assert!(snap.filtered);
+        assert_eq!(scoring_calls.load(std::sync::atomic::Ordering::SeqCst), 2, "95 unscored candidates should chunk into 80 + 15");
+        assert_eq!(snap.items.len(), 95, "all 95 kept items should remain in Snapshot");
+        assert!(snap.items.iter().all(|i| i.scored));
+
+        // Threshold > 25 (e.g. autoReviewAt = 30) now triggers cleanly instead of being unreachable.
+        let claim = store.claim_auto_review(30, Duration::from_secs(3600)).expect("autoReviewAt=30 must trigger");
+        assert_eq!(claim.count, 95);
+    }
+
+    #[test]
+    fn ocr_fallback_checks_all_open_reminders_past_eight() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let today = today_ymd();
+        let bills = docs.join("Reminders/Bills.md");
+        let mut content = String::new();
+        for i in 0..12 {
+            content.push_str(&format!("- [ ] Unrelated bill #{i:02} 📅 {today}\n"));
+        }
+        std::fs::write(&bills, &content).unwrap();
+
+        let store = ForYou::open(path(&scratch.0));
+        let now = clock::now_ms();
+        {
+            let mut st = store.state.lock().unwrap();
+            st.outbound.push(OutboundEvidence {
+                id: "whatsapp:ocr-fallback".into(),
+                source: "whatsapp".into(),
+                chat: "Payments".into(),
+                text: String::new(),
+                at: now,
+                media_path: None,
+                ocr_done: true,
+                ocr_text: "Transfer receipt reference ZZZ999".into(),
+            });
+        }
+        let checked_titles = std::sync::Mutex::new(Vec::<String>::new());
+        let decider = |req: &DecisionRequest, _abort: &Abort| -> Result<DecisionResponse, String> {
+            if req.questions.contains_key("handled") {
+                let results = req
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let title = item.state["openItem"]["title"].as_str().unwrap_or_default().to_string();
+                        checked_titles.lock().unwrap().push(title.clone());
+                        let hit = title.contains("#11");
+                        json!({
+                            "ok": true,
+                            "answers": {
+                                "handled": { "type": "bool", "probability": if hit { 0.96 } else { 0.02 } },
+                                "false_clear_risk": { "type": "bool", "probability": if hit { 0.03 } else { 0.95 } }
+                            }
+                        })
+                    })
+                    .collect();
+                return Ok(DecisionResponse { model: "llama.cpp/test".into(), cloud: false, results, usage: Usage::default() });
+            }
+            let results = req
+                .items
+                .iter()
+                .map(|_| {
+                    json!({
+                        "ok": true,
+                        "answers": {
+                            "needs_attention": { "type": "bool", "probability": 0.95 },
+                            "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.92 },
+                            "auto_clear": { "type": "bool", "probability": 0.01 },
+                            "loss_risk": { "type": "bool", "probability": 0.95 },
+                            "block_sender": { "type": "bool", "probability": 0.01 },
+                            "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+                        }
+                    })
+                })
+                .collect();
+            Ok(DecisionResponse { model: "llama.cpp/test".into(), cloud: false, results, usage: Usage::default() })
+        };
+
+        let empty_sources = BTreeMap::new();
+        let env = Env::new();
+        let ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &[],
+            sources: &empty_sources,
+            env: &env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+        let (snap, err) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(err.is_none());
+        assert_eq!(checked_titles.lock().unwrap().len(), 12, "all 12 reminders must be checked by OCR fallback");
+        assert!(!snap.items.iter().any(|i| i.title.contains("#11")), "12th reminder should be auto-completed");
+        assert!(std::fs::read_to_string(&bills).unwrap().contains("- [x] Unrelated bill #11"));
     }
 }

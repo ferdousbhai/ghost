@@ -200,8 +200,8 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
     if all && session.is_some() {
         return Err(CliError::usage("Use either --all or --session <id>, not both."));
     }
-    if index && (search.is_some() || role.is_some() || around.is_some() || offset.is_some()) {
-        return Err(CliError::usage("`ghost show --index` cannot be combined with --search, --role, --around, or --offset."));
+    if index && (search.is_some() || role.is_some() || around.is_some()) {
+        return Err(CliError::usage("`ghost show --index` cannot be combined with --search, --role, or --around."));
     }
     if let Some(r) = &role
         && !crate::conversation_log::is_valid_search_role(r)
@@ -223,6 +223,9 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
         if let Some(u) = &until {
             pairs.push(format!("until={}", percent_encode_query(u)));
         }
+        if let Some(n) = offset {
+            pairs.push(format!("offset={n}"));
+        }
         if let Some(n) = limit {
             pairs.push(format!("limit={n}"));
         }
@@ -235,6 +238,7 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
             let buckets = items(&response, "buckets");
             let total_buckets = response["totalBuckets"].as_u64().unwrap_or(buckets.len() as u64);
             let total = response["total"].as_u64().unwrap_or(0);
+            let start = response["offset"].as_u64().unwrap_or(offset.unwrap_or(0));
             if buckets.is_empty() {
                 return Rendered::Both { human: format!("No matching timeline buckets ({total} messages).\n"), quiet: String::new() };
             }
@@ -252,7 +256,9 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
                 })
                 .collect();
             let quiet = format!("{}\n", lines.join("\n"));
-            let shown = if total_buckets > buckets.len() as u64 {
+            let shown = if start > 0 {
+                format!("showing {}-{} of {total_buckets} buckets", start + 1, start + buckets.len() as u64)
+            } else if total_buckets > buckets.len() as u64 {
                 format!("showing {} of {total_buckets} buckets", buckets.len())
             } else {
                 format!("{total_buckets} bucket{}", if total_buckets == 1 { "" } else { "s" })
@@ -278,6 +284,7 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
             let matches = items(&response, "matches");
             let total_matches = response["totalMatches"].as_u64().unwrap_or(matches.len() as u64);
             let total = response["total"].as_u64().unwrap_or(0);
+            let start = response["offset"].as_u64().unwrap_or(offset.unwrap_or(0));
             if matches.is_empty() {
                 let what = search.as_deref().map(|q| format!(" for \"{q}\"")).unwrap_or_default();
                 return Rendered::Both { human: format!("No matches{what} ({total} messages).\n"), quiet: String::new() };
@@ -295,7 +302,9 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
                 })
                 .collect();
             let quiet = format!("{}\n", lines.join("\n"));
-            let shown = if total_matches > matches.len() as u64 {
+            let shown = if start > 0 {
+                format!("showing {}-{} of {total_matches} matches", start + 1, start + matches.len() as u64)
+            } else if total_matches > matches.len() as u64 {
                 format!("showing {} of {total_matches} matches", matches.len())
             } else {
                 format!("{total_matches} match{}", if total_matches == 1 { "" } else { "es" })

@@ -370,7 +370,7 @@ pub struct DraftCard {
     pub id: String,
     /// Recipient or subject line.
     pub title: String,
-    /// Full draft text (newlines preserved, up to 4,000 chars).
+    /// Full draft text (newlines preserved, untruncated).
     pub text: String,
 }
 
@@ -390,7 +390,7 @@ impl DraftCard {
     /// Parse all staged drafts from a payload carrying `"drafts": [...]` (falling back to single `"draft"`).
     pub fn list_from_json(container: &Value) -> Vec<Self> {
         if let Some(arr) = container.get("drafts").and_then(Value::as_array) {
-            return arr.iter().filter_map(Self::from_json).take(MAX_ACTIVE_DRAFTS).collect();
+            return arr.iter().filter_map(Self::from_json).collect();
         }
         container.get("draft").and_then(Self::from_json).into_iter().collect()
     }
@@ -407,12 +407,9 @@ impl DraftCard {
             return None;
         }
         let title = Source::clip(title, 160).unwrap_or_else(|| app.to_string());
-        Some(Self { app: app.to_string(), id: id.to_string(), title, text: text::prefix(body, 4_000).to_string() })
+        Some(Self { app: app.to_string(), id: id.to_string(), title, text: body.to_string() })
     }
 }
-
-/// Maximum concurrent staged drafts tracked per running lane.
-pub const MAX_ACTIVE_DRAFTS: usize = 8;
 
 /// Effect of one finished shell command on a running lane's staged draft cards.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -422,7 +419,7 @@ pub enum DraftUpdate {
     None,
 }
 
-/// Apply one `DraftUpdate` to a lane's staged drafts (deduped by `(app, id)`, bounded to `MAX_ACTIVE_DRAFTS`).
+/// Apply one `DraftUpdate` to a lane's staged drafts (deduped by `(app, id)`).
 /// Returns `true` when the list changed.
 pub fn apply_draft_update(drafts: &mut Vec<DraftCard>, update: DraftUpdate) -> bool {
     match update {
@@ -433,9 +430,6 @@ pub fn apply_draft_update(drafts: &mut Vec<DraftCard>, update: DraftUpdate) -> b
                 }
                 *existing = card;
                 return true;
-            }
-            if drafts.len() >= MAX_ACTIVE_DRAFTS {
-                drafts.remove(0);
             }
             drafts.push(card);
             true
@@ -453,11 +447,11 @@ pub fn apply_draft_update(drafts: &mut Vec<DraftCard>, update: DraftUpdate) -> b
 fn json_values(output: &str) -> Vec<Value> {
     let mut found = Vec::new();
     let mut offset = 0usize;
-    while offset < output.len() && found.len() < ITEMS {
+    while offset < output.len() {
         let rest = &output[offset..];
         let next_line = rest.find('\n').map_or(rest.len(), |i| i + 1);
         let trimmed = rest.trim_start_matches([' ', '\t']);
-        if trimmed.starts_with(['{', '[']) && trimmed.len() <= OUTPUT {
+        if trimmed.starts_with(['{', '[']) {
             let mut de = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
             if let Some(Ok(val)) = de.next() {
                 let consumed = (trimmed.as_ptr() as usize - rest.as_ptr() as usize) + de.byte_offset();
@@ -1039,5 +1033,32 @@ mod tests {
         assert_eq!(drafts, vec![d2.clone()]);
         assert_eq!(DraftCard::list_from_json(&json!({ "drafts": [d1_edit.to_json(), d2.to_json()] })), vec![d1_edit, d2.clone()]);
         assert_eq!(DraftCard::list_from_json(&json!({ "draft": d2.to_json() })), vec![d2]);
+    }
+
+    #[test]
+    fn draft_cards_preserve_long_bodies_keep_more_than_eight_and_parse_large_stdout() {
+        let long_body = format!("Opening paragraph.\n\n{}\n\nFinal signature.", "word ".repeat(1_000));
+        assert!(long_body.len() > 5_000);
+        let card = DraftCard::new("cloudmail", "d_long", "Long proposal", &long_body).unwrap();
+        assert_eq!(card.text, long_body);
+
+        let mut drafts = Vec::new();
+        for i in 0..12 {
+            let d = DraftCard::new("wacli", &format!("c{i}"), &format!("Person {i}"), &format!("Msg {i}")).unwrap();
+            assert!(apply_draft_update(&mut drafts, DraftUpdate::Set(d)));
+        }
+        assert_eq!(drafts.len(), 12);
+        assert_eq!(drafts[0].id, "c0");
+        let wire = json!({ "drafts": drafts.iter().map(DraftCard::to_json).collect::<Vec<_>>() });
+        assert_eq!(DraftCard::list_from_json(&wire).len(), 12);
+
+        // A draft JSON line surrounded by > 300 KiB of preceding/trailing stdout is still extracted.
+        let noise = format!("{}\n", "x".repeat(160_000));
+        let large_out = format!("{noise}{{\"ok\":true,\"data\":{{\"id\":\"d_big\",\"subject\":\"Follow up\",\"text\":\"Full reply\"}}}}\n{noise}");
+        assert!(large_out.len() > 300_000);
+        assert_eq!(
+            draft_updates("cloudmail draft create --to bob@example.com --json", &large_out),
+            vec![DraftUpdate::Set(DraftCard { app: "cloudmail".into(), id: "d_big".into(), title: "Follow up".into(), text: "Full reply".into() })]
+        );
     }
 }

@@ -190,6 +190,9 @@ fn stores_a_long_text_cut_to_the_limit_and_marks_it_truncated() {
     let truncated: Vec<bool> = entries.iter().take(3).map(|entry| entry_messages(entry, "e", 0, 1)[0].content_truncated).collect();
     assert_eq!(truncated, [false, true, true]);
     assert_eq!(entry_messages(&entries[1], "e1", 0, 1)[0].to_json()["contentTruncated"], json!(true));
+    // Truncated command output and assistant text/tool output also surface `contentTruncated: true`.
+    assert_eq!(entry_messages(&entries[3], "e3", 0, 2)[1].to_json()["contentTruncated"], json!(true));
+    assert_eq!(entry_messages(&entries[4], "e4", 0, 1)[0].to_json()["contentTruncated"], json!(true));
     assert_eq!(
         entry_messages(&entries[0], "e0", 0, 1)[0].to_json().to_string(),
         format!(r#"{{"role":"user","content":[{{"type":"text","text":"{exact}"}}],"entryId":"e0"}}"#)
@@ -408,7 +411,7 @@ fn archive_log_file_saves_unique_sessions_lists_newest_first_searches_across_and
 
     let live = [new_conversation_entry(1_765_500_000_000), user_at("2026-12-12T10:00:00Z", "Live session blue bottle")];
     let arch_entries = read_log_file(&archive_session_path(&archive, &id1)).unwrap().unwrap();
-    let cross = search_sessions(&[(Some("current"), &live), (Some(&id1), &arch_entries)], "blue bottle", None, None, None, None, 10);
+    let cross = search_sessions(&[(Some("current"), &live), (Some(&id1), &arch_entries)], "blue bottle", None, None, None, None, 0, 10);
     assert_eq!(cross.total_matches, 2);
     assert_eq!(cross.matches[0].session.as_deref(), Some("current"));
     assert_eq!(cross.matches[1].session.as_deref(), Some(id1.as_str()));
@@ -442,30 +445,30 @@ fn search_supports_phrases_or_exclude_stemming_partial_coverage_roles_and_timeli
 
     // 3-term query with inflection (`move` -> `moved`) matches both the exact 3/3 hit (ranked first)
     // and the 2/3 partial-coverage hit ("finally moved into the Lisbon flat").
-    let lisbon = search_sessions(&[(None, &entries)], "Lisbon apartment move", None, None, None, None, 10);
+    let lisbon = search_sessions(&[(None, &entries)], "Lisbon apartment move", None, None, None, None, 0, 10);
     assert_eq!(lisbon.total_matches, 2);
     assert_eq!(lisbon.matches[0].entry_id, "e2");
     assert_eq!(lisbon.matches[1].entry_id, "e1");
 
     // Quoted phrase requires contiguous match; `OR` disjunction matches either clause; `-exclude` drops drafts.
-    let phrase = search_sessions(&[(None, &entries)], "\"blue bottle\"", None, None, None, None, 10);
+    let phrase = search_sessions(&[(None, &entries)], "\"blue bottle\"", None, None, None, None, 0, 10);
     assert_eq!(phrase.total_matches, 0);
-    let or_hits = search_sessions(&[(None, &entries)], "flat OR \"INV-99\"", None, None, None, None, 10);
+    let or_hits = search_sessions(&[(None, &entries)], "flat OR \"INV-99\"", None, None, None, None, 0, 10);
     assert_eq!(or_hits.total_matches, 2);
-    let no_draft = search_sessions(&[(None, &entries)], "invoice -draft", None, None, None, None, 10);
+    let no_draft = search_sessions(&[(None, &entries)], "invoice -draft", None, None, None, None, 0, 10);
     assert_eq!(no_draft.total_matches, 2);
     assert!(no_draft.matches.iter().all(|h| h.entry_id != "e3"));
 
     // `--role` separates `command`, `inbox`, `user`, and `assistant` cleanly.
-    let cmd_only = search_sessions(&[(None, &entries)], "invoice", None, Some("command"), None, None, 10);
+    let cmd_only = search_sessions(&[(None, &entries)], "invoice", None, Some("command"), None, None, 0, 10);
     assert_eq!(cmd_only.total_matches, 2);
     assert!(cmd_only.matches.iter().all(|h| h.entry_id == "e4" || h.entry_id == "e4o"));
-    let inbox_only = search_sessions(&[(None, &entries)], "", None, Some("inbox"), None, None, 10);
+    let inbox_only = search_sessions(&[(None, &entries)], "", None, Some("inbox"), None, None, 0, 10);
     assert_eq!(inbox_only.total_matches, 1);
     assert_eq!(inbox_only.matches[0].role, "inbox");
 
     // `index_sessions` groups messages into newest-first `(session, date, lane)` buckets with exact offset spans.
-    let idx = index_sessions(&[(Some("current"), &entries)], None, None, None, 10);
+    let idx = index_sessions(&[(Some("current"), &entries)], None, None, None, 0, 10);
     assert_eq!(idx.total_messages, 6);
     assert_eq!(idx.total_buckets, 3);
     assert_eq!(
@@ -500,6 +503,23 @@ fn notice_parts_round_trip_are_searchable_and_lane_preview_prefers_latest_text_o
     let state = log_state(&[user("Build it"), entry.clone()]);
     assert_eq!(state.lanes["l2"].preview, "Build failed with 1 type error in server.rs.");
 
-    let hits = search_sessions(&[(None, &[entry])], "E0308", None, None, None, None, 10);
+    let hits = search_sessions(&[(None, &[entry])], "E0308", None, None, None, None, 0, 10);
     assert_eq!(hits.total_matches, 1);
+
+    // Search and index pagination honor `offset` and `limit` while preserving total counts.
+    let many = [
+        new_conversation_entry(0),
+        user_at("2026-03-01T10:00:00Z", "alpha match 1"),
+        user_at("2026-03-02T10:00:00Z", "alpha match 2"),
+        user_at("2026-03-03T10:00:00Z", "alpha match 3"),
+    ];
+    let page2 = search_sessions(&[(None, &many)], "alpha", None, None, None, None, 1, 1);
+    assert_eq!(page2.total_matches, 3);
+    assert_eq!(page2.matches.len(), 1);
+    assert_eq!(page2.matches[0].entry_id, "e2");
+
+    let idx2 = index_sessions(&[(None, &many)], None, None, None, 1, 1);
+    assert_eq!(idx2.total_buckets, 3);
+    assert_eq!(idx2.buckets.len(), 1);
+    assert_eq!(idx2.buckets[0].date, "2026-03-02");
 }

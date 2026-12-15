@@ -482,7 +482,7 @@ fn error_event(reason: &str, message: &str) -> Value {
 impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;
-        let for_you = Arc::new(crate::for_you::ForYou::open(crate::for_you::path(&options.ghost.dir)));
+        let for_you = Arc::new(crate::for_you::ForYou::open_with_logger(crate::for_you::path(&options.ghost.dir), Some(options.logger.clone())));
         let host = Self {
             inner: Arc::new(Inner {
                 ghost: options.ghost,
@@ -2209,10 +2209,20 @@ impl ConversationHost {
         emit(
             json!({ "type": "tool_execution_start", "id": tool_id, "toolName": "bash", "arguments": { "command": command.command }, "cwd": home.to_string_lossy() }),
         );
-        // The log keeps the last 100 KB; a chatty command is trimmed in batches,
-        // and the card's summary is sent at most every 100 ms, not per line.
+        // Keep up to `MAX_LOG_TEXT` chars in the log; once output exceeds that, stream the full
+        // output to a private (0600) spill file and record an explicit truncation header.
+        let max_log_chars = crate::conversation_log::MAX_LOG_TEXT;
         let mut output = String::new();
+        let mut total_chars = 0usize;
+        let mut spill_path: Option<PathBuf> = None;
+        let mut spill_writer: Option<std::io::BufWriter<std::fs::File>> = None;
+        let mut spill_ok = true;
         let mut due: Option<Instant> = None;
+        let open_cmd_spill = || -> Option<(PathBuf, std::io::BufWriter<std::fs::File>)> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = std::env::temp_dir().join(format!("ghost-cmd-{}.log", crate::random::uuid()));
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).ok().map(|file| (path, std::io::BufWriter::new(file)))
+        };
         let exit = run_process(
             ProcessOptions {
                 argv: &["bash", "-c", &command.command],
@@ -2225,10 +2235,30 @@ impl ConversationHost {
                 tick: true,
             },
             |chunk| {
+                use std::io::Write;
                 if !chunk.is_empty() {
+                    total_chars = total_chars.saturating_add(text::len(chunk));
+                    if spill_writer.is_none() && spill_ok && total_chars > max_log_chars {
+                        if let Some((path, mut writer)) = open_cmd_spill() {
+                            if writer.write_all(output.as_bytes()).is_ok() {
+                                spill_path = Some(path);
+                                spill_writer = Some(writer);
+                            } else {
+                                let _ = std::fs::remove_file(&path);
+                                spill_ok = false;
+                            }
+                        } else {
+                            spill_ok = false;
+                        }
+                    }
+                    if let Some(writer) = spill_writer.as_mut()
+                        && writer.write_all(chunk.as_bytes()).is_err()
+                    {
+                        spill_ok = false;
+                    }
                     output.push_str(chunk);
-                    if output.len() > 200_000 {
-                        output = text::suffix(&output, 100_000).to_string();
+                    if output.len() > max_log_chars * 2 {
+                        output = text::suffix(&output, max_log_chars).to_string();
                     }
                     due.get_or_insert_with(|| Instant::now() + Duration::from_millis(100));
                 }
@@ -2242,10 +2272,52 @@ impl ConversationHost {
                 }
             },
         );
-        output = text::suffix(&output, 100_000).to_string();
+        if !exit.stderr.is_empty() {
+            total_chars = total_chars.saturating_add(text::len(&exit.stderr));
+        }
+        if let Some(error) = &exit.spawn_error {
+            total_chars = total_chars.saturating_add(text::len(error));
+        }
+        {
+            use std::io::Write;
+            if spill_writer.is_none() && spill_ok && total_chars > max_log_chars {
+                if let Some((path, mut writer)) = open_cmd_spill() {
+                    if writer.write_all(output.as_bytes()).is_ok() {
+                        spill_path = Some(path);
+                        spill_writer = Some(writer);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                        spill_ok = false;
+                    }
+                } else {
+                    spill_ok = false;
+                }
+            }
+            if let Some(mut writer) = spill_writer.take()
+                && ((!exit.stderr.is_empty() && writer.write_all(exit.stderr.as_bytes()).is_err())
+                    || (exit.spawn_error.as_deref().is_some_and(|e| writer.write_all(e.as_bytes()).is_err()))
+                    || writer.flush().is_err())
+            {
+                spill_ok = false;
+            }
+            if !spill_ok && let Some(path) = spill_path.take() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
         output.push_str(&exit.stderr);
         if let Some(error) = &exit.spawn_error {
             output.push_str(error);
+        }
+        if total_chars > max_log_chars {
+            let spill_note = spill_path.as_ref().map_or_else(String::new, |p| format!("; full: {}", p.display()));
+            let approx_omitted = total_chars.saturating_sub(max_log_chars);
+            let mut prefix = format!("{}omitted {approx_omitted} chars{spill_note}]\n", crate::conversation_log::TRUNCATED_COMMAND_PREFIX);
+            let suffix_budget = max_log_chars.saturating_sub(text::len(&prefix));
+            let kept = text::suffix(&output, suffix_budget);
+            let actual_omitted = total_chars.saturating_sub(text::len(kept));
+            prefix = format!("{}omitted {actual_omitted} chars{spill_note}]\n", crate::conversation_log::TRUNCATED_COMMAND_PREFIX);
+            let final_budget = max_log_chars.saturating_sub(text::len(&prefix));
+            output = format!("{prefix}{}", text::suffix(&output, final_budget));
         }
         let ended = match (exit.code, exit.signal) {
             (Some(code), _) => code.to_string(),
@@ -2722,15 +2794,20 @@ impl ConversationHost {
         until: Option<&str>,
         session: Option<&str>,
         all: bool,
+        offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<Value> {
+        let offset = offset.unwrap_or(0);
         let limit = limit.unwrap_or(20).clamp(1, MAX_TRANSCRIPT_LIMIT);
         let loaded = self.load_scoped_sessions(session, all)?;
         let refs: Vec<(Option<&str>, &[LogEntry])> = loaded.iter().map(|(id, e)| (id.as_deref(), e.as_slice())).collect();
-        let found = search_sessions(&refs, query, lane, role, since, until, limit);
+        let found = search_sessions(&refs, query, lane, role, since, until, offset, limit);
+        let truncated = offset.saturating_add(found.matches.len()) < found.total_matches;
         Ok(json!({
             "query": query,
             "all": all,
+            "offset": offset,
+            "truncated": truncated,
             "matches": found.matches.iter().map(crate::conversation_log::TranscriptHit::to_json).collect::<Vec<_>>(),
             "totalMatches": found.total_matches,
             "total": found.total_messages,
@@ -2746,14 +2823,19 @@ impl ConversationHost {
         until: Option<&str>,
         session: Option<&str>,
         all: bool,
+        offset: Option<usize>,
         limit: Option<usize>,
     ) -> Result<Value> {
+        let offset = offset.unwrap_or(0);
         let limit = limit.unwrap_or(40).clamp(1, MAX_TRANSCRIPT_LIMIT);
         let loaded = self.load_scoped_sessions(session, all)?;
         let refs: Vec<(Option<&str>, &[LogEntry])> = loaded.iter().map(|(id, e)| (id.as_deref(), e.as_slice())).collect();
-        let indexed = index_sessions(&refs, lane, since, until, limit);
+        let indexed = index_sessions(&refs, lane, since, until, offset, limit);
+        let truncated = offset.saturating_add(indexed.buckets.len()) < indexed.total_buckets;
         Ok(json!({
             "all": all,
+            "offset": offset,
+            "truncated": truncated,
             "buckets": indexed.buckets.iter().map(crate::conversation_log::TranscriptBucket::to_json).collect::<Vec<_>>(),
             "totalBuckets": indexed.total_buckets,
             "total": indexed.total_messages,

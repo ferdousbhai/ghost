@@ -614,7 +614,7 @@ function renderForYou(host, data) {
   box.dataset.sig = sig;
   title.textContent = `For you · ${items.length}` + (filtered > 0 ? ` (${filtered} filtered)` : "");
   $("for-you-handle-all").hidden = items.length === 0;
-  const nodes = items.slice(0, 12).map((item) => {
+  const nodes = items.map((item) => {
     const row = el("div", "fy-item");
     const body = el("button", "fy-body");
     body.type = "button";
@@ -679,7 +679,7 @@ function renderForYou(host, data) {
   if (recentActions.length) {
     const handled = el("details", "fy-handled");
     handled.append(el("summary", "", `Handled · ${recentActions.length}`));
-    for (const act of recentActions.slice(0, 8)) {
+    for (const act of recentActions) {
       const row = el("div", "fy-act-row");
       const info = el("div", "fy-body");
       const pct = Math.round((Number(act.confidence) || 0) * 100);
@@ -878,7 +878,7 @@ function fillGhost(node, item) {
   }
   node.said.hidden = !item.text;
   fillSources(node.sources, item.sources);
-  node.failed.textContent = item.error ? "Failed: " + item.error.slice(0, 600) : "";
+  node.failed.textContent = item.error ? "Failed: " + item.error : "";
 }
 
 /** What arrived while the owner was away, or curated For you context, folded as data. */

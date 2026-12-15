@@ -96,6 +96,9 @@ try {
   check(!/api\([^;]*body:\s*"\{\}"/.test(appSrc), "api() must receive {} object, not \"{}\" string");
   check(appSrc.includes("confirmAdd.showModal()"), "#add= requires explicit confirmation dialog");
   check(appSrc.includes("tailnetOf(host) !== expectedTailnet"), "discover() enforces same tailnet");
+  check(!appSrc.includes("items.slice(0, 12)"), "renderForYou must not silently slice items at 12");
+  check(!appSrc.includes("recentActions.slice(0, 8)"), "renderForYou must not silently slice recentActions at 8");
+  check(!appSrc.includes("item.error.slice(0, 600)"), "fillGhost must not silently slice error messages at 600");
 
   // store.js drops invalid hostnames on load.
   localStorage.setItem("summonghost.machines.v1", JSON.stringify({

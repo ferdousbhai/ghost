@@ -12,8 +12,10 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-/// A stored text is cut here; the transcript marks a cut owner or hook message `contentTruncated`.
-const MAX_LOG_TEXT: usize = 200_000;
+/// A stored text is cut here; the transcript marks truncated entries `contentTruncated`.
+pub const MAX_LOG_TEXT: usize = 200_000;
+/// Marker prefix written by `run_owner_command` when `!command` output spills past `MAX_LOG_TEXT`.
+pub const TRUNCATED_COMMAND_PREFIX: &str = "[...truncated; ";
 const PREVIEW_MAX: usize = 120;
 pub const LOG_FILENAME: &str = ".conversation.jsonl";
 
@@ -775,6 +777,10 @@ fn command_text(output: &str, exit_code: Option<i32>) -> String {
     format!("{fence}\n{}\n{fence}{status}", output.trim_end())
 }
 
+fn is_log_truncated(s: &str) -> bool {
+    s.len() >= MAX_LOG_TEXT && text::len(s) >= MAX_LOG_TEXT
+}
+
 /// One entry's renderable messages from its `skip`th, at most `take` of them;
 /// `entry_id` names the entry, e<ordinal>.
 fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) -> Vec<TranscriptMessage> {
@@ -788,7 +794,7 @@ fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) ->
     };
     match entry {
         LogEntry::User { text, origin, lane, .. } => vec![TranscriptMessage {
-            content_truncated: text.len() >= MAX_LOG_TEXT && text::len(text) >= MAX_LOG_TEXT,
+            content_truncated: is_log_truncated(text),
             ..message(
                 match origin {
                     Some(Origin::Hook) => Role::Hook,
@@ -801,7 +807,14 @@ fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) ->
             )
         }],
         LogEntry::Assistant { content, error, lane, .. } => {
+            let truncated = content.iter().any(|part| match part {
+                AssistantPart::Text { text } | AssistantPart::Thinking { text } => is_log_truncated(text),
+                AssistantPart::Notice { text, detail, .. } => is_log_truncated(text) || detail.as_deref().is_some_and(is_log_truncated),
+                AssistantPart::ToolCall { output, .. } => output.as_deref().is_some_and(is_log_truncated),
+                _ => false,
+            });
             vec![TranscriptMessage {
+                content_truncated: truncated,
                 error_message: error.clone().filter(|error| !error.is_empty()),
                 ..message(Role::Assistant, content.clone(), entry_id.to_string(), lane.clone())
             }]
@@ -813,7 +826,10 @@ fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) ->
                 messages.push(message(Role::User, vec![AssistantPart::text(format!("!{command}"))], entry_id.to_string(), None));
             }
             if skip.saturating_add(take) > 1 {
-                messages.push(message(Role::Assistant, vec![AssistantPart::text(command_text(output, *exit_code))], format!("{entry_id}o"), None));
+                messages.push(TranscriptMessage {
+                    content_truncated: is_log_truncated(output) || output.starts_with(TRUNCATED_COMMAND_PREFIX),
+                    ..message(Role::Assistant, vec![AssistantPart::text(command_text(output, *exit_code))], format!("{entry_id}o"), None)
+                });
             }
             messages
         }
@@ -1258,6 +1274,7 @@ pub fn search_sessions(
     role_filter: Option<&str>,
     since: Option<&str>,
     until: Option<&str>,
+    offset: usize,
     limit: usize,
 ) -> TranscriptSearch {
     let clauses = parse_query_clauses(query);
@@ -1337,9 +1354,10 @@ pub fn search_sessions(
 
     let total_matches = pending.len();
     pending.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.at.cmp(a.at)).then_with(|| b.offset.cmp(&a.offset)));
-    pending.truncate(limit);
     let hits = pending
         .into_iter()
+        .skip(offset)
+        .take(limit)
         .map(|h| TranscriptHit {
             session: h.session.map(str::to_string),
             offset: h.offset,
@@ -1361,6 +1379,7 @@ pub fn index_sessions(
     lane: Option<&str>,
     since: Option<&str>,
     until: Option<&str>,
+    offset: usize,
     limit: usize,
 ) -> TranscriptIndex {
     let mut total_messages = 0usize;
@@ -1427,7 +1446,7 @@ pub fn index_sessions(
     let mut buckets: Vec<TranscriptBucket> = map.into_values().collect();
     let total_buckets = buckets.len();
     buckets.sort_by(|a, b| b.last_at.cmp(&a.last_at).then_with(|| b.date.cmp(&a.date)).then_with(|| b.last_offset.cmp(&a.last_offset)));
-    buckets.truncate(limit);
+    let buckets = buckets.into_iter().skip(offset).take(limit).collect();
     TranscriptIndex { buckets, total_buckets, total_messages }
 }
 
@@ -1441,7 +1460,7 @@ pub fn search_transcript(
     until: Option<&str>,
     limit: usize,
 ) -> TranscriptSearch {
-    search_sessions(&[(None, entries)], query, lane, None, since, until, limit)
+    search_sessions(&[(None, entries)], query, lane, None, since, until, 0, limit)
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ use std::{
 
 use ghostd::{
     abort::Abort,
+    attachments::MAX_ATTACHMENT_BYTES,
     env,
     ghosts::{Ghost, GhostAddress, Tailnet},
     sources::DraftCard,
@@ -43,9 +44,6 @@ use omui::gtk::{self, accessible::Property, gdk, gio, glib, prelude::*};
 use serde_json::{Value, json};
 
 use crate::{api, dictation, md, screen};
-
-const MAX_ATTACHMENTS: usize = 6;
-const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 struct PendingAttachment {
     id: u64,
@@ -2113,10 +2111,6 @@ impl Bar {
             self.set_note("Only PNG, JPEG, GIF, and WebP images can be attached.", true);
             return;
         };
-        if self.attachments.borrow().len() >= MAX_ATTACHMENTS {
-            self.set_note(&format!("At most {MAX_ATTACHMENTS} images per message."), true);
-            return;
-        }
         let id = self.next_attachment_id.get() + 1;
         self.next_attachment_id.set(id);
         let label = label.unwrap_or_else(|| format!("Image {}", self.attachments.borrow().len() + 1));
@@ -4861,6 +4855,10 @@ mod tests {
         let composed = compose_prompt_with_attachments("What is this error?", &["attachments/a.png".into(), "attachments/b.jpg".into()]);
         assert_eq!(composed, "What is this error?\n\n![image](attachments/a.png)\n\n![image](attachments/b.jpg)");
         assert_eq!(format_asked_display(&composed), "What is this error?  [2 images]");
+        assert_eq!(MAX_ATTACHMENT_BYTES, ghostd::attachments::MAX_ATTACHMENT_BYTES);
+        let many: Vec<String> = (0..10).map(|i| format!("attachments/img-{i}.png")).collect();
+        let composed_many = compose_prompt_with_attachments("Batch", &many);
+        assert_eq!(format_asked_display(&composed_many), "Batch  [10 images]");
         assert_eq!(format_asked_display("![image](attachments/a.png)"), "[Image]");
         assert_eq!(format_asked_display("Just text"), "Just text");
     }

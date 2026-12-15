@@ -595,21 +595,56 @@ impl Shared {
                     .get("title")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && crate::text::len(s) <= 200)
-                    .ok_or_else(|| GhostError::invalid("\"title\" must be non-empty text (at most 200 characters)."))?
+                    .filter(|s| !s.is_empty() && crate::text::len(s) <= crate::for_you::MAX_TITLE)
+                    .ok_or_else(|| {
+                        GhostError::invalid(format!("\"title\" must be non-empty text (at most {} characters).", crate::for_you::MAX_TITLE))
+                    })?
                     .to_string();
                 let kind = match body.get("kind").and_then(Value::as_str) {
                     None => "worker".to_string(),
                     Some(k @ ("worker" | "inbox" | "reminder" | "note")) => k.to_string(),
                     Some(_) => return Err(GhostError::invalid("\"kind\" must be \"worker\", \"inbox\", \"reminder\", or \"note\".")),
                 };
-                let source = match body.get("source").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(s) if s.len() <= 64 && !s.starts_with('-') && !s.chars().any(char::is_control) => s.to_string(),
-                    Some(_) => return Err(GhostError::invalid("\"source\" must be at most 64 chars without control characters or a leading '-'.")),
-                    None => kind.clone(),
+                let source = match body.get("source") {
+                    None | Some(Value::Null) => kind.clone(),
+                    Some(Value::String(raw)) if raw.trim().is_empty() => kind.clone(),
+                    Some(Value::String(raw)) => {
+                        let s = raw.trim();
+                        if crate::text::len(s) <= crate::for_you::MAX_SOURCE && !s.starts_with('-') && !s.chars().any(char::is_control) {
+                            s.to_string()
+                        } else {
+                            return Err(GhostError::invalid(format!(
+                                "\"source\" must be at most {} chars without control characters or a leading '-'.",
+                                crate::for_you::MAX_SOURCE
+                            )));
+                        }
+                    }
+                    Some(_) => return Err(GhostError::invalid("\"source\" must be a string.")),
                 };
-                let from = body.get("from").and_then(Value::as_str).map(|s| s.trim().chars().take(80).collect()).unwrap_or_default();
-                let snippet = body.get("snippet").and_then(Value::as_str).map(|s| s.trim().chars().take(200).collect()).unwrap_or_default();
+                let from = match body.get("from") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(raw)) => {
+                        let s = raw.trim();
+                        if crate::text::len(s) <= crate::for_you::MAX_FROM {
+                            s.to_string()
+                        } else {
+                            return Err(GhostError::invalid(format!("\"from\" must be at most {} characters.", crate::for_you::MAX_FROM)));
+                        }
+                    }
+                    Some(_) => return Err(GhostError::invalid("\"from\" must be a string.")),
+                };
+                let snippet = match body.get("snippet") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(raw)) => {
+                        let s = raw.trim();
+                        if crate::text::len(s) <= crate::for_you::MAX_SNIPPET {
+                            s.to_string()
+                        } else {
+                            return Err(GhostError::invalid(format!("\"snippet\" must be at most {} characters.", crate::for_you::MAX_SNIPPET)));
+                        }
+                    }
+                    Some(_) => return Err(GhostError::invalid("\"snippet\" must be a string.")),
+                };
                 let url = match body.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
                     Some(u) if crate::for_you::valid_https_url(u) => Some(u.to_string()),
                     Some(_) => return Err(GhostError::invalid("\"url\" must be a valid https:// URL.")),
@@ -751,6 +786,7 @@ impl Shared {
             }
             Route::Transcript => {
                 let limit = count_param(&context.request, "limit")?;
+                let offset = count_param(&context.request, "offset")?;
                 let q = context.request.query("q").map(str::trim).filter(|s| !s.is_empty());
                 let session = context.request.query("session").map(str::trim).filter(|s| !s.is_empty());
                 let all = matches!(context.request.query("all").map(str::trim), Some("1" | "true"));
@@ -782,13 +818,13 @@ impl Shared {
                 let since = date_param("since")?;
                 let until = date_param("until")?;
                 if index {
-                    return ok(host.index_transcript_scoped(lane, since, until, session, all, limit)?);
+                    return ok(host.index_transcript_scoped(lane, since, until, session, all, offset, limit)?);
                 }
                 if q.is_some() || lane.is_some() || role.is_some() || since.is_some() || until.is_some() || all {
-                    return ok(host.search_transcript_scoped(q.unwrap_or(""), lane, role, since, until, session, all, limit)?);
+                    return ok(host.search_transcript_scoped(q.unwrap_or(""), lane, role, since, until, session, all, offset, limit)?);
                 }
                 let read_through = crate::clock::now_iso();
-                let mut transcript = host.read_transcript_for(session, limit, count_param(&context.request, "offset")?)?;
+                let mut transcript = host.read_transcript_for(session, limit, offset)?;
                 transcript["readThrough"] = json!(read_through);
                 ok(transcript)
             }

@@ -341,7 +341,7 @@ impl Inbox {
     /// The inbox kept at `path`, as it was left; a file that does not read is an empty inbox.
     pub fn open(path: PathBuf) -> Self {
         let mut state = State::default();
-        if let Some(stored) = crate::private_file::read_text(&path).ok().flatten().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+        if let Some(stored) = crate::private_file::read_state_text(&path).ok().flatten().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
             state.waiting = stored["waiting"].as_array().into_iter().flatten().filter_map(Item::from_json).collect();
             if state.waiting.len() > MAX_WAITING {
                 let extra = state.waiting.len() - MAX_WAITING;

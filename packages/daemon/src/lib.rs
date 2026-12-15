@@ -4,7 +4,7 @@
 pub mod abort;
 mod agy_turn;
 mod answerer;
-mod attachments;
+pub mod attachments;
 mod changes;
 mod claude_turn;
 pub mod cli;

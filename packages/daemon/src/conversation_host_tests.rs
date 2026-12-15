@@ -665,9 +665,18 @@ fn a_newline_free_commands_output_is_bounded_and_keeps_its_actual_trailing_bytes
     let Some(LogEntry::Command { output, .. }) = entries.iter().find(|entry| matches!(entry, LogEntry::Command { .. })) else {
         panic!("Owner command was not logged.");
     };
-    assert_eq!(text::len(output), 100_000);
+    assert_eq!(text::len(output), crate::conversation_log::MAX_LOG_TEXT);
+    assert!(output.starts_with(crate::conversation_log::TRUNCATED_COMMAND_PREFIX), "{output}");
     assert!(output.ends_with("tail"));
-    assert!(!output.contains('\n'));
+    // The spill file holds every raw byte of the command output and transcript marks it truncated.
+    let spill_path = output.split("full: ").nth(1).unwrap().split(']').next().unwrap();
+    let spilled = std::fs::read_to_string(spill_path).unwrap();
+    assert_eq!(spilled.len(), 600_004);
+    assert!(spilled.ends_with("tail"));
+    let _ = std::fs::remove_file(spill_path);
+    let page = host.read_transcript(None, None).unwrap();
+    let out_msg = page["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(out_msg["contentTruncated"], json!(true));
 }
 
 #[test]

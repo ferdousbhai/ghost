@@ -684,8 +684,23 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     assert_eq!((undone.status, undone.json()["entry"]["undone"].clone()), (200, json!(true)));
     assert_eq!(std::fs::read_to_string(&act_log).unwrap(), "archive m1\nunarchive m1\n");
 
-    // Invalid payloads return 400.
+    // Invalid payloads return 400 (matching `for_you.rs` authoritative field bounds without silent truncation).
     assert_eq!(daemon.post("/api/for-you", &json!({ "title": "   " })).status, 400);
+    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "t".repeat(crate::for_you::MAX_TITLE + 1) })).status, 400);
+    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "ok", "source": "s".repeat(crate::for_you::MAX_SOURCE + 1) })).status, 400);
+    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "ok", "from": "f".repeat(crate::for_you::MAX_FROM + 1) })).status, 400);
+    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "ok", "snippet": "n".repeat(crate::for_you::MAX_SNIPPET + 1) })).status, 400);
+    let exact_title = "t".repeat(crate::for_you::MAX_TITLE);
+    let exact_source = "s".repeat(crate::for_you::MAX_SOURCE);
+    let exact_from = "f".repeat(crate::for_you::MAX_FROM);
+    let exact_snippet = "n".repeat(crate::for_you::MAX_SNIPPET);
+    let exact_ok =
+        daemon.post("/api/for-you", &json!({ "title": exact_title, "source": exact_source, "from": exact_from, "snippet": exact_snippet }));
+    assert_eq!(exact_ok.status, 201);
+    assert_eq!(exact_ok.json()["item"]["title"], json!(exact_title));
+    assert_eq!(exact_ok.json()["item"]["source"], json!(exact_source));
+    assert_eq!(exact_ok.json()["item"]["from"], json!(exact_from));
+    assert_eq!(exact_ok.json()["item"]["snippet"], json!(exact_snippet));
     assert_eq!(daemon.post("/api/for-you", &json!({ "title": "Bad link", "url": "javascript:alert(1)" })).status, 400);
     assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": "-bad" })).status, 400);
     assert_eq!(daemon.post("/api/for-you/act", &json!({ "id": "x", "action": "nuke" })).status, 400);
@@ -1158,16 +1173,21 @@ fn pages_with_limit_and_offset_and_rejects_what_is_not_a_count() {
     assert_eq!((page["messages"].as_array().unwrap().len(), &page["total"], &page["truncated"]), (1, &json!(4), &json!(true)));
     let page = daemon.get("/api/conversation/transcript?offset=4").json();
     assert_eq!((&page["messages"], &page["total"], &page["truncated"]), (&json!([]), &json!(4), &json!(true)));
-    // Search returns matching offsets that map straight back to transcript pages, and rejects invalid lane/role/date bounds.
+    // Search returns matching offsets that map straight back to transcript pages, paginates via offset, and rejects invalid lane/role/date bounds.
     let found = daemon.get("/api/conversation/transcript?q=second&role=user&limit=5").json();
     assert_eq!((&found["totalMatches"], &found["total"]), (&json!(1), &json!(4)));
     assert_eq!(found["matches"][0]["offset"], json!(2));
+    let paged_search = daemon.get("/api/conversation/transcript?role=user&limit=1&offset=1").json();
+    assert_eq!((&paged_search["totalMatches"], &paged_search["offset"], &paged_search["truncated"]), (&json!(2), &json!(1), &json!(false)));
+    assert_eq!(paged_search["matches"].as_array().unwrap().len(), 1);
     assert_eq!(daemon.get("/api/conversation/transcript?q=second&lane=bad%20lane").status, 400);
     assert_eq!(daemon.get("/api/conversation/transcript?q=second&role=bogus").status, 400);
     assert_eq!(daemon.get("/api/conversation/transcript?since=yesterday").status, 400);
     let idx = daemon.get("/api/conversation/transcript?index=1").json();
     assert_eq!((&idx["totalBuckets"], &idx["total"]), (&json!(1), &json!(4)));
     assert_eq!((&idx["buckets"][0]["firstOffset"], &idx["buckets"][0]["lastOffset"]), (&json!(0), &json!(3)));
+    let idx_past = daemon.get("/api/conversation/transcript?index=1&offset=1&limit=1").json();
+    assert_eq!((&idx_past["totalBuckets"], &idx_past["offset"], &idx_past["buckets"]), (&json!(1), &json!(1), &json!([])));
     for (query, key) in [
         ("limit=many", "limit"),
         ("offset=later", "offset"),
