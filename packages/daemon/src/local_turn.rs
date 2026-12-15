@@ -423,6 +423,11 @@ pub(crate) fn run_local_loop(
                         }
                         if trimmed.len() < messages.len() {
                             messages = trimmed;
+                            on_event(PassEvent::Notice {
+                                text: "Trimmed earlier context to fit local window".to_string(),
+                                detail: None,
+                                failed: false,
+                            });
                             continue;
                         }
                     }
@@ -1623,13 +1628,15 @@ mod tests {
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
         let mut said = String::new();
-        run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| {
-            if let PassEvent::Text { delta, .. } = ev {
-                said.push_str(&delta);
-            }
+        let mut noticed = false;
+        run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| match ev {
+            PassEvent::Text { delta, .. } => said.push_str(&delta),
+            PassEvent::Notice { text, failed: false, .. } if text.contains("Trimmed earlier context") => noticed = true,
+            _ => {}
         })
         .unwrap();
         server.close();
+        assert!(noticed, "overflow trim should emit a notice");
         assert_eq!(said, "Trimmed and answered.");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }

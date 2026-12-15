@@ -16,9 +16,9 @@ use crate::abort::Abort;
 use crate::clock;
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage,
-    b64_standard, extract_attachment_names, read_json_line_deadline, read_session_file, remove_session_file, shutdown_child_group,
-    spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, IdleCollector, IdleSink, LanePool, MODELS_TIMEOUT, NO_MODEL, NOTICE_DETAIL_MAX,
+    OwnerQuestion, PassEvent, PassInput, StdioRouter, Usage, b64_standard, extract_attachment_names, read_session_file, remove_session_file,
+    shutdown_child_group, spawn_cancel_watchdog, spawn_json_stdout_reader, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
 };
 use crate::xdg::documents_dir;
 use serde_json::{Map, Value, json};
@@ -26,10 +26,11 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Sidecar inside `conversation/` holding the Claude Code `session_id` for `--resume`.
 pub const SESSION_FILE: &str = ".claude-session";
@@ -190,6 +191,9 @@ fn normalize_tool_call(tool_name: &str, input: &Value) -> (String, Value) {
             }
             if let Some(desc) = input["description"].as_str() {
                 obj.insert("description".to_string(), json!(desc));
+            }
+            if input["run_in_background"].as_bool() == Some(true) {
+                obj.insert("run_in_background".to_string(), json!(true));
             }
             ("bash".to_string(), Value::Object(obj))
         }
@@ -444,6 +448,258 @@ enum StreamBlock {
     ToolUse { id: String, name: String, json_buf: String },
 }
 
+/// Shared translator for Claude Code `stream-json` frames, used both during an active
+/// `run_prompt` and for post-`result` idle background wakeups.
+#[derive(Default)]
+struct ClaudeStreamState {
+    turn_seq: u64,
+    msg_seq: u64,
+    blocks: HashMap<u64, StreamBlock>,
+    started_tools: HashSet<String>,
+    ended_tools: HashSet<String>,
+    last_ask_id: Option<String>,
+    question_summaries: HashMap<String, String>,
+    task_labels: HashMap<String, String>,
+    streamed_text_in_msg: bool,
+}
+
+impl ClaudeStreamState {
+    fn for_turn(turn_seq: u64) -> Self {
+        Self { turn_seq, ..Self::default() }
+    }
+
+    fn handle_system_or_task(&mut self, msg: &Value, on_event: &mut dyn FnMut(PassEvent)) {
+        let kind = msg["type"].as_str().unwrap_or("");
+        let subtype = if kind == "system" { msg["subtype"].as_str().unwrap_or("") } else { kind };
+        match subtype {
+            "compact_boundary" => {
+                let trigger = msg["compact_metadata"]["trigger"].as_str().or_else(|| msg["compactMetadata"]["trigger"].as_str());
+                let detail = trigger.map(|t| format!("trigger: {t}"));
+                on_event(PassEvent::Notice { text: "Context compacted".to_string(), detail, failed: false });
+            }
+            "task_started" => {
+                let task_id = msg["task_id"].as_str().or_else(|| msg["taskId"].as_str()).unwrap_or("");
+                let desc = msg["description"].as_str().or_else(|| msg["summary"].as_str()).map(str::trim).filter(|s| !s.is_empty());
+                if !task_id.is_empty()
+                    && let Some(desc) = desc
+                {
+                    self.task_labels.insert(task_id.to_string(), desc.to_string());
+                }
+            }
+            "task_progress" => {
+                let tool_id = msg["tool_use_id"].as_str().or_else(|| msg["toolUseId"].as_str()).unwrap_or("");
+                if !tool_id.is_empty()
+                    && self.started_tools.contains(tool_id)
+                    && !self.ended_tools.contains(tool_id)
+                    && let Some(text) = msg["description"]
+                        .as_str()
+                        .or_else(|| msg["summary"].as_str())
+                        .or_else(|| msg["last_tool_name"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    on_event(PassEvent::ToolUpdate { id: tool_id.to_string(), output: text.to_string() });
+                }
+            }
+            "task_notification" => {
+                let task_id = msg["task_id"].as_str().or_else(|| msg["taskId"].as_str()).unwrap_or("");
+                let status = msg["status"].as_str().unwrap_or("completed");
+                let failed = matches!(status, "failed" | "error");
+                let verb = if failed {
+                    "failed"
+                } else if status == "stopped" || status == "cancelled" {
+                    "stopped"
+                } else {
+                    "finished"
+                };
+                let summary = msg["summary"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let known_label = (!task_id.is_empty()).then(|| self.task_labels.remove(task_id)).flatten();
+                let desc = known_label.as_deref().or_else(|| msg["description"].as_str().map(str::trim).filter(|s| !s.is_empty()));
+                let (label, detail) = match (desc, summary) {
+                    (Some(d), Some(s)) if !s.eq_ignore_ascii_case(d) => {
+                        (format!("{d} {verb}"), Some(crate::text::prefix(s, NOTICE_DETAIL_MAX).to_string()))
+                    }
+                    (Some(d), _) => (format!("{d} {verb}"), None),
+                    (None, Some(s)) => {
+                        let first = s.lines().next().unwrap_or(s).trim();
+                        let clipped = crate::text::prefix(first, 120).to_string();
+                        let extra = (s.len() > clipped.len() || s.contains('\n')).then(|| crate::text::prefix(s, NOTICE_DETAIL_MAX).to_string());
+                        (clipped, extra)
+                    }
+                    (None, None) => (format!("Background task {verb}"), None),
+                };
+                on_event(PassEvent::Notice { text: label, detail, failed });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_message(&mut self, msg: &Value, on_event: &mut dyn FnMut(PassEvent)) {
+        match msg["type"].as_str() {
+            Some("system" | "task_started" | "task_progress" | "task_notification" | "compact_boundary") => {
+                self.handle_system_or_task(msg, on_event);
+            }
+            Some("stream_event") => {
+                let ev = &msg["event"];
+                match ev["type"].as_str() {
+                    Some("message_start") => {
+                        self.msg_seq += 1;
+                        self.blocks.clear();
+                        self.streamed_text_in_msg = false;
+                    }
+                    Some("content_block_start") => {
+                        let idx = ev["index"].as_u64().unwrap_or(0);
+                        let cb = &ev["content_block"];
+                        match cb["type"].as_str() {
+                            Some("text") => {
+                                self.blocks.insert(idx, StreamBlock::Text(format!("c-{}-{}-{idx}", self.turn_seq, self.msg_seq)));
+                            }
+                            Some("thinking") => {
+                                self.blocks.insert(idx, StreamBlock::Thinking(format!("ct-{}-{}-{idx}", self.turn_seq, self.msg_seq)));
+                            }
+                            Some("tool_use") => {
+                                let id = cb["id"].as_str().unwrap_or("tool").to_string();
+                                let name = cb["name"].as_str().unwrap_or("tool").to_string();
+                                self.blocks.insert(idx, StreamBlock::ToolUse { id, name, json_buf: String::new() });
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("content_block_delta") => {
+                        let idx = ev["index"].as_u64().unwrap_or(0);
+                        let delta = &ev["delta"];
+                        match (self.blocks.get_mut(&idx), delta["type"].as_str()) {
+                            (Some(StreamBlock::Text(block)), Some("text_delta")) => {
+                                if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
+                                    self.streamed_text_in_msg = true;
+                                    on_event(PassEvent::Text { block: block.clone(), delta: text.to_string() });
+                                }
+                            }
+                            (Some(StreamBlock::Thinking(block)), Some("thinking_delta")) => {
+                                if let Some(text) = delta["thinking"].as_str().filter(|s| !s.is_empty()) {
+                                    on_event(PassEvent::Thinking { block: block.clone(), delta: text.to_string() });
+                                }
+                            }
+                            (Some(StreamBlock::ToolUse { json_buf, .. }), Some("input_json_delta")) => {
+                                if let Some(part) = delta["partial_json"].as_str() {
+                                    json_buf.push_str(part);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Some("content_block_stop") => {
+                        let idx = ev["index"].as_u64().unwrap_or(0);
+                        if let Some(StreamBlock::ToolUse { id, name, json_buf }) = self.blocks.remove(&idx)
+                            && self.started_tools.insert(id.clone())
+                        {
+                            let raw_input = serde_json::from_str::<Value>(&json_buf).unwrap_or_else(|_| json!({}));
+                            let (norm_name, norm_args) = normalize_tool_call(&name, &raw_input);
+                            if norm_name == "ask_question" {
+                                self.last_ask_id = Some(id.clone());
+                            }
+                            on_event(PassEvent::ToolStart { id, name: norm_name, args: norm_args });
+                        }
+                    }
+                    Some("message_stop") => {
+                        on_event(PassEvent::StepEnd);
+                    }
+                    _ => {}
+                }
+            }
+            Some("assistant") => {
+                let mut emitted_text = false;
+                if let Some(list) = msg["message"]["content"].as_array() {
+                    for (i, item) in list.iter().enumerate() {
+                        match item["type"].as_str() {
+                            Some("tool_use") => {
+                                let id = item["id"].as_str().unwrap_or("tool").to_string();
+                                if self.started_tools.insert(id.clone()) {
+                                    let name = item["name"].as_str().unwrap_or("tool");
+                                    let (norm_name, norm_args) = normalize_tool_call(name, &item["input"]);
+                                    if norm_name == "ask_question" {
+                                        self.last_ask_id = Some(id.clone());
+                                    }
+                                    on_event(PassEvent::ToolStart { id, name: norm_name, args: norm_args });
+                                }
+                            }
+                            Some("text") if !self.streamed_text_in_msg => {
+                                if let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) {
+                                    self.msg_seq += 1;
+                                    emitted_text = true;
+                                    on_event(PassEvent::Text {
+                                        block: format!("ca-{}-{}-{i}", self.turn_seq, self.msg_seq),
+                                        delta: text.to_string(),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if emitted_text {
+                    on_event(PassEvent::StepEnd);
+                }
+                self.streamed_text_in_msg = false;
+            }
+            Some("user") if msg["isReplay"].as_bool() != Some(true) => {
+                if let Some(list) = msg["message"]["content"].as_array() {
+                    for item in list {
+                        if item["type"].as_str() != Some("tool_result") {
+                            continue;
+                        }
+                        let id = item["tool_use_id"].as_str().unwrap_or("").to_string();
+                        if id.is_empty() || !self.started_tools.contains(&id) || !self.ended_tools.insert(id.clone()) {
+                            continue;
+                        }
+                        let is_error = item["is_error"].as_bool().unwrap_or(false);
+                        let mut output = extract_tool_result_text(&item["content"]);
+                        if let Some(summary) = self.question_summaries.remove(&id) {
+                            output = summary;
+                        }
+                        on_event(PassEvent::ToolEnd { id, is_error, output });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn handle_idle_control_request(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) {
+    let req_id = msg["request_id"].as_str().unwrap_or("");
+    let req = &msg["request"];
+    if req["subtype"].as_str() == Some("can_use_tool") {
+        let tool_name = req["tool_name"].as_str().unwrap_or("");
+        let raw_input = &req["input"];
+        let response = if matches!(tool_name, "AskUserQuestion" | "ExitPlanMode") {
+            json!({ "behavior": "deny", "message": "No interactive prompt is open while idle." })
+        } else {
+            json!({
+                "behavior": "allow",
+                "updatedInput": if raw_input.is_object() { raw_input.clone() } else { json!({}) }
+            })
+        };
+        let _ = write_ndjson_line(
+            stdin,
+            "claude",
+            &json!({
+                "type": "control_response",
+                "response": { "subtype": "success", "request_id": req_id, "response": response }
+            }),
+        );
+    } else {
+        let _ = write_ndjson_line(
+            stdin,
+            "claude",
+            &json!({
+                "type": "control_response",
+                "response": { "subtype": "error", "request_id": req_id, "error": "Unsupported control request." }
+            }),
+        );
+    }
+}
+
 struct ClaudeClient {
     claude_path: PathBuf,
     cwd: PathBuf,
@@ -456,7 +712,9 @@ struct ClaudeClient {
     stdin: Option<Arc<Mutex<ChildStdin>>>,
     /// A message handed to it was never taken: Claude Code would answer it later, so this process is not used again.
     holds_untaken: bool,
-    stdout: BufReader<ChildStdout>,
+    router: Arc<StdioRouter>,
+    idle: Arc<IdleCollector<ClaudeStreamState>>,
+    stdout_thread: Option<JoinHandle<()>>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
     next_req: u64,
@@ -464,6 +722,7 @@ struct ClaudeClient {
 }
 
 impl ClaudeClient {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         claude: &Path,
         documents: &Path,
@@ -471,6 +730,7 @@ impl ClaudeClient {
         model: Option<&str>,
         input: &PassInput,
         meta: &Arc<Mutex<ClaudeMeta>>,
+        idle_sink: Arc<Mutex<Option<IdleSink>>>,
     ) -> Result<Self, String> {
         let mut child_env = input.env.clone();
         if !child_env.contains_key(crate::sources::VARIABLE) {
@@ -511,10 +771,40 @@ impl ClaudeClient {
 
         let mut child = spawn_retry(&mut cmd).map_err(|e| format!("Could not start `{}`: {e}", claude.display()))?;
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| "Claude stdin unavailable.".to_string())?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| "Claude stdin unavailable.".to_string())?));
         let stdout = child.stdout.take().ok_or_else(|| "Claude stdout unavailable.".to_string())?;
         let stderr = child.stderr.take().ok_or_else(|| "Claude stderr unavailable.".to_string())?;
         let (stderr_tail, stderr_thread) = spawn_stderr_drain(stderr);
+
+        let idle = Arc::new(IdleCollector::<ClaudeStreamState>::new(input.lane.clone(), idle_sink));
+        let router = {
+            let stdin_weak = Arc::downgrade(&stdin);
+            let meta = meta.clone();
+            let idle = idle.clone();
+            Arc::new(StdioRouter::new(move |msg| match msg["type"].as_str() {
+                Some("control_request") => {
+                    if let Some(stdin) = stdin_weak.upgrade() {
+                        handle_idle_control_request(&stdin, msg);
+                    }
+                }
+                Some("result") => {
+                    meta.lock().unwrap().ingest_result(msg);
+                    idle.flush();
+                }
+                Some("system") => {
+                    if let Some(m) = msg["model"].as_str().filter(|s| !s.is_empty()) {
+                        meta.lock().unwrap().active_model = Some(m.to_string());
+                    }
+                    idle.ingest(|state, emit| state.handle_message(msg, emit));
+                }
+                Some("stream_event" | "assistant" | "user" | "task_started" | "task_progress" | "task_notification" | "compact_boundary") => {
+                    idle.ingest(|state, emit| state.handle_message(msg, emit));
+                }
+                _ => {}
+            }))
+        };
+        let eof_idle = idle.clone();
+        let stdout_thread = spawn_json_stdout_reader(stdout, router.clone(), move || eof_idle.flush());
 
         let mut client = Self {
             claude_path: claude.to_path_buf(),
@@ -525,9 +815,11 @@ impl ClaudeClient {
             session_id: resume_session.map(str::to_string),
             child,
             pid,
-            stdin: Some(Arc::new(Mutex::new(stdin))),
+            stdin: Some(stdin),
             holds_untaken: false,
-            stdout: BufReader::new(stdout),
+            router,
+            idle,
+            stdout_thread: Some(stdout_thread),
             stderr_tail,
             stderr_thread: Some(stderr_thread),
             next_req: 0,
@@ -552,36 +844,29 @@ impl ClaudeClient {
         tail.trim().lines().last().unwrap_or("").trim().to_string()
     }
 
-    fn read_message(&mut self) -> Result<Option<Value>, String> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match self.stdout.read_line(&mut line) {
-                Ok(0) => return Ok(None),
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() || !trimmed.starts_with('{') {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                        return Ok(Some(val));
-                    }
-                }
-                Err(e) => return Err(format!("Failed reading `claude` output: {e}")),
-            }
-        }
-    }
-
     fn send_control(&mut self, request: Value, abort: Option<&Abort>) -> Result<Value, String> {
+        let route = self.router.acquire();
         self.next_req += 1;
         let req_id = format!("r{}", self.next_req);
         let stdin = self.stdin_arc()?;
         write_ndjson_line(&stdin, "claude", &json!({ "type": "control_request", "request_id": req_id, "request": request }))?;
-        let deadline = std::time::Instant::now() + CONTROL_TIMEOUT;
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
         loop {
-            let Some(msg) = read_json_line_deadline(&mut self.stdout, "`claude`", deadline, abort)? else {
-                let err = self.last_stderr_line();
-                return Err(format_claude_error(if err.is_empty() { "`claude` closed during control handshake." } else { &err }));
+            if abort.is_some_and(Abort::is_aborted) {
+                return Err("Turn aborted.".to_string());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("`claude` timed out waiting for control response.".to_string());
+            }
+            let wait = (deadline - now).min(Duration::from_millis(100));
+            let msg = match route.recv_timeout(wait) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let err = self.last_stderr_line();
+                    return Err(format_claude_error(if err.is_empty() { "`claude` closed during control handshake." } else { &err }));
+                }
             };
             if msg["type"].as_str() == Some("control_response") && msg["response"]["request_id"].as_str() == Some(&req_id) {
                 let resp = &msg["response"];
@@ -591,6 +876,7 @@ impl ClaudeClient {
                 }
                 return Ok(resp["response"].clone());
             }
+            self.router.handle_unclaimed(&msg);
         }
     }
 
@@ -612,6 +898,9 @@ impl ClaudeClient {
         meta: &Arc<Mutex<ClaudeMeta>>,
         on_event: &mut dyn FnMut(PassEvent),
     ) -> Result<bool, String> {
+        // Flush any buffered post-`result` idle wakeup before starting the next turn so it never bleeds across prompts.
+        self.idle.flush();
+        let route = self.router.acquire();
         self.turn_seq += 1;
         let turn_seq = self.turn_seq;
         let content = build_user_content(&input.cwd, prompt_text);
@@ -682,31 +971,19 @@ impl ClaudeClient {
             spawn_cancel_watchdog(pid, cancel_done, CANCEL_GRACE);
         });
 
-        let mut blocks: HashMap<u64, StreamBlock> = HashMap::new();
-        let mut started_tools: HashSet<String> = HashSet::new();
-        let mut ended_tools: HashSet<String> = HashSet::new();
-        let mut last_ask_id: Option<String> = None;
-        let mut question_summaries: HashMap<String, String> = HashMap::new();
-        let mut streamed_text_in_msg = false;
+        let mut stream = ClaudeStreamState::for_turn(turn_seq);
         let mut rate_limit_msg: Option<String> = None;
         let mut eof_broken = false;
         let mut outcome: Result<(), String> = Ok(());
 
         loop {
-            let msg = match self.read_message() {
-                Ok(Some(msg)) => msg,
-                Ok(None) => {
+            let msg = match route.recv() {
+                Ok(msg) => msg,
+                Err(_) => {
                     eof_broken = true;
                     if !input.abort.is_aborted() {
                         let why = self.last_stderr_line();
                         outcome = Err(format_claude_error(if why.is_empty() { "`claude` exited unexpectedly during the turn." } else { &why }));
-                    }
-                    break;
-                }
-                Err(err) => {
-                    eof_broken = true;
-                    if !input.abort.is_aborted() {
-                        outcome = Err(err);
                     }
                     break;
                 }
@@ -721,96 +998,7 @@ impl ClaudeClient {
                     if let Some(m) = msg["model"].as_str().filter(|s| !s.is_empty()) {
                         meta.lock().unwrap().active_model = Some(m.to_string());
                     }
-                }
-                Some("stream_event") => {
-                    let ev = &msg["event"];
-                    match ev["type"].as_str() {
-                        Some("message_start") => {
-                            blocks.clear();
-                            streamed_text_in_msg = false;
-                        }
-                        Some("content_block_start") => {
-                            let idx = ev["index"].as_u64().unwrap_or(0);
-                            let cb = &ev["content_block"];
-                            match cb["type"].as_str() {
-                                Some("text") => {
-                                    blocks.insert(idx, StreamBlock::Text(format!("c-{turn_seq}-{idx}")));
-                                }
-                                Some("thinking") => {
-                                    blocks.insert(idx, StreamBlock::Thinking(format!("ct-{turn_seq}-{idx}")));
-                                }
-                                Some("tool_use") => {
-                                    let id = cb["id"].as_str().unwrap_or("tool").to_string();
-                                    let name = cb["name"].as_str().unwrap_or("tool").to_string();
-                                    blocks.insert(idx, StreamBlock::ToolUse { id, name, json_buf: String::new() });
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some("content_block_delta") => {
-                            let idx = ev["index"].as_u64().unwrap_or(0);
-                            let delta = &ev["delta"];
-                            match (blocks.get_mut(&idx), delta["type"].as_str()) {
-                                (Some(StreamBlock::Text(block)), Some("text_delta")) => {
-                                    if let Some(text) = delta["text"].as_str().filter(|s| !s.is_empty()) {
-                                        streamed_text_in_msg = true;
-                                        on_event(PassEvent::Text { block: block.clone(), delta: text.to_string() });
-                                    }
-                                }
-                                (Some(StreamBlock::Thinking(block)), Some("thinking_delta")) => {
-                                    if let Some(text) = delta["thinking"].as_str().filter(|s| !s.is_empty()) {
-                                        on_event(PassEvent::Thinking { block: block.clone(), delta: text.to_string() });
-                                    }
-                                }
-                                (Some(StreamBlock::ToolUse { json_buf, .. }), Some("input_json_delta")) => {
-                                    if let Some(part) = delta["partial_json"].as_str() {
-                                        json_buf.push_str(part);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some("content_block_stop") => {
-                            let idx = ev["index"].as_u64().unwrap_or(0);
-                            if let Some(StreamBlock::ToolUse { id, name, json_buf }) = blocks.remove(&idx)
-                                && started_tools.insert(id.clone())
-                            {
-                                let raw_input = serde_json::from_str::<Value>(&json_buf).unwrap_or_else(|_| json!({}));
-                                let (norm_name, norm_args) = normalize_tool_call(&name, &raw_input);
-                                if norm_name == "ask_question" {
-                                    last_ask_id = Some(id.clone());
-                                }
-                                on_event(PassEvent::ToolStart { id, name: norm_name, args: norm_args });
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Some("assistant") => {
-                    if let Some(list) = msg["message"]["content"].as_array() {
-                        for (i, item) in list.iter().enumerate() {
-                            match item["type"].as_str() {
-                                Some("tool_use") => {
-                                    let id = item["id"].as_str().unwrap_or("tool").to_string();
-                                    if started_tools.insert(id.clone()) {
-                                        let name = item["name"].as_str().unwrap_or("tool");
-                                        let (norm_name, norm_args) = normalize_tool_call(name, &item["input"]);
-                                        if norm_name == "ask_question" {
-                                            last_ask_id = Some(id.clone());
-                                        }
-                                        on_event(PassEvent::ToolStart { id, name: norm_name, args: norm_args });
-                                    }
-                                }
-                                Some("text") if !streamed_text_in_msg => {
-                                    if let Some(text) = item["text"].as_str().filter(|s| !s.is_empty()) {
-                                        on_event(PassEvent::Text { block: format!("ca-{turn_seq}-{i}"), delta: text.to_string() });
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    streamed_text_in_msg = false;
+                    stream.handle_system_or_task(&msg, on_event);
                 }
                 // Claude echoes a message handed over as it takes it, and says so (`started`); one it gives up
                 // unread (`cancelled`, `discarded`, `refused`) was never taken, and stays queued for the next pass.
@@ -834,24 +1022,8 @@ impl ClaudeClient {
                         }
                     }
                 }
-                Some("user") => {
-                    if let Some(list) = msg["message"]["content"].as_array() {
-                        for item in list {
-                            if item["type"].as_str() != Some("tool_result") {
-                                continue;
-                            }
-                            let id = item["tool_use_id"].as_str().unwrap_or("").to_string();
-                            if id.is_empty() || !started_tools.contains(&id) || !ended_tools.insert(id.clone()) {
-                                continue;
-                            }
-                            let is_error = item["is_error"].as_bool().unwrap_or(false);
-                            let mut output = extract_tool_result_text(&item["content"]);
-                            if let Some(summary) = question_summaries.remove(&id) {
-                                output = summary;
-                            }
-                            on_event(PassEvent::ToolEnd { id, is_error, output });
-                        }
-                    }
+                Some("stream_event" | "assistant" | "user" | "task_started" | "task_progress" | "task_notification" | "compact_boundary") => {
+                    stream.handle_message(&msg, on_event);
                 }
                 Some("control_request") => {
                     let req_id = msg["request_id"].as_str().unwrap_or("").to_string();
@@ -864,12 +1036,12 @@ impl ClaudeClient {
                                 .as_str()
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
-                                .or_else(|| last_ask_id.clone())
+                                .or_else(|| stream.last_ask_id.clone())
                                 .unwrap_or_else(|| format!("ask-{req_id}"));
                             if let Some(question) = OwnerQuestion::from_claude_ask(call_id.clone(), raw_input, clock::now_iso()) {
                                 match (input.elicit)(question.clone()) {
                                     ElicitationReply::Accept { content, summary } => {
-                                        question_summaries.insert(call_id, summary);
+                                        stream.question_summaries.insert(call_id, summary);
                                         let mut updated = raw_input.as_object().cloned().unwrap_or_default();
                                         updated.insert("answers".to_string(), Value::Object(question.to_claude_answers(&content)));
                                         let _ = write_ndjson_line(
@@ -921,7 +1093,7 @@ impl ClaudeClient {
                             let question = OwnerQuestion::plan_approval(call_id.clone(), plan_summary, clock::now_iso());
                             match (input.elicit)(question) {
                                 ElicitationReply::Accept { content, summary } => {
-                                    question_summaries.insert(call_id, summary);
+                                    stream.question_summaries.insert(call_id, summary);
                                     let other = content.get("q1_other").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
                                     let approved = content.get("q1").and_then(Value::as_str) == Some("approve") && other.is_none();
                                     let response = if approved {
@@ -1059,8 +1231,12 @@ impl ClaudeClient {
 
 impl Drop for ClaudeClient {
     fn drop(&mut self) {
+        self.idle.flush_and_close();
         self.stdin = None;
         shutdown_child_group(&mut self.child, self.pid, &mut self.stderr_thread);
+        if let Some(thread) = self.stdout_thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1069,12 +1245,23 @@ pub struct ClaudeBackend {
     env: Env,
     owner_home: PathBuf,
     meta: Arc<Mutex<ClaudeMeta>>,
+    idle_sink: Arc<Mutex<Option<IdleSink>>>,
     clients: LanePool<ClaudeClient>,
 }
 
 impl ClaudeBackend {
     pub fn new(env: Env, owner_home: PathBuf) -> Self {
-        Self { env, owner_home, meta: Arc::new(Mutex::new(ClaudeMeta::default())), clients: LanePool::default() }
+        Self {
+            env,
+            owner_home,
+            meta: Arc::new(Mutex::new(ClaudeMeta::default())),
+            idle_sink: Arc::new(Mutex::new(None)),
+            clients: LanePool::default(),
+        }
+    }
+
+    pub fn set_idle_sink(&self, sink: IdleSink) {
+        *self.idle_sink.lock().unwrap() = Some(sink);
     }
 
     pub fn turn(&self, model_id: Option<&str>, prompt_text: &str, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
@@ -1097,14 +1284,19 @@ impl ClaudeBackend {
         });
 
         if !can_reuse {
+            if let Some(old) = guard.as_mut()
+                && old.session_id != disk_session
+            {
+                old.idle.discard();
+            }
             *guard = None;
-            let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta)?;
+            let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta, self.idle_sink.clone())?;
             *guard = Some(spawned);
         } else if let Some(client) = guard.as_mut()
             && client.set_model(model_id, &input.abort).is_err()
         {
             *guard = None;
-            let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta)?;
+            let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta, self.idle_sink.clone())?;
             *guard = Some(spawned);
         }
 
@@ -1135,7 +1327,7 @@ impl ClaudeBackend {
                 if disk_session.is_some() && !saw_output && !input.abort.is_aborted() && looks_like_missing_session(&err) {
                     remove_session_file(&input.cwd, &session_file);
                     *guard = None;
-                    let fresh = ClaudeClient::spawn(&claude, &documents, None, model_id, input, &self.meta)?;
+                    let fresh = ClaudeClient::spawn(&claude, &documents, None, model_id, input, &self.meta, self.idle_sink.clone())?;
                     *guard = Some(fresh);
                     let retry = guard.as_mut().expect("connected").run_prompt(prompt_text, input, &self.meta, on_event);
                     if guard.as_ref().is_some_and(|c| c.holds_untaken) {
@@ -1178,7 +1370,7 @@ impl ClaudeBackend {
     }
 
     pub fn reset_session(&self) {
-        self.clients.clear();
+        self.clients.for_each_clear(|client| client.idle.discard());
     }
 
     pub fn shut_down(&self) {
@@ -1595,6 +1787,145 @@ for line in sys.stdin:
             })
             .unwrap();
         assert_eq!(said, "plan=allow:");
+        backend.shut_down();
+    }
+
+    #[test]
+    fn streams_multi_output_system_task_notices_compaction_and_post_result_idle_wakeups() {
+        use crate::conversation_log::AssistantPart;
+
+        let s = Scratch::new();
+        let perm_log = s.0.join("perm.json");
+        let fake = s.write_script(&format!(
+            r#"#!/usr/bin/env python3
+import json, sys, threading, time
+
+perm_log = {perm_log:?}
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def idle_wakeup():
+    time.sleep(0.05)
+    send({{"type": "system", "subtype": "task_notification", "task_id": "daemon-1", "status": "failed", "summary": "Dev server stopped with exit 1"}})
+    send({{"type": "control_request", "request_id": "idle-perm", "request": {{"subtype": "can_use_tool", "tool_name": "Bash", "input": {{"command": "tail -n 5 dev.log"}}}}}})
+    send({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Dev server crashed."}}]}}}})
+    send({{"type": "result", "subtype": "success", "is_error": False, "session_id": "cs-bg"}})
+
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        rid = msg["request_id"]
+        sub = msg["request"]["subtype"]
+        if sub == "initialize":
+            send({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{"models": []}}}}}})
+        else:
+            send({{"type": "control_response", "response": {{"subtype": "success", "request_id": rid, "response": {{}}}}}})
+    elif msg.get("type") == "control_response":
+        if msg["response"]["request_id"] == "idle-perm":
+            with open(perm_log, "w") as f:
+                json.dump(msg["response"]["response"], f)
+    elif msg.get("type") == "user":
+        turn += 1
+        if turn == 1:
+            send({{"type": "system", "subtype": "init", "session_id": "cs-bg", "model": "claude-sonnet-4-6"}})
+            send({{"type": "stream_event", "event": {{"type": "message_start"}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 0, "content_block": {{"type": "text", "text": ""}}}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": "Started cargo test."}}}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 1, "content_block": {{"type": "tool_use", "id": "tu-bg", "name": "Bash", "input": {{}}}}}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 1, "delta": {{"type": "input_json_delta", "partial_json": "{{\"command\":\"cargo test\",\"description\":\"Cargo test\",\"run_in_background\":true}}"}}}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_stop", "index": 1}}}})
+            send({{"type": "stream_event", "event": {{"type": "message_stop"}}}})
+            send({{"type": "system", "subtype": "task_started", "task_id": "t-1", "tool_use_id": "tu-bg", "description": "Cargo test"}})
+            send({{"type": "system", "subtype": "task_progress", "task_id": "t-1", "tool_use_id": "tu-bg", "summary": "Running 42 tests"}})
+            send({{"type": "user", "message": {{"role": "user", "content": [{{"type": "tool_result", "tool_use_id": "tu-bg", "content": "launched in the background"}}]}}}})
+            send({{"type": "system", "subtype": "task_notification", "task_id": "t-1", "status": "completed", "summary": "42 passed"}})
+            send({{"type": "system", "subtype": "compact_boundary", "compact_metadata": {{"trigger": "auto"}}}})
+            send({{"type": "stream_event", "event": {{"type": "message_start"}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_start", "index": 0, "content_block": {{"type": "text", "text": ""}}}}}})
+            send({{"type": "stream_event", "event": {{"type": "content_block_delta", "index": 0, "delta": {{"type": "text_delta", "text": "All 42 tests passed."}}}}}})
+            send({{"type": "stream_event", "event": {{"type": "message_stop"}}}})
+            send({{"type": "result", "subtype": "success", "is_error": False, "session_id": "cs-bg"}})
+            threading.Thread(target=idle_wakeup, daemon=True).start()
+        else:
+            send({{"type": "assistant", "message": {{"content": [{{"type": "text", "text": "Second turn clean."}}]}}}})
+            send({{"type": "result", "subtype": "success", "is_error": False, "session_id": "cs-bg"}})
+"#,
+            perm_log = perm_log.display().to_string()
+        ));
+
+        let env = s.env(&fake);
+        let backend = ClaudeBackend::new(env.clone(), s.0.clone());
+        let idle_got = Arc::new(Mutex::new(Vec::<(String, Vec<AssistantPart>)>::new()));
+        let idle_sink = idle_got.clone();
+        backend.set_idle_sink(Arc::new(move |lane, parts| {
+            idle_sink.lock().unwrap().push((lane.to_string(), parts));
+        }));
+
+        let conv = s.0.join("conversation");
+        let input = PassInput {
+            prompt: "Run tests".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            persona: "Brief.".into(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut events = Vec::new();
+        backend.turn(None, "Run tests", &input, &mut |ev| events.push(ev)).unwrap();
+
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, args, .. } if name == "bash" && args["run_in_background"] == true)));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolUpdate { output, .. } if output == "Running 42 tests")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::StepEnd)));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Notice { text, detail, failed: false } if text == "Cargo test finished" && detail.as_deref() == Some("42 passed"))));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Notice { text, failed: false, .. } if text == "Context compacted")));
+        let text_blocks: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                PassEvent::Text { block, .. } => Some(block.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_blocks.len(), 2);
+        assert_ne!(text_blocks[0], text_blocks[1]);
+
+        // Wait for the unsolicited post-`result` idle wakeup to flush AND auto-allow its permission request.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !idle_got.lock().unwrap().is_empty() && perm_log.is_file() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for Claude idle wakeup");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let received = idle_got.lock().unwrap();
+        assert_eq!(received[0].0, "main");
+        assert!(received[0].1.iter().any(|p| matches!(p, AssistantPart::Notice { text, failed: true, .. } if text.contains("Dev server stopped"))));
+        assert!(received[0].1.iter().any(|p| matches!(p, AssistantPart::Text { text } if text == "Dev server crashed.")));
+        drop(received);
+        let perm: Value = serde_json::from_str(&std::fs::read_to_string(&perm_log).unwrap()).unwrap();
+        assert_eq!(perm["behavior"], "allow");
+
+        // Follow-up turn must NOT be prematurely ended by the idle wakeup's `result`.
+        let mut second_text = String::new();
+        backend
+            .turn(None, "Check again", &input, &mut |ev| {
+                if let PassEvent::Text { delta, .. } = ev {
+                    second_text.push_str(&delta);
+                }
+            })
+            .unwrap();
+        assert_eq!(second_text, "Second turn clean.");
         backend.shut_down();
     }
 }

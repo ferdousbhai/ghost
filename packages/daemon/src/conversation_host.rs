@@ -134,6 +134,9 @@ fn looks_like_background_launch(name: &str, args: &Value, output: &str, is_error
             !matches!(action, "list" | "delete")
         }
         "bash" | "run_command" => {
+            if args.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+                return true;
+            }
             let lower = output.to_ascii_lowercase();
             lower.contains("running in the background")
                 || lower.contains("background as task")

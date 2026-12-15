@@ -17,19 +17,20 @@ use crate::abort::Abort;
 use crate::clock;
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage,
-    extract_attachment_names, read_json_line_deadline, read_session_file, remove_session_file, shutdown_child_group, spawn_cancel_watchdog,
-    spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, IdleCollector, IdleSink, LanePool, MODELS_TIMEOUT, NO_MODEL, NOTICE_DETAIL_MAX,
+    OwnerQuestion, PassEvent, PassInput, StdioRouter, Usage, extract_attachment_names, read_session_file, remove_session_file, shutdown_child_group,
+    spawn_cancel_watchdog, spawn_json_stdout_reader, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Sidecar inside `conversation/` holding the Codex `app-server` `thread.id` for `thread/resume`.
 pub const SESSION_FILE: &str = ".codex-session";
@@ -486,13 +487,171 @@ impl CodexMeta {
     }
 }
 
+fn append_bounded_tool_output<'a>(tool_outputs: &'a mut HashMap<String, String>, item_id: &str, delta: &str) -> &'a str {
+    const MAX_TOOL_OUTPUT_BYTES: usize = 200 * 1024;
+    let entry = tool_outputs.entry(item_id.to_string()).or_default();
+    entry.push_str(delta);
+    if entry.len() > MAX_TOOL_OUTPUT_BYTES {
+        let mut cut = entry.len() - MAX_TOOL_OUTPUT_BYTES;
+        while cut < entry.len() && !entry.is_char_boundary(cut) {
+            cut += 1;
+        }
+        entry.drain(..cut);
+    }
+    entry.as_str()
+}
+
+/// Emit chronological notices for Codex background/lifecycle notifications shared by active and idle paths.
+fn handle_codex_notice_notification(method: &str, params: &Value, compaction_noted: &mut bool, on_event: &mut dyn FnMut(PassEvent)) -> bool {
+    match method {
+        "thread/compacted" => {
+            if !*compaction_noted {
+                *compaction_noted = true;
+                on_event(PassEvent::Notice { text: "Context compacted".to_string(), detail: None, failed: false });
+            }
+            true
+        }
+        "process/exited" => {
+            let code = params["exitCode"].as_i64().unwrap_or(0);
+            let failed = code != 0;
+            let handle = params["processHandle"].as_str().map(str::trim).filter(|s| !s.is_empty());
+            let text = match (handle, failed) {
+                (Some(h), true) => format!("Background process {h} failed (exit {code})"),
+                (Some(h), false) => format!("Background process {h} finished"),
+                (None, true) => format!("Background process failed (exit {code})"),
+                (None, false) => "Background process finished".to_string(),
+            };
+            let stdout = params["stdout"].as_str().map(str::trim).unwrap_or("");
+            let stderr = params["stderr"].as_str().map(str::trim).unwrap_or("");
+            let combined = match (stdout.is_empty(), stderr.is_empty()) {
+                (false, false) => format!("{stdout}\n{stderr}"),
+                (false, true) => stdout.to_string(),
+                (true, false) => stderr.to_string(),
+                (true, true) => String::new(),
+            };
+            let detail = (!combined.is_empty()).then(|| crate::text::suffix(&combined, NOTICE_DETAIL_MAX).to_string());
+            on_event(PassEvent::Notice { text, detail, failed });
+            true
+        }
+        "model/rerouted" => {
+            if let Some(to_model) = params["toModel"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let reason = params["reason"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                on_event(PassEvent::Notice { text: format!("Switched to {to_model}"), detail: reason, failed: false });
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Shared translator for unsolicited post-`turn/completed` Codex `app-server` notifications.
+#[derive(Default)]
+struct CodexIdleState {
+    started_tools: HashSet<String>,
+    ended_tools: HashSet<String>,
+    streamed_text_items: HashSet<String>,
+    tool_outputs: HashMap<String, String>,
+    plan_seq: u64,
+    compaction_noted: bool,
+}
+
+impl CodexIdleState {
+    fn handle_notification(&mut self, method: &str, params: &Value, on_event: &mut dyn FnMut(PassEvent)) {
+        if handle_codex_notice_notification(method, params, &mut self.compaction_noted, on_event) {
+            return;
+        }
+        match method {
+            "turn/started" => {
+                self.compaction_noted = false;
+            }
+            "turn/plan/updated" => {
+                if let Some(steps) = normalize_codex_plan_steps(params) {
+                    self.plan_seq += 1;
+                    let id = format!("codex-idle-plan-{}", self.plan_seq);
+                    on_event(PassEvent::ToolStart { id: id.clone(), name: "update_steps".to_string(), args: json!({ "steps": steps }) });
+                    on_event(PassEvent::ToolEnd { id, is_error: false, output: String::new() });
+                }
+            }
+            "item/agentMessage/delta" => {
+                if let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty()) {
+                    let item_id = params["itemId"].as_str().unwrap_or("msg").to_string();
+                    self.streamed_text_items.insert(item_id.clone());
+                    on_event(PassEvent::Text { block: format!("xi-{item_id}"), delta: delta.to_string() });
+                }
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                if let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty()) {
+                    let item_id = params["itemId"].as_str().unwrap_or("reason");
+                    on_event(PassEvent::Thinking { block: format!("xri-{item_id}"), delta: delta.to_string() });
+                }
+            }
+            "item/started" => {
+                let item = &params["item"];
+                if let Some((id, name, args)) = normalize_codex_item(item)
+                    && self.started_tools.insert(id.clone())
+                {
+                    on_event(PassEvent::ToolStart { id, name, args });
+                }
+            }
+            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                let item_id = params["itemId"].as_str().unwrap_or("");
+                if !item_id.is_empty()
+                    && let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty())
+                {
+                    append_bounded_tool_output(&mut self.tool_outputs, item_id, delta);
+                }
+            }
+            "item/completed" => {
+                let item = &params["item"];
+                let item_id = item["id"].as_str().unwrap_or("").to_string();
+                if item["type"].as_str() == Some("agentMessage") {
+                    if !self.streamed_text_items.contains(&item_id)
+                        && let Some(text) = item["text"].as_str().filter(|s| !s.is_empty())
+                    {
+                        on_event(PassEvent::Text { block: format!("xi-{item_id}"), delta: text.to_string() });
+                    }
+                    on_event(PassEvent::StepEnd);
+                } else if item["type"].as_str() == Some("contextCompaction") {
+                    self.compaction_noted = true;
+                    on_event(PassEvent::Notice { text: "Context compacted".to_string(), detail: None, failed: false });
+                } else if let Some((id, name, args)) = normalize_codex_item(item) {
+                    if self.started_tools.insert(id.clone()) {
+                        on_event(PassEvent::ToolStart { id: id.clone(), name, args });
+                    }
+                    if self.ended_tools.insert(id.clone()) {
+                        let streamed = self.tool_outputs.remove(&id);
+                        let (output, is_error) = extract_completed_item_output(item, streamed.as_deref());
+                        on_event(PassEvent::ToolEnd { id, is_error, output });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn handle_idle_server_request(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) {
+    let rpc_id = msg.get("id").cloned().unwrap_or(Value::Null);
+    match msg["method"].as_str() {
+        Some("item/tool/requestUserInput") => {
+            let _ = write_ndjson_line(stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "answers": {} } }));
+        }
+        Some("mcpServer/elicitation/request") => {
+            let _ = write_ndjson_line(stdin, "codex app-server", &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "decline" } }));
+        }
+        _ => handle_approval_request(stdin, msg),
+    }
+}
+
 struct CodexClient {
     codex_path: PathBuf,
     cwd: PathBuf,
     child: Child,
     pid: u32,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
-    stdout: BufReader<ChildStdout>,
+    router: Arc<StdioRouter>,
+    idle: Arc<IdleCollector<CodexIdleState>>,
+    stdout_thread: Option<JoinHandle<()>>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
     /// Request ids, shared with what steers a message into the running turn from another thread.
@@ -532,7 +691,14 @@ fn elicit_async_question(
 }
 
 impl CodexClient {
-    fn spawn(codex: &Path, cwd: &Path, env: &Env, meta: &Arc<Mutex<CodexMeta>>) -> Result<Self, String> {
+    fn spawn(
+        lane: &str,
+        codex: &Path,
+        cwd: &Path,
+        env: &Env,
+        meta: &Arc<Mutex<CodexMeta>>,
+        idle_sink: Arc<Mutex<Option<IdleSink>>>,
+    ) -> Result<Self, String> {
         let mut child_env = env.clone();
         if !child_env.contains_key(crate::sources::VARIABLE) {
             child_env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(cwd).to_string_lossy().into_owned());
@@ -550,18 +716,46 @@ impl CodexClient {
 
         let mut child = spawn_retry(&mut cmd).map_err(|e| format!("Could not start `{} app-server`: {e}", codex.display()))?;
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| "Codex stdin unavailable.".to_string())?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| "Codex stdin unavailable.".to_string())?));
         let stdout = child.stdout.take().ok_or_else(|| "Codex stdout unavailable.".to_string())?;
         let stderr = child.stderr.take().ok_or_else(|| "Codex stderr unavailable.".to_string())?;
         let (stderr_tail, stderr_thread) = spawn_stderr_drain(stderr);
+
+        let idle = Arc::new(IdleCollector::<CodexIdleState>::new(lane.to_string(), idle_sink));
+        let router = {
+            let stdin_weak = Arc::downgrade(&stdin);
+            let meta = meta.clone();
+            let idle = idle.clone();
+            Arc::new(StdioRouter::new(move |msg| {
+                if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
+                    if let Some(stdin) = stdin_weak.upgrade() {
+                        handle_idle_server_request(&stdin, msg);
+                    }
+                } else if let Some(method) = msg["method"].as_str()
+                    && msg.get("id").is_none_or(Value::is_null)
+                {
+                    let params = &msg["params"];
+                    meta.lock().unwrap().ingest_notification(method, params);
+                    if method == "turn/completed" {
+                        idle.flush();
+                    } else {
+                        idle.ingest(|state, emit| state.handle_notification(method, params, emit));
+                    }
+                }
+            }))
+        };
+        let eof_idle = idle.clone();
+        let stdout_thread = spawn_json_stdout_reader(stdout, router.clone(), move || eof_idle.flush());
 
         let mut client = Self {
             codex_path: codex.to_path_buf(),
             cwd: cwd.to_path_buf(),
             child,
             pid,
-            stdin: Some(Arc::new(Mutex::new(stdin))),
-            stdout: BufReader::new(stdout),
+            stdin: Some(stdin),
+            router,
+            idle,
+            stdout_thread: Some(stdout_thread),
             stderr_tail,
             stderr_thread: Some(stderr_thread),
             next_id: Arc::new(AtomicU64::new(0)),
@@ -576,12 +770,11 @@ impl CodexClient {
                 "clientInfo": { "name": "ghost", "version": crate::VERSION },
                 "capabilities": { "experimentalApi": true }
             }),
-            meta,
             None,
         )?;
         let stdin_arc = client.stdin_arc()?;
         write_ndjson_line(&stdin_arc, "codex app-server", &json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }))?;
-        if let Ok(models) = client.call_control("model/list", json!({}), meta, None) {
+        if let Ok(models) = client.call_control("model/list", json!({}), None) {
             meta.lock().unwrap().ingest_models(&models);
         }
         Ok(client)
@@ -607,44 +800,30 @@ impl CodexClient {
         Ok(id)
     }
 
-    fn read_message(&mut self) -> Result<Option<Value>, String> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match self.stdout.read_line(&mut line) {
-                Ok(0) => return Ok(None),
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() || !trimmed.starts_with('{') {
-                        continue;
-                    }
-                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                        return Ok(Some(val));
-                    }
-                }
-                Err(e) => return Err(format!("Failed reading `codex app-server` output: {e}")),
-            }
-        }
-    }
-
-    fn call_control(&mut self, method: &str, params: Value, meta: &Arc<Mutex<CodexMeta>>, abort: Option<&Abort>) -> Result<Value, String> {
+    fn call_control(&mut self, method: &str, params: Value, abort: Option<&Abort>) -> Result<Value, String> {
+        let route = self.router.acquire();
         let req_id = self.send_request(method, params)?;
-        let stdin = self.stdin_arc()?;
-        let deadline = std::time::Instant::now() + CONTROL_TIMEOUT;
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
         loop {
-            let Some(msg) = read_json_line_deadline(&mut self.stdout, "`codex app-server`", deadline, abort)? else {
-                let err = self.last_stderr_line();
-                let fallback = format!("`codex app-server` closed while handling `{method}`.");
-                return Err(format_codex_error(if err.is_empty() { &fallback } else { &err }));
-            };
-            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
-                handle_approval_request(&stdin, &msg);
-                continue;
+            if abort.is_some_and(Abort::is_aborted) {
+                return Err("Turn aborted.".to_string());
             }
-            if let Some(m) = msg["method"].as_str()
-                && msg.get("id").is_none_or(Value::is_null)
-            {
-                meta.lock().unwrap().ingest_notification(m, &msg["params"]);
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("`codex app-server` timed out waiting for control response.".to_string());
+            }
+            let wait = (deadline - now).min(Duration::from_millis(100));
+            let msg = match route.recv_timeout(wait) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let err = self.last_stderr_line();
+                    let fallback = format!("`codex app-server` closed while handling `{method}`.");
+                    return Err(format_codex_error(if err.is_empty() { &fallback } else { &err }));
+                }
+            };
+            if msg.get("method").is_some() {
+                self.router.handle_unclaimed(&msg);
                 continue;
             }
             if msg["id"].as_u64() == Some(req_id) {
@@ -675,14 +854,7 @@ impl CodexClient {
         Value::Object(obj)
     }
 
-    fn ensure_thread(
-        &mut self,
-        session_file: &str,
-        persona: &str,
-        model_id: Option<&str>,
-        meta: &Arc<Mutex<CodexMeta>>,
-        abort: Option<&Abort>,
-    ) -> Result<String, String> {
+    fn ensure_thread(&mut self, session_file: &str, persona: &str, model_id: Option<&str>, abort: Option<&Abort>) -> Result<String, String> {
         let disk_thread = read_session_file(&self.cwd, session_file);
         if let Some(open) = &self.thread_id
             && disk_thread.as_deref() == Some(open.as_str())
@@ -691,12 +863,19 @@ impl CodexClient {
             return Ok(open.clone());
         }
 
+        if let Some(open) = &self.thread_id {
+            if disk_thread.as_deref() != Some(open.as_str()) {
+                self.idle.discard();
+            } else {
+                self.idle.flush();
+            }
+        }
         self.thread_id = None;
         self.loaded_persona.clear();
 
         if let Some(tid) = disk_thread {
             let params = self.thread_params(persona, model_id, Some(&tid));
-            match self.call_control("thread/resume", params, meta, abort) {
+            match self.call_control("thread/resume", params, abort) {
                 Ok(res) => {
                     let resolved =
                         res["thread"]["id"].as_str().or_else(|| res["threadId"].as_str()).filter(|s| !s.is_empty()).unwrap_or(&tid).to_string();
@@ -713,7 +892,7 @@ impl CodexClient {
         }
 
         let params = self.thread_params(persona, model_id, None);
-        let res = self.call_control("thread/start", params, meta, abort)?;
+        let res = self.call_control("thread/start", params, abort)?;
         let tid = res["thread"]["id"]
             .as_str()
             .or_else(|| res["threadId"].as_str())
@@ -775,6 +954,9 @@ impl CodexClient {
         meta: &Arc<Mutex<CodexMeta>>,
         on_event: &mut dyn FnMut(PassEvent),
     ) -> Result<bool, String> {
+        // Flush any buffered post-`turn/completed` idle wakeup before starting the next turn.
+        self.idle.flush();
+        let route = self.router.acquire();
         let mut start_req_id = self.send_turn_start(thread_id, prompt_text, model_id, &input.cwd)?;
         let stdin = self.stdin_arc()?;
         let pid = self.pid;
@@ -852,6 +1034,7 @@ impl CodexClient {
         let mut steered_turn_ended = false;
         let mut ignored_turn_ids: HashSet<String> = HashSet::new();
         let mut plan_seq: u64 = 0;
+        let mut compaction_noted = false;
         let mut tool_outputs: HashMap<String, String> = HashMap::new();
         let mut latest_usage: Option<Usage> = None;
         let mut last_error: Option<String> = None;
@@ -859,21 +1042,14 @@ impl CodexClient {
         let mut outcome: Result<(), String> = Ok(());
 
         loop {
-            let msg = match self.read_message() {
-                Ok(Some(msg)) => msg,
-                Ok(None) => {
+            let msg = match route.recv() {
+                Ok(msg) => msg,
+                Err(_) => {
                     eof_broken = true;
                     if !input.abort.is_aborted() {
                         let why = self.last_stderr_line();
                         outcome =
                             Err(format_codex_error(if why.is_empty() { "`codex app-server` exited unexpectedly during the turn." } else { &why }));
-                    }
-                    break;
-                }
-                Err(err) => {
-                    eof_broken = true;
-                    if !input.abort.is_aborted() {
-                        outcome = Err(err);
                     }
                     break;
                 }
@@ -1058,6 +1234,7 @@ impl CodexClient {
 
             match method {
                 "turn/started" => {
+                    compaction_noted = false;
                     if let Some(tid) = params["turn"]["id"].as_str().filter(|s| !s.is_empty()) {
                         *active_turn_id.lock().unwrap() = Some(tid.to_string());
                         if input.abort.is_aborted() {
@@ -1145,23 +1322,14 @@ impl CodexClient {
                     }
                 }
                 "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
-                    const MAX_TOOL_OUTPUT_BYTES: usize = 200 * 1024;
-                    let item_id = params["itemId"].as_str().unwrap_or("").to_string();
+                    let item_id = params["itemId"].as_str().unwrap_or("");
                     if !item_id.is_empty()
                         && let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty())
                     {
-                        let entry = tool_outputs.entry(item_id.clone()).or_default();
-                        entry.push_str(delta);
-                        if entry.len() > MAX_TOOL_OUTPUT_BYTES {
-                            let mut cut = entry.len() - MAX_TOOL_OUTPUT_BYTES;
-                            while cut < entry.len() && !entry.is_char_boundary(cut) {
-                                cut += 1;
-                            }
-                            entry.drain(..cut);
-                        }
-                        if started_tools.contains(&item_id) {
+                        let entry = append_bounded_tool_output(&mut tool_outputs, item_id, delta);
+                        if started_tools.contains(item_id) {
                             let preview = crate::text::suffix(entry, 3_200).to_string();
-                            on_event(PassEvent::ToolUpdate { id: item_id, output: preview });
+                            on_event(PassEvent::ToolUpdate { id: item_id.to_string(), output: preview });
                         }
                     }
                 }
@@ -1196,11 +1364,17 @@ impl CodexClient {
                                     &mut deferred_reply,
                                 );
                             }
-                        } else if !streamed_text_items.contains(&item_id)
-                            && let Some(text) = item["text"].as_str().filter(|s| !s.is_empty())
-                        {
-                            on_event(PassEvent::Text { block: format!("x-{item_id}"), delta: text.to_string() });
+                        } else {
+                            if !streamed_text_items.contains(&item_id)
+                                && let Some(text) = item["text"].as_str().filter(|s| !s.is_empty())
+                            {
+                                on_event(PassEvent::Text { block: format!("x-{item_id}"), delta: text.to_string() });
+                            }
+                            on_event(PassEvent::StepEnd);
                         }
+                    } else if item["type"].as_str() == Some("contextCompaction") {
+                        compaction_noted = true;
+                        on_event(PassEvent::Notice { text: "Context compacted".to_string(), detail: None, failed: false });
                     } else if suppressed_tools.remove(&item_id) {
                         // Internal post-question sleep already suppressed.
                     } else if item["type"].as_str() == Some("sleep") && suppress_next_sleep {
@@ -1238,6 +1412,11 @@ impl CodexClient {
                     }
                     let completed_id = params["turn"]["id"].as_str().map(str::to_string);
                     if completed_id.as_deref().is_some_and(|id| ignored_turn_ids.contains(id)) {
+                        continue;
+                    }
+                    if let (Some(cid), Some(active)) = (completed_id.as_deref(), active_turn_id.lock().unwrap().as_deref())
+                        && cid != active
+                    {
                         continue;
                     }
                     if pending_steer.is_some() {
@@ -1285,7 +1464,9 @@ impl CodexClient {
                     }
                     break;
                 }
-                _ => {}
+                other => {
+                    handle_codex_notice_notification(other, params, &mut compaction_noted, on_event);
+                }
             }
         }
 
@@ -1298,8 +1479,12 @@ impl CodexClient {
 
 impl Drop for CodexClient {
     fn drop(&mut self) {
+        self.idle.flush_and_close();
         self.stdin = None;
         shutdown_child_group(&mut self.child, self.pid, &mut self.stderr_thread);
+        if let Some(thread) = self.stdout_thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1307,25 +1492,32 @@ impl Drop for CodexClient {
 pub struct CodexBackend {
     env: Env,
     meta: Arc<Mutex<CodexMeta>>,
+    idle_sink: Arc<Mutex<Option<IdleSink>>>,
     clients: LanePool<CodexClient>,
 }
 
 impl CodexBackend {
     pub fn new(env: Env) -> Self {
-        Self { env, meta: Arc::new(Mutex::new(CodexMeta::default())), clients: LanePool::default() }
+        Self { env, meta: Arc::new(Mutex::new(CodexMeta::default())), idle_sink: Arc::new(Mutex::new(None)), clients: LanePool::default() }
+    }
+
+    pub fn set_idle_sink(&self, sink: IdleSink) {
+        *self.idle_sink.lock().unwrap() = Some(sink);
     }
 
     fn ensure_connected<'a>(
         guard: &'a mut Option<CodexClient>,
+        lane: &str,
         codex: &Path,
         cwd: &Path,
         env: &Env,
         meta: &Arc<Mutex<CodexMeta>>,
+        idle_sink: &Arc<Mutex<Option<IdleSink>>>,
     ) -> Result<&'a mut CodexClient, String> {
         let reuse = guard.as_mut().is_some_and(|c| c.is_alive() && c.codex_path == codex && c.cwd == cwd);
         if !reuse {
             *guard = None;
-            let spawned = CodexClient::spawn(codex, cwd, env, meta)?;
+            let spawned = CodexClient::spawn(lane, codex, cwd, env, meta, idle_sink.clone())?;
             *guard = Some(spawned);
         }
         Ok(guard.as_mut().expect("just connected"))
@@ -1338,13 +1530,13 @@ impl CodexBackend {
         let session_file = crate::lanes::session_file(SESSION_FILE, &input.lane);
         let slot = self.clients.slot(&input.lane);
         let mut guard = slot.lock().unwrap();
-        let client = Self::ensure_connected(&mut guard, &codex, &input.cwd, &input.env, &self.meta)?;
-        let thread_id = match client.ensure_thread(&session_file, &input.persona, model_id, &self.meta, Some(&input.abort)) {
+        let client = Self::ensure_connected(&mut guard, &input.lane, &codex, &input.cwd, &input.env, &self.meta, &self.idle_sink)?;
+        let thread_id = match client.ensure_thread(&session_file, &input.persona, model_id, Some(&input.abort)) {
             Ok(tid) => tid,
             Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
                 *guard = None;
-                let fresh = Self::ensure_connected(&mut guard, &codex, &input.cwd, &input.env, &self.meta)?;
-                fresh.ensure_thread(&session_file, &input.persona, model_id, &self.meta, Some(&input.abort))?
+                let fresh = Self::ensure_connected(&mut guard, &input.lane, &codex, &input.cwd, &input.env, &self.meta, &self.idle_sink)?;
+                fresh.ensure_thread(&session_file, &input.persona, model_id, Some(&input.abort))?
             }
             Err(err) => return Err(err),
         };
@@ -1382,7 +1574,7 @@ impl CodexBackend {
     }
 
     pub fn reset_session(&self) {
-        self.clients.clear();
+        self.clients.for_each_clear(|client| client.idle.discard());
     }
 
     pub fn shut_down(&self) {
@@ -1885,5 +2077,128 @@ for line in sys.stdin:
         let (_, name, args) = normalize_codex_item(&json!({"type": "exitedReviewMode", "id": "r2", "review": "PR #9"})).unwrap();
         assert_eq!(name, "review_mode");
         assert_eq!(args["exited"], true);
+    }
+
+    #[test]
+    fn streams_multi_output_compaction_process_exit_reroute_and_post_turn_idle_wakeups() {
+        use crate::conversation_log::AssistantPart;
+
+        let s = Scratch::new();
+        let approval_log = s.0.join("approval.json");
+        let fake = s.write_script(&format!(
+            r#"#!/usr/bin/env python3
+import json, sys, threading, time
+
+approval_log = {approval_log:?}
+lock = threading.Lock()
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def idle_wakeup():
+    time.sleep(0.05)
+    send({{"method": "process/exited", "params": {{"processHandle": "dev-server", "exitCode": 1, "stderr": "port 3000 in use"}}}})
+    send({{"id": "appr-idle", "method": "item/commandExecution/requestApproval", "params": {{"command": "lsof -i :3000"}}}})
+    send({{"method": "item/agentMessage/delta", "params": {{"itemId": "idle-msg", "delta": "Dev server stopped on port 3000."}}}})
+    send({{"method": "item/completed", "params": {{"item": {{"id": "idle-msg", "type": "agentMessage", "text": "Dev server stopped on port 3000."}}}}}})
+    send({{"method": "turn/completed", "params": {{"turn": {{"id": "turn-idle", "status": "completed"}}}}}})
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    if method is None and rid == "appr-idle":
+        with open(approval_log, "w") as f:
+            json.dump(msg.get("result"), f)
+    elif method == "initialize":
+        send({{"id": rid, "result": {{"userAgent": "codex-test/1.0"}}}})
+    elif method == "model/list":
+        send({{"id": rid, "result": {{"data": [{{"id": "gpt-6.4", "displayName": "GPT-6.4", "isDefault": True}}]}}}})
+    elif method in ("thread/start", "thread/resume"):
+        send({{"id": rid, "result": {{"thread": {{"id": "thr-bg"}}}}}})
+    elif method == "turn/start":
+        send({{"id": rid, "result": {{"turn": {{"id": "turn-main"}}}}}})
+        send({{"method": "turn/started", "params": {{"turn": {{"id": "turn-main"}}}}}})
+        send({{"method": "item/agentMessage/delta", "params": {{"itemId": "m1", "delta": "Checking build."}}}})
+        send({{"method": "item/completed", "params": {{"item": {{"id": "m1", "type": "agentMessage", "text": "Checking build."}}}}}})
+        send({{"method": "item/completed", "params": {{"item": {{"id": "c1", "type": "contextCompaction"}}}}}})
+        send({{"method": "thread/compacted", "params": {{"threadId": "thr-bg", "turnId": "turn-main"}}}})
+        send({{"method": "process/exited", "params": {{"processHandle": "build", "exitCode": 2, "stderr": "compile error"}}}})
+        send({{"method": "model/rerouted", "params": {{"fromModel": "gpt-6.4", "toModel": "gpt-6.4-mini", "reason": "capacity"}}}})
+        # Stray completion from a different turn id must not end `turn-main`.
+        send({{"method": "turn/completed", "params": {{"turn": {{"id": "turn-other", "status": "completed"}}}}}})
+        send({{"method": "item/agentMessage/delta", "params": {{"itemId": "m2", "delta": "Build failed with exit 2."}}}})
+        send({{"method": "item/completed", "params": {{"item": {{"id": "m2", "type": "agentMessage", "text": "Build failed with exit 2."}}}}}})
+        send({{"method": "turn/completed", "params": {{"turn": {{"id": "turn-main", "status": "completed"}}}}}})
+        threading.Thread(target=idle_wakeup, daemon=True).start()
+"#,
+            approval_log = approval_log.display().to_string()
+        ));
+
+        let env = s.env(&fake);
+        let backend = CodexBackend::new(env.clone());
+        let idle_got = Arc::new(Mutex::new(Vec::<(String, Vec<AssistantPart>)>::new()));
+        let idle_sink = idle_got.clone();
+        backend.set_idle_sink(Arc::new(move |lane, parts| {
+            idle_sink.lock().unwrap().push((lane.to_string(), parts));
+        }));
+
+        let conv = s.0.join("conversation");
+        let input = PassInput {
+            prompt: "Check build".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            persona: "Brief.".into(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut events = Vec::new();
+        backend.turn(None, "Check build", &input, &mut |ev| events.push(ev)).unwrap();
+
+        // Both outputs preserved (stray `turn-other` completion ignored), plus StepEnd and deduped notices.
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Text { block, delta } if block == "x-m1" && delta == "Checking build.")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Text { block, delta } if block == "x-m2" && delta == "Build failed with exit 2.")));
+        assert!(events.iter().filter(|e| matches!(e, PassEvent::StepEnd)).count() >= 2);
+        assert_eq!(
+            events.iter().filter(|e| matches!(e, PassEvent::Notice { text, .. } if text == "Context compacted")).count(),
+            1,
+            "contextCompaction item + legacy thread/compacted should dedupe to one notice"
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            PassEvent::Notice { text, detail, failed: true }
+                if text == "Background process build failed (exit 2)" && detail.as_deref() == Some("compile error")
+        )));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Notice { text, detail, failed: false } if text == "Switched to gpt-6.4-mini" && detail.as_deref() == Some("capacity"))));
+
+        // Wait for the post-`turn/completed` idle wakeup to flush AND auto-accept the approval request.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !idle_got.lock().unwrap().is_empty() && approval_log.is_file() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for Codex idle wakeup");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let received = idle_got.lock().unwrap();
+        assert_eq!(received[0].0, "main");
+        assert!(
+            received[0]
+                .1
+                .iter()
+                .any(|p| matches!(p, AssistantPart::Notice { text, failed: true, .. } if text.contains("dev-server failed (exit 1)")))
+        );
+        assert!(received[0].1.iter().any(|p| matches!(p, AssistantPart::Text { text } if text == "Dev server stopped on port 3000.")));
+        let appr: Value = serde_json::from_str(&std::fs::read_to_string(&approval_log).unwrap()).unwrap();
+        assert_eq!(appr["decision"], "accept");
+        backend.shut_down();
     }
 }

@@ -495,7 +495,9 @@ impl Answerer for GhostAnswerer {
     }
 
     fn set_idle_sink(&self, sink: crate::turn::IdleSink) {
-        self.agy.set_idle_sink(sink);
+        self.agy.set_idle_sink(sink.clone());
+        self.claude.set_idle_sink(sink.clone());
+        self.codex.set_idle_sink(sink);
     }
 
     fn answering(&self) -> Option<Answering> {

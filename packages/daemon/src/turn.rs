@@ -1143,55 +1143,354 @@ pub(crate) const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::fro
 pub(crate) const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Read one NDJSON line from a child's `BufReader<ChildStdout>` with a wall-clock deadline and optional `Abort`.
-/// Returns `Ok(None)` on EOF, `Err` on timeout/abort/I/O error.
-pub(crate) fn read_json_line_deadline(
-    reader: &mut std::io::BufReader<std::process::ChildStdout>,
-    label: &str,
-    deadline: std::time::Instant,
-    abort: Option<&Abort>,
-) -> Result<Option<Value>, String> {
-    use std::io::BufRead;
-    use std::os::fd::AsRawFd;
-    let mut line = String::new();
-    loop {
-        if abort.is_some_and(Abort::is_aborted) {
-            return Err("Turn aborted.".to_string());
+pub(crate) const IDLE_FLUSH_QUIET: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 120 } else { 1_500 });
+pub(crate) const NOTICE_DETAIL_MAX: usize = 1_600;
+
+/// Routes NDJSON frames from a persistent stdio agent's stdout reader thread (`agy acp`, `claude`,
+/// `codex app-server`) to whichever control/prompt call is active, or to idle wakeup handling
+/// between turns.
+///
+/// `dispatch` serializes idle handling across the reader thread and [`ActiveRoute::drop`] so frames
+/// already buffered in the active channel right after a response (e.g. an immediate `usage_update`
+/// or a post-turn background wakeup) are drained in strict FIFO order without ever being dropped.
+pub(crate) struct StdioRouter {
+    inner: std::sync::Mutex<StdioRouterInner>,
+    dispatch: std::sync::Mutex<()>,
+    on_unclaimed: Box<dyn Fn(&Value) + Send + Sync>,
+}
+
+#[derive(Default)]
+struct StdioRouterInner {
+    active: Option<std::sync::mpsc::Sender<Value>>,
+    eof: bool,
+}
+
+pub(crate) struct ActiveRoute {
+    router: std::sync::Arc<StdioRouter>,
+    rx: std::sync::mpsc::Receiver<Value>,
+}
+
+impl ActiveRoute {
+    pub(crate) fn recv(&self) -> Result<Value, std::sync::mpsc::RecvError> {
+        self.rx.recv()
+    }
+
+    pub(crate) fn recv_timeout(&self, timeout: std::time::Duration) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+impl Drop for ActiveRoute {
+    fn drop(&mut self) {
+        let _serial = self.router.dispatch.lock().unwrap();
+        self.router.inner.lock().unwrap().active = None;
+        while let Ok(leftover) = self.rx.try_recv() {
+            (self.router.on_unclaimed)(&leftover);
         }
-        if reader.buffer().is_empty() {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Err(format!("{label} timed out waiting for control response."));
+    }
+}
+
+impl StdioRouter {
+    pub(crate) fn new(on_unclaimed: impl Fn(&Value) + Send + Sync + 'static) -> Self {
+        Self { inner: std::sync::Mutex::new(StdioRouterInner::default()), dispatch: std::sync::Mutex::new(()), on_unclaimed: Box::new(on_unclaimed) }
+    }
+
+    pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> ActiveRoute {
+        let _serial = self.dispatch.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.eof {
+            inner.active = Some(tx);
+        }
+        drop(inner);
+        ActiveRoute { router: self.clone(), rx }
+    }
+
+    fn try_forward(&self, msg: Value) -> Option<Value> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.active.as_ref() {
+            Some(tx) => match tx.send(msg) {
+                Ok(()) => None,
+                Err(std::sync::mpsc::SendError(unsent)) => {
+                    inner.active = None;
+                    Some(unsent)
+                }
+            },
+            None => Some(msg),
+        }
+    }
+
+    pub(crate) fn route_from_reader(&self, msg: Value) {
+        let Some(msg) = self.try_forward(msg) else { return };
+        let _serial = self.dispatch.lock().unwrap();
+        let Some(msg) = self.try_forward(msg) else { return };
+        (self.on_unclaimed)(&msg);
+    }
+
+    pub(crate) fn handle_unclaimed(&self, msg: &Value) {
+        let _serial = self.dispatch.lock().unwrap();
+        (self.on_unclaimed)(msg);
+    }
+
+    pub(crate) fn mark_eof(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.eof = true;
+        inner.active = None;
+    }
+}
+
+/// Spawn the continuous NDJSON stdout reader thread for a persistent stdio agent subprocess.
+pub(crate) fn spawn_json_stdout_reader(
+    stdout: std::process::ChildStdout,
+    router: std::sync::Arc<StdioRouter>,
+    on_eof: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || !trimmed.starts_with('{') {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_str::<Value>(trimmed) else { continue };
+                    router.route_from_reader(msg);
+                }
             }
-            let wait_ms = deadline.saturating_duration_since(now).min(std::time::Duration::from_millis(100)).as_millis().max(1) as i32;
-            let mut pfd = libc::pollfd { fd: reader.get_ref().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: valid single pollfd on live ChildStdout fd.
-            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-            if rc == 0 {
-                continue;
+        }
+        router.mark_eof();
+        on_eof();
+    })
+}
+
+struct IdleBuffer<T: Default> {
+    translator: T,
+    content: Vec<AssistantPart>,
+    open_text: Option<(String, usize)>,
+    open_thinking: Option<usize>,
+    tool_parts: std::collections::HashMap<String, usize>,
+    in_flight_tools: HashSet<String>,
+    last_activity: Option<std::time::Instant>,
+    flusher_running: bool,
+    closed: bool,
+}
+
+impl<T: Default> Default for IdleBuffer<T> {
+    fn default() -> Self {
+        Self {
+            translator: T::default(),
+            content: Vec::new(),
+            open_text: None,
+            open_thinking: None,
+            tool_parts: std::collections::HashMap::new(),
+            in_flight_tools: HashSet::new(),
+            last_activity: None,
+            flusher_running: false,
+            closed: false,
+        }
+    }
+}
+
+impl<T: Default> IdleBuffer<T> {
+    fn has_publishable(&self) -> bool {
+        self.content.iter().any(|p| match p {
+            AssistantPart::Text { text } => !text.trim().is_empty(),
+            AssistantPart::ToolCall { .. } | AssistantPart::Notice { .. } => true,
+            _ => false,
+        })
+    }
+
+    fn apply_event(&mut self, event: PassEvent) {
+        match event {
+            PassEvent::Thinking { delta, .. } => {
+                if delta.is_empty() {
+                    return;
+                }
+                self.open_text = None;
+                match self.open_thinking.and_then(|idx| self.content.get_mut(idx)) {
+                    Some(AssistantPart::Thinking { text }) => text.push_str(&delta),
+                    _ => {
+                        self.open_thinking = Some(self.content.len());
+                        self.content.push(AssistantPart::Thinking { text: delta.trim_start_matches('\n').to_string() });
+                    }
+                }
             }
-            if rc < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
+            PassEvent::Text { block, delta } => {
+                if delta.is_empty() {
+                    return;
+                }
+                self.open_thinking = None;
+                let same = self.open_text.as_ref().is_some_and(|(key, _)| *key == block);
+                if !same {
+                    let idx = self.content.len();
+                    self.content.push(AssistantPart::text(""));
+                    self.open_text = Some((block, idx));
+                }
+                if let Some((_, idx)) = &self.open_text
+                    && let Some(AssistantPart::Text { text }) = self.content.get_mut(*idx)
+                {
+                    text.push_str(&delta);
+                }
+            }
+            PassEvent::ToolStart { id, name, args } => {
+                self.open_text = None;
+                self.open_thinking = None;
+                let idx = self.content.len();
+                self.tool_parts.insert(id.clone(), idx);
+                self.in_flight_tools.insert(id.clone());
+                self.content.push(AssistantPart::ToolCall { id, name, arguments: args, failed: false, output: None });
+            }
+            PassEvent::ToolUpdate { .. } => {}
+            PassEvent::ToolEnd { id, is_error, output } => {
+                self.in_flight_tools.remove(&id);
+                if let Some(&idx) = self.tool_parts.get(&id)
+                    && let Some(AssistantPart::ToolCall { failed, output: logged, .. }) = self.content.get_mut(idx)
+                {
+                    *failed = is_error;
+                    *logged = Some(output);
+                }
+            }
+            PassEvent::Notice { text, detail, failed } => {
+                self.open_text = None;
+                self.open_thinking = None;
+                self.content.push(AssistantPart::Notice { text, detail, failed });
+            }
+            PassEvent::StepEnd => {
+                self.open_text = None;
+                self.open_thinking = None;
+            }
+            PassEvent::Usage(_) | PassEvent::Taken(_) => {}
+        }
+    }
+
+    fn take_publishable(&mut self) -> Option<Vec<AssistantPart>> {
+        let publishable = self.has_publishable();
+        let parts = std::mem::take(&mut self.content);
+        self.translator = T::default();
+        self.open_text = None;
+        self.open_thinking = None;
+        self.tool_parts.clear();
+        self.in_flight_tools.clear();
+        self.last_activity = None;
+        publishable.then_some(parts)
+    }
+
+    fn clear(&mut self) {
+        self.content.clear();
+        self.translator = T::default();
+        self.open_text = None;
+        self.open_thinking = None;
+        self.tool_parts.clear();
+        self.in_flight_tools.clear();
+        self.last_activity = None;
+    }
+}
+
+/// Accumulates unsolicited post-turn frames from a warm stdio runtime (`agy`, `claude`, `codex`)
+/// and flushes them as proactive follow-up replies once quiet (or immediately on a terminal frame).
+pub(crate) struct IdleCollector<T: Default + Send + 'static> {
+    lane: String,
+    sink: std::sync::Arc<std::sync::Mutex<Option<IdleSink>>>,
+    buf: std::sync::Mutex<IdleBuffer<T>>,
+    cv: std::sync::Condvar,
+}
+
+impl<T: Default + Send + 'static> IdleCollector<T> {
+    pub(crate) fn new(lane: String, sink: std::sync::Arc<std::sync::Mutex<Option<IdleSink>>>) -> Self {
+        Self { lane, sink, buf: std::sync::Mutex::new(IdleBuffer::default()), cv: std::sync::Condvar::new() }
+    }
+
+    pub(crate) fn ingest(self: &std::sync::Arc<Self>, translate: impl FnOnce(&mut T, &mut dyn FnMut(PassEvent))) {
+        let mut buf = self.buf.lock().unwrap();
+        if buf.closed {
+            return;
+        }
+        let mut events = Vec::new();
+        translate(&mut buf.translator, &mut |ev| events.push(ev));
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            buf.apply_event(ev);
+        }
+        buf.last_activity = Some(std::time::Instant::now());
+        self.cv.notify_all();
+        if buf.has_publishable() && !buf.flusher_running {
+            buf.flusher_running = true;
+            let state = self.clone();
+            std::thread::spawn(move || state.flush_loop());
+        }
+    }
+
+    fn flush_loop(&self) {
+        let drained = {
+            let mut buf = self.buf.lock().unwrap();
+            loop {
+                if buf.closed || !buf.has_publishable() {
+                    buf.flusher_running = false;
+                    return;
+                }
+                if !buf.in_flight_tools.is_empty() {
+                    buf = self.cv.wait(buf).unwrap();
                     continue;
                 }
-                return Err(format!("Failed polling {label}: {err}"));
-            }
-        }
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return Ok(None),
-            Ok(_) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || !trimmed.starts_with('{') {
-                    continue;
+                let elapsed = buf.last_activity.map_or(IDLE_FLUSH_QUIET, |at| at.elapsed());
+                if elapsed >= IDLE_FLUSH_QUIET {
+                    let taken = buf.take_publishable();
+                    buf.flusher_running = false;
+                    break taken;
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    return Ok(Some(val));
-                }
+                let remaining = IDLE_FLUSH_QUIET - elapsed;
+                let (next_buf, _) = self.cv.wait_timeout(buf, remaining).unwrap();
+                buf = next_buf;
             }
-            Err(err) => return Err(format!("Failed reading {label} output: {err}")),
+        };
+        if let Some(parts) = drained {
+            self.deliver(parts);
         }
+    }
+
+    fn deliver(&self, parts: Vec<AssistantPart>) {
+        let sink = self.sink.lock().unwrap().clone();
+        if let Some(sink) = sink {
+            sink(&self.lane, parts);
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        let drained = {
+            let mut buf = self.buf.lock().unwrap();
+            let taken = buf.take_publishable();
+            self.cv.notify_all();
+            taken
+        };
+        if let Some(parts) = drained {
+            self.deliver(parts);
+        }
+    }
+
+    pub(crate) fn flush_and_close(&self) {
+        let drained = {
+            let mut buf = self.buf.lock().unwrap();
+            buf.closed = true;
+            let taken = buf.take_publishable();
+            self.cv.notify_all();
+            taken
+        };
+        if let Some(parts) = drained {
+            self.deliver(parts);
+        }
+    }
+
+    pub(crate) fn discard(&self) {
+        let mut buf = self.buf.lock().unwrap();
+        buf.clear();
+        self.cv.notify_all();
     }
 }
 
