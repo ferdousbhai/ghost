@@ -22,7 +22,7 @@ use ghostd::{
     env,
     ghosts::{Ghost, GhostAddress, Tailnet},
     sources::DraftCard,
-    turn::{OwnerQuestion, StepItem, steps_of},
+    turn::{OwnerQuestion, StepItem, format_steps_lines, steps_of},
     xdg,
 };
 
@@ -233,6 +233,298 @@ fn panel_heights(
     (sources_cap, options_cap, scroll_cap)
 }
 
+/// Category of one non-prose step shown inside a collapsible inline work disclosure in `ghost-bar`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkKind {
+    Thinking,
+    Bash,
+    Read,
+    Edit,
+    Search,
+    Steps,
+    Ask,
+    Subagent,
+    Task,
+    Notice,
+    Tool,
+}
+
+/// One step inside a collapsible inline work disclosure (thinking, tool call, `ask_question`, or milestone notice).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkStep {
+    id: String,
+    kind: WorkKind,
+    label: String,
+    detail: String,
+    failed: bool,
+    running: bool,
+}
+
+/// Chronological segments of a ghost reply: collapsible work groups interleaved with Markdown prose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AnswerSegment {
+    Work(Vec<WorkStep>),
+    Text(String),
+}
+
+/// Rendered widget handle for one [`AnswerSegment`] in `Bar::said`, allowing incremental updates without collapsing
+/// work rows that the owner has already expanded.
+enum RenderedSegment {
+    Text { container: gtk::Box, blocks: Vec<md::Block>, raw: String },
+    Work { expander: gtk::Expander, summary_box: gtk::Box, body: gtk::Box, steps: Vec<WorkStep> },
+}
+
+const WORK_DETAIL_MAX_LINES: usize = 12;
+const WORK_DETAIL_MAX_CHARS: usize = 600;
+
+fn work_kind_of(tool_name: &str) -> WorkKind {
+    match tool_name {
+        "bash" | "run_command" => WorkKind::Bash,
+        "read_file" => WorkKind::Read,
+        "write_file" | "edit_file" => WorkKind::Edit,
+        "search_web" | "WebFetch" | "Grep" | "Glob" => WorkKind::Search,
+        "update_steps" => WorkKind::Steps,
+        "ask_question" | "question" => WorkKind::Ask,
+        "invoke_subagent" | "Agent" | "Task" | "manage_subagents" | "define_subagent" => WorkKind::Subagent,
+        "manage_task" | "schedule" | "run_workflow" | "swarm" | "Monitor" => WorkKind::Task,
+        _ => WorkKind::Tool,
+    }
+}
+
+fn clip_work_detail(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut lines: Vec<&str> = trimmed.lines().collect();
+    let truncated_lines = lines.len() > WORK_DETAIL_MAX_LINES;
+    if truncated_lines {
+        lines.truncate(WORK_DETAIL_MAX_LINES);
+    }
+    let mut joined = lines.join("\n");
+    let truncated_chars = joined.chars().count() > WORK_DETAIL_MAX_CHARS;
+    if truncated_chars {
+        joined = joined.chars().take(WORK_DETAIL_MAX_CHARS).collect();
+        joined = joined.trim_end().to_string();
+    }
+    if truncated_lines || truncated_chars {
+        joined.push('…');
+    }
+    joined
+}
+
+fn push_work_step(segments: &mut Vec<AnswerSegment>, step: WorkStep) {
+    if let Some(AnswerSegment::Work(steps)) = segments.last_mut() {
+        if step.kind == WorkKind::Thinking
+            && let Some(prev) = steps.last_mut().filter(|s| s.kind == WorkKind::Thinking)
+        {
+            if !prev.detail.is_empty() && !step.detail.is_empty() && !prev.detail.ends_with('\n') {
+                prev.detail.push('\n');
+            }
+            prev.detail.push_str(&step.detail);
+            return;
+        }
+        steps.push(step);
+    } else {
+        segments.push(AnswerSegment::Work(vec![step]));
+    }
+}
+
+fn push_text_segment(segments: &mut Vec<AnswerSegment>, text: &str) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(AnswerSegment::Text(existing)) = segments.last_mut() {
+        if !existing.trim().is_empty() {
+            existing.push_str("\n\n");
+        }
+        existing.push_str(trimmed);
+    } else {
+        segments.push(AnswerSegment::Text(trimmed.to_string()));
+    }
+}
+
+fn work_step_from_part(part: &Value) -> Option<WorkStep> {
+    match part["type"].as_str()? {
+        "thinking" => {
+            let text = part["text"].as_str()?.trim();
+            (!text.is_empty()).then(|| WorkStep {
+                id: String::new(),
+                kind: WorkKind::Thinking,
+                label: "Thought".to_string(),
+                detail: text.to_string(),
+                failed: false,
+                running: false,
+            })
+        }
+        "toolCall" => {
+            let name = part["name"].as_str().unwrap_or("tool");
+            let args = part.get("arguments").unwrap_or(&Value::Null);
+            let kind = work_kind_of(name);
+            let label = ghostd::turn::call_shown(name, args);
+            let raw_out = part["output"].as_str().unwrap_or_default().trim();
+            let detail = match kind {
+                WorkKind::Steps => steps_of(name, args).map(|s| format_steps_lines(&s)).unwrap_or_else(|| raw_out.to_string()),
+                WorkKind::Bash => {
+                    let cmd = args["command"].as_str().or_else(|| args["CommandLine"].as_str()).map(str::trim).filter(|c| !c.is_empty());
+                    let show_cmd = cmd.is_some() && !label.starts_with("$ ");
+                    match (show_cmd, cmd, raw_out.is_empty()) {
+                        (true, Some(c), true) => format!("$ {c}"),
+                        (true, Some(c), false) => format!("$ {c}\n{raw_out}"),
+                        _ => raw_out.to_string(),
+                    }
+                }
+                _ => raw_out.to_string(),
+            };
+            Some(WorkStep {
+                id: part["id"].as_str().unwrap_or_default().to_string(),
+                kind,
+                label,
+                detail,
+                failed: part["failed"] == true,
+                running: part["running"] == true,
+            })
+        }
+        "notice" => {
+            let text = part["text"].as_str()?.trim();
+            (!text.is_empty()).then(|| WorkStep {
+                id: String::new(),
+                kind: WorkKind::Notice,
+                label: text.to_string(),
+                detail: part["detail"].as_str().unwrap_or_default().trim().to_string(),
+                failed: part["failed"] == true,
+                running: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Convert transcript `content` or live `activeLanes[].parts` into chronological [`AnswerSegment`]s.
+fn segments_of_parts(parts: &[Value]) -> Vec<AnswerSegment> {
+    let mut segments = Vec::new();
+    for part in parts {
+        if let Some(step) = work_step_from_part(part) {
+            push_work_step(&mut segments, step);
+        } else if part["type"] == "text"
+            && let Some(text) = part["text"].as_str()
+        {
+            push_text_segment(&mut segments, text);
+        }
+    }
+    segments
+}
+
+/// Filter segments for rendering: hide an unanswered in-flight `ask_question` while the
+/// interactive question card itself is visible on screen, while keeping answered or settled asks.
+fn visible_segments(segments: &[AnswerSegment]) -> Vec<AnswerSegment> {
+    let mut out = Vec::with_capacity(segments.len());
+    for seg in segments {
+        match seg {
+            AnswerSegment::Text(text) => push_text_segment(&mut out, text),
+            AnswerSegment::Work(steps) => {
+                for step in steps {
+                    if step.kind == WorkKind::Ask && step.running && step.detail.trim().is_empty() {
+                        continue;
+                    }
+                    push_work_step(&mut out, step.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Prose-only Markdown joined across all `Text` segments (used for Copy and `Exchange.said`).
+fn prose_of(segments: &[AnswerSegment]) -> String {
+    segments
+        .iter()
+        .filter_map(|seg| match seg {
+            AnswerSegment::Text(text) => {
+                let t = text.trim();
+                (!t.is_empty()).then_some(t)
+            }
+            AnswerSegment::Work(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Concise summary line for a collapsible inline work disclosure, plus optional highlighted answer summary
+/// when the work group includes an answered `ask_question`.
+fn work_summary_parts(steps: &[WorkStep]) -> (String, Option<String>) {
+    let answered =
+        steps.iter().rev().find(|s| s.kind == WorkKind::Ask && !s.running && !s.detail.trim().is_empty()).map(|s| s.detail.trim().to_string());
+    if steps.iter().all(|s| s.kind == WorkKind::Notice) {
+        let joined = steps.iter().map(|s| s.label.as_str()).collect::<Vec<_>>().join(" · ");
+        return (joined, None);
+    }
+    let count = |kind: WorkKind| steps.iter().filter(|s| s.kind == kind).count();
+    let failed = steps.iter().filter(|s| s.failed).count();
+    let running = steps.iter().rev().find(|s| s.running);
+    let mut did: Vec<String> = Vec::new();
+    if count(WorkKind::Thinking) > 0 {
+        did.push("thought".to_string());
+    }
+    if count(WorkKind::Steps) > 0 {
+        did.push("planned steps".to_string());
+    }
+    let read = count(WorkKind::Read);
+    if read > 0 {
+        did.push(if read == 1 { "read 1 file".to_string() } else { format!("read {read} files") });
+    }
+    let edit = count(WorkKind::Edit);
+    if edit > 0 {
+        did.push(if edit == 1 { "edited 1 file".to_string() } else { format!("edited {edit} files") });
+    }
+    let search = count(WorkKind::Search);
+    if search > 0 {
+        did.push(if search == 1 { "searched".to_string() } else { format!("searched {search} times") });
+    }
+    let bash = count(WorkKind::Bash);
+    if bash > 0 {
+        did.push(if bash == 1 { "ran 1 command".to_string() } else { format!("ran {bash} commands") });
+    }
+    let subagents = count(WorkKind::Subagent);
+    if subagents > 0 {
+        did.push(if subagents == 1 { "ran 1 subagent".to_string() } else { format!("ran {subagents} subagents") });
+    }
+    let tasks = count(WorkKind::Task);
+    if tasks > 0 {
+        did.push(if tasks == 1 { "1 background task".to_string() } else { format!("{tasks} background tasks") });
+    }
+    let other = count(WorkKind::Tool);
+    if other > 0 {
+        did.push(if other == 1 { "used 1 tool".to_string() } else { format!("used {other} tools") });
+    }
+    for notice in steps.iter().filter(|s| s.kind == WorkKind::Notice) {
+        did.push(notice.label.clone());
+    }
+    if failed > 0 {
+        did.push(format!("{failed} failed"));
+    }
+    if count(WorkKind::Ask) > 0 {
+        if answered.is_some() {
+            did.push("asked you →".to_string());
+        } else {
+            did.push("asked you".to_string());
+        }
+    }
+    if did.is_empty()
+        && let Some(active) = running
+    {
+        return (active.label.clone(), None);
+    }
+    let joined = did.join(", ");
+    let mut chars = joined.chars();
+    let titled = match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Worked".to_string(),
+    };
+    (titled, answered)
+}
+
 /// One exchange of the conversation: what the owner asked, and all the ghost said to it (or what it is doing while running).
 #[derive(Clone, Debug, PartialEq)]
 struct Exchange {
@@ -240,7 +532,10 @@ struct Exchange {
     id: String,
     lane: String,
     asked: String,
+    /// Prose-only Markdown across all `Text` segments (what Copy copies).
     said: String,
+    /// Chronological interleaved work disclosures and prose segments.
+    segments: Vec<AnswerSegment>,
     /// This exchange's lane is still running in the background; `doing` says what it is up to, `queued` is what
     /// the owner sent that waits behind it, and `steering` those of them steered into it and not yet taken.
     running: bool,
@@ -405,6 +700,7 @@ struct Running {
     asked: String,
     doing: Option<String>,
     said: String,
+    parts: Vec<Value>,
     drafts: Vec<DraftCard>,
     question_id: Option<String>,
     queued: Vec<String>,
@@ -539,8 +835,8 @@ pub struct Bar {
     asked: gtk::Label,
     scroll: gtk::ScrolledWindow,
     said: gtk::Box,
-    /// Rendered Markdown blocks currently in `said`, for incremental updates during streaming.
-    blocks: RefCell<Vec<md::Block>>,
+    /// Rendered timeline segments (collapsible work rows and Markdown prose blocks) currently in `said`.
+    rendered_segments: RefCell<Vec<RenderedSegment>>,
     /// Compact live checklist rendered from `update_steps` while a turn runs.
     steps_box: gtk::Box,
     status: gtk::Label,
@@ -623,8 +919,8 @@ pub struct Bar {
     suppress_auto_show: Cell<bool>,
     /// The exchange on screen while the owner is looking back; none at the conversation's end.
     at: Cell<Option<usize>>,
-    /// What the ghost has said in the turn on screen, as Markdown.
-    text: RefCell<String>,
+    /// Live chronological work steps and prose segments for the turn streaming on screen.
+    live_segments: RefCell<Vec<AnswerSegment>>,
     /// Said since the answer was last drawn.
     dirty: Cell<bool>,
     /// The turn this bar is reading, and what ends the reading.
@@ -751,6 +1047,7 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
             let asked = entry["asked"].as_str().unwrap_or_default().to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let said = entry["said"].as_str().filter(|s| !s.is_empty()).or_else(|| entry["questionSaid"].as_str()).unwrap_or_default().to_string();
+            let parts = entry["parts"].as_array().cloned().unwrap_or_default();
             let drafts = DraftCard::list_from_json(entry);
             let question_id = entry["question"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
             Some(Running {
@@ -758,6 +1055,7 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
                 asked,
                 doing,
                 said,
+                parts,
                 drafts,
                 question_id,
                 queued: string_array(entry, "followUp"),
@@ -783,6 +1081,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                     lane,
                     asked,
                     said: String::new(),
+                    segments: Vec::new(),
                     running: false,
                     doing: None,
                     queued: Vec::new(),
@@ -796,12 +1095,13 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
             // A handoff is the ghost's own housekeeping, said to no one.
             Some("assistant") if message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "handoff")) => {}
             Some("assistant") => {
-                let mut said: Vec<&str> =
-                    parts.filter(|part| part["type"] == "text").filter_map(|part| part["text"].as_str()).map(str::trim).collect();
+                let raw_parts = message["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                let mut msg_segments = segments_of_parts(raw_parts);
                 let failure = message["errorMessage"].as_str().map(plain);
-                said.extend(failure.as_deref());
-                said.retain(|text| !text.is_empty());
-                let joined = said.join("\n\n");
+                if let Some(err) = failure.as_deref() {
+                    push_text_segment(&mut msg_segments, err);
+                }
+                let joined = prose_of(&msg_segments);
                 // Match the latest exchange on the same lane (preferring an unanswered one when parallel lanes interleave).
                 let target_idx = exchanges
                     .iter()
@@ -809,13 +1109,43 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                     .or_else(|| exchanges.iter().rposition(|ex| ex.lane == lane));
                 if !joined.is_empty() {
                     match target_idx {
-                        Some(idx) if exchanges[idx].said.is_empty() => exchanges[idx].said = joined,
-                        Some(idx) => exchanges[idx].said = format!("{}\n\n{joined}", exchanges[idx].said),
+                        Some(idx) => {
+                            let ex = &mut exchanges[idx];
+                            // If a follow-up assistant entry (e.g. proactive post-`end_turn` wakeup) lands after an
+                            // already-answered exchange with no work between them, add a quiet divider.
+                            if matches!(ex.segments.last(), Some(AnswerSegment::Text(_)))
+                                && matches!(msg_segments.first(), Some(AnswerSegment::Text(_)))
+                            {
+                                push_work_step(
+                                    &mut ex.segments,
+                                    WorkStep {
+                                        id: String::new(),
+                                        kind: WorkKind::Notice,
+                                        label: "Follow-up update".to_string(),
+                                        detail: String::new(),
+                                        failed: false,
+                                        running: false,
+                                    },
+                                );
+                            }
+                            for seg in msg_segments {
+                                match seg {
+                                    AnswerSegment::Work(steps) => {
+                                        for step in steps {
+                                            push_work_step(&mut ex.segments, step);
+                                        }
+                                    }
+                                    AnswerSegment::Text(text) => push_text_segment(&mut ex.segments, &text),
+                                }
+                            }
+                            ex.said = prose_of(&ex.segments);
+                        }
                         None => exchanges.push(Exchange {
                             id: entry_id,
                             lane: lane.clone(),
                             asked: String::new(),
                             said: joined,
+                            segments: msg_segments,
                             running: false,
                             doing: None,
                             queued: Vec::new(),
@@ -841,13 +1171,32 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
         }
     }
     for running in active_lanes {
+        let mut live_segments = if !running.parts.is_empty() {
+            segments_of_parts(&running.parts)
+        } else if !running.said.trim().is_empty() {
+            vec![AnswerSegment::Text(running.said.trim().to_string())]
+        } else {
+            Vec::new()
+        };
+        let live_said = if !live_segments.is_empty() {
+            let prose = prose_of(&live_segments);
+            if prose.is_empty() { running.said.clone() } else { prose }
+        } else {
+            running.said.clone()
+        };
+        if live_segments.is_empty() && !live_said.trim().is_empty() {
+            live_segments.push(AnswerSegment::Text(live_said.trim().to_string()));
+        }
         if let Some(ex) = exchanges.iter_mut().rev().find(|ex| ex.lane == running.lane && ex.said.is_empty()) {
             ex.running = true;
             ex.doing = running.doing.clone();
             ex.queued = running.queued.clone();
             ex.steering = running.steering.clone();
-            if !running.said.is_empty() {
-                ex.said = running.said.clone();
+            if !live_segments.is_empty() {
+                ex.segments = live_segments;
+            }
+            if !live_said.is_empty() {
+                ex.said = live_said;
             }
             if !running.drafts.is_empty() {
                 ex.drafts = running.drafts.clone();
@@ -857,7 +1206,8 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                 id: String::new(),
                 lane: running.lane.clone(),
                 asked: running.asked.clone(),
-                said: running.said.clone(),
+                said: live_said,
+                segments: live_segments,
                 running: true,
                 doing: running.doing.clone(),
                 queued: running.queued.clone(),
@@ -869,7 +1219,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
             });
         }
     }
-    exchanges.retain(|exchange| !exchange.said.is_empty() || exchange.running);
+    exchanges.retain(|exchange| !exchange.said.is_empty() || !exchange.segments.is_empty() || exchange.running);
     exchanges
 }
 
@@ -1277,7 +1627,7 @@ impl Bar {
             asked,
             scroll,
             said,
-            blocks: RefCell::new(Vec::new()),
+            rendered_segments: RefCell::new(Vec::new()),
             steps_box,
             status,
             queue,
@@ -1334,7 +1684,7 @@ impl Bar {
             pending_lane: RefCell::new(None),
             suppress_auto_show: Cell::new(false),
             at: Cell::new(None),
-            text: RefCell::new(String::new()),
+            live_segments: RefCell::new(Vec::new()),
             dirty: Cell::new(false),
             live: RefCell::new(None),
             live_lane: RefCell::new(None),
@@ -1650,7 +2000,7 @@ impl Bar {
     fn summon(self: &Rc<Self>) {
         self.whole();
         if self.dirty.replace(false) {
-            self.say(&self.text.borrow());
+            self.say_live();
         }
         // It comes as it goes: a short fade, unless it is on screen already.
         let arriving = self.shown.get() + 1;
@@ -2252,9 +2602,9 @@ impl Bar {
         self.set_queue("", &[], &[]);
         self.set_cards(&[], &[]);
         self.set_steps(&[]);
-        self.text.borrow_mut().clear();
+        self.live_segments.borrow_mut().clear();
         self.set_label(&self.asked, "");
-        self.set_said("");
+        self.set_segments(&[], false);
         self.set_note("", false);
         self.machines.borrow_mut().clear();
         self.clear_question();
@@ -2333,7 +2683,7 @@ impl Bar {
         self.options.set_visible(false);
         self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
         self.set_note("", false);
-        self.present(&exchange, &exchange.said);
+        self.present(&exchange);
         let mark_body = if !exchange.running {
             self.unread_lanes.borrow().iter().find(|u| u.lane == lane).map(|u| json!({ "lane": lane, "readThrough": u.updated_at }))
         } else {
@@ -2360,11 +2710,11 @@ impl Bar {
 
     /// An exchange of the conversation on screen: what was asked and either its live status (while running)
     /// or what the ghost said (a failure marked as one).
-    fn present(self: &Rc<Self>, exchange: &Exchange, said: &str) {
+    fn present(self: &Rc<Self>, exchange: &Exchange) {
         if exchange.running {
             self.failed.set(false);
             self.set_label(&self.asked, &format_asked_display(&exchange.asked));
-            self.set_said(said);
+            self.set_segments(&exchange.segments, true);
             self.set_drafts(exchange.drafts.clone());
             self.set_cards(&[], &[]);
             self.set_note(&running_note(exchange), false);
@@ -2376,7 +2726,7 @@ impl Bar {
         self.set_queue("", &[], &[]);
         self.failed.set(exchange.failed);
         self.set_label(&self.asked, &format_asked_display(&exchange.asked));
-        self.set_said(said);
+        self.set_segments(&exchange.segments, false);
         self.set_cards(&exchange.sources, &exchange.also);
         self.set_note("", false);
         self.shape();
@@ -2588,31 +2938,175 @@ impl Bar {
         }
     }
 
-    fn set_said(self: &Rc<Self>, markdown: &str) {
+    fn fill_work_widgets(expander: &gtk::Expander, summary_box: &gtk::Box, body: &gtk::Box, steps: &[WorkStep]) {
+        omui::clear(summary_box);
+        let (summary_text, answer_text) = work_summary_parts(steps);
+        let summary_label = gtk::Label::builder()
+            .label(&summary_text)
+            .single_line_mode(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .xalign(0.0)
+            .css_classes(["bar-work-summary"])
+            .build();
+        summary_box.append(&summary_label);
+        if let Some(answer) = answer_text {
+            let answer_label = gtk::Label::builder()
+                .label(&answer)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .xalign(0.0)
+                .css_classes(["bar-work-answer"])
+                .build();
+            summary_box.append(&answer_label);
+        }
+        omui::set_class(expander, "failed", steps.iter().any(|s| s.failed));
+
+        omui::clear(body);
+        for step in steps {
+            let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
+            row.add_css_class("bar-work-step");
+            let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let (glyph_text, glyph_cls) = if step.failed {
+                ("✗", "step-failed")
+            } else if step.running {
+                ("▸", "step-active")
+            } else {
+                match step.kind {
+                    WorkKind::Thinking => ("·", "step-pending"),
+                    WorkKind::Ask => ("?", "step-active"),
+                    WorkKind::Notice => ("▸", "step-active"),
+                    _ => ("✓", "step-done"),
+                }
+            };
+            let glyph = gtk::Label::builder().label(glyph_text).valign(gtk::Align::Start).css_classes(["bar-work-glyph", glyph_cls]).build();
+            glyph.set_accessible_role(gtk::AccessibleRole::Presentation);
+            let label = gtk::Label::builder()
+                .label(&step.label)
+                .xalign(0.0)
+                .wrap(true)
+                .wrap_mode(gtk::pango::WrapMode::WordChar)
+                .selectable(true)
+                .css_classes(["bar-work-step-label"])
+                .build();
+            if step.failed {
+                label.add_css_class("step-failed");
+            }
+            head.append(&glyph);
+            head.append(&label);
+            row.append(&head);
+            let clipped = clip_work_detail(&step.detail);
+            if !clipped.is_empty() {
+                let detail = gtk::Label::builder()
+                    .label(&clipped)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .css_classes([if step.kind == WorkKind::Thinking || step.kind == WorkKind::Ask {
+                        "bar-work-detail-prose"
+                    } else {
+                        "bar-work-detail"
+                    }])
+                    .build();
+                row.append(&detail);
+            }
+            body.append(&row);
+        }
+    }
+
+    fn set_segments(self: &Rc<Self>, segments: &[AnswerSegment], stick_bottom: bool) {
         let local = self.machine.borrow().is_none();
-        let changed = md::render(&self.said, &mut self.blocks.borrow_mut(), markdown, local);
-        if self.copyable.borrow().as_str() != markdown {
-            *self.copyable.borrow_mut() = markdown.to_string();
+        let shown = visible_segments(segments);
+        let segments = &shown;
+        let mut rendered = self.rendered_segments.borrow_mut();
+        let mut changed = false;
+
+        let mut i = 0usize;
+        while i < segments.len() && i < rendered.len() {
+            match (&segments[i], &mut rendered[i]) {
+                (AnswerSegment::Text(next_md), RenderedSegment::Text { container, blocks, raw }) => {
+                    if raw != next_md {
+                        changed |= md::render(container, blocks, next_md, local);
+                        *raw = next_md.clone();
+                    }
+                    i += 1;
+                }
+                (AnswerSegment::Work(next_steps), RenderedSegment::Work { expander, summary_box, body, steps }) => {
+                    if steps != next_steps {
+                        Self::fill_work_widgets(expander, summary_box, body, next_steps);
+                        *steps = next_steps.clone();
+                        changed = true;
+                    }
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+
+        if i < rendered.len() {
+            changed = true;
+            for old in rendered.drain(i..) {
+                match old {
+                    RenderedSegment::Text { container, .. } => self.said.remove(&container),
+                    RenderedSegment::Work { expander, .. } => self.said.remove(&expander),
+                }
+            }
+        }
+
+        for seg in &segments[i..] {
+            changed = true;
+            match seg {
+                AnswerSegment::Text(next_md) => {
+                    let container = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                    let mut blocks = Vec::new();
+                    md::render(&container, &mut blocks, next_md, local);
+                    self.said.append(&container);
+                    rendered.push(RenderedSegment::Text { container, blocks, raw: next_md.clone() });
+                }
+                AnswerSegment::Work(next_steps) => {
+                    let summary_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                    let body = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                    body.add_css_class("bar-work-body");
+                    let expander =
+                        gtk::Expander::builder().label_widget(&summary_box).child(&body).css_classes(["bar-work"]).focus_on_click(false).build();
+                    Self::fill_work_widgets(&expander, &summary_box, &body, next_steps);
+                    let this = Rc::downgrade(self);
+                    expander.connect_expanded_notify(move |_| {
+                        if let Some(this) = this.upgrade() {
+                            this.fit_panel();
+                        }
+                    });
+                    self.said.append(&expander);
+                    rendered.push(RenderedSegment::Work { expander, summary_box, body, steps: next_steps.clone() });
+                }
+            }
+        }
+        drop(rendered);
+
+        let prose = prose_of(segments);
+        if self.copyable.borrow().as_str() != prose.as_str() {
+            *self.copyable.borrow_mut() = prose;
         }
         self.reset_copy_button();
-        let visible = !markdown.trim().is_empty();
+        let visible = !segments.is_empty();
         if self.scroll.get_visible() != visible {
             self.scroll.set_visible(visible);
         }
-        if (changed || visible) && !self.scroll_pending.replace(true) {
+        if changed && visible && !self.scroll_pending.replace(true) {
             let this = Rc::downgrade(self);
             glib::idle_add_local_once(move || {
                 let Some(this) = this.upgrade() else { return };
                 this.scroll_pending.set(false);
                 let adjustment = this.scroll.vadjustment();
-                adjustment.set_value(adjustment.upper());
+                adjustment.set_value(if stick_bottom { adjustment.upper() } else { 0.0 });
             });
         }
     }
 
-    /// All the ghost has said, drawn, with its end in view.
-    fn say(self: &Rc<Self>, markdown: &str) {
-        self.set_said(markdown);
+    /// All the ghost has said and worked through so far in the live turn, drawn with its end in view.
+    fn say_live(self: &Rc<Self>) {
+        let segments = self.live_segments.borrow().clone();
+        self.set_segments(&segments, true);
         self.shape();
     }
 
@@ -2690,7 +3184,7 @@ impl Bar {
         self.options.set_visible(false);
         self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
         self.set_note("", false);
-        self.present(&exchange, &exchange.said);
+        self.present(&exchange);
         self.render_lane_tabs();
         self.shape();
         if trigger_settle || is_running {
@@ -2854,7 +3348,7 @@ impl Bar {
         if updated_exchanges && let Some(at) = self.at.get() {
             let current = self.exchanges.borrow().get(at).cloned();
             if let Some(exchange) = current {
-                self.present(&exchange, &exchange.said);
+                self.present(&exchange);
             } else {
                 self.clear();
             }
@@ -2864,7 +3358,7 @@ impl Bar {
         let suppress = self.suppress_auto_show.replace(false);
         let pending_lane = self.pending_lane.borrow_mut().take();
         let finished_live_lane = self.last_live_lane.borrow_mut().take();
-        let shown_latest = !self.text.borrow().trim().is_empty() || self.status.has_css_class("error");
+        let shown_latest = !self.live_segments.borrow().is_empty() || self.status.has_css_class("error");
         let mut mark_read_body: Option<(Option<String>, Option<String>)> = None;
 
         let q_lane = live_question
@@ -2883,7 +3377,7 @@ impl Bar {
                 *self.shown_lane.borrow_mut() = Some(target_lane.clone());
                 *self.pinned_lane.borrow_mut() = Some(target_lane.clone());
                 self.seen.set(true);
-                self.present(&exchange, &exchange.said);
+                self.present(&exchange);
                 if visible_now
                     && !exchange.running
                     && let Some(u) = unread_lanes.iter().find(|u| u.lane == target_lane)
@@ -2892,7 +3386,7 @@ impl Bar {
                 }
             }
         } else if !browsing_other_exchange && live_question.is_some() {
-            // Show the asking lane's prompt and any partial reply above the question so the owner always has context.
+            // Show the asking lane's prompt and any partial reply/work above the question so the owner always has context.
             let exchange = {
                 let exchanges = self.exchanges.borrow();
                 q_lane.and_then(|l| exchanges.iter().rfind(|ex| ex.lane == l)).or_else(|| exchanges.last()).cloned()
@@ -2904,12 +3398,19 @@ impl Bar {
                     self.set_label(&self.asked, &ex.asked);
                     self.seen.set(true);
                 }
-                if !ex.said.is_empty() && self.copyable.borrow().as_str() != ex.said.as_str() {
-                    self.set_said(&ex.said);
+                if !ex.segments.is_empty() {
+                    self.set_segments(&ex.segments, true);
                 }
             }
         } else if let Some(live_lane) = finished_live_lane {
             *self.shown_lane.borrow_mut() = Some(live_lane.clone());
+            // Sync finalized segments & sources from the settled transcript without collapsing expanded work rows.
+            if let Some(ex) = self.exchanges.borrow().iter().rfind(|ex| ex.lane == live_lane && !ex.running).cloned()
+                && !ex.segments.is_empty()
+            {
+                self.set_segments(&ex.segments, true);
+                self.set_cards(&ex.sources, &ex.also);
+            }
             if visible_now && shown_latest {
                 if let Some(u) = unread_lanes.iter().find(|u| u.lane == live_lane) {
                     mark_read_body = Some((Some(live_lane), Some(u.updated_at.clone())));
@@ -2924,7 +3425,7 @@ impl Bar {
                 .and_then(|u| self.exchanges.borrow().iter().rfind(|ex| ex.lane == u.lane).cloned().map(|ex| (ex, Some(u.clone()))))
                 .or_else(|| self.exchanges.borrow().last().cloned().map(|ex| (ex, None)));
             if let Some((exchange, unread_info)) = chosen {
-                self.present(&exchange, &exchange.said);
+                self.present(&exchange);
                 *self.shown_lane.borrow_mut() = Some(exchange.lane.clone());
                 self.seen.set(true);
                 if !exchange.running {
@@ -3244,11 +3745,37 @@ impl Bar {
 
     fn finish_answered(self: &Rc<Self>, summary: &str) {
         self.clear_question();
+        // Preserve prior prose outputs and record the owner's answer inline inside the work step.
         if !summary.is_empty() {
-            self.set_label(&self.asked, summary);
+            let mut segs = self.live_segments.borrow_mut();
+            let mut updated = false;
+            for seg in segs.iter_mut().rev() {
+                if let AnswerSegment::Work(steps) = seg
+                    && let Some(step) = steps.iter_mut().rev().find(|s| s.kind == WorkKind::Ask && (s.running || s.detail.is_empty()))
+                {
+                    step.running = false;
+                    step.detail = summary.to_string();
+                    updated = true;
+                    break;
+                }
+            }
+            if !updated {
+                push_work_step(
+                    &mut segs,
+                    WorkStep {
+                        id: String::new(),
+                        kind: WorkKind::Ask,
+                        label: "Asking you".to_string(),
+                        detail: summary.to_string(),
+                        failed: false,
+                        running: false,
+                    },
+                );
+            }
+            let snapshot = segs.clone();
+            drop(segs);
+            self.set_segments(&snapshot, true);
         }
-        self.text.borrow_mut().clear();
-        self.set_said("");
         if self.live.borrow().is_some() {
             self.set_note("Thinking…", false);
             self.sent();
@@ -3476,8 +4003,8 @@ impl Bar {
         self.set_queue("", &[], &[]);
         self.set_cards(&[], &[]);
         self.set_steps(&[]);
-        self.text.borrow_mut().clear();
-        self.set_said("");
+        self.live_segments.borrow_mut().clear();
+        self.set_segments(&[], true);
         self.machines.borrow_mut().clear();
         self.clear_question();
         self.seen.set(false);
@@ -3616,7 +4143,7 @@ impl Bar {
                 }
             }
             if active_gen == Some(this.live_gen.get()) && !this.away.get() && this.dirty.replace(false) {
-                this.say(&this.text.borrow());
+                this.say_live();
             }
             glib::ControlFlow::Continue
         });
@@ -3648,7 +4175,7 @@ impl Bar {
         self.clear_question();
         self.set_steps(&[]);
         self.dirty.set(false);
-        self.say(&self.text.borrow());
+        self.say_live();
         if !self.status.has_css_class("error") {
             self.note("", false);
         }
@@ -3689,29 +4216,119 @@ impl Bar {
                 self.set_cards(&[], &[]);
                 self.set_steps(&[]);
                 self.set_label(&self.asked, event["text"].as_str().unwrap_or_default());
-                self.text.borrow_mut().clear();
+                self.live_segments.borrow_mut().clear();
                 self.dirty.set(true);
                 self.shape();
             }
-            // Status notices ("Loading the local model…", "Retrying", "Handing off", quota failover), not reasoning.
+            // Status notices ("Loading the local model…", "Retrying", "Handing off", quota failover) stay in the
+            // transient status line; real reasoning folds into the collapsible inline work row.
             "thinking" => {
                 let notice = |text: &&str| {
                     let t = text.trim_start();
                     ["Loading the local model", "Retrying", "Handing off"].iter().any(|start| t.starts_with(start))
                         || t.contains("quota reached; switching to ")
                 };
-                if let Some(text) = event["delta"].as_str().filter(notice) {
-                    self.note(text.trim(), false);
+                if let Some(delta) = event["delta"].as_str().filter(|s| !s.is_empty()) {
+                    if notice(&delta) {
+                        self.note(delta.trim(), false);
+                    } else {
+                        let mut segs = self.live_segments.borrow_mut();
+                        if let Some(AnswerSegment::Work(steps)) = segs.last_mut()
+                            && let Some(step) = steps.last_mut().filter(|s| s.kind == WorkKind::Thinking)
+                        {
+                            step.detail.push_str(delta);
+                        } else {
+                            let trimmed = delta.trim_start();
+                            if !trimmed.is_empty() {
+                                push_work_step(
+                                    &mut segs,
+                                    WorkStep {
+                                        id: String::new(),
+                                        kind: WorkKind::Thinking,
+                                        label: "Thought".to_string(),
+                                        detail: trimmed.to_string(),
+                                        failed: false,
+                                        running: false,
+                                    },
+                                );
+                            }
+                        }
+                        self.dirty.set(true);
+                    }
                 }
             }
             "tool_execution_start" => {
+                let id = event["id"].as_str().unwrap_or_default().to_string();
                 let name = event["toolName"].as_str().unwrap_or_default();
                 let args = event.get("arguments").unwrap_or(&Value::Null);
+                let kind = work_kind_of(name);
+                let label = call_shown(event);
+                let mut detail = String::new();
                 if let Some(steps) = steps_of(name, args) {
+                    detail = format_steps_lines(&steps);
                     self.set_steps(&steps);
+                } else if kind == WorkKind::Bash
+                    && let Some(cmd) = args["command"].as_str().or_else(|| args["CommandLine"].as_str()).map(str::trim).filter(|c| !c.is_empty())
+                    && !label.starts_with("$ ")
+                {
+                    detail = format!("$ {cmd}");
                 }
+                push_work_step(
+                    &mut self.live_segments.borrow_mut(),
+                    WorkStep { id, kind, label: label.clone(), detail, failed: false, running: true },
+                );
+                self.dirty.set(true);
                 if !self.has_question() {
-                    self.note(&call_shown(event), false);
+                    self.note(&label, false);
+                }
+            }
+            "tool_execution_update" => {
+                let id = event["id"].as_str().unwrap_or_default();
+                if let Some(summary) = event["summary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let mut segs = self.live_segments.borrow_mut();
+                    for seg in segs.iter_mut().rev() {
+                        if let AnswerSegment::Work(steps) = seg
+                            && let Some(step) = steps.iter_mut().rev().find(|s| !id.is_empty() && s.id == id)
+                        {
+                            step.detail = summary.to_string();
+                            self.dirty.set(true);
+                            break;
+                        }
+                    }
+                }
+            }
+            "tool_execution_end" => {
+                let id = event["id"].as_str().unwrap_or_default();
+                let failed = event["isError"] == true;
+                let out = event["output"].as_str().or_else(|| event["summary"].as_str()).unwrap_or_default().trim();
+                let mut segs = self.live_segments.borrow_mut();
+                for seg in segs.iter_mut().rev() {
+                    if let AnswerSegment::Work(steps) = seg
+                        && let Some(step) = steps.iter_mut().rev().find(|s| !id.is_empty() && s.id == id)
+                    {
+                        step.running = false;
+                        step.failed = failed;
+                        if step.kind != WorkKind::Steps && !out.is_empty() {
+                            if step.kind == WorkKind::Bash && step.detail.starts_with("$ ") && !step.detail.contains('\n') {
+                                step.detail = format!("{}\n{out}", step.detail);
+                            } else {
+                                step.detail = out.to_string();
+                            }
+                        }
+                        self.dirty.set(true);
+                        break;
+                    }
+                }
+            }
+            "notice" => {
+                if let Some(text) = event["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let detail = event["detail"].as_str().unwrap_or_default().trim().to_string();
+                    let failed = event["failed"] == true;
+                    push_work_step(
+                        &mut self.live_segments.borrow_mut(),
+                        WorkStep { id: String::new(), kind: WorkKind::Notice, label: text.to_string(), detail, failed, running: false },
+                    );
+                    self.dirty.set(true);
                 }
             }
             "draft" => {
@@ -3731,18 +4348,35 @@ impl Bar {
                     self.finish_answered(summary);
                 }
             }
-            // Each thing the ghost says is a paragraph of its own under the one before.
+            // Each prose block starts after any intervening work; back-to-back text blocks separate by a blank line.
             "text_start" => {
-                let mut text = self.text.borrow_mut();
-                if !text.trim().is_empty() {
-                    text.push_str("\n\n");
+                let mut segs = self.live_segments.borrow_mut();
+                match segs.last_mut() {
+                    Some(AnswerSegment::Text(text)) => {
+                        if !text.trim().is_empty() && !text.ends_with("\n\n") {
+                            text.push_str("\n\n");
+                        }
+                    }
+                    _ => segs.push(AnswerSegment::Text(String::new())),
                 }
             }
             "text_delta" => {
-                self.text.borrow_mut().push_str(event["delta"].as_str().unwrap_or_default());
-                self.dirty.set(true);
-                if !self.has_question() {
-                    self.note("", false);
+                let delta = event["delta"].as_str().unwrap_or_default();
+                if !delta.is_empty() {
+                    let mut segs = self.live_segments.borrow_mut();
+                    match segs.last_mut() {
+                        Some(AnswerSegment::Text(text)) => text.push_str(delta),
+                        _ => segs.push(AnswerSegment::Text(delta.to_string())),
+                    }
+                    self.dirty.set(true);
+                    if !self.has_question() {
+                        self.note("", false);
+                    }
+                }
+            }
+            "text_end" => {
+                if !self.has_question() && !self.live_segments.borrow().is_empty() {
+                    self.note("Working…", false);
                 }
             }
             // What the ghost looked at, once the pass has ended: the cards under what it said.
@@ -3849,24 +4483,16 @@ mod tests {
             { "role": "assistant", "content": [], "errorMessage": "The model stopped." },
             { "role": "user", "content": [{ "type": "text", "text": "Unanswered" }] },
         ] });
-        let exchange = |asked: &str, said: &str, failed: bool| Exchange {
-            id: String::new(),
-            lane: "main".into(),
-            asked: asked.into(),
-            said: said.into(),
-            running: false,
-            doing: None,
-            queued: Vec::new(),
-            steering: Vec::new(),
-            failed,
-            sources: Vec::new(),
-            also: Vec::new(),
-            drafts: Vec::new(),
-        };
-        assert_eq!(
-            exchanges_of(&transcript, &[]),
-            [exchange("When?", "I will look.\n\nAt **nine**.", false), exchange("And then?", "The model stopped.", true)]
-        );
+        let got = exchanges_of(&transcript, &[]);
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].asked.as_str(), got[0].said.as_str(), got[0].failed), ("When?", "I will look.\n\nAt **nine**.", false));
+        assert_eq!(got[0].segments.len(), 4);
+        assert!(matches!(&got[0].segments[0], AnswerSegment::Work(s) if s.len() == 1 && s[0].kind == WorkKind::Thinking));
+        assert_eq!(got[0].segments[1], AnswerSegment::Text("I will look.".into()));
+        assert!(matches!(&got[0].segments[2], AnswerSegment::Work(s) if s.len() == 1 && s[0].kind == WorkKind::Bash && s[0].detail == "nine"));
+        assert_eq!(got[0].segments[3], AnswerSegment::Text("At **nine**.".into()));
+        assert_eq!((got[1].asked.as_str(), got[1].said.as_str(), got[1].failed), ("And then?", "The model stopped.", true));
+        assert_eq!(got[1].segments, vec![AnswerSegment::Text("The model stopped.".into())]);
 
         // Interleaved parallel lanes pair each answer back to its own lane's prompt, in query-sent order.
         let interleaved = json!({ "messages": [
@@ -3891,6 +4517,7 @@ mod tests {
             asked: "Refactor auth".into(),
             doing: Some("Running cargo test".into()),
             said: "Draft ready to send.".into(),
+            parts: Vec::new(),
             drafts: Vec::new(),
             question_id: None,
             queued: vec!["And the docs".into()],
@@ -4122,6 +4749,7 @@ mod tests {
             lane: lane.into(),
             asked: asked.into(),
             said: if running { String::new() } else { "done".into() },
+            segments: if running { Vec::new() } else { vec![AnswerSegment::Text("done".into())] },
             running,
             doing: running.then(|| "Thinking…".into()),
             queued: Vec::new(),
@@ -4200,5 +4828,71 @@ mod tests {
         assert_eq!(ex[0].lane, "l4");
         assert_eq!(ex[0].said, "Decision 3/8 context for Sara.");
         assert_eq!(ex[0].drafts.len(), 1);
+    }
+
+    #[test]
+    fn inline_work_segments_and_summaries_cover_multi_output_notices_live_parts_and_questions() {
+        // Active lane with structured `parts` preserves work rows between outputs while keeping `said` prose-only.
+        let conv = json!({
+            "activeLanes": [{
+                "lane": "main",
+                "asked": "Run tests",
+                "doing": "Waiting on Cargo test…",
+                "said": "Started tests.\n\nAll passed.",
+                "parts": [
+                    { "type": "thinking", "text": "Let's run cargo test." },
+                    { "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "cargo test", "description": "Cargo test" }, "output": "running in background" },
+                    { "type": "text", "text": "Started tests." },
+                    { "type": "notice", "text": "Cargo test finished", "detail": "42 passed" },
+                    { "type": "text", "text": "All passed." }
+                ]
+            }]
+        });
+        let active = active_lanes_of(Some(&conv));
+        let ex = exchanges_of(&json!({ "messages": [{ "role": "user", "content": [{ "type": "text", "text": "Run tests" }] }] }), &active);
+        assert_eq!(ex.len(), 1);
+        assert_eq!(ex[0].said, "Started tests.\n\nAll passed.");
+        assert_eq!(ex[0].segments.len(), 4);
+        let AnswerSegment::Work(ref lead) = ex[0].segments[0] else { panic!("leading work") };
+        assert_eq!(work_summary_parts(lead), ("Thought, ran 1 command".into(), None));
+        assert_eq!(ex[0].segments[1], AnswerSegment::Text("Started tests.".into()));
+        let AnswerSegment::Work(ref mid) = ex[0].segments[2] else { panic!("middle notice") };
+        assert_eq!(work_summary_parts(mid), ("Cargo test finished".into(), None));
+        assert_eq!(ex[0].segments[3], AnswerSegment::Text("All passed.".into()));
+
+        // Answered `ask_question` exposes the exact owner answer beside the summary,
+        // while an unanswered in-flight `ask_question` is hidden until answered so it doesn't duplicate the open prompt.
+        let pending_ask = vec![AnswerSegment::Work(vec![WorkStep {
+            id: "q1".into(),
+            kind: WorkKind::Ask,
+            label: "Asking you".into(),
+            detail: String::new(),
+            failed: false,
+            running: true,
+        }])];
+        assert!(visible_segments(&pending_ask).is_empty());
+        let ask_steps = vec![WorkStep {
+            id: "q1".into(),
+            kind: WorkKind::Ask,
+            label: "Asking you".into(),
+            detail: "The south pier".into(),
+            failed: false,
+            running: false,
+        }];
+        assert_eq!(visible_segments(&[AnswerSegment::Work(ask_steps.clone())]).len(), 1);
+        assert_eq!(work_summary_parts(&ask_steps), ("Asked you →".into(), Some("The south pier".into())));
+
+        // Back-to-back assistant entries (e.g. post-`end_turn` proactive wakeup) insert a quiet follow-up divider.
+        let proactive = json!({ "messages": [
+            { "role": "user", "content": [{ "type": "text", "text": "Start server" }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "Server started." }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "Server exited with code 1." }] }
+        ] });
+        let merged = exchanges_of(&proactive, &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].said, "Server started.\n\nServer exited with code 1.");
+        assert_eq!(merged[0].segments.len(), 3);
+        let AnswerSegment::Work(ref div) = merged[0].segments[1] else { panic!("follow-up divider") };
+        assert_eq!(work_summary_parts(div), ("Follow-up update".into(), None));
     }
 }

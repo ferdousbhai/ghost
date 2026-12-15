@@ -21,7 +21,7 @@ use crate::sidecars::{read_read_state, write_read_state};
 use crate::text;
 use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, RoutePreference};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -32,6 +32,14 @@ const TOOL_SUMMARY_MAX: usize = 800;
 const ACTIVE_SAID_MAX: usize = 32_768;
 /// Maximum assistant prose retained for the currently open `ask_question` (`activeLanes[].questionSaid`).
 const QUESTION_SAID_MAX: usize = 16_000;
+/// Maximum in-flight timeline parts exposed on `activeLanes[].parts` for live background viewers.
+const ACTIVE_PARTS_MAX: usize = 64;
+/// Maximum text/output characters per individual part in `activeLanes[].parts`.
+const ACTIVE_PART_TEXT_MAX: usize = 4_096;
+/// Minimum pause after closing a text block before a silent background wakeup emits a gap notice.
+const BG_GAP_NOTICE_AFTER: Duration = Duration::from_secs(2);
+/// Minimum pause between two consecutive prose blocks with no intervening tools before emitting a gap notice.
+const SILENT_GAP_NOTICE_AFTER: Duration = Duration::from_secs(5);
 const DEFAULT_TRANSCRIPT_LIMIT: usize = 1_000;
 const MAX_TRANSCRIPT_LIMIT: usize = 2_000;
 
@@ -90,10 +98,98 @@ struct ActiveLane {
     /// Assistant prose streamed since the pass began or since the previous `ask_question` was answered
     /// (excludes raw document-change diffs so compact surfaces show the current decision's explanation).
     question_said: String,
+    /// Bounded chronological parts (`thinking`, `toolCall`, `notice`, `text`) streamed so far in the active pass,
+    /// in the same wire shape as transcript `content` (with `running: true` on in-flight tool calls).
+    parts: Vec<Value>,
     /// Unsent drafts created or edited for the current decision step (for clickable app open & inline editing).
     drafts: Vec<crate::sources::DraftCard>,
     /// Monotonic admission order across active lanes (avoids same-millisecond ordering ties).
     started_seq: u64,
+}
+
+fn format_elapsed(dur: Duration) -> String {
+    let secs = dur.as_secs().max(1);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 { format!("{mins}m") } else { format!("{mins}m {rem}s") }
+    } else {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 { format!("{hours}h") } else { format!("{hours}h {mins}m") }
+    }
+}
+
+/// Whether a finished tool call launched asynchronous background work that will later wake the agent.
+fn looks_like_background_launch(name: &str, args: &Value, output: &str, is_error: bool) -> bool {
+    if is_error {
+        return false;
+    }
+    match name {
+        "invoke_subagent" | "Agent" | "Task" | "run_workflow" | "Monitor" => true,
+        "schedule" => {
+            let action = args.get("action").or_else(|| args.get("Action")).and_then(Value::as_str).unwrap_or("");
+            !matches!(action, "list" | "delete")
+        }
+        "bash" | "run_command" => {
+            let lower = output.to_ascii_lowercase();
+            lower.contains("running in the background")
+                || lower.contains("background as task")
+                || lower.contains("launched in the background")
+                || lower.contains("background task")
+        }
+        _ => false,
+    }
+}
+
+/// Serialize one in-flight `AssistantPart` for `activeLanes[].parts`, clipping long tool output/thinking.
+fn active_part_json(
+    part: &AssistantPart,
+    live_text: Option<&str>,
+    in_flight: &HashSet<String>,
+    tool_summaries: &HashMap<String, String>,
+) -> Option<Value> {
+    let clip_tail = |s: &str| -> String {
+        if text::len(s) > ACTIVE_PART_TEXT_MAX { format!("…{}", text::suffix(s, ACTIVE_PART_TEXT_MAX)) } else { s.to_string() }
+    };
+    match part {
+        AssistantPart::Text { text } => {
+            let shown = live_text.unwrap_or(text.as_str());
+            (!shown.is_empty()).then(|| json!({ "type": "text", "text": clip_tail(shown) }))
+        }
+        AssistantPart::Change { text, path, added, removed } => {
+            Some(json!({ "type": "text", "text": clip_tail(text), "change": { "path": path, "added": added, "removed": removed } }))
+        }
+        AssistantPart::Thinking { text } => (!text.trim().is_empty()).then(|| json!({ "type": "thinking", "text": clip_tail(text) })),
+        AssistantPart::ToolCall { id, name, arguments, failed, output } => {
+            let mut obj = json!({ "type": "toolCall", "id": id, "name": name, "arguments": arguments });
+            if *failed {
+                obj["failed"] = Value::Bool(true);
+            }
+            if in_flight.contains(id) {
+                obj["running"] = Value::Bool(true);
+                if let Some(summary) = tool_summaries.get(id).filter(|s| !s.is_empty()) {
+                    obj["output"] = json!(clip_tail(summary));
+                }
+            } else if let Some(out) = output.as_deref().filter(|s| !s.is_empty()) {
+                obj["output"] = json!(clip_tail(out));
+            }
+            Some(obj)
+        }
+        AssistantPart::Notice { text, detail, failed } => {
+            let mut obj = json!({ "type": "notice", "text": text });
+            if let Some(d) = detail.as_deref().filter(|s| !s.is_empty()) {
+                obj["detail"] = json!(clip_tail(d));
+            }
+            if *failed {
+                obj["failed"] = Value::Bool(true);
+            }
+            Some(obj)
+        }
+        AssistantPart::Handoff { .. } | AssistantPart::Sources { .. } => None,
+    }
 }
 
 /// Append `chunk` to a bounded rolling tail buffer so long multi-decision turns keep the newest prose
@@ -373,7 +469,7 @@ impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;
         let for_you = Arc::new(crate::for_you::ForYou::open(crate::for_you::path(&options.ghost.dir)));
-        Self {
+        let host = Self {
             inner: Arc::new(Inner {
                 ghost: options.ghost,
                 owner_home: options.owner_home,
@@ -394,7 +490,50 @@ impl ConversationHost {
                 poll_control: Mutex::new(None),
                 for_you,
             }),
+        };
+        if let Some(answerer) = host.inner.answerer.clone() {
+            let weak = Arc::downgrade(&host.inner);
+            answerer.set_idle_sink(Arc::new(move |lane, content| {
+                if let Some(inner) = weak.upgrade() {
+                    ConversationHost { inner }.record_proactive_reply(lane, content);
+                }
+            }));
         }
+        host
+    }
+
+    /// Log unsolicited assistant output emitted on an idle persistent session after `end_turn`
+    /// (e.g. an `agy` daemon task or background cron waking the session later), marking that lane unread and alerting.
+    fn record_proactive_reply(&self, lane: &str, content: Vec<AssistantPart>) {
+        if content.is_empty() {
+            return;
+        }
+        {
+            let state = self.inner.state.lock().unwrap();
+            if state.shutting_down || state.reserved {
+                return;
+            }
+        }
+        let dir = self.dir();
+        if !log_path(&dir).exists() {
+            return;
+        }
+        let reply_text: String = content
+            .iter()
+            .filter_map(|p| match p {
+                AssistantPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stored_lane = (!crate::lanes::is_primary(lane)).then(|| lane.to_string());
+        let entry = LogEntry::Assistant { at: clock::now_iso(), content, error: None, lane: stored_lane };
+        if self.append_entries(&[entry]).is_err() {
+            return;
+        }
+        self.inner.state.lock().unwrap().lanes.observe_finish(&dir, lane, &reply_text, clock::now_ms());
+        self.announce();
+        self.alert(lane, &json!({ "type": "done" }), &Abort::new());
     }
 
     /// The conversation directory: where the model's commands run, holding the log and the sidecars.
@@ -904,6 +1043,36 @@ impl ConversationHost {
         }
     }
 
+    /// Snapshot bounded chronological in-flight parts onto the active lane so background viewers (`ghost-bar`,
+    /// `summonghost.com`) render the exact same interleaved text and work steps as settled turns.
+    fn sync_active_parts(
+        &self,
+        lane: &str,
+        content: &[AssistantPart],
+        from: usize,
+        open: Option<(usize, &str)>,
+        in_flight: &HashSet<String>,
+        tool_summaries: &HashMap<String, String>,
+    ) {
+        let slice = content.get(from..).unwrap_or(&[]);
+        let mut rendered = Vec::with_capacity(slice.len().min(ACTIVE_PARTS_MAX));
+        for (offset, part) in slice.iter().enumerate() {
+            let idx = from + offset;
+            let live_text = open.and_then(|(part_idx, text)| (part_idx == idx).then_some(text));
+            if let Some(json_part) = active_part_json(part, live_text, in_flight, tool_summaries) {
+                rendered.push(json_part);
+            }
+        }
+        if rendered.len() > ACTIVE_PARTS_MAX {
+            let drop_count = rendered.len() - ACTIVE_PARTS_MAX;
+            rendered.drain(..drop_count);
+        }
+        let mut state = self.inner.state.lock().unwrap();
+        if let Some(active) = state.active.get_mut(lane) {
+            active.parts = rendered;
+        }
+    }
+
     /// What the running lane is doing, said at once.
     fn doing(&self, lane: &str, what: Option<String>) {
         {
@@ -1051,6 +1220,7 @@ impl ConversationHost {
                     doing: None,
                     said: String::new(),
                     question_said: String::new(),
+                    parts: Vec::new(),
                     drafts: Vec::new(),
                     started_seq,
                 },
@@ -1179,6 +1349,7 @@ impl ConversationHost {
                         doing: None,
                         said: String::new(),
                         question_said: String::new(),
+                        parts: Vec::new(),
                         drafts: Vec::new(),
                         started_seq,
                     },
@@ -1285,6 +1456,7 @@ impl ConversationHost {
             if let Some(active) = self.inner.state.lock().unwrap().active.get_mut(lane) {
                 active.said.clear();
                 active.question_said.clear();
+                active.parts.clear();
                 active.drafts.clear();
             }
             let wants_history = route == RoutePreference::Local
@@ -1574,6 +1746,10 @@ impl ConversationHost {
 
         let mut content: Vec<AssistantPart> = Vec::new();
         let mut tools: HashMap<String, (String, usize)> = HashMap::new();
+        let mut in_flight_tools: HashSet<String> = HashSet::new();
+        let mut tool_summaries: HashMap<String, String> = HashMap::new();
+        let mut bg_tasks: Vec<String> = Vec::new();
+        let mut part_base: usize = 0;
         // The text block streaming now and its logged part, the last one while it is open,
         // so a block key reused after a tool call logs a new part, as the stream shows.
         struct Open {
@@ -1590,12 +1766,19 @@ impl ConversationHost {
         let mut thinking: Option<usize> = None;
         // When the widget was last told what the ghost is thinking or writing: words arrive faster than they are worth saying.
         let mut told: Option<std::time::Instant> = None;
-        fn close_block(open: &mut Option<Open>, content: &mut [AssistantPart], emit: &Emit) {
+        let mut parts_synced_at: Option<std::time::Instant> = None;
+        let mut last_text_closed_at: Option<std::time::Instant> = None;
+        fn close_block(open: &mut Option<Open>, content: &mut [AssistantPart], emit: &Emit) -> bool {
             if let Some(block) = open.take() {
+                let had_text = !block.text.trim().is_empty();
                 emit(json!({ "type": "text_end", "contentIndex": block.index, "content": block.text }));
                 content[block.part] = AssistantPart::text(block.text);
+                return had_text;
             }
+            false
         }
+        let waiting_doing =
+            |bg_tasks: &[String]| -> Option<String> { bg_tasks.last().map(|label| format!("Waiting on {}…", text::prefix(label, 160))) };
         let mut on_event = |event: PassEvent| match event {
             // Reasoning streams and is logged where it happened: before the text or the call it led to.
             PassEvent::Thinking { block, delta } => {
@@ -1609,7 +1792,9 @@ impl ConversationHost {
                 if block == "load" {
                     self.doing(lane, Some(text::prefix(delta.trim(), 200).to_string()));
                 } else {
-                    close_block(&mut open, &mut content, emit);
+                    if close_block(&mut open, &mut content, emit) {
+                        last_text_closed_at = None;
+                    }
                     match thinking.and_then(|part| content.get_mut(part)) {
                         Some(AssistantPart::Thinking { text }) => text.push_str(&delta),
                         _ => {
@@ -1619,6 +1804,10 @@ impl ConversationHost {
                     }
                     if let Some(AssistantPart::Thinking { text }) = thinking.and_then(|part| content.get(part)) {
                         self.doing_words(lane, "Thinking", text, &mut told);
+                    }
+                    if parts_synced_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(400)) {
+                        parts_synced_at = Some(Instant::now());
+                        self.sync_active_parts(lane, &content, part_base, None, &in_flight_tools, &tool_summaries);
                     }
                 }
                 emit(json!({ "type": "thinking", "delta": delta }));
@@ -1630,8 +1819,27 @@ impl ConversationHost {
                 }
                 let opened_new = open.as_ref().is_none_or(|current| current.key != block);
                 if opened_new {
-                    close_block(&mut open, &mut content, emit);
+                    if close_block(&mut open, &mut content, emit) {
+                        last_text_closed_at = Some(Instant::now());
+                    }
                     thinking = None;
+                    // If two distinct prose blocks arrive separated by a real pause with no intervening tool or
+                    // thought (e.g. a silent background-process wakeup), insert a chronological notice between them.
+                    let prev_was_prose = matches!(content.last(), Some(AssistantPart::Text { text }) if !text.trim().is_empty());
+                    if prev_was_prose && let Some(closed_at) = last_text_closed_at.take() {
+                        let elapsed = closed_at.elapsed();
+                        let threshold = if bg_tasks.is_empty() { SILENT_GAP_NOTICE_AFTER } else { BG_GAP_NOTICE_AFTER };
+                        if elapsed >= threshold {
+                            let label = match bg_tasks.last() {
+                                Some(task) => format!("Continued after {} ({task})", format_elapsed(elapsed)),
+                                None => format!("Continued after {}", format_elapsed(elapsed)),
+                            };
+                            emit(json!({ "type": "notice", "text": label }));
+                            content.push(AssistantPart::Notice { text: label, detail: None, failed: false });
+                        }
+                    } else {
+                        last_text_closed_at = None;
+                    }
                     let index = *blocks;
                     *blocks += 1;
                     open = Some(Open { key: block, index, part: content.len(), text: String::new() });
@@ -1642,6 +1850,10 @@ impl ConversationHost {
                 current.text.push_str(&delta);
                 self.append_said(lane, &delta, opened_new, true);
                 self.doing_words(lane, "Writing", &current.text, &mut told);
+                if opened_new || parts_synced_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(400)) {
+                    parts_synced_at = Some(Instant::now());
+                    self.sync_active_parts(lane, &content, part_base, Some((current.part, &current.text)), &in_flight_tools, &tool_summaries);
+                }
                 emit(json!({ "type": "text_delta", "contentIndex": current.index, "delta": delta }));
             }
             PassEvent::ToolStart { id: tool, name, args } => {
@@ -1649,21 +1861,26 @@ impl ConversationHost {
                     return;
                 }
                 close_block(&mut open, &mut content, emit);
+                last_text_closed_at = None;
                 thinking = None;
                 tools.insert(tool.clone(), (name.clone(), content.len()));
+                in_flight_tools.insert(tool.clone());
                 // The widget in the desktop's bar says what the ghost is doing: the call's description, or that it asks.
                 self.doing(lane, Some(text::prefix(&crate::turn::call_shown(&name, &args), 200).to_string()));
                 content.push(AssistantPart::ToolCall { id: tool.clone(), name: name.clone(), arguments: args.clone(), failed: false, output: None });
+                self.sync_active_parts(lane, &content, part_base, None, &in_flight_tools, &tool_summaries);
                 emit(json!({ "type": "tool_execution_start", "id": tool, "toolName": name, "arguments": args, "cwd": cwd }));
             }
             PassEvent::ToolUpdate { id: tool, output } => {
                 if let Some(summary) = tail(&output).filter(|_| tools.contains_key(&tool)) {
+                    tool_summaries.insert(tool.clone(), summary.clone());
                     emit(json!({ "type": "tool_execution_update", "id": tool, "summary": summary }));
                 }
             }
             PassEvent::ToolEnd { id: tool, is_error, output } => {
                 let Some((name, part)) = tools.get(&tool).cloned() else { return };
-                self.doing(lane, None);
+                in_flight_tools.remove(&tool);
+                tool_summaries.remove(&tool);
                 let mut event = json!({ "type": "tool_execution_end", "id": tool, "toolName": name, "isError": is_error });
                 if let Some(summary) = tail(&output) {
                     event["summary"] = json!(summary);
@@ -1671,10 +1888,24 @@ impl ConversationHost {
                 // The whole of what the call returned, as the model is given it.
                 event["output"] = json!(output);
                 let mut tool_command: Option<String> = None;
+                let mut tool_args = Value::Null;
                 if let AssistantPart::ToolCall { arguments, failed, output: logged, .. } = &mut content[part] {
                     *failed = is_error;
                     tool_command = arguments["command"].as_str().map(str::to_string);
+                    tool_args = arguments.clone();
                     *logged = Some(output.clone());
+                }
+                if looks_like_background_launch(&name, &tool_args, &output, is_error) {
+                    let label = crate::turn::call_shown(&name, &tool_args);
+                    if !bg_tasks.iter().any(|existing| existing == &label) {
+                        if bg_tasks.len() >= 8 {
+                            bg_tasks.remove(0);
+                        }
+                        bg_tasks.push(label);
+                    }
+                }
+                if in_flight_tools.is_empty() {
+                    self.doing(lane, waiting_doing(&bg_tasks));
                 }
                 emit(event);
                 if !is_error && let Some(cmd) = tool_command.as_deref() {
@@ -1749,16 +1980,52 @@ impl ConversationHost {
                         removed: change.removed,
                     });
                 }
+                self.sync_active_parts(lane, &content, part_base, None, &in_flight_tools, &tool_summaries);
+            }
+            PassEvent::Notice { text: label, detail, failed } => {
+                if label.trim().is_empty() {
+                    return;
+                }
+                close_block(&mut open, &mut content, emit);
+                last_text_closed_at = None;
+                thinking = None;
+                bg_tasks.retain(|task| !label.starts_with(task));
+                let mut event = json!({ "type": "notice", "text": label });
+                if let Some(d) = detail.as_deref().filter(|s| !s.is_empty()) {
+                    event["detail"] = json!(d);
+                }
+                if failed {
+                    event["failed"] = Value::Bool(true);
+                }
+                emit(event);
+                content.push(AssistantPart::Notice { text: label, detail, failed });
+                self.sync_active_parts(lane, &content, part_base, None, &in_flight_tools, &tool_summaries);
+                self.announce();
+            }
+            PassEvent::StepEnd => {
+                if close_block(&mut open, &mut content, emit) {
+                    last_text_closed_at = Some(Instant::now());
+                    self.sync_active_parts(lane, &content, part_base, None, &in_flight_tools, &tool_summaries);
+                    if in_flight_tools.is_empty() {
+                        self.doing(lane, waiting_doing(&bg_tasks));
+                    }
+                    self.announce();
+                }
             }
             // The harness took a queued message into its turn: it is no longer queued, and is the owner's message of
             // the stream and the log from here, as a follow-up between passes is.
             PassEvent::Taken(text) => {
                 close_block(&mut open, &mut content, emit);
+                last_text_closed_at = None;
                 thinking = None;
                 taken.push((content.len(), text.clone()));
+                part_base = content.len();
                 let queue = {
                     let mut state = self.inner.state.lock().unwrap();
                     state.active.get_mut(lane).map(|active| {
+                        active.said.clear();
+                        active.question_said.clear();
+                        active.parts.clear();
                         for list in [&mut active.follow_ups, &mut active.steering] {
                             if let Some(at) = list.iter().position(|queued| *queued == text) {
                                 list.remove(at);
@@ -1871,13 +2138,14 @@ impl ConversationHost {
                     match entries.iter().rev().find(|entry| {
                         entry.lane_id() == lane && matches!(entry, LogEntry::Assistant { .. } | LogEntry::Command { excluded: false, .. })
                     }) {
-                        Some(LogEntry::Assistant { content, .. }) => {
-                            let texts: Vec<&str> = content
-                                .iter()
-                                .filter_map(|part| if let AssistantPart::Text { text } = part { Some(text.as_str()) } else { None })
-                                .collect();
-                            texts.join("\n")
-                        }
+                        Some(LogEntry::Assistant { content, .. }) => content
+                            .iter()
+                            .rev()
+                            .find_map(|part| match part {
+                                AssistantPart::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default(),
                         Some(LogEntry::Command { output, .. }) => output.clone(),
                         _ => String::new(),
                     }
@@ -2123,6 +2391,9 @@ impl ConversationHost {
                     });
                     if !a.said.is_empty() {
                         entry["said"] = json!(a.said);
+                    }
+                    if !a.parts.is_empty() {
+                        entry["parts"] = Value::Array(a.parts.clone());
                     }
                     if a.question.is_some() && !a.question_said.is_empty() {
                         entry["questionSaid"] = json!(a.question_said);

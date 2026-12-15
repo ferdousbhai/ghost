@@ -413,6 +413,23 @@ fn show_renders_tool_calls_hook_messages_and_an_empty_conversation() {
 }
 
 #[test]
+fn show_renders_notice_parts_between_outputs() {
+    let daemon = answering(json!({ "total": 1, "truncated": false, "readThrough": null, "messages": [
+        { "role": "assistant", "content": [
+            { "type": "text", "text": "Build kicked off." },
+            { "type": "notice", "text": "cargo test finished", "detail": "12 passed" },
+            { "type": "notice", "text": "deploy failed", "failed": true },
+            { "type": "text", "text": "Tests passed, deploy needs retry." }
+        ] }
+    ] }));
+    let shown = daemon.run(&["show"]);
+    assert_eq!(
+        shown.stdout,
+        "**ghost:**\n\nBuild kicked off.\n> ▸ cargo test finished\n```\n12 passed\n```\n> ▸ deploy failed ✗\nTests passed, deploy needs retry.\n"
+    );
+}
+
+#[test]
 fn show_search_encodes_query_and_renders_offsets_for_context_jumps() {
     let daemon = answering(json!({
         "query": "blue bottle",
@@ -1051,6 +1068,31 @@ fn say_starts_each_text_block_on_its_own_paragraph() {
     ]);
     assert_eq!(daemon.run(&["say", "why", "-q"]).stdout, "I'll check the log.\n\nIt failed at 3am.\n");
     assert_eq!(daemon.run(&["say", "why"]).stdout, "I'll check the log.\n\nIt failed at 3am.\n");
+}
+
+#[test]
+fn say_prints_notice_events_on_stderr_and_keeps_stdout_prose_only() {
+    let daemon = turn_daemon(vec![
+        json!({ "type": "start" }),
+        json!({ "type": "pass" }),
+        json!({ "type": "text_start", "contentIndex": 0 }),
+        json!({ "type": "text_delta", "contentIndex": 0, "delta": "Started the build." }),
+        json!({ "type": "text_end", "contentIndex": 0 }),
+        json!({ "type": "notice", "text": "cargo test finished", "detail": "ok: 12", "failed": false }),
+        json!({ "type": "notice", "text": "lint failed", "failed": true }),
+        json!({ "type": "text_start", "contentIndex": 1 }),
+        json!({ "type": "text_delta", "contentIndex": 1, "delta": "Build passed; lint needs a fix." }),
+        json!({ "type": "done" }),
+    ]);
+    let human = daemon.run(&["say", "ship"]);
+    assert_eq!(human.code, 0);
+    assert_eq!(human.stdout, "Started the build.\n\nBuild passed; lint needs a fix.\n");
+    assert_eq!(human.stderr, "▸ cargo test finished\nok: 12\n✗ lint failed\n");
+
+    let quiet = daemon.run(&["say", "ship", "-q"]);
+    assert_eq!(quiet.code, 0);
+    assert_eq!(quiet.stdout, "Started the build.\n\nBuild passed; lint needs a fix.\n");
+    assert_eq!(quiet.stderr, "");
 }
 
 #[test]

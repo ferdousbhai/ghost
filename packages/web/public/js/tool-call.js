@@ -56,6 +56,8 @@ export function toolKind(toolName) {
   if (toolName === "read_file") return "read";
   if (toolName === "write_file" || toolName === "edit_file") return "edit";
   if (toolName === "search_web" || toolName === "WebFetch") return "search";
+  if (["invoke_subagent", "Agent", "Task", "manage_subagents", "define_subagent"].includes(toolName)) return "subagent";
+  if (["manage_task", "schedule", "run_workflow", "swarm", "Monitor"].includes(toolName)) return "task";
   return "tool";
 }
 

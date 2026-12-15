@@ -1467,7 +1467,7 @@ async function send(host, message, unlock, opts = {}) {
     }
     // Words mean the ghost is answering, and a stop hook runs once the reply is complete: neither needs a busy line.
     if (ev.type === "text_start" || ev.type === "text_delta" || (ev.type === "hook_start" && ev.event === "session_stop")) mine.quiet = true;
-    else if (["pass", "thinking", "tool_execution_start", "owner_message", "question"].includes(ev.type)) mine.quiet = false;
+    else if (["pass", "thinking", "tool_execution_start", "text_end", "notice", "owner_message", "question"].includes(ev.type)) mine.quiet = false;
     if (!mine.shown) return; // Drained off screen: the transcript shows it when read again.
     if (ev.type === "queue") showQueue(ev.followUp || [], ev.steering || []);
     else if (ev.type === "start" || ev.type === "question" || ev.type === "question_answered") { drawMeta(); scheduleDraw(); }

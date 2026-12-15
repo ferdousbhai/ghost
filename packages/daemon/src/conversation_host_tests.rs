@@ -1913,3 +1913,112 @@ fn sequential_questions_scope_question_said_and_drafts_per_decision_and_exclude_
     assert!(seen.iter().any(|e| e["type"] == "draft" && e["drafts"] == json!([])));
     assert_eq!(seen.last().unwrap()["type"], "done");
 }
+
+#[test]
+fn multi_output_turn_exposes_live_parts_updates_waiting_doing_alerts_with_latest_output_and_logs_idle_wakeups() {
+    struct BgAnswerer {
+        gate: Gate,
+        idle_sink: Mutex<Option<crate::turn::IdleSink>>,
+    }
+    impl Answerer for BgAnswerer {
+        fn set_idle_sink(&self, sink: crate::turn::IdleSink) {
+            *self.idle_sink.lock().unwrap() = Some(sink);
+        }
+        fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> std::result::Result<(), String> {
+            on_event(PassEvent::ToolStart {
+                id: "bg1".into(),
+                name: "bash".into(),
+                args: json!({ "command": "cargo test", "description": "Cargo test" }),
+            });
+            on_event(PassEvent::ToolEnd {
+                id: "bg1".into(),
+                is_error: false,
+                output: "Command is still running in the background as task cmd-1.".into(),
+            });
+            on_event(PassEvent::Text { block: "m1".into(), delta: format!("Started tests.\n{}", "x".repeat(320)) });
+            on_event(PassEvent::StepEnd);
+            let _ = self.gate.hold(&input.abort);
+            on_event(PassEvent::Notice { text: "Cargo test finished".into(), detail: Some("42 passed".into()), failed: false });
+            on_event(PassEvent::Text { block: "m2".into(), delta: "All 42 tests passed.".into() });
+            Ok(())
+        }
+    }
+
+    let home = Scratch::new();
+    let gate = Gate::default();
+    let answerer = Arc::new(BgAnswerer { gate: gate.clone(), idle_sink: Mutex::new(None) });
+    let alerts = Seen::new();
+    let kept = alerts.clone();
+    let push = crate::push::Push::with_sender(
+        home.root.join("push.json"),
+        Logger::silent(),
+        Box::new(move |_, alert| {
+            kept.push(alert.clone());
+            crate::push::Sent::Delivered
+        }),
+    );
+    push.subscribe(
+        crate::push::Subscription::parse(&json!({
+            "endpoint": "https://fcm.googleapis.com/fcm/send/phone",
+            "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+            "vapidKey": "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut opts = home.options(None);
+    opts.push = push;
+    opts.answerer = Some(answerer.clone());
+    let host = ConversationHost::new(opts);
+
+    let admitted = host.admit_turn("Run the suite").unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let handle = std::thread::spawn(move || {
+        admitted.run(Arc::new(move |ev| sink.lock().unwrap().push(ev)));
+    });
+
+    // Wait until StepEnd has closed Output #1 and transitioned `doing` from "Writing: …" to "Waiting on Cargo test…".
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mid_conv = loop {
+        let conv = conversation(&host);
+        if conv["activeLanes"][0]["doing"].as_str() == Some("Waiting on Cargo test…") {
+            break conv;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for waiting-doing state: {conv}");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let live_parts = mid_conv["activeLanes"][0]["parts"].as_array().expect("live parts");
+    assert_eq!(live_parts.len(), 2);
+    assert_eq!(live_parts[0]["type"], "toolCall");
+    assert_eq!(live_parts[1]["type"], "text");
+    assert!(live_parts[1]["text"].as_str().unwrap().starts_with("Started tests."));
+
+    gate.release();
+    handle.join().unwrap();
+
+    // Push alert carries the final output ("All 42 tests passed."), NOT the first 280 chars of Output #1.
+    let first_alert = alerts.wait("turn alert", |seen| !seen.is_empty());
+    assert_eq!(first_alert[0]["body"], "All 42 tests passed.");
+
+    // Unread preview also uses the latest output, and the transcript retains Output #1, Notice, and Output #2.
+    let conv_after = conversation(&host);
+    assert_eq!(conv_after["unreadLanes"][0]["preview"], "All 42 tests passed.");
+
+    // Mark read, then fire an unsolicited post-`end_turn` idle wakeup via `idle_sink`.
+    host.mark_read(clock::now_ms()).unwrap();
+    assert_eq!(conversation(&host)["unread"], false);
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let idle = answerer.idle_sink.lock().unwrap().clone().expect("idle sink registered");
+    idle(
+        "main",
+        vec![AssistantPart::Notice { text: "Dev server stopped".into(), detail: None, failed: true }, AssistantPart::text("Dev server exited.")],
+    );
+
+    let after_idle = conversation(&host);
+    assert_eq!(after_idle["unread"], true);
+    assert_eq!(after_idle["unreadLanes"][0]["preview"], "Dev server exited.");
+    let second_alert = alerts.wait("idle alert", |seen| seen.len() >= 2);
+    assert_eq!(second_alert[1]["body"], "Dev server exited.");
+}

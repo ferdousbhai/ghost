@@ -494,6 +494,10 @@ impl Answerer for GhostAnswerer {
         }
     }
 
+    fn set_idle_sink(&self, sink: crate::turn::IdleSink) {
+        self.agy.set_idle_sink(sink);
+    }
+
     fn answering(&self) -> Option<Answering> {
         let chosen = self.named.lock().unwrap().clone();
         match classify(chosen.as_deref()) {

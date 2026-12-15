@@ -709,6 +709,15 @@ pub enum PassEvent {
         is_error: bool,
         output: String,
     },
+    /// A milestone between assistant outputs (background task completion, compaction, or agent notice).
+    Notice {
+        text: String,
+        detail: Option<String>,
+        failed: bool,
+    },
+    /// One model response step finished (e.g. `agy` ACP `usage_update`), closing any open prose block
+    /// so clients see the boundary while background work or another step continues.
+    StepEnd,
     /// What a request to the model cost, as its server counted it.
     Usage(Usage),
     /// The harness took this queued message, which the owner steered ([`Steer`]), into its running turn:
@@ -1012,6 +1021,7 @@ pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Val
                         AssistantPart::Thinking { .. }
                         | AssistantPart::Handoff { .. }
                         | AssistantPart::Change { .. }
+                        | AssistantPart::Notice { .. }
                         | AssistantPart::Sources { .. } => {}
                     }
                 }
@@ -1371,10 +1381,16 @@ pub(crate) fn write_ndjson_line(
     guard.flush().map_err(|e| format!("Failed flushing {label} stdin: {e}"))
 }
 
+/// Callback invoked when a persistent CLI session emits unsolicited assistant output while idle
+/// (e.g. an `agy` daemon task or background cron waking the session after `end_turn`).
+pub type IdleSink = std::sync::Arc<dyn Fn(&str, Vec<crate::conversation_log::AssistantPart>) + Send + Sync>;
+
 /// What answers a ghost's turns and decision-model requests.
 pub trait Answerer: Send + Sync {
     /// One pass; an error is the message the turn reports.
     fn turn(&self, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String>;
+    /// Register a callback invoked when a persistent CLI session emits unsolicited output while idle.
+    fn set_idle_sink(&self, _sink: IdleSink) {}
     /// What a turn would be answered by now; None when nothing here can answer one.
     fn answering(&self) -> Option<Answering> {
         Some(Answering::default())

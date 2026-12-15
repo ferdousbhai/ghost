@@ -246,3 +246,30 @@ button.bar-source-pill:hover { background: alpha(@om_accent, 0.14); color: @om_t
 button.bar-source-pill:hover .bar-source-arrow { color: @om_accent; }
 .bar-source-also { color: @om_dim_text; font-size: 0.86em; margin-top: 2px; }
 .bar-source-rest { margin-top: 6px; }
+
+/* Collapsible inline work rows between and above assistant prose outputs. */
+.bar-work { color: @om_dim_text; font-size: 0.82em; margin: 2px 0; }
+.bar-work.failed .bar-work-summary { color: @om_danger; }
+.bar-work-summary { color: alpha(@om_text, 0.58); }
+.bar-work-answer { color: @om_accent; font-weight: 600; }
+.bar-work-body {
+  margin-top: 4px;
+  margin-left: 6px;
+  padding-left: 10px;
+  border-left: 2px solid alpha(@om_text, 0.12);
+}
+.bar-work-glyph { font-weight: 600; min-width: 12px; }
+.bar-work-step-label { color: alpha(@om_text, 0.78); font-size: 0.96em; }
+.bar-work-detail {
+  color: alpha(@om_text, 0.62);
+  font-family: monospace;
+  font-size: 0.9em;
+  background: alpha(@om_text, 0.04);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+.bar-work-detail-prose {
+  color: alpha(@om_text, 0.65);
+  font-size: 0.94em;
+  line-height: 1.4;
+}

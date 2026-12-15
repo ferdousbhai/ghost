@@ -272,6 +272,14 @@ impl Turn {
                 "✓ Answered".to_string()
             };
             ctx.err(&format!("{}\n", dim(&note, tty)));
+        } else if kind == "notice" {
+            if let Some(label) = text("text").map(str::trim).filter(|s| !s.is_empty()) {
+                let mark = if event.get("failed") == Some(&Value::Bool(true)) { "✗" } else { "▸" };
+                ctx.err(&format!("{}\n", dim(&format!("{mark} {label}"), tty)));
+                if let Some(detail) = text("detail").map(str::trim_end).filter(|s| !s.is_empty()) {
+                    ctx.err(&format!("{}\n", dim(detail, tty)));
+                }
+            }
         } else if kind == "tool_execution_end" && !self.owner_command {
             let name = tool_name(event);
             let quiet_tool = matches!(name, "question" | "ask_question" | "update_steps") && event.get("isError") != Some(&Value::Bool(true));

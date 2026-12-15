@@ -15,11 +15,12 @@
 //!   form requests (`ask_question`), pausing mid-turn and resuming in-place
 //!   across `ghost-bar`, the Omarchy widget, `summonghost.com`, and `ghost`.
 use crate::abort::Abort;
+use crate::conversation_log::AssistantPart;
 use crate::env::{Env, var, which};
 use crate::turn::{
-    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput, Usage,
-    b64_standard, extract_attachment_names, read_json_line_deadline, read_session_file, remove_session_file, shutdown_child_group,
-    spawn_cancel_watchdog, spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
+    Answering, CANCEL_GRACE, CONTROL_TIMEOUT, ElicitationReply, IdleSink, LanePool, MODELS_TIMEOUT, NO_MODEL, OwnerQuestion, PassEvent, PassInput,
+    Usage, b64_standard, call_shown, extract_attachment_names, read_session_file, remove_session_file, shutdown_child_group, spawn_cancel_watchdog,
+    spawn_retry, spawn_stderr_drain, write_ndjson_line, write_session_file,
 };
 use crate::xdg::documents_dir;
 use serde_json::{Value, json};
@@ -27,10 +28,16 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// How long an idle post-`end_turn` wakeup waits with no in-flight tools or new chunks before flushing to the log.
+const IDLE_FLUSH_QUIET: Duration = Duration::from_millis(if cfg!(test) { 120 } else { 1_500 });
+/// Maximum detail snippet attached to a follow-up background-task completion notice.
+const NOTICE_DETAIL_MAX: usize = 1_600;
 
 /// Sidecar inside `conversation/` holding the `agy` ACP session UUID for resume.
 pub const SESSION_FILE: &str = ".agy-session";
@@ -310,6 +317,457 @@ impl AcpMeta {
     }
 }
 
+/// Routes incoming JSON-RPC frames from `agy acp`'s persistent stdout reader thread to whichever
+/// `call_control` or `run_prompt` is currently active, or to idle wakeup handling between turns.
+///
+/// `dispatch` serializes idle handling across the reader thread and `ActiveRoute::drop` so frames
+/// already buffered in the active channel right after a response (such as an immediate
+/// `usage_update` after `session/new` or a post-`end_turn` daemon wakeup) are drained in strict
+/// FIFO order without ever being dropped.
+struct StdoutRouter {
+    inner: Mutex<RouterInner>,
+    dispatch: Mutex<()>,
+    stdin: Weak<Mutex<ChildStdin>>,
+    meta: Arc<Mutex<AcpMeta>>,
+    idle: Arc<IdleState>,
+}
+
+#[derive(Default)]
+struct RouterInner {
+    active: Option<mpsc::Sender<Value>>,
+    eof: bool,
+}
+
+struct ActiveRoute {
+    router: Arc<StdoutRouter>,
+    rx: mpsc::Receiver<Value>,
+}
+
+impl ActiveRoute {
+    fn recv(&self) -> Result<Value, mpsc::RecvError> {
+        self.rx.recv()
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<Value, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+impl Drop for ActiveRoute {
+    fn drop(&mut self) {
+        let _serial = self.router.dispatch.lock().unwrap();
+        self.router.inner.lock().unwrap().active = None;
+        while let Ok(leftover) = self.rx.try_recv() {
+            self.router.dispatch_unclaimed(&leftover);
+        }
+    }
+}
+
+impl StdoutRouter {
+    fn new(stdin: Weak<Mutex<ChildStdin>>, meta: Arc<Mutex<AcpMeta>>, idle: Arc<IdleState>) -> Self {
+        Self { inner: Mutex::new(RouterInner::default()), dispatch: Mutex::new(()), stdin, meta, idle }
+    }
+
+    fn acquire(self: &Arc<Self>) -> ActiveRoute {
+        let _serial = self.dispatch.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.eof {
+            inner.active = Some(tx);
+        }
+        drop(inner);
+        ActiveRoute { router: self.clone(), rx }
+    }
+
+    fn try_forward(&self, msg: Value) -> Option<Value> {
+        let mut inner = self.inner.lock().unwrap();
+        match inner.active.as_ref() {
+            Some(tx) => match tx.send(msg) {
+                Ok(()) => None,
+                Err(mpsc::SendError(unsent)) => {
+                    inner.active = None;
+                    Some(unsent)
+                }
+            },
+            None => Some(msg),
+        }
+    }
+
+    /// Route one frame from the stdout reader thread: forward to the active caller if present,
+    /// otherwise handle it in strict FIFO order under `dispatch`.
+    fn route_from_reader(&self, msg: Value) {
+        let Some(msg) = self.try_forward(msg) else { return };
+        let _serial = self.dispatch.lock().unwrap();
+        let Some(msg) = self.try_forward(msg) else { return };
+        self.dispatch_unclaimed(&msg);
+    }
+
+    fn handle_unclaimed(&self, msg: &Value) {
+        let _serial = self.dispatch.lock().unwrap();
+        self.dispatch_unclaimed(msg);
+    }
+
+    fn dispatch_unclaimed(&self, msg: &Value) {
+        if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
+            if let Some(stdin) = self.stdin.upgrade() {
+                handle_server_request(&stdin, msg);
+            }
+        } else if msg["method"].as_str() == Some("session/update") {
+            let update = &msg["params"]["update"];
+            self.meta.lock().unwrap().ingest_update(update);
+            if update["sessionUpdate"].as_str() != Some("usage_update") {
+                self.idle.ingest(update);
+            }
+        }
+    }
+
+    fn mark_eof(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.eof = true;
+        inner.active = None;
+    }
+}
+
+/// Shared state for translating ACP `session/update` notifications into Ghost [`PassEvent`]s,
+/// both during an active `session/prompt` and during post-`end_turn` idle wakeups.
+#[derive(Default)]
+struct SessionUpdateState {
+    started_tools: HashSet<String>,
+    tool_labels: HashMap<String, String>,
+    ended_tools: HashMap<String, (bool, String)>,
+    question_summaries: HashMap<String, String>,
+    plan_seq: u64,
+}
+
+fn normalize_acp_plan_steps(update: &Value) -> Option<Vec<Value>> {
+    let entries = update["entries"].as_array()?;
+    let steps: Vec<Value> = entries
+        .iter()
+        .filter_map(|entry| {
+            let title = entry["content"].as_str().or_else(|| entry["title"].as_str()).map(str::trim).filter(|s| !s.is_empty())?;
+            let status = match entry["status"].as_str().unwrap_or("pending") {
+                "in_progress" | "inProgress" => "in_progress",
+                "completed" | "done" => "done",
+                "skipped" => "skipped",
+                "failed" => "failed",
+                _ => "pending",
+            };
+            Some(json!({ "title": title, "status": status }))
+        })
+        .collect();
+    (!steps.is_empty()).then_some(steps)
+}
+
+fn extract_notice_text(update: &Value) -> Option<String> {
+    extract_chunk_text(&update["content"])
+        .or_else(|| update["message"].as_str().map(str::to_string))
+        .or_else(|| update["text"].as_str().map(str::to_string))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+impl SessionUpdateState {
+    fn emit_tool_start(&mut self, update: &Value, on_event: &mut dyn FnMut(PassEvent)) -> String {
+        let call_id = update["toolCallId"].as_str().unwrap_or("tool").to_string();
+        if self.started_tools.insert(call_id.clone()) {
+            let raw_name = update["name"].as_str().or_else(|| update["title"].as_str()).unwrap_or("tool");
+            let raw_args = if update["args"].is_object() { &update["args"] } else { &update["rawInput"] };
+            let (name, args) = normalize_tool_call(raw_name, raw_args, update.get("locations"));
+            let label = call_shown(&name, &args);
+            self.tool_labels.insert(call_id.clone(), label);
+            on_event(PassEvent::ToolStart { id: call_id.clone(), name, args });
+        }
+        call_id
+    }
+
+    fn handle(&mut self, update: &Value, on_event: &mut dyn FnMut(PassEvent)) {
+        match update["sessionUpdate"].as_str() {
+            Some("agent_thought_chunk") => {
+                if let Some(delta) = extract_chunk_text(&update["content"]) {
+                    let block = format!("t-{}", update["messageId"].as_str().unwrap_or("thought"));
+                    on_event(PassEvent::Thinking { block, delta });
+                }
+            }
+            Some("agent_message_chunk") => {
+                if let Some(delta) = extract_chunk_text(&update["content"]) {
+                    let block = format!("a-{}", update["messageId"].as_str().unwrap_or("msg"));
+                    on_event(PassEvent::Text { block, delta });
+                }
+            }
+            Some("tool_call") => {
+                self.emit_tool_start(update, on_event);
+            }
+            Some("tool_call_update") => {
+                let call_id = self.emit_tool_start(update, on_event);
+                let status = update["status"].as_str().unwrap_or("");
+                if matches!(status, "completed" | "failed" | "error" | "cancelled") {
+                    let mut output = extract_tool_output(update);
+                    if let Some(summary) = self.question_summaries.remove(&call_id) {
+                        output = summary;
+                    }
+                    let is_error = is_tool_error(update, status);
+                    match self.ended_tools.get(&call_id) {
+                        None => {
+                            self.ended_tools.insert(call_id.clone(), (is_error, output.clone()));
+                            on_event(PassEvent::ToolEnd { id: call_id, is_error, output });
+                        }
+                        // A later terminal update for an already-ended call (e.g. a backgrounded command/subagent
+                        // reporting its final exit) becomes a chronological milestone right where it happened.
+                        Some(prev) if prev.0 != is_error || prev.1 != output => {
+                            self.ended_tools.insert(call_id.clone(), (is_error, output.clone()));
+                            let label = self.tool_labels.get(&call_id).cloned().unwrap_or_else(|| "Background task".to_string());
+                            let verb = if is_error { "failed" } else { "finished" };
+                            let trimmed = output.trim();
+                            let detail = (!trimmed.is_empty()).then(|| crate::text::suffix(trimmed, NOTICE_DETAIL_MAX).to_string());
+                            on_event(PassEvent::Notice { text: format!("{label} {verb}"), detail, failed: is_error });
+                        }
+                        Some(_) => {}
+                    }
+                } else if status == "in_progress" {
+                    let output = extract_tool_output(update);
+                    if !output.is_empty() {
+                        on_event(PassEvent::ToolUpdate { id: call_id, output });
+                    }
+                }
+            }
+            Some("plan") => {
+                if let Some(steps) = normalize_acp_plan_steps(update) {
+                    self.plan_seq += 1;
+                    let id = format!("acp-plan-{}", self.plan_seq);
+                    on_event(PassEvent::ToolStart { id: id.clone(), name: "update_steps".to_string(), args: json!({ "steps": steps }) });
+                    on_event(PassEvent::ToolEnd { id, is_error: false, output: String::new() });
+                }
+            }
+            Some("notice") => {
+                if let Some(text) = extract_notice_text(update) {
+                    on_event(PassEvent::Notice { text, detail: None, failed: false });
+                }
+            }
+            Some("compaction_update") => {
+                let status = update["status"].as_str().unwrap_or("completed");
+                if matches!(status, "" | "completed" | "done") {
+                    on_event(PassEvent::Notice { text: "Context compacted".to_string(), detail: None, failed: false });
+                }
+            }
+            Some("usage_update") => {
+                on_event(PassEvent::StepEnd);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct IdleBuffer {
+    translator: SessionUpdateState,
+    content: Vec<AssistantPart>,
+    open_text: Option<(String, usize)>,
+    open_thinking: Option<usize>,
+    tool_parts: HashMap<String, usize>,
+    in_flight_tools: HashSet<String>,
+    last_activity: Option<Instant>,
+    flusher_running: bool,
+    closed: bool,
+}
+
+impl IdleBuffer {
+    fn has_publishable(&self) -> bool {
+        self.content.iter().any(|p| match p {
+            AssistantPart::Text { text } => !text.trim().is_empty(),
+            AssistantPart::ToolCall { .. } | AssistantPart::Notice { .. } => true,
+            _ => false,
+        })
+    }
+
+    fn apply_event(&mut self, event: PassEvent) {
+        match event {
+            PassEvent::Thinking { delta, .. } => {
+                if delta.is_empty() {
+                    return;
+                }
+                self.open_text = None;
+                match self.open_thinking.and_then(|idx| self.content.get_mut(idx)) {
+                    Some(AssistantPart::Thinking { text }) => text.push_str(&delta),
+                    _ => {
+                        self.open_thinking = Some(self.content.len());
+                        self.content.push(AssistantPart::Thinking { text: delta.trim_start_matches('\n').to_string() });
+                    }
+                }
+            }
+            PassEvent::Text { block, delta } => {
+                if delta.is_empty() {
+                    return;
+                }
+                self.open_thinking = None;
+                let same = self.open_text.as_ref().is_some_and(|(key, _)| *key == block);
+                if !same {
+                    let idx = self.content.len();
+                    self.content.push(AssistantPart::text(""));
+                    self.open_text = Some((block, idx));
+                }
+                if let Some((_, idx)) = &self.open_text
+                    && let Some(AssistantPart::Text { text }) = self.content.get_mut(*idx)
+                {
+                    text.push_str(&delta);
+                }
+            }
+            PassEvent::ToolStart { id, name, args } => {
+                self.open_text = None;
+                self.open_thinking = None;
+                let idx = self.content.len();
+                self.tool_parts.insert(id.clone(), idx);
+                self.in_flight_tools.insert(id.clone());
+                self.content.push(AssistantPart::ToolCall { id, name, arguments: args, failed: false, output: None });
+            }
+            PassEvent::ToolUpdate { .. } => {}
+            PassEvent::ToolEnd { id, is_error, output } => {
+                self.in_flight_tools.remove(&id);
+                if let Some(&idx) = self.tool_parts.get(&id)
+                    && let Some(AssistantPart::ToolCall { failed, output: logged, .. }) = self.content.get_mut(idx)
+                {
+                    *failed = is_error;
+                    *logged = Some(output);
+                }
+            }
+            PassEvent::Notice { text, detail, failed } => {
+                self.open_text = None;
+                self.open_thinking = None;
+                self.content.push(AssistantPart::Notice { text, detail, failed });
+            }
+            PassEvent::StepEnd => {
+                self.open_text = None;
+                self.open_thinking = None;
+            }
+            PassEvent::Usage(_) | PassEvent::Taken(_) => {}
+        }
+    }
+
+    fn take_publishable(&mut self) -> Option<Vec<AssistantPart>> {
+        let publishable = self.has_publishable();
+        let parts = std::mem::take(&mut self.content);
+        self.translator = SessionUpdateState::default();
+        self.open_text = None;
+        self.open_thinking = None;
+        self.tool_parts.clear();
+        self.in_flight_tools.clear();
+        self.last_activity = None;
+        publishable.then_some(parts)
+    }
+
+    fn clear(&mut self) {
+        self.content.clear();
+        self.translator = SessionUpdateState::default();
+        self.open_text = None;
+        self.open_thinking = None;
+        self.tool_parts.clear();
+        self.in_flight_tools.clear();
+        self.last_activity = None;
+    }
+}
+
+/// Accumulates unsolicited post-`end_turn` `session/update` frames from a warm `agy acp` session
+/// (e.g. a daemon task or background cron waking the agent) and flushes them cleanly into the host log.
+struct IdleState {
+    lane: String,
+    sink: Arc<Mutex<Option<IdleSink>>>,
+    buf: Mutex<IdleBuffer>,
+    cv: Condvar,
+}
+
+impl IdleState {
+    fn new(lane: String, sink: Arc<Mutex<Option<IdleSink>>>) -> Self {
+        Self { lane, sink, buf: Mutex::new(IdleBuffer::default()), cv: Condvar::new() }
+    }
+
+    fn ingest(self: &Arc<Self>, update: &Value) {
+        let mut buf = self.buf.lock().unwrap();
+        if buf.closed {
+            return;
+        }
+        let mut events = Vec::new();
+        buf.translator.handle(update, &mut |ev| events.push(ev));
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            buf.apply_event(ev);
+        }
+        buf.last_activity = Some(Instant::now());
+        self.cv.notify_all();
+        if buf.has_publishable() && !buf.flusher_running {
+            buf.flusher_running = true;
+            let state = self.clone();
+            std::thread::spawn(move || state.flush_loop());
+        }
+    }
+
+    fn flush_loop(&self) {
+        let drained = {
+            let mut buf = self.buf.lock().unwrap();
+            loop {
+                if buf.closed || !buf.has_publishable() {
+                    buf.flusher_running = false;
+                    return;
+                }
+                if !buf.in_flight_tools.is_empty() {
+                    buf = self.cv.wait(buf).unwrap();
+                    continue;
+                }
+                let elapsed = buf.last_activity.map_or(IDLE_FLUSH_QUIET, |at| at.elapsed());
+                if elapsed >= IDLE_FLUSH_QUIET {
+                    let taken = buf.take_publishable();
+                    buf.flusher_running = false;
+                    break taken;
+                }
+                let remaining = IDLE_FLUSH_QUIET - elapsed;
+                let (next_buf, _) = self.cv.wait_timeout(buf, remaining).unwrap();
+                buf = next_buf;
+            }
+        };
+        if let Some(parts) = drained {
+            self.deliver(parts);
+        }
+    }
+
+    fn deliver(&self, parts: Vec<AssistantPart>) {
+        let sink = self.sink.lock().unwrap().clone();
+        if let Some(sink) = sink {
+            sink(&self.lane, parts);
+        }
+    }
+
+    fn flush(&self) {
+        let drained = {
+            let mut buf = self.buf.lock().unwrap();
+            let taken = buf.take_publishable();
+            self.cv.notify_all();
+            taken
+        };
+        if let Some(parts) = drained {
+            self.deliver(parts);
+        }
+    }
+
+    fn flush_and_close(&self) {
+        let drained = {
+            let mut buf = self.buf.lock().unwrap();
+            buf.closed = true;
+            let taken = buf.take_publishable();
+            self.cv.notify_all();
+            taken
+        };
+        if let Some(parts) = drained {
+            self.deliver(parts);
+        }
+    }
+
+    fn discard(&self) {
+        let mut buf = self.buf.lock().unwrap();
+        buf.clear();
+        self.cv.notify_all();
+    }
+}
+
 /// Persistent `agy acp` stdio JSON-RPC client owned by [`AgyAnswerer`].
 struct AcpClient {
     agent_path: PathBuf,
@@ -318,7 +776,9 @@ struct AcpClient {
     child: Child,
     pid: u32,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
-    stdout: BufReader<ChildStdout>,
+    router: Arc<StdoutRouter>,
+    idle: Arc<IdleState>,
+    stdout_thread: Option<JoinHandle<()>>,
     stderr_tail: Arc<Mutex<String>>,
     stderr_thread: Option<JoinHandle<()>>,
     /// Request ids, shared with what steers a message into the running turn from another thread.
@@ -333,7 +793,15 @@ struct AcpClient {
 }
 
 impl AcpClient {
-    fn spawn(agent: &Path, cwd: &Path, documents: &Path, env: &Env, meta: &Arc<Mutex<AcpMeta>>) -> Result<Self, String> {
+    fn spawn(
+        lane: &str,
+        agent: &Path,
+        cwd: &Path,
+        documents: &Path,
+        env: &Env,
+        meta: &Arc<Mutex<AcpMeta>>,
+        idle_sink: Arc<Mutex<Option<IdleSink>>>,
+    ) -> Result<Self, String> {
         let mut child_env = env.clone();
         if !child_env.contains_key(crate::sources::VARIABLE) {
             child_env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(cwd).to_string_lossy().into_owned());
@@ -348,10 +816,37 @@ impl AcpClient {
 
         let mut child = spawn_retry(&mut cmd).map_err(|e| format!("Could not start `{} acp`: {e}", agent.display()))?;
         let pid = child.id();
-        let stdin = child.stdin.take().ok_or_else(|| "ACP stdin unavailable.".to_string())?;
+        let stdin = Arc::new(Mutex::new(child.stdin.take().ok_or_else(|| "ACP stdin unavailable.".to_string())?));
         let stdout = child.stdout.take().ok_or_else(|| "ACP stdout unavailable.".to_string())?;
         let stderr = child.stderr.take().ok_or_else(|| "ACP stderr unavailable.".to_string())?;
         let (stderr_tail, stderr_thread) = spawn_stderr_drain(stderr);
+
+        let idle = Arc::new(IdleState::new(lane.to_string(), idle_sink));
+        let router = Arc::new(StdoutRouter::new(Arc::downgrade(&stdin), meta.clone(), idle.clone()));
+        let stdout_thread = {
+            let router = router.clone();
+            let idle = idle.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                                continue;
+                            }
+                            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else { continue };
+                            router.route_from_reader(msg);
+                        }
+                    }
+                }
+                router.mark_eof();
+                idle.flush();
+            })
+        };
 
         let mut client = Self {
             agent_path: agent.to_path_buf(),
@@ -359,8 +854,10 @@ impl AcpClient {
             documents_dir: documents.to_path_buf(),
             child,
             pid,
-            stdin: Some(Arc::new(Mutex::new(stdin))),
-            stdout: BufReader::new(stdout),
+            stdin: Some(stdin),
+            router,
+            idle,
+            stdout_thread: Some(stdout_thread),
             stderr_tail,
             stderr_thread: Some(stderr_thread),
             next_id: Arc::new(AtomicU64::new(0)),
@@ -386,7 +883,6 @@ impl AcpClient {
                     "version": crate::VERSION,
                 },
             }),
-            meta,
             None,
         )?;
         Ok(client)
@@ -407,50 +903,38 @@ impl AcpClient {
         Ok(id)
     }
 
-    fn read_message(&mut self) -> Result<Option<Value>, String> {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match self.stdout.read_line(&mut line) {
-                Ok(0) => return Ok(None),
-                Ok(_) => {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() || !trimmed.starts_with('{') {
-                        continue;
-                    }
-                    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
-                        return Ok(Some(value));
-                    }
-                }
-                Err(err) => return Err(format!("Failed reading `agy acp` output: {err}")),
-            }
-        }
-    }
-
     fn last_stderr_line(&self) -> String {
         let tail = self.stderr_tail.lock().unwrap();
         tail.trim().lines().last().unwrap_or("").trim().to_string()
     }
 
-    fn call_control(&mut self, method: &str, params: Value, meta: &Arc<Mutex<AcpMeta>>, abort: Option<&Abort>) -> Result<Value, String> {
+    fn call_control(&mut self, method: &str, params: Value, abort: Option<&Abort>) -> Result<Value, String> {
+        let route = self.router.acquire();
         let req_id = self.send_request(method, params)?;
-        let stdin = self.stdin_arc()?;
-        let deadline = std::time::Instant::now() + CONTROL_TIMEOUT;
+        let deadline = Instant::now() + CONTROL_TIMEOUT;
         loop {
-            let Some(msg) = read_json_line_deadline(&mut self.stdout, "`agy acp`", deadline, abort)? else {
-                let err = self.last_stderr_line();
-                return Err(if err.is_empty() {
-                    format!("`agy acp` closed while handling `{method}`.")
-                } else {
-                    format!("`agy acp` closed while handling `{method}`: {err}")
-                });
-            };
-            if msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null()) {
-                handle_server_request(&stdin, &msg);
-                continue;
+            if abort.is_some_and(Abort::is_aborted) {
+                return Err("Turn aborted.".to_string());
             }
-            if msg["method"].as_str() == Some("session/update") {
-                meta.lock().unwrap().ingest_update(&msg["params"]["update"]);
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("`agy acp` timed out waiting for control response.".to_string());
+            }
+            let wait = (deadline - now).min(Duration::from_millis(100));
+            let msg = match route.recv_timeout(wait) {
+                Ok(msg) => msg,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let err = self.last_stderr_line();
+                    return Err(if err.is_empty() {
+                        format!("`agy acp` closed while handling `{method}`.")
+                    } else {
+                        format!("`agy acp` closed while handling `{method}`: {err}")
+                    });
+                }
+            };
+            if (msg.get("method").is_some() && msg.get("id").is_some_and(|v| !v.is_null())) || msg["method"].as_str() == Some("session/update") {
+                self.router.handle_unclaimed(&msg);
                 continue;
             }
             if msg["id"].as_u64() == Some(req_id) {
@@ -462,11 +946,16 @@ impl AcpClient {
         }
     }
 
-    fn close_session(&mut self, meta: &Arc<Mutex<AcpMeta>>) {
+    fn close_session(&mut self, discard_idle: bool) {
+        if discard_idle {
+            self.idle.discard();
+        } else {
+            self.idle.flush();
+        }
         let Some(sid) = self.session_id.take() else { return };
         self.loaded_persona.clear();
         self.applied_model = None;
-        let _ = self.call_control("session/close", json!({ "sessionId": sid }), meta, None);
+        let _ = self.call_control("session/close", json!({ "sessionId": sid }), None);
     }
 
     fn session_params(&self, persona: &str, session_id: Option<&str>) -> Value {
@@ -506,14 +995,14 @@ impl AcpClient {
         if let Some(open_sid) = &self.session_id
             && (disk_session.as_deref() != Some(open_sid.as_str()) || self.loaded_persona != persona)
         {
-            self.close_session(meta);
+            self.close_session(disk_session.as_deref() != Some(open_sid.as_str()));
         }
 
         if self.session_id.is_none() {
             let mut opened: Option<(String, Value)> = None;
             if let Some(sid) = disk_session {
                 let params = self.session_params(persona, Some(&sid));
-                match self.call_control("session/resume", params, meta, abort) {
+                match self.call_control("session/resume", params, abort) {
                     Ok(res) => {
                         let resolved = res["sessionId"].as_str().filter(|s| !s.is_empty()).unwrap_or(&sid).to_string();
                         opened = Some((resolved, res));
@@ -529,7 +1018,7 @@ impl AcpClient {
                     return Ok(None);
                 }
                 let params = self.session_params(persona, None);
-                let res = self.call_control("session/new", params, meta, abort)?;
+                let res = self.call_control("session/new", params, abort)?;
                 let sid = res["sessionId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -546,7 +1035,7 @@ impl AcpClient {
                 self.loaded_persona = persona.to_string();
                 self.applied_model = None;
                 // Stay in `auto` mode (non-fatal if a minimal test server omits modes).
-                let _ = self.call_control("session/set_mode", json!({ "sessionId": sid, "modeId": "auto" }), meta, abort);
+                let _ = self.call_control("session/set_mode", json!({ "sessionId": sid, "modeId": "auto" }), abort);
             }
         }
 
@@ -555,7 +1044,7 @@ impl AcpClient {
         if desired != self.applied_model {
             let target = desired.as_deref().or(self.default_model_id.as_deref());
             if let Some(model_id) = target
-                && let Err(err) = self.call_control("session/set_model", json!({ "sessionId": sid, "modelId": model_id }), meta, abort)
+                && let Err(err) = self.call_control("session/set_model", json!({ "sessionId": sid, "modelId": model_id }), abort)
             {
                 if !self.has_model_catalog && looks_like_unknown_model(&err) {
                     return Err(AGY_MODEL_LIST_UNREACHABLE.to_string());
@@ -575,6 +1064,9 @@ impl AcpClient {
         meta: &Arc<Mutex<AcpMeta>>,
         on_event: &mut dyn FnMut(PassEvent),
     ) -> Result<bool, String> {
+        // Flush any buffered post-`end_turn` idle wakeup before starting the next user turn so it never bleeds across prompts.
+        self.idle.flush();
+        let route = self.router.acquire();
         let blocks = build_prompt_blocks(&input.cwd, prompt_text);
         let req_id = self.send_request("session/prompt", json!({ "sessionId": session_id, "prompt": blocks }))?;
         let stdin = self.stdin_arc()?;
@@ -617,27 +1109,18 @@ impl AcpClient {
             })
         };
 
-        let mut started_tools: HashSet<String> = HashSet::new();
-        let mut ended_tools: HashSet<String> = HashSet::new();
-        let mut question_summaries: HashMap<String, String> = HashMap::new();
+        let mut updates = SessionUpdateState::default();
         let mut eof_broken = false;
         let mut outcome: Result<(), String> = Ok(());
 
         loop {
-            let msg = match self.read_message() {
-                Ok(Some(msg)) => msg,
-                Ok(None) => {
+            let msg = match route.recv() {
+                Ok(msg) => msg,
+                Err(_) => {
                     eof_broken = true;
                     if !input.abort.is_aborted() {
                         let why = self.last_stderr_line();
                         outcome = Err(if why.is_empty() { "`agy acp` exited unexpectedly during the turn.".to_string() } else { why });
-                    }
-                    break;
-                }
-                Err(err) => {
-                    eof_broken = true;
-                    if !input.abort.is_aborted() {
-                        outcome = Err(err);
                     }
                     break;
                 }
@@ -655,7 +1138,7 @@ impl AcpClient {
                     if let Some(question) = OwnerQuestion::from_elicitation(tool_call_id.clone(), &msg["params"], crate::clock::now_iso()) {
                         match (input.elicit)(question) {
                             ElicitationReply::Accept { content, summary } => {
-                                question_summaries.insert(tool_call_id, summary);
+                                updates.question_summaries.insert(tool_call_id, summary);
                                 let _ = send_rpc_line(
                                     &stdin,
                                     &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "accept", "content": content } }),
@@ -677,41 +1160,7 @@ impl AcpClient {
             if msg["method"].as_str() == Some("session/update") {
                 let update = &msg["params"]["update"];
                 meta.lock().unwrap().ingest_update(update);
-                match update["sessionUpdate"].as_str() {
-                    Some("agent_thought_chunk") => {
-                        if let Some(delta) = extract_chunk_text(&update["content"]) {
-                            let block = format!("t-{}", update["messageId"].as_str().unwrap_or("thought"));
-                            on_event(PassEvent::Thinking { block, delta });
-                        }
-                    }
-                    Some("agent_message_chunk") => {
-                        if let Some(delta) = extract_chunk_text(&update["content"]) {
-                            let block = format!("a-{}", update["messageId"].as_str().unwrap_or("msg"));
-                            on_event(PassEvent::Text { block, delta });
-                        }
-                    }
-                    Some("tool_call") => {
-                        emit_tool_start(update, &mut started_tools, on_event);
-                    }
-                    Some("tool_call_update") => {
-                        let call_id = emit_tool_start(update, &mut started_tools, on_event);
-                        let status = update["status"].as_str().unwrap_or("");
-                        if matches!(status, "completed" | "failed" | "error" | "cancelled") && ended_tools.insert(call_id.clone()) {
-                            let mut output = extract_tool_output(update);
-                            if let Some(summary) = question_summaries.remove(&call_id) {
-                                output = summary;
-                            }
-                            let is_error = is_tool_error(update, status);
-                            on_event(PassEvent::ToolEnd { id: call_id, is_error, output });
-                        } else if status == "in_progress" {
-                            let output = extract_tool_output(update);
-                            if !output.is_empty() {
-                                on_event(PassEvent::ToolUpdate { id: call_id, output });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                updates.handle(update, on_event);
                 continue;
             }
 
@@ -774,23 +1223,13 @@ impl AcpClient {
     }
 }
 
-fn emit_tool_start(update: &Value, started_tools: &mut HashSet<String>, on_event: &mut dyn FnMut(PassEvent)) -> String {
-    let call_id = update["toolCallId"].as_str().unwrap_or("tool").to_string();
-    if started_tools.insert(call_id.clone()) {
-        let raw_name = update["name"].as_str().or_else(|| update["title"].as_str()).unwrap_or("tool");
-        let raw_args = if update["args"].is_object() { &update["args"] } else { &update["rawInput"] };
-        let (name, args) = normalize_tool_call(raw_name, raw_args, update.get("locations"));
-        on_event(PassEvent::ToolStart { id: call_id.clone(), name, args });
-    }
-    call_id
-}
-
 /// A pass's prompts agy has yet to answer, by request id: its own, then each steered message, with its text until
 /// agy takes it.
 type OpenPrompts = Arc<Mutex<Vec<(u64, Option<String>)>>>;
 
 impl Drop for AcpClient {
     fn drop(&mut self) {
+        self.idle.flush_and_close();
         if let (Some(sid), Some(stdin)) = (self.session_id.take(), self.stdin.as_ref()) {
             let _ = send_rpc_line(
                 stdin,
@@ -805,6 +1244,9 @@ impl Drop for AcpClient {
         // Drop stdin first so EOF signals `agy acp` to shut down gracefully.
         self.stdin = None;
         shutdown_child_group(&mut self.child, self.pid, &mut self.stderr_thread);
+        if let Some(thread) = self.stdout_thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -813,12 +1255,17 @@ pub struct AgyBackend {
     env: Env,
     owner_home: PathBuf,
     meta: Arc<Mutex<AcpMeta>>,
+    idle_sink: Arc<Mutex<Option<IdleSink>>>,
     clients: LanePool<AcpClient>,
 }
 
 impl AgyBackend {
     pub fn new(env: Env, owner_home: PathBuf) -> Self {
-        Self { env, owner_home, meta: Arc::new(Mutex::new(AcpMeta::default())), clients: LanePool::default() }
+        Self { env, owner_home, meta: Arc::new(Mutex::new(AcpMeta::default())), idle_sink: Arc::new(Mutex::new(None)), clients: LanePool::default() }
+    }
+
+    pub fn set_idle_sink(&self, sink: IdleSink) {
+        *self.idle_sink.lock().unwrap() = Some(sink);
     }
 
     fn display_name_for(&self, id: &str) -> String {
@@ -834,18 +1281,21 @@ impl AgyBackend {
         meta.names.entry(id.to_string()).or_insert_with(|| id.to_string()).clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_connected<'a>(
         guard: &'a mut Option<AcpClient>,
+        lane: &str,
         agent: &Path,
         cwd: &Path,
         documents: &Path,
         env: &Env,
         meta: &Arc<Mutex<AcpMeta>>,
+        idle_sink: &Arc<Mutex<Option<IdleSink>>>,
     ) -> Result<(&'a mut AcpClient, bool), String> {
         let reuse = guard.as_mut().is_some_and(|c| c.is_alive() && c.agent_path == agent && c.cwd == cwd && c.documents_dir == documents);
         if !reuse {
             *guard = None;
-            let spawned = AcpClient::spawn(agent, cwd, documents, env, meta)?;
+            let spawned = AcpClient::spawn(lane, agent, cwd, documents, env, meta, idle_sink.clone())?;
             *guard = Some(spawned);
         }
         Ok((guard.as_mut().expect("just connected"), reuse))
@@ -871,14 +1321,16 @@ impl AgyBackend {
         let slot = self.clients.slot(&input.lane);
         let mut guard = slot.lock().unwrap();
 
-        let (client, reused) = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
+        let (client, reused) =
+            Self::ensure_connected(&mut guard, &input.lane, &agent, &input.cwd, &documents, &input.env, &self.meta, &self.idle_sink)?;
         let session_id = match client.ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort)) {
             Ok(Some(sid)) => sid,
             Ok(None) => return Err("Could not open an ACP session.".to_string()),
             Err(err) if !input.abort.is_aborted() && (!client.is_alive() || (reused && err == AGY_MODEL_LIST_UNREACHABLE)) => {
                 // Transparently respawn once if an idle ACP subprocess died or was warmed offline with an empty catalog.
                 *guard = None;
-                let (fresh, _) = Self::ensure_connected(&mut guard, &agent, &input.cwd, &documents, &input.env, &self.meta)?;
+                let (fresh, _) =
+                    Self::ensure_connected(&mut guard, &input.lane, &agent, &input.cwd, &documents, &input.env, &self.meta, &self.idle_sink)?;
                 match fresh.ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort)) {
                     Ok(Some(sid)) => sid,
                     Ok(None) => return Err("Could not open an ACP session.".to_string()),
@@ -939,7 +1391,9 @@ impl AgyBackend {
         let documents = documents_dir(&self.env, &self.owner_home);
         let slot = self.clients.slot(crate::lanes::PRIMARY_LANE);
         let mut guard = slot.lock().unwrap();
-        if let Ok((client, _)) = Self::ensure_connected(&mut guard, &agent, cwd, &documents, &self.env, &self.meta) {
+        if let Ok((client, _)) =
+            Self::ensure_connected(&mut guard, crate::lanes::PRIMARY_LANE, &agent, cwd, &documents, &self.env, &self.meta, &self.idle_sink)
+        {
             let ready = client.ensure_session(SESSION_FILE, persona, model_id, false, &self.meta, None).is_ok() && client.has_model_catalog;
             if !ready {
                 *guard = None;
@@ -948,7 +1402,7 @@ impl AgyBackend {
     }
 
     pub fn reset_session(&self) {
-        self.clients.for_each_clear(|client| client.close_session(&self.meta));
+        self.clients.for_each_clear(|client| client.close_session(true));
     }
 
     pub fn shut_down(&self) {
@@ -1485,6 +1939,121 @@ for line in sys.stdin:
 
         let spawns: Vec<String> = std::fs::read_to_string(&spawn_log).unwrap().lines().map(str::to_string).collect();
         assert_eq!(spawns, vec!["offline", "offline", "online"]);
+        backend.shut_down();
+    }
+
+    #[test]
+    fn streams_multi_output_background_reupdates_plan_compaction_and_post_end_turn_idle_wakeups() {
+        let scratch = Scratch::new();
+        let perm_log = scratch.0.join("perms.jsonl");
+        let stub = write_script(
+            &scratch.0,
+            "fake-agy-multi",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys, threading, time
+
+perm_log = {perm_log:?}
+lock = threading.Lock()
+def emit(obj):
+    with lock:
+        sys.stdout.write(json.dumps({{"jsonrpc": "2.0", **obj}}) + "\n")
+        sys.stdout.flush()
+
+def update(u):
+    emit({{"method": "session/update", "params": {{"sessionId": "s-multi", "update": u}}}})
+
+def fire_idle_wakeup():
+    time.sleep(0.05)
+    # Unsolicited post-end_turn permission request + tool + reply while idle.
+    emit({{"id": 777, "method": "session/request_permission", "params": {{"sessionId": "s-multi", "options": [{{"optionId": "allow_once", "kind": "allow_once", "name": "Allow"}}]}}}})
+    update({{"sessionUpdate": "tool_call", "toolCallId": "idle-1", "name": "run_command", "args": {{"CommandLine": "tail log", "toolSummary": "Check daemon log"}}, "status": "in_progress"}})
+    update({{"sessionUpdate": "tool_call_update", "toolCallId": "idle-1", "name": "run_command", "status": "completed", "rawOutput": {{"output": "exit 1", "exit_code": 0}}}})
+    update({{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Dev server exited with code 1."}}, "messageId": "idle-msg"}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if msg.get("id") == 777 and "result" in msg:
+        with open(perm_log, "a") as f:
+            f.write(json.dumps(msg) + "\n")
+        continue
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        emit({{"id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m in ("session/new", "session/resume"):
+        emit({{"id": rid, "result": {{"sessionId": "s-multi"}}}})
+    elif m == "session/prompt":
+        update({{"sessionUpdate": "tool_call", "toolCallId": "bg-1", "name": "run_command", "args": {{"CommandLine": "cargo test", "toolSummary": "Cargo test"}}, "status": "in_progress"}})
+        update({{"sessionUpdate": "tool_call_update", "toolCallId": "bg-1", "name": "run_command", "status": "completed", "rawOutput": {{"output": "Command is still running in the background as task cmd-1.", "exit_code": 0}}}})
+        update({{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Started cargo test in the background."}}, "messageId": "step-1"}})
+        update({{"sessionUpdate": "usage_update", "used": 100, "size": 1048576}})
+        # Later re-update on the SAME toolCallId + plan + compaction before output 2.
+        update({{"sessionUpdate": "tool_call_update", "toolCallId": "bg-1", "name": "run_command", "status": "failed", "rawOutput": {{"output": "2 tests failed", "exit_code": 1}}}})
+        update({{"sessionUpdate": "plan", "entries": [{{"content": "Fix failing test", "status": "in_progress"}}]}} )
+        update({{"sessionUpdate": "compaction_update", "status": "completed"}})
+        update({{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Cargo test finished with 2 failures."}}, "messageId": "step-2"}})
+        emit({{"id": rid, "result": {{"stopReason": "end_turn"}}}})
+        threading.Thread(target=fire_idle_wakeup, daemon=True).start()
+    elif rid is not None:
+        emit({{"id": rid, "result": {{}}}})
+"#,
+                perm_log = perm_log.display().to_string()
+            ),
+        );
+        let env = Env::from([("GHOST_AGENT".into(), stub.to_string_lossy().into_owned()), ("PATH".into(), "/usr/bin:/bin".into())]);
+        let backend = AgyBackend::new(env.clone(), scratch.0.clone());
+        let idle_got = Arc::new(Mutex::new(Vec::<(String, Vec<AssistantPart>)>::new()));
+        let idle_sink = idle_got.clone();
+        backend.set_idle_sink(Arc::new(move |lane, parts| {
+            idle_sink.lock().unwrap().push((lane.to_string(), parts));
+        }));
+
+        let conv = scratch.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+        let input = PassInput {
+            prompt: "Run tests".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            persona: String::new(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut events = Vec::new();
+        backend.turn(None, &input, &mut |ev| events.push(ev)).unwrap();
+
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Text { block, delta } if block == "a-step-1" && delta.contains("Started cargo test"))));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::StepEnd)));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            PassEvent::Notice { text, detail: Some(d), failed: true } if text == "Cargo test failed" && d == "2 tests failed"
+        )));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolStart { name, .. } if name == "update_steps")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Notice { text, .. } if text == "Context compacted")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Text { block, delta } if block == "a-step-2" && delta.contains("2 failures"))));
+
+        // Wait for the unsolicited post-`end_turn` idle wakeup to flush cleanly via `idle_sink` and auto-approve permission.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if !idle_got.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for idle ACP wakeup");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let received = idle_got.lock().unwrap();
+        assert_eq!(received[0].0, "main");
+        assert!(received[0].1.iter().any(|p| matches!(p, AssistantPart::ToolCall { name, .. } if name == "bash")));
+        assert!(received[0].1.iter().any(|p| matches!(p, AssistantPart::Text { text } if text == "Dev server exited with code 1.")));
+        let perms = std::fs::read_to_string(&perm_log).unwrap_or_default();
+        assert!(perms.contains("allow_once"), "idle permission request was not auto-approved: {perms}");
+        drop(received);
         backend.shut_down();
     }
 }

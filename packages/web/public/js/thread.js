@@ -51,6 +51,13 @@ const cards = (list, locale) => (Array.isArray(list) ? list : []).map((source) =
 /** What the ghost did that is not what it said: a part of its working, or null for words. */
 function stepOf(part) {
   if (part.type === "thinking" || part.type === "handoff") return part.text?.trim() ? { type: part.type, text: part.text.trim() } : null;
+  if (part.type === "notice") {
+    const text = typeof part.text === "string" ? part.text.trim() : "";
+    if (!text) return null;
+    const step = { type: "notice", line: text, output: (part.detail || "").trimEnd() };
+    if (part.failed) step.failed = true;
+    return step;
+  }
   if (part.type !== "toolCall") return null;
   const kind = toolKind(part.name);
   if (kind === "steps") {
@@ -162,22 +169,34 @@ export function activeBubbles(activeLanes) {
   const out = [];
   for (const lane of activeLanes) {
     if (!lane || typeof lane !== "object") continue;
-    const text = (typeof lane.questionSaid === "string" && lane.questionSaid.trim())
-      ? lane.questionSaid.trim()
-      : (typeof lane.said === "string" ? lane.said.trim() : "");
+    const laneId = typeof lane.lane === "string" && lane.lane ? lane.lane : String(out.length);
     const drafts = Array.isArray(lane.drafts) ? lane.drafts : (lane.draft && typeof lane.draft === "object" ? [lane.draft] : []);
     const cited = drafts
       .filter((d) => d && typeof d.app === "string" && typeof d.title === "string" && typeof d.text === "string" && d.text.trim())
       .map((d) => card({ app: d.app, id: d.id, title: `Draft · ${d.title}`, text: d.text }))
       .filter(Boolean);
+    const replyTo = typeof lane.asked === "string" && lane.asked.trim() ? replySnippet(lane.asked) : "";
+    const hasQuestionContext = typeof lane.questionSaid === "string" && lane.questionSaid.trim();
+    if (!hasQuestionContext && Array.isArray(lane.parts) && lane.parts.length) {
+      const built = thread([{ role: "assistant", entryId: "active:" + laneId, lane: laneId, content: lane.parts }]);
+      if (built.length) {
+        if (replyTo) built[0].replyTo = replyTo;
+        if (cited.length) built.at(-1).sources = { cited, also: [] };
+        out.push(...built);
+        continue;
+      }
+    }
+    const text = hasQuestionContext
+      ? lane.questionSaid.trim()
+      : (typeof lane.said === "string" ? lane.said.trim() : "");
     if (!text && !cited.length) continue;
     const bubble = {
       kind: "ghost",
-      key: "active:" + (typeof lane.lane === "string" && lane.lane ? lane.lane : out.length),
+      key: "active:" + laneId,
       steps: [],
       text,
     };
-    if (typeof lane.asked === "string" && lane.asked.trim()) bubble.replyTo = replySnippet(lane.asked);
+    if (replyTo) bubble.replyTo = replyTo;
     if (cited.length) bubble.sources = { cited, also: [] };
     out.push(bubble);
   }
@@ -186,10 +205,14 @@ export function activeBubbles(activeLanes) {
 
 /** The folded line over a bubble's working: "Thought, read 2 files, ran 3 commands, 1 failed". */
 export function worked(steps) {
+  if (steps.length && steps.every((s) => s.type === "notice")) {
+    return steps.map((s) => s.line).join(" · ");
+  }
   const calls = steps.filter((s) => s.type === "call" && !s.asks);
-  const failed = steps.filter((s) => (s.type === "call" || s.type === "steps") && s.failed).length;
+  const failed = steps.filter((s) => (s.type === "call" || s.type === "steps" || s.type === "notice") && s.failed).length;
   const count = (kind) => calls.filter((s) => (s.kind || "bash") === kind).length;
-  const bash = count("bash"), read = count("read"), edit = count("edit"), search = count("search"), other = count("tool");
+  const bash = count("bash"), read = count("read"), edit = count("edit"), search = count("search");
+  const subagent = count("subagent"), task = count("task"), other = count("tool");
   const did = [];
   if (steps.some((s) => s.type === "handoff")) did.push("wrote a handoff note");
   if (steps.some((s) => s.type === "thinking")) did.push("thought");
@@ -198,7 +221,10 @@ export function worked(steps) {
   if (edit) did.push(edit === 1 ? "edited 1 file" : `edited ${edit} files`);
   if (search) did.push(search === 1 ? "searched the web" : `searched the web ${search} times`);
   if (bash) did.push(bash === 1 ? "ran 1 command" : `ran ${bash} commands`);
+  if (subagent) did.push(subagent === 1 ? "ran 1 subagent" : `ran ${subagent} subagents`);
+  if (task) did.push(task === 1 ? "1 background task" : `${task} background tasks`);
   if (other) did.push(other === 1 ? "used 1 tool" : `used ${other} tools`);
+  for (const n of steps.filter((s) => s.type === "notice")) did.push(n.line);
   if (failed) did.push(`${failed} failed`);
   if (steps.some((s) => s.asks)) did.push("asked you");
   const line = did.join(", ");
@@ -257,6 +283,13 @@ export function fold(messages, ev) {
     if (ended) {
       delete part.running;
       if (ev.isError) part.failed = true;
+    }
+  } else if (ev.type === "notice") {
+    if (typeof ev.text === "string" && ev.text.trim()) {
+      const part = { type: "notice", text: ev.text.trim() };
+      if (typeof ev.detail === "string" && ev.detail.trim()) part.detail = ev.detail;
+      if (ev.failed) part.failed = true;
+      said().push(part);
     }
   } else if (ev.type === "sources") {
     said().push({ type: "sources", cited: ev.cited, also: ev.also });

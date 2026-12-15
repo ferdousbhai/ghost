@@ -81,6 +81,18 @@ fn transcript_markdown(body: &Value) -> String {
                         None => format!("> ⚙ {label}{failed}"),
                     }
                 }
+                (Some("notice"), _, _) => {
+                    let failed = if part["failed"] == true { " ✗" } else { "" };
+                    let label = text.trim();
+                    if label.is_empty() {
+                        String::new()
+                    } else {
+                        match part.get("detail").and_then(Value::as_str).map(str::trim_end).filter(|s| !s.is_empty()) {
+                            Some(detail) => format!("> ▸ {label}{failed}\n{}", fenced_block(detail)),
+                            None => format!("> ▸ {label}{failed}"),
+                        }
+                    }
+                }
                 _ => text.to_string(),
             }
         };

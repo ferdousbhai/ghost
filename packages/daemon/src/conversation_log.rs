@@ -63,6 +63,13 @@ pub enum AssistantPart {
         cited: Vec<crate::sources::Source>,
         also: Vec<crate::sources::Source>,
     },
+    /// A chronological milestone between assistant outputs (e.g. a background task finishing, context compaction,
+    /// or an agent notice). Displayed in the turn timeline; never replayed back to the model.
+    Notice {
+        text: String,
+        detail: Option<String>,
+        failed: bool,
+    },
 }
 
 impl AssistantPart {
@@ -96,6 +103,16 @@ impl AssistantPart {
                 }
                 if let Some(output) = output {
                     part["output"] = json!(output);
+                }
+                part
+            }
+            Self::Notice { text, detail, failed } => {
+                let mut part = json!({ "type": "notice", "text": text });
+                if let Some(detail) = detail.as_deref().filter(|s| !s.is_empty()) {
+                    part["detail"] = json!(detail);
+                }
+                if *failed {
+                    part["failed"] = Value::Bool(true);
                 }
                 part
             }
@@ -134,6 +151,11 @@ impl AssistantPart {
                 }),
                 _ => None,
             },
+            Some("notice") => text("text").map(|label| Self::Notice {
+                text: label,
+                detail: text("detail").filter(|s| !s.is_empty()),
+                failed: value.get("failed") == Some(&Value::Bool(true)),
+            }),
             _ => None,
         }
     }
@@ -318,6 +340,9 @@ fn needs_bound(entry: &LogEntry) -> bool {
             error.as_deref() == Some("")
                 || content.iter().any(|part| match part {
                     AssistantPart::Text { text } | AssistantPart::Thinking { text } => text.len() > MAX_LOG_TEXT,
+                    AssistantPart::Notice { text, detail, .. } => {
+                        text.len() > MAX_LOG_TEXT || detail.as_ref().is_some_and(|d| d.len() > MAX_LOG_TEXT)
+                    }
                     AssistantPart::ToolCall { output, .. } => output.as_ref().is_some_and(|o| o.len() > MAX_LOG_TEXT),
                     _ => false,
                 })
@@ -335,6 +360,12 @@ pub(crate) fn bounded_entry(entry: &LogEntry) -> LogEntry {
             for part in content {
                 match part {
                     AssistantPart::Text { text } | AssistantPart::Thinking { text } => bound_in_place(text),
+                    AssistantPart::Notice { text, detail, .. } => {
+                        bound_in_place(text);
+                        if let Some(d) = detail {
+                            bound_in_place(d);
+                        }
+                    }
                     AssistantPart::ToolCall { output: Some(out), .. } => bound_in_place(out),
                     _ => {}
                 }
@@ -622,7 +653,7 @@ impl LogState {
                     .as_deref()
                     .and_then(|e| first_line(e.split('\n')))
                     .or_else(|| {
-                        content.iter().find_map(|part| match part {
+                        content.iter().rev().find_map(|part| match part {
                             AssistantPart::Text { text } => first_line(text.split('\n')),
                             _ => None,
                         })
@@ -947,6 +978,12 @@ fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &
                         push_searchable(&mut text, &arguments.to_string());
                         if let Some(out) = output {
                             push_searchable(&mut text, out);
+                        }
+                    }
+                    AssistantPart::Notice { text: t, detail, .. } => {
+                        push_searchable(&mut text, t);
+                        if let Some(d) = detail {
+                            push_searchable(&mut text, d);
                         }
                     }
                     AssistantPart::Sources { cited, also } => {

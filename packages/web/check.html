@@ -203,7 +203,18 @@ try {
     text("All set."),
   ] }]);
   equal(agyTurn[0].steps[0].type, "steps", "update_steps becomes a checklist step");
-  equal(worked(agyTurn[0].steps), "Planned steps, read 1 file, edited 1 file, searched the web, used 1 tool, asked you", "mixed agy tools summary");
+  equal(worked(agyTurn[0].steps), "Planned steps, read 1 file, edited 1 file, searched the web, ran 1 subagent, asked you", "mixed agy tools summary");
+  // Notice parts split multi-output turns cleanly and surface their text in the fold summary.
+  const noticed = thread([{ role: "assistant", entryId: "n1", content: [
+    text("Started the build in the background."),
+    { type: "notice", text: "Cargo test finished", detail: "42 passed" },
+    text("All 42 tests passed."),
+  ] }]);
+  equal(noticed.length, 2, "notice splits two text outputs into separate bubbles");
+  equal(noticed[0].text, "Started the build in the background.", "first output preserved");
+  equal(worked(noticed[1].steps), "Cargo test finished", "notice-only fold shows notice text directly");
+  equal(noticed[1].steps[0].output, "42 passed", "notice detail preserved");
+  equal(noticed[1].text, "All 42 tests passed.", "second output preserved");
   same([items[8].error, items[8].text], ["The model stopped.", ""], "a failed turn");
   same(items[5], { kind: "inbox", key: "e3i.inbox", text: "These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>" }, "what arrived while the owner was away");
   const fy = thread([{ role: "inbox", entryId: "f1", content: [text("Curated.\n<for-you>\n[handle · mail] Dana: Lunch?\n</for-you>")] }]);
@@ -259,6 +270,27 @@ try {
   equal(active[0].text, "Decision 3/8 — Sara asked about Yunita and Abri SKTT papers.", "questionSaid wins over full pass said");
   same(active[0].sources, { cited: [{ app: "WhatsApp", title: "Draft · Sara Adolfsen", about: "", text: "Let's check tonight" }], also: [] }, "staged drafts render as read-only cards");
 
+  // Reconnecting to an active lane carrying structured `parts` splits bubbles & shows in-between work identically to settled turns.
+  const activeStructured = activeBubbles([
+    {
+      lane: "main",
+      asked: "Run tests",
+      said: "Started.\n\nAll green.",
+      parts: [
+        { type: "toolCall", id: "c1", name: "bash", arguments: { command: "cargo test" }, output: "running in background" },
+        { type: "text", text: "Started." },
+        { type: "notice", text: "Cargo test finished", detail: "ok" },
+        { type: "text", text: "All green." },
+      ],
+    },
+  ]);
+  equal(activeStructured.length, 2, "active lane with parts renders separate bubbles");
+  equal(activeStructured[0].replyTo, "Run tests", "first structured active bubble carries replyTo");
+  equal(worked(activeStructured[0].steps), "Ran 1 command", "first structured active bubble shows leading tool");
+  equal(activeStructured[0].text, "Started.", "first structured active bubble keeps output 1");
+  equal(worked(activeStructured[1].steps), "Cargo test finished", "second structured active bubble shows in-between notice");
+  equal(activeStructured[1].text, "All green.", "second structured active bubble keeps output 2");
+
   // A running turn folds into the shape its transcript will have.
   const live = [];
   const notices = [
@@ -290,6 +322,18 @@ try {
   const stopped = [];
   fold(stopped, { type: "error", reason: "aborted", errorMessage: "Aborted." });
   equal(thread(stopped).length, 0, "a stopped turn is not a failure");
+  // Live `notice` SSE events fold into the exact same step shape as transcript `notice` parts.
+  const withNotice = [];
+  for (const ev of [
+    { type: "text_start" }, { type: "text_delta", delta: "Started." }, { type: "text_end" },
+    { type: "notice", text: "Cargo test failed", detail: "1 failed", failed: true },
+    { type: "text_start" }, { type: "text_delta", delta: "Fixing now." },
+  ]) fold(withNotice, ev);
+  const noticedLive = thread(withNotice);
+  equal(noticedLive.length, 2, "live notice splits into two bubbles");
+  equal(noticedLive[1].steps[0].failed, true, "live notice preserves failed flag");
+  equal(worked(noticedLive[1].steps), "Cargo test failed", "live notice summary matches");
+
   // Reused tool call id across passes updates the latest call, and session_stop_continued adds a hook bubble.
   const reused = [];
   for (const ev of [

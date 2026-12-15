@@ -28,6 +28,12 @@
 # the Copy button appears in the answer panel's footer, and Up/Down step through exchanges with the counter on screen.
 {"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
 {"do":"wait","role":"button","name":"Copy","visible":true}
+# Inline work before or between outputs starts collapsed and expands on click without stealing prompt focus.
+{"do":"wait","role":"label","name":"Thought, ran 1 command","visible":true}
+{"do":"click","role":"button","name":"Thought, ran 1 command"}
+{"do":"wait","role":"label","name":"Thought","visible":true}
+{"do":"click","role":"button","name":"Thought, ran 1 command"}
+{"do":"wait","role":"label","name":"Thought","visible":false}
 {"do":"wait","role":"text-box","name":"Chat with your ghost","visible":true,"focused":true}
 
 # Up shows the turn counter in the panel footer; Down from the last returns to the conversation's end; Up brings it back.

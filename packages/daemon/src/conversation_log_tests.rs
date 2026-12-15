@@ -481,3 +481,25 @@ fn search_supports_phrases_or_exclude_stemming_partial_coverage_roles_and_timeli
         ("2026-03-03", 0, 1, "Finally moved into the Lisbon flat.")
     );
 }
+
+#[test]
+fn notice_parts_round_trip_are_searchable_and_lane_preview_prefers_latest_text_output() {
+    let entry = LogEntry::Assistant {
+        at: AT.into(),
+        content: vec![
+            AssistantPart::text("Kicked off the build in the background."),
+            AssistantPart::Notice { text: "Cargo build failed".into(), detail: Some("error[E0308] in server.rs".into()), failed: true },
+            AssistantPart::text("Build failed with 1 type error in server.rs."),
+        ],
+        error: None,
+        lane: Some("l2".into()),
+    };
+    let line = entry.to_json().to_string();
+    assert_eq!(parse_entry(line.as_bytes()), Some(entry.clone()));
+
+    let state = log_state(&[user("Build it"), entry.clone()]);
+    assert_eq!(state.lanes["l2"].preview, "Build failed with 1 type error in server.rs.");
+
+    let hits = search_sessions(&[(None, &[entry])], "E0308", None, None, None, None, 10);
+    assert_eq!(hits.total_matches, 1);
+}
