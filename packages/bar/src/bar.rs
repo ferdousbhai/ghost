@@ -268,10 +268,10 @@ enum AnswerSegment {
 }
 
 /// Rendered widget handle for one [`AnswerSegment`] in `Bar::said`, allowing incremental updates without collapsing
-/// work rows that the owner has already expanded.
+/// work rows that the owner has already expanded, and keeping collapsed work bodies lazy until expanded.
 enum RenderedSegment {
     Text { container: gtk::Box, blocks: Vec<md::Block>, raw: String },
-    Work { expander: gtk::Expander, summary_box: gtk::Box, body: gtk::Box, steps: Vec<WorkStep> },
+    Work { expander: gtk::Expander, summary_box: gtk::Box, body: gtk::Box, steps: Rc<RefCell<Vec<WorkStep>>>, body_dirty: Rc<Cell<bool>> },
 }
 
 const WORK_DETAIL_MAX_LINES: usize = 12;
@@ -839,6 +839,7 @@ pub struct Bar {
     rendered_segments: RefCell<Vec<RenderedSegment>>,
     /// Compact live checklist rendered from `update_steps` while a turn runs.
     steps_box: gtk::Box,
+    steps_shown: RefCell<Vec<StepItem>>,
     status: gtk::Label,
     /// What the owner sent that waits behind the running exchange on screen: a row each, with Steer.
     queue: gtk::Box,
@@ -1629,6 +1630,7 @@ impl Bar {
             said,
             rendered_segments: RefCell::new(Vec::new()),
             steps_box,
+            steps_shown: RefCell::new(Vec::new()),
             status,
             queue,
             queue_shown: RefCell::default(),
@@ -2371,6 +2373,10 @@ impl Bar {
 
     /// Render the live `update_steps` checklist inside the panel while a turn runs.
     fn set_steps(&self, steps: &[StepItem]) {
+        if self.steps_shown.borrow().as_slice() == steps {
+            return;
+        }
+        *self.steps_shown.borrow_mut() = steps.to_vec();
         omui::clear(&self.steps_box);
         if steps.is_empty() {
             self.steps_box.set_visible(false);
@@ -2938,7 +2944,7 @@ impl Bar {
         }
     }
 
-    fn fill_work_widgets(expander: &gtk::Expander, summary_box: &gtk::Box, body: &gtk::Box, steps: &[WorkStep]) {
+    fn fill_work_summary(expander: &gtk::Expander, summary_box: &gtk::Box, steps: &[WorkStep]) {
         omui::clear(summary_box);
         let (summary_text, answer_text) = work_summary_parts(steps);
         let summary_label = gtk::Label::builder()
@@ -2960,7 +2966,9 @@ impl Bar {
             summary_box.append(&answer_label);
         }
         omui::set_class(expander, "failed", steps.iter().any(|s| s.failed));
+    }
 
+    fn fill_work_body(body: &gtk::Box, steps: &[WorkStep]) {
         omui::clear(body);
         for step in steps {
             let row = gtk::Box::new(gtk::Orientation::Vertical, 3);
@@ -3031,10 +3039,16 @@ impl Bar {
                     }
                     i += 1;
                 }
-                (AnswerSegment::Work(next_steps), RenderedSegment::Work { expander, summary_box, body, steps }) => {
-                    if steps != next_steps {
-                        Self::fill_work_widgets(expander, summary_box, body, next_steps);
-                        *steps = next_steps.clone();
+                (AnswerSegment::Work(next_steps), RenderedSegment::Work { expander, summary_box, body, steps, body_dirty }) => {
+                    if *steps.borrow() != *next_steps {
+                        Self::fill_work_summary(expander, summary_box, next_steps);
+                        *steps.borrow_mut() = next_steps.clone();
+                        if expander.is_expanded() {
+                            Self::fill_work_body(body, next_steps);
+                            body_dirty.set(false);
+                        } else {
+                            body_dirty.set(true);
+                        }
                         changed = true;
                     }
                     i += 1;
@@ -3069,23 +3083,33 @@ impl Bar {
                     body.add_css_class("bar-work-body");
                     let expander =
                         gtk::Expander::builder().label_widget(&summary_box).child(&body).css_classes(["bar-work"]).focus_on_click(false).build();
-                    Self::fill_work_widgets(&expander, &summary_box, &body, next_steps);
+                    Self::fill_work_summary(&expander, &summary_box, next_steps);
+                    let steps_ref = Rc::new(RefCell::new(next_steps.clone()));
+                    let body_dirty = Rc::new(Cell::new(true));
                     let this = Rc::downgrade(self);
-                    expander.connect_expanded_notify(move |_| {
+                    let body_cb = body.clone();
+                    let steps_cb = steps_ref.clone();
+                    let dirty_cb = body_dirty.clone();
+                    expander.connect_expanded_notify(move |exp| {
+                        if exp.is_expanded() && dirty_cb.replace(false) {
+                            Self::fill_work_body(&body_cb, &steps_cb.borrow());
+                        }
                         if let Some(this) = this.upgrade() {
                             this.fit_panel();
                         }
                     });
                     self.said.append(&expander);
-                    rendered.push(RenderedSegment::Work { expander, summary_box, body, steps: next_steps.clone() });
+                    rendered.push(RenderedSegment::Work { expander, summary_box, body, steps: steps_ref, body_dirty });
                 }
             }
         }
         drop(rendered);
 
-        let prose = prose_of(segments);
-        if self.copyable.borrow().as_str() != prose.as_str() {
-            *self.copyable.borrow_mut() = prose;
+        if changed {
+            let prose = prose_of(segments);
+            if self.copyable.borrow().as_str() != prose.as_str() {
+                *self.copyable.borrow_mut() = prose;
+            }
         }
         self.reset_copy_button();
         let visible = !segments.is_empty();
@@ -3488,6 +3512,64 @@ impl Bar {
         self.ensure_bg_poll();
     }
 
+    /// Lightweight 1s poll while background lanes run: checks only `GET /api/conversation` and skips the full
+    /// 2,000-message transcript fetch + `/api/ghost` + model scan until `messageCount` changes or all background turns finish.
+    async fn poll_bg(self: &Rc<Self>) {
+        if self.live.borrow().is_some() {
+            return;
+        }
+        let Some(conv) = api::poll_conversation().await else {
+            return self.settle().await;
+        };
+        if self.live.borrow().is_some() {
+            return;
+        }
+        let bg_running = conv["runningCount"].as_u64().unwrap_or(0) as usize;
+        let msg_count = conv["messageCount"].as_u64().unwrap_or(0);
+        let prev_total = self.last_transcript.borrow().as_ref().map(|s| s.total);
+        let has_question = OwnerQuestion::from_json(&conv["question"]).is_some();
+        if bg_running == 0 || bg_running != self.running_count.get() || prev_total != Some(msg_count) || has_question != self.has_question() {
+            return self.settle().await;
+        }
+        let active_lanes = active_lanes_of(Some(&conv));
+        let unread_lanes = unread_lanes_of(Some(&conv));
+        if *self.active_lanes.borrow() == active_lanes && *self.unread_lanes.borrow() == unread_lanes && self.running_count.get() == bg_running {
+            return;
+        }
+        *self.active_lanes.borrow_mut() = active_lanes.clone();
+        *self.unread_lanes.borrow_mut() = unread_lanes.clone();
+        self.running_count.set(bg_running);
+        // Refresh the currently displayed exchange in place if it matches one of the active lanes.
+        {
+            let mut exs = self.exchanges.borrow_mut();
+            for running in &active_lanes {
+                let segments = if !running.parts.is_empty() {
+                    segments_of_parts(&running.parts)
+                } else if !running.said.is_empty() {
+                    vec![AnswerSegment::Text(running.said.clone())]
+                } else {
+                    Vec::new()
+                };
+                if let Some(ex) = exs.iter_mut().rev().find(|e| e.lane == running.lane && e.running) {
+                    ex.doing = running.doing.clone();
+                    ex.said = prose_of(&segments);
+                    ex.segments = segments;
+                    ex.queued = running.queued.clone();
+                    ex.steering = running.steering.clone();
+                    ex.drafts = running.drafts.clone();
+                }
+            }
+        }
+        if let Some(at) = self.at.get()
+            && let Some(exchange) = self.exchanges.borrow().get(at).cloned()
+            && exchange.running
+        {
+            self.present(&exchange);
+        }
+        self.render_lane_tabs();
+        self.tell();
+    }
+
     /// While the bar is visible and idle with one or more background lanes running, refresh once a second so
     /// stepped-to running turns show live `doing` progress and swap cleanly into their completed reply.
     fn ensure_bg_poll(self: &Rc<Self>) {
@@ -3507,7 +3589,7 @@ impl Bar {
                 return glib::ControlFlow::Break;
             }
             let poll = this.clone();
-            glib::spawn_future_local(async move { poll.settle().await });
+            glib::spawn_future_local(async move { poll.poll_bg().await });
             glib::ControlFlow::Continue
         });
     }

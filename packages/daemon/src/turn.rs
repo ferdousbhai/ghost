@@ -1051,7 +1051,20 @@ fn message_chars(message: &Value) -> usize {
             .sum(),
         _ => 0,
     };
-    content + message.get("tool_calls").map_or(0, |calls| calls.to_string().len())
+    content + message.get("tool_calls").map_or(0, json_value_chars)
+}
+
+/// Approximate serialized byte length of a JSON value without allocating a temporary String.
+fn json_value_chars(value: &Value) -> usize {
+    match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(_) => 8,
+        Value::String(s) => s.len() + 2,
+        Value::Array(items) => 2 + items.iter().map(|v| json_value_chars(v) + 1).sum::<usize>(),
+        Value::Object(map) => 2 + map.iter().map(|(k, v)| k.len() + 4 + json_value_chars(v)).sum::<usize>(),
+    }
 }
 
 /// Approximate character size of a message slice.

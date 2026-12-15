@@ -12,7 +12,8 @@ use crate::http::{Address, ClientRequest, KeepAlive, send};
 use crate::turn::{Answering, Usage};
 use crate::xdg::{Base, base_dir, expand_home};
 use serde_json::{Map, Value, json};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -177,12 +178,6 @@ pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
     None
 }
 
-fn port_reachable(parsed: &ParsedUrl) -> bool {
-    let Ok(addrs) = (parsed.host.as_str(), parsed.port).to_socket_addrs() else { return false };
-    let addrs: Vec<SocketAddr> = addrs.collect();
-    addrs.iter().any(|addr| TcpStream::connect_timeout(addr, Duration::from_millis(120)).is_ok())
-}
-
 fn post_json_keep_alive(
     conn: &mut KeepAlive,
     parsed: &ParsedUrl,
@@ -247,9 +242,6 @@ fn is_retryable_status(status: u16) -> bool {
 /// Probe one `llama.cpp` server/router (`/v1/models`) for native decision and chat models.
 fn discover_llama_models_at(root: &str, key: Option<&str>) -> Vec<LlamaModel> {
     let Ok(parsed) = ParsedUrl::parse(root) else { return Vec::new() };
-    if !port_reachable(&parsed) {
-        return Vec::new();
-    }
     let auth_header = key.map(|k| format!("Bearer {k}"));
     let mut headers: Vec<(&str, &str)> = vec![("accept", "application/json")];
     if let Some(auth) = auth_header.as_deref() {
@@ -315,8 +307,17 @@ fn native_decision_only(models: Vec<LlamaModel>) -> Vec<LlamaModel> {
 }
 
 /// Reachable local `llama.cpp` native decision models (`output_modalities` includes `"decisions"`).
+/// Short-circuits once an earlier target (e.g. dedicated port 9932) advertises a native decision model.
 fn discover_llama_decision_models(env: &Env) -> Vec<LlamaModel> {
-    native_decision_only(discover_llama_models_for_decisions(env))
+    let mut found = Vec::new();
+    for (root, key) in llama_decision_targets(env) {
+        let native = native_decision_only(discover_llama_models_at(&root, key.as_deref()));
+        if !native.is_empty() {
+            found.extend(native);
+            break;
+        }
+    }
+    found
 }
 
 /// Reachable local `llama.cpp` chat-capable models (excluding decision-only models like `qev-0.8b` or `Julia-1`).
@@ -482,12 +483,13 @@ fn classify_google_item(
     api_key: &str,
     item: &DecisionItem,
     questions: &Map<String, Value>,
+    wire_questions: &Map<String, Value>,
     abort: &Abort,
 ) -> (Value, Usage) {
     let payload = json!({
         "model": GOOGLE_MODEL_ID,
         "input": google_wire_input(item),
-        "questions": google_wire_questions(questions),
+        "questions": wire_questions,
     });
     let headers = [("content-type", "application/json"), ("accept", "application/json"), ("x-goog-api-key", api_key)];
     let mut last_err = String::new();
@@ -555,16 +557,16 @@ fn system_one_wire_questions(questions: &Map<String, Value>) -> Map<String, Valu
 fn classify_system_one_item(
     conn: &mut KeepAlive,
     parsed_url: &ParsedUrl,
-    model_id: &str,
-    api_key: Option<&str>,
+    model: &LlamaModel,
     item: &DecisionItem,
     questions: &Map<String, Value>,
+    wire_questions: &Map<String, Value>,
     abort: &Abort,
 ) -> (Value, Usage) {
     let mut payload = json!({
-        "model": model_id,
+        "model": model.id,
         "state": item.state,
-        "questions": system_one_wire_questions(questions),
+        "questions": wire_questions,
     });
     if !item.images.is_empty() {
         let images: Vec<Value> = item
@@ -580,7 +582,7 @@ fn classify_system_one_item(
             payload["images"] = Value::Array(images);
         }
     }
-    let auth_header = api_key.map(|k| format!("Bearer {k}"));
+    let auth_header = model.api_key.as_deref().map(|k| format!("Bearer {k}"));
     let mut headers: Vec<(&str, &str)> = vec![("content-type", "application/json"), ("accept", "application/json")];
     if let Some(auth) = auth_header.as_deref() {
         headers.push(("authorization", auth));
@@ -698,6 +700,16 @@ impl DecisionClient {
         let chosen = self.named.lock().unwrap().clone();
         if let Some(spec) = chosen {
             if let Some(model_id) = spec.strip_prefix("llama.cpp/") {
+                let cached_hit = {
+                    let cache = self.local_probe.lock().unwrap();
+                    cache
+                        .as_ref()
+                        .filter(|(at, _)| at.elapsed() < LOCAL_PROBE_TTL)
+                        .and_then(|(_, models)| models.iter().find(|m| m.id == model_id).cloned())
+                };
+                if let Some(hit) = cached_hit {
+                    return self.run_llama(&hit, request, abort);
+                }
                 let all = discover_llama_models_for_decisions(&self.env);
                 let native = native_decision_only(all.clone());
                 *self.local_probe.lock().unwrap() = Some((Instant::now(), native.clone()));
@@ -719,9 +731,15 @@ impl DecisionClient {
                 "Unsupported decision model \"{spec}\". Use `google/{GOOGLE_MODEL_ID}`, `llama.cpp/<model>`, or `local`. {DECISION_WAY_OUT}"
             ));
         }
-        let native = discover_llama_decision_models(&self.env);
-        *self.local_probe.lock().unwrap() = Some((Instant::now(), native.clone()));
-        let picked = native.into_iter().next().ok_or_else(|| NO_DECISION_MODEL.to_string())?;
+        let cached = self.probe_llama_cached();
+        let picked = match cached.into_iter().next() {
+            Some(hit) => hit,
+            None => {
+                let native = discover_llama_decision_models(&self.env);
+                *self.local_probe.lock().unwrap() = Some((Instant::now(), native.clone()));
+                native.into_iter().next().ok_or_else(|| NO_DECISION_MODEL.to_string())?
+            }
+        };
         self.run_llama(&picked, request, abort)
     }
 
@@ -731,6 +749,8 @@ impl DecisionClient {
         })?;
         let base = google_base_url(&self.env);
         let parsed = ParsedUrl::parse(&base)?;
+        let wire_questions = google_wire_questions(&request.questions);
+        let wire_questions_ref = &wire_questions;
         let n = request.items.len();
         let next = AtomicUsize::new(0);
         let slots: Mutex<Vec<Option<(Value, Usage)>>> = Mutex::new(vec![None; n]);
@@ -749,7 +769,15 @@ impl DecisionClient {
                         if idx >= n {
                             break;
                         }
-                        let res = classify_google_item(&mut conn, parsed_ref, api_key_ref, &request.items[idx], &request.questions, abort);
+                        let res = classify_google_item(
+                            &mut conn,
+                            parsed_ref,
+                            api_key_ref,
+                            &request.items[idx],
+                            &request.questions,
+                            wire_questions_ref,
+                            abort,
+                        );
                         slots_ref.lock().unwrap()[idx] = Some(res);
                     }
                     if !abort.is_aborted() {
@@ -777,6 +805,7 @@ impl DecisionClient {
 
     fn run_llama(&self, model: &LlamaModel, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         let parsed = ParsedUrl::parse(&model.root)?;
+        let wire_questions = system_one_wire_questions(&request.questions);
         let mut conn = KeepAlive::new(&parsed.host, parsed.port, parsed.tls);
         let mut results = Vec::with_capacity(request.items.len());
         let mut total = Usage::default();
@@ -784,11 +813,14 @@ impl DecisionClient {
             if abort.is_aborted() {
                 return Err("Decision request aborted.".to_string());
             }
-            let (val, u) = classify_system_one_item(&mut conn, &parsed, &model.id, model.api_key.as_deref(), item, &request.questions, abort);
+            let (val, u) = classify_system_one_item(&mut conn, &parsed, model, item, &request.questions, &wire_questions, abort);
             total.input += u.input;
             total.cache_read += u.cache_read;
             total.output += u.output;
             results.push(val);
+        }
+        if !results.is_empty() && results.iter().all(|r| r["ok"] != Value::Bool(true)) {
+            *self.local_probe.lock().unwrap() = None;
         }
         Ok(DecisionResponse { model: format!("llama.cpp/{}", model.id), cloud: !parsed.is_loopback(), results, usage: total })
     }

@@ -78,9 +78,14 @@ function refreshMachine(m) {
     m.status = "checking";
     renderHome();
     try {
-      const who = await api(m.host, "/remote/whoami");
+      const [whoRes, aboutRes] = await Promise.allSettled([
+        api(m.host, "/remote/whoami"),
+        api(m.host, "/ghost", { diagnose: false }),
+      ]);
+      if (whoRes.status === "rejected") throw whoRes.reason;
+      if (aboutRes.status === "rejected") throw aboutRes.reason;
+      const who = whoRes.value, about = aboutRes.value;
       m.role = who.role;
-      const about = await api(m.host, "/ghost");
       // A machine has one ghost, its owner's: it has no name beside the machine's.
       m.ghost = typeof about.machine === "string" ? "ghost" : null;
       // A cloud model answers there: what is typed then leaves that machine, and the composer says so.
@@ -168,6 +173,10 @@ function lastWords(item) {
 /** A machine's row, for a chat that is not open: its conversation's summary and its last message. */
 async function readSummary(m) {
   m.conv = await api(m.host, "/conversation");
+  if (typeof m.conv.preview === "string" && m.conv.preview) {
+    m.last = m.conv.preview;
+    return;
+  }
   const count = m.conv.messageCount;
   const tail = count ? (await api(m.host, "/conversation/transcript?limit=1&offset=" + (count - 1))).messages : [];
   m.last = lastWords(thread(tail).at(-1));
@@ -366,7 +375,8 @@ window.addEventListener("hashchange", () => {
 const log = $("log"), prompt = $("prompt"), earlier = $("earlier"), liveSteps = $("live-steps"), typing = $("typing");
 let events = null;
 /** The transcript read so far: the messages from `offset` (counted from the oldest) to the newest. */
-let page = { loaded: false, offset: 0, messages: [] };
+let page = { loaded: false, offset: 0, messages: [], updatedAt: null };
+let lastForYouHost = null, lastForYouAt = 0;
 /** The bubbles on screen, by key, so a redraw keeps an open fold and a scrolled output as they were. */
 const nodes = new Map();
 let readThrough = null, marking = false;
@@ -423,7 +433,9 @@ function openChat() {
   events = null;
   // A turn left behind runs on; back here, the transcript shows it.
   if (turn) turn.shown = false;
-  page = { loaded: false, offset: 0, messages: [] };
+  page = { loaded: false, offset: 0, messages: [], updatedAt: null };
+  lastForYouHost = null;
+  lastForYouAt = 0;
   readThrough = null;
   unreadable = false;
   nodes.clear();
@@ -438,9 +450,13 @@ function openChat() {
   $("chat-tools").open = false;
   $("for-you").hidden = true;
   $("for-you").open = false;
+  $("for-you").dataset.sig = "";
+  $("for-you").dataset.host = "";
   $("for-you-list").replaceChildren();
   $("question").hidden = true;
+  $("question-options").dataset.sig = "";
   $("queue").hidden = true;
+  $("queue").dataset.sig = "";
   drawTyping();
   if (!route) {
     document.title = "SummonGhost";
@@ -527,21 +543,42 @@ async function readConversation(signal) {
   m.conv = c;
   // The stream is drawing this page's turn; the transcript is read when it ends.
   if (!liveHere()) {
-    const t = await readTranscript(host, page.loaded ? page.offset : newestOffset(c.messageCount), signal);
-    if (route !== host || liveHere() || !machineOf(host)) return;
-    page = { loaded: true, offset: t.offset, messages: t.messages };
-    readThrough = t.readThrough || null;
-    m.last = lastWords(pageThread().at(-1));
+    const loadedEnd = page.offset + page.messages.length;
+    const unchanged = page.loaded && c.messageCount === loadedEnd && (c.updatedAt || null) === page.updatedAt;
+    if (!unchanged) {
+      let nextPage = null;
+      if (page.loaded && c.messageCount > loadedEnd && c.messageCount - loadedEnd <= 2000) {
+        const delta = await api(host, "/conversation/transcript?limit=2000&offset=" + loadedEnd, { signal });
+        if (route !== host || liveHere() || !machineOf(host)) return;
+        if (loadedEnd + delta.messages.length === delta.total) {
+          nextPage = { loaded: true, offset: page.offset, messages: page.messages.concat(delta.messages), updatedAt: c.updatedAt || null };
+          readThrough = delta.readThrough || readThrough;
+        }
+      }
+      if (!nextPage) {
+        const from = page.loaded && c.messageCount >= page.offset ? page.offset : newestOffset(c.messageCount);
+        const t = await readTranscript(host, from, signal);
+        if (route !== host || liveHere() || !machineOf(host)) return;
+        nextPage = { loaded: true, offset: t.offset, messages: t.messages, updatedAt: c.updatedAt || null };
+        readThrough = t.readThrough || null;
+      }
+      page = nextPage;
+      m.last = lastWords(pageThread().at(-1));
+    }
     draw();
     markDisplayedRead().catch(show);
   }
   renderHome();
   drawMeta();
-  if (owner()) loadForYou(host, signal, false);
+  if (owner() && (lastForYouHost !== host || Date.now() - lastForYouAt >= 3000)) {
+    loadForYou(host, signal, false);
+  }
 }
 
 /** Curated For you drawer for the open machine; ignores 404 from older daemons. */
 async function loadForYou(host, signal, force) {
+  lastForYouHost = host;
+  lastForYouAt = Date.now();
   try {
     const data = force
       ? await api(host, "/for-you/refresh", { method: "POST", body: {}, signal })
@@ -551,7 +588,10 @@ async function loadForYou(host, signal, force) {
   } catch (error) {
     if (route === host) {
       if (force) show(error);
-      else $("for-you").hidden = true;
+      else {
+        $("for-you").hidden = true;
+        $("for-you").dataset.sig = "";
+      }
     }
   }
 }
@@ -562,10 +602,16 @@ function renderForYou(host, data) {
   const recentActions = Array.isArray(data?.recentActions) ? data.recentActions : [];
   if (!owner() || (!items.length && !recentActions.length)) {
     box.hidden = true;
+    box.dataset.sig = "";
+    box.dataset.host = "";
     list.replaceChildren();
     return;
   }
   const filtered = Number(data?.filteredCount) || 0;
+  const sig = JSON.stringify({ items, recentActions, filtered });
+  if (!box.hidden && box.dataset.host === host && box.dataset.sig === sig) return;
+  box.dataset.host = host;
+  box.dataset.sig = sig;
   title.textContent = `For you · ${items.length}` + (filtered > 0 ? ` (${filtered} filtered)` : "");
   $("for-you-handle-all").hidden = items.length === 0;
   const nodes = items.slice(0, 12).map((item) => {
@@ -751,6 +797,10 @@ function renderStepList(items) {
 
 /** One part of a ghost's working, drawn into `node`: its reasoning, a handoff note, a checklist, or a tool call with output. */
 function fillStep(node, step) {
+  const sig = step.type + "\0" + (step.failed ? "1" : "0") + "\0" + (step.text || "") + "\0" + (step.line || "") + "\0" + (step.output || "")
+    + (step.items ? "\0" + JSON.stringify(step.items) : "");
+  if (node.stepSig === sig) return;
+  node.stepSig = sig;
   if (step.type === "thinking" || step.type === "handoff") {
     node.className = "thinking";
     node.textContent = (step.type === "handoff" ? "Handoff note\n\n" : "") + step.text;
@@ -1013,7 +1063,10 @@ function renderQuestion(question) {
   box.hidden = !question;
   if (!question) {
     questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
-    options.replaceChildren();
+    if (options.dataset.sig) {
+      options.dataset.sig = "";
+      options.replaceChildren();
+    }
     return;
   }
   const qid = question.id || question.text;
@@ -1022,6 +1075,12 @@ function renderQuestion(question) {
   }
   const items = questionItemsOf(question);
   const host = route;
+  // Skip rebuilding DOM when the question and chip selections did not change, so an in-progress
+  // `<input class="question-other">` keeps focus across unrelated SSE updates.
+  const selSig = items.map((q) => [...(questionDraft.selections.get(q.id) || [])].sort());
+  const sig = JSON.stringify({ host, qid, items, selSig });
+  if (options.dataset.sig === sig) return;
+  options.dataset.sig = sig;
   const makeChip = (q, opt, index, multi, selectedSet, onPick) => {
     const value = typeof opt.value === "string" && opt.value ? opt.value : opt.label;
     const isSelected = selectedSet.has(value);
@@ -1136,8 +1195,16 @@ function drawMeta() {
   renderQuestion(question);
   prompt.placeholder = question ? "Type something" : runningHere() ? "Message or follow up" : m.cloud ? "Message (cloud model)" : "Message";
   if (!turnHere()) {
-    if (c?.running) readQueue().catch(() => {});
-    else $("queue").hidden = true;
+    if (c?.running) {
+      if (Array.isArray(c.activeLanes)) {
+        const fg = c.activeLanes.at(-1);
+        showQueue(fg?.followUp || [], fg?.steering || [], fg?.lane);
+      } else {
+        readQueue().catch(() => {});
+      }
+    } else {
+      showQueue([]);
+    }
   }
   drawTyping();
   refresh();
@@ -1201,7 +1268,7 @@ $("restart-confirm").onclick = async () => {
   try {
     await api(host, "/conversation", { method: "DELETE" });
     if (route !== host) return;
-    page = { loaded: false, offset: 0, messages: [] };
+    page = { loaded: false, offset: 0, messages: [], updatedAt: null };
     await loadConversation();
   } catch (error) { show(error); }
 };
@@ -1349,6 +1416,9 @@ async function queue(host, message) {
 /** What waits behind the running turn: each with Steer, which sends it into that turn now, until it is steered. */
 function showQueue(followUp, steering = [], lane = turnHere() && turn.lane ? turn.lane : undefined) {
   const box = $("queue");
+  const sig = JSON.stringify({ followUp, steering, lane: lane || "" });
+  if (box.dataset.sig === sig) return;
+  box.dataset.sig = sig;
   box.replaceChildren(...followUp.map((text) => {
     const steered = steering.includes(text);
     const chip = el("span", steered ? "steering" : "", text.split("\n")[0]);

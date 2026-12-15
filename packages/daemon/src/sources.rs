@@ -561,8 +561,9 @@ fn positional_args<'a>(rest: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
-/// Inspect one shell step and parsed stdout JSON values for native CLI draft creation/editing/sending/deletion.
-fn draft_update_step(step: &str, values: &[Value], cursor: &mut usize) -> DraftUpdate {
+/// Inspect one shell step for native CLI draft creation/editing/sending/deletion, parsing stdout JSON lazily
+/// only when a draft subcommand actually matched.
+fn draft_update_step(step: &str, output: &str, values: &mut Option<Vec<Value>>, cursor: &mut usize) -> DraftUpdate {
     let tokens = words(step);
     let sets =
         |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
@@ -574,7 +575,7 @@ fn draft_update_step(step: &str, values: &[Value], cursor: &mut usize) -> DraftU
         "wacli" | "tgcli" | "sigcli" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
             (Some("draft"), Some("send" | "delete")) => {
-                let id = subs.get(2).map(|s| (*s).to_string()).or_else(|| draft_id_from_values(values));
+                let id = subs.get(2).map(|s| (*s).to_string()).or_else(|| draft_id_from_values(values.get_or_insert_with(|| json_values(output))));
                 return DraftUpdate::Clear { app: app.to_string(), id };
             }
             _ => false,
@@ -582,7 +583,7 @@ fn draft_update_step(step: &str, values: &[Value], cursor: &mut usize) -> DraftU
         "cloudmail" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
             (Some("draft"), Some("send" | "delete")) => {
-                let id = subs.get(2).map(|s| (*s).to_string()).or_else(|| draft_id_from_values(values));
+                let id = subs.get(2).map(|s| (*s).to_string()).or_else(|| draft_id_from_values(values.get_or_insert_with(|| json_values(output))));
                 return DraftUpdate::Clear { app: app.to_string(), id };
             }
             (Some("forward"), _) if rest.contains(&"--draft") => true,
@@ -594,7 +595,7 @@ fn draft_update_step(step: &str, values: &[Value], cursor: &mut usize) -> DraftU
                 let id = subs
                     .get(3)
                     .map(|s| (*s).to_string())
-                    .or_else(|| draft_id_from_values(values))
+                    .or_else(|| draft_id_from_values(values.get_or_insert_with(|| json_values(output))))
                     .map(|s| if s.starts_with("mail:") { s } else { format!("mail:{s}") });
                 return DraftUpdate::Clear { app: "icloud".to_string(), id };
             }
@@ -605,7 +606,8 @@ fn draft_update_step(step: &str, values: &[Value], cursor: &mut usize) -> DraftU
     if !is_draft_set {
         return DraftUpdate::None;
     }
-    for (idx, val) in values.iter().enumerate().skip(*cursor) {
+    let parsed = values.get_or_insert_with(|| json_values(output));
+    for (idx, val) in parsed.iter().enumerate().skip(*cursor) {
         if let Some(card) = draft_card_from_value(app, val) {
             *cursor = idx + 1;
             return DraftUpdate::Set(card);
@@ -616,12 +618,12 @@ fn draft_update_step(step: &str, values: &[Value], cursor: &mut usize) -> DraftU
 
 /// Inspect all sequential shell steps of a finished command for native CLI draft updates.
 pub fn draft_updates(command: &str, output: &str) -> Vec<DraftUpdate> {
-    let values = json_values(output);
+    let mut values = None;
     let mut cursor = 0usize;
     shell_steps(command)
         .into_iter()
         .filter(|step| !step.trim().is_empty())
-        .map(|step| draft_update_step(step, &values, &mut cursor))
+        .map(|step| draft_update_step(step, output, &mut values, &mut cursor))
         .filter(|update| !matches!(update, DraftUpdate::None))
         .collect()
 }

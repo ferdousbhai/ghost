@@ -147,10 +147,43 @@ fn on_path(bin: &str) -> bool {
 }
 
 pub fn grim_installed() -> bool {
-    on_path("grim")
+    static GRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GRIM.get_or_init(|| on_path("grim"))
 }
 
-fn hyprctl_json(subcmd: &str) -> Value {
+fn hyprctl_installed() -> bool {
+    static HYPRCTL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HYPRCTL.get_or_init(|| on_path("hyprctl"))
+}
+
+fn hypr_socket_path() -> Option<std::path::PathBuf> {
+    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").filter(|s| !s.is_empty())?;
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty())?;
+    let path = std::path::PathBuf::from(runtime).join("hypr").join(sig).join(".socket.sock");
+    path.exists().then_some(path)
+}
+
+fn hypr_ipc_json(socket: &std::path::Path, subcmd: &str) -> Option<Value> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket).ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
+    stream.write_all(format!("j/{subcmd}").as_bytes()).ok()?;
+    let mut out = Vec::with_capacity(4096);
+    stream.read_to_end(&mut out).ok()?;
+    serde_json::from_slice(&out).ok()
+}
+
+fn hyprctl_json(socket: Option<&std::path::Path>, subcmd: &str) -> Value {
+    if let Some(sock) = socket
+        && let Some(val) = hypr_ipc_json(sock, subcmd)
+    {
+        return val;
+    }
+    if !hyprctl_installed() {
+        return Value::Null;
+    }
     Command::new("hyprctl")
         .args([subcmd, "-j"])
         .output()
@@ -162,14 +195,16 @@ fn hyprctl_json(subcmd: &str) -> Value {
 
 /// Snapshot Hyprland's focused window and visible workspace windows off the GTK main thread.
 pub async fn snapshot() -> Option<ScreenSnapshot> {
-    if !on_path("hyprctl") || std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return None;
-    }
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
     let has_grim = grim_installed();
     gio::spawn_blocking(move || {
-        let active = hyprctl_json("activewindow");
-        let workspace = hyprctl_json("activeworkspace");
-        let clients = hyprctl_json("clients");
+        let socket = hypr_socket_path();
+        if socket.is_none() && !hyprctl_installed() {
+            return None;
+        }
+        let active = hyprctl_json(socket.as_deref(), "activewindow");
+        let workspace = hyprctl_json(socket.as_deref(), "activeworkspace");
+        let clients = hyprctl_json(socket.as_deref(), "clients");
         snapshot_from_json(&active, &workspace, &clients, has_grim)
     })
     .await

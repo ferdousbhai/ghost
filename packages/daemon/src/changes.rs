@@ -5,7 +5,10 @@
 //! so nothing says which files a command touched: the directories are looked
 //! at before a pass and after each of its commands.
 use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, CString};
 use std::io::Read;
+use std::os::fd::RawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -44,22 +47,51 @@ pub struct Change {
     pub text: String,
 }
 
+const WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
+    | libc::IN_MODIFY
+    | libc::IN_ATTRIB
+    | libc::IN_MOVED_TO
+    | libc::IN_MOVED_FROM
+    | libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF;
+
 /// The directories watched, each under the name its files are shown by.
 pub struct Watch {
     roots: Vec<(PathBuf, String)>,
     seen: HashMap<PathBuf, Seen>,
     cached_bytes: usize,
+    inotify_fd: Option<RawFd>,
+    wd_to_dir: HashMap<i32, (PathBuf, usize, usize)>,
+    dir_to_wd: HashMap<PathBuf, i32>,
+    watching: bool,
+    missing_roots: bool,
 }
 
-fn files(root: &Path) -> Vec<PathBuf> {
+impl Drop for Watch {
+    fn drop(&mut self) {
+        if let Some(fd) = self.inotify_fd.take() {
+            // SAFETY: `fd` was returned by `inotify_init1` and is owned solely by `Watch`.
+            unsafe { libc::close(fd) };
+        }
+    }
+}
+
+fn scan_subtree(root: &Path, start_depth: usize) -> (Vec<(PathBuf, usize)>, Vec<PathBuf>) {
+    let mut dirs = Vec::new();
     let mut found = Vec::new();
-    let mut pending = vec![(root.to_path_buf(), 0)];
+    if !root.is_dir() {
+        return (dirs, found);
+    }
+    let mut pending = vec![(root.to_path_buf(), start_depth)];
     let mut scanned = 0usize;
     while let Some((dir, depth)) = pending.pop() {
+        dirs.push((dir.clone(), depth));
         let Ok(listing) = std::fs::read_dir(&dir) else { continue };
         for entry in listing.flatten() {
             if scanned >= MAX_SCANNED || found.len() >= MAX_FILES {
-                return found;
+                return (dirs, found);
             }
             scanned += 1;
             let name = entry.file_name();
@@ -76,7 +108,7 @@ fn files(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    found
+    (dirs, found)
 }
 
 fn read_with_meta(path: &Path, meta: &std::fs::Metadata, read_text: bool) -> Option<Seen> {
@@ -178,9 +210,133 @@ fn shown(path: &Path, name: &str, before: Option<&str>, after: Option<&str>) -> 
 impl Watch {
     /// Watch `roots`, each a directory and the name its files are shown under, as they stand now.
     pub fn new(roots: Vec<(PathBuf, String)>) -> Self {
-        let mut watch = Self { roots, seen: HashMap::new(), cached_bytes: 0 };
-        watch.refresh(false);
+        let mut watch = Self {
+            roots,
+            seen: HashMap::new(),
+            cached_bytes: 0,
+            inotify_fd: None,
+            wd_to_dir: HashMap::new(),
+            dir_to_wd: HashMap::new(),
+            watching: false,
+            missing_roots: false,
+        };
+        watch.reset_inotify();
+        watch.refresh_full(false);
         watch
+    }
+
+    fn reset_inotify(&mut self) {
+        if let Some(fd) = self.inotify_fd.take() {
+            // SAFETY: owned inotify fd.
+            unsafe { libc::close(fd) };
+        }
+        self.wd_to_dir.clear();
+        self.dir_to_wd.clear();
+        // SAFETY: creating a non-blocking close-on-exec inotify descriptor.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd >= 0 {
+            self.inotify_fd = Some(fd);
+            self.watching = true;
+        } else {
+            self.watching = false;
+        }
+    }
+
+    fn watch_dir(&mut self, dir: &Path, root_idx: usize, depth: usize) {
+        if !self.watching || self.dir_to_wd.contains_key(dir) {
+            return;
+        }
+        let Some(fd) = self.inotify_fd else {
+            self.watching = false;
+            return;
+        };
+        let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+            self.watching = false;
+            return;
+        };
+        // SAFETY: `fd` is a live inotify fd and `cpath` is a valid NUL-terminated path.
+        let wd = unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), WATCH_MASK) };
+        if wd < 0 {
+            // Watch limit (ENOSPC) or permission error: degrade cleanly to full-tree scans.
+            self.watching = false;
+            return;
+        }
+        self.dir_to_wd.insert(dir.to_path_buf(), wd);
+        self.wd_to_dir.insert(wd, (dir.to_path_buf(), root_idx, depth));
+    }
+
+    /// Drain queued inotify events into a set of dirty `.md` paths, or `None` when a full scan is required.
+    fn drain_inotify(&mut self) -> Option<HashSet<PathBuf>> {
+        if !self.watching {
+            return None;
+        }
+        if self.missing_roots && self.roots.iter().any(|(root, _)| !self.dir_to_wd.contains_key(root) && root.is_dir()) {
+            return None;
+        }
+        let fd = self.inotify_fd?;
+        let mut dirty = HashSet::new();
+        let mut new_dirs: Vec<(PathBuf, usize, usize)> = Vec::new();
+        let mut buf = [0u8; 8192];
+        let hdr_size = std::mem::size_of::<libc::inotify_event>();
+        loop {
+            // SAFETY: reading from non-blocking inotify fd into stack buffer.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    break;
+                }
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+            let mut offset = 0usize;
+            let len = n as usize;
+            while offset + hdr_size <= len {
+                // SAFETY: `buf[offset..]` contains a kernel-written `inotify_event` header.
+                let ev: libc::inotify_event = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast()) };
+                let name_start = offset + hdr_size;
+                let name_end = (name_start + ev.len as usize).min(len);
+                offset = name_end;
+
+                if (ev.mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED)) != 0 {
+                    return None;
+                }
+                let Some((dir, root_idx, depth)) = self.wd_to_dir.get(&ev.wd) else { continue };
+                let name_bytes = &buf[name_start..name_end];
+                let name = name_bytes
+                    .iter()
+                    .position(|&b| b == 0)
+                    .and_then(|nul| CStr::from_bytes_with_nul(&name_bytes[..=nul]).ok().and_then(|s| s.to_str().ok()));
+                let Some(name) = name.filter(|s| !s.is_empty() && !s.starts_with('.')) else { continue };
+                let path = dir.join(name);
+                if (ev.mask & libc::IN_ISDIR) != 0 {
+                    if (ev.mask & (libc::IN_DELETE | libc::IN_MOVED_FROM)) != 0 {
+                        return None;
+                    }
+                    if (ev.mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0 && *depth < MAX_DEPTH {
+                        new_dirs.push((path, *root_idx, *depth + 1));
+                    }
+                } else if name.ends_with(".md") {
+                    dirty.insert(path);
+                }
+            }
+        }
+        for (subdir, root_idx, depth) in new_dirs {
+            let (dirs, md_files) = scan_subtree(&subdir, depth);
+            for (d, d_depth) in dirs {
+                self.watch_dir(&d, root_idx, d_depth);
+            }
+            dirty.extend(md_files);
+        }
+        if !self.watching {
+            return None;
+        }
+        Some(dirty)
     }
 
     /// What changed since this was last asked, oldest name first; the files are then as they stand now.
@@ -198,39 +354,94 @@ impl Watch {
         Some(if shown_as.is_empty() { under.into_owned() } else { format!("{shown_as}/{under}") })
     }
 
-    /// Scan `roots`, updating `seen`; only diff and format changes when `report` is true.
-    fn refresh(&mut self, report: bool) -> Vec<Change> {
-        let mut changes = Vec::new();
-        let mut present: HashSet<PathBuf> = HashSet::with_capacity(self.seen.len());
-        for (root, shown_as) in &self.roots {
-            for path in files(root) {
-                let Ok(meta) = std::fs::metadata(&path) else { continue };
-                let unchanged = self.seen.get(&path).is_some_and(|seen| {
-                    seen.ino == meta.ino()
-                        && seen.length == meta.len()
-                        && seen.written == meta.modified().ok()
-                        && seen.changed == (meta.ctime(), meta.ctime_nsec())
-                });
-                if !unchanged {
-                    let prev_len = self.seen.get(&path).and_then(|s| s.text.as_ref()).map_or(0, String::len);
-                    let budget_ok = self.cached_bytes.saturating_sub(prev_len).saturating_add(meta.len() as usize) <= MAX_TOTAL_BYTES;
-                    if let Some(now) = read_with_meta(&path, &meta, budget_ok) {
-                        if report {
-                            let before = self.seen.get(&path);
-                            // A file too long to keep is said to have changed, with no lines to show.
-                            let same = before.is_some_and(|before| before.text.is_some() && before.text == now.text);
-                            if !same {
-                                let was = before.map(|seen| seen.text.as_deref().unwrap_or_default());
-                                let name = Self::display_name(root, shown_as, &path).unwrap_or_else(|| path.to_string_lossy().into_owned());
-                                changes.push(shown(&path, &name, was, Some(now.text.as_deref().unwrap_or_default())));
-                            }
-                        }
-                        let new_len = now.text.as_ref().map_or(0, String::len);
-                        self.cached_bytes = self.cached_bytes.saturating_sub(prev_len).saturating_add(new_len);
-                        self.seen.insert(path.clone(), now);
+    fn display_name_any(&self, path: &Path) -> String {
+        self.roots
+            .iter()
+            .rev()
+            .find_map(|(root, shown_as)| Self::display_name(root, shown_as, path))
+            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+    }
+
+    fn check_file(&mut self, path: &Path, name_override: Option<(&Path, &str)>, trust_meta: bool, report: bool, changes: &mut Vec<Change>) -> bool {
+        let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        let unchanged = trust_meta
+            && self.seen.get(path).is_some_and(|seen| {
+                seen.ino == meta.ino()
+                    && seen.length == meta.len()
+                    && seen.written == meta.modified().ok()
+                    && seen.changed == (meta.ctime(), meta.ctime_nsec())
+            });
+        if !unchanged {
+            let prev_len = self.seen.get(path).and_then(|s| s.text.as_ref()).map_or(0, String::len);
+            let budget_ok = self.cached_bytes.saturating_sub(prev_len).saturating_add(meta.len() as usize) <= MAX_TOTAL_BYTES;
+            if let Some(now) = read_with_meta(path, &meta, budget_ok) {
+                if report {
+                    let before = self.seen.get(path);
+                    // A file too long to keep is said to have changed, with no lines to show.
+                    let same = before.is_some_and(|before| before.text.is_some() && before.text == now.text);
+                    if !same {
+                        let was = before.map(|seen| seen.text.as_deref().unwrap_or_default());
+                        let name = name_override
+                            .and_then(|(root, shown_as)| Self::display_name(root, shown_as, path))
+                            .unwrap_or_else(|| self.display_name_any(path));
+                        changes.push(shown(path, &name, was, Some(now.text.as_deref().unwrap_or_default())));
                     }
                 }
-                present.insert(path);
+                let new_len = now.text.as_ref().map_or(0, String::len);
+                self.cached_bytes = self.cached_bytes.saturating_sub(prev_len).saturating_add(new_len);
+                self.seen.insert(path.to_path_buf(), now);
+            }
+        }
+        true
+    }
+
+    /// Update `seen` from inotify dirty paths when active, falling back to a full scan on overflow or watch loss.
+    fn refresh(&mut self, report: bool) -> Vec<Change> {
+        if let Some(dirty) = self.drain_inotify() {
+            if dirty.is_empty() {
+                return Vec::new();
+            }
+            let mut changes = Vec::new();
+            for path in dirty {
+                if !self.check_file(&path, None, false, report, &mut changes)
+                    && let Some(seen) = self.seen.remove(&path)
+                {
+                    self.cached_bytes = self.cached_bytes.saturating_sub(seen.text.as_ref().map_or(0, String::len));
+                    if report {
+                        let name = self.display_name_any(&path);
+                        changes.push(shown(&path, &name, Some(seen.text.as_deref().unwrap_or_default()), None));
+                    }
+                }
+            }
+            changes.sort_by(|a, b| a.name.cmp(&b.name));
+            return changes;
+        }
+        self.reset_inotify();
+        self.refresh_full(report)
+    }
+
+    /// Full scan of `roots`, updating `seen` and attaching inotify watches; only diff/format when `report` is true.
+    fn refresh_full(&mut self, report: bool) -> Vec<Change> {
+        let mut changes = Vec::new();
+        let mut present: HashSet<PathBuf> = HashSet::with_capacity(self.seen.len());
+        self.missing_roots = false;
+        let roots = self.roots.clone();
+        for (root_idx, (root, shown_as)) in roots.iter().enumerate() {
+            if !root.is_dir() {
+                self.missing_roots = true;
+                continue;
+            }
+            let (dirs, md_files) = scan_subtree(root, 0);
+            for (dir, depth) in dirs {
+                self.watch_dir(&dir, root_idx, depth);
+            }
+            for path in md_files {
+                if self.check_file(&path, Some((root, shown_as)), true, report, &mut changes) {
+                    present.insert(path);
+                }
             }
         }
         if !report {
@@ -248,13 +459,8 @@ impl Watch {
         for path in gone {
             let seen = self.seen.remove(&path).expect("it was seen");
             self.cached_bytes = self.cached_bytes.saturating_sub(seen.text.as_ref().map_or(0, String::len));
-            let name = self.roots.iter().rev().find_map(|(root, shown_as)| Self::display_name(root, shown_as, &path));
-            changes.push(shown(
-                &path,
-                &name.unwrap_or_else(|| path.to_string_lossy().into_owned()),
-                Some(seen.text.as_deref().unwrap_or_default()),
-                None,
-            ));
+            let name = self.display_name_any(&path);
+            changes.push(shown(&path, &name, Some(seen.text.as_deref().unwrap_or_default()), None));
         }
         changes.sort_by(|a, b| a.name.cmp(&b.name));
         changes
@@ -370,5 +576,36 @@ mod tests {
         let changes = watch.changed();
         assert_eq!((changes[0].added, changes[0].removed), (100, 0));
         assert!(changes[0].text.ends_with("+line 60\n⋯ 40 more lines\n```"), "{}", changes[0].text);
+    }
+
+    #[test]
+    fn inotify_tracks_nested_subdirectories_in_place_overwrites_deletions_and_new_roots() {
+        let scratch = Scratch::new();
+        let mut watch = Watch::new(vec![(scratch.0.join("Documents"), String::new()), (scratch.0.join("Later"), "later".to_string())]);
+        assert_eq!(watch.changed(), []);
+
+        // Create nested subdirectories and a new Markdown file under an already-watched root.
+        scratch.write("Documents/Sub/Deep/note.md", "alpha\n");
+        let created = watch.changed();
+        assert_eq!(created.len(), 1);
+        assert_eq!((created[0].name.as_str(), created[0].added, created[0].removed), ("Sub/Deep/note.md", 1, 0));
+
+        // Same-length in-place overwrite inside the newly watched nested directory.
+        scratch.write("Documents/Sub/Deep/note.md", "bravo\n");
+        let edited = watch.changed();
+        assert_eq!(edited.len(), 1);
+        assert_eq!((edited[0].name.as_str(), edited[0].added, edited[0].removed), ("Sub/Deep/note.md", 1, 1));
+
+        // Remove the entire nested directory tree.
+        std::fs::remove_dir_all(scratch.0.join("Documents/Sub")).unwrap();
+        let deleted = watch.changed();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!((deleted[0].name.as_str(), deleted[0].added, deleted[0].removed), ("Sub/Deep/note.md", 0, 1));
+
+        // Materialize a root that did not exist when `Watch::new` started.
+        scratch.write("Later/fresh.md", "arrived\n");
+        let from_new_root = watch.changed();
+        assert_eq!(from_new_root.len(), 1);
+        assert_eq!((from_new_root[0].name.as_str(), from_new_root[0].added, from_new_root[0].removed), ("later/fresh.md", 1, 0));
     }
 }

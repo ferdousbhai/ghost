@@ -502,6 +502,29 @@ pub fn archive_log_file(src_conversation_dir: &Path, archive_dir: &Path, now_ms:
     Ok(Some(id))
 }
 
+/// List valid archived session IDs in `archive_dir` (newest ID first) without reading file contents.
+pub fn list_archived_session_ids(archive_dir: &Path) -> io::Result<Vec<String>> {
+    let dir = match std::fs::read_dir(archive_dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut ids = Vec::new();
+    for entry in dir.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        let Some(id) = name.strip_suffix(".jsonl") else { continue };
+        if !is_valid_session_id(id) {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.is_file()) {
+            ids.push(id.to_string());
+        }
+    }
+    ids.sort_by(|a, b| b.cmp(a));
+    Ok(ids)
+}
+
 /// List archived sessions in `archive_dir`, sorted newest-first.
 pub fn list_archived_sessions(archive_dir: &Path) -> io::Result<Vec<SessionSummary>> {
     let dir = match std::fs::read_dir(archive_dir) {
@@ -1239,8 +1262,19 @@ pub fn search_sessions(
 ) -> TranscriptSearch {
     let clauses = parse_query_clauses(query);
     let has_filter = lane.is_some() || role_filter.is_some() || since.is_some() || until.is_some();
+    struct PendingHit<'a> {
+        session: Option<&'a str>,
+        offset: usize,
+        entry_id: String,
+        at: &'a str,
+        role: &'static str,
+        lane: Option<String>,
+        text: String,
+        needles: Vec<String>,
+        score: usize,
+    }
     let mut total_messages = 0usize;
-    let mut hits: Vec<TranscriptHit> = Vec::new();
+    let mut pending: Vec<PendingHit<'_>> = Vec::new();
 
     for &(session_id, entries) in sessions {
         let mut session_offset = 0usize;
@@ -1261,6 +1295,17 @@ pub fn search_sessions(
             if !matches_date_window(at, since, until) {
                 continue;
             }
+            // Skip building expensive searchable text (e.g. 200 KB tool outputs) when a single-role entry cannot match role_filter.
+            let single_role_match = match entry {
+                LogEntry::User { origin: Some(Origin::Hook), .. } => matches_role_filter(role_filter, "hook", false),
+                LogEntry::User { origin: Some(Origin::Inbox), .. } => matches_role_filter(role_filter, "inbox", false),
+                LogEntry::User { .. } => matches_role_filter(role_filter, "user", false),
+                LogEntry::Assistant { .. } => matches_role_filter(role_filter, "assistant", false),
+                LogEntry::Command { .. } | LogEntry::Conversation { .. } => true,
+            };
+            if !single_role_match {
+                continue;
+            }
             let entry_lane = (!crate::lanes::is_primary(entry.lane_id())).then(|| entry.lane_id().to_string());
             for (rel, (entry_id, role, is_command, text)) in entry_searchable_messages(entry, &format!("e{index}")).into_iter().enumerate() {
                 if !matches_role_filter(role_filter, role, is_command) {
@@ -1275,23 +1320,37 @@ pub fn search_sessions(
                     };
                     best
                 };
-                hits.push(TranscriptHit {
-                    session: session_id.map(str::to_string),
+                pending.push(PendingHit {
+                    session: session_id,
                     offset: first + rel,
                     entry_id,
-                    at: at.to_string(),
+                    at,
                     role,
                     lane: entry_lane.clone(),
-                    snippet: match_snippet(&text, &needles, 180),
+                    text,
+                    needles,
                     score,
                 });
             }
         }
     }
 
-    let total_matches = hits.len();
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.at.cmp(&a.at)).then_with(|| b.offset.cmp(&a.offset)));
-    hits.truncate(limit);
+    let total_matches = pending.len();
+    pending.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.at.cmp(a.at)).then_with(|| b.offset.cmp(&a.offset)));
+    pending.truncate(limit);
+    let hits = pending
+        .into_iter()
+        .map(|h| TranscriptHit {
+            session: h.session.map(str::to_string),
+            offset: h.offset,
+            entry_id: h.entry_id,
+            at: h.at.to_string(),
+            role: h.role,
+            lane: h.lane,
+            snippet: match_snippet(&h.text, &h.needles, 180),
+            score: h.score,
+        })
+        .collect();
     TranscriptSearch { matches: hits, total_matches, total_messages }
 }
 

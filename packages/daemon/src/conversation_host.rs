@@ -155,7 +155,13 @@ fn active_part_json(
     tool_summaries: &HashMap<String, String>,
 ) -> Option<Value> {
     let clip_tail = |s: &str| -> String {
-        if text::len(s) > ACTIVE_PART_TEXT_MAX { format!("…{}", text::suffix(s, ACTIVE_PART_TEXT_MAX)) } else { s.to_string() }
+        if s.len() <= ACTIVE_PART_TEXT_MAX {
+            s.to_string()
+        } else if text::len(s) > ACTIVE_PART_TEXT_MAX {
+            format!("…{}", text::suffix(s, ACTIVE_PART_TEXT_MAX))
+        } else {
+            s.to_string()
+        }
     };
     match part {
         AssistantPart::Text { text } => {
@@ -206,7 +212,9 @@ fn push_bounded_tail(buf: &mut String, chunk: &str, new_block: bool, max_bytes: 
     }
     buf.push_str(chunk);
     if buf.len() > max_bytes {
-        let mut cut = buf.len() - max_bytes;
+        // Trim to 87.5% of `max_bytes` so subsequent streaming tokens do not memmove on every chunk.
+        let target = max_bytes.saturating_sub(max_bytes / 8).max(1);
+        let mut cut = buf.len() - target;
         while cut < buf.len() && !buf.is_char_boundary(cut) {
             cut += 1;
         }
@@ -418,6 +426,9 @@ const FAILURE_NOTICE: &str = "771700";
 
 /// The least time between two tellings of what the ghost is thinking or writing.
 const DOING_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// One loaded live or archived conversation log paired with its optional session tag.
+type ScopedSession = (Option<String>, Arc<Vec<LogEntry>>);
 
 struct PassResult {
     content: Vec<AssistantPart>,
@@ -717,7 +728,6 @@ impl ConversationHost {
         if let Some(error) = err {
             self.inner.logger.warn("for-you decision pass failed", json!({ "error": error }));
         }
-        self.publish();
         snapshot
     }
 
@@ -778,7 +788,13 @@ impl ConversationHost {
             return self.refresh_for_you(abort);
         }
         let current = self.inner.for_you.snapshot();
-        if current.updated_at.is_none() { self.refresh_for_you_cached(abort) } else { current }
+        if current.updated_at.is_none() {
+            let snap = self.refresh_for_you_cached(abort);
+            self.publish();
+            snap
+        } else {
+            current
+        }
     }
 
     /// Post a structured sub-agent, worker, or owner item into For you.
@@ -798,8 +814,6 @@ impl ConversationHost {
         let changed = self.inner.for_you.dismiss(id, undo);
         if undo {
             let _ = self.refresh_for_you_cached(&Abort::new());
-        } else {
-            self.publish();
         }
         self.announce();
         changed
@@ -815,7 +829,6 @@ impl ConversationHost {
         } else {
             let until = crate::clock::now_ms().saturating_add((hours * 3_600_000.0).round() as i64);
             let changed = self.inner.for_you.snooze(id, Some(until));
-            self.publish();
             self.announce();
             (changed, Some(until))
         }
@@ -828,7 +841,6 @@ impl ConversationHost {
             let changed = self.inner.for_you.uncomplete(id, &self.documents_dir()).map_err(GhostError::internal)?;
             if changed {
                 let _ = self.refresh_for_you_cached(&Abort::new());
-                self.publish();
                 self.announce();
             }
             return Ok(crate::for_you::DoneOutcome::Undone { changed });
@@ -841,7 +853,6 @@ impl ConversationHost {
         if id.starts_with("reminder:") {
             let _ = self.refresh_for_you_cached(&Abort::new());
         }
-        self.publish();
         self.announce();
         Ok(crate::for_you::DoneOutcome::Done(Box::new(entry)))
     }
@@ -876,7 +887,6 @@ impl ConversationHost {
                     && control.refresh_source(&cand.source, abort, Duration::from_secs(5))
                 {
                     let _ = self.refresh_for_you_cached(abort);
-                    self.publish();
                     self.announce();
                     if self.inner.for_you.polled_candidate(id).is_none() {
                         return Ok(crate::for_you::ActionEntry {
@@ -903,7 +913,6 @@ impl ConversationHost {
             Err(crate::for_you::ActError::NotFound(msg)) => return Err(GhostError::new("not_found", msg, 404)),
             Err(crate::for_you::ActError::Unconfigured(msg)) => return Err(GhostError::new("action_unconfigured", msg, 409)),
         };
-        self.publish();
         self.announce();
         Ok(entry)
     }
@@ -927,7 +936,6 @@ impl ConversationHost {
         {
             control.trigger(&entry.source);
         }
-        self.publish();
         self.announce();
         Ok(entry)
     }
@@ -989,6 +997,33 @@ impl ConversationHost {
         Some(Path::new(runtime).join("ghost").join("state.json"))
     }
 
+    /// Lightweight summary of conversation status for `state.json` without cloning active lane `said`/`parts`/`drafts`.
+    fn state_summary(&self) -> (usize, Option<String>, Option<Value>, bool, usize, bool) {
+        let (running_count, doing, question) = {
+            let state = self.inner.state.lock().unwrap();
+            (state.active.len(), state.active_doing(), state.active_question().map(|pending| pending.question.to_json()))
+        };
+        let Ok((_, log)) = self.cached_log() else {
+            return (running_count, doing, question, false, 0, false);
+        };
+        let read_state = read_read_state(&self.dir());
+        let mut unread_count = 0usize;
+        let mut failed = false;
+        if log.message_count > 0 {
+            for (lane_id, info) in &log.lanes {
+                if !info.updated_at.is_empty() && read_state.effective_read_at(lane_id).is_none_or(|r| info.updated_at.as_str() > r) {
+                    unread_count += 1;
+                    failed |= info.failed;
+                }
+            }
+        }
+        let unread = unread_count > 0
+            || (log.lanes.is_empty()
+                && log.message_count > 0
+                && log.active_at.as_deref().is_some_and(|u| read_state.read_at.as_deref().is_none_or(|r| u > r)));
+        (running_count, doing, question, unread, unread_count, failed)
+    }
+
     /// Say how the ghost stands now: written whenever that changes, and again every half minute (`keep_saying`),
     /// so a file gone old tells of a daemon that is gone. Nothing of what was said is in it but an open question.
     fn publish(&self) {
@@ -996,27 +1031,25 @@ impl ConversationHost {
         if self.inner.state.lock().unwrap().shutting_down {
             return;
         }
-        let conversation = self.conversation().unwrap_or(Value::Null);
+        let (running_count, doing, question, unread, unread_count, failed) = self.state_summary();
         let model = crate::turn::model_json(self.answering());
         let model_order: Vec<&str> = self.model_order().into_iter().map(crate::quota::RuntimeKind::as_str).collect();
         let runtimes: Vec<Value> = self.runtimes().into_iter().map(|r| r.to_json()).collect();
         let decision_model = crate::turn::model_json(self.deciding());
-        let doing = self.inner.state.lock().unwrap().active_doing();
         let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
-        let unread_count = conversation["unreadLanes"].as_array().map_or(0, Vec::len);
         let said = json!({
             "at": clock::now_ms() / 1000,
             "model": model,
             "modelOrder": model_order,
             "runtimes": runtimes,
             "decisionModel": decision_model,
-            "running": conversation["running"] == true,
-            "runningCount": conversation["runningCount"],
+            "running": running_count > 0,
+            "runningCount": running_count,
             "doing": doing,
-            "question": conversation["question"],
-            "unread": conversation["unread"] == true,
+            "question": question,
+            "unread": unread,
             "unreadCount": unread_count,
-            "failed": conversation["failed"] == true,
+            "failed": failed,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
             "forYou": self.inner.for_you.count(),
             "restartNeeded": restart_needed,
@@ -1058,18 +1091,19 @@ impl ConversationHost {
         tool_summaries: &HashMap<String, String>,
     ) {
         let slice = content.get(from..).unwrap_or(&[]);
+        // Walk backwards so we only serialize the newest `ACTIVE_PARTS_MAX` visible parts.
         let mut rendered = Vec::with_capacity(slice.len().min(ACTIVE_PARTS_MAX));
-        for (offset, part) in slice.iter().enumerate() {
+        for (offset, part) in slice.iter().enumerate().rev() {
             let idx = from + offset;
             let live_text = open.and_then(|(part_idx, text)| (part_idx == idx).then_some(text));
             if let Some(json_part) = active_part_json(part, live_text, in_flight, tool_summaries) {
                 rendered.push(json_part);
+                if rendered.len() >= ACTIVE_PARTS_MAX {
+                    break;
+                }
             }
         }
-        if rendered.len() > ACTIVE_PARTS_MAX {
-            let drop_count = rendered.len() - ACTIVE_PARTS_MAX;
-            rendered.drain(..drop_count);
-        }
+        rendered.reverse();
         let mut state = self.inner.state.lock().unwrap();
         if let Some(active) = state.active.get_mut(lane) {
             active.parts = rendered;
@@ -2613,11 +2647,11 @@ impl ConversationHost {
         self.inner.ghost.archive_dir()
     }
 
-    fn read_session_entries(&self, session: Option<&str>) -> Result<Vec<LogEntry>> {
+    fn read_session_entries(&self, session: Option<&str>) -> Result<Arc<Vec<LogEntry>>> {
         match session {
             None | Some("current") => {
                 let (entries, _) = self.cached_log()?;
-                Ok((*entries).clone())
+                Ok(entries)
             }
             Some(id) => {
                 if !is_valid_session_id(id) {
@@ -2626,6 +2660,7 @@ impl ConversationHost {
                 let path = archive_session_path(&self.archive_dir(), id);
                 read_log_file(&path)
                     .map_err(|err| GhostError::internal(format!("Could not read archived session: {err}")))?
+                    .map(Arc::new)
                     .ok_or_else(|| GhostError::not_found(format!("Archived session '{id}' not found.")))
             }
         }
@@ -2654,16 +2689,17 @@ impl ConversationHost {
         Ok(obj)
     }
 
-    fn load_scoped_sessions(&self, session: Option<&str>, all: bool) -> Result<Vec<(Option<String>, Vec<LogEntry>)>> {
+    fn load_scoped_sessions(&self, session: Option<&str>, all: bool) -> Result<Vec<ScopedSession>> {
         if all {
             let (live_entries, _) = self.cached_log()?;
-            let archived_meta = list_archived_sessions(&self.archive_dir())
+            let archive_dir = self.archive_dir();
+            let archived_ids = crate::conversation_log::list_archived_session_ids(&archive_dir)
                 .map_err(|err| GhostError::internal(format!("Could not list archived sessions: {err}")))?;
-            let mut out = Vec::with_capacity(archived_meta.len() + 1);
-            out.push((Some("current".to_string()), (*live_entries).clone()));
-            for meta in archived_meta {
-                if let Ok(Some(entries)) = read_log_file(&archive_session_path(&self.archive_dir(), &meta.id)) {
-                    out.push((Some(meta.id), entries));
+            let mut out = Vec::with_capacity(archived_ids.len() + 1);
+            out.push((Some("current".to_string()), live_entries));
+            for id in archived_ids {
+                if let Ok(Some(entries)) = read_log_file(&archive_session_path(&archive_dir, &id)) {
+                    out.push((Some(id), Arc::new(entries)));
                 }
             }
             Ok(out)

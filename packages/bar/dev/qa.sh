@@ -30,7 +30,20 @@ done
 if (( $# )); then
   scripts=("$@")
 else
-  scripts=("$here"/qa/*.jsonl)
+  # Schedule the longest scenarios first so parallel workers finish together without stragglers.
+  priority=(fade.jsonl queued.jsonl steer.jsonl bar.jsonl question-multi.jsonl)
+  scripts=()
+  for name in "${priority[@]}"; do
+    [[ -f "$here/qa/$name" ]] && scripts+=("$here/qa/$name")
+  done
+  for path in "$here"/qa/*.jsonl; do
+    base=${path##*/}
+    skip=0
+    for name in "${priority[@]}"; do
+      [[ $base == "$name" ]] && { skip=1; break; }
+    done
+    (( skip )) || scripts+=("$path")
+  done
 fi
 for index in "${!scripts[@]}"; do scripts[index]=$(realpath -e -- "${scripts[index]}"); done
 
@@ -145,10 +158,11 @@ run_script() {
     queued.jsonl|steer.jsonl)
       stand_in_home
       stand_in_ghostd
-      # Asked as the web app or `ghost say` asks: the turn runs on once the asking stops reading it.
-      curl -sS -N --max-time 2 -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" \
+      # Asked as the web app or `ghost say` asks: disconnect as soon as `"type":"start"` arrives instead of sleeping 2s.
+      curl -sS -N --max-time 5 -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" \
         -H 'Content-Type: application/json' -d '{"prompt":"Wait for the ferry."}' \
-        "http://127.0.0.1:$GHOSTD_PORT/api/messages" > "$root/elsewhere.sse" || true
+        "http://127.0.0.1:$GHOSTD_PORT/api/messages" 2>/dev/null \
+        | awk '/"type":"start"/{print; fflush(); exit}' > "$root/elsewhere.sse" || true
       grep -q '"type":"start"' "$root/elsewhere.sse" || { echo "qa: the turn asked elsewhere did not start"; exit 1; }
       ;;
     *)

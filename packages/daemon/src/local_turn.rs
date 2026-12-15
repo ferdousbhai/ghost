@@ -92,13 +92,16 @@ impl LocalBackend {
     }
 
     fn cached_llama_chat(&self) -> Vec<LlamaModel> {
-        let mut guard = self.llama_cache.lock().unwrap();
-        if let Some(at) = guard.0
-            && at.elapsed() < LLAMA_PROBE_TTL
         {
-            return guard.1.clone();
+            let guard = self.llama_cache.lock().unwrap();
+            if let Some(at) = guard.0
+                && at.elapsed() < LLAMA_PROBE_TTL
+            {
+                return guard.1.clone();
+            }
         }
         let found = discover_llama_chat_models(&self.env);
+        let mut guard = self.llama_cache.lock().unwrap();
         *guard = (Some(Instant::now()), found.clone());
         found
     }
@@ -627,25 +630,35 @@ fn stream_round_once(
     let parsed = ParsedUrl::parse(&endpoint.url).map_err(|e| StreamOutcome::Fatal(StreamError::Other(e)))?;
     let target = if parsed.base_path.ends_with("/chat/completions") { parsed.target("") } else { parsed.target("/chat/completions") };
 
-    let mut wire_messages = Vec::with_capacity(messages.len() + 1);
+    // Stream directly into a byte buffer to avoid deep-cloning `messages` (and base64 images) on every tool round.
+    let mut body = Vec::with_capacity(4096);
+    let enc = |err: serde_json::Error| StreamOutcome::Fatal(StreamError::Other(format!("Failed to encode request: {err}")));
+    body.extend_from_slice(b"{\"model\":");
+    serde_json::to_writer(&mut body, &endpoint.model_id).map_err(enc)?;
+    body.extend_from_slice(b",\"messages\":[");
+    let mut first = true;
     if !persona.trim().is_empty() {
-        wire_messages.push(json!({ "role": "system", "content": persona }));
+        serde_json::to_writer(&mut body, &json!({ "role": "system", "content": persona })).map_err(enc)?;
+        first = false;
     }
-    wire_messages.extend(messages.iter().cloned());
-
-    let mut payload = json!({
-        "model": endpoint.model_id,
-        "messages": wire_messages,
-        "tools": tools,
-        "stream": true,
-    });
+    for msg in messages {
+        if !first {
+            body.push(b',');
+        }
+        serde_json::to_writer(&mut body, msg).map_err(enc)?;
+        first = false;
+    }
+    body.extend_from_slice(b"],\"tools\":");
+    serde_json::to_writer(&mut body, tools).map_err(enc)?;
+    body.extend_from_slice(b",\"stream\":true");
     if include_stream_options {
-        payload["stream_options"] = json!({ "include_usage": true });
+        body.extend_from_slice(b",\"stream_options\":{\"include_usage\":true}");
     }
     if let Some(effort) = reasoning_effort {
-        payload["reasoning_effort"] = json!(effort);
+        body.extend_from_slice(b",\"reasoning_effort\":");
+        serde_json::to_writer(&mut body, effort).map_err(enc)?;
     }
-    let body = serde_json::to_vec(&payload).map_err(|e| StreamOutcome::Fatal(StreamError::Other(format!("Failed to encode request: {e}"))))?;
+    body.push(b'}');
 
     let auth = endpoint.api_key.as_deref().map(|k| format!("Bearer {k}"));
     let mut headers: Vec<(&str, &str)> = vec![("content-type", "application/json"), ("accept", "text/event-stream")];

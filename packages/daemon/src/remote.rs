@@ -272,17 +272,27 @@ fn served_over_https(config: &Value, target: &str) -> bool {
     })
 }
 
-/// What Tailscale Serve exposes of this daemon, read from Tailscale on every call.
+/// What Tailscale Serve exposes of this daemon. `status()` probes live; `machine_url()` caches
+/// for a short TTL so turn-end push alerts do not spawn two `tailscale` subprocesses on every turn.
 pub struct RemoteServe {
     target: String,
     run: TailscaleRunner,
     owner: Option<String>,
     app: Option<String>,
+    url_cache: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
 }
+
+const MACHINE_URL_TTL: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl RemoteServe {
     pub fn new(port: u16, config: &RemoteConfig, run: TailscaleRunner) -> Self {
-        Self { target: format!("http://127.0.0.1:{port}"), run, owner: config.owner.clone(), app: config.apps.first().cloned() }
+        Self {
+            target: format!("http://127.0.0.1:{port}"),
+            run,
+            owner: config.owner.clone(),
+            app: config.apps.first().cloned(),
+            url_cache: std::sync::Mutex::new(None),
+        }
     }
 
     /// The configured owner, else the login `node` is signed in as: what RemoteAccess admits.
@@ -312,16 +322,34 @@ impl RemoteServe {
         Ok(Value::Array(machines))
     }
 
+    fn machine_url_of(status: &RemoteStatus) -> Option<String> {
+        let (origin, link) = status.app.as_ref()?;
+        link.as_ref()?;
+        Some(format!("{origin}/#/{}", status.hostname.as_deref()?))
+    }
+
     /// The app's link to this machine's conversation, `<origin>/#/<hostname>`,
     /// None while there is no app link.
     pub fn machine_url(&self) -> Option<String> {
+        {
+            let guard = self.url_cache.lock().unwrap();
+            if let Some((at, url)) = guard.as_ref()
+                && at.elapsed() < MACHINE_URL_TTL
+            {
+                return url.clone();
+            }
+        }
         let status = self.status();
-        let (origin, url) = status.app?;
-        url?;
-        Some(format!("{origin}/#/{}", status.hostname?))
+        Self::machine_url_of(&status)
     }
 
     pub fn status(&self) -> RemoteStatus {
+        let status = self.status_live();
+        *self.url_cache.lock().unwrap() = Some((std::time::Instant::now(), Self::machine_url_of(&status)));
+        status
+    }
+
+    fn status_live(&self) -> RemoteStatus {
         let off = RemoteStatus {
             state: "off",
             hostname: None,

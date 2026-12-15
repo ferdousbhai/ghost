@@ -1101,7 +1101,7 @@ Column {
           }
         }
         Repeater {
-          model: card.widget.runtimes
+          model: card.picking ? card.widget.runtimes : []
 
           delegate: Item {
             id: rtRow

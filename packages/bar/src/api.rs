@@ -105,6 +105,18 @@ pub async fn settle(page_size: u64) -> SettleResult {
     })
 }
 
+/// Lightweight background poll: fetch only `GET /api/conversation` without re-scanning models,
+/// re-fetching `/api/ghost`, or pulling a 2,000-message transcript page when nothing settled.
+pub async fn poll_conversation() -> Option<Value> {
+    let fetch = || {
+        let env = env::current();
+        let home = env::home(&env);
+        let mut client = Client::discover(&env, &home).ok()?;
+        client.request("GET", "/api/conversation", None, Some(CONTROL_TIMEOUT)).ok()
+    };
+    gio::spawn_blocking(fetch).await.ok().flatten()
+}
+
 /// The ghosts on the owner's other machines, asked for now, or why they cannot be looked for.
 pub async fn others() -> Result<Vec<Ghost>, Tailnet> {
     let find = || {

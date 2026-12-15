@@ -379,7 +379,7 @@ impl Inbox {
             "since": state.since,
             "seen": state.seen,
         });
-        let _ = crate::private_file::write_json_atomic(&self.path, &stored);
+        let _ = crate::private_file::write_json_compact_atomic(&self.path, &stored);
     }
 
     /// Take in one line a source's watcher printed; true when waiting items changed.
@@ -389,7 +389,35 @@ impl Inbox {
     }
 
     /// Take in one line from a watcher command (`app`, optional `subcommand`).
+    #[cfg(test)]
     pub fn take_in_from(&self, source: &str, line: &str, app: Option<&str>, subcommand: Option<&str>) -> TakeOutcome {
+        let mut dirty = false;
+        let outcome = self.take_in_from_inner(source, line, app, subcommand, &mut dirty);
+        if dirty {
+            let state = self.state.lock().unwrap();
+            self.save(&state);
+        }
+        outcome
+    }
+
+    /// Take in a burst of complete lines from one watcher read chunk, saving `inbox.json` at most once.
+    fn take_in_chunk(&self, source: &str, lines: &[&str], app: Option<&str>, subcommand: Option<&str>) -> Vec<TakeOutcome> {
+        let mut dirty = false;
+        let mut outcomes = Vec::new();
+        for line in lines {
+            let outcome = self.take_in_from_inner(source, line, app, subcommand, &mut dirty);
+            if outcome.inbox_changed || outcome.activity || outcome.outbound.is_some() {
+                outcomes.push(outcome);
+            }
+        }
+        if dirty {
+            let state = self.state.lock().unwrap();
+            self.save(&state);
+        }
+        outcomes
+    }
+
+    fn take_in_from_inner(&self, source: &str, line: &str, app: Option<&str>, subcommand: Option<&str>, dirty: &mut bool) -> TakeOutcome {
         let Ok(line) = serde_json::from_str::<Value>(line.trim()) else { return TakeOutcome::default() };
         if !line.is_object() || line.get("event").is_some_and(|event| event == "error") {
             return TakeOutcome::default();
@@ -409,7 +437,7 @@ impl Inbox {
             let since_changed = bump_since(&mut state, source, at_opt, now);
             let removed = remove_waiting_for_chat(&mut state, source, &line, at_opt);
             if removed || since_changed {
-                self.save(&state);
+                *dirty = true;
             }
             let outbound = extract_outbound_activity(source, &line, at_opt.unwrap_or(now));
             return TakeOutcome { inbox_changed: removed, activity: true, outbound };
@@ -423,7 +451,7 @@ impl Inbox {
                     let since_changed = bump_since(&mut state, source, at_opt, now);
                     let removed = line_id(&line).is_some_and(|id| remove_waiting(&mut state, source, &id));
                     if removed || since_changed {
-                        self.save(&state);
+                        *dirty = true;
                     }
                     return TakeOutcome::event(removed, true);
                 }
@@ -435,7 +463,7 @@ impl Inbox {
                     let removed =
                         if left_inbox || marked_read { line_id(&line).is_some_and(|id| remove_waiting(&mut state, source, &id)) } else { false };
                     if removed || since_changed {
-                        self.save(&state);
+                        *dirty = true;
                     }
                     return TakeOutcome::event(removed, true);
                 }
@@ -450,7 +478,7 @@ impl Inbox {
                 "resync" | "calendar_resync" => {
                     let mut state = self.state.lock().unwrap();
                     if bump_since(&mut state, source, at_opt, now) {
-                        self.save(&state);
+                        *dirty = true;
                     }
                     return TakeOutcome::event(false, true);
                 }
@@ -462,7 +490,7 @@ impl Inbox {
                         removed |= remove_waiting(&mut state, source, ev);
                     }
                     if removed || since_changed {
-                        self.save(&state);
+                        *dirty = true;
                     }
                     return TakeOutcome::event(removed, true);
                 }
@@ -477,7 +505,7 @@ impl Inbox {
             let since_changed = bump_since(&mut state, source, at_opt, now);
             let removed = line_id(&line).is_some_and(|id| remove_waiting(&mut state, source, &id));
             if removed || since_changed {
-                self.save(&state);
+                *dirty = true;
             }
             return TakeOutcome::event(removed, true);
         }
@@ -490,7 +518,7 @@ impl Inbox {
                     let since_changed = bump_since(&mut state, source, at_opt, now);
                     let removed = target_ref_id(&line, ":delete-").is_some_and(|id| remove_waiting(&mut state, source, &id));
                     if removed || since_changed {
-                        self.save(&state);
+                        *dirty = true;
                     }
                     return TakeOutcome::event(removed, true);
                 }
@@ -499,7 +527,7 @@ impl Inbox {
                     let since_changed = bump_since(&mut state, source, at_opt, now);
                     let removed = remove_waiting_for_chat(&mut state, source, &line, None);
                     if removed || since_changed {
-                        self.save(&state);
+                        *dirty = true;
                     }
                     return TakeOutcome::event(removed, true);
                 }
@@ -526,7 +554,7 @@ impl Inbox {
                         _ => false,
                     };
                     if updated || since_changed {
-                        self.save(&state);
+                        *dirty = true;
                     }
                     return TakeOutcome::event(updated, true);
                 }
@@ -534,7 +562,7 @@ impl Inbox {
                 "react" => {
                     let mut state = self.state.lock().unwrap();
                     if bump_since(&mut state, source, at_opt, now) {
-                        self.save(&state);
+                        *dirty = true;
                     }
                     return TakeOutcome::event(false, true);
                 }
@@ -566,7 +594,7 @@ impl Inbox {
                 }
             }
             if since_changed || updated_waiting {
-                self.save(&state);
+                *dirty = true;
             }
             return TakeOutcome::event(updated_waiting, since_changed);
         }
@@ -583,7 +611,7 @@ impl Inbox {
             state.waiting.drain(..extra);
             state.dropped += extra;
         }
-        self.save(&state);
+        *dirty = true;
         TakeOutcome::event(true, true)
     }
 
@@ -789,20 +817,47 @@ fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: 
                     }
                     partial.push_str(rest);
                     let mut pos = 0;
+                    let mut complete_lines: Vec<&str> = Vec::new();
                     while let Some(rel) = partial[pos..].find('\n') {
-                        let line = &partial[pos..pos + rel];
-                        let outcome = inbox.take_in_from(&source, line, app.as_deref(), subcommand.as_deref());
-                        if outcome.inbox_changed || outcome.activity || outcome.outbound.is_some() {
-                            on_event(WatchSignal {
-                                source: source.clone(),
-                                app: app.clone(),
-                                subcommand: subcommand.clone(),
-                                inbox_changed: outcome.inbox_changed,
-                                activity: outcome.activity,
-                                outbound: outcome.outbound,
-                            });
-                        }
+                        complete_lines.push(&partial[pos..pos + rel]);
                         pos += rel + 1;
+                    }
+                    if !complete_lines.is_empty() {
+                        let outcomes = inbox.take_in_chunk(&source, &complete_lines, app.as_deref(), subcommand.as_deref());
+                        let mut any_inbox = false;
+                        let mut any_activity = false;
+                        let mut outbounds = Vec::new();
+                        for outcome in outcomes {
+                            any_inbox |= outcome.inbox_changed;
+                            any_activity |= outcome.activity;
+                            if let Some(ob) = outcome.outbound {
+                                outbounds.push(ob);
+                            }
+                        }
+                        if outbounds.is_empty() {
+                            if any_inbox || any_activity {
+                                on_event(WatchSignal {
+                                    source: source.clone(),
+                                    app: app.clone(),
+                                    subcommand: subcommand.clone(),
+                                    inbox_changed: any_inbox,
+                                    activity: any_activity,
+                                    outbound: None,
+                                });
+                            }
+                        } else {
+                            let last = outbounds.len() - 1;
+                            for (i, ob) in outbounds.into_iter().enumerate() {
+                                on_event(WatchSignal {
+                                    source: source.clone(),
+                                    app: app.clone(),
+                                    subcommand: subcommand.clone(),
+                                    inbox_changed: i == last && any_inbox,
+                                    activity: i == last && any_activity,
+                                    outbound: Some(ob),
+                                });
+                            }
+                        }
                     }
                     if pos > 0 {
                         partial.drain(..pos);

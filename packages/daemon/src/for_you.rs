@@ -14,7 +14,7 @@ use crate::inbox::Item as InboxItem;
 use crate::process::{ProcessOptions, run_process};
 use crate::text;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -707,7 +707,7 @@ struct State {
     posted: Vec<PostedItem>,
     polled: BTreeMap<String, Vec<Candidate>>,
     action_log: Vec<ActionEntry>,
-    decision_audit: Vec<DecisionAuditEntry>,
+    decision_audit: VecDeque<DecisionAuditEntry>,
     acted_fingerprints: HashMap<String, String>,
     failed_actions: HashMap<String, i64>,
     protected_senders: HashSet<String>,
@@ -754,6 +754,7 @@ pub struct ForYou {
     state: Mutex<State>,
     doc_cache: Mutex<LocalDocCache>,
     action_lock: Mutex<()>,
+    save_lock: Mutex<()>,
 }
 
 /// Stable 64-bit FNV-1a hex digest for content fingerprinting.
@@ -2434,10 +2435,16 @@ impl ForYou {
             state.snapshot.model = saved["model"].as_str().map(str::to_string);
             state.snapshot.updated_at = saved["updatedAt"].as_str().map(str::to_string);
         }
-        Self { path, state: Mutex::new(state), doc_cache: Mutex::new(LocalDocCache::default()), action_lock: Mutex::new(()) }
+        Self {
+            path,
+            state: Mutex::new(state),
+            doc_cache: Mutex::new(LocalDocCache::default()),
+            action_lock: Mutex::new(()),
+            save_lock: Mutex::new(()),
+        }
     }
 
-    fn save(&self, state: &State) {
+    fn snapshot_json(state: &State) -> Value {
         let now = clock::now_ms();
         let scores: Map<String, Value> = state.scores.iter().map(|(fp, score)| (fp.clone(), score.to_json())).collect();
         let dismissed: Map<String, Value> = state.dismissed.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
@@ -2454,7 +2461,7 @@ impl ForYou {
         no_auto.sort();
         let dup_pairs: Map<String, Value> = state.dup_pairs.iter().map(|(k, v)| (k.clone(), Value::Bool(*v))).collect();
         let auto_review_seen: Map<String, Value> = state.auto_review_seen.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
-        let body = json!({
+        json!({
             "scores": scores,
             "dismissed": dismissed,
             "done": done,
@@ -2475,8 +2482,14 @@ impl ForYou {
             "filteredCount": state.snapshot.filtered_count,
             "model": state.snapshot.model,
             "updatedAt": state.snapshot.updated_at,
-        });
-        let _ = crate::private_file::write_json_atomic(&self.path, &body);
+        })
+    }
+
+    fn save_and_unlock(&self, state: std::sync::MutexGuard<'_, State>) {
+        let body = Self::snapshot_json(&state);
+        drop(state);
+        let _io = self.save_lock.lock().unwrap();
+        let _ = crate::private_file::write_json_compact_atomic(&self.path, &body);
     }
 
     fn trim_map_lex<V>(map: &mut HashMap<String, V>, max: usize) {
@@ -2582,7 +2595,7 @@ impl ForYou {
             state.auto_review_seen.insert(id, tok);
         }
         Self::trim_caches(&mut state);
-        self.save(&state);
+        self.save_and_unlock(state);
         Some(claim)
     }
 
@@ -2591,7 +2604,7 @@ impl ForYou {
         let mut state = self.state.lock().unwrap();
         state.auto_review_last_at = claim.prev_last_at;
         state.auto_review_seen = claim.prev_seen;
-        self.save(&state);
+        self.save_and_unlock(state);
     }
 
     /// Record that a review (`ghost help review`) just ran over the current filtered items so
@@ -2607,7 +2620,7 @@ impl ForYou {
             state.auto_review_seen.insert(id, tok);
         }
         Self::trim_caches(&mut state);
-        self.save(&state);
+        self.save_and_unlock(state);
     }
 
     /// Recent auto-executed and shadow-mode (`dryRun`) action ledger entries, newest first.
@@ -2617,7 +2630,7 @@ impl ForYou {
 
     /// Recent locally scored decision-model audit entries (newest first, capped at 500).
     pub fn decision_audit(&self) -> Vec<DecisionAuditEntry> {
-        self.state.lock().unwrap().decision_audit.clone()
+        self.state.lock().unwrap().decision_audit.iter().cloned().collect()
     }
 
     /// Clear the local decision-model audit ring buffer; returns the count removed.
@@ -2626,7 +2639,7 @@ impl ForYou {
         let removed = state.decision_audit.len();
         if removed > 0 {
             state.decision_audit.clear();
-            self.save(&state);
+            self.save_and_unlock(state);
         }
         removed
     }
@@ -2703,7 +2716,7 @@ impl ForYou {
         state.no_auto_complete.remove(&item.id);
         state.snoozed.remove(&item.id);
         state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
-        self.save(&state);
+        self.save_and_unlock(state);
         item
     }
 
@@ -2732,7 +2745,7 @@ impl ForYou {
             },
         );
         state.outbound.truncate(MAX_OUTBOUND);
-        self.save(&state);
+        self.save_and_unlock(state);
         true
     }
 
@@ -2750,7 +2763,7 @@ impl ForYou {
         };
         Self::trim_caches(&mut state);
         state.snapshot.snoozed = active_snoozes(&state.snoozed, now);
-        self.save(&state);
+        self.save_and_unlock(state);
         changed
     }
 
@@ -2770,7 +2783,7 @@ impl ForYou {
                     entry.outcome = None;
                     entry.outcome_at = None;
                 }
-                self.save(&state);
+                self.save_and_unlock(state);
             }
             return removed;
         }
@@ -2791,7 +2804,7 @@ impl ForYou {
         state.posted.retain(|p| p.id != id);
         state.snapshot.items.retain(|item| item.id != id);
         Self::trim_caches(&mut state);
-        self.save(&state);
+        self.save_and_unlock(state);
         true
     }
 
@@ -2876,7 +2889,7 @@ impl ForYou {
         state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
         state.snapshot.snoozed = active_snoozes(&state.snoozed, now);
         Self::trim_caches(&mut state);
-        self.save(&state);
+        self.save_and_unlock(state);
         Ok(entry)
     }
 
@@ -2913,7 +2926,7 @@ impl ForYou {
             }
             state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
             Self::trim_caches(&mut state);
-            self.save(&state);
+            self.save_and_unlock(state);
         }
         Ok(changed)
     }
@@ -2980,33 +2993,30 @@ impl ForYou {
             if let Some(score) = parse_ambient_score(result, now) {
                 let kept = score.passes_ambient(candidate);
                 state.decision_audit.retain(|e| e.fingerprint != candidate.fingerprint);
-                state.decision_audit.insert(
-                    0,
-                    DecisionAuditEntry {
-                        fingerprint: candidate.fingerprint.clone(),
-                        item_id: candidate.id.clone(),
-                        kind: candidate.kind.clone(),
-                        source: candidate.source.clone(),
-                        title: candidate.title.clone(),
-                        from: candidate.from.clone(),
-                        snippet: candidate.snippet.clone(),
-                        due: candidate.due.clone(),
-                        model: resp.model.clone(),
-                        scored_at: now,
-                        state: candidate_state(candidate, &today),
-                        keep: score.keep,
-                        action: score.action.clone(),
-                        confidence: score.confidence,
-                        auto_clear: score.auto_clear,
-                        priority: score.priority,
-                        safety_risk: score.safety_risk,
-                        block_prob: score.block_prob,
-                        kept,
-                        auto_action: None,
-                        outcome: None,
-                        outcome_at: None,
-                    },
-                );
+                state.decision_audit.push_front(DecisionAuditEntry {
+                    fingerprint: candidate.fingerprint.clone(),
+                    item_id: candidate.id.clone(),
+                    kind: candidate.kind.clone(),
+                    source: candidate.source.clone(),
+                    title: candidate.title.clone(),
+                    from: candidate.from.clone(),
+                    snippet: candidate.snippet.clone(),
+                    due: candidate.due.clone(),
+                    model: resp.model.clone(),
+                    scored_at: now,
+                    state: candidate_state(candidate, &today),
+                    keep: score.keep,
+                    action: score.action.clone(),
+                    confidence: score.confidence,
+                    auto_clear: score.auto_clear,
+                    priority: score.priority,
+                    safety_risk: score.safety_risk,
+                    block_prob: score.block_prob,
+                    kept,
+                    auto_action: None,
+                    outcome: None,
+                    outcome_at: None,
+                });
                 known.insert(candidate.fingerprint.clone(), score.clone());
                 state.scores.insert(candidate.fingerprint.clone(), score);
                 succeeded += 1;
@@ -3021,7 +3031,7 @@ impl ForYou {
         Self::trim_caches(&mut state);
         if persist {
             state.dirty_disk = false;
-            self.save(&state);
+            self.save_and_unlock(state);
         } else {
             state.dirty_disk = true;
         }
@@ -3042,7 +3052,7 @@ impl ForYou {
         abort: &Abort,
     ) -> HashSet<String> {
         let mut executed_ids = HashSet::new();
-        if sources.is_empty() {
+        if sources.is_empty() || !active.iter().any(|c| c.kind == "source" && sources.get(&c.source).is_some_and(|s| !s.auto.is_empty())) {
             return executed_ids;
         }
         let _action_guard = self.action_lock.lock().unwrap();
@@ -3162,7 +3172,7 @@ impl ForYou {
             Self::trim_caches(&mut state);
             if persist {
                 state.dirty_disk = false;
-                self.save(&state);
+                self.save_and_unlock(state);
             } else {
                 state.dirty_disk = true;
             }
@@ -3278,7 +3288,7 @@ impl ForYou {
         state.snapshot.items.retain(|i| i.id != item_id);
         state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
         Self::trim_caches(&mut state);
-        self.save(&state);
+        self.save_and_unlock(state);
         Ok(entry)
     }
 
@@ -3331,7 +3341,7 @@ impl ForYou {
             }
             state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
             Self::trim_caches(&mut state);
-            self.save(&state);
+            self.save_and_unlock(state);
             return Ok(updated);
         }
         if !found.dry_run {
@@ -3362,7 +3372,7 @@ impl ForYou {
         state.done.remove(&updated.item_id);
         state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
         Self::trim_caches(&mut state);
-        self.save(&state);
+        self.save_and_unlock(state);
         Ok(updated)
     }
 
@@ -3859,7 +3869,7 @@ impl ForYou {
         Self::trim_caches(&mut state);
         if state.dirty_disk || snapshot_changed {
             state.dirty_disk = false;
-            self.save(&state);
+            self.save_and_unlock(state);
         }
         (snapshot, decision_err)
     }
@@ -3914,7 +3924,10 @@ impl ForYou {
         }
         let _finish = FinishTimer(finished);
 
-        let (scores, _model, ok, _err) = self.ensure_ambient_scores(&active, true, true, decide, &bounded);
+        // Only score ambient-eligible items (skipping undated backlog reminders), while keeping all `active`
+        // candidates eligible for prompt-specific relevance matching below.
+        let ambient_eligible: Vec<Candidate> = active.iter().filter(|c| c.kind != "reminder" || is_due_soon(c.due.as_deref())).cloned().collect();
+        let (scores, _model, ok, _err) = self.ensure_ambient_scores(&ambient_eligible, true, true, decide, &bounded);
         if !ok || bounded.is_aborted() {
             return None;
         }

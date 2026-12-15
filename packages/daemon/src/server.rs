@@ -586,7 +586,7 @@ impl Shared {
             }
             Route::ForYouGet => {
                 let refresh = matches!(context.request.query("refresh"), Some("1" | "true"));
-                let abort = caller_gone(responder);
+                let abort = if refresh { caller_gone(responder) } else { crate::abort::Abort::new() };
                 ok(host.for_you(refresh, &abort).to_json())
             }
             Route::ForYouPost => {

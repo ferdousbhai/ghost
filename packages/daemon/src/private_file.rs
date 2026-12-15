@@ -44,6 +44,18 @@ pub fn write_json_atomic(path: &Path, value: &Value) -> io::Result<()> {
     write_text_atomic(path, &rendered)
 }
 
+/// Replace `path` with `value` as compact JSON (one line + newline), private (0600),
+/// through a per-writer temporary file and one rename. Used for high-volume state stores
+/// like `for-you.json` and `inbox.json` where indentation bloats size and write latency.
+pub fn write_json_compact_atomic(path: &Path, value: &Value) -> io::Result<()> {
+    let mut rendered = serde_json::to_string(value).expect("a JSON value serializes");
+    rendered.push('\n');
+    if rendered.len() as u64 > MAX_PRIVATE_FILE_BYTES {
+        return Err(io::Error::other(format!("{} would exceed the 1 MiB private-file limit.", path.display())));
+    }
+    write_text_atomic(path, &rendered)
+}
+
 /// Replace `path` with `text`, private (0600), through a temporary file and one rename.
 pub fn write_text_atomic(path: &Path, text: &str) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();

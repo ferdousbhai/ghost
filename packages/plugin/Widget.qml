@@ -48,35 +48,11 @@ BarWidget {
   // Last parsed state.json payload excluding its heartbeat timestamp (`at`), so 30s heartbeats skip QML re-bindings.
   property string lastStateBody: ""
   readonly property var validRuntimes: ["local", "agy", "claude", "codex"]
-  readonly property var modelOrder: {
-    var out = []
-    var raw = fresh && Array.isArray(said.modelOrder) ? said.modelOrder : []
-    for (var i = 0; i < raw.length; i++) {
-      var id = String(raw[i] || "")
-      if (validRuntimes.indexOf(id) !== -1 && out.indexOf(id) === -1) out.push(id)
-    }
-    return out.length > 0 ? out : ["local", "agy", "claude", "codex"]
-  }
-  readonly property bool customOrder: modelOrder.join(",") !== "local,agy,claude,codex"
-  readonly property var runtimes: {
-    var out = []
-    var raw = fresh && Array.isArray(said.runtimes) ? said.runtimes : []
-    for (var i = 0; i < raw.length && out.length < 8; i++) {
-      var entry = raw[i] && typeof raw[i] === "object" ? raw[i] : {}
-      var id = String(entry.id || "")
-      if (validRuntimes.indexOf(id) === -1) continue
-      out.push({
-        id: id,
-        available: entry.available === true,
-        active: entry.active === true,
-        exhausted: entry.exhausted === true,
-        hasQuota: typeof entry.remainingPercent === "number",
-        remainingPercent: typeof entry.remainingPercent === "number" ? Math.max(0, Math.min(100, Math.round(entry.remainingPercent))) : -1,
-        tier: clipped(entry.tier, 40)
-      })
-    }
-    return out
-  }
+  property var modelOrder: ["local", "agy", "claude", "codex"]
+  property string modelOrderSig: "local,agy,claude,codex"
+  readonly property bool customOrder: modelOrderSig !== "local,agy,claude,codex"
+  property var runtimes: []
+  property string runtimesSig: "[]"
 
   function clipped(value, length) {
     return typeof value === "string" ? value.slice(0, length) : ""
@@ -104,16 +80,8 @@ BarWidget {
   readonly property bool questionMultiSelect: question ? question.multiSelect === true : false
   readonly property int questionCount: question && Array.isArray(question.questions) ? question.questions.length : (questionText !== "" ? 1 : 0)
   // The answers offered: { value, label, description }.
-  readonly property var options: {
-    var out = []
-    var offered = question && Array.isArray(question.options) ? question.options : []
-    for (let i = 0; i < offered.length && out.length < optionsShown; i++) {
-      const label = offered[i] ? clipped(offered[i].label, optionLength) : ""
-      const value = offered[i] && typeof offered[i].value === "string" && offered[i].value !== "" ? clipped(offered[i].value, optionLength) : label
-      if (label !== "") out.push({ value: value, label: label, description: clipped(offered[i].description, optionLength) })
-    }
-    return out
-  }
+  property var options: []
+  property string optionsSig: "[]"
   // away: no daemon. asking: it waits on you. working: a turn runs.
   // failed: a turn ended in error. unread: it answered and you have not looked. idle: at rest.
   readonly property string state_: !fresh ? "away" : questionText !== "" ? "asking" : running ? "working" : failed ? "failed" : unread ? "unread" : "idle"
@@ -122,18 +90,83 @@ BarWidget {
   readonly property bool conversationUrgent: fresh && (questionText !== "" || unread || failed)
   readonly property bool forYouWaiting: fresh && !running && !conversationUrgent && forYouCount > 0
 
+  // Update array-valued derived properties only when their serialized values change so frequent
+  // `doing` updates never force Card.qml Repeaters to destroy and recreate items unnecessarily.
+  function syncDerived(parsed, isFresh) {
+    var nextOrder = []
+    var rawOrder = isFresh && Array.isArray(parsed.modelOrder) ? parsed.modelOrder : []
+    for (var i = 0; i < rawOrder.length; i++) {
+      var oid = String(rawOrder[i] || "")
+      if (validRuntimes.indexOf(oid) !== -1 && nextOrder.indexOf(oid) === -1) nextOrder.push(oid)
+    }
+    if (nextOrder.length === 0) nextOrder = ["local", "agy", "claude", "codex"]
+    var nextOrderSig = nextOrder.join(",")
+    if (nextOrderSig !== root.modelOrderSig) {
+      root.modelOrderSig = nextOrderSig
+      root.modelOrder = nextOrder
+    }
+
+    var nextRuntimes = []
+    var rawRuntimes = isFresh && Array.isArray(parsed.runtimes) ? parsed.runtimes : []
+    for (var r = 0; r < rawRuntimes.length && nextRuntimes.length < 8; r++) {
+      var entry = rawRuntimes[r] && typeof rawRuntimes[r] === "object" ? rawRuntimes[r] : {}
+      var rid = String(entry.id || "")
+      if (validRuntimes.indexOf(rid) === -1) continue
+      nextRuntimes.push({
+        id: rid,
+        available: entry.available === true,
+        active: entry.active === true,
+        exhausted: entry.exhausted === true,
+        hasQuota: typeof entry.remainingPercent === "number",
+        remainingPercent: typeof entry.remainingPercent === "number" ? Math.max(0, Math.min(100, Math.round(entry.remainingPercent))) : -1,
+        tier: clipped(entry.tier, 40)
+      })
+    }
+    var nextRuntimesSig = JSON.stringify(nextRuntimes)
+    if (nextRuntimesSig !== root.runtimesSig) {
+      root.runtimesSig = nextRuntimesSig
+      root.runtimes = nextRuntimes
+    }
+
+    var nextOptions = []
+    var q = isFresh && parsed.question && typeof parsed.question === "object" ? parsed.question : null
+    var offered = q && Array.isArray(q.options) ? q.options : []
+    for (var o = 0; o < offered.length && nextOptions.length < optionsShown; o++) {
+      var label = offered[o] ? clipped(offered[o].label, optionLength) : ""
+      var value = offered[o] && typeof offered[o].value === "string" && offered[o].value !== "" ? clipped(offered[o].value, optionLength) : label
+      if (label !== "") nextOptions.push({ value: value, label: label, description: clipped(offered[o].description, optionLength) })
+    }
+    var nextOptionsSig = JSON.stringify(nextOptions)
+    if (nextOptionsSig !== root.optionsSig) {
+      root.optionsSig = nextOptionsSig
+      root.options = nextOptions
+    }
+  }
+
   function read(text) {
-    var parsed
-    try { parsed = JSON.parse(text) } catch (e) { parsed = {} }
-    if (!parsed || typeof parsed !== "object") parsed = {}
-    var at = Number(parsed.at)
+    var raw = String(text || "")
+    var atMatch = /(?:^|[{,\s])"at"\s*:\s*(\d+)/.exec(raw)
+    var at = atMatch ? Number(atMatch[1]) : 0
     var left = at > 0 ? Math.min(root.oldAfter, at + root.oldAfter - Date.now() / 1000) : 0
     var nextFresh = left > 0
-    var body = String(text).replace(/"at"\s*:\s*\d+/, "\"at\":0")
+    var body = atMatch ? raw.replace(/(^|[{,\s])"at"\s*:\s*\d+/, "$1\"at\":0") : raw
     if (!(nextFresh && root.fresh && body === root.lastStateBody)) {
+      var parsed
+      try { parsed = JSON.parse(raw) } catch (e) { parsed = {} }
+      if (!parsed || typeof parsed !== "object") parsed = {}
+      var parsedAt = Number(parsed.at)
+      if (parsedAt !== at) {
+        left = parsedAt > 0 ? Math.min(root.oldAfter, parsedAt + root.oldAfter - Date.now() / 1000) : 0
+        nextFresh = left > 0
+      }
       root.lastStateBody = body
       root.said = parsed
       root.fresh = nextFresh
+      root.syncDerived(parsed, nextFresh)
+      if (!nextFresh) {
+        root.lastStatusAtMs = 0
+        root.lastForYouAtMs = 0
+      }
     }
     // Nothing tells of a daemon that was killed, so the file's own age has
     // to: one timer, set for the moment it goes old, which a living
@@ -212,27 +245,35 @@ BarWidget {
   property string questionSaid: ""
   property var questionDrafts: []
   property bool reachPending: false
-  function refreshStatus() {
+  property double lastStatusAtMs: 0
+  property double lastForYouAtMs: 0
+  function refreshStatus(force) {
     if (!fresh) return
     if (reaching.running) {
-      reachPending = true
-    } else {
-      reachPending = false
-      reaching.running = true
+      if (force) reachPending = true
+      return
     }
+    if (!force && lastStatusAtMs > 0 && (Date.now() - lastStatusAtMs) < 1000) return
+    reachPending = false
+    reaching.running = true
+  }
+  function loadForYou(force) {
+    if (!fresh || loadingForYou.running) return
+    if (!force && lastForYouAtMs > 0 && (Date.now() - lastForYouAtMs) < 1000) return
+    loadingForYou.running = true
   }
   onQuestionIdChanged: {
     questionSaid = ""
     questionDrafts = []
-    if (questionId !== "" && popupOpen) refreshStatus()
+    if (questionId !== "" && popupOpen) refreshStatus(true)
   }
   onUnreadChanged: {
     if (!unread && !failed) unreadLanes = []
-    else if (popupOpen) refreshStatus()
+    else if (popupOpen) refreshStatus(true)
   }
   onFailedChanged: {
     if (!unread && !failed) unreadLanes = []
-    else if (popupOpen) refreshStatus()
+    else if (popupOpen) refreshStatus(true)
   }
   // Whether a phone can reach the ghost is asked of it when the full card
   // opens (or unread lanes when unread/failed/asking), never on a timer.
@@ -240,11 +281,11 @@ BarWidget {
   onPopupOpenChanged: {
     if (popupOpen && fresh) {
       if (hoverPreview) {
-        if (forYouCount > 0 && !loadingForYou.running) loadingForYou.running = true
-        if (unread || failed || questionText !== "") refreshStatus()
+        if (forYouCount > 0) loadForYou(false)
+        if (unread || failed || questionText !== "") refreshStatus(false)
       } else {
-        reach = null
-        refreshStatus()
+        if (!reaching.running && (lastStatusAtMs === 0 || (Date.now() - lastStatusAtMs) >= 1000)) reach = null
+        refreshStatus(false)
       }
     } else if (!popupOpen) {
       hoverOpenTimer.stop()
@@ -258,8 +299,8 @@ BarWidget {
   }
   onHoverPreviewChanged: {
     if (popupOpen && !hoverPreview && fresh) {
-      reach = null
-      refreshStatus()
+      if (!reaching.running && (lastStatusAtMs === 0 || (Date.now() - lastStatusAtMs) >= 1000)) reach = null
+      refreshStatus(false)
     }
   }
   Timer {
@@ -288,8 +329,8 @@ BarWidget {
       hoverCloseTimer.stop()
       if (!root.popupOpen && root.hasHoverContent) {
         if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
-        if (root.forYouCount > 0 && !loadingForYou.running) loadingForYou.running = true
-        if (root.unread || root.failed || root.questionText !== "") root.refreshStatus()
+        if (root.forYouCount > 0) root.loadForYou(false)
+        if (root.unread || root.failed || root.questionText !== "") root.refreshStatus(false)
         hoverOpenTimer.restart()
       }
     } else {
@@ -469,7 +510,10 @@ BarWidget {
     id: loadingForYou
     command: ["ghost", "for-you", "--json"]
     stdout: StdioCollector {
-      onStreamFinished: root.parseForYou(text)
+      onStreamFinished: {
+        root.lastForYouAtMs = Date.now()
+        root.parseForYou(text)
+      }
     }
   }
   Process {
@@ -846,6 +890,7 @@ BarWidget {
     }
     stdout: StdioCollector {
       onStreamFinished: {
+        root.lastStatusAtMs = Date.now()
         try {
           var status = JSON.parse(String(text))
           var remote = status && typeof status.remote === "object" && status.remote ? status.remote : {}
