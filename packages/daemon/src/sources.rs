@@ -163,16 +163,28 @@ pub fn said_file(path: &Path) -> Vec<Source> {
     found
 }
 
-/// A command's words, as a shell would split them: quotes and backslashes kept a path with spaces in one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShellQuote {
+    Double,
+    Single,
+    AnsiSingle,
+}
+
+/// A command's words, as a shell would split them: quotes, ANSI-C `$'...'`, and backslashes kept a path with spaces in one.
 fn words(command: &str) -> Vec<String> {
-    let (mut out, mut word, mut quote, mut any) = (Vec::new(), String::new(), None::<char>, false);
-    let mut chars = command.chars();
+    let (mut out, mut word, mut quote, mut any) = (Vec::new(), String::new(), None::<ShellQuote>, false);
+    let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
         match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some('"'), '\\') | (None, '\\') => word.extend(chars.next()),
+            (Some(ShellQuote::Double), '"') | (Some(ShellQuote::Single | ShellQuote::AnsiSingle), '\'') => quote = None,
+            (Some(ShellQuote::Double | ShellQuote::AnsiSingle), '\\') | (None, '\\') => word.extend(chars.next()),
             (Some(_), c) => word.push(c),
-            (None, '\'' | '"') => (quote, any) = (Some(c), true),
+            (None, '$') if chars.peek() == Some(&'\'') => {
+                chars.next();
+                (quote, any) = (Some(ShellQuote::AnsiSingle), true);
+            }
+            (None, '\'') => (quote, any) = (Some(ShellQuote::Single), true),
+            (None, '"') => (quote, any) = (Some(ShellQuote::Double), true),
             (None, c) if c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')') => {
                 if any || !word.is_empty() {
                     out.push(std::mem::take(&mut word));
@@ -188,26 +200,66 @@ fn words(command: &str) -> Vec<String> {
     out
 }
 
-/// Split a command into its sequential shell steps (`&&` or `;` outside quotes).
+/// Split a command into its sequential shell steps (`&&`, `;`, or newlines outside quotes/comments).
 fn shell_steps(command: &str) -> Vec<&str> {
-    let (mut steps, mut start, mut quote, mut skip) = (Vec::new(), 0, None::<char>, false);
+    let (mut steps, mut start, mut quote, mut skip, mut comment) = (Vec::new(), 0, None::<ShellQuote>, false, false);
+    let mut prev_sep = true;
     for (at, c) in command.char_indices() {
+        if comment {
+            if c == '\n' {
+                comment = false;
+                start = at + 1;
+                prev_sep = true;
+            }
+            continue;
+        }
+        if std::mem::take(&mut skip) {
+            prev_sep = false;
+            continue;
+        }
         let cut = match (quote, c) {
-            _ if std::mem::take(&mut skip) => 0,
-            (Some(q), c) if c == q => (quote = None, 0).1,
-            (Some('"') | None, '\\') => (skip = true, 0).1,
+            (Some(ShellQuote::Double), '"') | (Some(ShellQuote::Single | ShellQuote::AnsiSingle), '\'') => {
+                quote = None;
+                0
+            }
+            (Some(ShellQuote::Double | ShellQuote::AnsiSingle) | None, '\\') => {
+                skip = true;
+                0
+            }
             (Some(_), _) => 0,
-            (None, '\'' | '"') => (quote = Some(c), 0).1,
-            (None, ';') => 1,
+            (None, '#') if prev_sep => {
+                steps.push(&command[start.min(at)..at]);
+                comment = true;
+                0
+            }
+            (None, '$') if command[at + 1..].starts_with('\'') => {
+                quote = Some(ShellQuote::AnsiSingle);
+                skip = true;
+                0
+            }
+            (None, '\'') => {
+                quote = Some(ShellQuote::Single);
+                0
+            }
+            (None, '"') => {
+                quote = Some(ShellQuote::Double);
+                0
+            }
+            (None, ';' | '\n' | '\r') => 1,
             (None, '&') if command[at + 1..].starts_with('&') => 2,
             _ => 0,
         };
         if cut > 0 {
             steps.push(&command[start.min(at)..at]);
             start = at + cut;
+            prev_sep = true;
+        } else {
+            prev_sep = quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'));
         }
     }
-    steps.push(&command[start.min(command.len())..]);
+    if !comment {
+        steps.push(&command[start.min(command.len())..]);
+    }
     steps
 }
 
@@ -397,10 +449,52 @@ pub fn apply_draft_update(drafts: &mut Vec<DraftCard>, update: DraftUpdate) -> b
     }
 }
 
-fn first_json_value(output: &str) -> Option<Value> {
-    let starts = std::iter::once(0).chain(output.match_indices('\n').map(|(at, _)| at + 1));
-    let json_tail = starts.map(|at| &output[at..]).find(|rest| rest.starts_with(['{', '['])).filter(|rest| rest.len() <= OUTPUT)?;
-    serde_json::Deserializer::from_str(json_tail).into_iter().next().and_then(Result::ok)
+/// Extract top-level JSON values from mixed command stdout (handles leading log lines and multiple JSON objects).
+fn json_values(output: &str) -> Vec<Value> {
+    let mut found = Vec::new();
+    let mut offset = 0usize;
+    while offset < output.len() && found.len() < ITEMS {
+        let rest = &output[offset..];
+        let next_line = rest.find('\n').map_or(rest.len(), |i| i + 1);
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if trimmed.starts_with(['{', '[']) && trimmed.len() <= OUTPUT {
+            let mut de = serde_json::Deserializer::from_str(trimmed).into_iter::<Value>();
+            if let Some(Ok(val)) = de.next() {
+                let consumed = (trimmed.as_ptr() as usize - rest.as_ptr() as usize) + de.byte_offset();
+                found.push(val);
+                offset += consumed.max(1);
+                continue;
+            }
+        }
+        offset += next_line;
+    }
+    found
+}
+
+fn draft_card_from_value(app: &str, value: &Value) -> Option<DraftCard> {
+    let obj = draft_object(value)?;
+    let raw_id = match obj.get("id") {
+        Some(Value::String(id)) => id.trim().to_string(),
+        Some(Value::Number(id)) => id.to_string(),
+        _ => return None,
+    };
+    if raw_id.is_empty() {
+        return None;
+    }
+    let id = if app == "icloud" && !raw_id.starts_with("mail:") { format!("mail:{raw_id}") } else { raw_id };
+    let title = ["name", "subject", "to", "chat"].iter().find_map(|key| obj.get(*key).and_then(words_of)).unwrap_or_else(|| id.clone());
+    let body = draft_text_field(obj, &["text", "body", "caption", "message"])?;
+    DraftCard::new(app, &id, &title, &body)
+}
+
+fn draft_id_from_values(values: &[Value]) -> Option<String> {
+    values.iter().find_map(|parsed| {
+        draft_object(parsed).and_then(|obj| match obj.get("id") {
+            Some(Value::String(id)) if !id.trim().is_empty() => Some(id.trim().to_string()),
+            Some(Value::Number(id)) => Some(id.to_string()),
+            _ => None,
+        })
+    })
 }
 
 fn draft_object(value: &Value) -> Option<&Value> {
@@ -467,8 +561,8 @@ fn positional_args<'a>(rest: &[&'a str]) -> Vec<&'a str> {
     out
 }
 
-/// Inspect one shell step and the command's stdout for native CLI draft creation/editing/sending/deletion.
-fn draft_update_step(step: &str, output: &str) -> DraftUpdate {
+/// Inspect one shell step and parsed stdout JSON values for native CLI draft creation/editing/sending/deletion.
+fn draft_update_step(step: &str, values: &[Value], cursor: &mut usize) -> DraftUpdate {
     let tokens = words(step);
     let sets =
         |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
@@ -476,20 +570,11 @@ fn draft_update_step(step: &str, output: &str) -> DraftUpdate {
     let Some(app) = iter.next().and_then(|word| word.rsplit('/').next()) else { return DraftUpdate::None };
     let rest: Vec<&str> = iter.map(String::as_str).collect();
     let subs = positional_args(&rest);
-    let output_id = || {
-        first_json_value(output).and_then(|parsed| {
-            draft_object(&parsed).and_then(|obj| match obj.get("id") {
-                Some(Value::String(id)) if !id.trim().is_empty() => Some(id.trim().to_string()),
-                Some(Value::Number(id)) => Some(id.to_string()),
-                _ => None,
-            })
-        })
-    };
     let is_draft_set = match app {
         "wacli" | "tgcli" | "sigcli" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
             (Some("draft"), Some("send" | "delete")) => {
-                let id = subs.get(2).map(|s| (*s).to_string()).or_else(output_id);
+                let id = subs.get(2).map(|s| (*s).to_string()).or_else(|| draft_id_from_values(values));
                 return DraftUpdate::Clear { app: app.to_string(), id };
             }
             _ => false,
@@ -497,7 +582,7 @@ fn draft_update_step(step: &str, output: &str) -> DraftUpdate {
         "cloudmail" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
             (Some("draft"), Some("send" | "delete")) => {
-                let id = subs.get(2).map(|s| (*s).to_string()).or_else(output_id);
+                let id = subs.get(2).map(|s| (*s).to_string()).or_else(|| draft_id_from_values(values));
                 return DraftUpdate::Clear { app: app.to_string(), id };
             }
             (Some("forward"), _) if rest.contains(&"--draft") => true,
@@ -506,8 +591,11 @@ fn draft_update_step(step: &str, output: &str) -> DraftUpdate {
         "icloud" => match (subs.first().copied(), subs.get(1).copied(), subs.get(2).copied()) {
             (Some("mail"), Some("draft"), Some("add" | "create" | "edit" | "show")) => true,
             (Some("mail"), Some("draft"), Some("send" | "delete")) => {
-                let id =
-                    subs.get(3).map(|s| (*s).to_string()).or_else(output_id).map(|s| if s.starts_with("mail:") { s } else { format!("mail:{s}") });
+                let id = subs
+                    .get(3)
+                    .map(|s| (*s).to_string())
+                    .or_else(|| draft_id_from_values(values))
+                    .map(|s| if s.starts_with("mail:") { s } else { format!("mail:{s}") });
                 return DraftUpdate::Clear { app: "icloud".to_string(), id };
             }
             _ => false,
@@ -517,31 +605,23 @@ fn draft_update_step(step: &str, output: &str) -> DraftUpdate {
     if !is_draft_set {
         return DraftUpdate::None;
     }
-    let Some(parsed) = first_json_value(output) else { return DraftUpdate::None };
-    let Some(obj) = draft_object(&parsed) else { return DraftUpdate::None };
-    let raw_id = match obj.get("id") {
-        Some(Value::String(id)) => id.trim().to_string(),
-        Some(Value::Number(id)) => id.to_string(),
-        _ => return DraftUpdate::None,
-    };
-    if raw_id.is_empty() {
-        return DraftUpdate::None;
+    for (idx, val) in values.iter().enumerate().skip(*cursor) {
+        if let Some(card) = draft_card_from_value(app, val) {
+            *cursor = idx + 1;
+            return DraftUpdate::Set(card);
+        }
     }
-    let id = if app == "icloud" && !raw_id.starts_with("mail:") { format!("mail:{raw_id}") } else { raw_id };
-    let title = ["name", "subject", "to", "chat"].iter().find_map(|key| obj.get(*key).and_then(words_of)).unwrap_or_else(|| id.clone());
-    let Some(body) = draft_text_field(obj, &["text", "body", "caption", "message"]) else { return DraftUpdate::None };
-    match DraftCard::new(app, &id, &title, &body) {
-        Some(card) => DraftUpdate::Set(card),
-        None => DraftUpdate::None,
-    }
+    DraftUpdate::None
 }
 
 /// Inspect all sequential shell steps of a finished command for native CLI draft updates.
 pub fn draft_updates(command: &str, output: &str) -> Vec<DraftUpdate> {
+    let values = json_values(output);
+    let mut cursor = 0usize;
     shell_steps(command)
         .into_iter()
         .filter(|step| !step.trim().is_empty())
-        .map(|step| draft_update_step(step, output))
+        .map(|step| draft_update_step(step, &values, &mut cursor))
         .filter(|update| !matches!(update, DraftUpdate::None))
         .collect()
 }
@@ -910,6 +990,36 @@ mod tests {
         assert_eq!(
             draft_updates("wacli draft send +1437/62819@s.whatsapp.net --rev 1 && ghost for-you dismiss inbox:wa:1", r#"{"ok":true}"#,),
             vec![DraftUpdate::Clear { app: "wacli".into(), id: Some("+1437/62819@s.whatsapp.net".into()) }]
+        );
+        // Multi-line shell script with comment apostrophe, ANSI-C `$'...'` quote, unrelated JSON, and CRLF output still extracts the draft.
+        let multiline_cmd = concat!(
+            "# Stage Eric's reply after repo check\n",
+            "echo \"=== DONE CODE SCAN ===\"\n",
+            "wacli draft create --account \"+62821\" --to \"6282144@s.whatsapp.net\" --message $'Morning! Yeah that\\'s the order\\n\\nSorting it out' --json\n",
+            "wacli draft create --to \"Abri\" --message \"What Banjar name?\" --json",
+        );
+        let multiline_out = concat!(
+            "=== DONE CODE SCAN ===\r\n",
+            "{\"ok\":true,\"items\":[]}\r\n",
+            "{\"ok\":true,\"data\":{\"id\":\"+62821/6282144@s.whatsapp.net\",\"name\":\"Eric\",\"text\":\"Morning! Yeah that's the order\\n\\nSorting it out\"}}\r\n",
+            "{\"ok\":true,\"data\":{\"id\":\"+62821/abri@s.whatsapp.net\",\"name\":\"Abri\",\"text\":\"What Banjar name?\"}}\r\n",
+        );
+        assert_eq!(
+            draft_updates(multiline_cmd, multiline_out),
+            vec![
+                DraftUpdate::Set(DraftCard {
+                    app: "wacli".into(),
+                    id: "+62821/6282144@s.whatsapp.net".into(),
+                    title: "Eric".into(),
+                    text: "Morning! Yeah that's the order\n\nSorting it out".into(),
+                }),
+                DraftUpdate::Set(DraftCard {
+                    app: "wacli".into(),
+                    id: "+62821/abri@s.whatsapp.net".into(),
+                    title: "Abri".into(),
+                    text: "What Banjar name?".into(),
+                }),
+            ]
         );
         assert_eq!(draft_update("wacli draft list --json", r#"{"ok":true,"data":[]}"#), DraftUpdate::None);
 
