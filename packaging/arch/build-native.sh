@@ -23,6 +23,13 @@ su builder -c 'set -euo pipefail
 export CARGO_HOME=/cache/cargo
 export CARGO_TARGET_DIR=/cache/target
 export CARGO_INCREMENTAL=0
+if [[ -n ${SCCACHE_BIN:-} && -x $SCCACHE_BIN ]]; then
+  "$SCCACHE_BIN" --start-server || true
+  unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+  export RUSTC_WRAPPER="$SCCACHE_BIN" SCCACHE_IGNORE_SERVER_IO_ERROR=1
+  cleanup_sccache() { "$SCCACHE_BIN" --show-stats || true; "$SCCACHE_BIN" --stop-server >/dev/null 2>&1 || true; }
+  trap cleanup_sccache EXIT
+fi
 # Drop cached target artifacts when the Arch rustc version changes so stale builds do not accumulate.
 rustc_version=$(rustc -V)
 if [[ ! -f /cache/target/.rustc-version || "$(cat /cache/target/.rustc-version)" != "$rustc_version" ]]; then

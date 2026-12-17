@@ -51,6 +51,14 @@ mount --bind "$source/dist" "$root/output"
 mount --bind "$cache/cargo" "$root/cache/cargo"
 mount --bind "$cache/target" "$root/cache/target"
 mount --bind "$cache/pacman" "$root/var/cache/pacman/pkg"
+sccache_env=()
+if [[ -n ${SCCACHE_BUCKET:-} && -n ${RUSTC_WRAPPER:-} && -x $RUSTC_WRAPPER ]]; then
+  mkdir -p "$root/usr/local/bin"
+  : > "$root/usr/local/bin/sccache"
+  mount --bind "$RUSTC_WRAPPER" "$root/usr/local/bin/sccache"
+  mount -o remount,bind,ro "$root/usr/local/bin/sccache"
+  sccache_env=(-u RUSTC_WRAPPER SCCACHE_BIN=/usr/local/bin/sccache)
+fi
 if [[ $architecture == x86_64 ]]; then
   printf 'Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n' > "$root/etc/pacman.d/mirrorlist"
 else
@@ -78,6 +86,6 @@ arch-chroot "$root" bash -euc '
 '
 # arch-chroot creates a PID namespace after mounting /proc. D-Bus needs the
 # process IDs in /proc to match that namespace, notably for daemon tests.
-arch-chroot "$root" unshare --mount --mount-proc env -u SUDO_USER -u SUDO_UID -u SUDO_GID GHOST_ARCH_ROOT=1 HOME=/root USER=root \
+arch-chroot "$root" unshare --mount --mount-proc env -u SUDO_USER -u SUDO_UID -u SUDO_GID "${sccache_env[@]}" GHOST_ARCH_ROOT=1 HOME=/root USER=root \
   bash -c 'cd /source; exec "$@"' arch-run "$@"
 CHROOT

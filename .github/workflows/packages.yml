@@ -19,30 +19,33 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - name: Cache week
-        id: week
-        run: printf 'week=%s\n' "$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+      - name: Set up R2 sccache
+        if: ${{ vars.R2_SCCACHE_BUCKET != '' }}
+        uses: lockyer-labs/setup-build-caching@3a847ce6490f96158e387405f5a0ef551369aadf # v0.1.1
+        with:
+          backend: s3
+          s3-bucket: ${{ vars.R2_SCCACHE_BUCKET }}
+          s3-endpoint: ${{ vars.R2_SCCACHE_ENDPOINT }}
+          s3-key-prefix: v1/
+          summary: false
       - uses: actions/cache@v6
         with:
           path: .cache/native/${{ matrix.arch }}/cargo
           key: cargo-v2-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
             cargo-v2-${{ matrix.arch }}-
-      - uses: actions/cache@v6
-        with:
-          path: |
-            .cache/native/${{ matrix.arch }}/pacman
-            .cache/native/${{ matrix.arch }}/target
-          key: native-v2-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-${{ steps.week.outputs.week }}
-          restore-keys: |
-            native-v2-${{ matrix.arch }}-${{ hashFiles('Cargo.lock') }}-
-            native-v2-${{ matrix.arch }}-
       - name: Install Arch chroot tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends arch-install-scripts zstd
       - name: Lint, then build and test the package
-        run: sudo packaging/arch/arch-run.sh packaging/arch/build-native.sh
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SCCACHE_SECRET_ACCESS_KEY }}
+          SCCACHE_SKIP_CACHE_CHECK: "1"
+        run: >-
+          sudo --preserve-env=RUSTC_WRAPPER,SCCACHE_BUCKET,SCCACHE_REGION,SCCACHE_ENDPOINT,SCCACHE_S3_KEY_PREFIX,SCCACHE_SKIP_CACHE_CHECK,SCCACHE_IDLE_TIMEOUT,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY
+          packaging/arch/arch-run.sh packaging/arch/build-native.sh
       - uses: actions/upload-artifact@v7
         with:
           name: ghost-${{ matrix.arch }}
