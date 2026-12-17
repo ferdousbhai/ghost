@@ -1,5 +1,4 @@
-//! Decision-routed internal execution lanes for Ghost's one continuous conversation
-//! (CONTRACTS.md "The conversation"):
+//! Decision-routed internal execution lanes for Ghost's one continuous conversation:
 //!
 //! - Surfaces stay single-conversation (no thread lists, titles, or manual switching).
 //! - Internally, `ghostd` maintains up to `MAX_ROUTABLE_LANES` recent lanes (auto-expiring

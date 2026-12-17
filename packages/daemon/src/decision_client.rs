@@ -1,5 +1,5 @@
 //! Pure-Rust decision-model (`classifier`) HTTP client over `http::send`
-//! (`libcurl` TLS + plain loopback TCP; CONTRACTS.md "Decision model").
+//! (`libcurl` TLS + plain loopback TCP).
 //!
 //! Supports:
 //! - Direct Google `google/gemini-decision-1` (`POST <base>/decisions`)

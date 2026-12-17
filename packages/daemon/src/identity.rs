@@ -1,4 +1,4 @@
-//! Whose ghost this is and where (CONTRACTS.md "Ghost home"): a machine has
+//! Whose ghost this is and where: a machine has
 //! one ghost for the one person it belongs to, so it is "the ghost of dous on
 //! alarm" and has no name of its own.
 use crate::env::Env;

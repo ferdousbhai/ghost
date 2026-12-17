@@ -1,4 +1,4 @@
-//! The ghost's notes (CONTRACTS.md "Notes"): the `Notes` folder of the
+//! The ghost's notes: the `Notes` folder of the
 //! owner's documents, Markdown the ghost and the owner both read and write.
 use std::path::{Path, PathBuf};
 

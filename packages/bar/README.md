@@ -1,6 +1,6 @@
 # `ghost-bar`
 
-Ghost's only desktop window: a single-instance GTK4 layer-shell prompt (`gtk4-layer-shell`, omui) near the bottom of the screen, positioned just above Omarchy's dictation overlay. Package boundary rules live in [CONTRACTS.md](../../CONTRACTS.md#package-boundaries).
+Ghost's only desktop window: a single-instance GTK4 layer-shell prompt (`gtk4-layer-shell`, omui) near the bottom of the screen, positioned just above Omarchy's dictation overlay.
 
 ## Codebase index
 

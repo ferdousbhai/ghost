@@ -185,7 +185,7 @@ if command -v git >/dev/null 2>&1 && [[ "$(git rev-parse --show-toplevel 2>/dev/
   [[ "$(git rev-parse --is-shallow-repository)" != true ]] || shallow=1
 fi
 pinned=0
-for page in README.md CONTRACTS.md docs/*.md packaging/release/README.md packages/*/README.md; do
+for page in README.md docs/*.md packaging/release/README.md packages/*/README.md; do
   ! grep -nE '\|[[:space:]]+(sudo[[:space:]]+)?(ba|z)?sh([[:space:]]|`|$)' "$page" \
     || { echo "$page pipes into a shell: download install.sh, check its SHA-256, then run it" >&2; exit 1; }
   while read -r version; do

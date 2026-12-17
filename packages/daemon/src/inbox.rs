@@ -1,4 +1,4 @@
-//! The ghost's inbox (CONTRACTS.md "Inbox"): what arrived for the owner while
+//! The ghost's inbox: what arrived for the owner while
 //! they were not talking to the ghost. Each of the owner's apps that has a
 //! `watch` command prints one JSON object a line as something arrives; ghostd
 //! runs the commands its config names, keeps of each line only who it is

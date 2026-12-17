@@ -1,6 +1,6 @@
 //! The `ghost` command line, a client of the daemon's HTTP API.
-//! CONTRACTS.md ("`ghost` CLI") is the contract; the verbs, flags, sentences
-//! and exit codes here are text a ghost's prompt and the owner's scripts rely
+//! The verbs, flags, sentences and exit codes here are text a ghost's prompt
+//! and the owner's scripts rely
 //! on. Nothing in this tree reads the process's environment, home or streams:
 //! they come in through [`CliRuntime`].
 mod args;

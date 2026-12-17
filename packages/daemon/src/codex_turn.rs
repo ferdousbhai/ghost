@@ -1,5 +1,5 @@
 //! Official stdio `app-server` JSON-RPC adapter for Omarchy's installed Codex
-//! CLI binary (`codex`, CONTRACTS.md "What answers"):
+//! CLI binary (`codex`):
 //!
 //! - Runs `codex app-server --stdio` as a persistent subprocess, persisting
 //!   `thread.id` in `conversation/.codex-session` so `codex` owns its sign-in,

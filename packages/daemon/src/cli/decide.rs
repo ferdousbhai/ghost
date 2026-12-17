@@ -1,6 +1,6 @@
 //! `ghost decide`: choose or inspect the decision model (`ghost decide model ...`),
 //! and classify one JSON item or a batch against typed `choice`, `bool`, and
-//! `score` questions (`POST /api/decide`, CONTRACTS.md "Decision model").
+//! `score` questions (`POST /api/decide`).
 use super::commands::{format_context, latest_versions};
 use super::common::{read_argument_json, stdin_text};
 use super::output::{Rendered, table};

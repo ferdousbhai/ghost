@@ -1,5 +1,5 @@
 //! Omarchy's own model engine (`omarchy-local-ai`, `omarchy models …`), where
-//! the owner has set a text model up with it (CONTRACTS.md "What answers").
+//! the owner has set a text model up with it.
 //! Ghost neither names nor downloads that model: it takes the model the owner
 //! pinned as their default (or explicitly named via `local/<recipe>`), else
 //! the engine's own choice, starts it when a turn needs it, reads its

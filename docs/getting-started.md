@@ -1,6 +1,6 @@
 # Getting started
 
-Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`. Full contracts live in [CONTRACTS.md](../CONTRACTS.md).
+Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`.
 
 ## 0. Requirements
 

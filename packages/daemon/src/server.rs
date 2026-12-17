@@ -1,4 +1,4 @@
-//! The daemon's HTTP API (CONTRACTS.md "Daemon HTTP API"): the gate every
+//! The daemon's HTTP API: the gate every
 //! `/api` request passes, the routes, and the two event streams. A turn runs
 //! on its own thread and never waits on the response that started it.
 use crate::attachments::MAX_ATTACHMENT_BYTES;
@@ -739,7 +739,7 @@ impl Shared {
                 host.delete_conversation()?;
                 ok(json!({ "ok": true }))
             }
-            // The owner's devices that get an alert when a turn ends (CONTRACTS.md "Push alerts").
+            // The owner's devices that get an alert when a turn ends.
             Route::PushPut | Route::PushDelete | Route::PushTest => {
                 let push = host.push();
                 let body = context.body()?;

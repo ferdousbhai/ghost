@@ -1,5 +1,4 @@
-//! Ghost's daemon and command line. CONTRACTS.md defines what crosses a
-//! package boundary; each module says what it owns. What is public is what the
+//! Ghost's daemon and command line. Each module says what it owns; what is public is what the
 //! two binaries, the bar and the tests beside this crate use.
 pub mod abort;
 mod agy_turn;

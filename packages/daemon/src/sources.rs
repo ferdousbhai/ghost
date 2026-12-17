@@ -1,4 +1,4 @@
-//! What the ghost looked at in a turn (CONTRACTS.md "Sources"): the items its commands showed it, which a client
+//! What the ghost looked at in a turn: the items its commands showed it, which a client
 //! draws as cards under the answer. The model is told none of this and asked for none of it. Each of the owner's
 //! apps says what its command showed, a line an item, in the file `GHOST_SOURCES` names; a file of the owner's
 //! documents that a command names is one too, and so is an item in the JSON that any other command printed.

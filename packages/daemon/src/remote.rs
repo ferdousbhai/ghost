@@ -1,4 +1,4 @@
-//! Remote access (CONTRACTS.md "Daemon HTTP API"). Two halves:
+//! Remote access over Tailscale Serve. Two halves:
 //!
 //! Who is calling over the tailnet. `tailscale serve` terminates TLS on the
 //! tailnet address, proxies to the loopback daemon, and stamps the caller's

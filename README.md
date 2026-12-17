@@ -6,7 +6,7 @@ What sets Ghost apart:
 - **Pure-Rust decision engine and For you hub**: a <1 GB local `ghost-decision-0.8b` CPU model (default via `ghost setup`) or `google/gemini-decision-1` scores incoming items once into a bar badge, grouped triage card, 1-click reversible actions, and Undo ledger without stuffing raw inboxes into an LLM prompt.
 - **Quota-aware multi-runtime turns**: runs a pure-Rust five-tool local agent (`omarchy-local-ai` / `llama.cpp`) and Omarchy's installed CLIs (`agy` ACP, Claude Code `stream-json`, Codex `app-server`) in configurable `modelOrder` (`local -> agy -> claude -> codex`), skipping exhausted Omarchy quotas and failing over live.
 - **One continuous conversation, parallel execution lanes**: reached from the bottom-of-screen GTK4 bar (`ghost-bar`), terminal (`ghost`), or phone ([summonghost.com](https://summonghost.com) over Tailscale Serve); up to 3 lanes run concurrently without manual thread switching.
-- **Plain Markdown memory**: `Notes/` and `Reminders/` live in XDG Documents, owned by you and never indexed or injected into prompts.
+- **Plain Markdown memory**: `Notes/` and `Reminders/` live in XDG Documents, owned by you (`Notes/` is never scanned or auto-injected; due `Reminders/` tasks surface in For you).
 
 ```sh
 ghost setup
@@ -19,8 +19,7 @@ ghost say --aside "Quick unrelated check"
 
 | Path | Owns |
 |---|---|
-| [CONTRACTS.md](CONTRACTS.md) | Stable wire, home layout, lane, runtime, decision-model, and lifecycle contracts |
-| [AGENTS.md](AGENTS.md) | Working rules, commands, gate, and safety gotchas |
+| [AGENTS.md](AGENTS.md) | Working rules, invariants, commands, gate, and safety gotchas |
 | [docs/getting-started.md](docs/getting-started.md) | Install, setup, watchers, remote machines, and troubleshooting |
 | [docs/status.md](docs/status.md) | Current direction, proven vs unproven areas, compatibility notes |
 | [docs/mobile.md](docs/mobile.md) | Phone access and Web Push over Tailscale Serve |
@@ -30,6 +29,16 @@ ghost say --aside "Quick unrelated check"
 | `packages/plugin/` | Omarchy shell bar icon, For you hover card, settings card, and completion glow |
 | [packages/web/README.md](packages/web/README.md) | Static `summonghost.com` phone client (no backend) |
 | [packaging/release/README.md](packaging/release/README.md) | Release pipeline and Omarchy package feed |
+
+## Provenance cards (`GHOST_SOURCES`)
+
+Before each pass, `ghostd` sets `GHOST_SOURCES` to a private (`0600`) file path. Any CLI invoked during a turn may append one JSON object per line (max 8,000 B/line, first 400 lines read) so Ghost displays clickable provenance cards at zero prompt cost:
+
+```json
+{"app":"cloudmail","id":"msg-123","how":"read","title":"Ferry update","from":"Dana","at":1765000000000,"text":"Leaves at 09:10"}
+```
+
+Fields: `app` (`"files"` is reserved for Ghost), `id`, `how` (`"read"` or `"listed"`), `title`, and optional `from`, `at` (unix ms), `text`. Local clients open `cloudmail`, `icloud` (`<subapp>:<id>`), `lastbook`, `sigcli`, `tgcli`, and `wacli` via `<app> open <id>`.
 
 Install on Omarchy with `omarchy pkg add ghost`, then follow [docs/getting-started.md](docs/getting-started.md).
 

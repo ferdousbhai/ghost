@@ -1,5 +1,4 @@
-//! Omarchy per-agent token quota tracking and live rate-limit cooldowns
-//! (CONTRACTS.md "What answers").
+//! Omarchy per-agent token quota tracking and live rate-limit cooldowns.
 //!
 //! Reads `$XDG_STATE_HOME/omarchy/agents/usage/{agy,claude,codex}.json`
 //! (`schemaVersion: 1`), ignores windows whose `resetsAt` has already passed,

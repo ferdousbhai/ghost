@@ -1,5 +1,5 @@
 //! Which ghost answers on this machine, and the ghosts there are to choose
-//! from (CONTRACTS.md "A ghost on another machine"): what `ghost use` and the
+//! from: what `ghost use` and the
 //! bar's offer both do. A ghost is asked before it is saved, and found by
 //! asking the owner's own machines on the tailnet, only when one of those two
 //! asks: nothing here runs in the background, and none of it needs a daemon on

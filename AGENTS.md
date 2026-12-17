@@ -8,7 +8,6 @@ Native Rust daemon (`ghostd`), CLI (`ghost`), GTK4 layer-shell bar (`ghost-bar`)
 
 | Path | Owns |
 |---|---|
-| `CONTRACTS.md` | Authoritative cross-package contracts (home layout, API, turn wire, lanes, runtimes, decision model, invariants). Update it in the same commit as any contract change; fix doc/code drift immediately. |
 | `packages/daemon/src/server.rs`, `http.rs`, `token.rs`, `remote.rs` | Authenticated loopback HTTP/SSE server, bearer token, Tailscale Serve identity + CORS |
 | `packages/daemon/src/conversation_host.rs`, `conversation_log.rs`, `lanes.rs`, `sidecars.rs` | Unified append-only log, parallel execution lanes (max 3 concurrent / 6 routable), read marks, Trash reset |
 | `packages/daemon/src/answerer.rs`, `quota.rs`, `turn.rs`, `prompt_policy.rs`, `persona.rs` | Quota-aware multi-runtime dispatch (`local -> agy -> claude -> codex`), system prompt + size budget test |
@@ -25,9 +24,12 @@ Native Rust daemon (`ghostd`), CLI (`ghost`), GTK4 layer-shell bar (`ghost-bar`)
 1. **Never touch the live install**: never test against `~/.local/share/ghost`, port `7717`, or the owner's desktop. Use scratch homes and `packages/bar/dev/qa.sh` (private Broadway display). Live deploy/canary steps live in [docs/self-maintenance.md](docs/self-maintenance.md).
 2. **Never kill by pattern**: never run `pkill -f` or `pgrep | kill`. Multiple agent sessions share this checkout; kill only exact PIDs captured at spawn.
 3. **Never run `git stash`**: shared checkout. Commit directly to `master` (no task PRs unless asked). Clean up any worktrees after use.
-4. **Hit every surface**: check daemon API, `ghost` CLI, `ghost-bar`, `packages/plugin`, `packages/web`, and model tools. Update `CONTRACTS.md` and `help_topics.rs` / `prompt_policy.rs` in the same commit. Every byte of `prompt_policy.rs` is paid on every turn; justify any budget-test increase in the commit message.
-5. **Reversibility**: pair every write/delete with a way back (Trash, undo, disable) and a way to inspect it. Delete superseded machinery instead of keeping parallel paths.
-6. **Cloudflare CLI**: use `cf` alone (`cf cli search "..."`) for `packages/web` Worker/DNS work; never Wrangler.
+4. **Hit every surface**: check daemon API, `ghost` CLI, `ghost-bar`, `packages/plugin`, `packages/web`, and model tools. Update `help_topics.rs` / `prompt_policy.rs` in the same commit. Every byte of `prompt_policy.rs` is paid on every turn; justify any budget-test increase in the commit message.
+5. **Security & remote boundary**: `ghostd` binds `127.0.0.1` only and serves no HTML. Every `/api/*` route requires either the `0600` bearer token (refused whenever a web `Origin` is present) or verified Tailscale Serve identity (`remote.apps` allowlist; `[]` blocks web origins). Never scrape credentials or log secrets/private payloads.
+6. **Privacy & Documents**: never scan, index, or auto-inject `Notes/`; uninstalling Ghost or running `ghost new --yes` never touches Documents (`ghost new --yes` archives `.conversation.jsonl` to `archive/` before trashing `conversation/`). Privacy-split local/cloud routing requires a **local** decision model (`!cloud`); `local`-routed lane summaries and `<for-you>`/`<inbox>` never enter privacy-split `cloud` turns, and `local` lanes never escalate to cloud.
+7. **Prefer existing tools & explicit fallbacks**: prefer installed CLIs, `~/.agents/skills`, and Omarchy facilities over new Ghost machinery; never bundle CLIs, never silently fall back to `google/gemini-decision-1`, and pinned local/CLI runtimes never fall back.
+8. **Reversibility**: pair every write/delete with a way back (Trash, archive, undo, disable) and a way to inspect it. Delete superseded machinery instead of keeping parallel paths.
+9. **Cloudflare CLI**: use `cf` alone (`cf cli search "..."`) for `packages/web` Worker/DNS work; never Wrangler.
 
 ## Verification
 

@@ -1,4 +1,4 @@
-//! What a turn is made of, whatever answers it (CONTRACTS.md "What answers"):
+//! What a turn is made of, whatever answers it:
 //! a pass's input and events, live `ask_question` elicitations (shared by both
 //! the pure-Rust local agent and `agy acp`), OpenAI message replay / sliding
 //! window helpers, and human-readable formatting for all 15 tools shared by

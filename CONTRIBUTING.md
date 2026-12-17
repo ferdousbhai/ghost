@@ -1,6 +1,6 @@
 # Contributing
 
-Working rules, commands, and gate: [AGENTS.md](AGENTS.md). Stable contracts and product boundaries: [CONTRACTS.md](CONTRACTS.md).
+Working rules, invariants, commands, and gate: [AGENTS.md](AGENTS.md).
 
 - Keep owner-specific instructions, documents, config, and transcripts private; generalize upstream fixes.
 - External contributors: use a fork, topic branch, and PR describing behavior and verification.

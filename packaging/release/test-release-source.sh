@@ -13,7 +13,7 @@ version="$(bash "$script_dir/verify-release-version.sh" "$source_root")"
 bash "$script_dir/make-source-archive.sh" "$source_root" "$work/ghost-$version.tar.gz" "$version" --worktree
 tar -xf "$work/ghost-$version.tar.gz" -C "$work"
 extracted="$work/ghost-$version"
-[[ ! -e "$extracted/.git" && -f "$extracted/CONTRACTS.md" ]]
+[[ ! -e "$extracted/.git" && -f "$extracted/README.md" ]]
 
 mkdir "$work/tmp"
 TMPDIR="$work/tmp" bash "$extracted/packaging/check.sh"

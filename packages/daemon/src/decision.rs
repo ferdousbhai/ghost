@@ -1,5 +1,5 @@
-//! Decision-model (`classifier`) request validation and response formatting
-//! (CONTRACTS.md "Decision model"): typed `choice`, `bool`, and `score`
+//! Decision-model (`classifier`) request validation and response formatting:
+//! typed `choice`, `bool`, and `score`
 //! questions evaluated over one item or a batch without taking conversation
 //! admission.
 use crate::turn::Usage;

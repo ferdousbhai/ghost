@@ -1,6 +1,6 @@
 # `summonghost.com` (`packages/web`)
 
-Static phone/browser client for reaching Ghost on your tailnet machines (no backend, no accounts, no build step). Owner setup lives in [docs/mobile.md](../../docs/mobile.md); daemon-side CORS/Tailscale contracts live in [CONTRACTS.md](../../CONTRACTS.md).
+Static phone/browser client for reaching Ghost on your tailnet machines (no backend, no accounts, no build step). Owner setup lives in [docs/mobile.md](../../docs/mobile.md); daemon-side CORS/Tailscale checks live in `packages/daemon/src/server.rs` and `remote.rs`.
 
 ## Codebase index
 

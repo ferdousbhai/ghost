@@ -1240,8 +1240,7 @@ fn reads_the_conversation_with_no_log_yet_as_empty() {
 
 const METHODS: [&str; 4] = ["GET", "POST", "PUT", "DELETE"];
 
-/// The route table of CONTRACTS.md "Daemon HTTP API": every path the daemon
-/// answers, and the methods it answers there.
+/// Every HTTP path the daemon answers, and the methods it answers there.
 const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/inbox", &["GET"]),
     ("/api/for-you", &["GET", "POST"]),

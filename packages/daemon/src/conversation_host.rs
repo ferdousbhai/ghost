@@ -43,7 +43,7 @@ const SILENT_GAP_NOTICE_AFTER: Duration = Duration::from_secs(5);
 const DEFAULT_TRANSCRIPT_LIMIT: usize = 1_000;
 const MAX_TRANSCRIPT_LIMIT: usize = 2_000;
 
-/// Where a turn's events go (the turn wire, CONTRACTS.md).
+/// Where a turn's SSE events go.
 pub type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 type AppUrl = Box<dyn Fn() -> Option<String> + Send + Sync>;
 
@@ -990,7 +990,7 @@ impl ConversationHost {
         }
     }
 
-    /// Where the ghost says how it stands, for the widget in the desktop's bar (CONTRACTS.md "The widget"):
+    /// Where the ghost says how it stands, for the widget in the desktop's bar:
     /// `ghost/state.json` in the session's runtime directory. None where the daemon was given no such directory.
     fn state_path(&self) -> Option<PathBuf> {
         let runtime = self.inner.env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
@@ -2148,12 +2148,12 @@ impl ConversationHost {
         Ok(PassResult { content, error, aborted: false, taken })
     }
 
-    /// The owner's devices that get an alert when a turn ends (CONTRACTS.md "Push alerts").
+    /// The owner's devices that get an alert when a turn ends.
     pub fn push(&self) -> &Arc<crate::push::Push> {
         &self.inner.push
     }
 
-    /// Alert the owner's devices that a turn ended (CONTRACTS.md "Push alerts"). A cancelled turn alerts no one.
+    /// Alert the owner's devices that a turn ended. A cancelled turn alerts no one.
     fn alert(&self, lane: &str, terminal: &Value, abort: &Abort) {
         let failed = terminal["type"] == "error";
         let push = &self.inner.push;

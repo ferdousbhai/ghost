@@ -29,7 +29,7 @@ pub fn render_help_topic(topic: &str) -> Option<String> {
 const SELF_LINES: &[&str] = &[
     r"# Self-maintenance",
     r#"Check `ghost status`: packaged builds are read-only, so clone first (`git clone https://github.com/ferdousbhai/ghost ~/src/ghost`), build (`cargo build --release --locked`; if cargo is missing, run `omarchy-launch-floating-terminal-with-presentation 'omarchy-pkg-add rust'` alone), then follow `/usr/share/doc/ghost/docs/self-maintenance.md` (tell the owner before switching)."#,
-    r"Follow the checkout's `AGENTS.md`, `CONTRACTS.md`, and `CONTRIBUTING.md`. Sequence: edit, test affected package, clippy, commit with reason, build, restart. Preserve others' edits; never stash or discard them.",
+    r"Follow the checkout's `AGENTS.md` and `CONTRIBUTING.md`. Sequence: edit, test affected package, clippy, commit with reason, build, restart. Preserve others' edits; never stash or discard them.",
     r"A restart aborts the running turn. Finish work, tell the owner, then run:",
     r"```sh",
     r#"systemd-run --user --on-active=5 --unit="ghost-restart-$(date +%s)" \"#,

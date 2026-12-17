@@ -1,5 +1,5 @@
 //! Official headless `stream-json` adapter for Omarchy's installed Claude Code
-//! binary (`claude`, CONTRACTS.md "What answers"):
+//! binary (`claude`):
 //!
 //! - Runs `claude -p --input-format stream-json --output-format stream-json
 //!   --verbose --include-partial-messages --permission-prompt-tool stdio

@@ -1,5 +1,5 @@
-//! Decision-model-filtered **For you** feed and turn context
-//! (CONTRACTS.md "For you"): collects lightweight candidates across inbox
+//! Decision-model-filtered **For you** feed and turn context:
+//! collects lightweight candidates across inbox
 //! events, polled sources, Reminders, and posted sub-agent/script updates,
 //! scores each new or changed item once via the configured decision model
 //! (cached in `for-you.json`), and performs a fast bounded relevance pass at
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, UNIX_EPOCH};
 
-/// Native apps supporting `<app> open <id>` (CONTRACTS.md "Sources").
+/// Native apps supporting `<app> open <id>`.
 pub const OPEN_APPS: [&str; 6] = ["cloudmail", "icloud", "lastbook", "sigcli", "tgcli", "wacli"];
 
 /// Where clicking a For you item opens it locally.

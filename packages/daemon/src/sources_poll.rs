@@ -1,4 +1,4 @@
-//! Periodic snapshot polling for `"sources"` in `config.json` (CONTRACTS.md "For you").
+//! Periodic snapshot polling for `"sources"` in `config.json`.
 //!
 //! Unlike `events` watchers (`inbox.rs`), each polled source runs a read-only CLI command on
 //! its configured interval and replaces that source's current snapshot in `ForYou`, so read,

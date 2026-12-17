@@ -1,5 +1,5 @@
 //! Official Agent Client Protocol (ACP) adapter for Omarchy's installed `agy`
-//! binary (CONTRACTS.md "What answers"):
+//! binary:
 //!
 //! - Conversational turns speak ACP (JSON-RPC 2.0 NDJSON over stdio) to the
 //!   unmodified `agy acp` subprocess, persisting `agy`'s `sessionId` in

@@ -1,4 +1,4 @@
-//! Multi-runtime conversational answerer (CONTRACTS.md "What answers"):
+//! Multi-runtime conversational answerer:
 //! routes each pass across the pure-Rust local five-tool agent
 //! ([`LocalBackend`]: `omarchy-local-ai` or standalone `llama.cpp`) and
 //! Omarchy's installed agent CLIs — `agy` ACP ([`AgyBackend`]), Claude Code

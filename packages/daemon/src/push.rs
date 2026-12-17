@@ -1,5 +1,5 @@
-//! Alerts to the owner's devices when a turn ends (CONTRACTS.md "Push
-//! alerts"): Web Push, sent by ghostd itself to the browser's push service.
+//! Alerts to the owner's devices when a turn ends: Web Push, sent by ghostd
+//! itself to the browser's push service.
 //! summonghost.com has no backend, so nothing else could send them.
 //!
 //! A device that turns alerts on in the app hands this machine its push

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// The web apps admitted to call this daemon with a tailnet identity (CONTRACTS.md "Daemon HTTP API").
+/// The web apps admitted to call this daemon with a tailnet identity.
 const DEFAULT_REMOTE_APPS: &[&str] = &["https://summonghost.com"];
 pub const DEFAULT_PORT: u16 = 7717;
 
@@ -32,7 +32,7 @@ impl Default for RemoteConfig {
 }
 
 /// A ghost on another machine, as this machine's `ghost` command and bar reach
-/// it: its Tailscale Serve address (CONTRACTS.md "A ghost on another machine").
+/// it: its Tailscale Serve address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GhostAddress {
     pub tls: bool,
@@ -156,11 +156,11 @@ fn app_origin(value: &Value) -> Option<String> {
     (host_ok(host) && port_ok).then(|| text.to_string())
 }
 
-/// Supported declarative source action names (CONTRACTS.md "For you").
+/// Supported declarative source action names.
 pub const SOURCE_ACTIONS: [&str; 4] = ["archive", "spam", "trash", "block"];
 const SOURCE_ACTION_KEYS: [&str; 8] = ["archive", "spam", "trash", "block", "undo_archive", "undo_spam", "undo_trash", "undo_block"];
 
-/// One periodic read-only snapshot source in `config.json` (`sources`, CONTRACTS.md "For you").
+/// One periodic read-only snapshot source in `config.json` (`sources`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceConfig {
     pub command: Vec<String>,
@@ -187,7 +187,7 @@ const MAX_AUTO_REVIEW_AT: usize = 100;
 const MIN_AUTO_REVIEW_COOLDOWN_HOURS: u64 = 1;
 const MAX_AUTO_REVIEW_COOLDOWN_HOURS: u64 = 168;
 
-/// Optional For you thresholds in `config.json` (`forYou`, CONTRACTS.md "For you").
+/// Optional For you thresholds in `config.json` (`forYou`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForYouConfig {
     /// Launch a review turn when at least this many filtered For you items wait (`None` = off).
@@ -336,7 +336,7 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
     Ok(parsed)
 }
 
-/// `events`: `{ <source>: [<command>, <argument>…] }`, each an app's `watch` command (CONTRACTS.md "Inbox"). A
+/// `events`: `{ <source>: [<command>, <argument>…] }`, each an app's `watch` command. A
 /// source is a short name the ghost is told an item came from.
 fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
     let wrong = || {

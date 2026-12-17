@@ -1,5 +1,5 @@
 //! `ghost for-you`: inspect, refresh, post to, open locally, mark items done,
-//! or dismiss items from the decision-filtered For you feed (CONTRACTS.md "For you").
+//! or dismiss items from the decision-filtered For you feed.
 use super::output::Rendered;
 use super::{CliError, Context, EXIT_NOT_FOUND, EXIT_SUCCESS};
 use crate::for_you::OpenTarget;

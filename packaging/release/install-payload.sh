@@ -23,9 +23,8 @@ for unit in ghost-review.service ghost-review.timer; do
   install -Dm644 "$source_root/packages/daemon/contrib/$unit" "$pkgdir/usr/lib/systemd/user/$unit"
 done
 install -Dm644 "$source_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
-install -Dm644 "$source_root/CONTRACTS.md" "$pkgdir/usr/share/doc/$pkgname/CONTRACTS.md"
-# The installed README and CONTRACTS.md link into docs/. Ship those
-# link targets so the relative references resolve inside the package.
+# The installed README links into docs/. Ship those link targets so the
+# relative references resolve inside the package.
 for doc in "$source_root"/docs/*.md; do
   install -Dm644 "$doc" "$pkgdir/usr/share/doc/$pkgname/docs/${doc##*/}"
 done

@@ -1,6 +1,6 @@
 # Status
 
-Current architecture (pivoted 2026-12-11) and verification boundary. Contracts live in [CONTRACTS.md](../CONTRACTS.md); release history lives in git tags.
+Current architecture (pivoted 2026-12-11) and verification boundary. Working rules and invariants live in [AGENTS.md](../AGENTS.md); release history lives in git tags.
 
 **No release and no web publish without the owner's go.**
 

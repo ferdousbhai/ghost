@@ -1,4 +1,4 @@
-//! Pure-Rust local conversational agent (CONTRACTS.md "What answers"):
+//! Pure-Rust local conversational agent:
 //! streams OpenAI-compatible `/chat/completions` over `http::send` (`libcurl`
 //! TLS for paired tailnet models + plain TCP for loopback `omarchy-local-ai`
 //! and standalone `llama.cpp` servers) with five native tools (`bash`,
