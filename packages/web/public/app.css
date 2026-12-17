@@ -172,9 +172,9 @@ main > * { max-width: 46rem; margin-inline: auto; }
 .pics img { display: block; width: 100%; max-height: 18rem; object-fit: cover; border-radius: .7rem; background: var(--deep); }
 .ghost { margin-left: 0; margin-right: auto; background: var(--surface); border-radius: 1rem 1rem 1rem .3rem; }
 .reply-to { font-family: var(--mono); font-size: .72rem; color: var(--faint); margin-bottom: .3rem; padding-left: .45rem; border-left: 2px solid var(--amber-line); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* A stop hook's word, what arrived while away, and working with no reply yet: a line in the thread, not a bubble. */
-.hook, .inbox, .ghost.bare { background: none; border-color: transparent; padding-block: 0; }
-.hook, .inbox { max-width: 100%; margin-inline: auto; }
+/* What arrived while away and working with no reply yet: a line in the thread, not a bubble. */
+.inbox, .ghost.bare { background: none; border-color: transparent; padding-block: 0; }
+.inbox { max-width: 100%; margin-inline: auto; }
 .said > :first-child { margin-top: 0; } .said > :last-child { margin-bottom: 0; }
 .said p { margin: 0 0 .75em; white-space: pre-wrap; }
 .said li { white-space: pre-wrap; margin: .2em 0; }

@@ -1294,8 +1294,11 @@ impl ConversationHost {
             (candidates, viewing, pinned_route)
         };
 
-        let has_decision = self.deciding().is_some();
-        let can_route_runtime = self.answering().is_some_and(|a| a.chosen.is_none()) && {
+        let deciding = self.deciding();
+        let has_decision = deciding.is_some();
+        // Privacy-split local/cloud routing requires a local decision model so Ghost never sends
+        // private prompt text to a cloud decider just to decide whether to keep the turn local.
+        let can_route_runtime = deciding.is_some_and(|d| !d.cloud) && self.answering().is_some_and(|a| a.chosen.is_none()) && {
             let rts = self.runtimes();
             rts.iter().any(|r| r.id == crate::quota::RuntimeKind::Local && r.available)
                 && rts.iter().any(|r| r.id.is_cloud() && r.available && !r.exhausted)
@@ -1503,7 +1506,7 @@ impl ConversationHost {
                 state.lanes.other_lanes_context(&dir, lane, route, now)
             };
             // With the owner's own message the ghost is handed curated For you context when a decision model is
-            // active (filtering inbox arrivals, polled sources, Reminders, recent Notes snippets, and posted items),
+            // active (filtering inbox arrivals, polled sources, Reminders, and posted items),
             // falling back to raw `<inbox>` when no decision model is available or the filter fails.
             // Skip injecting personal `<for-you>`/`<inbox>` context on turns explicitly privacy-split to `Cloud`.
             let mut arrived_prefix: Option<String> = None;

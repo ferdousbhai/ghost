@@ -155,7 +155,7 @@ const PRODUCTS_AFTER: &[&str] = &[
     r"",
     r"## The local model",
     r"",
-    r"When installed (`omarchy models use best text`), Ghost prefers the local model (and routes private turns locally when a decision model splits local vs cloud). Check `omarchy models list` and `ghost model`; never switch to a cloud model (`ghost model <target>`) yourself.",
+    r"When installed (`omarchy models use best text`), Ghost prefers the local model (and routes private turns locally when a local decision model splits local vs cloud). Check `omarchy models list` and `ghost model`; never switch to a cloud model (`ghost model <target>`) yourself.",
     r"",
     r"## wacli",
     r"",

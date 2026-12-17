@@ -454,8 +454,8 @@ fn format_age(secs: u64) -> String {
 /// Choose which lane and runtime preference handle `input.prompt` in one bounded decision call:
 /// - Lane routing runs when `!force_new && !candidates.is_empty()` and a decision model is active.
 /// - Runtime routing (`local` for private/personal data vs `cloud` for coding/complex/general queries)
-///   runs in the same call when `can_route_runtime` is true (automatic default mode with both local
-///   and non-exhausted cloud runtimes available).
+///   runs in the same call when `can_route_runtime` is true (automatic default mode with a local
+///   decision model and both local and non-exhausted cloud runtimes available).
 /// - Without a decision model (or on error/timeout), falls back deterministically (`viewing_lane`,
 ///   else running lane, else most recent lane) and `RoutePreference::Auto` (local-first `modelOrder`).
 pub fn route_prompt(

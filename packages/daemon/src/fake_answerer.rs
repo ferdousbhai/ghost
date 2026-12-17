@@ -119,6 +119,8 @@ pub(crate) struct Fake {
     decision_named: Mutex<Option<String>>,
     /// Optional canned decision response for tests.
     decision_reply: Mutex<Option<Result<crate::decision::DecisionResponse, String>>>,
+    /// Total `decide()` calls observed by this fake.
+    decision_calls: AtomicUsize,
 }
 
 impl Fake {
@@ -132,6 +134,7 @@ impl Fake {
             local_available: Mutex::new(false),
             decision_named: Mutex::new(None),
             decision_reply: Mutex::new(None),
+            decision_calls: AtomicUsize::new(0),
         })
     }
 
@@ -141,6 +144,10 @@ impl Fake {
 
     pub(crate) fn set_decision_reply(&self, reply: Result<crate::decision::DecisionResponse, String>) {
         *self.decision_reply.lock().unwrap() = Some(reply);
+    }
+
+    pub(crate) fn decision_calls(&self) -> usize {
+        self.decision_calls.load(Ordering::SeqCst)
     }
 
     /// Add a turn to the end of the script.
@@ -276,6 +283,7 @@ impl Answerer for Fake {
     }
 
     fn decide(&self, request: &crate::decision::DecisionRequest, _abort: &Abort) -> Result<crate::decision::DecisionResponse, String> {
+        self.decision_calls.fetch_add(1, Ordering::SeqCst);
         if let Some(reply) = self.decision_reply.lock().unwrap().clone() {
             return reply;
         }

@@ -177,7 +177,6 @@ try {
       bash("false", "", { failed: true }), bash("date", "Fri"), text("Today."),
       { type: "toolCall", id: "q", name: "question", arguments: { question: "Book it?", options: [{ label: "Yes" }, { label: "No" }] }, output: "Asked." },
     ] },
-    { role: "hook", entryId: "e3", content: [text("Run the tests.")] },
     { role: "inbox", entryId: "e3i", content: [text("These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>")] },
     { role: "user", entryId: "e4", content: [text("!ls")] },
     { role: "assistant", entryId: "e4o", content: [text("a.txt")] },
@@ -185,7 +184,7 @@ try {
     { role: "assistant", entryId: "e6", content: [] },
   ]);
   same(items.map((item) => `${item.kind} ${item.key}`),
-    ["owner e1", "ghost e2.0", "ghost e2.1", "ghost e2.2", "hook e3.hook", "inbox e3i.inbox", "owner e4", "ghost e4o.0", "ghost e5.0"], "the thread's bubbles");
+    ["owner e1", "ghost e2.0", "ghost e2.1", "ghost e2.2", "inbox e3i.inbox", "owner e4", "ghost e4o.0", "ghost e5.0"], "the thread's bubbles");
   same(items[0], { kind: "owner", key: "e1", text: "When is the ferry?", pics: ["attachments/p.jpg"] }, "the owner's bubble");
   equal(items[1].text, "At nine.\n\nFrom the north pier.", "words between two commands are one bubble");
   same(items[1].steps, [
@@ -218,8 +217,8 @@ try {
   equal(worked(noticed[1].steps), "Cargo test finished", "notice-only fold shows notice text directly");
   equal(noticed[1].steps[0].output, "42 passed", "notice detail preserved");
   equal(noticed[1].text, "All 42 tests passed.", "second output preserved");
-  same([items[8].error, items[8].text], ["The model stopped.", ""], "a failed turn");
-  same(items[5], { kind: "inbox", key: "e3i.inbox", text: "These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>" }, "what arrived while the owner was away");
+  same([items[7].error, items[7].text], ["The model stopped.", ""], "a failed turn");
+  same(items[4], { kind: "inbox", key: "e3i.inbox", text: "These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>" }, "what arrived while the owner was away");
   const fy = thread([{ role: "inbox", entryId: "f1", content: [text("Curated.\n<for-you>\n[handle · mail] Dana: Lunch?\n</for-you>")] }]);
   same(fy, [{ kind: "inbox", key: "f1.inbox", text: "Curated.\n<for-you>\n[handle · mail] Dana: Lunch?\n</for-you>" }], "curated For you context folds like inbox");
   equal(new Set(items.map((item) => item.key)).size, items.length, "bubble keys repeat");
@@ -349,20 +348,18 @@ try {
   equal(noticedLive[1].steps[0].failed, true, "live notice preserves failed flag");
   equal(worked(noticedLive[1].steps), "Cargo test failed", "live notice summary matches");
 
-  // Reused tool call id across passes updates the latest call, and session_stop_continued adds a hook bubble.
+  // Reused tool call id across passes updates the latest call.
   const reused = [];
   for (const ev of [
     { type: "tool_execution_start", id: "call_0", toolName: "bash", arguments: { command: "echo first" } },
     { type: "tool_execution_end", id: "call_0", toolName: "bash", isError: false, output: "first\n" },
-    { type: "session_stop_continued", reason: "Run tests." },
     { type: "pass" },
     { type: "tool_execution_start", id: "call_0", toolName: "bash", arguments: { command: "echo second" } },
     { type: "tool_execution_end", id: "call_0", toolName: "bash", isError: false, output: "second\n" },
   ]) fold(reused, ev);
   const reusedItems = thread(reused);
   equal(reusedItems[0].steps[0].output, "first", "earlier pass tool output preserved on reused call id");
-  equal(reusedItems[1].kind, "hook", "session_stop_continued produces a hook bubble");
-  equal(reusedItems[2].steps[0].output, "second", "later pass tool output updated on reused call id");
+  equal(reusedItems[1].steps[0].output, "second", "later pass tool output updated on reused call id");
   // Prototype keys on APPS/ICLOUD never resolve to Object.prototype functions.
   equal(card({ app: "toString", title: "T" }).app, "toString", "prototype key in APPS");
   equal(card({ app: "icloud", id: "constructor:1", title: "T" }).app, "iCloud", "prototype key in ICLOUD");

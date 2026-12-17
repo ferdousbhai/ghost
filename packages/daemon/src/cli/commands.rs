@@ -22,7 +22,6 @@ fn transcript_markdown(body: &Value) -> String {
     let message = |message: &Value| {
         let heading = match message.get("role").and_then(Value::as_str) {
             Some("user") => "you",
-            Some("hook") => "Stop hook",
             // What arrived while the owner was away, as the ghost was handed it.
             Some("inbox") => "Inbox",
             _ => "ghost",
@@ -206,7 +205,7 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
     if let Some(r) = &role
         && !crate::conversation_log::is_valid_search_role(r)
     {
-        return Err(CliError::usage("--role must be one of user, assistant, command, inbox, hook."));
+        return Err(CliError::usage("--role must be one of user, assistant, command, inbox."));
     }
     let push_scope_params = |pairs: &mut Vec<String>| {
         if all {

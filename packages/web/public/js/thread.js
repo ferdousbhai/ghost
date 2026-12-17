@@ -82,7 +82,6 @@ function stepOf(part) {
  *   { kind: "ghost", key, steps, text }    what the ghost said, under the working that led to it
  *                                          (`error` on a failed turn; `sources` where it looked at
  *                                          the owner's items for it: `{ cited, also }`, a card each)
- *   { kind: "hook", key, text }            what a stop hook told the ghost to go on with
  *   { kind: "inbox", key, text }           what arrived while the owner was away, as the ghost was handed it
  *
  * A ghost bubble closes at its words: working after them opens the next, so
@@ -109,8 +108,6 @@ export function thread(messages) {
         lastOwnerByLane.set(lane, replySnippet(text) || (pics.length ? "Photo" : ""));
         prevLane = lane;
       }
-    } else if (m.role === "hook") {
-      if (words(parts).trim()) items.push({ kind: "hook", key: m.entryId + ".hook", text: words(parts).trim() });
     } else if (m.role === "inbox") {
       if (words(parts).trim()) items.push({ kind: "inbox", key: m.entryId + ".inbox", text: words(parts).trim() });
     } else if (m.role === "assistant") {
@@ -256,8 +253,6 @@ export function fold(messages, ev) {
     if (messages.at(-1)?.role === "assistant" && messages.at(-1).content.length) add("assistant", []);
   } else if (ev.type === "owner_message") {
     add("user", [{ type: "text", text: ev.text }]);
-  } else if (ev.type === "session_stop_continued") {
-    if (typeof ev.reason === "string" && ev.reason.trim()) add("hook", [{ type: "text", text: ev.reason }]);
   } else if (ev.type === "thinking") {
     if (typeof ev.delta !== "string") return null;
     // A notice is told from reasoning by its words alone, and is never part of it.

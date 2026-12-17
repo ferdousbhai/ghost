@@ -388,7 +388,7 @@ fn show_prints_a_long_conversations_newest_page_and_says_which_messages_it_is() 
 }
 
 #[test]
-fn show_renders_tool_calls_hook_messages_and_an_empty_conversation() {
+fn show_renders_tool_calls_inbox_messages_and_an_empty_conversation() {
     let daemon = answering(json!({ "total": 2, "truncated": false, "readThrough": null, "messages": [
         { "role": "assistant", "content": [
             { "type": "text", "text": "On it." },
@@ -400,12 +400,12 @@ fn show_renders_tool_calls_hook_messages_and_an_empty_conversation() {
             { "type": "toolCall", "name": "ask_question", "arguments": { "questions": [{ "question": "Which?" }] }, "output": "North" },
             { "type": "text", "text": "Done." }
         ] },
-        { "role": "hook", "content": [{ "type": "text", "text": "Not done." }] },
+        { "role": "inbox", "content": [{ "type": "text", "text": "Not done." }] },
     ] }));
     let shown = daemon.run(&["show"]);
     assert_eq!(
         shown.stdout,
-        "**ghost:**\n\nOn it.\n> List it.\n> Then say.\n> Steps (1/2): Ask owner\n>   ✓ List files\n>   ▸ Ask owner\n> ⚙ Reading Ferry.md\n```\n$ ls\na.txt\n```\n> ⚙ Asking you → North\nDone.\n\n**Stop hook:**\n\nNot done.\n"
+        "**ghost:**\n\nOn it.\n> List it.\n> Then say.\n> Steps (1/2): Ask owner\n>   ✓ List files\n>   ▸ Ask owner\n> ⚙ Reading Ferry.md\n```\n$ ls\na.txt\n```\n> ⚙ Asking you → North\nDone.\n\n**Inbox:**\n\nNot done.\n"
     );
     assert_eq!(daemon.lines(), ["GET /api/conversation/transcript"]);
     let empty = answering(json!({ "total": 0, "truncated": false, "readThrough": null, "messages": [] })).run(&["show"]);

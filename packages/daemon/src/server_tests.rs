@@ -558,30 +558,30 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     let items = body["items"].as_array().unwrap();
     let worker_item = items.iter().find(|i| i["id"] == "worker:ci-fix").expect("worker item");
     assert_eq!(worker_item["open"], json!({ "kind": "url", "url": "https://github.com/ferdousbhai/ghost/pull/1" }));
-    let note_item = items.iter().find(|i| i["kind"] == "note" && i["title"] == "Ferry").expect("note item");
-    assert_eq!(note_item["open"]["kind"], "file");
+    // Documents/Notes/*.md are never auto-scanned or injected into For you.
+    assert!(!items.iter().any(|i| i["kind"] == "note" || i["id"] == "note:Ferry.md"));
     let reminder_item = items.iter().find(|i| i["kind"] == "reminder" && i["due"] == today).expect("reminder item");
     assert_eq!(reminder_item["open"]["kind"], "file");
     let reminder_id = reminder_item["id"].as_str().unwrap().to_string();
 
     // Dismissing hides the item until restored with undo.
-    let dismissed = daemon.post("/api/for-you/dismiss", &json!({ "id": "note:Ferry.md" }));
+    let dismissed = daemon.post("/api/for-you/dismiss", &json!({ "id": "worker:ci-fix" }));
     assert_eq!((dismissed.status, dismissed.json()["dismissed"].clone()), (200, json!(true)));
-    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
-    let restored = daemon.post("/api/for-you/dismiss", &json!({ "id": "note:Ferry.md", "undo": true }));
+    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
+    let restored = daemon.post("/api/for-you/dismiss", &json!({ "id": "worker:ci-fix", "undo": true }));
     assert_eq!((restored.status, restored.json()["dismissed"].clone()), (200, json!(false)));
-    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
 
     // Snoozing hides an item for the requested hours, exposes it in `snoozed`, and `undo: true` restores it.
-    let snoozed = daemon.post("/api/for-you/snooze", &json!({ "id": "note:Ferry.md", "hours": 24 }));
+    let snoozed = daemon.post("/api/for-you/snooze", &json!({ "id": "worker:ci-fix", "hours": 24 }));
     assert_eq!((snoozed.status, snoozed.json()["snoozed"].clone()), (200, json!(true)));
     assert!(snoozed.json()["until"].as_i64().is_some());
     let after_snooze = daemon.get("/api/for-you").json();
-    assert!(!after_snooze["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
-    assert!(after_snooze["snoozed"].as_array().unwrap().iter().any(|s| s["id"] == "note:Ferry.md"));
-    let unsnoozed = daemon.post("/api/for-you/snooze", &json!({ "id": "note:Ferry.md", "undo": true }));
+    assert!(!after_snooze["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
+    assert!(after_snooze["snoozed"].as_array().unwrap().iter().any(|s| s["id"] == "worker:ci-fix"));
+    let unsnoozed = daemon.post("/api/for-you/snooze", &json!({ "id": "worker:ci-fix", "undo": true }));
     assert_eq!((unsnoozed.status, unsnoozed.json()["snoozed"].clone()), (200, json!(false)));
-    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
 
     // Sending an owner turn injects the curated `<for-you>` block ahead of the prompt and logs it under role `inbox`.
     let turn = daemon.post("/api/messages", &json!({ "prompt": "What is ready for the ferry trip?" }));
@@ -590,6 +590,7 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     assert!(
         calls[0].prompt.contains("<for-you>")
             && calls[0].prompt.contains("Branch fix/auth is green")
+            && !calls[0].prompt.contains("Leaves at 09:10")
             && calls[0].prompt.ends_with("What is ready for the ferry trip?"),
         "{}",
         calls[0].prompt
@@ -599,11 +600,25 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     assert_eq!(messages[0]["role"], "inbox");
     assert!(messages[0]["content"][0]["text"].as_str().unwrap().contains("<for-you>"));
 
-    // Dismissing a note hides it until its content changes, when it resurfaces automatically.
-    assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "note:Ferry.md" })).status, 200);
-    assert!(!daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
-    std::fs::write(docs.join("Notes/Ferry.md"), "# Ferry\nMoved to 10:30 from south pier.\n").unwrap();
-    assert!(daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+    // Dismissing an item hides it until its content changes, when it resurfaces automatically.
+    assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "worker:ci-fix" })).status, 200);
+    assert!(!daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
+    assert_eq!(
+        daemon
+            .post(
+                "/api/for-you",
+                &json!({
+                    "id": "worker:ci-fix",
+                    "source": "ci-fix",
+                    "title": "Branch fix/auth is green",
+                    "snippet": "401 tests passed after rebase",
+                    "url": "https://github.com/ferdousbhai/ghost/pull/1"
+                }),
+            )
+            .status,
+        201
+    );
+    assert!(daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
 
     // Completing a reminder ticks `- [ ]` to `- [x]` atomically, records an undoable `"done"` entry,
     // drops it from For you, and reverses cleanly via `/api/for-you/undo` and `/api/for-you/done { undo: true }`.
@@ -620,14 +635,17 @@ fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
     assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == reminder_id));
     assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": reminder_id })).status, 200);
 
-    // Checking off a non-reminder item (note) clears it by fingerprint, records an undoable `"done"` entry,
+    // Checking off a non-reminder item clears it by fingerprint, records an undoable `"done"` entry,
     // and restores cleanly via `done { undo: true }`.
-    let note_done = daemon.post("/api/for-you/done", &json!({ "id": "note:Ferry.md" }));
-    assert_eq!((note_done.status, note_done.json()["done"].clone()), (200, json!(true)));
-    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
-    let note_undone = daemon.post("/api/for-you/done", &json!({ "id": "note:Ferry.md", "undo": true }));
-    assert_eq!((note_undone.status, note_undone.json()["done"].clone(), note_undone.json()["changed"].clone()), (200, json!(false), json!(true)));
-    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "note:Ferry.md"));
+    let worker_done = daemon.post("/api/for-you/done", &json!({ "id": "worker:ci-fix" }));
+    assert_eq!((worker_done.status, worker_done.json()["done"].clone()), (200, json!(true)));
+    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
+    let worker_undone = daemon.post("/api/for-you/done", &json!({ "id": "worker:ci-fix", "undo": true }));
+    assert_eq!(
+        (worker_undone.status, worker_undone.json()["done"].clone(), worker_undone.json()["changed"].clone()),
+        (200, json!(false), json!(true))
+    );
+    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
 
     // End-to-end declarative action + undo via HTTP against a configured source in config.json.
     let act_script = daemon.root.join("act.sh");
@@ -2204,7 +2222,7 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     let daemon =
         Daemon::answering(vec![says("Passport is in Notes."), says("Here is the lock-free ring buffer."), says("Your passport expires in 2030.")]);
     daemon.fake.set_local_available(true);
-    daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+    daemon.host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
 
     // Seed a personal For you item so we verify it is withheld from privacy-split Cloud turns.
     assert_eq!(
@@ -2216,8 +2234,8 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
 
     // 1. Confidential personal data question routes to Local on Turn 1.
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-1".into(),
-        cloud: true,
+        model: "llama.cpp/ghost-decision-0.8b".into(),
+        cloud: false,
         results: vec![json!({ "ok": true, "answers": { "route": { "choice": "local", "confidence": 0.99 } } })],
         usage: crate::turn::Usage::default(),
     }));
@@ -2226,8 +2244,8 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
 
     // 2. Unrelated coding question routes to a new lane + Cloud in ONE decision call.
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-1".into(),
-        cloud: true,
+        model: "llama.cpp/ghost-decision-0.8b".into(),
+        cloud: false,
         results: vec![json!({
             "ok": true,
             "answers": {
@@ -2242,8 +2260,8 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
 
     // 3. Follow-up on the private `main` lane stays sticky Local even when the classifier suggests Cloud.
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-1".into(),
-        cloud: true,
+        model: "llama.cpp/ghost-decision-0.8b".into(),
+        cloud: false,
         results: vec![json!({
             "ok": true,
             "answers": {
@@ -2264,6 +2282,27 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     // Privacy boundary: the cloud coding turn received NEITHER the private local lane summary NOR personal `<for-you>` items.
     assert!(!calls[1].prompt.contains("passport") && !calls[1].prompt.contains("Passport"), "{}", calls[1].prompt);
     assert!(!calls[1].prompt.contains("Private tax receipt") && !calls[1].prompt.contains("<for-you>"), "{}", calls[1].prompt);
+}
+
+#[test]
+fn cloud_decision_model_never_runs_privacy_split_routing() {
+    let daemon = Daemon::answering(vec![says("Kept on default order.")]);
+    daemon.fake.set_local_available(true);
+    daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+    // Even if a reply would classify as `cloud`, a cloud decider must never be called for privacy-split routing.
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "google/gemini-decision-1".into(),
+        cloud: true,
+        results: vec![json!({ "ok": true, "answers": { "route": { "choice": "cloud", "confidence": 0.99 } } })],
+        usage: crate::turn::Usage::default(),
+    }));
+
+    let r1 = daemon.post_turn(&turn_body("Check my bank balance"));
+    assert!(r1.events().iter().any(|e| e["delta"] == "Kept on default order."));
+    assert_eq!(daemon.fake.decision_calls(), 0, "cloud decider must not be called on Turn 1 for privacy routing");
+    let calls = daemon.fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].route, crate::turn::RoutePreference::Auto);
 }
 
 #[test]

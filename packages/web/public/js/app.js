@@ -164,7 +164,6 @@ function plainPreview(markdown) {
 function lastWords(item) {
   if (!item) return "";
   if (item.kind === "owner") return "You: " + (item.text.split("\n")[0] || "Photo");
-  if (item.kind === "hook") return item.text.split("\n")[0];
   if (item.kind === "inbox") return item.text.includes("<for-you>") ? "For you" : "Arrived while you were away";
   const said = plainPreview(item.text);
   return (said || (item.error ? "Failed: " + item.error : worked(item.steps))).slice(0, 200);
@@ -779,12 +778,6 @@ function fillOwner(node, item) {
   if (item.text) node.append(el("div", "text", item.text));
 }
 
-function fillHook(node, item) {
-  const note = el("details", "work");
-  note.append(el("summary", "", "A stop hook had the ghost go on"), el("div", "thinking", item.text));
-  node.replaceChildren(note);
-}
-
 function renderStepList(items) {
   const list = el("ul", "step-list");
   for (const item of items) {
@@ -902,7 +895,7 @@ function fillInbox(node, item) {
   node.replaceChildren(note);
 }
 
-const fill = { owner: fillOwner, hook: fillHook, inbox: fillInbox, ghost: fillGhost };
+const fill = { owner: fillOwner, inbox: fillInbox, ghost: fillGhost };
 
 let cachedPageMessages = null, cachedPageThread = [];
 function pageThread() {
@@ -1535,8 +1528,8 @@ async function send(host, message, unlock, opts = {}) {
       mine.question = null;
       mine.now = null;
     }
-    // Words mean the ghost is answering, and a stop hook runs once the reply is complete: neither needs a busy line.
-    if (ev.type === "text_start" || ev.type === "text_delta" || (ev.type === "hook_start" && ev.event === "session_stop")) mine.quiet = true;
+    // Words mean the ghost is answering: no busy line needed.
+    if (ev.type === "text_start" || ev.type === "text_delta") mine.quiet = true;
     else if (["pass", "thinking", "tool_execution_start", "text_end", "notice", "owner_message", "question"].includes(ev.type)) mine.quiet = false;
     if (!mine.shown) return; // Drained off screen: the transcript shows it when read again.
     if (ev.type === "queue") showQueue(ev.followUp || [], ev.steering || []);

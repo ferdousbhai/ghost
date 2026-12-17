@@ -69,10 +69,6 @@ fn writes_each_entry_with_these_keys_in_this_order_and_reads_it_back() {
             r#"{"type":"user","at":"2026-11-25T08:21:20.123Z","text":"next","origin":"follow_up"}"#,
         ),
         (
-            LogEntry::User { at: at.into(), text: "go on".into(), origin: Some(Origin::Hook), lane: None },
-            r#"{"type":"user","at":"2026-11-25T08:21:20.123Z","text":"go on","origin":"hook"}"#,
-        ),
-        (
             LogEntry::Assistant {
                 at: at.into(),
                 content: vec![
@@ -200,15 +196,13 @@ fn stores_a_long_text_cut_to_the_limit_and_marks_it_truncated() {
 }
 
 #[test]
-fn an_assistant_error_and_a_hook_message_reach_the_transcript() {
+fn an_assistant_error_and_user_origins_reach_the_transcript() {
     let failed =
         LogEntry::Assistant { at: AT.into(), content: vec![AssistantPart::text("partial")], error: Some("The model stopped.".into()), lane: None };
     assert_eq!(
         entry_messages(&failed, "e3", 0, 1)[0].to_json().to_string(),
         r#"{"role":"assistant","content":[{"type":"text","text":"partial"}],"entryId":"e3","errorMessage":"The model stopped."}"#
     );
-    let hook = LogEntry::User { at: AT.into(), text: "keep going".into(), origin: Some(Origin::Hook), lane: None };
-    assert_eq!(entry_messages(&hook, "e4", 0, 1)[0].role, Role::Hook);
     let follow_up = LogEntry::User { at: AT.into(), text: "later".into(), origin: Some(Origin::FollowUp), lane: None };
     assert_eq!(entry_messages(&follow_up, "e5", 0, 1)[0].role, Role::User);
     let aside = LogEntry::User { at: AT.into(), text: "flight?".into(), origin: None, lane: Some("l2".into()) };

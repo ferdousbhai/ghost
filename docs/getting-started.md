@@ -6,7 +6,7 @@ Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`. Full con
 
 - **Omarchy** (no generic Arch/Hyprland support promise).
 - At least one conversational backend: a local model (`omarchy models use best text` or `llama.cpp` on `127.0.0.1:9931`) and/or an installed CLI (`agy`, `claude`, or `codex`). Without one, `ghost-bar` offers any ghost running on your other tailnet machines.
-- Optional decision model for **For you** triage and local/cloud privacy routing: local `ghost-decision-0.8b` (`774 MiB` CPU, default via `ghost setup`) or cloud `google/gemini-decision-1` (`GEMINI_API_KEY`).
+- Optional decision model for **For you** triage and lane routing: local `ghost-decision-0.8b` (`774 MiB` CPU, default via `ghost setup`; also enables on-device local/cloud privacy routing) or cloud `google/gemini-decision-1` (`GEMINI_API_KEY`).
 
 ## 1. Install the package
 

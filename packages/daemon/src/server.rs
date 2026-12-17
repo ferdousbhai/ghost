@@ -799,7 +799,7 @@ impl Shared {
                 let role = match context.request.query("role").map(str::trim).filter(|s| !s.is_empty()) {
                     None => None,
                     Some(s) if crate::conversation_log::is_valid_search_role(s) => Some(s),
-                    Some(_) => return Err(GhostError::invalid("\"role\" must be one of user, assistant, command, inbox, hook.")),
+                    Some(_) => return Err(GhostError::invalid("\"role\" must be one of user, assistant, command, inbox.")),
                 };
                 let date_param = |key: &str| -> Result<Option<&str>> {
                     match context.request.query(key).map(str::trim).filter(|s| !s.is_empty()) {

@@ -167,7 +167,6 @@ impl AssistantPart {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     FollowUp,
-    Hook,
     /// What arrived for the owner while they were away (`inbox.rs`), handed to the ghost with their next message.
     Inbox,
 }
@@ -176,7 +175,6 @@ impl Origin {
     fn as_str(self) -> &'static str {
         match self {
             Self::FollowUp => "follow_up",
-            Self::Hook => "hook",
             Self::Inbox => "inbox",
         }
     }
@@ -212,7 +210,7 @@ pub enum LogEntry {
 }
 
 impl LogEntry {
-    /// A message added now on the primary lane: the owner's, or with an `origin`, a follow-up's or a hook's.
+    /// A message added now on the primary lane: the owner's, or with an `origin`, a follow-up or inbox block.
     #[cfg(test)]
     pub fn user(text: impl Into<String>, origin: Option<Origin>) -> Self {
         Self::user_on_lane(text, origin, crate::lanes::PRIMARY_LANE)
@@ -283,7 +281,6 @@ impl LogEntry {
                 let origin = match entry.get("origin") {
                     None => None,
                     Some(Value::String(origin)) if origin == "follow_up" => Some(Origin::FollowUp),
-                    Some(Value::String(origin)) if origin == "hook" => Some(Origin::Hook),
                     Some(Value::String(origin)) if origin == "inbox" => Some(Origin::Inbox),
                     Some(_) => return None,
                 };
@@ -718,7 +715,6 @@ pub fn log_state(entries: &[LogEntry]) -> LogState {
 enum Role {
     User,
     Assistant,
-    Hook,
     Inbox,
 }
 
@@ -727,7 +723,6 @@ impl Role {
         match self {
             Self::User => "user",
             Self::Assistant => "assistant",
-            Self::Hook => "hook",
             Self::Inbox => "inbox",
         }
     }
@@ -797,7 +792,6 @@ fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) ->
             content_truncated: is_log_truncated(text),
             ..message(
                 match origin {
-                    Some(Origin::Hook) => Role::Hook,
                     Some(Origin::Inbox) => Role::Inbox,
                     _ => Role::User,
                 },
@@ -973,7 +967,7 @@ pub struct TranscriptIndex {
 
 /// Valid `--role` values accepted by transcript search.
 pub fn is_valid_search_role(role: &str) -> bool {
-    matches!(role, "user" | "assistant" | "command" | "inbox" | "hook")
+    matches!(role, "user" | "assistant" | "command" | "inbox")
 }
 
 fn push_searchable(out: &mut String, piece: &str) {
@@ -991,7 +985,6 @@ fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &
     match entry {
         LogEntry::User { text, origin, .. } => {
             let role = match origin {
-                Some(Origin::Hook) => Role::Hook.as_str(),
                 Some(Origin::Inbox) => Role::Inbox.as_str(),
                 _ => Role::User.as_str(),
             };
@@ -1314,7 +1307,6 @@ pub fn search_sessions(
             }
             // Skip building expensive searchable text (e.g. 200 KB tool outputs) when a single-role entry cannot match role_filter.
             let single_role_match = match entry {
-                LogEntry::User { origin: Some(Origin::Hook), .. } => matches_role_filter(role_filter, "hook", false),
                 LogEntry::User { origin: Some(Origin::Inbox), .. } => matches_role_filter(role_filter, "inbox", false),
                 LogEntry::User { .. } => matches_role_filter(role_filter, "user", false),
                 LogEntry::Assistant { .. } => matches_role_filter(role_filter, "assistant", false),

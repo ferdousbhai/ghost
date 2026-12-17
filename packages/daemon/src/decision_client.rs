@@ -10,7 +10,7 @@ use crate::decision::{DecisionItem, DecisionRequest, DecisionResponse, NO_DECISI
 use crate::env::{Env, var};
 use crate::http::{Address, ClientRequest, KeepAlive, send};
 use crate::turn::{Answering, Usage};
-use crate::xdg::{Base, base_dir, expand_home};
+use crate::xdg::{Base, base_dir};
 use serde_json::{Map, Value, json};
 #[cfg(test)]
 use std::net::SocketAddr;
@@ -153,7 +153,7 @@ fn google_base_url(_env: &Env) -> String {
     DEFAULT_GOOGLE_BASE_URL.to_string()
 }
 
-/// Resolve the Google API key from env, Ghost's key file, or (read-only plain string) `~/.pi/agent/auth.json`.
+/// Resolve the Google API key from env (`GEMINI_API_KEY`, `GOOGLE_API_KEY`) or `~/.config/ghost/gemini-api-key`.
 pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
     for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
         if let Some(val) = var(env, key).and_then(valid_api_key) {
@@ -165,15 +165,6 @@ pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
         && let Some(val) = valid_api_key(&text)
     {
         return Some(val);
-    }
-    let pi_dir = var(env, "PI_CODING_AGENT_DIR").map(|p| expand_home(p, home)).unwrap_or_else(|| home.join(".pi/agent"));
-    let auth_path = pi_dir.join("auth.json");
-    if let Ok(Some(text)) = crate::private_file::read_text(&auth_path)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&text)
-        && let Some(key) = parsed.get("google").and_then(|g| g.get("key")).and_then(Value::as_str).and_then(valid_api_key)
-        && !key.starts_with('!')
-    {
-        return Some(key);
     }
     None
 }
@@ -1099,19 +1090,13 @@ mod tests {
     }
 
     #[test]
-    fn google_api_key_resolves_env_then_ghost_file_then_pi_auth_fallback() {
+    fn google_api_key_resolves_env_then_ghost_file_only() {
         let scratch = Scratch::new();
         let config_dir = scratch.0.join("cfg/ghost");
-        let pi_dir = scratch.0.join("pi");
         std::fs::create_dir_all(&config_dir).unwrap();
-        std::fs::create_dir_all(&pi_dir).unwrap();
-        std::fs::write(pi_dir.join("auth.json"), json!({ "google": { "type": "api_key", "key": "pi-key" } }).to_string()).unwrap();
 
-        let base_env = Env::from([
-            ("XDG_CONFIG_HOME".into(), scratch.0.join("cfg").to_string_lossy().into_owned()),
-            ("PI_CODING_AGENT_DIR".into(), pi_dir.to_string_lossy().into_owned()),
-        ]);
-        assert_eq!(resolve_google_api_key(&base_env, &scratch.0).as_deref(), Some("pi-key"));
+        let base_env = Env::from([("XDG_CONFIG_HOME".into(), scratch.0.join("cfg").to_string_lossy().into_owned())]);
+        assert_eq!(resolve_google_api_key(&base_env, &scratch.0), None);
 
         std::fs::write(config_dir.join("gemini-api-key"), "ghost-key\n").unwrap();
         assert_eq!(resolve_google_api_key(&base_env, &scratch.0).as_deref(), Some("ghost-key"));
@@ -1119,17 +1104,6 @@ mod tests {
         let mut env_override = base_env.clone();
         env_override.insert("GEMINI_API_KEY".into(), "env-key".into());
         assert_eq!(resolve_google_api_key(&env_override, &scratch.0).as_deref(), Some("env-key"));
-
-        // Shell command expressions (`!...`) in auth.json are never executed.
-        let _ = std::fs::remove_file(config_dir.join("gemini-api-key"));
-        let marker = scratch.0.join("pwned");
-        std::fs::write(
-            pi_dir.join("auth.json"),
-            json!({ "google": { "type": "api_key", "key": format!("!touch {}", marker.display()) } }).to_string(),
-        )
-        .unwrap();
-        assert_eq!(resolve_google_api_key(&base_env, &scratch.0), None);
-        assert!(!marker.exists());
     }
 
     #[test]
