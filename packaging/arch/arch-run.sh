@@ -73,7 +73,7 @@ cp -L /etc/resolv.conf "$root/etc/resolv.conf"
 mount -t tmpfs -o mode=0755 tmpfs /run
 arch-chroot "$root" bash -euc '
   sed -i "/^\[options\]$/a DisableSandbox" /etc/pacman.conf
-  sed -i "s/^#ParallelDownloads.*/ParallelDownloads = 5/" /etc/pacman.conf
+  sed -i "s/^#ParallelDownloads.*/ParallelDownloads = 10/" /etc/pacman.conf
   if [[ $(uname -m) == aarch64 ]]; then
     # Disposable chroot: never boots a kernel, so skip kernel/firmware/initramfs upgrades.
     sed -i "/^\[options\]$/a IgnorePkg = linux-aarch64 linux-firmware linux-firmware-* mkinitcpio" /etc/pacman.conf

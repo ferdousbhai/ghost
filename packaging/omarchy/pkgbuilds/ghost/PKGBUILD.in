@@ -56,7 +56,18 @@ check() {
   cd -- "$srcdir/ghost-${pkgver}"
   # By the path 0.13.0's archive has too (packaging/check.sh from the next on).
   bash packaging/arch/test-check-dependencies.sh
-  _cargo test --frozen --release
+  # Under sccache, skip ThinLTO on unshipped test binaries in an isolated target dir
+  # so build()'s LTO-linked release binaries stay untouched for package().
+  if [[ -n ${RUSTC_WRAPPER:-} ]]; then
+    (
+      export CARGO_TARGET_DIR="$srcdir/check-target"
+      export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+      _cargo test --frozen --release
+    )
+    rm -rf "$srcdir/check-target"
+  else
+    _cargo test --frozen --release
+  fi
 }
 
 package() {

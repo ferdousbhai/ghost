@@ -46,6 +46,9 @@ if [[ -n ${SCCACHE_BIN:-} && -x $SCCACHE_BIN ]]; then
   cleanup_sccache() { "$SCCACHE_BIN" --show-stats || true; "$SCCACHE_BIN" --stop-server >/dev/null 2>&1 || true; }
   trap cleanup_sccache EXIT
 fi
+if command -v ld.lld >/dev/null 2>&1; then
+  export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld"
+fi
 # Drop cached target artifacts when the Arch rustc version changes so stale builds do not accumulate.
 rustc_version=$(rustc -V)
 if [[ ! -f /cache/target/.rustc-version || "$(cat /cache/target/.rustc-version)" != "$rustc_version" ]]; then

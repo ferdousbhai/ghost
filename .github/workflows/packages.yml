@@ -34,7 +34,7 @@ jobs:
             cargo-v2-${{ matrix.arch }}-
       - name: Install Arch chroot tools
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y --no-install-recommends arch-install-scripts zstd
       - name: Lint, then build and test the package
         env:
