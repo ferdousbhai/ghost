@@ -30,7 +30,6 @@ mod inbox;
 mod lanes;
 mod local_turn;
 mod log;
-mod notes;
 mod omarchy_engine;
 mod persona;
 mod private_file;

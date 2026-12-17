@@ -50,7 +50,7 @@ const cards = (list, locale) => (Array.isArray(list) ? list : []).map((source) =
 
 /** What the ghost did that is not what it said: a part of its working, or null for words. */
 function stepOf(part) {
-  if (part.type === "thinking" || part.type === "handoff") return part.text?.trim() ? { type: part.type, text: part.text.trim() } : null;
+  if (part.type === "thinking") return part.text?.trim() ? { type: "thinking", text: part.text.trim() } : null;
   if (part.type === "notice") {
     const text = typeof part.text === "string" ? part.text.trim() : "";
     if (!text) return null;
@@ -211,7 +211,6 @@ export function worked(steps) {
   const bash = count("bash"), read = count("read"), edit = count("edit"), search = count("search");
   const subagent = count("subagent"), task = count("task"), other = count("tool");
   const did = [];
-  if (steps.some((s) => s.type === "handoff")) did.push("wrote a handoff note");
   if (steps.some((s) => s.type === "thinking")) did.push("thought");
   if (steps.some((s) => s.type === "steps")) did.push("planned steps");
   if (read) did.push(read === 1 ? "read 1 file" : `read ${read} files`);

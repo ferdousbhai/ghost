@@ -34,10 +34,6 @@ fn transcript_markdown(body: &Value) -> String {
             let command = part.get("arguments").and_then(|arguments| arguments.get("command")).and_then(Value::as_str);
             match (kind, name, command) {
                 (Some("thinking"), _, _) => text.trim().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"),
-                // The note that stands for the conversation before it, in later turns.
-                (Some("handoff"), _, _) => {
-                    format!("> Handoff note\n>\n{}", text.trim().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"))
-                }
                 // What the answer has cards for: each item's title, and who it is from or where it is.
                 (Some("sources"), _, _) => {
                     let named = |source: &Value| match (source["title"].as_str(), source["from"].as_str()) {
@@ -48,7 +44,7 @@ fn transcript_markdown(body: &Value) -> String {
                     if cited.is_empty() { String::new() } else { format!("> Sources: {}", cited.join("; ")) }
                 }
                 // What the ghost asked and what the owner answered.
-                (Some("toolCall"), Some("ask_question" | "question"), _) => {
+                (Some("toolCall"), Some("ask_question"), _) => {
                     let output = part.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
                     match output {
                         Some(answer) => format!("> ⚙ Asking you → {answer}"),

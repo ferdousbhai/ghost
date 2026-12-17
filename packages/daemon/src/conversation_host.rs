@@ -197,7 +197,7 @@ fn active_part_json(
             }
             Some(obj)
         }
-        AssistantPart::Handoff { .. } | AssistantPart::Sources { .. } => None,
+        AssistantPart::Sources { .. } => None,
     }
 }
 
@@ -961,9 +961,9 @@ impl ConversationHost {
         self.notes_dir()
     }
 
-    /// Where the ghost's notes are (`notes.rs`): the `Notes` folder of the owner's documents.
+    /// Where the ghost's notes are: the `Notes` folder of the owner's documents.
     fn notes_dir(&self) -> PathBuf {
-        crate::notes::dir(&crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home))
+        crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home).join("Notes")
     }
 
     // ── Conversation events ────────────────────────────────────────────
@@ -1973,8 +1973,7 @@ impl ConversationHost {
                 // after strictly read-only tools.
                 let changes = if matches!(
                     name.as_str(),
-                    "question"
-                        | "ask_question"
+                    "ask_question"
                         | "update_steps"
                         | "read_file"
                         | "search_web"
@@ -2559,7 +2558,7 @@ impl ConversationHost {
         }))
     }
 
-    /// The sidecars and a handoff are written beside a log, never into a directory that has none.
+    /// The sidecars are written beside a log, never into a directory that has none.
     fn require_conversation(&self) -> Result<()> {
         if !log_path(&self.dir()).exists() {
             return Err(GhostError::not_found("There is no conversation yet."));

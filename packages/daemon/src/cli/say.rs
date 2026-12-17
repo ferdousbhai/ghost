@@ -282,7 +282,7 @@ impl Turn {
             }
         } else if kind == "tool_execution_end" && !self.owner_command {
             let name = tool_name(event);
-            let quiet_tool = matches!(name, "question" | "ask_question" | "update_steps") && event.get("isError") != Some(&Value::Bool(true));
+            let quiet_tool = matches!(name, "ask_question" | "update_steps") && event.get("isError") != Some(&Value::Bool(true));
             if let Some(output) = text("output").map(str::trim_end).filter(|output| !output.is_empty() && !quiet_tool) {
                 ctx.err(&format!("{}\n", dim(output, tty)));
             }

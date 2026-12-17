@@ -38,18 +38,6 @@ pub enum AssistantPart {
         /// that never ended.
         output: Option<String>,
     },
-    /// The note the ghost wrote when the conversation neared the model's
-    /// context: later turns are handed it in place of the log's first
-    /// `covers` entries. It is written in the background, so entries may have
-    /// been added after those and before the note itself. `notes` is what
-    /// those turns are told of the notes the handoff wrote; None when it wrote
-    /// none. The entry's other parts are what the ghost did to bring its notes
-    /// up to date.
-    Handoff {
-        text: String,
-        covers: usize,
-        notes: Option<String>,
-    },
     /// A document the ghost changed with a command (`changes.rs`): `text` is how the reply shows it, in
     /// Markdown, and to a client it is text like any other. It is never handed back to the model, which knows
     /// what it wrote.
@@ -79,7 +67,7 @@ impl AssistantPart {
         Self::Text { text: text.into() }
     }
 
-    /// As the log and the API carry it: `type`, then `text` (a handoff's with `covers`, and `notes` when it wrote any), or `id`, `name`, `arguments`, `failed` only when true, and `output` once the call has ended.
+    /// As the log and the API carry it: `type`, then `text`, or `id`, `name`, `arguments`, `failed` only when true, and `output` once the call has ended.
     pub fn to_json(&self) -> Value {
         match self {
             Self::Text { text } => json!({ "type": "text", "text": text }),
@@ -90,13 +78,6 @@ impl AssistantPart {
             Self::Sources { cited, also } => {
                 let list = |sources: &[crate::sources::Source]| sources.iter().map(crate::sources::Source::to_json).collect::<Vec<_>>();
                 json!({ "type": "sources", "cited": list(cited), "also": list(also) })
-            }
-            Self::Handoff { text, covers, notes } => {
-                let mut part = json!({ "type": "handoff", "text": text, "covers": covers });
-                if let Some(notes) = notes {
-                    part["notes"] = json!(notes);
-                }
-                part
             }
             Self::ToolCall { id, name, arguments, failed, output } => {
                 let mut part = json!({ "type": "toolCall", "id": id, "name": name, "arguments": arguments });
@@ -139,10 +120,6 @@ impl AssistantPart {
                 let list = |key: &str| value[key].as_array().into_iter().flatten().filter_map(crate::sources::Source::from_json).collect();
                 Some(Self::Sources { cited: list("cited"), also: list("also") })
             }
-            Some("handoff") => match (text("text"), value.get("covers").and_then(Value::as_u64)) {
-                (Some(note), Some(covers)) => Some(Self::Handoff { text: note, covers: covers as usize, notes: text("notes") }),
-                _ => None,
-            },
             Some("toolCall") => match (text("id"), text("name"), value.get("arguments")) {
                 (Some(id), Some(name), Some(arguments)) => Some(Self::ToolCall {
                     id,
@@ -998,12 +975,6 @@ fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &
                     AssistantPart::Change { text: t, path, .. } => {
                         push_searchable(&mut text, path);
                         push_searchable(&mut text, t);
-                    }
-                    AssistantPart::Handoff { text: t, notes, .. } => {
-                        push_searchable(&mut text, t);
-                        if let Some(n) = notes {
-                            push_searchable(&mut text, n);
-                        }
                     }
                     AssistantPart::ToolCall { name, arguments, output, .. } => {
                         push_searchable(&mut text, name);

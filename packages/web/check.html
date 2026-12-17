@@ -124,7 +124,6 @@ try {
   equal(toolCall("bash", { command: "gcalcli agenda", description: " Reading your  calendar " }), "Reading your calendar", "a command is shown by its description");
   equal(toolCall("bash", { command: "gcalcli agenda", description: " " }), "$ gcalcli agenda", "and without one by the command");
   equal(toolCall("ask_question", { questions: [{ question: "Which?" }] }), "Asking you", "ask_question");
-  equal(toolCall("question", { question: "Which?" }), "Asking you", "legacy question");
   equal(toolCall("read_file", { Path: "/home/x/Documents/Notes/Ferry.md", StartLine: 1, EndLine: 20 }), "Reading Ferry.md:1-20", "read_file");
   equal(toolCall("write_file", { Path: "/home/x/Plan.md", Append: true }), "Appending to Plan.md", "write_file");
   equal(toolCall("edit_file", { Path: "/repo/bar.rs", Edits: [{}, {}] }), "Editing bar.rs (2 edits)", "edit_file");
@@ -172,10 +171,10 @@ try {
   const items = thread([
     { role: "user", entryId: "e1", content: [text("When is the ferry?\n\n![image](attachments/p.jpg)")] },
     { role: "assistant", entryId: "e2", content: [
-      { type: "handoff", text: "Earlier: the trip.", covers: 4 }, { type: "thinking", text: " The note says. " }, bash("cat note", "nine\n"),
+      { type: "thinking", text: " The note says. " }, bash("cat note", "nine\n"),
       text("At nine."), text("From the north pier."),
       bash("false", "", { failed: true }), bash("date", "Fri"), text("Today."),
-      { type: "toolCall", id: "q", name: "question", arguments: { question: "Book it?", options: [{ label: "Yes" }, { label: "No" }] }, output: "Asked." },
+      { type: "toolCall", id: "q", name: "ask_question", arguments: { questions: [{ question: "Book it?", options: ["Yes", "No"] }] }, output: "Asked." },
     ] },
     { role: "inbox", entryId: "e3i", content: [text("These arrived.\n<inbox>\nmail · Dana: Lunch?\n</inbox>")] },
     { role: "user", entryId: "e4", content: [text("!ls")] },
@@ -188,10 +187,10 @@ try {
   same(items[0], { kind: "owner", key: "e1", text: "When is the ferry?", pics: ["attachments/p.jpg"] }, "the owner's bubble");
   equal(items[1].text, "At nine.\n\nFrom the north pier.", "words between two commands are one bubble");
   same(items[1].steps, [
-    { type: "handoff", text: "Earlier: the trip." }, { type: "thinking", text: "The note says." },
+    { type: "thinking", text: "The note says." },
     { type: "call", kind: "bash", asks: false, line: "$ cat note", output: "nine" },
   ], "the working over a reply, in the order it happened");
-  equal(worked(items[1].steps), "Wrote a handoff note, thought, ran 1 command", "a fold's line");
+  equal(worked(items[1].steps), "Thought, ran 1 command", "a fold's line");
   equal(worked(items[2].steps), "Ran 2 commands, 1 failed", "a fold's line with a failed command");
   same([items[3].text, worked(items[3].steps)], ["", "Asked you"], "working with no words after it");
   // Mixed agy tools summarize accurately in the working fold.
@@ -244,7 +243,7 @@ try {
     { role: "assistant", entryId: "a1", content: [text(`Which day?\n\n${listed}`)] },
     { role: "user", entryId: "a2", content: [text("The north pier")] },
     { role: "assistant", entryId: "a3", content: [
-      text("Two piers."), { type: "toolCall", id: "q", name: "question", arguments: { question: "Which pier?", options: piers }, output: "Asked." },
+      text("Two piers."), { type: "toolCall", id: "q", name: "ask_question", arguments: { questions: [{ question: "Which pier?", options: piers }] }, output: "Asked." },
       text(`Which pier?\n\n${listed}`),
     ] },
   ]);

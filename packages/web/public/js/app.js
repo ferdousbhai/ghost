@@ -788,15 +788,15 @@ function renderStepList(items) {
   return list;
 }
 
-/** One part of a ghost's working, drawn into `node`: its reasoning, a handoff note, a checklist, or a tool call with output. */
+/** One part of a ghost's working, drawn into `node`: its reasoning, a checklist, or a tool call with output. */
 function fillStep(node, step) {
   const sig = step.type + "\0" + (step.failed ? "1" : "0") + "\0" + (step.text || "") + "\0" + (step.line || "") + "\0" + (step.output || "")
     + (step.items ? "\0" + JSON.stringify(step.items) : "");
   if (node.stepSig === sig) return;
   node.stepSig = sig;
-  if (step.type === "thinking" || step.type === "handoff") {
+  if (step.type === "thinking") {
     node.className = "thinking";
-    node.textContent = (step.type === "handoff" ? "Handoff note\n\n" : "") + step.text;
+    node.textContent = step.text;
     return;
   }
   if (step.type === "steps") {

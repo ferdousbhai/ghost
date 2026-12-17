@@ -51,7 +51,7 @@ export function stepsOf(toolName, args) {
 /** Category of a tool call for accurate working-fold summaries (`worked()`). */
 export function toolKind(toolName) {
   if (toolName === "bash" || toolName === "run_command") return "bash";
-  if (toolName === "ask_question" || toolName === "question") return "ask";
+  if (toolName === "ask_question") return "ask";
   if (toolName === "update_steps") return "steps";
   if (toolName === "read_file") return "read";
   if (toolName === "write_file" || toolName === "edit_file") return "edit";
@@ -72,7 +72,6 @@ export function toolCall(toolName, args) {
       return "$ " + (command.length > 1200 ? command.slice(0, 1199) + "…" : command || "…");
     }
     case "ask_question":
-    case "question":
       return "Asking you";
     case "read_file": {
       const path = firstLine(args, ["Path", "path", "file_path"]);

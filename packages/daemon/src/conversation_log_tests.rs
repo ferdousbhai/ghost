@@ -50,19 +50,6 @@ fn writes_each_entry_with_these_keys_in_this_order_and_reads_it_back() {
     let at = "2026-11-25T08:21:20.123Z";
     let written = [
         (new_conversation_entry(1_795_594_880_123), r#"{"type":"conversation","createdAt":"2026-11-25T08:21:20.123Z"}"#),
-        // A handoff: what it did to the notes, then its note, what the note covers, and which notes it wrote.
-        (
-            LogEntry::Assistant {
-                at: at.into(),
-                content: vec![
-                    AssistantPart::Handoff { text: "Waiting on the pier.".into(), covers: 4, notes: Some("- boat.md".into()) },
-                    AssistantPart::Handoff { text: "Nothing open.".into(), covers: 9, notes: None },
-                ],
-                error: None,
-                lane: None,
-            },
-            r#"{"type":"assistant","at":"2026-11-25T08:21:20.123Z","content":[{"type":"handoff","text":"Waiting on the pier.","covers":4,"notes":"- boat.md"},{"type":"handoff","text":"Nothing open.","covers":9}]}"#,
-        ),
         (user_at(at, "hé \"you\"\n🐈"), r#"{"type":"user","at":"2026-11-25T08:21:20.123Z","text":"hé \"you\"\n🐈"}"#),
         (
             LogEntry::User { at: at.into(), text: "next".into(), origin: Some(Origin::FollowUp), lane: None },

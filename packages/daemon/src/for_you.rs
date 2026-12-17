@@ -1733,12 +1733,12 @@ pub(crate) fn parse_ambient_score(result: &Value, now: i64) -> Option<CachedScor
         return None;
     }
     let answers = result["answers"].as_object()?;
-    let keep = answers.get("needs_attention").or_else(|| answers.get("keep")).and_then(|v| v["probability"].as_f64()).unwrap_or(0.5);
+    let keep = answers.get("needs_attention").and_then(|v| v["probability"].as_f64()).unwrap_or(0.5);
     let raw_action = answers.get("action").and_then(|v| v["choice"].as_str()).unwrap_or("fyi");
     let confidence = answers.get("action").and_then(|v| v["confidence"].as_f64()).unwrap_or(keep);
     let auto_clear = answers.get("auto_clear").and_then(|v| v["probability"].as_f64());
     let priority = answers.get("priority").and_then(|v| v["score"].as_f64()).unwrap_or(1.0);
-    let safety_risk = answers.get("loss_risk").or_else(|| answers.get("safety_risk")).and_then(|v| v["probability"].as_f64()).unwrap_or(1.0);
+    let safety_risk = answers.get("loss_risk").and_then(|v| v["probability"].as_f64()).unwrap_or(1.0);
     let block_prob = answers.get("block_sender").and_then(|v| v["probability"].as_f64()).unwrap_or(0.0);
     let action = match raw_action {
         "junk" => {
@@ -2259,9 +2259,6 @@ impl ForYou {
             }
         });
         let parse_fp_entry = |val: &Value| -> Option<(String, i64)> {
-            if let Some(fp) = val.as_str() {
-                return Some((fp.to_string(), 0));
-            }
             let obj = val.as_object()?;
             let fp = obj.get("fp")?.as_str()?;
             let at = obj.get("at").and_then(Value::as_i64).unwrap_or(0);
@@ -3985,7 +3982,7 @@ mod tests {
                     json!({
                         "ok": true,
                         "answers": {
-                            "keep": { "type": "bool", "probability": if is_noise { 0.05 } else { 0.9 } },
+                            "needs_attention": { "type": "bool", "probability": if is_noise { 0.05 } else { 0.9 } },
                             "action": { "type": "choice", "choice": if is_noise { "spam" } else { "handle" }, "probabilities": {}, "confidence": 0.92 },
                             "priority": { "type": "score", "score": if is_noise { 0.1 } else { 3.2 }, "confidence": 0.9 }
                         }
@@ -4090,7 +4087,7 @@ mod tests {
                         json!({
                             "ok": true,
                             "answers": {
-                                "keep": { "type": "bool", "probability": if urgent { 0.98 } else { 0.2 } },
+                                "needs_attention": { "type": "bool", "probability": if urgent { 0.98 } else { 0.2 } },
                                 "action": { "type": "choice", "choice": if urgent { "handle" } else { "archive" }, "probabilities": {}, "confidence": 0.95 },
                                 "priority": { "type": "score", "score": if urgent { 3.8 } else { 0.4 }, "confidence": 0.95 }
                             }
@@ -4228,31 +4225,31 @@ mod tests {
                     let title = item.state["title"].as_str().unwrap_or_default();
                     if title.contains("Uber") {
                         json!({ "ok": true, "answers": {
-                            "keep": { "type": "bool", "probability": 0.05 },
+                            "needs_attention": { "type": "bool", "probability": 0.05 },
                             "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.94 },
                             "auto_clear": { "type": "bool", "probability": 0.94 },
-                            "safety_risk": { "type": "bool", "probability": 0.02 },
+                            "loss_risk": { "type": "bool", "probability": 0.02 },
                             "block_sender": { "type": "bool", "probability": 0.01 },
                             "priority": { "type": "score", "score": 0.5, "confidence": 0.9 }
                         }})
                     } else if title.contains("verification") {
-                        // High archive confidence, but safety_risk=0.40 blocks auto-archive in the mailbox,
-                        // while low keep + archive hides it from For you without mutating the source!
+                        // High archive confidence, but loss_risk=0.40 blocks auto-archive in the mailbox,
+                        // while low needs_attention + archive hides it from For you without mutating the source!
                         json!({ "ok": true, "answers": {
-                            "keep": { "type": "bool", "probability": 0.30 },
+                            "needs_attention": { "type": "bool", "probability": 0.30 },
                             "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.96 },
                             "auto_clear": { "type": "bool", "probability": 0.96 },
-                            "safety_risk": { "type": "bool", "probability": 0.40 },
+                            "loss_risk": { "type": "bool", "probability": 0.40 },
                             "block_sender": { "type": "bool", "probability": 0.0 },
                             "priority": { "type": "score", "score": 1.0, "confidence": 0.9 }
                         }})
                     } else {
                         // Orthogonal junk + high block_sender maps cleanly to `block`!
                         json!({ "ok": true, "answers": {
-                            "keep": { "type": "bool", "probability": 0.01 },
+                            "needs_attention": { "type": "bool", "probability": 0.01 },
                             "action": { "type": "choice", "choice": "junk", "probabilities": {}, "confidence": 0.98 },
                             "auto_clear": { "type": "bool", "probability": 0.96 },
-                            "safety_risk": { "type": "bool", "probability": 0.01 },
+                            "loss_risk": { "type": "bool", "probability": 0.01 },
                             "block_sender": { "type": "bool", "probability": 0.88 },
                             "priority": { "type": "score", "score": 0.1, "confidence": 0.95 }
                         }})
@@ -4491,19 +4488,19 @@ mod tests {
                         if title.contains("Top 10 AI tools") {
                             // Mirrors live google/gemini-decision-1: 4-way action conf=0.67, orthogonal auto_clear=0.98!
                             json!({ "ok": true, "answers": {
-                                "keep": { "type": "bool", "probability": 0.02 },
+                                "needs_attention": { "type": "bool", "probability": 0.02 },
                                 "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.67 },
                                 "auto_clear": { "type": "bool", "probability": 0.98 },
-                                "safety_risk": { "type": "bool", "probability": 0.01 },
+                                "loss_risk": { "type": "bool", "probability": 0.01 },
                                 "block_sender": { "type": "bool", "probability": 0.0 },
                                 "priority": { "type": "score", "score": 0.4, "confidence": 0.9 }
                             }})
                         } else {
                             json!({ "ok": true, "answers": {
-                                "keep": { "type": "bool", "probability": 0.90 },
+                                "needs_attention": { "type": "bool", "probability": 0.90 },
                                 "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.85 },
                                 "auto_clear": { "type": "bool", "probability": 0.05 },
-                                "safety_risk": { "type": "bool", "probability": 0.60 },
+                                "loss_risk": { "type": "bool", "probability": 0.60 },
                                 "block_sender": { "type": "bool", "probability": 0.0 },
                                 "priority": { "type": "score", "score": 2.5, "confidence": 0.9 }
                             }})
@@ -4799,7 +4796,7 @@ mod tests {
                         }})
                     } else {
                         json!({ "ok": true, "answers": {
-                            "keep": { "type": "bool", "probability": 0.85 },
+                            "needs_attention": { "type": "bool", "probability": 0.85 },
                             "action": { "type": "choice", "choice": "fyi", "probabilities": {}, "confidence": 0.8 },
                             "priority": { "type": "score", "score": 1.2, "confidence": 0.8 }
                         }})
@@ -4940,19 +4937,19 @@ mod tests {
                     let title = item.state["title"].as_str().unwrap_or_default();
                     if title.contains("dinner") {
                         json!({ "ok": true, "answers": {
-                            "keep": { "type": "bool", "probability": 0.92 },
+                            "needs_attention": { "type": "bool", "probability": 0.92 },
                             "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.91 },
                             "auto_clear": { "type": "bool", "probability": 0.01 },
-                            "safety_risk": { "type": "bool", "probability": 0.95 },
+                            "loss_risk": { "type": "bool", "probability": 0.95 },
                             "block_sender": { "type": "bool", "probability": 0.0 },
                             "priority": { "type": "score", "score": 2.4, "confidence": 0.9 }
                         }})
                     } else {
                         json!({ "ok": true, "answers": {
-                            "keep": { "type": "bool", "probability": 0.08 },
+                            "needs_attention": { "type": "bool", "probability": 0.08 },
                             "action": { "type": "choice", "choice": "dismiss", "probabilities": {}, "confidence": 0.93 },
                             "auto_clear": { "type": "bool", "probability": 0.05 },
-                            "safety_risk": { "type": "bool", "probability": 0.88 },
+                            "loss_risk": { "type": "bool", "probability": 0.88 },
                             "block_sender": { "type": "bool", "probability": 0.0 },
                             "priority": { "type": "score", "score": 0.6, "confidence": 0.9 }
                         }})
@@ -5025,8 +5022,8 @@ mod tests {
         assert!(substitute_template(&["tool".into(), "mailto:{from}".into()], "1", "a/b@example.com").is_err());
         assert!(substitute_template(&["tool".into(), "{id}".into()], " -flag", "a@b.com").is_err());
 
-        // Ambient triage uses audited `needs_attention` / `loss_risk` keys, keeps CI/build failures
-        // and receipts out of routine `auto_clear`, and parses both new and legacy answer keys.
+        // Ambient triage uses audited `needs_attention` / `loss_risk` keys and keeps CI/build failures
+        // and receipts out of routine `auto_clear`.
         let qs = ambient_questions();
         assert!(qs.contains_key("needs_attention") && qs.contains_key("loss_risk"));
         assert!(!qs["auto_clear"]["criteria"]["true"].as_str().unwrap().contains("CI/build"));
@@ -5091,24 +5088,24 @@ mod tests {
                 .iter()
                 .map(|item| match item.state["title"].as_str().unwrap_or_default() {
                     "Item missing_clear" => json!({ "ok": true, "answers": {
-                        "keep": { "type": "bool", "probability": 0.05 },
+                        "needs_attention": { "type": "bool", "probability": 0.05 },
                         "action": { "type": "choice", "choice": "archive", "probabilities": {}, "confidence": 0.99 },
-                        "safety_risk": { "type": "bool", "probability": 0.01 },
+                        "loss_risk": { "type": "bool", "probability": 0.01 },
                         "priority": { "type": "score", "score": 0.2, "confidence": 0.9 }
                     }}),
                     "Item low_block_prob" => json!({ "ok": true, "answers": {
-                        "keep": { "type": "bool", "probability": 0.01 },
+                        "needs_attention": { "type": "bool", "probability": 0.01 },
                         "action": { "type": "choice", "choice": "junk", "probabilities": {}, "confidence": 0.99 },
                         "auto_clear": { "type": "bool", "probability": 0.95 },
-                        "safety_risk": { "type": "bool", "probability": 0.01 },
+                        "loss_risk": { "type": "bool", "probability": 0.01 },
                         "block_sender": { "type": "bool", "probability": 0.72 },
                         "priority": { "type": "score", "score": 0.1, "confidence": 0.9 }
                     }}),
                     _ => json!({ "ok": true, "answers": {
-                        "keep": { "type": "bool", "probability": 0.01 },
+                        "needs_attention": { "type": "bool", "probability": 0.01 },
                         "action": { "type": "choice", "choice": "junk", "probabilities": {}, "confidence": 0.99 },
                         "auto_clear": { "type": "bool", "probability": 0.95 },
-                        "safety_risk": { "type": "bool", "probability": 0.01 },
+                        "loss_risk": { "type": "bool", "probability": 0.01 },
                         "block_sender": { "type": "bool", "probability": 0.95 },
                         "priority": { "type": "score", "score": 0.1, "confidence": 0.9 }
                     }}),
@@ -5896,18 +5893,13 @@ mod tests {
     }
 
     #[test]
-    fn preserves_large_state_safety_lists_posted_outbound_and_legacy_dismissed_format() {
+    fn preserves_large_state_safety_lists_posted_and_outbound() {
         let scratch = Scratch::new();
         let store_path = path(&scratch.0);
-        // Seed legacy plain-string `dismissed`/`done` entries on disk to verify backwards-compatible read.
-        std::fs::write(&store_path, json!({ "dismissed": { "legacy-dis": "fp-old" }, "done": { "legacy-done": "fp-done" } }).to_string()).unwrap();
-
         let store = ForYou::open(store_path.clone());
         let now = clock::now_ms();
         {
             let mut st = store.state.lock().unwrap();
-            assert_eq!(st.dismissed.get("legacy-dis").map(|(fp, _)| fp.as_str()), Some("fp-old"));
-            assert_eq!(st.done.get("legacy-done").map(|(fp, _)| fp.as_str()), Some("fp-done"));
             for i in 0..550 {
                 st.protected_senders.insert(format!("mail:a-protected-{i:04}@example.com"));
             }
@@ -5978,8 +5970,8 @@ mod tests {
         assert!(st.protected_senders.contains("mail:a-protected-0000@example.com"));
         assert_eq!(st.no_auto_complete.len(), 1_050);
         assert!(st.no_auto_complete.contains("reminder:a-noauto-0000"));
-        assert_eq!(st.dismissed.len(), 1_051);
-        assert_eq!(st.done.len(), 1_051);
+        assert_eq!(st.dismissed.len(), 1_050);
+        assert_eq!(st.done.len(), 1_050);
         assert_eq!(st.posted.len(), 60);
         assert_eq!(st.outbound.len(), 35);
         assert_eq!(st.decision_audit.len(), 500);

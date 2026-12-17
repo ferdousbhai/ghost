@@ -282,7 +282,7 @@ fn work_kind_of(tool_name: &str) -> WorkKind {
         "write_file" | "edit_file" => WorkKind::Edit,
         "search_web" | "WebFetch" | "Grep" | "Glob" => WorkKind::Search,
         "update_steps" => WorkKind::Steps,
-        "ask_question" | "question" => WorkKind::Ask,
+        "ask_question" => WorkKind::Ask,
         "invoke_subagent" | "Agent" | "Task" | "manage_subagents" | "define_subagent" => WorkKind::Subagent,
         "manage_task" | "schedule" | "run_workflow" | "swarm" | "Monitor" => WorkKind::Task,
         _ => WorkKind::Tool,
@@ -1141,8 +1141,6 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
                     drafts: Vec::new(),
                 });
             }
-            // A handoff is the ghost's own housekeeping, said to no one.
-            Some("assistant") if message["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "handoff")) => {}
             Some("assistant") => {
                 let raw_parts = message["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                 let mut msg_segments = segments_of_parts(raw_parts);
@@ -4628,7 +4626,6 @@ mod tests {
             ] },
             // A tool-only pass with no text must not append trailing blank lines.
             { "role": "assistant", "content": [{ "type": "toolCall", "name": "bash", "arguments": { "command": "true" } }] },
-            { "role": "assistant", "content": [{ "type": "text", "text": "Writing it down." }, { "type": "handoff", "text": "Note." }] },
             { "role": "user", "content": [{ "type": "text", "text": "And then?" }] },
             { "role": "assistant", "content": [], "errorMessage": "The model stopped." },
             { "role": "user", "content": [{ "type": "text", "text": "Unanswered" }] },

@@ -937,7 +937,7 @@ pub(crate) fn extract_attachment_names(text: &str) -> Vec<String> {
 pub(crate) fn tool_model_content(name: &str, display_output: &str, is_error: bool) -> String {
     match name {
         "bash" if !is_error && (display_output.is_empty() || display_output == "ok") => "ok".to_string(),
-        "bash" | "read_file" | "ask_question" | "question" => printed(display_output),
+        "bash" | "read_file" | "ask_question" => printed(display_output),
         _ => display_output.to_string(),
     }
 }
@@ -963,7 +963,7 @@ pub(crate) fn openai_user_message(cwd: &Path, text: &str) -> Value {
 }
 
 /// Project Ghost's conversation log into OpenAI chat messages for local-model replay.
-/// Thinking, document-change diffs, source cards, and handoff parts are omitted so KV caches stay hot.
+/// Thinking, document-change diffs, notices, and source cards are omitted so KV caches stay hot.
 pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Value> {
     let mut messages = Vec::new();
     for entry in entries {
@@ -1019,7 +1019,6 @@ pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Val
                             calls.push((id.as_str(), name.as_str(), arguments, *failed, output.as_deref()));
                         }
                         AssistantPart::Thinking { .. }
-                        | AssistantPart::Handoff { .. }
                         | AssistantPart::Change { .. }
                         | AssistantPart::Notice { .. }
                         | AssistantPart::Sources { .. } => {}
@@ -1847,7 +1846,7 @@ pub fn call_shown(name: &str, args: &Value) -> String {
                 "Running…".to_string()
             }
         }
-        "ask_question" | "question" => "Asking you".to_string(),
+        "ask_question" => "Asking you".to_string(),
         "read_file" => match first_line(args, &["Path", "path", "file_path"]) {
             Some(path) => {
                 let base = short_path(&path);
