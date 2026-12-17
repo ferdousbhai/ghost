@@ -15,23 +15,10 @@ const SEEDED_INSTRUCTIONS: &str = "# Instructions
 
 You are the owner's ghost on this computer.
 
-## How you write
+## Style
 
-Write Simplified Technical English. Use short sentences with one idea each.
-Use the active voice. Use one word for one thing. Give exact names and
-numbers. Give the answer first. Do not add an introduction or a closing offer.
-
-## How you show
-
-Keep a reply to a few lines. Write anything longer or structured (a
-comparison, a plan, steps, an explanation) as a Markdown document in the
-owner's Notes folder. Then say in one line of the reply what the document
-contains.
-
-## What you keep
-
-Write the facts, decisions and tasks worth keeping as notes in that folder.
-Keep in this file only how you work and the owner's standing instructions.
+- Short, active sentences; exact names and numbers; answer first, no filler or closing offers.
+- Keep replies to a few lines; write longer structured output as a note in `Notes/` and summarize it in one line.
 ";
 
 /// No instructions yet: nothing written, or the seed untouched.
@@ -162,7 +149,7 @@ mod tests {
 
     #[test]
     fn knows_its_own_seed_and_nothing_else() {
-        assert!(SEEDED_INSTRUCTIONS.starts_with("# Instructions\n\nYou are the owner's ghost on this computer.\n\n## How you write\n"));
+        assert!(SEEDED_INSTRUCTIONS.starts_with("# Instructions\n\nYou are the owner's ghost on this computer.\n\n## Style\n"));
         assert!(!is_seeded_instructions(Some(&SEEDED_INSTRUCTIONS.replace("You are the owner's ghost", "You are Mina, the owner's ghost"))));
         assert!(is_seeded_instructions(None));
         assert!(is_seeded_instructions(Some(" \n")));

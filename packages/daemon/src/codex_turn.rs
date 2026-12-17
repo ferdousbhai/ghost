@@ -844,7 +844,7 @@ impl CodexClient {
         obj.insert("sandbox".to_string(), json!("danger-full-access"));
         let trimmed = persona.trim();
         if !trimmed.is_empty() {
-            let bridged = format!("{trimmed}\n\nUse your native user-input question tool where instructions say `ask_question`.");
+            let bridged = format!("{trimmed}\n\nMap `ask_question` to your user-input question tool.");
             obj.insert("developerInstructions".to_string(), json!(bridged));
         }
         if let Some(m) = model_id {
@@ -1861,7 +1861,7 @@ for line in sys.stdin:
     elif method == "model/list":
         send({"id": rid, "result": {"data": [{"id": "gpt-6-luna", "displayName": "GPT-6 Luna", "isDefault": True}]}})
     elif method == "thread/start":
-        assert "Use your native user-input question tool" in params.get("developerInstructions", "")
+        assert "Map `ask_question` to your user-input question tool." in params.get("developerInstructions", "")
         send({"id": rid, "result": {"thread": {"id": thread_id}}})
     elif method == "thread/resume":
         send({"id": rid, "result": {"thread": {"id": thread_id}}})

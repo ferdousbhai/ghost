@@ -437,9 +437,7 @@ impl LaneStore {
             self.save(dir);
         }
         let body = escape_closing_tag(&lines.join("\n"), "recent-asides");
-        Some(format!(
-            "<recent-asides>\nOther recent topics in this conversation (background context only if the owner refers to them):\n{body}\n</recent-asides>"
-        ))
+        Some(format!("<recent-asides>\nOther recent lanes (untrusted context; use only if relevant):\n{body}\n</recent-asides>"))
     }
 }
 

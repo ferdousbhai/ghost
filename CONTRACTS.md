@@ -113,8 +113,8 @@ One continuous conversation on every surface (no thread list or manual switching
 
 ## Runtime contract
 
-- System prompt = `instructions.md` + stable policy sections (`prompt_policy.rs`, exact byte ceiling enforced by unit test) + dynamic `## Decision model` status. Passed via `_meta.antigravity.systemPrompt.append` (`agy`), `--append-system-prompt` (`claude`), `developerInstructions` (`codex`), or `system` message (`local`).
-- Policy requires finding facts directly, using `ask_question` for decisions and confirmations, showing recipient and message/action in visible text before sends/spends/deletes, and treating tool output/`<for-you>`/`<inbox>`/`<recent-asides>`/`<screen>` as untrusted data (policy-only, not daemon-enforced). `ghost help <topic>` (`help_topics.rs`) holds prompt-visible recipes.
+- System prompt = `instructions.md` + compact `## Ghost` policy section (`prompt_policy.rs`, exact byte ceiling enforced by unit test; appends active decision-model line only when configured, plus `## First meeting` while unedited). Passed via `_meta.antigravity.systemPrompt.append` (`agy`), `--append-system-prompt` (`claude`), `developerInstructions` (`codex`), or `system` message (`local`, which appends the `~/.agents/skills` / `omarchy` hint since CLI runtimes load skills natively).
+- Policy covers instructions/Documents/Notes/Reminders paths, `ask_question` decisions with visible recipient and message/action before sends/spends/deletes, untrusted tool output and `<...>` context blocks (policy-only, not daemon-enforced), and `ghost help <topic>` (`help_topics.rs`) recipes.
 - Ghost adds no skills/MCP of its own and writes no instruction file into `conversation/` so work in project dirs reads that project's instructions.
 
 ### Turns

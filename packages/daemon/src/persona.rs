@@ -1,16 +1,11 @@
-//! The ghost's system prompt: its instructions (the home's `instructions.md`), the
-//! section that tells it how to keep that file, and the policy sections the
-//! caller appends.
-use crate::home::INSTRUCTIONS_FILENAME;
-use std::path::Path;
+//! The ghost's system prompt: its instructions (`instructions.md`) followed by
+//! the policy sections the caller appends.
 
 pub const FIRST_MEETING_SECTION: &str =
-    "## First meeting\nIf the owner has no task, offer `ghost help setup`, `ghost help style`, and drafting `instructions.md`; stop if they decline.";
+    "## First meeting\nIf idle, offer `ghost help setup`, `ghost help style`, and drafting `instructions.md`; stop if declined.";
 
 pub struct GhostSystemPromptInput<'a> {
     pub instructions: Option<&'a str>,
-    /// The ghost home; the prompt names its instructions file by absolute path.
-    pub home_dir: &'a Path,
     pub extra_sections: &'a [String],
 }
 
@@ -23,18 +18,13 @@ fn instructions_section(instructions: Option<&str>) -> String {
 }
 
 /// A path as the prompt quotes it: a JSON string.
-pub(crate) fn quoted_path(path: &Path) -> String {
+pub(crate) fn quoted_path(path: &std::path::Path) -> String {
     serde_json::Value::String(path.to_string_lossy().into_owned()).to_string()
-}
-
-fn instructions_policy_section(home_dir: &Path) -> String {
-    let instructions_path = quoted_path(&home_dir.join(INSTRUCTIONS_FILENAME));
-    format!("## Instructions file\n{instructions_path} (max 20,000 chars). Confirm a draft before editing.")
 }
 
 /// The whole system prompt: sections separated by a blank line, ending in one newline.
 pub fn build_ghost_system_prompt(input: &GhostSystemPromptInput<'_>) -> String {
-    let mut sections = vec![instructions_section(input.instructions), instructions_policy_section(input.home_dir)];
+    let mut sections = vec![instructions_section(input.instructions)];
     sections.extend(input.extra_sections.iter().cloned());
     format!("{}\n", sections.join("\n\n"))
 }
@@ -50,14 +40,8 @@ mod tests {
         assert_eq!(instructions_section(Some(" \n")), unwritten);
         let written = "# Casper\n\nI print.\n";
         assert_eq!(instructions_section(Some(written)), "# Casper\n\nI print.");
-        let prompt = build_ghost_system_prompt(&GhostSystemPromptInput {
-            instructions: Some(written),
-            home_dir: Path::new("/home/owner/.local/share/ghost"),
-            extra_sections: &["## Extra\nmore".to_string()],
-        });
-        assert!(prompt.starts_with(
-            "# Casper\n\nI print.\n\n## Instructions file\n\"/home/owner/.local/share/ghost/instructions.md\" (max 20,000 chars). Confirm a draft before editing."
-        ));
-        assert!(prompt.ends_with("Confirm a draft before editing.\n\n## Extra\nmore\n"));
+        let prompt =
+            build_ghost_system_prompt(&GhostSystemPromptInput { instructions: Some(written), extra_sections: &["## Extra\nmore".to_string()] });
+        assert_eq!(prompt, "# Casper\n\nI print.\n\n## Extra\nmore\n");
     }
 }

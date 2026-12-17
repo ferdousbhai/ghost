@@ -68,7 +68,7 @@ const STYLE_LINES: &[&str] = &[
     r"2. Measure with a script using one temp file under `$XDG_RUNTIME_DIR` (delete when done): per-year counts, median words, share <20 words, capitalization, endings, emoji, rapid follow-ups, top phrases/shorthand (last 2 years take precedence).",
     r"3. Read ~100 recent messages (8–45 words), the 20 longest, and 10 exchanges to capture reasoning (openings, evidence, hedging, disagreement, humor) across registers (friends, family/practical, work/formal).",
     r"4. Write one voice note in `Notes/` by register (backed by counts or anonymized short quotes — no names, amounts, addresses, or secrets).",
-    r"5. Draft `instructions.md`: add one line in `## How you write` pointing to the voice note, plus `## How you think` (<=8 short lines, <800 chars added). Show draft and key findings; after approval, apply with `ghost instructions set <file>`.",
+    r"5. Draft `instructions.md`: add a line pointing to the voice note under `## Style` (or `## How you write`), plus `## How you think` (<=8 short lines, <800 chars added). Show draft and key findings; after approval, apply with `ghost instructions set <file>`.",
 ];
 
 const REVIEW_LINES: &[&str] = &[

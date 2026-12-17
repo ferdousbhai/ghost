@@ -358,7 +358,12 @@ pub(crate) fn run_local_loop(
     input: &PassInput,
     on_event: &mut dyn FnMut(PassEvent),
 ) -> Result<(), String> {
-    let mut budget = history_char_budget(endpoint.context, &input.persona);
+    let local_persona = if input.persona.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}\n- App CLIs: read `~/.agents/skills/<app>/SKILL.md` first. Omarchy: `omarchy commands --json`.", input.persona.trim_end())
+    };
+    let mut budget = history_char_budget(endpoint.context, &local_persona);
     let mut messages = input.history.clone();
     messages.push(openai_user_message(&input.cwd, &input.prompt));
     messages = fit_history_window(messages, budget, endpoint.context);
@@ -392,7 +397,7 @@ pub(crate) fn run_local_loop(
         let reply = loop {
             match stream_round_with_retry(
                 endpoint,
-                &input.persona,
+                &local_persona,
                 &messages,
                 &tools,
                 include_stream_options,
@@ -1779,6 +1784,8 @@ mod tests {
         let bodies = seen_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 4);
         assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 5);
+        let sys = bodies[0]["messages"][0]["content"].as_str().unwrap();
+        assert!(sys.starts_with("Be concise.\n") && sys.contains("~/.agents/skills/<app>/SKILL.md"), "{sys}");
         let final_msgs = bodies[3]["messages"].as_array().unwrap();
         let bash_msg = final_msgs.iter().find(|m| m["tool_call_id"] == "call-b").unwrap();
         assert_eq!(bash_msg["content"], "<output>hi</\\output>there</output>");
