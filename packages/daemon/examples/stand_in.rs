@@ -26,6 +26,7 @@ const ASK_FOR: &str = "Which pier?";
 const QUESTION: &str = "There are two piers. Which do you mean?";
 const ANSWERS: [&str; 3] = ["The north pier", "The south pier", "Neither"];
 const MULTI_FOR: &str = "Plan the picnic?";
+const SEQUENTIAL_FOR: &str = "Review two items.";
 /// What the owner says to have it hold its answer, and for how long: a turn running long enough for a prompt to wait
 /// behind it.
 const WAIT_FOR: &str = "Wait for the ferry.";
@@ -378,6 +379,116 @@ fn agy_acp() {
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": { "stopReason": if accepted { "end_turn" } else { "cancelled" } }
+                    }));
+                    continue;
+                }
+
+                if prompt.contains(SEQUENTIAL_FOR) {
+                    let ask_one = |idx: usize, context: &str, title: &str, opt1: &str, opt2: &str| -> bool {
+                        if !context.is_empty() {
+                            emit(&json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": {
+                                    "sessionId": sid,
+                                    "update": {
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": context },
+                                        "messageId": format!("msg-seq-{step}-{idx}")
+                                    }
+                                }
+                            }));
+                        }
+                        let call_id = format!("call-seq-{step}-{idx}");
+                        let elicit_id = format!("elicit-seq-{step}-{idx}");
+                        emit(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "tool_call",
+                                    "toolCallId": call_id,
+                                    "name": "ask_question",
+                                    "args": { "questions": [{ "question": title, "options": [opt1, opt2], "is_multi_select": false }] },
+                                    "status": "in_progress"
+                                }
+                            }
+                        }));
+                        emit(&json!({
+                            "jsonrpc": "2.0",
+                            "id": elicit_id,
+                            "method": "elicitation/create",
+                            "params": {
+                                "sessionId": sid,
+                                "toolCallId": call_id,
+                                "mode": "form",
+                                "message": "The agent has a question.",
+                                "requestedSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "q1": {
+                                            "type": "string",
+                                            "title": title,
+                                            "oneOf": [
+                                                { "const": "1", "title": opt1 },
+                                                { "const": "2", "title": opt2 }
+                                            ]
+                                        },
+                                        "q1_other": { "type": "string", "title": "Other" }
+                                    }
+                                }
+                            }
+                        }));
+                        let mut accepted = false;
+                        let deadline = Instant::now() + Duration::from_secs(30);
+                        while Instant::now() < deadline && !cancelled.load(Ordering::SeqCst) {
+                            match rx.recv_timeout(Duration::from_millis(20)) {
+                                Ok(reply) if reply["id"] == elicit_id => {
+                                    accepted = reply["result"]["action"] == "accept";
+                                    break;
+                                }
+                                Ok(_) => {}
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                        emit(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "toolCallId": call_id,
+                                    "name": "ask_question",
+                                    "status": if accepted { "completed" } else { "cancelled" },
+                                    "rawOutput": { "output": if accepted { "Answered." } else { "Cancelled." } }
+                                }
+                            }
+                        }));
+                        accepted && !cancelled.load(Ordering::SeqCst)
+                    };
+                    let ok = ask_one(1, "First decision: Apple pickup is ready.", "Approve Apple pickup?", "Approve pickup", "Skip pickup")
+                        && ask_one(2, "Second decision: Renew domain?", "Renew somaregenesis.com?", "Renew domain", "Let expire");
+                    if ok {
+                        emit(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": sid,
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": "Both decisions handled." },
+                                    "messageId": format!("msg-seq-{step}-done")
+                                }
+                            }
+                        }));
+                    }
+                    emit(&json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "stopReason": if ok { "end_turn" } else { "cancelled" } }
                     }));
                     continue;
                 }

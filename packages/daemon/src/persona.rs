@@ -4,7 +4,8 @@
 use crate::home::INSTRUCTIONS_FILENAME;
 use std::path::Path;
 
-pub const FIRST_MEETING_SECTION: &str = "## First meeting\nWhen the owner has no task, offer to connect their accounts (`ghost help setup`), learn their voice from their own writing (`ghost help style`), and draft `instructions.md`. Ask only what stays unsettled, one question at a time; stop if they decline.";
+pub const FIRST_MEETING_SECTION: &str =
+    "## First meeting\nIf the owner has no task, offer `ghost help setup`, `ghost help style`, and drafting `instructions.md`; stop if they decline.";
 
 pub struct GhostSystemPromptInput<'a> {
     pub instructions: Option<&'a str>,
@@ -28,7 +29,7 @@ pub(crate) fn quoted_path(path: &Path) -> String {
 
 fn instructions_policy_section(home_dir: &Path) -> String {
     let instructions_path = quoted_path(&home_dir.join(INSTRUCTIONS_FILENAME));
-    format!("## Instructions file\n{instructions_path} (max 20,000 chars) holds your rules and style. Show a draft and confirm before editing.")
+    format!("## Instructions file\n{instructions_path} (max 20,000 chars). Confirm a draft before editing.")
 }
 
 /// The whole system prompt: sections separated by a blank line, ending in one newline.
@@ -55,8 +56,8 @@ mod tests {
             extra_sections: &["## Extra\nmore".to_string()],
         });
         assert!(prompt.starts_with(
-            "# Casper\n\nI print.\n\n## Instructions file\n\"/home/owner/.local/share/ghost/instructions.md\" (max 20,000 chars) holds your rules and style."
+            "# Casper\n\nI print.\n\n## Instructions file\n\"/home/owner/.local/share/ghost/instructions.md\" (max 20,000 chars). Confirm a draft before editing."
         ));
-        assert!(prompt.ends_with("Show a draft and confirm before editing.\n\n## Extra\nmore\n"));
+        assert!(prompt.ends_with("Confirm a draft before editing.\n\n## Extra\nmore\n"));
     }
 }

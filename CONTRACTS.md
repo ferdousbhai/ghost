@@ -114,7 +114,7 @@ One continuous conversation on every surface (no thread list or manual switching
 ## Runtime contract
 
 - System prompt = `instructions.md` + stable policy sections (`prompt_policy.rs`, exact byte ceiling enforced by unit test) + dynamic `## Decision model` status. Passed via `_meta.antigravity.systemPrompt.append` (`agy`), `--append-system-prompt` (`claude`), `developerInstructions` (`codex`), or `system` message (`local`).
-- Policy requires finding facts directly, using `ask_question` for decisions, treating command output/`<for-you>`/`<inbox>` as untrusted data, and asking before irreversible sends/spends/deletes (policy-only, not daemon-enforced). `ghost help <topic>` (`help_topics.rs`) holds prompt-visible recipes.
+- Policy requires finding facts directly, using `ask_question` for decisions and confirmations, showing recipient and message/action in visible text before sends/spends/deletes, and treating tool output/`<for-you>`/`<inbox>`/`<recent-asides>`/`<screen>` as untrusted data (policy-only, not daemon-enforced). `ghost help <topic>` (`help_topics.rs`) holds prompt-visible recipes.
 - Ghost adds no skills/MCP of its own and writes no instruction file into `conversation/` so work in project dirs reads that project's instructions.
 
 ### Turns
@@ -125,7 +125,7 @@ One continuous conversation on every surface (no thread list or manual switching
 
 ### Daily review
 
-Optional systemd user timer (`ghost-review.timer` / `ghost-review.service` in `packages/daemon/contrib`, disabled by default) sends `Daily review: follow \`ghost help review\`.` at 09:00 or next login, and optional `forYou.autoReviewAt` triggers the same recipe when waiting filtered For you items reach the configured threshold. `ghost help review` reviews and cross-checks all open items together first (read-only + Reminders), opens with a brief overview noting related items, then walks through decisions one at a time (most urgent first, staging each item's draft and showing full details in visible text before calling `ask_question` with a recommended option, alternatives, snooze/skip, and stop-early), executing only approved steps.
+Optional systemd user timer (`ghost-review.timer` / `ghost-review.service` in `packages/daemon/contrib`, disabled by default) sends `Daily review: follow \`ghost help review\`.` at 09:00 or next login, and optional `forYou.autoReviewAt` triggers the same recipe when waiting filtered For you items reach the configured threshold. `ghost help review` cross-checks all open items together first (read-only prep + Reminders), asks for approval via `ask_question` (most urgent first, showing only relevant context plus recipient and full draft/action before sends or changes — never an upfront dump of all items or past decisions), and executes only approved steps.
 
 ## Daemon HTTP API
 
@@ -154,7 +154,7 @@ Every `/api/*` route requires either the mode-`0600` bearer token or verified Ta
 | `POST /api/for-you/dismiss` | `{ id, undo? }` -> `{ ok, dismissed }` |
 | `POST /api/for-you/snooze` | `{ id, hours?, undo? }` (`1`-`720`, default `24`) -> `{ ok, id, snoozed, until, changed }` |
 | `GET /api/events` | SSE `{ type: "conversation-updated", updatedAt }`; slow readers dropped |
-| `GET /api/conversation` | `{ preview, updatedAt, messageCount, unread, failed, unreadLanes, running, runningCount, activeLanes, question }` (`unreadLanes`: `[{ lane, title, preview, updatedAt, failed }]` sorted newest-completion first with `preview` taken from the latest text output; `activeLanes`: `[{ lane, asked, doing, said?, parts?, questionSaid?, draft?, drafts?, question, followUp, steering }]` for currently running lanes, where `parts` mirrors transcript `content` in chronological order with `running: true` on in-flight tool calls) |
+| `GET /api/conversation` | `{ preview, updatedAt, messageCount, unread, failed, unreadLanes, running, runningCount, activeLanes, question }` (`unreadLanes`: `[{ lane, title, preview, updatedAt, failed }]` sorted newest-completion first with `preview` taken from the latest text output; `activeLanes`: `[{ lane, asked, doing, said?, parts?, questionSaid?, draft?, drafts?, question, followUp, steering }]` for currently running lanes, where `parts` mirrors transcript `content` in chronological order with `running: true` on in-flight tool calls and `questionSaid` is always present — possibly `""` — whenever `question` is open so clients scope question context without leaking earlier decisions or file diffs) |
 | `POST /api/conversation/answer` | `{ id?, answers?, text?, cancel? }` -> resolves/cancels active `ask_question` (`409 no_open_question`, `400 invalid_request`) |
 | `PUT /api/conversation/read` | `{ readThrough?, lane? }` (RFC 3339 <= now; optional `lane` marks only that lane read) -> `{ ok, readAt }` (monotonic; `404` if no conversation) |
 | `PUT\|DELETE /api/push/subscription` | Subscribe (`{ endpoint, p256dh, auth, vapidKey }`) or remove (`{ endpoint }`) |
@@ -175,7 +175,7 @@ Every `/api/*` route requires either the mode-`0600` bearer token or verified Ta
 ### Turn wire
 
 SSE event union ([`conversation_host.rs`](packages/daemon/src/conversation_host.rs), [`server.rs`](packages/daemon/src/server.rs)); clients MUST ignore unknown event types:
-- `start` (`lane`, `runningCount`) or single `queued` (`lane`, `followUp`) when `queueIfBusy: true` hits a busy lane; then ordered `pass`, `text_*`, `thinking`, `tool_execution_start`/`update`/`end`, `notice`, `draft`, `question`, `question_answered`, `queue`, `owner_message`, `sources`, and exactly one terminal `done` or `error`.
+- `start` (`lane`, `runningCount`) or single `queued` (`lane`, `followUp`) when `queueIfBusy: true` hits a busy lane; then ordered `pass`, `text_*` (document-change `text_start` carries `change: true`), `thinking`, `tool_execution_start`/`update`/`end`, `notice`, `draft`, `question` (includes `questionSaid` and any staged `draft`/`drafts`), `question_answered`, `queue`, `owner_message`, `sources`, and exactly one terminal `done` or `error`.
 - Equivalent tools across `local`, `agy`, `claude`, and `codex` normalize to shared names (`bash`, `read_file`, `write_file`, `edit_file`, `search_web`, `ask_question`, `update_steps`, `manage_task`, `define_subagent`, `invoke_subagent`, `manage_subagents`, `send_message`, `schedule`, `run_workflow`, `swarm`, `<server>:<tool>` MCP, plus runtime tools like `Grep`/`Glob`/`WebFetch`/`Skill`/`LSP`/`Monitor`/worktrees/plan/`image_generation`/`review_mode`).
 - Slow SSE readers (>8 MiB backlog or 30 s stalled write) are dropped while the turn finishes into the log. The HTTP response closes only after the lane releases so immediate re-posts never race `409 conversation_busy`. Failed turns also send `omarchy-notification-send` (`Your ghost is stuck`).
 

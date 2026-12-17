@@ -2007,7 +2007,7 @@ impl ConversationHost {
                     let index = *blocks;
                     *blocks += 1;
                     self.append_said(lane, &change.text, true, false);
-                    emit(json!({ "type": "text_start", "contentIndex": index }));
+                    emit(json!({ "type": "text_start", "contentIndex": index, "change": true }));
                     emit(json!({ "type": "text_delta", "contentIndex": index, "delta": change.text }));
                     emit(json!({ "type": "text_end", "contentIndex": index, "content": change.text }));
                     content.push(AssistantPart::Change {
@@ -2504,7 +2504,7 @@ impl ConversationHost {
                     if !a.parts.is_empty() {
                         entry["parts"] = Value::Array(a.parts.clone());
                     }
-                    if a.question.is_some() && !a.question_said.is_empty() {
+                    if a.question.is_some() {
                         entry["questionSaid"] = json!(a.question_said);
                     }
                     if let Some(latest) = a.drafts.last() {
@@ -2575,15 +2575,15 @@ impl ConversationHost {
             return ElicitationReply::Cancel;
         }
         let reply = Arc::new((Mutex::new(None::<ElicitationReply>), Condvar::new()));
-        let drafts = {
+        let (drafts, question_said) = {
             let mut state = self.inner.state.lock().unwrap();
             let Some(active) = state.active.get_mut(lane) else { return ElicitationReply::Cancel };
             active.question = Some(PendingQuestion { question: question.clone(), reply: reply.clone() });
             active.doing = Some("Asking you".to_string());
-            active.drafts.clone()
+            (active.drafts.clone(), active.question_said.clone())
         };
         self.announce();
-        let mut q_event = json!({ "type": "question", "lane": lane, "question": question.to_json() });
+        let mut q_event = json!({ "type": "question", "lane": lane, "question": question.to_json(), "questionSaid": question_said });
         if let Some(latest) = drafts.last() {
             q_event["draft"] = latest.to_json();
             q_event["drafts"] = Value::Array(drafts.iter().map(crate::sources::DraftCard::to_json).collect());

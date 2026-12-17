@@ -273,6 +273,18 @@ try {
   equal(active[0].text, "Decision 3/8 — Sara asked about Yunita and Abri SKTT papers.", "questionSaid wins over full pass said");
   same(active[0].sources, { cited: [{ app: "WhatsApp", title: "Draft · Sara Adolfsen", about: "", text: "Let's check tonight" }], also: [] }, "staged drafts render as read-only cards");
 
+  // Explicit empty questionSaid on an open self-contained question must NOT fall back to earlier decisions in `said`/`parts`.
+  const activeSelfContained = activeBubbles([
+    {
+      lane: "l8",
+      asked: "Daily review",
+      said: "Decision 1 context\n\nDecision 2 context",
+      questionSaid: "",
+      parts: [{ type: "text", text: "Decision 1 context" }],
+    },
+  ]);
+  equal(activeSelfContained.length, 0, "empty questionSaid suppresses stale earlier-decision prose");
+
   // Reconnecting to an active lane carrying structured `parts` splits bubbles & shows in-between work identically to settled turns.
   const activeStructured = activeBubbles([
     {

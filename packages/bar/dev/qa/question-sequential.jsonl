@@ -1,0 +1,25 @@
+# Sequential `ask_question` decisions in one turn: each open question shows only its own context
+# (never earlier already-decided prose from the same turn).
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
+{"do":"type","text":"Review two items."}
+{"do":"key","keys":"Return"}
+# Decision 1 shows only Decision 1 context and options.
+{"do":"wait","role":"label","name":"First decision: Apple pickup is ready.","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Approve Apple pickup?","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"button","name":"Approve pickup","visible":true}
+{"do":"key","keys":"1"}
+# Decision 2 replaces Decision 1's context cleanly: Decision 1 text is hidden while Decision 2 is open.
+{"do":"wait","role":"label","name":"Second decision: Renew domain?","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Renew somaregenesis.com?","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"First decision: Apple pickup is ready.","visible":false}
+{"do":"wait","role":"button","name":"Let expire","visible":true}
+{"do":"shot","path":"qa-bar-question-sequential.png"}
+{"do":"key","keys":"2"}
+# Final summary appears when the turn finishes.
+{"do":"wait","role":"label","name":"Both decisions handled.","visible":true,"timeout_ms":30000}
+{"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"window","name":"Ghost","visible":false}
+{"do":"quit"}

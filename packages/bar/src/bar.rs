@@ -434,6 +434,49 @@ fn visible_segments(segments: &[AnswerSegment]) -> Vec<AnswerSegment> {
     out
 }
 
+/// Index of the last `Work` segment containing an answered `ask_question` step.
+fn last_answered_ask_segment(segments: &[AnswerSegment]) -> Option<usize> {
+    segments.iter().rposition(|seg| matches!(seg, AnswerSegment::Work(steps) if steps.iter().any(|s| s.kind == WorkKind::Ask && !s.running)))
+}
+
+/// Segments and prose to show for a still-running lane:
+/// - While an `ask_question` is open and `questionSaid` is provided by the daemon, show only that
+///   question's context (even when empty, so past decisions and file diffs never leak above it).
+/// - Between sequential `ask_question`s in the same running pass, start from the last answered ask
+///   so earlier decided items stay out of view while the next step runs.
+/// - Normal non-question running lanes keep their full chronological work + output segments.
+fn segments_for_running(running: &Running) -> (Vec<AnswerSegment>, String) {
+    if running.question_id.is_some()
+        && let Some(q_said) = running.question_said.as_deref()
+    {
+        let trimmed = q_said.trim();
+        return if trimmed.is_empty() { (Vec::new(), String::new()) } else { (vec![AnswerSegment::Text(trimmed.to_string())], trimmed.to_string()) };
+    }
+    let mut live_segments = if !running.parts.is_empty() {
+        segments_of_parts(&running.parts)
+    } else if !running.said.trim().is_empty() {
+        vec![AnswerSegment::Text(running.said.trim().to_string())]
+    } else {
+        Vec::new()
+    };
+    let trimmed_past_ask = if let Some(from) = last_answered_ask_segment(&live_segments) {
+        live_segments = live_segments.split_off(from);
+        true
+    } else {
+        false
+    };
+    let live_said = if trimmed_past_ask {
+        prose_of(&live_segments)
+    } else {
+        let prose = prose_of(&live_segments);
+        if prose.is_empty() { running.said.clone() } else { prose }
+    };
+    if live_segments.is_empty() && !live_said.trim().is_empty() {
+        live_segments.push(AnswerSegment::Text(live_said.trim().to_string()));
+    }
+    (live_segments, live_said)
+}
+
 /// Prose-only Markdown joined across all `Text` segments (used for Copy and `Exchange.said`).
 fn prose_of(segments: &[AnswerSegment]) -> String {
     segments
@@ -698,6 +741,7 @@ struct Running {
     asked: String,
     doing: Option<String>,
     said: String,
+    question_said: Option<String>,
     parts: Vec<Value>,
     drafts: Vec<DraftCard>,
     question_id: Option<String>,
@@ -920,6 +964,10 @@ pub struct Bar {
     at: Cell<Option<usize>>,
     /// Live chronological work steps and prose segments for the turn streaming on screen.
     live_segments: RefCell<Vec<AnswerSegment>>,
+    /// First `live_segments` index shown while streaming (advances after an answered `ask_question` so earlier decisions stay out of view).
+    live_question_from: Cell<usize>,
+    /// Authoritative context prose from the active SSE `question` event (`questionSaid`), when present.
+    live_question_said: RefCell<Option<String>>,
     /// Said since the answer was last drawn.
     dirty: Cell<bool>,
     /// The turn this bar is reading, and what ends the reading.
@@ -1045,7 +1093,8 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
             let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
             let asked = entry["asked"].as_str().unwrap_or_default().to_string();
             let doing = entry["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let said = entry["said"].as_str().filter(|s| !s.is_empty()).or_else(|| entry["questionSaid"].as_str()).unwrap_or_default().to_string();
+            let question_said = entry.get("questionSaid").and_then(Value::as_str).map(str::to_string);
+            let said = question_said.as_deref().filter(|s| !s.is_empty()).or_else(|| entry["said"].as_str()).unwrap_or_default().to_string();
             let parts = entry["parts"].as_array().cloned().unwrap_or_default();
             let drafts = DraftCard::list_from_json(entry);
             let question_id = entry["question"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
@@ -1054,6 +1103,7 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
                 asked,
                 doing,
                 said,
+                question_said,
                 parts,
                 drafts,
                 question_id,
@@ -1170,22 +1220,7 @@ fn exchanges_of(transcript: &Value, active_lanes: &[Running]) -> Vec<Exchange> {
         }
     }
     for running in active_lanes {
-        let mut live_segments = if !running.parts.is_empty() {
-            segments_of_parts(&running.parts)
-        } else if !running.said.trim().is_empty() {
-            vec![AnswerSegment::Text(running.said.trim().to_string())]
-        } else {
-            Vec::new()
-        };
-        let live_said = if !live_segments.is_empty() {
-            let prose = prose_of(&live_segments);
-            if prose.is_empty() { running.said.clone() } else { prose }
-        } else {
-            running.said.clone()
-        };
-        if live_segments.is_empty() && !live_said.trim().is_empty() {
-            live_segments.push(AnswerSegment::Text(live_said.trim().to_string()));
-        }
+        let (live_segments, live_said) = segments_for_running(running);
         if let Some(ex) = exchanges.iter_mut().rev().find(|ex| ex.lane == running.lane && ex.said.is_empty()) {
             ex.running = true;
             ex.doing = running.doing.clone();
@@ -1685,6 +1720,8 @@ impl Bar {
             suppress_auto_show: Cell::new(false),
             at: Cell::new(None),
             live_segments: RefCell::new(Vec::new()),
+            live_question_from: Cell::new(0),
+            live_question_said: RefCell::new(None),
             dirty: Cell::new(false),
             live: RefCell::new(None),
             live_lane: RefCell::new(None),
@@ -2401,6 +2438,7 @@ impl Bar {
 
     fn clear_question(&self) {
         *self.active_question.borrow_mut() = None;
+        *self.live_question_said.borrow_mut() = None;
         self.busy_answer.set(false);
         self.question_header.set_visible(false);
         self.set_label(&self.question_step, "");
@@ -3121,9 +3159,21 @@ impl Bar {
         }
     }
 
-    /// All the ghost has said and worked through so far in the live turn, drawn with its end in view.
+    /// What the ghost has said and worked through in the active turn, scoped to the current question while one is open.
     fn say_live(self: &Rc<Self>) {
-        let segments = self.live_segments.borrow().clone();
+        if self.has_question()
+            && let Some(q_said) = self.live_question_said.borrow().as_deref()
+        {
+            let trimmed = q_said.trim();
+            let segments = if trimmed.is_empty() { Vec::new() } else { vec![AnswerSegment::Text(trimmed.to_string())] };
+            self.set_segments(&segments, true);
+            self.shape();
+            return;
+        }
+        let segs = self.live_segments.borrow();
+        let start = self.live_question_from.get().min(segs.len());
+        let segments = segs[start..].to_vec();
+        drop(segs);
         self.set_segments(&segments, true);
         self.shape();
     }
@@ -3416,9 +3466,7 @@ impl Bar {
                     self.set_label(&self.asked, &ex.asked);
                     self.seen.set(true);
                 }
-                if !ex.segments.is_empty() {
-                    self.set_segments(&ex.segments, true);
-                }
+                self.set_segments(&ex.segments, true);
             }
         } else if let Some(live_lane) = finished_live_lane {
             *self.shown_lane.borrow_mut() = Some(live_lane.clone());
@@ -3521,8 +3569,9 @@ impl Bar {
         let bg_running = conv["runningCount"].as_u64().unwrap_or(0) as usize;
         let msg_count = conv["messageCount"].as_u64().unwrap_or(0);
         let prev_total = self.last_transcript.borrow().as_ref().map(|s| s.total);
-        let has_question = OwnerQuestion::from_json(&conv["question"]).is_some();
-        if bg_running == 0 || bg_running != self.running_count.get() || prev_total != Some(msg_count) || has_question != self.has_question() {
+        let next_question_id = OwnerQuestion::from_json(&conv["question"]).map(|q| q.id);
+        let cur_question_id = self.active_question.borrow().as_ref().map(|lq| lq.question.id.clone());
+        if bg_running == 0 || bg_running != self.running_count.get() || prev_total != Some(msg_count) || next_question_id != cur_question_id {
             return self.settle().await;
         }
         let active_lanes = active_lanes_of(Some(&conv));
@@ -3537,16 +3586,10 @@ impl Bar {
         {
             let mut exs = self.exchanges.borrow_mut();
             for running in &active_lanes {
-                let segments = if !running.parts.is_empty() {
-                    segments_of_parts(&running.parts)
-                } else if !running.said.is_empty() {
-                    vec![AnswerSegment::Text(running.said.clone())]
-                } else {
-                    Vec::new()
-                };
+                let (segments, said) = segments_for_running(running);
                 if let Some(ex) = exs.iter_mut().rev().find(|e| e.lane == running.lane && e.running) {
                     ex.doing = running.doing.clone();
-                    ex.said = prose_of(&segments);
+                    ex.said = said;
                     ex.segments = segments;
                     ex.queued = running.queued.clone();
                     ex.steering = running.steering.clone();
@@ -3559,6 +3602,15 @@ impl Bar {
             && exchange.running
         {
             self.present(&exchange);
+        } else if self.at.get().is_none()
+            && !self.has_question()
+            && self.asked.get_visible()
+            && let Some(lane) = self.shown_lane.borrow().clone()
+            && let Some(exchange) = self.exchanges.borrow().iter().rfind(|e| e.lane == lane && e.running).cloned()
+        {
+            self.set_segments(&exchange.segments, true);
+            self.set_note(&running_note(&exchange), false);
+            self.shape();
         }
         self.render_lane_tabs();
         self.tell();
@@ -3821,38 +3873,56 @@ impl Bar {
 
     fn finish_answered(self: &Rc<Self>, summary: &str) {
         self.clear_question();
-        // Preserve prior prose outputs and record the owner's answer inline inside the work step.
+        let streaming = self.live.borrow().is_some();
         if !summary.is_empty() {
-            let mut segs = self.live_segments.borrow_mut();
-            let mut updated = false;
-            for seg in segs.iter_mut().rev() {
-                if let AnswerSegment::Work(steps) = seg
-                    && let Some(step) = steps.iter_mut().rev().find(|s| s.kind == WorkKind::Ask && (s.running || s.detail.is_empty()))
-                {
-                    step.running = false;
-                    step.detail = summary.to_string();
-                    updated = true;
-                    break;
-                }
+            if streaming {
+                // Record the owner's answer inline and advance the live view past earlier decided items.
+                let snapshot = {
+                    let mut segs = self.live_segments.borrow_mut();
+                    let mut updated = false;
+                    for seg in segs.iter_mut().rev() {
+                        if let AnswerSegment::Work(steps) = seg
+                            && let Some(step) = steps.iter_mut().rev().find(|s| s.kind == WorkKind::Ask && (s.running || s.detail.is_empty()))
+                        {
+                            step.running = false;
+                            step.detail = summary.to_string();
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if !updated {
+                        push_work_step(
+                            &mut segs,
+                            WorkStep {
+                                id: String::new(),
+                                kind: WorkKind::Ask,
+                                label: "Asking you".to_string(),
+                                detail: summary.to_string(),
+                                failed: false,
+                                running: false,
+                            },
+                        );
+                    }
+                    let from = last_answered_ask_segment(&segs).unwrap_or(segs.len());
+                    self.live_question_from.set(from);
+                    segs[from..].to_vec()
+                };
+                self.set_segments(&snapshot, true);
+            } else {
+                // Background turn answered from this bar: show the answered step without polluting `live_segments`
+                // so `settle()` still displays the completed reply when the turn finishes.
+                let step = WorkStep {
+                    id: String::new(),
+                    kind: WorkKind::Ask,
+                    label: "Asking you".to_string(),
+                    detail: summary.to_string(),
+                    failed: false,
+                    running: false,
+                };
+                self.set_segments(&[AnswerSegment::Work(vec![step])], true);
             }
-            if !updated {
-                push_work_step(
-                    &mut segs,
-                    WorkStep {
-                        id: String::new(),
-                        kind: WorkKind::Ask,
-                        label: "Asking you".to_string(),
-                        detail: summary.to_string(),
-                        failed: false,
-                        running: false,
-                    },
-                );
-            }
-            let snapshot = segs.clone();
-            drop(segs);
-            self.set_segments(&snapshot, true);
         }
-        if self.live.borrow().is_some() {
+        if streaming {
             self.set_note("Thinking…", false);
             self.sent();
         } else {
@@ -4080,6 +4150,7 @@ impl Bar {
         self.set_cards(&[], &[]);
         self.set_steps(&[]);
         self.live_segments.borrow_mut().clear();
+        self.live_question_from.set(0);
         self.set_segments(&[], true);
         self.machines.borrow_mut().clear();
         self.clear_question();
@@ -4293,6 +4364,8 @@ impl Bar {
                 self.set_steps(&[]);
                 self.set_label(&self.asked, event["text"].as_str().unwrap_or_default());
                 self.live_segments.borrow_mut().clear();
+                self.live_question_from.set(0);
+                *self.live_question_said.borrow_mut() = None;
                 self.dirty.set(true);
                 self.shape();
             }
@@ -4413,9 +4486,10 @@ impl Bar {
             }
             "question" => {
                 if let Some(question) = OwnerQuestion::from_json(&event["question"]) {
+                    *self.live_question_said.borrow_mut() = event.get("questionSaid").and_then(Value::as_str).map(str::to_string);
                     self.show_question(question);
                     self.set_drafts(DraftCard::list_from_json(event));
-                    self.shape();
+                    self.say_live();
                 }
             }
             "question_answered" => {
@@ -4593,6 +4667,7 @@ mod tests {
             asked: "Refactor auth".into(),
             doing: Some("Running cargo test".into()),
             said: "Draft ready to send.".into(),
+            question_said: None,
             parts: Vec::new(),
             drafts: Vec::new(),
             question_id: None,
@@ -4974,5 +5049,78 @@ mod tests {
         assert_eq!(merged[0].segments.len(), 3);
         let AnswerSegment::Work(ref div) = merged[0].segments[1] else { panic!("follow-up divider") };
         assert_eq!(work_summary_parts(div), ("Follow-up update".into(), None));
+
+        // Open `ask_question` scopes the displayed context strictly to `questionSaid` (excluding earlier decisions and diffs),
+        // even when `questionSaid` is empty on a self-contained question.
+        let q2_conv = json!({
+            "activeLanes": [{
+                "lane": "l8",
+                "asked": "Daily review",
+                "doing": "Asking you",
+                "said": "Decision 1 context\n\nReminders/Bills.md +1 -1\n\nDecision 2 context",
+                "questionSaid": "Decision 2 context",
+                "question": { "id": "q2", "text": "Handle Decision 2?", "questions": [{ "id": "q1", "text": "Handle Decision 2?", "options": [{ "value": "1", "label": "Yes" }] }] },
+                "parts": [
+                    { "type": "text", "text": "Decision 1 context" },
+                    { "type": "toolCall", "id": "q1", "name": "ask_question", "arguments": {}, "output": "Approved 1" },
+                    { "type": "text", "text": "Reminders/Bills.md +1 -1", "change": { "path": "Reminders/Bills.md", "added": 1, "removed": 1 } },
+                    { "type": "text", "text": "Decision 2 context" },
+                    { "type": "toolCall", "id": "q2", "name": "ask_question", "arguments": {}, "running": true }
+                ]
+            }]
+        });
+        let q2_active = active_lanes_of(Some(&q2_conv));
+        let q2_ex = exchanges_of(
+            &json!({ "messages": [{ "role": "user", "lane": "l8", "content": [{ "type": "text", "text": "Daily review" }] }] }),
+            &q2_active,
+        );
+        assert_eq!(q2_ex[0].said, "Decision 2 context");
+        assert_eq!(q2_ex[0].segments, vec![AnswerSegment::Text("Decision 2 context".into())]);
+
+        let empty_q_conv = json!({
+            "activeLanes": [{
+                "lane": "l8",
+                "asked": "Daily review",
+                "doing": "Asking you",
+                "said": "Decision 1 context\n\nDecision 2 context",
+                "questionSaid": "",
+                "question": { "id": "q3", "text": "Archive 5 newsletters?", "questions": [{ "id": "q1", "text": "Archive 5 newsletters?", "options": [{ "value": "1", "label": "Archive" }] }] },
+                "parts": [
+                    { "type": "text", "text": "Decision 1 context" },
+                    { "type": "toolCall", "id": "q1", "name": "ask_question", "arguments": {}, "output": "Approved 1" }
+                ]
+            }]
+        });
+        let empty_q_active = active_lanes_of(Some(&empty_q_conv));
+        let empty_q_ex = exchanges_of(
+            &json!({ "messages": [{ "role": "user", "lane": "l8", "content": [{ "type": "text", "text": "Daily review" }] }] }),
+            &empty_q_active,
+        );
+        assert_eq!(empty_q_ex[0].said, "");
+        assert!(empty_q_ex[0].segments.is_empty());
+
+        // Between answering Decision 1 and opening Decision 2, earlier decided prose stays hidden while the answered ask & live tool stay visible.
+        let between_conv = json!({
+            "activeLanes": [{
+                "lane": "l8",
+                "asked": "Daily review",
+                "doing": "Running bash",
+                "said": "Decision 1 context",
+                "parts": [
+                    { "type": "text", "text": "Decision 1 context" },
+                    { "type": "toolCall", "id": "q1", "name": "ask_question", "arguments": {}, "output": "Approved 1" },
+                    { "type": "toolCall", "id": "b1", "name": "bash", "arguments": { "command": "send-mail" }, "running": true }
+                ]
+            }]
+        });
+        let between_active = active_lanes_of(Some(&between_conv));
+        let between_ex = exchanges_of(
+            &json!({ "messages": [{ "role": "user", "lane": "l8", "content": [{ "type": "text", "text": "Daily review" }] }] }),
+            &between_active,
+        );
+        assert_eq!(between_ex[0].said, "");
+        assert_eq!(between_ex[0].segments.len(), 1);
+        let AnswerSegment::Work(ref after_steps) = between_ex[0].segments[0] else { panic!("work after answer") };
+        assert_eq!(work_summary_parts(after_steps), ("Ran 1 command, asked you →".into(), Some("Approved 1".into())));
     }
 }

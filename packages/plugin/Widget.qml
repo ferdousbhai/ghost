@@ -645,7 +645,7 @@ BarWidget {
     undoingForYou.running = true
   }
   // Launch Ghost's built-in For you review in a parallel aside lane (`ghost help review` preps safely
-  // and asks once via ask_question before sending or mutating anything). Static prompt only: never interpolates item text.
+  // and asks via ask_question before sending or mutating anything). Static prompt only: never interpolates item text.
   readonly property bool forYouHandling: handlingForYou.running
   Process {
     id: handlingForYou
@@ -838,7 +838,7 @@ BarWidget {
         var qid = root.clipped(a.question.id, 128)
         // Skip the foreground question already rendered inline in the "It asks" card; capture its in-flight prose/drafts instead.
         if (qid !== "" && qid === root.questionId) {
-          saidForQuestion = root.formatQuestionContext(a.questionSaid || a.said || "")
+          saidForQuestion = root.formatQuestionContext(typeof a.questionSaid === "string" ? a.questionSaid : (a.said || ""))
           var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (a.draft && typeof a.draft === "object" ? [a.draft] : [])
           for (var k = 0; k < rawDrafts.length; k++) {
             var d = rawDrafts[k] && typeof rawDrafts[k] === "object" ? rawDrafts[k] : null

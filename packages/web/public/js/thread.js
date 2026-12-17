@@ -176,8 +176,8 @@ export function activeBubbles(activeLanes) {
       .map((d) => card({ app: d.app, id: d.id, title: `Draft · ${d.title}`, text: d.text }))
       .filter(Boolean);
     const replyTo = typeof lane.asked === "string" && lane.asked.trim() ? replySnippet(lane.asked) : "";
-    const hasQuestionContext = typeof lane.questionSaid === "string" && lane.questionSaid.trim();
-    if (!hasQuestionContext && Array.isArray(lane.parts) && lane.parts.length) {
+    const hasQuestionScope = typeof lane.questionSaid === "string";
+    if (!hasQuestionScope && Array.isArray(lane.parts) && lane.parts.length) {
       const built = thread([{ role: "assistant", entryId: "active:" + laneId, lane: laneId, content: lane.parts }]);
       if (built.length) {
         if (replyTo) built[0].replyTo = replyTo;
@@ -186,7 +186,7 @@ export function activeBubbles(activeLanes) {
         continue;
       }
     }
-    const text = hasQuestionContext
+    const text = hasQuestionScope
       ? lane.questionSaid.trim()
       : (typeof lane.said === "string" ? lane.said.trim() : "");
     if (!text && !cited.length) continue;

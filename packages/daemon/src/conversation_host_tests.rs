@@ -231,7 +231,7 @@ fn persona_reflects_active_or_absent_decision_model() {
     host.choose_decision(Some("google/gemini-decision-1".to_string()));
     turn(&host, "second");
     assert!(
-        fake.calls()[1].persona.contains("## Decision model\nActive: google/gemini-decision-1 (cloud; data leaves this machine). Use `ghost decide`"),
+        fake.calls()[1].persona.contains("## Decision model\nActive: google/gemini-decision-1 (cloud; leaves machine). Use `ghost decide`"),
         "{}",
         fake.calls()[1].persona
     );
@@ -1865,6 +1865,15 @@ fn sequential_questions_scope_question_said_and_drafts_per_decision_and_exclude_
                 "2026-12-14T10:05:00Z",
             );
             let _ = (input.elicit)(q2);
+
+            // 3. Self-contained question with no prose before it must still expose `questionSaid: ""` (never falling back to past decisions).
+            let q3 = OwnerQuestion::single(
+                "q-three",
+                "Decision 3/3: Archive 5 newsletters?",
+                vec![opt("1", "Archive all"), opt("2", "Keep")],
+                "2026-12-14T10:06:00Z",
+            );
+            let _ = (input.elicit)(q3);
             on_event(PassEvent::Text { block: "b3".into(), delta: "Review complete.".into() });
             Ok(())
         }
@@ -1912,13 +1921,25 @@ fn sequential_questions_scope_question_said_and_drafts_per_decision_and_exclude_
     assert!(!lane2["questionSaid"].as_str().unwrap().contains("Bills.md"));
     assert_eq!(lane2["drafts"].as_array().unwrap().len(), 1);
     assert_eq!(lane2["drafts"][0]["title"], "Sara");
-    // Full pass `said` still retains both decisions for scrollable views like ghost-bar.
+    // Full pass `said` still retains both decisions for scrollable views.
     assert!(lane2["said"].as_str().unwrap().contains("Martine float is in red."));
     assert!(lane2["said"].as_str().unwrap().contains("Sara asked about Yunita"));
     host.answer_question(json!({ "id": "q-two", "text": "1" }).as_object().unwrap()).unwrap();
 
+    // Decision 3/3: self-contained question with zero prose still carries explicit empty `questionSaid: ""`.
+    let c3 = wait_question("q-three");
+    let lane3 = &c3["activeLanes"][0];
+    assert_eq!(lane3["questionSaid"], "");
+    host.answer_question(json!({ "id": "q-three", "text": "1" }).as_object().unwrap()).unwrap();
+
     handle.join().unwrap();
     let seen = events.lock().unwrap();
+    let q_events: Vec<&Value> = seen.iter().filter(|e| e["type"] == "question").collect();
+    assert_eq!(q_events.len(), 3);
+    assert_eq!(q_events[0]["questionSaid"], "Decision 1/2 context: Martine float is in red.");
+    assert_eq!(q_events[1]["questionSaid"], "Decision 2/2 context: Sara asked about Yunita and SKTT papers.");
+    assert_eq!(q_events[2]["questionSaid"], "");
+    assert!(seen.iter().any(|e| e["type"] == "text_start" && e["change"] == true));
     assert!(seen.iter().any(|e| e["type"] == "draft" && e["drafts"] == json!([])));
     assert_eq!(seen.last().unwrap()["type"], "done");
 }
