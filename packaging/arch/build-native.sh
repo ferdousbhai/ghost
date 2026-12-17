@@ -38,6 +38,7 @@ su builder -c 'set -euo pipefail
 export CARGO_HOME=/cache/cargo
 export CARGO_TARGET_DIR=/cache/target
 export CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG=0
 if [[ -n ${SCCACHE_BIN:-} && -x $SCCACHE_BIN ]]; then
   [[ ! -x /tmp/rust-sysroot/bin/rustc ]] || export RUSTC=/tmp/rust-sysroot/bin/rustc
   "$SCCACHE_BIN" --start-server || true
