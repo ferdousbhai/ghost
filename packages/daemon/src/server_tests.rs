@@ -1104,6 +1104,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/ghost/model-order", &["PUT"]),
     ("/api/ghost/decision-model", &["PUT"]),
     ("/api/decide", &["POST"]),
+    ("/api/decide/audit", &["GET", "DELETE"]),
     ("/api/messages", &["POST"]),
     ("/api/events", &["GET"]),
     ("/api/conversation", &["GET", "DELETE"]),
@@ -2359,4 +2360,35 @@ fn daemon_unix_socket_accepts_bearer_token_and_refuses_tailscale_login_spoof() {
     host.shut_down();
     assert!(!sock.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn decide_audit_http_routes_return_lane_routing_entries_and_clear() {
+    let daemon = Daemon::answering(replies(&["Cloud reply.", "Local reply."]));
+    daemon.fake.set_local_available(true);
+    daemon.host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": {
+                "route": { "choice": "cloud", "probabilities": { "cloud": 0.92, "local": 0.08 }, "confidence": 0.92 }
+            }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+
+    assert_eq!(daemon.post("/api/messages", &json!({ "prompt": "Explain TCP congestion control" })).status, 200);
+    let audit = daemon.get("/api/decide/audit");
+    assert_eq!(audit.status, 200);
+    let body = audit.json();
+    assert_eq!(body["total"], 1);
+    assert_eq!(body["entries"][0]["chosen_route"], "cloud");
+    assert_eq!(body["entries"][0]["prompt"], "Explain TCP congestion control");
+
+    let cleared = daemon.delete("/api/decide/audit");
+    assert_eq!(cleared.status, 200);
+    assert_eq!(cleared.json(), json!({ "ok": true, "cleared": 1 }));
+    assert_eq!(daemon.get("/api/decide/audit").json()["total"], 0);
 }

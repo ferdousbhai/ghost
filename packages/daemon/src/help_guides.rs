@@ -12,7 +12,7 @@ pub(crate) struct Product {
     pub need: String,
     pub name: String,
     pub source: String,
-    pub cli: String,
+    pub cli: Option<String>,
     pub skill: Option<String>,
     pub install: Option<String>,
     pub note: Option<String>,
@@ -37,7 +37,7 @@ pub(crate) fn products() -> &'static [Product] {
                     need: required("need"),
                     name: required("name"),
                     source: required("source"),
-                    cli: required("cli"),
+                    cli: text(product, "cli"),
                     skill: text(product, "skill"),
                     install: text(product, "install"),
                     note: text(product, "note"),
@@ -57,9 +57,13 @@ fn code(text: &str) -> String {
 fn product_table(products: &[Product]) -> Vec<String> {
     let mut lines = vec!["| Need | Product (`<cli>`, skill) | Install the product |".to_string(), "| --- | --- | --- |".to_string()];
     for product in products.iter().filter(|product| !product.host) {
-        let ids = match product.skill.as_deref() {
-            Some(skill) if !skill.is_empty() && skill != product.cli => format!("{}, skill {}", code(&product.cli), code(skill)),
-            _ => code(&product.cli),
+        let cli = product.cli.as_deref().filter(|cli| !cli.is_empty());
+        let skill = product.skill.as_deref().filter(|skill| !skill.is_empty());
+        let ids = match (cli, skill) {
+            (Some(cli), Some(skill)) if skill != cli => Some(format!("{}, skill {}", code(cli), code(skill))),
+            (Some(cli), _) => Some(code(cli)),
+            (None, Some(skill)) => Some(format!("skill {}", code(skill))),
+            (None, None) => None,
         };
         let install: Vec<String> = [
             // An install is a line, or two to run in order (download the installer, then check and run it): a cell holds one line.
@@ -75,7 +79,11 @@ fn product_table(products: &[Product]) -> Vec<String> {
         .flatten()
         .filter(|part| !part.is_empty())
         .collect();
-        lines.push(format!("| {} | [{}]({}) ({ids}) | {} |", product.need, product.name, product.source, install.join("; ")));
+        let label = match ids {
+            Some(ids) => format!("[{}]({}) ({ids})", product.name, product.source),
+            None => format!("[{}]({})", product.name, product.source),
+        };
+        lines.push(format!("| {} | {label} | {} |", product.need, install.join("; ")));
     }
     lines
 }

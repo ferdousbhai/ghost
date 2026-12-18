@@ -96,7 +96,7 @@ impl QuestionItem {
         Some(Self { id, text, multi_select, options, other_key })
     }
 
-    fn match_option(&self, raw: &str) -> Option<&QuestionOption> {
+    pub(crate) fn match_option(&self, raw: &str) -> Option<&QuestionOption> {
         let needle = raw.trim();
         if needle.is_empty() {
             return None;

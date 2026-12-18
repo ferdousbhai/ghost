@@ -28,6 +28,15 @@ pub fn read_text(path: &Path) -> Result<Option<String>, String> {
     String::from_utf8(bytes).map(Some).map_err(|_| format!("{} is not valid UTF-8.", path.display()))
 }
 
+/// Read a daemon-owned state/audit file without the 1 MiB control-file cap, returning `Ok(None)` when absent.
+pub fn read_state_text(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// `value` as the files hold it: two-space indented JSON and a final newline.
 fn pretty(value: &Value) -> String {
     format!("{}\n", serde_json::to_string_pretty(value).expect("a JSON value serializes"))

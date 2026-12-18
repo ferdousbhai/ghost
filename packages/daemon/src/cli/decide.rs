@@ -5,7 +5,9 @@ use super::commands::{format_context, latest_versions};
 use super::common::{read_argument_json, stdin_text};
 use super::output::{Rendered, table};
 use super::{CliError, Context, EXIT_SUCCESS};
+use crate::lanes::LaneAuditEntry;
 use serde_json::{Map, Value, json};
+use std::path::Path;
 use std::time::Duration;
 
 /// Target item chunk size per HTTP `POST /api/decide` call when streaming large batches
@@ -103,7 +105,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
 }
 
 fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
-    for flag in ["batch", "bool", "question", "choice", "score", "true", "false", "spec", "state"] {
+    for flag in ["batch", "bool", "question", "choice", "score", "true", "false", "spec", "state", "overrides-only", "export", "clear"] {
         if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
             return Err(CliError::usage(format!("--{flag} is not valid with `ghost decide model`.")));
         }
@@ -291,13 +293,177 @@ fn post_decide(ctx: &mut Context, body: &Value) -> Result<Value, CliError> {
     Ok(ctx.client()?.request("POST", "/api/decide", Some(body), Some(timeout))?)
 }
 
+fn truncate_cell(raw: &str, max: usize) -> String {
+    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max {
+        clean
+    } else {
+        let head: String = clean.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn export_lanes_audit_shard(path: &Path, entries: &[LaneAuditEntry], overrides_only: bool) -> Result<(usize, usize), String> {
+    let mut lines = Vec::new();
+    let mut overrides = 0usize;
+    for entry in entries {
+        if !entry.need_lane && !entry.need_route {
+            continue;
+        }
+        if overrides_only && entry.outcome.is_none() {
+            continue;
+        }
+        if entry.outcome.is_some() {
+            overrides += 1;
+        }
+        lines.push(entry.to_export_json().to_string());
+    }
+    let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::private_file::ensure_private_dir(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    crate::private_file::write_text_atomic(path, &body).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+    Ok((lines.len(), overrides))
+}
+
+fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
+    for flag in ["batch", "bool", "question", "choice", "score", "true", "false", "spec", "state"] {
+        if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
+            return Err(CliError::usage(format!("--{flag} is not valid with `ghost decide audit`.")));
+        }
+    }
+    if ctx.parsed.positionals.len() > 1 {
+        return Err(CliError::usage("ghost decide audit takes no extra arguments."));
+    }
+    if ctx.parsed.boolean("clear") {
+        if ctx.parsed.boolean("overrides-only") || ctx.parsed.string("export").is_some() {
+            return Err(CliError::usage("--clear cannot be combined with --overrides-only or --export."));
+        }
+        let body = ctx.request("DELETE", "/api/decide/audit", None)?;
+        let cleared = body["cleared"].as_u64().unwrap_or(0);
+        ctx.emit(&body, || Rendered::Both { human: format!("Cleared {cleared} lane-routing audit entries.\n"), quiet: format!("{cleared}\n") });
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let overrides_only = ctx.parsed.boolean("overrides-only");
+    let export_path = ctx.parsed.string("export").map(str::to_string);
+
+    let body = ctx.request("GET", "/api/decide/audit", None)?;
+    let entries: Vec<LaneAuditEntry> =
+        body["entries"].as_array().map(|arr| arr.iter().filter_map(LaneAuditEntry::from_json).collect()).unwrap_or_default();
+
+    let mut override_lane = 0usize;
+    let mut override_route = 0usize;
+    let mut auto_new = 0usize;
+    let mut auto_local = 0usize;
+    let mut auto_cloud = 0usize;
+    let mut borderline = 0usize;
+    for entry in &entries {
+        if entry.need_lane && entry.chosen_lane == "new" {
+            auto_new += 1;
+        }
+        if entry.need_route {
+            match entry.chosen_route.as_str() {
+                "local" => auto_local += 1,
+                "cloud" => auto_cloud += 1,
+                _ => {}
+            }
+        }
+        if entry.is_borderline() {
+            borderline += 1;
+        }
+        match entry.outcome.as_deref() {
+            Some("override_lane") => override_lane += 1,
+            Some("override_route") => override_route += 1,
+            _ => {}
+        }
+    }
+    let overrides = override_lane + override_route;
+    let shown: Vec<&LaneAuditEntry> = entries.iter().filter(|e| !overrides_only || e.outcome.is_some()).collect();
+
+    let mut payload = json!({
+        "total": entries.len(),
+        "overrides": overrides,
+        "overrideLane": override_lane,
+        "overrideRoute": override_route,
+        "autoNew": auto_new,
+        "autoLocal": auto_local,
+        "autoCloud": auto_cloud,
+        "borderline": borderline,
+        "entries": shown.iter().map(|e| e.to_json()).collect::<Vec<_>>(),
+    });
+
+    let mut export_note = String::new();
+    let mut exported_count: Option<usize> = None;
+    if let Some(ref dest) = export_path {
+        let (rows, ov) = export_lanes_audit_shard(Path::new(dest), &entries, overrides_only).map_err(CliError::failure)?;
+        exported_count = Some(rows);
+        payload["export"] = json!({
+            "path": dest,
+            "rows": rows,
+            "overrides": ov,
+        });
+        export_note = format!("Exported {rows} lanes audit rows ({ov} overrides) to {dest} (mode 0600).\n");
+    }
+
+    ctx.emit(&payload, || {
+        let quiet = format!("{}\n", exported_count.unwrap_or(shown.len()));
+        if entries.is_empty() {
+            return Rendered::Both { human: format!("No lane-routing audit entries recorded yet.\n{export_note}"), quiet };
+        }
+        let mut out = format!(
+            "Lane routing audit: {} routed ({} new lanes, {} local, {} cloud, {} borderline, {} overrides: {} lane, {} route)\n",
+            entries.len(),
+            auto_new,
+            auto_local,
+            auto_cloud,
+            borderline,
+            overrides,
+            override_lane,
+            override_route,
+        );
+        if !shown.is_empty() {
+            let rows: Vec<Vec<String>> = shown
+                .iter()
+                .take(20)
+                .map(|e| {
+                    vec![
+                        e.lane_id.clone(),
+                        e.chosen_lane.clone(),
+                        e.chosen_route.clone(),
+                        e.outcome.clone().unwrap_or_else(|| "—".to_string()),
+                        truncate_cell(&e.prompt, 48),
+                    ]
+                })
+                .collect();
+            out.push_str(&table(&rows, Some(&["LANE", "PICKED", "ROUTE", "OUTCOME", "PROMPT"])));
+            out.push('\n');
+        } else if overrides_only {
+            out.push_str("No implicit lane or route overrides recorded yet.\n");
+        }
+        if !export_note.is_empty() {
+            out.push_str(&export_note);
+        }
+        Rendered::Both { human: out, quiet }
+    });
+    Ok(EXIT_SUCCESS)
+}
+
 pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
     if ctx.parsed.positionals.first().map(String::as_str) == Some("model") {
         return decision_model_subcommand(ctx);
     }
+    if ctx.parsed.positionals.first().map(String::as_str) == Some("audit") {
+        return decision_audit_subcommand(ctx);
+    }
+    for flag in ["overrides-only", "export", "clear"] {
+        if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
+            return Err(CliError::usage(format!("--{flag} is only valid with `ghost decide audit`.")));
+        }
+    }
     if !ctx.parsed.positionals.is_empty() {
         return Err(CliError::usage(format!(
-            "ghost decide does not take positional \"{}\"; use `ghost decide model ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin (for triage audit/export, run `for-you decide audit`).",
+            "ghost decide does not take positional \"{}\"; use `ghost decide model ...`, `ghost decide audit ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin.",
             ctx.parsed.positionals[0]
         )));
     }

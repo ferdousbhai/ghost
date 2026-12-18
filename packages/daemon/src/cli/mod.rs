@@ -305,12 +305,12 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "decide",
-            "decide [model [local|<provider>/<model>|list]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
-            "Classify one item or a batch with the decision model, or inspect/choose the decision model.",
+            "decide [model [local|<provider>/<model>|list] | audit [--overrides-only] [--export <file>] [--clear]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
+            "Classify one item or a batch with the decision model, inspect/choose the decision model, or audit/export lane-routing decisions.",
             "ghost decide --question \"Needs reply?\" --bool --state '{\"subject\":\"Hi\"}'",
             (0, usize::MAX),
-            &["batch", "bool"],
-            &["spec", "question", "choice", "score", "true", "false", "state"],
+            &["batch", "bool", "overrides-only", "clear"],
+            &["spec", "question", "choice", "score", "true", "false", "state", "export"],
             decide::decide_command,
         ),
         command(

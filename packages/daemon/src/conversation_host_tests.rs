@@ -2152,3 +2152,196 @@ fn archived_search_and_index_use_rebuildable_fts5_sidecar_and_purge_cleanly() {
     host.delete_archived_session(None).unwrap();
     assert!(!db_path.exists(), "purging archives must remove .search.sqlite");
 }
+
+#[test]
+fn lanes_audit_captures_routing_overrides_and_wipes_on_delete_conversation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Scratch::new();
+    let fake = Fake::new(replies(&["Cloud reply.", "New lane reply.", "Merged reply.", "Aside reply."]));
+    fake.set_local_available(true);
+    let host = home.host(&fake);
+    host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
+
+    // Turn 1: auto-routed to "cloud".
+    fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": {
+                "route": { "choice": "cloud", "probabilities": { "cloud": 0.84, "local": 0.16 }, "confidence": 0.84 }
+            }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    turn(&host, "Refactor my budget script with tax numbers");
+
+    let audit_path = home.ghost().lanes_audit_file();
+    assert!(audit_path.exists(), "lanes_audit.jsonl must be persisted in ghost home");
+    assert_eq!(std::fs::metadata(&audit_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let after_t1 = host.lane_decision_audit();
+    assert_eq!(after_t1.len(), 1);
+    assert_eq!(after_t1[0].chosen_route, "cloud");
+    assert!(after_t1[0].outcome.is_none());
+
+    // Immediately switch model to local -> Turn 1 is auto-tagged `override_route`.
+    host.choose_model(Some("local".into()));
+    let after_switch = host.lane_decision_audit();
+    assert_eq!(after_switch[0].outcome.as_deref(), Some("override_route"));
+    assert_eq!(after_switch[0].override_target.as_deref(), Some("local"));
+
+    // Restore automatic default mode for Turn 2: router opens a new lane ("l2").
+    host.choose_model(None);
+    fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": {
+                "lane": { "choice": "new", "probabilities": { "new": 0.78, "main": 0.22 }, "confidence": 0.78 },
+                "route": { "choice": "local", "probabilities": { "local": 0.90, "cloud": 0.10 }, "confidence": 0.90 }
+            }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    turn(&host, "Check my flight receipt");
+    let after_t2 = host.lane_decision_audit();
+    assert_eq!(after_t2.len(), 2);
+    assert_eq!(after_t2[0].lane_id, "l2");
+    assert_eq!(after_t2[0].chosen_lane, "new");
+
+    // Immediately closing the newly auto-opened lane tags `override_lane` (`closed_new_lane`).
+    host.close_lane("l2", false).unwrap();
+    let after_close = host.lane_decision_audit();
+    assert_eq!(after_close[0].outcome.as_deref(), Some("override_lane"));
+    assert_eq!(after_close[0].override_reason.as_deref(), Some("closed_new_lane"));
+
+    // Turn 3: router merges into "main", then owner immediately re-sends with `? ` prefix -> `override_lane`.
+    fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": {
+                "lane": { "choice": "main", "probabilities": { "main": 0.68, "new": 0.32 }, "confidence": 0.68 },
+                "route": { "choice": "cloud", "probabilities": { "cloud": 0.89, "local": 0.11 }, "confidence": 0.89 }
+            }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    turn(&host, "Explain async Rust Drop order");
+    turn(&host, "? Explain async Rust Drop order");
+    let after_resend = host.lane_decision_audit();
+    let merged_entry = after_resend.iter().find(|e| e.chosen_lane == "main" && e.prompt.contains("async Rust Drop")).unwrap();
+    assert_eq!(merged_entry.outcome.as_deref(), Some("override_lane"));
+    assert_eq!(merged_entry.override_reason.as_deref(), Some("resend_aside"));
+    assert_eq!(merged_entry.override_target.as_deref(), Some("new"));
+
+    // `ghost new --yes` (`delete_conversation`) wipes `lanes_audit.jsonl`.
+    host.delete_conversation().unwrap();
+    assert!(!audit_path.exists());
+    assert!(host.lane_decision_audit().is_empty());
+}
+
+#[test]
+fn answer_question_logs_compact_metadata_to_decisions_jsonl_rotates_and_wipes_on_reset() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Scratch::new();
+    let q_pick = crate::turn::OwnerQuestion::single(
+        "q-log-1",
+        "Archive 4 newsletters from Acme?",
+        vec![
+            crate::turn::QuestionOption { value: "1".into(), label: "Archive all 4".into(), description: Some("Long description".into()) },
+            crate::turn::QuestionOption { value: "2".into(), label: "Keep".into(), description: None },
+        ],
+        "2026-12-18T08:00:00.000Z",
+    );
+    let q_other = crate::turn::OwnerQuestion::single(
+        "q-log-2",
+        "Send reply to Sara?",
+        vec![
+            crate::turn::QuestionOption { value: "1".into(), label: "Send".into(), description: None },
+            crate::turn::QuestionOption { value: "2".into(), label: "Skip".into(), description: None },
+        ],
+        "2026-12-18T08:01:00.000Z",
+    );
+    let q_cancel = crate::turn::OwnerQuestion::single(
+        "q-log-3",
+        "Delete old branch?",
+        vec![crate::turn::QuestionOption { value: "1".into(), label: "Delete".into(), description: None }],
+        "2026-12-18T08:02:00.000Z",
+    );
+
+    let secret_body = "RAW-MAIL-BODY-NEVER-LOG-THIS-987654";
+    let fake = Fake::new(vec![
+        FakeTurn { elicit: Some(q_pick), ..says(&format!("Mail body: {secret_body}")) },
+        FakeTurn { elicit: Some(q_other), ..says("Kept draft.") },
+        FakeTurn { elicit: Some(q_cancel), ..says("Cancelled.") },
+    ]);
+    let host = home.host(&fake);
+
+    // Pre-seed 500 older lines so rotation caps cleanly at 500 when we append 3 new records.
+    let decisions_path = home.ghost().decisions_file();
+    let seed: String = (0..500)
+        .map(|i| format!("{{\"at\":\"2026-12-01T00:00:00Z\",\"lane\":\"main\",\"question\":\"Old {i}\",\"options\":[],\"picked\":[],\"other\":null,\"cancelled\":false}}\n"))
+        .collect();
+    std::fs::write(&decisions_path, seed).unwrap();
+
+    let run_and_answer = |host: &ConversationHost, prompt: &str, qid: &str, body: Value| {
+        let admission = host.admit_turn(prompt).unwrap();
+        let h_thread = host.clone();
+        let expected_id = qid.to_string();
+        let t = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if h_thread.conversation().unwrap()["question"]["id"] == expected_id {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Invalid answer must NOT log anything.
+            assert!(h_thread.answer_question(json!({ "id": expected_id, "text": "   " }).as_object().unwrap()).is_err());
+            h_thread.answer_question(body.as_object().unwrap()).unwrap();
+        });
+        admission.run(Arc::new(|_| {}));
+        t.join().unwrap();
+    };
+
+    run_and_answer(&host, "Check newsletters", "q-log-1", json!({ "id": "q-log-1", "text": "1" }));
+    run_and_answer(&host, "Reply to Sara", "q-log-2", json!({ "id": "q-log-2", "text": "Ask her to send the PDF first" }));
+    run_and_answer(&host, "Clean branches", "q-log-3", json!({ "id": "q-log-3", "cancel": true }));
+
+    assert_eq!(std::fs::metadata(&decisions_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let raw = std::fs::read_to_string(&decisions_path).unwrap();
+    assert!(!raw.contains(secret_body), "decisions.jsonl must never log raw mail/chat draft bodies!");
+    let lines: Vec<Value> = raw.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 500, "decisions.jsonl must rotate cleanly at 500 entries");
+    // Oldest 3 seed rows (Old 0, Old 1, Old 2) were evicted.
+    assert_eq!(lines[0]["question"], "Old 3");
+
+    let r1 = &lines[497];
+    assert_eq!(r1["lane"], "main");
+    assert_eq!(r1["question"], "Archive 4 newsletters from Acme?");
+    assert_eq!(r1["options"], json!(["Archive all 4", "Keep"]));
+    assert_eq!(r1["picked"], json!(["Archive all 4"]));
+    assert_eq!(r1["other"], Value::Null);
+    assert_eq!(r1["cancelled"], false);
+    assert!(r1["at"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let r2 = &lines[498];
+    assert_eq!(r2["question"], "Send reply to Sara?");
+    assert_eq!(r2["picked"], json!([]));
+    assert_eq!(r2["other"], "Ask her to send the PDF first");
+    assert_eq!(r2["cancelled"], false);
+
+    let r3 = &lines[499];
+    assert_eq!(r3["question"], "Delete old branch?");
+    assert_eq!(r3["picked"], json!([]));
+    assert_eq!(r3["other"], Value::Null);
+    assert_eq!(r3["cancelled"], true);
+
+    // `ghost new --yes` (`delete_conversation`) wipes `decisions.jsonl`.
+    host.delete_conversation().unwrap();
+    assert!(!decisions_path.exists());
+}

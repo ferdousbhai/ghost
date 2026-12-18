@@ -9,6 +9,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub(crate) const INSTRUCTIONS_FILENAME: &str = "instructions.md";
+pub(crate) const LANES_AUDIT_FILENAME: &str = "lanes_audit.jsonl";
+pub(crate) const DECISIONS_FILENAME: &str = "decisions.jsonl";
 pub(crate) const MAX_INSTRUCTIONS_BODY_LENGTH: usize = 20_000;
 /// The instructions a new ghost home starts with.
 const SEEDED_INSTRUCTIONS: &str = "# Instructions
@@ -65,6 +67,16 @@ impl Home {
 
     pub(crate) fn instructions_file(&self) -> PathBuf {
         self.dir.join(INSTRUCTIONS_FILENAME)
+    }
+
+    /// Mode-0600 200-entry ring buffer of lane/privacy routing decisions (`ghost decide audit`).
+    pub(crate) fn lanes_audit_file(&self) -> PathBuf {
+        self.dir.join(LANES_AUDIT_FILENAME)
+    }
+
+    /// Mode-0600 bounded log of resolved `ask_question` metadata records.
+    pub(crate) fn decisions_file(&self) -> PathBuf {
+        self.dir.join(DECISIONS_FILENAME)
     }
 
     /// The instructions, or None when the home has none. `enforce_limit: false`

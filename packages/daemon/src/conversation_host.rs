@@ -295,12 +295,20 @@ impl State {
     }
 
     fn active_question(&self) -> Option<&PendingQuestion> {
+        self.active_question_with_lane().map(|(_, q)| q)
+    }
+
+    fn active_question_with_lane(&self) -> Option<(&str, &PendingQuestion)> {
         if let Some(fg) = self.foreground.as_deref()
-            && let Some(q) = self.active.get(fg).and_then(|a| a.question.as_ref())
+            && let Some(active) = self.active.get(fg)
+            && let Some(q) = active.question.as_ref()
         {
-            return Some(q);
+            return Some((active.id.as_str(), q));
         }
-        self.active.values().filter_map(|a| a.question.as_ref()).max_by(|a, b| a.question.asked_at.cmp(&b.question.asked_at))
+        self.active
+            .values()
+            .filter_map(|a| a.question.as_ref().map(|q| (a.id.as_str(), q)))
+            .max_by(|(_, a), (_, b)| a.question.asked_at.cmp(&b.question.asked_at))
     }
 }
 
@@ -405,6 +413,10 @@ struct Inner {
     watch: Mutex<Option<crate::changes::Watch>>,
     /// Thin loopback bridge to standalone `for-youd` (`for_you_client.rs`).
     for_you: crate::for_you_client::ForYouClient,
+    /// Mode-0600 200-entry lane/privacy routing audit ring buffer (`lanes_audit.jsonl`).
+    lane_audit: Mutex<crate::lanes::LaneAuditStore>,
+    /// Serializes appends/rotation/wipes of mode-0600 `decisions.jsonl` in ghost home.
+    decisions_log: Mutex<()>,
 }
 
 impl Drop for Inner {
@@ -539,6 +551,35 @@ fn owner_command(prompt: &str) -> Option<OwnerCommand> {
     Some(OwnerCommand { command: rest.trim_start().to_string(), excluded })
 }
 
+/// Maximum entries kept in ghost home's mode-0600 `decisions.jsonl` resolution log.
+const MAX_DECISIONS_LOG_ENTRIES: usize = 500;
+const MAX_DECISION_QUESTION_CHARS: usize = 240;
+const MAX_DECISION_OPTION_CHARS: usize = 120;
+const MAX_DECISION_OTHER_CHARS: usize = 240;
+
+fn compact_metadata_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text::len(&collapsed) > max_chars { format!("{}…", text::prefix(&collapsed, max_chars.saturating_sub(1))) } else { collapsed }
+}
+
+fn switched_route_target(named: Option<&str>, answering: Option<&Answering>) -> Option<&'static str> {
+    let raw = named?.trim();
+    if raw.is_empty() || raw == "default" {
+        return None;
+    }
+    if raw == "local" || raw.starts_with("local/") || raw.starts_with("llama.cpp/") || raw.starts_with("omarchy-local/") {
+        return Some("local");
+    }
+    if matches!(raw, "agy" | "claude" | "codex") || raw.starts_with("agy/") || raw.starts_with("claude/") || raw.starts_with("codex/") {
+        return Some("cloud");
+    }
+    match answering {
+        Some(a) if !a.cloud => Some("local"),
+        _ => Some("cloud"),
+    }
+}
+
 fn error_event(reason: &str, message: &str) -> Value {
     json!({ "type": "error", "reason": reason, "errorMessage": message })
 }
@@ -568,6 +609,8 @@ impl ConversationHost {
                 publisher: Publisher::new(),
                 watch: Mutex::new(None),
                 for_you,
+                lane_audit: Mutex::new(crate::lanes::LaneAuditStore::default()),
+                decisions_log: Mutex::new(()),
             }),
         };
         if let Some(answerer) = host.inner.answerer.clone() {
@@ -1331,6 +1374,15 @@ impl ConversationHost {
             let pinned_route = pinned_lane.as_deref().and_then(|id| state.lanes.lane_route(&dir, id));
             (candidates, viewing, pinned_route)
         };
+        if force_new || pinned_lane.is_some() {
+            self.inner.lane_audit.lock().unwrap().observe_explicit_resend(
+                &self.inner.ghost.lanes_audit_file(),
+                &clean_prompt,
+                force_new,
+                pinned_lane.as_deref(),
+                now,
+            );
+        }
 
         let snap = self.runtime_snapshot();
         let has_decision = snap.deciding.is_some();
@@ -1340,7 +1392,7 @@ impl ConversationHost {
             && snap.model.as_ref().is_some_and(|a| a.chosen.is_none())
             && snap.runtimes.iter().any(|r| r.id == crate::quota::RuntimeKind::Local && r.available)
             && snap.runtimes.iter().any(|r| r.id.is_cloud() && r.available && !r.exhausted);
-        let decision = crate::lanes::route_prompt(
+        let (decision, audit_trace) = crate::lanes::route_prompt_audited(
             crate::lanes::RouteInput {
                 prompt: &clean_prompt,
                 force_new,
@@ -1356,7 +1408,7 @@ impl ConversationHost {
         );
 
         let abort = Abort::new();
-        let queued_emit = {
+        let (admitted_lane, queued_emit) = {
             let mut state = self.inner.state.lock().unwrap();
             if state.shutting_down {
                 return Err(GhostError::new("shutting_down", "ghostd is shutting down.", 503));
@@ -1391,7 +1443,7 @@ impl ConversationHost {
                     let emit = active.emit.clone();
                     let event = queue_event(active);
                     state.foreground = Some(lane_id.clone());
-                    Some((lane_id, emit, waiting, event))
+                    (lane_id.clone(), Some((lane_id, emit, waiting, event)))
                 } else {
                     return Err(GhostError::new("conversation_busy", "The ghost is already answering.", 409));
                 }
@@ -1427,25 +1479,32 @@ impl ConversationHost {
                     },
                 );
                 state.foreground = Some(lane_id.clone());
-                return Ok(AdmitOutcome::Turn(TurnAdmission {
-                    host: self.clone(),
-                    lane: lane_id,
-                    route: decision.route,
-                    prompt: clean_prompt,
-                    screen: opts.screen,
-                    command: None,
-                    close_on_finish: false,
-                    abort,
-                    active: true,
-                }));
+                (lane_id, None)
             }
         };
 
-        let (lane, emit, waiting, event) = queued_emit.expect("queued branch");
-        if let Some(emit) = emit {
-            emit(event);
+        if let Some(trace) = audit_trace {
+            self.inner.lane_audit.lock().unwrap().record(&self.inner.ghost.lanes_audit_file(), trace, admitted_lane.clone(), clock::now_ms());
         }
-        Ok(AdmitOutcome::Queued { lane, follow_up: waiting })
+
+        if let Some((lane, emit, waiting, event)) = queued_emit {
+            if let Some(emit) = emit {
+                emit(event);
+            }
+            return Ok(AdmitOutcome::Queued { lane, follow_up: waiting });
+        }
+
+        Ok(AdmitOutcome::Turn(TurnAdmission {
+            host: self.clone(),
+            lane: admitted_lane,
+            route: decision.route,
+            prompt: clean_prompt,
+            screen: opts.screen,
+            command: None,
+            close_on_finish: false,
+            abort,
+            active: true,
+        }))
     }
 
     fn run_admitted(&self, admission: &TurnAdmission, emit: &Emit) -> Result<Value> {
@@ -1652,11 +1711,25 @@ impl ConversationHost {
 
     /// The owner's choice of model (`None` for automatic default), from the next pass on.
     pub fn choose_model(&self, named: Option<String>) {
+        let chosen = named.clone();
         if let Some(answerer) = &self.inner.answerer {
             answerer.choose_model(named);
         }
         self.refresh_runtime_snapshot_now();
+        if let Some(target_route) = switched_route_target(chosen.as_deref(), self.answering().as_ref()) {
+            self.inner.lane_audit.lock().unwrap().observe_model_switch(&self.inner.ghost.lanes_audit_file(), target_route, clock::now_ms());
+        }
         self.announce();
+    }
+
+    /// Recent lane/privacy routing audit entries (newest first, capped at 200).
+    pub fn lane_decision_audit(&self) -> Vec<crate::lanes::LaneAuditEntry> {
+        self.inner.lane_audit.lock().unwrap().entries(&self.inner.ghost.lanes_audit_file())
+    }
+
+    /// Clear all lane/privacy routing audit entries and remove `lanes_audit.jsonl`.
+    pub fn clear_lane_decision_audit(&self) -> usize {
+        self.inner.lane_audit.lock().unwrap().clear(&self.inner.ghost.lanes_audit_file())
     }
 
     /// Effective fallback runtime priority order for automatic default mode.
@@ -2393,26 +2466,33 @@ impl ConversationHost {
 
     /// Abort a specific running lane, all running lanes (`all: true`), or the foreground active lane.
     pub fn stop_turn_targeted(&self, lane: Option<&str>, all: bool) -> Result<()> {
-        let aborts: Vec<Abort> = {
+        let targets: Vec<(String, Abort)> = {
             let state = self.inner.state.lock().unwrap();
             if state.active.is_empty() {
                 return Err(GhostError::new("conversation_not_streaming", "No turn is running.", 409));
             }
             if all {
-                state.active.values().map(|a| a.abort.clone()).collect()
+                state.active.values().map(|a| (a.id.clone(), a.abort.clone())).collect()
             } else if let Some(id) = lane {
                 let Some(active) = state.active.get(id) else {
                     return Err(GhostError::new("conversation_not_streaming", "That turn is no longer running.", 409));
                 };
-                vec![active.abort.clone()]
+                vec![(active.id.clone(), active.abort.clone())]
             } else {
                 let Some(id) = state.foreground_active_id() else {
                     return Err(GhostError::new("conversation_not_streaming", "No turn is running.", 409));
                 };
-                vec![state.active[&id].abort.clone()]
+                vec![(id.clone(), state.active[&id].abort.clone())]
             }
         };
-        for abort in aborts {
+        let now = clock::now_ms();
+        {
+            let mut audit = self.inner.lane_audit.lock().unwrap();
+            for (id, _) in &targets {
+                audit.observe_stop(id, now);
+            }
+        }
+        for (_, abort) in targets {
             abort.abort();
         }
         Ok(())
@@ -2683,8 +2763,10 @@ impl ConversationHost {
         if !closed_in_store && !in_log {
             return Err(GhostError::not_found(format!("Thread \"{lane}\" was not found.")));
         }
+        let now = clock::now_ms();
+        self.inner.lane_audit.lock().unwrap().observe_close_lane(&self.inner.ghost.lanes_audit_file(), lane, now);
         if log_path(&dir).exists() {
-            let _ = self.mark_read_for(Some(lane), clock::now_ms());
+            let _ = self.mark_read_for(Some(lane), now);
         } else {
             self.announce();
         }
@@ -2848,16 +2930,89 @@ impl ConversationHost {
         answer
     }
 
+    /// Append compact metadata-only records for a resolved `ask_question` to mode-`0600` `decisions.jsonl`
+    /// in ghost home (bounded/rotated to `MAX_DECISIONS_LOG_ENTRIES`, wiped on `ghost new --yes`).
+    /// Never writes drafts, surrounding prose, or raw mail/chat bodies.
+    fn record_question_decision(&self, lane: &str, question: &OwnerQuestion, resolved: &ElicitationReply) {
+        let at = clock::now_iso();
+        let mut new_lines = Vec::with_capacity(question.questions.len());
+        for item in &question.questions {
+            let options: Vec<String> = item.options.iter().map(|opt| compact_metadata_text(&opt.label, MAX_DECISION_OPTION_CHARS)).collect();
+            let (picked, other, cancelled) = match resolved {
+                ElicitationReply::Cancel => (Vec::new(), None, true),
+                ElicitationReply::Accept { content, .. } => {
+                    let mut picked = Vec::new();
+                    let mut push_picked = |raw: &str| {
+                        let label = item.match_option(raw).map_or(raw, |opt| opt.label.as_str());
+                        let clean = compact_metadata_text(label, MAX_DECISION_OPTION_CHARS);
+                        if !clean.is_empty() {
+                            picked.push(clean);
+                        }
+                    };
+                    if let Some(val) = content.get(&item.id) {
+                        match val {
+                            Value::String(s) => push_picked(s),
+                            Value::Array(arr) => {
+                                for s in arr.iter().filter_map(Value::as_str) {
+                                    push_picked(s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let other = item
+                        .other_key
+                        .as_deref()
+                        .and_then(|k| content.get(k))
+                        .and_then(Value::as_str)
+                        .map(|s| compact_metadata_text(s, MAX_DECISION_OTHER_CHARS))
+                        .filter(|s| !s.is_empty());
+                    (picked, other, false)
+                }
+            };
+            let record = json!({
+                "at": at,
+                "lane": lane,
+                "question": compact_metadata_text(&item.text, MAX_DECISION_QUESTION_CHARS),
+                "options": options,
+                "picked": picked,
+                "other": other,
+                "cancelled": cancelled,
+            });
+            new_lines.push(record.to_string());
+        }
+        if new_lines.is_empty() {
+            return;
+        }
+        let _guard = self.inner.decisions_log.lock().unwrap();
+        let path = self.inner.ghost.decisions_file();
+        let mut lines: Vec<String> = crate::private_file::read_state_text(&path)
+            .ok()
+            .flatten()
+            .map(|text| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+            .unwrap_or_default();
+        lines.extend(new_lines);
+        if lines.len() > MAX_DECISIONS_LOG_ENTRIES {
+            let drop_count = lines.len() - MAX_DECISIONS_LOG_ENTRIES;
+            lines.drain(..drop_count);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = crate::private_file::ensure_private_dir(parent);
+        }
+        let body = format!("{}\n", lines.join("\n"));
+        let _ = crate::private_file::write_text_atomic(&path, &body);
+    }
+
     /// Answer or cancel an active mid-turn `ask_question` elicitation (`POST /api/conversation/answer`).
     pub fn answer_question(&self, body: &Map<String, Value>) -> Result<Value> {
-        let (question, reply) = {
+        let (lane, question, reply) = {
             let state = self.inner.state.lock().unwrap();
             let wanted_id = body.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
             let pending = match wanted_id {
-                Some(id) => state.active.values().filter_map(|a| a.question.as_ref()).find(|p| p.question.id == id),
-                None => state.active_question(),
+                Some(id) => state.active.values().filter_map(|a| a.question.as_ref().map(|q| (a.id.as_str(), q))).find(|(_, p)| p.question.id == id),
+                None => state.active_question_with_lane(),
             };
-            let Some(pending) = pending else {
+            let Some((lane, pending)) = pending else {
                 let msg = if wanted_id.is_some() && state.active_question().is_some() {
                     "That question is no longer open."
                 } else {
@@ -2865,7 +3020,7 @@ impl ConversationHost {
                 };
                 return Err(GhostError::new("no_open_question", msg, 409));
             };
-            (pending.question.clone(), pending.reply.clone())
+            (lane.to_string(), pending.question.clone(), pending.reply.clone())
         };
         let resolved = question.resolve_answer(body).map_err(GhostError::invalid)?;
         let response = match &resolved {
@@ -2877,9 +3032,10 @@ impl ConversationHost {
             if slot.is_some() {
                 return Err(GhostError::new("no_open_question", "That question was already answered.", 409));
             }
-            *slot = Some(resolved);
+            *slot = Some(resolved.clone());
             reply.1.notify_all();
         }
+        self.record_question_decision(&lane, &question, &resolved);
         Ok(response)
     }
 
@@ -3219,6 +3375,11 @@ impl ConversationHost {
             let mut state = self.inner.state.lock().unwrap();
             state.lanes.clear();
             state.foreground = None;
+        }
+        let _ = self.inner.lane_audit.lock().unwrap().clear(&self.inner.ghost.lanes_audit_file());
+        {
+            let _guard = self.inner.decisions_log.lock().unwrap();
+            let _ = std::fs::remove_file(self.inner.ghost.decisions_file());
         }
         *self.inner.log_cache.lock().unwrap() = LogCache::default();
         *self.inner.read_mark.lock().unwrap() = ReadMarkCache::default();

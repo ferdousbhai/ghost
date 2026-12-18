@@ -1986,6 +1986,107 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
     // Validation errors fail offline with exit 2.
     assert_eq!(daemon.run(&["decide", "--question", "Pick?", "--choice", "only=one"]).code, 2);
     assert_eq!(daemon.run(&["decide", "model", "bad"]).code, 2);
+    assert_eq!(daemon.run(&["decide", "--overrides-only"]).code, 2);
+    assert_eq!(daemon.run(&["decide", "model", "--clear"]).code, 2);
+}
+
+#[test]
+fn decide_audit_cli_summarizes_exports_overrides_only_mode_0600_and_clears() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let entries = json!([
+        {
+            "id": "audit0000001",
+            "at": 1765000001000_i64,
+            "lane_id": "main",
+            "prompt": "Explain Rust pinning",
+            "candidates": [
+                {
+                    "id": "main",
+                    "first_user": "Check Lisbon flight",
+                    "last_user": "Check Lisbon flight",
+                    "last_assistant": "Leaves 19:20.",
+                    "running": false,
+                    "on_screen": true,
+                    "age_secs": 20,
+                    "route": "local"
+                }
+            ],
+            "force_new": false,
+            "can_route_runtime": true,
+            "need_lane": true,
+            "need_route": true,
+            "model": "ghost-decision-0.8b",
+            "lane_probs": { "main": 0.62, "new": 0.38 },
+            "route_probs": { "cloud": 0.91, "local": 0.09 },
+            "chosen_lane": "main",
+            "chosen_route": "cloud",
+            "outcome": "override_lane",
+            "override_reason": "resend_aside",
+            "override_target": "new",
+            "outcome_at": 1765000020000_i64
+        },
+        {
+            "id": "audit0000002",
+            "at": 1765000000000_i64,
+            "lane_id": "main",
+            "prompt": "Write a lock-free ring buffer",
+            "candidates": [],
+            "force_new": false,
+            "can_route_runtime": true,
+            "need_lane": false,
+            "need_route": true,
+            "model": "ghost-decision-0.8b",
+            "route_probs": { "cloud": 0.96, "local": 0.04 },
+            "chosen_lane": "main",
+            "chosen_route": "cloud"
+        }
+    ]);
+
+    let daemon = fake(move |request, responder| match request.line().as_str() {
+        "GET /api/decide/audit" => responder.json(200, &json!({ "total": 2, "entries": entries })),
+        "DELETE /api/decide/audit" => responder.json(200, &json!({ "ok": true, "cleared": 2 })),
+        _ => unexpected(responder),
+    });
+
+    let summary = daemon.run(&["decide", "audit"]);
+    assert_eq!(summary.code, 0, "{}", summary.stderr);
+    assert!(summary.stdout.contains("Lane routing audit: 2 routed"), "{}", summary.stdout);
+    assert!(summary.stdout.contains("1 overrides: 1 lane, 0 route"), "{}", summary.stdout);
+    assert!(summary.stdout.contains("override_lane"), "{}", summary.stdout);
+
+    let export_ov = daemon.dir.join("lanes-overrides.jsonl");
+    let res_ov = daemon.run(&["decide", "audit", "--overrides-only", "--export", export_ov.to_str().unwrap(), "--json"]);
+    assert_eq!(res_ov.code, 0, "{}", res_ov.stderr);
+    let parsed_ov: Value = serde_json::from_str(&res_ov.stdout).unwrap();
+    assert_eq!(parsed_ov["total"], 2);
+    assert_eq!(parsed_ov["overrides"], 1);
+    assert_eq!(parsed_ov["export"]["rows"], 1);
+    assert_eq!(parsed_ov["export"]["overrides"], 1);
+    assert_eq!(std::fs::metadata(&export_ov).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let lines: Vec<Value> = std::fs::read_to_string(&export_ov).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["task"], "lanes");
+    assert_eq!(lines[0]["owner_outcome"], "override_lane");
+    assert_eq!(lines[0]["label_source"], "owner_override");
+    assert_eq!(lines[0]["targets"]["lane"]["choice"], "new");
+    assert_eq!(lines[0]["targets"]["route"]["choice"], "cloud");
+
+    // Exporting without --overrides-only includes all routed entries.
+    let export_all = daemon.dir.join("lanes-all.jsonl");
+    let res_all = daemon.run(&["decide", "audit", "--export", export_all.to_str().unwrap(), "-q"]);
+    assert_eq!((res_all.code, res_all.stdout.as_str()), (0, "2\n"), "{}", res_all.stderr);
+    assert_eq!(std::fs::read_to_string(&export_all).unwrap().lines().count(), 2);
+
+    // Clear resets the ring buffer.
+    let cleared = daemon.run(&["decide", "audit", "--clear"]);
+    assert_eq!((cleared.code, cleared.stdout.as_str()), (0, "Cleared 2 lane-routing audit entries.\n"), "{}", cleared.stderr);
+
+    // Invalid flag combinations fail offline with exit 2.
+    assert_eq!(daemon.run(&["decide", "audit", "--clear", "--overrides-only"]).code, 2);
+    assert_eq!(daemon.run(&["decide", "audit", "--batch"]).code, 2);
+    assert_eq!(daemon.run(&["decide", "audit", "extra"]).code, 2);
 }
 
 #[test]

@@ -111,6 +111,8 @@ enum Route {
     InstructionsGet,
     InstructionsPut,
     Decide,
+    DecideAuditGet,
+    DecideAuditDelete,
     Messages,
     Events,
     ForYouProxy,
@@ -182,6 +184,7 @@ routes! {
     ["api", "ghost", "decision-model"] => { "PUT" => Matched::Found(Route::DecisionModelPut) },
     ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
     ["api", "decide"] => { "POST" => Matched::Found(Route::Decide) },
+    ["api", "decide", "audit"] => { "GET" => Matched::Found(Route::DecideAuditGet), "DELETE" => Matched::Found(Route::DecideAuditDelete) },
     ["api", "messages"] => { "POST" => Matched::Found(Route::Messages) },
     ["api", "events"] => { "GET" => Matched::Found(Route::Events) },
     ["api", "inbox"] => { "GET" => Matched::Found(Route::ForYouProxy) },
@@ -527,6 +530,14 @@ impl Shared {
                 let response = host.decide(&request, &abort)?;
                 let encoded = response.to_http_json(request.batch).map_err(|error| GhostError::new("decision_failed", error, 502))?;
                 ok(encoded)
+            }
+            Route::DecideAuditGet => {
+                let entries: Vec<Value> = host.lane_decision_audit().iter().map(crate::lanes::LaneAuditEntry::to_json).collect();
+                ok(json!({ "total": entries.len(), "entries": entries }))
+            }
+            Route::DecideAuditDelete => {
+                let cleared = host.clear_lane_decision_audit();
+                ok(json!({ "ok": true, "cleared": cleared }))
             }
             // Fail before any byte of the stream, so the client sees a real status
             // code rather than an SSE error event it has to unwrap.
