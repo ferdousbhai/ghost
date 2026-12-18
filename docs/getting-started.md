@@ -23,7 +23,7 @@ echo "8be5d6b8da29e9217aacd4fb19c8a857366a056e2e9b855ea41aadd339e01c17  install.
 
 Installs from Omarchy's repo if current, else builds Omarchy's recipe locally with `makepkg` (so `omarchy update` takes over afterwards), and enables `ghostd.service`. To run from a source checkout instead, see [docs/self-maintenance.md](self-maintenance.md).
 
-## 2. Start `ghostd` (and optional standalone `foryou`)
+## 2. Start `ghostd` (and optional standalone `for-you`)
 
 Start the daemon directly:
 
@@ -36,21 +36,21 @@ ghost status
 - On first start, `ghostd` mints a mode-`0600` bearer token at `~/.local/state/ghost/api-token` (`ghostd api-token` prints it; delete + restart to rotate) and seeds `~/.local/share/ghost/instructions.md`.
 - Bind `ghost-bar` in `~/.config/hypr/bindings.lua`, e.g. `o.bind("ALT + G", "Ghost", "ghost-bar")`.
 
-For cross-app **For you** triage (watchers, pollers, bar inbox widget, 1-click reversible actions, Undo ledger) and guided setup, install standalone [foryou](https://github.com/ferdousbhai/foryou) and run `foryou setup` (or `foryou setup --import-ghost` if migrating an existing `~/.config/ghost/config.json`). When `foryoud` is running on loopback, `ghostd` automatically reads curated `<for-you>` context on non-cloud turns and proxies `/api/for-you*` for `summonghost.com`.
+For cross-app **For you** triage (watchers, pollers, bar inbox widget, 1-click reversible actions, Undo ledger) and guided setup, install standalone [for-you](https://github.com/ferdousbhai/for-you) and run `for-you setup` (or `for-you setup --import-ghost` if migrating an existing `~/.config/ghost/config.json`). When `for-youd` is running on loopback, `ghostd` automatically reads curated `<for-you>` context on non-cloud turns and proxies `/api/for-you*` for `summonghost.com`.
 
 ## 3. Models and decision engine
 
 - **Conversational turns**: automatic default walks `modelOrder` (default `local -> agy -> claude -> codex`), skipping runtimes exhausted in Omarchy usage state and failing over live on quota rejections. Inspect/pin with `ghost model list`, `ghost model <target>` (`local`, `local/<recipe>`, `llama.cpp/<id>`, `agy`, `claude`, `codex`, `<runtime>/<id>`, or `default`), `ghost model order ...`, or the bar widget right-click menu.
 - **Decision model (lane/privacy routing + `ghost decide`)**: independent of `model`; never falls back to cloud silently.
-  - Local (default): run `omarchy models use ghost-decision-0.8b` (or `foryou setup --decision local --yes`, which delegates to `omarchy-local-ai` on CPU; both `ghostd` and `foryoud` auto-discover it from `omarchy-local-ai`'s `status.json`, or from `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`).
-  - Cloud alternative (works anywhere, no `omarchy-local-ai` required): set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key` / `~/.config/foryou/gemini-api-key`) and run `ghost decide model google/gemini-decision-2` (or configure via `foryou setup --decision google`).
+  - Local (default): run `omarchy models use ghost-decision-0.8b` (or `for-you setup --decision local --yes`, which delegates to `omarchy-local-ai` on CPU; both `ghostd` and `for-youd` auto-discover it from `omarchy-local-ai`'s `status.json`, or from `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`).
+  - Cloud alternative (works anywhere, no `omarchy-local-ai` required): set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key` / `~/.config/for-you/gemini-api-key`) and run `ghost decide model google/gemini-decision-2` (or configure via `for-you setup --decision google`).
   - List reachable models with `ghost decide model list`.
 
 ## 4. Data and notes
 
 - **Shared memory**: XDG Documents (`~/Documents`) holds `Notes/` (plain Markdown, both yours and Ghost's memory) and `Reminders/` (`- [ ]` checklists). Ghost never indexes or injects these; it reads them on demand (`ghost help memory`). Uninstalling Ghost or running `ghost new --yes` leaves Documents untouched.
 - **Product skills**: Ghost sees `~/.agents/skills` automatically (`ghost help products`, `ghost help setup`). On first conversation it offers to connect your accounts; sign-in prompts run in a terminal window Ghost does not read.
-- **Cross-app watchers and For you**: managed by standalone [foryou](https://github.com/ferdousbhai/foryou) (`~/.config/foryou/config.json`). Ghost still tolerates legacy `events`, `sources`, and `forYou` keys in `~/.config/ghost/config.json` until migrated with `foryou setup --import-ghost`.
+- **Cross-app watchers and For you**: managed by standalone [for-you](https://github.com/ferdousbhai/for-you) (`~/.config/for-you/config.json`). Ghost still tolerates legacy `events`, `sources`, and `forYou` keys in `~/.config/ghost/config.json` until migrated with `for-you setup --import-ghost`.
 
 ## 5. Daily use (bar and CLI)
 
@@ -84,7 +84,7 @@ ghost new --yes                               # moves conversation/ to Trash
 |---|---|
 | `~/.local/share/ghost/` | Ghost home: `instructions.md`, `conversation/` (log, attachments, session sidecars, `.lanes.json`) |
 | `~/.config/ghost/config.json` | Optional config (`port`, `home`, `remote`, `model`, `modelOrder`, `decisionModel`, `ghost`). Unknown keys or bad JSON error out. |
-| `~/.config/ghost/gemini-api-key` | Optional mode-`0600` API key for `google/gemini-decision-2` (falls back to `~/.config/foryou/gemini-api-key`) |
+| `~/.config/ghost/gemini-api-key` | Optional mode-`0600` API key for `google/gemini-decision-2` (falls back to `~/.config/for-you/gemini-api-key`) |
 | `~/.local/state/ghost/api-token` | Daemon bearer token (mode `0600`) |
 | `~/.local/state/ghost/push.json` | Subscribed Web Push devices and keys |
 

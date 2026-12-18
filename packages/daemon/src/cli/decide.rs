@@ -53,7 +53,7 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
         }
         _ if *model == Value::Bool(false) => {
             format!(
-                "No decision model on {place}: run `omarchy models use ghost-decision-0.8b` (`foryou setup --decision local`) or use cloud `google/gemini-decision-2`."
+                "No decision model on {place}: run `omarchy models use ghost-decision-0.8b` (`for-you setup --decision local`) or use cloud `google/gemini-decision-2`."
             )
         }
         (_, name) => {
@@ -85,7 +85,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
     ctx.emit(&json!({ "models": models, "latest": latest }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No decision models found. Run `omarchy models use ghost-decision-0.8b` (`foryou setup --decision local`), set `LLAMA_DECISION_BASE_URL`, or configure `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),
+                human: "No decision models found. Run `omarchy models use ghost-decision-0.8b` (`for-you setup --decision local`), set `LLAMA_DECISION_BASE_URL`, or configure `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),
                 quiet: String::new(),
             };
         }
@@ -297,7 +297,7 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
     if !ctx.parsed.positionals.is_empty() {
         return Err(CliError::usage(format!(
-            "ghost decide does not take positional \"{}\"; use `ghost decide model ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin (for triage audit/export, run `foryou decide audit`).",
+            "ghost decide does not take positional \"{}\"; use `ghost decide model ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin (for triage audit/export, run `for-you decide audit`).",
             ctx.parsed.positionals[0]
         )));
     }

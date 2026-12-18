@@ -144,7 +144,7 @@ impl AssistantPart {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     FollowUp,
-    /// What arrived from standalone `foryoud` (`<for-you>` / `<inbox>`), handed to the ghost with the next message.
+    /// What arrived from standalone `for-youd` (`<for-you>` / `<inbox>`), handed to the ghost with the next message.
     Inbox,
 }
 

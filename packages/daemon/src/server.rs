@@ -559,7 +559,7 @@ impl Shared {
                     }))),
                 }
             }
-            // Pass through `/api/for-you*` and `/api/inbox` to standalone `foryoud` so remote clients
+            // Pass through `/api/for-you*` and `/api/inbox` to standalone `for-youd` so remote clients
             // (`summonghost.com`) keep their For you drawer over Ghost's single Tailscale Serve port.
             Route::ForYouProxy => {
                 let body = if context.request.method == "POST" {
@@ -574,7 +574,7 @@ impl Shared {
                     context.request.path.as_str()
                 };
                 let abort = caller_gone(responder);
-                let (status, value) = host.foryou().proxy(&context.request.method, target, body.as_deref(), &abort)?;
+                let (status, value) = host.for_you().proxy(&context.request.method, target, body.as_deref(), &abort)?;
                 Ok(Reply::Json(status, value))
             }
             Route::Events => {

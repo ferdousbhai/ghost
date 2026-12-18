@@ -343,8 +343,8 @@ struct Inner {
     wake: std::sync::Condvar,
     /// The owner's documents, the ghost's notes among them, as last seen (`changes.rs`): made at the first pass.
     watch: Mutex<Option<crate::changes::Watch>>,
-    /// Thin loopback bridge to standalone `foryoud` (`foryou_client.rs`).
-    foryou: crate::foryou_client::ForYouClient,
+    /// Thin loopback bridge to standalone `for-youd` (`for_you_client.rs`).
+    for_you: crate::for_you_client::ForYouClient,
 }
 
 #[derive(Clone)]
@@ -479,7 +479,7 @@ fn error_event(reason: &str, message: &str) -> Value {
 impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;
-        let foryou = crate::foryou_client::ForYouClient::new(env.clone(), options.owner_home.clone());
+        let for_you = crate::for_you_client::ForYouClient::new(env.clone(), options.owner_home.clone());
         let host = Self {
             inner: Arc::new(Inner {
                 ghost: options.ghost,
@@ -497,7 +497,7 @@ impl ConversationHost {
                 log_cache: Mutex::new(LogCache::default()),
                 wake: std::sync::Condvar::new(),
                 watch: Mutex::new(None),
-                foryou,
+                for_you,
             }),
         };
         if let Some(answerer) = host.inner.answerer.clone() {
@@ -606,9 +606,9 @@ impl ConversationHost {
         Ok(())
     }
 
-    /// Bridge to the standalone `foryoud` daemon (`https://github.com/ferdousbhai/foryou`).
-    pub fn foryou(&self) -> &crate::foryou_client::ForYouClient {
-        &self.inner.foryou
+    /// Bridge to the standalone `for-youd` daemon (`https://github.com/ferdousbhai/for-you`).
+    pub fn for_you(&self) -> &crate::for_you_client::ForYouClient {
+        &self.inner.for_you
     }
 
     fn decide_internal(
@@ -1188,12 +1188,12 @@ impl ConversationHost {
                 state.lanes.observe_start(&dir, lane, &text, route, &running_ids, now);
                 state.lanes.other_lanes_context(&dir, lane, route, now)
             };
-            // When standalone `foryoud` is running on loopback, ask it for curated `<for-you>`/`<inbox>` context.
+            // When standalone `for-youd` is running on loopback, ask it for curated `<for-you>`/`<inbox>` context.
             // Skip injecting personal context on turns explicitly privacy-split to `Cloud`.
             let mut arrived_prefix: Option<String> = None;
             if origin.is_none()
                 && route != RoutePreference::Cloud
-                && let Some(arrived) = self.inner.foryou.turn_context(&text, mark_reviewed, abort)
+                && let Some(arrived) = self.inner.for_you.turn_context(&text, mark_reviewed, abort)
             {
                 self.append_entries(&[LogEntry::user_on_lane(arrived.clone(), Some(Origin::Inbox), lane)])?;
                 arrived_prefix = Some(arrived);
@@ -1628,7 +1628,7 @@ impl ConversationHost {
                         }
                     }
                     for (app, sub) in mutated_source_apps(cmd) {
-                        self.inner.foryou.wake(Some(app), sub);
+                        self.inner.for_you.wake(Some(app), sub);
                     }
                 }
                 // What the command did to the owner's documents and the ghost's own is shown where it happened: the

@@ -145,6 +145,16 @@ impl Hold {
     }
 }
 
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(file) = &self._file {
+            // Explicitly unlock so a concurrent fork() in another thread before exec() cannot linger the hold.
+            // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `self`.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
 impl Engine {
     pub fn new(home: &Path, env: Env) -> Self {
         Self {

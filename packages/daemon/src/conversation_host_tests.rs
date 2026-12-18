@@ -1084,16 +1084,16 @@ fn state_file_reports_when_a_newer_binary_is_on_disk() {
     assert_eq!(stored(&file).unwrap()["restartNeeded"], true);
 }
 
-// When standalone `foryoud` is running on loopback, curated context from `POST /api/context`
+// When standalone `for-youd` is running on loopback, curated context from `POST /api/context`
 // is handed to the ghost with the owner's next non-cloud message as role `inbox`.
 #[test]
-fn what_arrived_from_foryoud_is_handed_to_the_ghost_with_the_owners_next_message() {
+fn what_arrived_from_for_youd_is_handed_to_the_ghost_with_the_owners_next_message() {
     use crate::http::Server;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let home = Scratch::new();
-    let token_path = home.root.join("state/foryou/api-token");
+    let token_path = home.root.join("state/for-you/api-token");
     let (token, _) = crate::token::ensure_api_token(&token_path).unwrap();
     let expected_auth = format!("Bearer {token}");
     let calls_seen = Arc::new(AtomicUsize::new(0));
@@ -1115,14 +1115,14 @@ fn what_arrived_from_foryoud_is_handed_to_the_ghost_with_the_owners_next_message
     let fake = Fake::new(replies(&["Hello.", "Booked.", "Nothing new."]));
     let mut opts = home.options(Some(fake.clone()));
     opts.env.insert("XDG_STATE_HOME".into(), home.root.join("state").display().to_string());
-    opts.env.insert("FORYOUD_PORT".into(), server.address.port().to_string());
+    opts.env.insert("FOR_YOU_PORT".into(), server.address.port().to_string());
     let host = ConversationHost::new(opts);
 
     // Nothing arrived: a turn is handed the owner's words alone.
     turn(&host, "hello");
     assert_eq!(fake.calls()[0].prompt, "hello");
 
-    // Context returned by `foryoud` is prepended and logged as role `inbox`.
+    // Context returned by `for-youd` is prepended and logged as role `inbox`.
     turn(&host, "book the boat");
     assert_eq!(fake.calls()[1].prompt, format!("{arrived}\n\nbook the boat"));
     let transcript = host.read_transcript(None, None).unwrap();

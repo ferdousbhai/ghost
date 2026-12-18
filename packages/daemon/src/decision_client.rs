@@ -111,6 +111,17 @@ impl OmarchyHold {
     }
 }
 
+impl Drop for OmarchyHold {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        if let Some(file) = &self._file {
+            // Explicitly unlock so a concurrent fork() in another thread before exec() cannot linger the hold.
+            // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `self`.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedUrl {
     pub(crate) tls: bool,
@@ -257,7 +268,7 @@ fn google_base_url(_env: &Env) -> String {
 }
 
 /// Resolve the Google API key from env (`GEMINI_API_KEY`, `GOOGLE_API_KEY`),
-/// `~/.config/ghost/gemini-api-key`, or `~/.config/foryou/gemini-api-key`.
+/// `~/.config/ghost/gemini-api-key`, or `~/.config/for-you/gemini-api-key`.
 pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
     for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
         if let Some(val) = var(env, key).and_then(valid_api_key) {
@@ -265,7 +276,7 @@ pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
         }
     }
     let cfg = base_dir(env, Base::Config, home);
-    for dir in ["ghost", "foryou"] {
+    for dir in ["ghost", "for-you"] {
         let key_file = cfg.join(dir).join("gemini-api-key");
         if let Ok(Some(text)) = crate::private_file::read_text(&key_file)
             && let Some(val) = valid_api_key(&text)

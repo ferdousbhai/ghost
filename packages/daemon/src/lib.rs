@@ -19,7 +19,7 @@ mod decision;
 mod decision_client;
 pub mod env;
 mod error;
-mod foryou_client;
+mod for_you_client;
 pub mod ghosts;
 mod help_guides;
 mod help_topics;

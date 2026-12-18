@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 pub const MAX_DECIDE_BODY_BYTES: usize = 4 * 1_048_576;
 
 /// What a decision request fails with when neither a local nor a cloud decision model is available.
-pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: run `omarchy models use ghost-decision-0.8b` (or `foryou setup --decision local`) for the local model, or use cloud `google/gemini-decision-2` (`ghost decide model list` shows available models).";
+pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: run `omarchy models use ghost-decision-0.8b` (or `for-you setup --decision local`) for the local model, or use cloud `google/gemini-decision-2` (`ghost decide model list` shows available models).";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionItem {

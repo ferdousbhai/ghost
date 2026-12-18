@@ -1,12 +1,12 @@
-//! Thin loopback HTTP bridge to a standalone `foryoud` daemon (`https://github.com/ferdousbhai/foryou`).
+//! Thin loopback HTTP bridge to a standalone `for-youd` daemon (`https://github.com/ferdousbhai/for-you`).
 //!
-//! When `foryoud` is running on this machine, `ghostd` uses it to:
+//! When `for-youd` is running on this machine, `ghostd` uses it to:
 //! 1. Fetch curated `<for-you>` (or fallback `<inbox>`) context for non-cloud turns (`POST /api/context`).
 //! 2. Wake affected source pollers immediately after mutating CLI tool calls (`POST /api/wake`).
 //! 3. Proxy `/api/for-you*` and `/api/inbox` so `summonghost.com` keeps its For you drawer over
 //!    Ghost's single Tailscale Serve port.
 //!
-//! When `foryoud` is not installed or stopped, every call degrades cleanly without blocking turns.
+//! When `for-youd` is not installed or stopped, every call degrades cleanly without blocking turns.
 use crate::abort::Abort;
 use crate::env::{Env, var};
 use crate::error::GhostError;
@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
-const DEFAULT_FORYOU_PORT: u16 = 7719;
+const DEFAULT_FOR_YOU_PORT: u16 = 7719;
 const CONTEXT_TIMEOUT: Duration = Duration::from_secs(8);
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 const WAKE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -36,9 +36,9 @@ impl ForYouClient {
     }
 
     fn resolve_endpoint(&self) -> Option<(SocketAddr, String)> {
-        let token_path = match var(&self.env, "FORYOUD_API_TOKEN_FILE") {
+        let token_path = match var(&self.env, "FOR_YOU_API_TOKEN_FILE") {
             Some(path) => expand_home(path, &self.home),
-            None => base_dir(&self.env, Base::State, &self.home).join("foryou").join("api-token"),
+            None => base_dir(&self.env, Base::State, &self.home).join("for-you").join("api-token"),
         };
         let token = read_api_token(&token_path).ok().flatten()?;
         let port = self.resolve_port();
@@ -46,15 +46,15 @@ impl ForYouClient {
     }
 
     fn resolve_port(&self) -> u16 {
-        if let Some(raw) = var(&self.env, "FORYOUD_PORT")
+        if let Some(raw) = var(&self.env, "FOR_YOU_PORT")
             && let Ok(port) = raw.parse::<u16>()
             && port > 0
         {
             return port;
         }
-        let cfg_path = match var(&self.env, "FORYOUD_CONFIG") {
+        let cfg_path = match var(&self.env, "FOR_YOU_CONFIG") {
             Some(path) => expand_home(path, &self.home),
-            None => base_dir(&self.env, Base::Config, &self.home).join("foryou").join("config.json"),
+            None => base_dir(&self.env, Base::Config, &self.home).join("for-you").join("config.json"),
         };
         if let Ok(Some(text)) = crate::private_file::read_text(&cfg_path)
             && let Ok(parsed) = serde_json::from_str::<Value>(&text)
@@ -63,7 +63,7 @@ impl ForYouClient {
         {
             return port;
         }
-        DEFAULT_FORYOU_PORT
+        DEFAULT_FOR_YOU_PORT
     }
 
     fn call_endpoint(
@@ -83,7 +83,7 @@ impl ForYouClient {
         let (status, _, text) = send_pooled_text(Address::Socket(addr), method, target, &headers, body, Some(timeout), abort, MAX_RESPONSE_BYTES + 1)
             .map_err(|e| Some(e.to_string()))?;
         if text.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(Some("foryoud response exceeded size cap".to_string()));
+            return Err(Some("for-youd response exceeded size cap".to_string()));
         }
         let parsed = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
         Ok((status, parsed))
@@ -103,7 +103,7 @@ impl ForYouClient {
         Self::call_endpoint(addr, &token, method, target, body, timeout, abort)
     }
 
-    /// Ask `foryoud` for curated `<for-you>` / `<inbox>` context to inject into a non-cloud turn.
+    /// Ask `for-youd` for curated `<for-you>` / `<inbox>` context to inject into a non-cloud turn.
     pub fn turn_context(&self, prompt: &str, mark_reviewed: bool, abort: &Abort) -> Option<String> {
         let payload = serde_json::to_vec(&json!({ "prompt": prompt, "markReviewed": mark_reviewed })).ok()?;
         let (status, body) = self.call("POST", "/api/context", Some(&payload), CONTEXT_TIMEOUT, Some(abort)).ok()?;
@@ -113,7 +113,7 @@ impl ForYouClient {
         body.get("block").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
     }
 
-    /// Fire-and-forget notification telling `foryoud` to refresh pollers affected by a mutating CLI call.
+    /// Fire-and-forget notification telling `for-youd` to refresh pollers affected by a mutating CLI call.
     pub fn wake(&self, app: Option<&str>, subcommand: Option<&str>) {
         let Some((addr, token)) = self.resolve_endpoint() else {
             return;
@@ -126,13 +126,13 @@ impl ForYouClient {
         });
     }
 
-    /// Pass through `/api/for-you*` and `/api/inbox` to `foryoud` so remote clients (`summonghost.com`)
+    /// Pass through `/api/for-you*` and `/api/inbox` to `for-youd` so remote clients (`summonghost.com`)
     /// keep their For you drawer over Ghost's single Tailscale Serve port.
     pub fn proxy(&self, method: &str, target: &str, body: Option<&[u8]>, abort: &Abort) -> Result<(u16, Value), GhostError> {
         match self.call(method, target, body, PROXY_TIMEOUT, Some(abort)) {
             Ok((status, value)) => Ok((status, value)),
             Err(_) => {
-                // Read-only views degrade to an empty snapshot when `foryoud` is not installed or stopped.
+                // Read-only views degrade to an empty snapshot when `for-youd` is not installed or stopped.
                 let path = target.split('?').next().unwrap_or(target);
                 if method == "GET" && path == "/api/for-you" {
                     let is_refresh = target.contains("refresh=1") || target.contains("refresh=true");
@@ -155,8 +155,8 @@ impl ForYouClient {
                     return Ok((200, json!({ "actions": [] })));
                 }
                 Err(GhostError::new(
-                    "foryou_unavailable",
-                    "foryoud is not running; install foryou (https://github.com/ferdousbhai/foryou) and start `foryoud.service`.",
+                    "for_you_unavailable",
+                    "for-youd is not running; install for-you (https://github.com/ferdousbhai/for-you) and start `for-youd.service`.",
                     503,
                 ))
             }
@@ -172,8 +172,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn degrades_gracefully_when_foryoud_is_absent_and_round_trips_when_running() {
-        let dir = std::env::temp_dir().join(format!("ghost-foryou-client-{}", crate::random::uuid()));
+    fn degrades_gracefully_when_for_youd_is_absent_and_round_trips_when_running() {
+        let dir = std::env::temp_dir().join(format!("ghost-for-you-client-{}", crate::random::uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut env = Env::new();
         env.insert("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned());
@@ -187,10 +187,10 @@ mod tests {
         let (st_in, inbox) = offline.proxy("GET", "/api/inbox", None, &Abort::new()).unwrap();
         assert_eq!((st_in, inbox["watching"].as_bool()), (200, Some(false)));
         let err = offline.proxy("POST", "/api/for-you/done", Some(b"{\"id\":\"x\"}"), &Abort::new()).unwrap_err();
-        assert_eq!((err.status, err.code.as_str()), (503, "foryou_unavailable"));
+        assert_eq!((err.status, err.code.as_str()), (503, "for_you_unavailable"));
 
-        // Stand-in foryoud server with bearer auth.
-        let token_path = dir.join("state/foryou/api-token");
+        // Stand-in for-youd server with bearer auth.
+        let token_path = dir.join("state/for-you/api-token");
         let (token, _) = ensure_api_token(&token_path).unwrap();
         let expected_auth = format!("Bearer {token}");
         let seen = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -212,7 +212,7 @@ mod tests {
         })
         .unwrap();
 
-        env.insert("FORYOUD_PORT".into(), server.address.port().to_string());
+        env.insert("FOR_YOU_PORT".into(), server.address.port().to_string());
         let online = ForYouClient::new(env, dir.clone());
         let block = online.turn_context("check mail", false, &Abort::new());
         assert_eq!(block.as_deref(), Some("<for-you>\nmail · Hi\n</for-you>"));

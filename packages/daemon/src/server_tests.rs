@@ -524,11 +524,11 @@ fn decision_model_choice_and_decide_route_work_with_batch_usage_and_live_turns()
 }
 
 #[test]
-fn for_you_and_inbox_routes_proxy_to_foryoud_and_degrade_when_offline() {
+fn for_you_and_inbox_routes_proxy_to_for_youd_and_degrade_when_offline() {
     use crate::http::Server;
     use std::net::{Ipv4Addr, SocketAddr};
 
-    // Offline `foryoud`: read routes return empty snapshots; mutations return 503 `foryou_unavailable`.
+    // Offline `for-youd`: read routes return empty snapshots; mutations return 503 `for_you_unavailable`.
     let offline = Daemon::start();
     let feed = offline.get("/api/for-you");
     assert_eq!((feed.status, feed.json()["items"].as_array().unwrap().len(), feed.json()["unavailable"].as_bool()), (200, 0, Some(true)));
@@ -537,9 +537,9 @@ fn for_you_and_inbox_routes_proxy_to_foryoud_and_degrade_when_offline() {
     let actions = offline.get("/api/for-you/actions");
     assert_eq!((actions.status, actions.json()["actions"].as_array().unwrap().len()), (200, 0));
     let done_err = offline.post("/api/for-you/done", &json!({ "id": "worker:ci-fix" }));
-    assert_eq!((done_err.status, done_err.code()), (503, "foryou_unavailable".to_string()));
+    assert_eq!((done_err.status, done_err.code()), (503, "for_you_unavailable".to_string()));
 
-    // Stand-in `foryoud` server: `ghostd` forwards GET/POST routes cleanly with `foryoud`'s bearer token.
+    // Stand-in `for-youd` server: `ghostd` forwards GET/POST routes cleanly with `for-youd`'s bearer token.
     let srv = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
         let raw = req.read_optional_body(64 * 1024).unwrap_or_default();
         match (req.method.as_str(), req.path.as_str()) {
@@ -553,11 +553,11 @@ fn for_you_and_inbox_routes_proxy_to_foryoud_and_degrade_when_offline() {
     })
     .unwrap();
 
-    let token_path = offline.root.join(".state/foryou/api-token");
+    let token_path = offline.root.join(".state/for-you/api-token");
     let _ = crate::token::ensure_api_token(&token_path).unwrap();
-    let foryou_cfg = offline.root.join(".config/foryou/config.json");
-    std::fs::create_dir_all(foryou_cfg.parent().unwrap()).unwrap();
-    std::fs::write(&foryou_cfg, json!({ "port": srv.address.port() }).to_string()).unwrap();
+    let for_you_cfg = offline.root.join(".config/for-you/config.json");
+    std::fs::create_dir_all(for_you_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&for_you_cfg, json!({ "port": srv.address.port() }).to_string()).unwrap();
 
     let proxied = offline.get("/api/for-you");
     assert_eq!((proxied.status, proxied.json()["items"][0]["id"].as_str()), (200, Some("worker:ci-fix")));
@@ -2116,9 +2116,9 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     daemon.fake.set_local_available(true);
     daemon.host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
 
-    // Stand-in `foryoud` serving a personal `<for-you>` item so we verify local turns receive it
+    // Stand-in `for-youd` serving a personal `<for-you>` item so we verify local turns receive it
     // while privacy-split Cloud turns withhold it completely.
-    let foryou_srv = crate::http::Server::start(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+    let for_you_srv = crate::http::Server::start(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
         let _ = req.read_optional_body(64 * 1024);
         match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/api/context") => {
@@ -2128,10 +2128,10 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
         }
     })
     .unwrap();
-    let _ = crate::token::ensure_api_token(&daemon.root.join(".state/foryou/api-token")).unwrap();
-    let foryou_cfg = daemon.root.join(".config/foryou/config.json");
-    std::fs::create_dir_all(foryou_cfg.parent().unwrap()).unwrap();
-    std::fs::write(&foryou_cfg, json!({ "port": foryou_srv.address.port() }).to_string()).unwrap();
+    let _ = crate::token::ensure_api_token(&daemon.root.join(".state/for-you/api-token")).unwrap();
+    let for_you_cfg = daemon.root.join(".config/for-you/config.json");
+    std::fs::create_dir_all(for_you_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&for_you_cfg, json!({ "port": for_you_srv.address.port() }).to_string()).unwrap();
 
     // 1. Confidential personal data question routes to Local on Turn 1.
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
@@ -2184,7 +2184,7 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     assert!(calls[0].prompt.contains("Private tax receipt") && calls[0].prompt.contains("<for-you>"), "{}", calls[0].prompt);
     assert!(!calls[1].prompt.contains("passport") && !calls[1].prompt.contains("Passport"), "{}", calls[1].prompt);
     assert!(!calls[1].prompt.contains("Private tax receipt") && !calls[1].prompt.contains("<for-you>"), "{}", calls[1].prompt);
-    foryou_srv.close();
+    for_you_srv.close();
 }
 
 #[test]

@@ -984,7 +984,7 @@ mod tests {
             DraftUpdate::Clear { app: "wacli".into(), id: Some("+1437/62819@s.whatsapp.net".into()) }
         );
         assert_eq!(
-            draft_updates("wacli draft send +1437/62819@s.whatsapp.net --rev 1 && foryou dismiss inbox:wa:1", r#"{"ok":true}"#,),
+            draft_updates("wacli draft send +1437/62819@s.whatsapp.net --rev 1 && for-you dismiss inbox:wa:1", r#"{"ok":true}"#,),
             vec![DraftUpdate::Clear { app: "wacli".into(), id: Some("+1437/62819@s.whatsapp.net".into()) }]
         );
         // Multi-line shell script with comment apostrophe, ANSI-C `$'...'` quote, unrelated JSON, and CRLF output still extracts the draft.

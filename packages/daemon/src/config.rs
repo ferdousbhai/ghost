@@ -168,8 +168,8 @@ struct ConfigFile {
 
 fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
-    // Legacy `events`, `sources`, and `forYou` keys moved to `foryou` (`~/.config/foryou/config.json`)
-    // and are silently accepted here so existing installs keep booting until migrated (`foryou setup --import-ghost`).
+    // Legacy `events`, `sources`, and `forYou` keys moved to `for-you` (`~/.config/for-you/config.json`)
+    // and are silently accepted here so existing installs keep booting until migrated (`for-you setup --import-ghost`).
     only_keys(file, &["port", "home", "remote", "model", "modelOrder", "decisionModel", "ghost", "events", "sources", "forYou"], "", shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
@@ -733,7 +733,7 @@ mod tests {
     }
 
     #[test]
-    fn tolerates_legacy_foryou_config_keys_without_failing() {
+    fn tolerates_legacy_for_you_config_keys_without_failing() {
         let (dir, env) = scratch(Some(json!({
             "port": 7000,
             "events": { "mail": ["cloudmail", "watch"] },

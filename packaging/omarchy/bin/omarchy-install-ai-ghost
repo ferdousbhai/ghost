@@ -54,4 +54,4 @@ echo "Or talk to your ghost from a terminal:  ghost say \"hello\"   (what answer
 echo "Is your ghost on another of your machines? Summon the bar, or run:  ghost use"
 
 echo ""
-echo "Optional: install foryou (https://github.com/ferdousbhai/foryou) and run  foryou setup  for cross-app For you triage and the local decision model."
+echo "Optional: install for-you (https://github.com/ferdousbhai/for-you) and run  for-you setup  for cross-app For you triage and the local decision model."

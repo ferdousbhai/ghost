@@ -3,7 +3,7 @@
 Always-on local AI daemon (`ghostd`, native Rust, zero Node.js) over your own local-first data: mail, chats, calendar, reminders, notes, and GitHub. Built for [Omarchy](https://omarchy.org).
 
 What sets Ghost apart:
-- **Pure-Rust decision engine + standalone For you integration**: shares a <1 GB local `ghost-decision-0.8b` CPU model (managed by `omarchy-local-ai` via `omarchy models use ghost-decision-0.8b`, or any `llama-server` via `LLAMA_DECISION_BASE_URL`) or cloud `google/gemini-decision-2` for lane/privacy routing and `ghost decide`, while optionally consuming cross-app **For you** triage from `foryoud` over loopback.
+- **Pure-Rust decision engine + standalone For you integration**: shares a <1 GB local `ghost-decision-0.8b` CPU model (managed by `omarchy-local-ai` via `omarchy models use ghost-decision-0.8b`, or any `llama-server` via `LLAMA_DECISION_BASE_URL`) or cloud `google/gemini-decision-2` for lane/privacy routing and `ghost decide`, while optionally consuming cross-app **For you** triage from `for-youd` over loopback.
 - **Quota-aware multi-runtime turns**: runs a pure-Rust five-tool local agent (`omarchy-local-ai` / `llama.cpp`) and Omarchy's installed CLIs (`agy` ACP, Claude Code `stream-json`, Codex `app-server`) in configurable `modelOrder` (`local -> agy -> claude -> codex`), skipping exhausted Omarchy quotas and failing over live.
 - **One continuous conversation, parallel execution lanes**: reached from the bottom-of-screen GTK4 bar (`ghost-bar`), terminal (`ghost`), or phone ([summonghost.com](https://summonghost.com) over Tailscale Serve); up to 3 lanes run concurrently without manual thread switching.
 - **Plain Markdown memory**: `Notes/` and `Reminders/` live in XDG Documents, owned by you (`Notes/` is never scanned or auto-injected; due `Reminders/` tasks surface in For you).
@@ -22,7 +22,7 @@ ghost say --aside "Quick unrelated check"
 | [docs/status.md](docs/status.md) | Current direction, proven vs unproven areas, compatibility notes |
 | [docs/mobile.md](docs/mobile.md) | Phone access and Web Push over Tailscale Serve |
 | [docs/self-maintenance.md](docs/self-maintenance.md) | Running from a checkout, canary testing, transient-unit restarts, rollback |
-| `packages/daemon/` | `ghostd` daemon + `ghost` CLI (HTTP/SSE, lanes, local/agy/claude/codex runtimes, decision engine, `foryoud` bridge) |
+| `packages/daemon/` | `ghostd` daemon + `ghost` CLI (HTTP/SSE, lanes, local/agy/claude/codex runtimes, decision engine, `for-youd` bridge) |
 | [packages/bar/README.md](packages/bar/README.md) | `ghost-bar` GTK4 layer-shell prompt/capsule (omui) and QA harness |
 | `packages/plugin/` | Omarchy shell bar icon, parallel working runs + open threads hover card (with Hand off / Close), settings card, and completion glow |
 | [packages/web/README.md](packages/web/README.md) | Static `summonghost.com` phone client (no backend) |

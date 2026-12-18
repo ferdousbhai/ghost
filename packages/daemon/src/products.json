@@ -12,13 +12,13 @@
       "note": "then follow [getting started](https://github.com/ferdousbhai/ghost/blob/master/docs/getting-started.md) to enable it"
     },
     {
-      "id": "foryou",
+      "id": "for-you",
       "need": "Local-first cross-app For you attention hub, reversible triage actions, and local decision model setup",
       "name": "For you",
-      "source": "https://github.com/ferdousbhai/foryou",
-      "cli": "foryou",
-      "skill": "foryou",
-      "install": "git clone https://github.com/ferdousbhai/foryou ~/src/foryou && cargo install --path ~/src/foryou --locked"
+      "source": "https://github.com/ferdousbhai/for-you",
+      "cli": "for-you",
+      "skill": "for-you",
+      "install": "git clone https://github.com/ferdousbhai/for-you ~/src/for-you && cargo install --path ~/src/for-you --locked"
     },
     {
       "id": "icloud",
@@ -48,7 +48,7 @@
       "id": "cloudmail",
       "need": "Email on your own domains, through Cloudflare",
       "name": "Cloudmail",
-      "source": "https://github.com/ferdousbhai/cloud-mail",
+      "source": "https://github.com/ferdousbhai/cloudmail",
       "cli": "cloudmail",
       "skill": "cloudmail",
       "install": "curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash",
