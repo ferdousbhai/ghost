@@ -724,7 +724,7 @@ fn refuses_a_malformed_verb_before_asking_the_daemon_anything() {
     assert!(daemon.seen().is_empty());
     assert_eq!(daemon.run(&["stop", "now"]).stderr, "ghost: Usage: ghost stop [--lane <id>] [--all] [--json] [-q]\n");
     assert_eq!(daemon.run(&["say"]).stderr, "ghost: Message text cannot be empty.\n");
-    assert_eq!(daemon.run(&["instructions", "edit"]).stderr, "ghost: ghost instructions takes `show` or `set <file>`\n");
+    assert_eq!(daemon.run(&["instructions", "edit"]).stderr, "ghost: ghost instructions takes `show`, `set <file>`, or `learn`\n");
     assert_eq!(daemon.run(&["show", "--limit", "many"]).stderr, "ghost: --limit must be a whole number.\n");
     assert!(daemon.seen().is_empty());
 }
@@ -1218,6 +1218,80 @@ fn prints_and_replaces_the_instructions_through_its_verb() {
 
     let refused = daemon.run(&["stop"]);
     assert_eq!((refused.code, refused.stderr.as_str()), (5, "ghost: Not found.\n"));
+}
+
+#[test]
+fn instructions_learn_runs_offline_validates_flags_and_persists_only_when_asked() {
+    let dir = scratch();
+    let data = dir.join("data");
+    let state = dir.join("state");
+    let conv_dir = data.join("ghost/conversation");
+    std::fs::create_dir_all(&conv_dir).unwrap();
+    let now = crate::clock::now_iso();
+    let line = json!({ "type": "user", "at": now, "text": "Wrong tone — always keep replies short and direct." });
+    std::fs::write(conv_dir.join(".conversation.jsonl"), format!("{line}\n")).unwrap();
+
+    let nobody = refusing();
+    let mut env = scratch_env(&dir, nobody.port);
+    env.insert("XDG_DATA_HOME".into(), data.display().to_string());
+    env.insert("XDG_STATE_HOME".into(), state.display().to_string());
+
+    // Read-only default works offline (no daemon) and never writes cursor.
+    let first = run_with(&["instructions", "learn", "--json"], &env, &dir, terminal());
+    assert_eq!((first.code, first.stderr.as_str()), (0, ""));
+    let parsed: Value = serde_json::from_str(&first.stdout).unwrap();
+    assert_eq!(parsed["cursorWritten"], json!(false));
+    assert_eq!(parsed["signals"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["readiness"]["signalsTotal"], json!(1));
+    assert_eq!(parsed["readiness"]["ready"], json!(false));
+    assert_eq!(parsed["readiness"]["urgency"], json!("none"));
+    assert_eq!(parsed["readiness"]["reason"], json!("insufficient_data"));
+    assert!(!state.join("ghost/learn-cursor.json").exists());
+
+    // `--min-signals 1` flips readiness to normal.
+    let min_one = run_with(&["instructions", "learn", "--min-signals", "1", "--json"], &env, &dir, terminal());
+    assert_eq!(min_one.code, 0);
+    let parsed_min: Value = serde_json::from_str(&min_one.stdout).unwrap();
+    assert_eq!(parsed_min["readiness"]["ready"], json!(true));
+    assert_eq!(parsed_min["readiness"]["urgency"], json!("normal"));
+
+    // `--reject` writes mode-0600 rejected_rules.jsonl and deduplicates cleanly.
+    let rej1 = run_with(&["instructions", "learn", "--reject", "- Never use emojis!", "--json"], &env, &dir, terminal());
+    assert_eq!((rej1.code, rej1.stderr.as_str()), (0, ""));
+    let rej_json: Value = serde_json::from_str(&rej1.stdout).unwrap();
+    assert_eq!(rej_json["written"], json!(true));
+    assert_eq!(rej_json["rejectedRules"].as_array().unwrap().len(), 1);
+    let rej_path = state.join("ghost/rejected_rules.jsonl");
+    assert_eq!(std::fs::metadata(&rej_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let rej_dup = run_with(&["instructions", "learn", "--reject", "never use emojis"], &env, &dir, terminal());
+    assert_eq!((rej_dup.code, rej_dup.stdout.as_str()), (0, "Already rejected (1 duplicate skipped).\n"));
+
+    // `--advance` writes mode-0600 cursor; next run returns 0 signals.
+    let adv = run_with(&["instructions", "learn", "--advance", "--json"], &env, &dir, terminal());
+    assert_eq!(adv.code, 0);
+    let adv_json: Value = serde_json::from_str(&adv.stdout).unwrap();
+    assert_eq!(adv_json["cursorWritten"], json!(true));
+    assert_eq!(adv_json["rejectedRules"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::metadata(state.join("ghost/learn-cursor.json")).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let after = run_with(&["instructions", "learn", "-q"], &env, &dir, terminal());
+    assert_eq!((after.code, after.stdout.as_str()), (0, "0\n"));
+
+    // Usage errors on invalid flags or arguments.
+    for bad in [
+        &["instructions", "learn", "extra"][..],
+        &["instructions", "show", "--advance"][..],
+        &["instructions", "learn", "--since", "not-a-date"][..],
+        &["instructions", "learn", "--max", "0"][..],
+        &["instructions", "learn", "--min-signals", "0"][..],
+        &["instructions", "learn", "--reject", "   "][..],
+    ] {
+        let out = run_with(bad, &env, &dir, terminal());
+        assert_eq!(out.code, 2, "{bad:?}: {}", out.stderr);
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

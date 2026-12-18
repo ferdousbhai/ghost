@@ -550,8 +550,71 @@ fn action_and_file(ctx: &Context, default: &str) -> (String, Option<String>) {
     (action, ctx.parsed.positionals.get(1).filter(|file| !file.is_empty()).cloned())
 }
 
-/// `ghost instructions [set <file>]`: print or replace `instructions.md` through the daemon's validating writer.
+fn instructions_learn_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
+    if ctx.parsed.positionals.len() > 1 {
+        return Err(CliError::usage("ghost instructions learn takes no extra arguments."));
+    }
+    let since_raw = ctx.parsed.string("since").map(str::to_string);
+    let since_ms = match since_raw.as_deref() {
+        Some(raw) => Some(
+            crate::clock::parse_rfc3339(raw)
+                .ok_or_else(|| CliError::usage(format!("Invalid --since timestamp \"{raw}\": expected ISO 8601 (e.g. 2026-12-01T00:00:00Z).")))?,
+        ),
+        None => None,
+    };
+    let max_opt = ctx.parsed.number("max")?;
+    let max_signals = match max_opt {
+        Some(0) => return Err(CliError::usage("--max must be at least 1.")),
+        Some(n) => usize::try_from(n).map_err(|_| CliError::usage("--max is too large."))?,
+        None => crate::learn::DEFAULT_MAX_SIGNALS,
+    };
+    let min_signals_opt = ctx.parsed.number("min-signals")?;
+    let min_signals = match min_signals_opt {
+        Some(0) => return Err(CliError::usage("--min-signals must be at least 1.")),
+        Some(n) => usize::try_from(n).map_err(|_| CliError::usage("--min-signals is too large."))?,
+        None => crate::learn::DEFAULT_MIN_SIGNALS,
+    };
+    let advance = ctx.parsed.boolean("advance");
+    let raw_rejects: Vec<String> = ctx.parsed.strings("reject").into_iter().map(str::to_string).collect();
+    for rule in &raw_rejects {
+        if crate::learn::normalize_rule(rule).is_empty() {
+            return Err(CliError::usage("--reject rule must not be empty."));
+        }
+    }
+
+    let paths = crate::learn::LearnPaths::discover(ctx.runtime.env, ctx.runtime.home);
+    let now_ms = crate::clock::now_ms();
+
+    // Standalone `--reject` mode when no scan/cursor flags are combined with it.
+    if !raw_rejects.is_empty() && since_ms.is_none() && !advance && max_opt.is_none() && min_signals_opt.is_none() {
+        let report = crate::learn::record_rejected_rules(&paths.rejected_rules_file(), &raw_rejects, now_ms).map_err(CliError::failure)?;
+        let payload = report.to_json();
+        ctx.emit(&payload, || Rendered::Secondary(report.render_human()));
+        return Ok(EXIT_SUCCESS);
+    }
+
+    if !raw_rejects.is_empty() {
+        crate::learn::record_rejected_rules(&paths.rejected_rules_file(), &raw_rejects, now_ms).map_err(CliError::failure)?;
+    }
+
+    let options = crate::learn::LearnOptions { since_ms, advance, max_signals, min_signals, now_ms };
+    let report = crate::learn::run_learn(&paths, &options).map_err(CliError::failure)?;
+    let payload = report.to_json();
+    let count = report.signals.len() + report.repeated_decisions.len();
+    ctx.emit(&payload, || Rendered::Both { human: report.render_human(), quiet: format!("{count}\n") });
+    Ok(EXIT_SUCCESS)
+}
+
+/// `ghost instructions [show | set <file> | learn ...]`: print or replace `instructions.md`, or mine feedback signals.
 pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
+    if ctx.parsed.positionals.first().map(String::as_str) == Some("learn") {
+        return instructions_learn_subcommand(ctx);
+    }
+    for flag in ["advance", "since", "reject", "max", "min-signals"] {
+        if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
+            return Err(CliError::usage(format!("--{flag} is only valid with `ghost instructions learn`.")));
+        }
+    }
     match action_and_file(ctx, "show") {
         (action, Some(_)) if action == "show" => Err(CliError::usage("ghost instructions show takes no further arguments")),
         (action, None) if action == "show" => {
@@ -565,7 +628,7 @@ pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
             ctx.emit(&body, || Rendered::Secondary("Instructions replaced.\n".to_string()));
             Ok(EXIT_SUCCESS)
         }
-        _ => Err(CliError::usage("ghost instructions takes `show` or `set <file>`")),
+        _ => Err(CliError::usage("ghost instructions takes `show`, `set <file>`, or `learn`")),
     }
 }
 

@@ -1380,7 +1380,7 @@ pub(crate) fn message_count(entry: &LogEntry) -> usize {
     }
 }
 
-fn parse_entry(bytes: &[u8]) -> Option<LogEntry> {
+pub(crate) fn parse_entry(bytes: &[u8]) -> Option<LogEntry> {
     if bytes.is_empty() {
         return None;
     }

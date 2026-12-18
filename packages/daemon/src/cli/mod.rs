@@ -265,12 +265,12 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "instructions",
-            "instructions [show|set <file>] [--json] [-q]",
-            "Print or replace the persona file.",
-            "ghost instructions set ./casper.md",
+            "instructions [show | set <file> | learn [--since <iso>] [--advance] [--reject <rule>] [--max <n>] [--min-signals <n>]] [--json] [-q]",
+            "Print or replace the persona file, or mine recent feedback signals to update it.",
+            "ghost instructions learn --json",
             (0, 2),
-            none,
-            none,
+            &["advance"],
+            &["since", "reject", "max", "min-signals"],
             commands::instructions_command,
         ),
         command(

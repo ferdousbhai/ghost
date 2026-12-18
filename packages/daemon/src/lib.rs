@@ -28,6 +28,7 @@ mod home;
 pub mod http;
 mod identity;
 mod lanes;
+mod learn;
 mod local_turn;
 mod log;
 mod omarchy_engine;
