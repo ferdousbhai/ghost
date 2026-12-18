@@ -889,7 +889,7 @@ function fillInbox(node, item) {
   }
   const start = raw.indexOf("<inbox>"), end = raw.lastIndexOf("</inbox>");
   const body = start >= 0 && end > start ? raw.slice(start + 1, end) : raw.filter((line) => !line.startsWith("These arrived"));
-  const more = body.at(-1)?.startsWith("and ") && body.at(-1)?.includes("ghost inbox");
+  const more = body.at(-1)?.startsWith("and ") && (body.at(-1)?.includes("foryou inbox") || body.at(-1)?.includes("ghost inbox"));
   const count = more ? body.length - 1 : body.length;
   note.append(el("summary", "", count === 1 ? "1 thing arrived while you were away" : count + " things arrived while you were away"), el("div", "thinking", body.join("\n")));
   node.replaceChildren(note);

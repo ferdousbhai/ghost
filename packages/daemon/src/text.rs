@@ -23,6 +23,32 @@ pub fn suffix(text: &str, count: usize) -> &str {
     text.char_indices().rev().nth(count - 1).map_or(text, |(at, _)| &text[at..])
 }
 
+/// Collapse control characters and runs of whitespace into single spaces, then trim to `max` characters.
+pub fn clean_line(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                space = true;
+            }
+        } else {
+            if space {
+                out.push(' ');
+                space = false;
+            }
+            out.push(ch);
+        }
+    }
+    if len(&out) <= max {
+        out
+    } else if max <= 1 {
+        prefix(&out, max).to_string()
+    } else {
+        format!("{}…", prefix(&out, max - 1).trim_end())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

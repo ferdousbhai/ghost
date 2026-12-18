@@ -263,9 +263,6 @@ struct State {
     shutting_down: bool,
     /// The requests to the model/decision models since ghostd started, and their tokens added up.
     spent: (u64, crate::turn::Usage),
-    /// Pending debounced ambient For you refresh triggered by arriving inbox/polled/posted items.
-    for_you_dirty: bool,
-    for_you_refreshing: bool,
     /// Number of passes currently executing inside `run_pass` (gates `watch.settle()` without startup race).
     running_passes: usize,
 }
@@ -346,12 +343,8 @@ struct Inner {
     wake: std::sync::Condvar,
     /// The owner's documents, the ghost's notes among them, as last seen (`changes.rs`): made at the first pass.
     watch: Mutex<Option<crate::changes::Watch>>,
-    /// What arrived for the owner while they were away (`inbox.rs`); None, this ghost watches nothing.
-    inbox: Mutex<Option<Arc<crate::inbox::Inbox>>>,
-    /// Wake handle for background `sources` pollers (`sources_poll.rs`), used for on-demand refresh and post-undo sync.
-    poll_control: Mutex<Option<crate::sources_poll::PollControl>>,
-    /// Decision-filtered For you feed (`for_you.rs`), kept in `for-you.json` inside the ghost home.
-    for_you: Arc<crate::for_you::ForYou>,
+    /// Thin loopback bridge to standalone `foryoud` (`foryou_client.rs`).
+    foryou: crate::foryou_client::ForYouClient,
 }
 
 #[derive(Clone)]
@@ -482,7 +475,7 @@ fn error_event(reason: &str, message: &str) -> Value {
 impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;
-        let for_you = Arc::new(crate::for_you::ForYou::open_with_logger(crate::for_you::path(&options.ghost.dir), Some(options.logger.clone())));
+        let foryou = crate::foryou_client::ForYouClient::new(env.clone(), options.owner_home.clone());
         let host = Self {
             inner: Arc::new(Inner {
                 ghost: options.ghost,
@@ -500,9 +493,7 @@ impl ConversationHost {
                 log_cache: Mutex::new(LogCache::default()),
                 wake: std::sync::Condvar::new(),
                 watch: Mutex::new(None),
-                inbox: Mutex::new(None),
-                poll_control: Mutex::new(None),
-                for_you,
+                foryou,
             }),
         };
         if let Some(answerer) = host.inner.answerer.clone() {
@@ -611,55 +602,9 @@ impl ConversationHost {
         Ok(())
     }
 
-    /// The inbox this ghost is handed from, set once as the daemon starts its watchers.
-    pub fn set_inbox(&self, inbox: Arc<crate::inbox::Inbox>) {
-        *self.inner.inbox.lock().unwrap() = Some(inbox);
-    }
-
-    pub fn inbox(&self) -> Option<Arc<crate::inbox::Inbox>> {
-        self.inner.inbox.lock().unwrap().clone()
-    }
-
-    /// Shared For you store (used by `sources_poll::watch` to update polled snapshots).
-    pub fn for_you_store(&self) -> Arc<crate::for_you::ForYou> {
-        self.inner.for_you.clone()
-    }
-
-    /// Connect the wakeable `sources` poller controller (`sources_poll.rs`).
-    pub fn set_poll_control(&self, control: crate::sources_poll::PollControl) {
-        *self.inner.poll_control.lock().unwrap() = Some(control);
-    }
-
-    fn poll_control(&self) -> Option<crate::sources_poll::PollControl> {
-        self.inner.poll_control.lock().unwrap().clone()
-    }
-
-    /// A polled source's snapshot changed (`sources_poll.rs`): refresh For you and notify clients.
-    pub fn sources_changed(&self) {
-        self.schedule_for_you_refresh();
-    }
-
-    /// Say how the ghost stands again: something arrived (`inbox.rs`).
-    pub fn arrived(&self) {
-        self.publish();
-        self.schedule_for_you_refresh();
-    }
-
-    /// Record an outbound message/screenshot sent by the owner (`inbox.rs`) so ambient For you
-    /// refreshes can auto-detect cross-source completions via local OCR + the decision model.
-    pub fn record_outbound(&self, activity: crate::inbox::OutboundActivity) {
-        if self.inner.for_you.record_outbound(activity) {
-            self.schedule_for_you_refresh();
-        }
-    }
-
-    fn documents_dir(&self) -> PathBuf {
-        crate::xdg::documents_dir(&self.inner.env, &self.inner.owner_home)
-    }
-
-    fn configured_sources(&self) -> std::collections::BTreeMap<String, crate::config::SourceConfig> {
-        let path = crate::config::config_path(&self.inner.env, &self.inner.owner_home);
-        crate::config::read_sources(&path).unwrap_or_default()
+    /// Bridge to the standalone `foryoud` daemon (`https://github.com/ferdousbhai/foryou`).
+    pub fn foryou(&self) -> &crate::foryou_client::ForYouClient {
+        &self.inner.foryou
     }
 
     fn decide_internal(
@@ -668,276 +613,6 @@ impl ConversationHost {
         abort: &Abort,
     ) -> std::result::Result<crate::decision::DecisionResponse, String> {
         self.decide(request, abort).map_err(|error| error.message)
-    }
-
-    /// Schedule one debounced background ambient For you refresh (scored when a decision model is active,
-    /// or fast local snapshot refresh otherwise).
-    fn schedule_for_you_refresh(&self) {
-        let mut state = self.inner.state.lock().unwrap();
-        if state.shutting_down {
-            return;
-        }
-        state.for_you_dirty = true;
-        if state.for_you_refreshing {
-            return;
-        }
-        state.for_you_refreshing = true;
-        drop(state);
-
-        let host = self.clone();
-        std::thread::spawn(move || {
-            let coalesce = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_millis(1200) };
-            loop {
-                std::thread::sleep(coalesce);
-                {
-                    let mut state = host.inner.state.lock().unwrap();
-                    if state.shutting_down {
-                        state.for_you_dirty = false;
-                        state.for_you_refreshing = false;
-                        return;
-                    }
-                    state.for_you_dirty = false;
-                }
-                let _ = host.refresh_for_you_cached(&Abort::new());
-                host.announce();
-                host.maybe_trigger_for_you_review();
-                let mut state = host.inner.state.lock().unwrap();
-                if !state.for_you_dirty || state.shutting_down {
-                    state.for_you_refreshing = false;
-                    return;
-                }
-            }
-        });
-    }
-
-    /// Refresh For you over the current in-memory snapshots (no external source re-poll).
-    fn refresh_for_you_cached(&self, abort: &Abort) -> crate::for_you::Snapshot {
-        let documents = self.documents_dir();
-        let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
-        let sources = self.configured_sources();
-        let has_decision = self.deciding().is_some();
-        let ctx = crate::for_you::RefreshContext {
-            documents: &documents,
-            inbox_items: &inbox_items,
-            sources: &sources,
-            env: &self.inner.env,
-            owner_home: &self.inner.owner_home,
-            has_decision_model: has_decision,
-        };
-        let (snapshot, err) = self.inner.for_you.refresh(&ctx, &|req, a| self.decide_internal(req, a), abort);
-        if let Some(error) = err {
-            self.inner.logger.warn("for-you decision pass failed", json!({ "error": error }));
-        }
-        snapshot
-    }
-
-    /// Force a fresh snapshot fetch across configured `sources` (bounded in parallel), then re-score For you.
-    pub fn refresh_for_you(&self, abort: &Abort) -> crate::for_you::Snapshot {
-        if let Some(control) = self.poll_control() {
-            control.refresh_all(abort, Duration::from_secs(15));
-        }
-        let snapshot = self.refresh_for_you_cached(abort);
-        self.announce();
-        snapshot
-    }
-
-    /// Launch a dedicated-lane review turn when `forYou.autoReviewAt` is configured and at least that many
-    /// filtered For you items wait with at least one unreviewed/changed item.
-    fn maybe_trigger_for_you_review(&self) {
-        let cfg_path = crate::config::config_path(&self.inner.env, &self.inner.owner_home);
-        let Ok(cfg) = crate::config::read_for_you_config(&cfg_path) else { return };
-        let Some(threshold) = cfg.auto_review_at else { return };
-        if self.answering().is_none() {
-            return;
-        }
-        {
-            let state = self.inner.state.lock().unwrap();
-            if state.shutting_down
-                || state.reserved
-                || state.active_question().is_some()
-                || state.active.len() >= crate::lanes::MAX_RUNNING_LANES
-                || state.active.values().any(|lane| lane.asked.contains("ghost help review"))
-            {
-                return;
-            }
-        }
-        let Some(claim) = self.inner.for_you.claim_auto_review(threshold, cfg.auto_review_cooldown) else { return };
-        let prompt = format!("For you has {} items waiting: follow `ghost help review`.", claim.count);
-        let opts = TurnOptions { aside: true, ..Default::default() };
-        match self.admit_turn_with_options(&prompt, opts, &Abort::new()) {
-            Ok(AdmitOutcome::Turn(admission)) => {
-                self.inner.logger.info(
-                    "auto-review triggered for waiting For you items",
-                    json!({ "count": claim.count, "newCount": claim.new_count, "threshold": threshold }),
-                );
-                std::thread::spawn(move || {
-                    admission.run(Arc::new(|_| {}));
-                });
-            }
-            Ok(AdmitOutcome::Queued { .. }) => unreachable!("queue_if_busy is false"),
-            Err(err) => {
-                self.inner.for_you.unclaim_auto_review(claim);
-                self.inner.logger.warn("auto-review skipped", json!({ "error": err.message }));
-            }
-        }
-    }
-
-    /// Current For you snapshot; refreshes once on first read or runs a full source refresh when `force_refresh` is set.
-    pub fn for_you(&self, force_refresh: bool, abort: &Abort) -> crate::for_you::Snapshot {
-        if force_refresh {
-            return self.refresh_for_you(abort);
-        }
-        let current = self.inner.for_you.snapshot();
-        if current.updated_at.is_none() {
-            let snap = self.refresh_for_you_cached(abort);
-            self.publish();
-            snap
-        } else {
-            current
-        }
-    }
-
-    /// Post a structured sub-agent, worker, or owner item into For you.
-    pub fn post_for_you(&self, item: crate::for_you::PostedItem) -> crate::for_you::PostedItem {
-        let saved = self.inner.for_you.post_item(item);
-        if self.deciding().is_some() {
-            self.schedule_for_you_refresh();
-        } else {
-            let _ = self.refresh_for_you_cached(&Abort::new());
-        }
-        self.announce();
-        saved
-    }
-
-    /// Dismiss (or restore with `undo`) an item from For you.
-    pub fn dismiss_for_you(&self, id: &str, undo: bool) -> bool {
-        let changed = self.inner.for_you.dismiss(id, undo);
-        if undo {
-            let _ = self.refresh_for_you_cached(&Abort::new());
-        }
-        self.announce();
-        changed
-    }
-
-    /// Snooze an item from For you for `hours` (or unsnooze with `undo: true`).
-    pub fn snooze_for_you(&self, id: &str, hours: f64, undo: bool) -> (bool, Option<i64>) {
-        if undo {
-            let changed = self.inner.for_you.snooze(id, None);
-            let _ = self.refresh_for_you_cached(&Abort::new());
-            self.announce();
-            (changed, None)
-        } else {
-            let until = crate::clock::now_ms().saturating_add((hours * 3_600_000.0).round() as i64);
-            let changed = self.inner.for_you.snooze(id, Some(until));
-            self.announce();
-            (changed, Some(until))
-        }
-    }
-
-    /// Mark any For you item done (ticks `- [ ]` -> `- [x]` for Markdown reminders, or clears any
-    /// item by fingerprint with an undoable `"done"` ledger entry) or restore it when `undo` is true.
-    pub fn complete_for_you(&self, id: &str, undo: bool) -> Result<crate::for_you::DoneOutcome> {
-        if undo {
-            let changed = self.inner.for_you.uncomplete(id, &self.documents_dir()).map_err(GhostError::internal)?;
-            if changed {
-                let _ = self.refresh_for_you_cached(&Abort::new());
-                self.announce();
-            }
-            return Ok(crate::for_you::DoneOutcome::Undone { changed });
-        }
-        let entry = self.inner.for_you.complete(id, &self.documents_dir()).map_err(|err| match err {
-            crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
-            crate::for_you::ActError::Unconfigured(msg) => GhostError::new("action_unconfigured", msg, 409),
-            crate::for_you::ActError::Failed(msg) => GhostError::internal(msg),
-        })?;
-        if id.starts_with("reminder:") {
-            let _ = self.refresh_for_you_cached(&Abort::new());
-        }
-        self.announce();
-        Ok(crate::for_you::DoneOutcome::Done(Box::new(entry)))
-    }
-
-    /// Recent auto-executed and shadow-mode (`dryRun`) For you actions.
-    pub fn for_you_actions(&self) -> Vec<crate::for_you::ActionEntry> {
-        self.inner.for_you.action_log()
-    }
-
-    /// Recent locally scored decision-model audit entries (newest first, capped at 500).
-    pub fn decision_audit(&self) -> Vec<crate::for_you::DecisionAuditEntry> {
-        self.inner.for_you.decision_audit()
-    }
-
-    /// Clear the local decision-model audit ring buffer; returns the count removed.
-    pub fn clear_decision_audit(&self) -> usize {
-        self.inner.for_you.clear_decision_audit()
-    }
-
-    /// Execute a configured source action (`archive`, `spam`, `trash`, `block`) on a For you item.
-    /// If the CLI fails because the item was already archived, moved, or deleted in another app
-    /// before the periodic poll noticed, re-poll that source synchronously and settle cleanly once
-    /// confirmed absent from the live source.
-    pub fn act_for_you(&self, id: &str, action: &str, abort: &Abort) -> Result<crate::for_you::ActionEntry> {
-        let sources = self.configured_sources();
-        let prior = self.inner.for_you.polled_candidate(id);
-        let entry = match self.inner.for_you.act(id, action, &sources, &self.inner.env, &self.inner.owner_home, abort) {
-            Ok(entry) => entry,
-            Err(crate::for_you::ActError::Failed(msg)) => {
-                if !msg.contains("ALLOW_ALWAYS")
-                    && let (Some(cand), Some(control)) = (prior, self.poll_control())
-                    && control.refresh_source(&cand.source, abort, Duration::from_secs(5))
-                {
-                    let _ = self.refresh_for_you_cached(abort);
-                    self.announce();
-                    if self.inner.for_you.polled_candidate(id).is_none() {
-                        return Ok(crate::for_you::ActionEntry {
-                            id: "already-handled".to_string(),
-                            item_id: cand.id,
-                            raw_id: cand.raw_id.unwrap_or_default(),
-                            source: cand.source,
-                            action: action.to_string(),
-                            title: cand.title,
-                            from: cand.from,
-                            from_address: cand.from_address,
-                            confidence: 1.0,
-                            dry_run: false,
-                            undone: false,
-                            can_undo: false,
-                            at: clock::now_ms(),
-                            member_ids: Vec::new(),
-                            evidence: None,
-                        });
-                    }
-                }
-                return Err(GhostError::new("action_failed", msg, 502));
-            }
-            Err(crate::for_you::ActError::NotFound(msg)) => return Err(GhostError::new("not_found", msg, 404)),
-            Err(crate::for_you::ActError::Unconfigured(msg)) => return Err(GhostError::new("action_unconfigured", msg, 409)),
-        };
-        self.announce();
-        Ok(entry)
-    }
-
-    /// Reverse a logged For you action (restores `"done"` items immediately, or runs `undo_<action>`
-    /// / dismisses a shadow proposal for declarative source actions and protects their sender).
-    pub fn undo_for_you(&self, action_id: &str, abort: &Abort) -> Result<crate::for_you::ActionEntry> {
-        let sources = self.configured_sources();
-        let entry =
-            self.inner.for_you.undo(action_id, &self.documents_dir(), &sources, &self.inner.env, &self.inner.owner_home, abort).map_err(|err| {
-                match err {
-                    crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
-                    crate::for_you::ActError::Unconfigured(msg) => GhostError::new("undo_unavailable", msg, 409),
-                    crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
-                }
-            })?;
-        if entry.action == "done" {
-            let _ = self.refresh_for_you_cached(abort);
-        } else if !entry.dry_run
-            && let Some(control) = self.poll_control()
-        {
-            control.trigger(&entry.source);
-        }
-        self.announce();
-        Ok(entry)
     }
 
     /// Whose ghost this is and where (`identity.rs`).
@@ -1050,8 +725,6 @@ impl ConversationHost {
             "unread": unread,
             "unreadCount": unread_count,
             "failed": failed,
-            "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
-            "forYou": self.inner.for_you.count(),
             "restartNeeded": restart_needed,
         });
         let _file = self.inner.state_file.lock().unwrap();
@@ -1178,9 +851,6 @@ impl ConversationHost {
         let host = self.clone();
         std::thread::spawn(move || {
             loop {
-                if host.inner.for_you.has_expired_snoozes() {
-                    host.schedule_for_you_refresh();
-                }
                 host.publish();
                 let state = host.inner.state.lock().unwrap();
                 let (state, _) = host.inner.wake.wait_timeout_while(state, Duration::from_secs(30), |state| !state.shutting_down).unwrap();
@@ -1235,7 +905,7 @@ impl ConversationHost {
             }
             state.next_started = state.next_started.saturating_add(1);
             let started_seq = state.next_started;
-            let asked_cmd = crate::for_you::clean_line(&format!("!{}", command.command), 60);
+            let asked_cmd = crate::text::clean_line(&format!("!{}", command.command), 60);
             state.active.insert(
                 lane.clone(),
                 ActiveLane {
@@ -1367,7 +1037,7 @@ impl ConversationHost {
             } else {
                 state.next_started = state.next_started.saturating_add(1);
                 let started_seq = state.next_started;
-                let asked_label = crate::for_you::clean_line(&clean_prompt, 60);
+                let asked_label = crate::text::clean_line(&clean_prompt, 60);
                 state.active.insert(
                     lane_id.clone(),
                     ActiveLane {
@@ -1479,9 +1149,7 @@ impl ConversationHost {
         let dir = self.dir();
         let mut blocks = 0usize;
         let mut terminal = json!({ "type": "done" });
-        if prompt.contains("ghost help review") {
-            self.inner.for_you.mark_auto_reviewed();
-        }
+        let mark_reviewed = prompt.contains("ghost help review");
         let mut pending_screen = screen.map(format_screen_block);
         let mut next: Option<(String, Option<Origin>)> = Some((prompt.to_string(), None));
         while let Some((text, origin)) = next.take() {
@@ -1505,32 +1173,15 @@ impl ConversationHost {
                 state.lanes.observe_start(&dir, lane, &text, route, &running_ids, now);
                 state.lanes.other_lanes_context(&dir, lane, route, now)
             };
-            // With the owner's own message the ghost is handed curated For you context when a decision model is
-            // active (filtering inbox arrivals, polled sources, Reminders, and posted items),
-            // falling back to raw `<inbox>` when no decision model is available or the filter fails.
-            // Skip injecting personal `<for-you>`/`<inbox>` context on turns explicitly privacy-split to `Cloud`.
+            // When standalone `foryoud` is running on loopback, ask it for curated `<for-you>`/`<inbox>` context.
+            // Skip injecting personal context on turns explicitly privacy-split to `Cloud`.
             let mut arrived_prefix: Option<String> = None;
-            if origin.is_none() && route != RoutePreference::Cloud {
-                let (taken_inbox, more_inbox) = self.inbox().map(|inbox| inbox.take_items()).unwrap_or_default();
-                let remaining_inbox = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
-                let curated = self.inner.for_you.select_for_turn(
-                    &text,
-                    &self.documents_dir(),
-                    &taken_inbox,
-                    &remaining_inbox,
-                    self.deciding().is_some(),
-                    &|req, a| self.decide_internal(req, a),
-                    abort,
-                );
-                let arrived = match curated {
-                    Some(block) if !block.is_empty() => Some(block),
-                    Some(_) => None,
-                    None => crate::inbox::Inbox::format_handed(&taken_inbox, more_inbox),
-                };
-                if let Some(arrived) = arrived {
-                    self.append_entries(&[LogEntry::user_on_lane(arrived.clone(), Some(Origin::Inbox), lane)])?;
-                    arrived_prefix = Some(arrived);
-                }
+            if origin.is_none()
+                && route != RoutePreference::Cloud
+                && let Some(arrived) = self.inner.foryou.turn_context(&text, mark_reviewed, abort)
+            {
+                self.append_entries(&[LogEntry::user_on_lane(arrived.clone(), Some(Origin::Inbox), lane)])?;
+                arrived_prefix = Some(arrived);
             }
             self.append_entries(&[LogEntry::user_on_lane(text.clone(), origin, lane)])?;
             // Other clients learn the turn is running with its prompt already readable.
@@ -1667,7 +1318,6 @@ impl ConversationHost {
             answerer.choose_decision(named);
         }
         self.announce();
-        self.schedule_for_you_refresh();
     }
 
     /// Run a decision-model classification without taking conversation admission (so a running turn can call it).
@@ -1962,10 +1612,8 @@ impl ConversationHost {
                             emit(json!({ "type": "draft", "lane": lane, "draft": latest, "drafts": all }));
                         }
                     }
-                    if let Some(control) = self.poll_control() {
-                        for (app, sub) in mutated_source_apps(cmd) {
-                            control.notify_event("", Some(app), sub);
-                        }
+                    for (app, sub) in mutated_source_apps(cmd) {
+                        self.inner.foryou.wake(Some(app), sub);
                     }
                 }
                 // What the command did to the owner's documents and the ghost's own is shown where it happened: the

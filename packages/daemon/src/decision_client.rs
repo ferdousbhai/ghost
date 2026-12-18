@@ -153,18 +153,22 @@ fn google_base_url(_env: &Env) -> String {
     DEFAULT_GOOGLE_BASE_URL.to_string()
 }
 
-/// Resolve the Google API key from env (`GEMINI_API_KEY`, `GOOGLE_API_KEY`) or `~/.config/ghost/gemini-api-key`.
+/// Resolve the Google API key from env (`GEMINI_API_KEY`, `GOOGLE_API_KEY`),
+/// `~/.config/ghost/gemini-api-key`, or `~/.config/foryou/gemini-api-key`.
 pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
     for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
         if let Some(val) = var(env, key).and_then(valid_api_key) {
             return Some(val);
         }
     }
-    let key_file = base_dir(env, Base::Config, home).join("ghost").join("gemini-api-key");
-    if let Ok(Some(text)) = crate::private_file::read_text(&key_file)
-        && let Some(val) = valid_api_key(&text)
-    {
-        return Some(val);
+    let cfg = base_dir(env, Base::Config, home);
+    for dir in ["ghost", "foryou"] {
+        let key_file = cfg.join(dir).join("gemini-api-key");
+        if let Ok(Some(text)) = crate::private_file::read_text(&key_file)
+            && let Some(val) = valid_api_key(&text)
+        {
+            return Some(val);
+        }
     }
     None
 }

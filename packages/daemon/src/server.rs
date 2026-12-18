@@ -111,20 +111,9 @@ enum Route {
     InstructionsGet,
     InstructionsPut,
     Decide,
-    DecideAuditGet,
-    DecideAuditClear,
     Messages,
     Events,
-    Inbox,
-    ForYouGet,
-    ForYouPost,
-    ForYouRefresh,
-    ForYouDone,
-    ForYouAct,
-    ForYouUndo,
-    ForYouActions,
-    ForYouDismiss,
-    ForYouSnooze,
+    ForYouProxy,
     Conversation,
     ConversationDelete,
     PushPut,
@@ -191,18 +180,17 @@ routes! {
     ["api", "ghost", "decision-model"] => { "PUT" => Matched::Found(Route::DecisionModelPut) },
     ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
     ["api", "decide"] => { "POST" => Matched::Found(Route::Decide) },
-    ["api", "decide", "audit"] => { "GET" => Matched::Found(Route::DecideAuditGet), "DELETE" => Matched::Found(Route::DecideAuditClear) },
     ["api", "messages"] => { "POST" => Matched::Found(Route::Messages) },
     ["api", "events"] => { "GET" => Matched::Found(Route::Events) },
-    ["api", "inbox"] => { "GET" => Matched::Found(Route::Inbox) },
-    ["api", "for-you"] => { "GET" => Matched::Found(Route::ForYouGet), "POST" => Matched::Found(Route::ForYouPost) },
-    ["api", "for-you", "refresh"] => { "POST" => Matched::Found(Route::ForYouRefresh) },
-    ["api", "for-you", "done"] => { "POST" => Matched::Found(Route::ForYouDone) },
-    ["api", "for-you", "act"] => { "POST" => Matched::Found(Route::ForYouAct) },
-    ["api", "for-you", "undo"] => { "POST" => Matched::Found(Route::ForYouUndo) },
-    ["api", "for-you", "actions"] => { "GET" => Matched::Found(Route::ForYouActions) },
-    ["api", "for-you", "dismiss"] => { "POST" => Matched::Found(Route::ForYouDismiss) },
-    ["api", "for-you", "snooze"] => { "POST" => Matched::Found(Route::ForYouSnooze) },
+    ["api", "inbox"] => { "GET" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you"] => { "GET" => Matched::Found(Route::ForYouProxy), "POST" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you", "refresh"] => { "POST" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you", "done"] => { "POST" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you", "act"] => { "POST" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you", "undo"] => { "POST" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you", "actions"] => { "GET" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you", "dismiss"] => { "POST" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you", "snooze"] => { "POST" => Matched::Found(Route::ForYouProxy) },
     ["api", "conversation"] => { "GET" => Matched::Found(Route::Conversation), "DELETE" => Matched::Found(Route::ConversationDelete) },
     ["api", "conversation", "read"] => { "PUT" => Matched::Found(Route::Read) },
     ["api", "conversation", "attachments"] => { "POST" => Matched::Found(Route::AttachmentSave) },
@@ -529,17 +517,6 @@ impl Shared {
                 let encoded = response.to_http_json(request.batch).map_err(|error| GhostError::new("decision_failed", error, 502))?;
                 ok(encoded)
             }
-            Route::DecideAuditGet => {
-                let entries = host.decision_audit();
-                ok(json!({
-                    "total": entries.len(),
-                    "entries": entries.iter().map(crate::for_you::DecisionAuditEntry::to_json).collect::<Vec<_>>(),
-                }))
-            }
-            Route::DecideAuditClear => {
-                let cleared = host.clear_decision_audit();
-                ok(json!({ "ok": true, "cleared": cleared }))
-            }
             // Fail before any byte of the stream, so the client sees a real status
             // code rather than an SSE error event it has to unwrap.
             Route::Messages => {
@@ -577,158 +554,23 @@ impl Shared {
                     }))),
                 }
             }
-            // What arrived and waits for the owner's next message: read only, since only a turn takes from it.
-            Route::Inbox => {
-                let (waiting, dropped) = options.host.inbox().map(|inbox| inbox.waiting()).unwrap_or_default();
-                ok(
-                    json!({ "watching": options.host.inbox().is_some_and(|inbox| inbox.watching()), "items": waiting.iter().map(crate::inbox::Item::to_json).collect::<Vec<_>>(), "dropped": dropped }),
-                )
-            }
-            Route::ForYouGet => {
-                let refresh = matches!(context.request.query("refresh"), Some("1" | "true"));
-                let abort = if refresh { caller_gone(responder) } else { crate::abort::Abort::new() };
-                ok(host.for_you(refresh, &abort).to_json())
-            }
-            Route::ForYouPost => {
-                let body = context.body()?;
-                let title = body
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && crate::text::len(s) <= crate::for_you::MAX_TITLE)
-                    .ok_or_else(|| {
-                        GhostError::invalid(format!("\"title\" must be non-empty text (at most {} characters).", crate::for_you::MAX_TITLE))
-                    })?
-                    .to_string();
-                let kind = match body.get("kind").and_then(Value::as_str) {
-                    None => "worker".to_string(),
-                    Some(k @ ("worker" | "inbox" | "reminder" | "note")) => k.to_string(),
-                    Some(_) => return Err(GhostError::invalid("\"kind\" must be \"worker\", \"inbox\", \"reminder\", or \"note\".")),
+            // Pass through `/api/for-you*` and `/api/inbox` to standalone `foryoud` so remote clients
+            // (`summonghost.com`) keep their For you drawer over Ghost's single Tailscale Serve port.
+            Route::ForYouProxy => {
+                let body = if context.request.method == "POST" {
+                    let raw = context.request.read_optional_body(MAX_BODY_BYTES)?;
+                    (!raw.is_empty()).then_some(raw)
+                } else {
+                    None
                 };
-                let source = match body.get("source") {
-                    None | Some(Value::Null) => kind.clone(),
-                    Some(Value::String(raw)) if raw.trim().is_empty() => kind.clone(),
-                    Some(Value::String(raw)) => {
-                        let s = raw.trim();
-                        if crate::text::len(s) <= crate::for_you::MAX_SOURCE && !s.starts_with('-') && !s.chars().any(char::is_control) {
-                            s.to_string()
-                        } else {
-                            return Err(GhostError::invalid(format!(
-                                "\"source\" must be at most {} chars without control characters or a leading '-'.",
-                                crate::for_you::MAX_SOURCE
-                            )));
-                        }
-                    }
-                    Some(_) => return Err(GhostError::invalid("\"source\" must be a string.")),
+                let target = if context.request.path == "/api/for-you" && matches!(context.request.query("refresh"), Some("1" | "true")) {
+                    "/api/for-you?refresh=1"
+                } else {
+                    context.request.path.as_str()
                 };
-                let from = match body.get("from") {
-                    None | Some(Value::Null) => String::new(),
-                    Some(Value::String(raw)) => {
-                        let s = raw.trim();
-                        if crate::text::len(s) <= crate::for_you::MAX_FROM {
-                            s.to_string()
-                        } else {
-                            return Err(GhostError::invalid(format!("\"from\" must be at most {} characters.", crate::for_you::MAX_FROM)));
-                        }
-                    }
-                    Some(_) => return Err(GhostError::invalid("\"from\" must be a string.")),
-                };
-                let snippet = match body.get("snippet") {
-                    None | Some(Value::Null) => String::new(),
-                    Some(Value::String(raw)) => {
-                        let s = raw.trim();
-                        if crate::text::len(s) <= crate::for_you::MAX_SNIPPET {
-                            s.to_string()
-                        } else {
-                            return Err(GhostError::invalid(format!("\"snippet\" must be at most {} characters.", crate::for_you::MAX_SNIPPET)));
-                        }
-                    }
-                    Some(_) => return Err(GhostError::invalid("\"snippet\" must be a string.")),
-                };
-                let url = match body.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                    Some(u) if crate::for_you::valid_https_url(u) => Some(u.to_string()),
-                    Some(_) => return Err(GhostError::invalid("\"url\" must be a valid https:// URL.")),
-                    None => None,
-                };
-                let id = match body.get("id").and_then(Value::as_str) {
-                    Some(id) if crate::for_you::valid_id(id) => id.trim().to_string(),
-                    Some(_) => return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'.")),
-                    None => format!("{kind}:{source}:{}", &crate::random::uuid()[..8]),
-                };
-                let saved = host.post_for_you(crate::for_you::PostedItem { id, kind, source, title, from, snippet, at: crate::clock::now_ms(), url });
-                Ok(Reply::Json(201, json!({ "item": saved.to_json() })))
-            }
-            Route::ForYouRefresh => {
                 let abort = caller_gone(responder);
-                ok(host.refresh_for_you(&abort).to_json())
-            }
-            Route::ForYouDone => {
-                let body = context.body()?;
-                let id = string_field(&body, "id")?;
-                if !crate::for_you::valid_id(id) {
-                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
-                }
-                let clean = id.trim();
-                let undo = body.get("undo").and_then(Value::as_bool).unwrap_or(false);
-                match host.complete_for_you(clean, undo)? {
-                    crate::for_you::DoneOutcome::Done(entry) => ok(json!({ "ok": true, "id": clean, "done": true, "entry": entry.to_json() })),
-                    crate::for_you::DoneOutcome::Undone { changed } => ok(json!({ "ok": true, "id": clean, "done": false, "changed": changed })),
-                }
-            }
-            Route::ForYouAct => {
-                let body = context.body()?;
-                let id = string_field(&body, "id")?;
-                let action = string_field(&body, "action")?;
-                if !crate::for_you::valid_id(id) {
-                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
-                }
-                if !crate::config::SOURCE_ACTIONS.contains(&action) {
-                    return Err(GhostError::invalid("\"action\" must be \"archive\", \"spam\", \"trash\", or \"block\"."));
-                }
-                let abort = caller_gone(responder);
-                let entry = host.act_for_you(id.trim(), action, &abort)?;
-                ok(json!({ "ok": true, "entry": entry.to_json() }))
-            }
-            Route::ForYouUndo => {
-                let body = context.body()?;
-                let id = string_field(&body, "id")?;
-                if !crate::for_you::valid_id(id) {
-                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
-                }
-                let abort = caller_gone(responder);
-                let entry = host.undo_for_you(id.trim(), &abort)?;
-                ok(json!({ "ok": true, "entry": entry.to_json() }))
-            }
-            Route::ForYouActions => {
-                let actions = host.for_you_actions();
-                ok(json!({ "actions": actions.iter().map(crate::for_you::ActionEntry::to_json).collect::<Vec<_>>() }))
-            }
-            Route::ForYouDismiss => {
-                let body = context.body()?;
-                let id = string_field(&body, "id")?;
-                if !crate::for_you::valid_id(id) {
-                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
-                }
-                let undo = body.get("undo").and_then(Value::as_bool).unwrap_or(false);
-                let changed = host.dismiss_for_you(id.trim(), undo);
-                ok(json!({ "ok": true, "dismissed": !undo, "changed": changed }))
-            }
-            Route::ForYouSnooze => {
-                let body = context.body()?;
-                let id = string_field(&body, "id")?;
-                if !crate::for_you::valid_id(id) {
-                    return Err(GhostError::invalid("\"id\" must be non-empty, without control characters or a leading '-'."));
-                }
-                let undo = body.get("undo").and_then(Value::as_bool).unwrap_or(false);
-                let hours = match body.get("hours") {
-                    None | Some(Value::Null) => crate::for_you::DEFAULT_SNOOZE_HOURS,
-                    Some(v) => match v.as_f64() {
-                        Some(h) if h.is_finite() && (1.0..=crate::for_you::MAX_SNOOZE_HOURS).contains(&h) => h,
-                        _ => return Err(GhostError::invalid("\"hours\" must be a number between 1 and 720.")),
-                    },
-                };
-                let (changed, until) = host.snooze_for_you(id.trim(), hours, undo);
-                ok(json!({ "ok": true, "id": id.trim(), "snoozed": !undo, "until": until, "changed": changed }))
+                let (status, value) = host.foryou().proxy(&context.request.method, target, body.as_deref(), &abort)?;
+                Ok(Reply::Json(status, value))
             }
             Route::Events => {
                 let shared = self.clone();

@@ -7,10 +7,8 @@ mod args;
 mod commands;
 mod common;
 mod decide;
-mod for_you;
 mod output;
 mod say;
-mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -256,26 +254,6 @@ fn commands() -> Vec<Command> {
             commands::answer_command,
         ),
         command(
-            "inbox",
-            "inbox [--json] [-q]",
-            "List what arrived for you and waits for your next message to the ghost.",
-            "ghost inbox",
-            (0, 0),
-            none,
-            none,
-            commands::inbox_command,
-        ),
-        command(
-            "for-you",
-            "for-you [add <title>|open <id>|done <id>|act <id> <action>|undo <action-id>|log|dismiss <id>|snooze <id>] [--refresh] [--hours <n>] [--undo] [--json] [-q]",
-            "Show, refresh, post to, open, act on, undo, log, tick off, dismiss, or snooze items in For you.",
-            "ghost for-you --refresh",
-            (0, usize::MAX),
-            &["refresh", "undo"],
-            &["hours", "source", "from", "snippet", "kind", "id", "url"],
-            for_you::for_you_command,
-        ),
-        command(
             "instructions",
             "instructions [show|set <file>] [--json] [-q]",
             "Print or replace the persona file.",
@@ -317,23 +295,13 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "decide",
-            "decide [model [local|<provider>/<model>|list] | audit [--teacher] [--sample <n>] [--source <name>] [--redact] [--clear]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
-            "Classify one item or a batch with the decision model, inspect/choose the decision model, or audit real-world triage accuracy.",
-            "ghost decide audit --teacher",
+            "decide [model [local|<provider>/<model>|list]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
+            "Classify one item or a batch with the decision model, or inspect/choose the decision model.",
+            "ghost decide --question \"Needs reply?\" --bool --state '{\"subject\":\"Hi\"}'",
             (0, usize::MAX),
-            &["batch", "bool", "teacher", "clear", "redact"],
-            &["spec", "question", "choice", "score", "true", "false", "state", "teacher-model", "sample", "source"],
+            &["batch", "bool"],
+            &["spec", "question", "choice", "score", "true", "false", "state"],
             decide::decide_command,
-        ),
-        command(
-            "setup",
-            "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--yes] [--json] [-q]",
-            "Guided or one-command setup for the optional decision model (local default or Google API) and For you apps.",
-            "ghost setup --apps whatsapp,icloud,github --decision local --yes",
-            (0, 0),
-            &["status", "plan", "yes", "force", "no-install", "no-auth", "remove-decision"],
-            &["decision", "apps", "disconnect", "gemini-key-file"],
-            setup::setup_command,
         ),
         command(
             "help",

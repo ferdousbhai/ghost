@@ -4,10 +4,8 @@
 use crate::env::{Env, var};
 use crate::xdg::{Base, base_dir, expand_home, resolve};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -156,52 +154,6 @@ fn app_origin(value: &Value) -> Option<String> {
     (host_ok(host) && port_ok).then(|| text.to_string())
 }
 
-/// Supported declarative source action names.
-pub const SOURCE_ACTIONS: [&str; 4] = ["archive", "spam", "trash", "block"];
-const SOURCE_ACTION_KEYS: [&str; 8] = ["archive", "spam", "trash", "block", "undo_archive", "undo_spam", "undo_trash", "undo_block"];
-
-/// One periodic read-only snapshot source in `config.json` (`sources`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SourceConfig {
-    pub command: Vec<String>,
-    pub every: Duration,
-    /// Optional `events` watcher names that immediately trigger a snapshot refresh of this source.
-    pub on: Vec<String>,
-    pub app: Option<String>,
-    /// Optional `https://` URL template with `{id}` placeholder for sources whose CLI omits browser links.
-    pub open_url: Option<String>,
-    /// Declarative CLI argv templates (`archive`, `spam`, `trash`, `block`, `undo_*`) using `{id}` / `{from}`.
-    pub actions: BTreeMap<String, Vec<String>>,
-    /// Confidence thresholds (`0.50..=1.00`) for automatic triage per action name.
-    pub auto: BTreeMap<String, f64>,
-    /// Shadow mode (default `true`): logs proposed auto-actions without executing until explicitly set `false`.
-    pub dry_run: bool,
-}
-
-const DEFAULT_SOURCE_EVERY: Duration = Duration::from_secs(5 * 60);
-const MIN_SOURCE_EVERY_SECS: u64 = 30;
-const MAX_SOURCE_EVERY_SECS: u64 = 24 * 60 * 60;
-pub const DEFAULT_AUTO_REVIEW_COOLDOWN_SECS: u64 = 4 * 60 * 60;
-const MIN_AUTO_REVIEW_AT: usize = 1;
-const MAX_AUTO_REVIEW_AT: usize = 100;
-const MIN_AUTO_REVIEW_COOLDOWN_HOURS: u64 = 1;
-const MAX_AUTO_REVIEW_COOLDOWN_HOURS: u64 = 168;
-
-/// Optional For you thresholds in `config.json` (`forYou`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ForYouConfig {
-    /// Launch a review turn when at least this many filtered For you items wait (`None` = off).
-    pub auto_review_at: Option<usize>,
-    /// Minimum spacing between automatic threshold reviews (default 4 h).
-    pub auto_review_cooldown: Duration,
-}
-
-impl Default for ForYouConfig {
-    fn default() -> Self {
-        Self { auto_review_at: None, auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS) }
-    }
-}
-
 #[derive(Default)]
 struct ConfigFile {
     port: Option<u16>,
@@ -212,177 +164,12 @@ struct ConfigFile {
     model_order: Option<Vec<crate::quota::RuntimeKind>>,
     decision_model: Option<String>,
     ghost: Option<GhostAddress>,
-    events: BTreeMap<String, Vec<String>>,
-    sources: BTreeMap<String, SourceConfig>,
-    for_you: ForYouConfig,
-}
-
-fn valid_source_name(source: &str) -> bool {
-    !source.is_empty() && source.len() <= 32 && source.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-}
-
-fn parse_source_every(raw: &Value, path: &str) -> Result<Duration, String> {
-    let wrong = || format!("{path}: \"sources.<name>.every\" must be a duration from 30s to 24h (like \"5m\", \"1h\", or \"90s\").");
-    let text = raw.as_str().map(str::trim).filter(|s| s.len() >= 2 && s.is_ascii()).ok_or_else(wrong)?;
-    let (digits, unit) = text.split_at(text.len() - 1);
-    let count: u64 = digits.parse().ok().filter(|n| *n > 0).ok_or_else(wrong)?;
-    let multiplier = match unit {
-        "s" => 1u64,
-        "m" => 60,
-        "h" => 3600,
-        _ => return Err(wrong()),
-    };
-    let secs = count.checked_mul(multiplier).ok_or_else(wrong)?;
-    if !(MIN_SOURCE_EVERY_SECS..=MAX_SOURCE_EVERY_SECS).contains(&secs) {
-        return Err(wrong());
-    }
-    Ok(Duration::from_secs(secs))
-}
-
-fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfig>, String> {
-    let wrong = || {
-        format!(
-            "{path}: \"sources\" must map a source's name (lowercase letters, digits and hyphens) to {{ \"command\": [...], \"every\"?: \"5m\", \"on\"?: \"...\" | [...], \"app\"?: \"...\", \"openUrl\"?: \"https://...\", \"actions\"?: {{...}}, \"auto\"?: {{...}}, \"dryRun\"?: true }}."
-        )
-    };
-    let entries = raw.as_object().ok_or_else(wrong)?;
-    let mut parsed = BTreeMap::new();
-    for (name, spec) in entries {
-        if !valid_source_name(name) {
-            return Err(wrong());
-        }
-        let obj = spec.as_object().ok_or_else(wrong)?;
-        let within = format!("sources.{name}.");
-        only_keys(obj, &["command", "every", "on", "app", "openUrl", "actions", "auto", "dryRun"], &within, path)?;
-        let command: Vec<String> = obj
-            .get("command")
-            .and_then(Value::as_array)
-            .and_then(|words| words.iter().map(|word| word.as_str().filter(|word| !word.is_empty()).map(str::to_string)).collect())
-            .filter(|words: &Vec<String>| !words.is_empty())
-            .ok_or_else(wrong)?;
-        let every = match obj.get("every") {
-            Some(raw_every) => parse_source_every(raw_every, path)?,
-            None => DEFAULT_SOURCE_EVERY,
-        };
-        let on = match obj.get("on") {
-            None => Vec::new(),
-            Some(Value::String(one)) if valid_source_name(one) => vec![one.clone()],
-            Some(Value::Array(list)) => {
-                let names: Option<Vec<String>> = list.iter().map(|v| v.as_str().filter(|s| valid_source_name(s)).map(str::to_string)).collect();
-                names.filter(|v| !v.is_empty()).ok_or_else(|| {
-                    format!("{path}: \"sources.{name}.on\" must be a valid event source name or non-empty list of event source names.")
-                })?
-            }
-            Some(_) => {
-                return Err(format!("{path}: \"sources.{name}.on\" must be a valid event source name or non-empty list of event source names."));
-            }
-        };
-        let app = match obj.get("app") {
-            Some(raw_app) => {
-                let text = raw_app
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.len() <= 40 && !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-                    .ok_or_else(|| format!("{path}: \"sources.{name}.app\" must be an app command name."))?;
-                Some(text.to_string())
-            }
-            None => None,
-        };
-        let open_url = match obj.get("openUrl") {
-            Some(raw_url) => {
-                let text = raw_url
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| crate::for_you::valid_https_url(s))
-                    .ok_or_else(|| format!("{path}: \"sources.{name}.openUrl\" must be an https:// URL template."))?;
-                Some(text.to_string())
-            }
-            None => None,
-        };
-        let mut actions = BTreeMap::new();
-        if let Some(raw_actions) = obj.get("actions") {
-            let map = raw_actions.as_object().ok_or_else(|| format!("{path}: \"sources.{name}.actions\" must be a JSON object."))?;
-            only_keys(map, &SOURCE_ACTION_KEYS, &format!("sources.{name}.actions."), path)?;
-            for (act_name, cmd_val) in map {
-                let argv: Vec<String> = cmd_val
-                    .as_array()
-                    .and_then(|words| words.iter().map(|w| w.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect())
-                    .filter(|words: &Vec<String>| !words.is_empty())
-                    .ok_or_else(|| format!("{path}: \"sources.{name}.actions.{act_name}\" must be a non-empty list of strings."))?;
-                actions.insert(act_name.clone(), argv);
-            }
-        }
-        let mut auto = BTreeMap::new();
-        if let Some(raw_auto) = obj.get("auto") {
-            let map = raw_auto.as_object().ok_or_else(|| format!("{path}: \"sources.{name}.auto\" must be a JSON object."))?;
-            only_keys(map, &SOURCE_ACTIONS, &format!("sources.{name}.auto."), path)?;
-            for (act_name, threshold_val) in map {
-                let threshold = threshold_val
-                    .as_f64()
-                    .filter(|v| v.is_finite() && (0.50..=1.0).contains(v))
-                    .ok_or_else(|| format!("{path}: \"sources.{name}.auto.{act_name}\" must be a number from 0.50 to 1.00."))?;
-                if !actions.contains_key(act_name) {
-                    return Err(format!("{path}: \"sources.{name}.auto.{act_name}\" requires \"sources.{name}.actions.{act_name}\"."));
-                }
-                auto.insert(act_name.clone(), threshold);
-            }
-        }
-        let dry_run = match obj.get("dryRun") {
-            Some(raw_dry) => raw_dry.as_bool().ok_or_else(|| format!("{path}: \"sources.{name}.dryRun\" must be a boolean."))?,
-            None => true,
-        };
-        parsed.insert(name.clone(), SourceConfig { command, every, on, app, open_url, actions, auto, dry_run });
-    }
-    Ok(parsed)
-}
-
-/// `events`: `{ <source>: [<command>, <argument>…] }`, each an app's `watch` command. A
-/// source is a short name the ghost is told an item came from.
-fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
-    let wrong = || {
-        format!(
-            "{path}: \"events\" must map a source's name (lowercase letters, digits and hyphens) to its watch command, a list of words like [\"wacli\", \"watch\"]."
-        )
-    };
-    let sources = raw.as_object().ok_or_else(wrong)?;
-    let mut events = BTreeMap::new();
-    for (source, command) in sources {
-        let named = valid_source_name(source);
-        let words: Option<Vec<String>> =
-            command.as_array().and_then(|words| words.iter().map(|word| word.as_str().filter(|word| !word.is_empty()).map(str::to_string)).collect());
-        match words.filter(|words| named && !words.is_empty()) {
-            Some(words) => drop(events.insert(source.clone(), words)),
-            None => return Err(wrong()),
-        }
-    }
-    Ok(events)
-}
-
-fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String> {
-    let obj = raw.as_object().ok_or_else(|| format!("{path}: \"forYou\" must be a JSON object."))?;
-    only_keys(obj, &["autoReviewAt", "autoReviewCooldownHours"], "forYou.", path)?;
-    let mut cfg = ForYouConfig::default();
-    if let Some(at) = obj.get("autoReviewAt") {
-        let count = at.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (MIN_AUTO_REVIEW_AT..=MAX_AUTO_REVIEW_AT).contains(n));
-        cfg.auto_review_at =
-            Some(count.ok_or_else(|| {
-                format!("{path}: \"forYou.autoReviewAt\" must be a whole number from {MIN_AUTO_REVIEW_AT} to {MAX_AUTO_REVIEW_AT}.")
-            })?);
-    }
-    if let Some(hours) = obj.get("autoReviewCooldownHours") {
-        let count = hours.as_u64().filter(|n| (MIN_AUTO_REVIEW_COOLDOWN_HOURS..=MAX_AUTO_REVIEW_COOLDOWN_HOURS).contains(n));
-        let valid = count.ok_or_else(|| {
-            format!(
-                "{path}: \"forYou.autoReviewCooldownHours\" must be a whole number from {MIN_AUTO_REVIEW_COOLDOWN_HOURS} to {MAX_AUTO_REVIEW_COOLDOWN_HOURS}."
-            )
-        })?;
-        cfg.auto_review_cooldown = Duration::from_secs(valid * 3600);
-    }
-    Ok(cfg)
 }
 
 fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
     let file = parsed.as_object().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
+    // Legacy `events`, `sources`, and `forYou` keys moved to `foryou` (`~/.config/foryou/config.json`)
+    // and are silently accepted here so existing installs keep booting until migrated (`foryou setup --import-ghost`).
     only_keys(file, &["port", "home", "remote", "model", "modelOrder", "decisionModel", "ghost", "events", "sources", "forYou"], "", shown)?;
     let mut config = ConfigFile::default();
     if let Some(port) = file.get("port") {
@@ -423,15 +210,6 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
             .and_then(decision_model_choice)
             .ok_or_else(|| format!("{shown}: \"decisionModel\" must be \"local\" or \"<provider>/<model>\"."))?;
     }
-    if let Some(events) = file.get("events") {
-        config.events = parse_events(events, shown)?;
-    }
-    if let Some(sources) = file.get("sources") {
-        config.sources = parse_sources(sources, shown)?;
-    }
-    if let Some(for_you) = file.get("forYou") {
-        config.for_you = parse_for_you_config(for_you, shown)?;
-    }
     if let Some(ghost) = file.get("ghost") {
         let address = ghost.as_str().and_then(GhostAddress::parse);
         config.ghost = Some(address.ok_or_else(|| {
@@ -453,23 +231,6 @@ fn read_config_file(path: &Path) -> Result<Option<ConfigFile>, String> {
 /// The config file: `$GHOSTD_CONFIG`, else the XDG one.
 pub(crate) fn config_path(env: &Env, home: &Path) -> PathBuf {
     var(env, "GHOSTD_CONFIG").map(|path| expand_home(path, home)).unwrap_or_else(|| default_config_path(env, home))
-}
-
-/// The file's own `ghost`: what `ghost use` saved, whatever `$GHOST_AT` says for one command.
-/// `events` in the config file at `path`: the apps whose `watch` commands fill the ghost's inbox, by the name of
-/// each source. None when there is no file. ghostd reads it again whenever the file changes (`inbox::watch`).
-pub fn read_events(path: &Path) -> Result<BTreeMap<String, Vec<String>>, String> {
-    Ok(read_config_file(path)?.map(|file| file.events).unwrap_or_default())
-}
-
-/// `sources` in the config file at `path`: periodic snapshot commands feeding For you (`sources_poll::watch`).
-pub fn read_sources(path: &Path) -> Result<BTreeMap<String, SourceConfig>, String> {
-    Ok(read_config_file(path)?.map(|file| file.sources).unwrap_or_default())
-}
-
-/// `forYou` settings in the config file at `path` (auto-review threshold and cooldown).
-pub fn read_for_you_config(path: &Path) -> Result<ForYouConfig, String> {
-    Ok(read_config_file(path)?.map(|file| file.for_you).unwrap_or_default())
 }
 
 pub fn saved_ghost(env: &Env, home: &Path) -> Result<Option<GhostAddress>, String> {
@@ -628,82 +389,6 @@ fn save_key(env: &Env, home: &Path, key: &str, value: Option<Value>) -> Result<(
         // Nothing to take out: the file is left as it is, or absent.
         None => Ok(keys.shift_remove(key).is_some()),
     })
-}
-
-/// Merge `events` and `sources` entries into `config.json`, preserving all other keys
-/// (and keeping existing per-source customizations unless `overwrite_existing` is true).
-/// Returns `(written_events, written_sources)`.
-pub fn merge_events_and_sources(
-    env: &Env,
-    home: &Path,
-    events: &BTreeMap<String, Vec<String>>,
-    sources: &BTreeMap<String, Value>,
-    overwrite_existing: bool,
-) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut added_events = Vec::new();
-    let mut added_sources = Vec::new();
-    update_config_document(env, home, |keys| {
-        let mut changed = false;
-        if !events.is_empty() {
-            let entry = keys.entry("events".to_string()).or_insert_with(|| Value::Object(Default::default()));
-            let map = entry.as_object_mut().ok_or_else(|| "\"events\" must be a JSON object.".to_string())?;
-            for (name, argv) in events {
-                let val = Value::Array(argv.iter().map(|s| Value::String(s.clone())).collect());
-                if (overwrite_existing || !map.contains_key(name)) && map.get(name) != Some(&val) {
-                    map.insert(name.clone(), val);
-                    added_events.push(name.clone());
-                    changed = true;
-                }
-            }
-        }
-        if !sources.is_empty() {
-            let entry = keys.entry("sources".to_string()).or_insert_with(|| Value::Object(Default::default()));
-            let map = entry.as_object_mut().ok_or_else(|| "\"sources\" must be a JSON object.".to_string())?;
-            for (name, spec) in sources {
-                if (overwrite_existing || !map.contains_key(name)) && map.get(name) != Some(spec) {
-                    map.insert(name.clone(), spec.clone());
-                    added_sources.push(name.clone());
-                    changed = true;
-                }
-            }
-        }
-        Ok(changed)
-    })?;
-    Ok((added_events, added_sources))
-}
-
-/// Remove named entries from `events` and `sources` in `config.json`, dropping empty objects.
-/// Returns `(removed_events, removed_sources)`.
-pub fn remove_events_and_sources(env: &Env, home: &Path, event_names: &[&str], source_names: &[&str]) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut removed_events = Vec::new();
-    let mut removed_sources = Vec::new();
-    update_config_document(env, home, |keys| {
-        let mut changed = false;
-        if let Some(map) = keys.get_mut("events").and_then(Value::as_object_mut) {
-            for &name in event_names {
-                if map.shift_remove(name).is_some() {
-                    removed_events.push(name.to_string());
-                    changed = true;
-                }
-            }
-            if map.is_empty() {
-                keys.shift_remove("events");
-            }
-        }
-        if let Some(map) = keys.get_mut("sources").and_then(Value::as_object_mut) {
-            for &name in source_names {
-                if map.shift_remove(name).is_some() {
-                    removed_sources.push(name.to_string());
-                    changed = true;
-                }
-            }
-            if map.is_empty() {
-                keys.shift_remove("sources");
-            }
-        }
-        Ok(changed)
-    })?;
-    Ok((removed_events, removed_sources))
 }
 
 pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<DaemonConfig, String> {
@@ -1048,26 +733,15 @@ mod tests {
     }
 
     #[test]
-    fn reads_each_events_source_and_its_watch_command() {
-        let (dir, env) =
-            scratch(Some(json!({ "events": { "mail": ["cloudmail", "watch"], "whats-app2": ["wacli", "watch", "--account", "Personal"] } })));
-        let events = read_events(&load(&dir, &env).unwrap().config_path).unwrap();
-        assert_eq!(events.get("mail"), Some(&vec!["cloudmail".to_string(), "watch".to_string()]));
-        assert_eq!(events["whats-app2"].len(), 4);
-        // None by default: a ghost watches only what its owner named.
-        rewrite(&dir, json!({}));
-        assert!(read_events(&load(&dir, &env).unwrap().config_path).unwrap().is_empty());
-        for wrong in [
-            json!(["cloudmail", "watch"]),
-            json!({ "Mail": ["cloudmail"] }),
-            json!({ "mail": "cloudmail watch" }),
-            json!({ "mail": [] }),
-            json!({ "mail": ["cloudmail", 3] }),
-            json!({ "": ["x"] }),
-        ] {
-            rewrite(&dir, json!({ "events": wrong }));
-            assert!(load(&dir, &env).unwrap_err().contains("\"events\" must map a source's name"), "{wrong}");
-        }
+    fn tolerates_legacy_foryou_config_keys_without_failing() {
+        let (dir, env) = scratch(Some(json!({
+            "port": 7000,
+            "events": { "mail": ["cloudmail", "watch"] },
+            "sources": { "github": { "command": ["gh", "api", "notifications"] } },
+            "forYou": { "autoReviewAt": 6 }
+        })));
+        let cfg = load(&dir, &env).unwrap();
+        assert_eq!(cfg.port, 7000);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1110,140 +784,6 @@ mod tests {
         for bad in [json!("cloud"), json!("bare"), json!(7), json!("-bad/model")] {
             rewrite(&dir, json!({ "decisionModel": bad }));
             assert!(load(&dir, &env).unwrap_err().contains("\"decisionModel\" must be \"local\" or \"<provider>/<model>\"."), "{bad}");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn reads_polled_sources_and_validates_intervals_and_apps() {
-        let (dir, env) = scratch(Some(json!({
-            "sources": {
-                "github": { "command": ["gh", "api", "notifications?participating=true"] },
-                "icloud-cal": { "command": ["icloud", "calendar", "list", "--range", "today", "--quiet"], "every": "15m", "app": "icloud" },
-                "mail": {
-                    "command": ["cloudmail", "inbox", "--unread", "--quiet"],
-                    "on": "mail",
-                    "openUrl": "https://mail.example.com/threads/{id}",
-                    "actions": {
-                        "archive": ["cloudmail", "thread", "archive", "{id}"],
-                        "undo_archive": ["cloudmail", "thread", "unarchive", "{id}"]
-                    },
-                    "auto": { "archive": 0.90 }
-                },
-                "multi": {
-                    "command": ["icloud", "mail", "list", "--unread", "--quiet"],
-                    "every": "30m",
-                    "on": ["icloud-mail", "mail"]
-                }
-            }
-        })));
-        let sources = read_sources(&load(&dir, &env).unwrap().config_path).unwrap();
-        assert_eq!(sources["github"].every, Duration::from_secs(300));
-        assert!(sources["github"].on.is_empty());
-        assert_eq!(sources["github"].app, None);
-        assert_eq!(sources["github"].open_url, None);
-        assert!(sources["github"].dry_run);
-        assert_eq!(sources["icloud-cal"].every, Duration::from_secs(900));
-        assert_eq!(sources["icloud-cal"].app.as_deref(), Some("icloud"));
-        assert_eq!(sources["mail"].on, ["mail"]);
-        assert_eq!(sources["mail"].open_url.as_deref(), Some("https://mail.example.com/threads/{id}"));
-        assert_eq!(sources["mail"].actions["archive"], ["cloudmail", "thread", "archive", "{id}"]);
-        assert_eq!(sources["mail"].auto["archive"], 0.90);
-        assert!(sources["mail"].dry_run);
-        assert_eq!(sources["multi"].on, ["icloud-mail", "mail"]);
-
-        for wrong in [
-            json!([]),
-            json!({ "GitHub": { "command": ["gh"] } }),
-            json!({ "gh": { "command": [] } }),
-            json!({ "gh": { "command": ["gh"], "every": "10s" } }),
-            json!({ "gh": { "command": ["gh"], "every": "25h" } }),
-            json!({ "gh": { "command": ["gh"], "every": "5d" } }),
-            json!({ "gh": { "command": ["gh"], "on": "" } }),
-            json!({ "gh": { "command": ["gh"], "on": [] } }),
-            json!({ "gh": { "command": ["gh"], "on": ["BadName"] } }),
-            json!({ "gh": { "command": ["gh"], "on": 123 } }),
-            json!({ "gh": { "command": ["gh"], "app": "-bad" } }),
-            json!({ "gh": { "command": ["gh"], "openUrl": "http://insecure.example/{id}" } }),
-            json!({ "gh": { "command": ["gh"], "openUrl": "https://bad url/{id}" } }),
-            json!({ "gh": { "command": ["gh"], "extra": 1 } }),
-            json!({ "gh": { "command": ["gh"], "actions": { "delete": ["rm", "{id}"] } } }),
-            json!({ "gh": { "command": ["gh"], "actions": { "archive": [] } } }),
-            json!({ "gh": { "command": ["gh"], "auto": { "archive": 0.90 } } }),
-            json!({ "gh": { "command": ["gh"], "actions": { "archive": ["x", "{id}"] }, "auto": { "archive": 0.30 } } }),
-            json!({ "gh": { "command": ["gh"], "dryRun": "yes" } }),
-        ] {
-            rewrite(&dir, json!({ "sources": wrong }));
-            assert!(load(&dir, &env).is_err(), "{wrong}");
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn merges_and_removes_events_and_sources_preserving_customizations() {
-        let (dir, env) = scratch(Some(json!({
-            "port": 7000,
-            "sources": {
-                "github": { "command": ["gh", "api", "custom"], "every": "10m" }
-            }
-        })));
-        let events = BTreeMap::from([("whatsapp".to_string(), vec!["wacli".to_string(), "watch".to_string()])]);
-        let sources = BTreeMap::from([
-            ("github".to_string(), json!({ "command": ["gh", "api", "notifications?participating=true"], "every": "5m" })),
-            ("github-prs".to_string(), json!({ "command": ["gh", "search", "prs"], "every": "15m" })),
-        ]);
-        let (added_e, added_s) = merge_events_and_sources(&env, &dir, &events, &sources, false).unwrap();
-        assert_eq!(added_e, ["whatsapp"]);
-        assert_eq!(added_s, ["github-prs"]);
-        let path = load(&dir, &env).unwrap().config_path;
-        assert_eq!(read_events(&path).unwrap()["whatsapp"], ["wacli", "watch"]);
-        assert_eq!(read_sources(&path).unwrap()["github"].command, ["gh", "api", "custom"]);
-        assert_eq!(read_sources(&path).unwrap()["github-prs"].command, ["gh", "search", "prs"]);
-
-        // Overwrite replaces existing when requested.
-        let (_, over_s) = merge_events_and_sources(&env, &dir, &events, &sources, true).unwrap();
-        assert_eq!(over_s, ["github"]);
-        assert_eq!(read_sources(&path).unwrap()["github"].command, ["gh", "api", "notifications?participating=true"]);
-
-        // Removal cleans entries and drops empty maps.
-        let (rem_e, rem_s) = remove_events_and_sources(&env, &dir, &["whatsapp"], &["github", "github-prs"]).unwrap();
-        assert_eq!(rem_e, ["whatsapp"]);
-        assert_eq!(rem_s, ["github", "github-prs"]);
-        assert!(read_events(&path).unwrap().is_empty());
-        assert!(read_sources(&path).unwrap().is_empty());
-        assert_eq!(load(&dir, &env).unwrap().port, 7000);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn reads_and_validates_for_you_auto_review_config() {
-        let (dir, env) = scratch(None);
-        let path = load(&dir, &env).unwrap().config_path;
-        assert_eq!(read_for_you_config(&path).unwrap(), ForYouConfig::default());
-
-        rewrite(&dir, json!({ "forYou": { "autoReviewAt": 6 } }));
-        assert_eq!(
-            read_for_you_config(&path).unwrap(),
-            ForYouConfig { auto_review_at: Some(6), auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS) }
-        );
-
-        rewrite(&dir, json!({ "forYou": { "autoReviewAt": 10, "autoReviewCooldownHours": 8 } }));
-        assert_eq!(
-            read_for_you_config(&path).unwrap(),
-            ForYouConfig { auto_review_at: Some(10), auto_review_cooldown: Duration::from_secs(8 * 3600) }
-        );
-
-        for bad in [
-            json!([]),
-            json!({ "autoReviewAt": 0 }),
-            json!({ "autoReviewAt": 101 }),
-            json!({ "autoReviewAt": "6" }),
-            json!({ "autoReviewCooldownHours": 0 }),
-            json!({ "autoReviewCooldownHours": 169 }),
-            json!({ "extra": true }),
-        ] {
-            rewrite(&dir, json!({ "forYou": bad }));
-            assert!(load(&dir, &env).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

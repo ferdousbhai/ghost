@@ -1,8 +1,6 @@
 //! Reads and atomic writes for the files ghostd keeps in a ghost home and its
-//! own state: small control files are capped at 1 MiB and decoded strictly on
-//! read, high-volume daemon state stores (`for-you.json`, `inbox.json`) use
-//! compact JSON without the 1 MiB control-file ceiling, and all writes go
-//! private (0600) through a temporary file and one rename.
+//! own state: control files are capped at 1 MiB and decoded strictly on read,
+//! and all writes go private (0600) through a temporary file and one rename.
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -30,16 +28,6 @@ pub fn read_text(path: &Path) -> Result<Option<String>, String> {
     String::from_utf8(bytes).map(Some).map_err(|_| format!("{} is not valid UTF-8.", path.display()))
 }
 
-/// Read a daemon-owned state file (`for-you.json`, `inbox.json`) without the 1 MiB control-file cap,
-/// returning `Ok(None)` when absent.
-pub fn read_state_text(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
 /// `value` as the files hold it: two-space indented JSON and a final newline.
 fn pretty(value: &Value) -> String {
     format!("{}\n", serde_json::to_string_pretty(value).expect("a JSON value serializes"))
@@ -53,15 +41,6 @@ pub fn write_json_atomic(path: &Path, value: &Value) -> io::Result<()> {
     if rendered.len() as u64 > MAX_PRIVATE_FILE_BYTES {
         return Err(io::Error::other(format!("{} would exceed the 1 MiB private-file limit.", path.display())));
     }
-    write_text_atomic(path, &rendered)
-}
-
-/// Replace `path` with `value` as compact JSON (one line + newline), private (0600),
-/// through a per-writer temporary file and one rename. Used for daemon-owned state stores
-/// like `for-you.json` and `inbox.json`, which are not constrained by the 1 MiB control-file cap.
-pub fn write_json_compact_atomic(path: &Path, value: &Value) -> io::Result<()> {
-    let mut rendered = serde_json::to_string(value).expect("a JSON value serializes");
-    rendered.push('\n');
     write_text_atomic(path, &rendered)
 }
 
@@ -88,7 +67,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn state_stores_round_trip_above_one_mib_while_control_files_stay_capped() {
+    fn control_files_enforce_one_mib_cap() {
         let dir = std::env::temp_dir().join(format!("ghost-private-file-{}", crate::random::uuid()));
         ensure_private_dir(&dir).unwrap();
         let big = json!({ "payload": "x".repeat(1_250_000) });
@@ -96,12 +75,8 @@ mod tests {
         let control = dir.join("config.json");
         assert!(write_json_atomic(&control, &big).is_err());
 
-        let state = dir.join("for-you.json");
-        write_json_compact_atomic(&state, &big).unwrap();
-        assert!(read_text(&state).is_err(), "control-file reader still enforces 1 MiB cap");
-        let loaded = read_state_text(&state).unwrap().expect("state text");
-        let parsed: Value = serde_json::from_str(&loaded).unwrap();
-        assert_eq!(parsed["payload"].as_str().unwrap().len(), 1_250_000);
+        write_text_atomic(&control, &"x".repeat(1_250_000)).unwrap();
+        assert!(read_text(&control).is_err(), "control-file reader enforces 1 MiB cap");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

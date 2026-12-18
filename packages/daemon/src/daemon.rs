@@ -218,48 +218,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     host.keep_saying();
     // If an ACP session already exists on disk, warm it in the background so tier/context populate immediately.
     host.warm_answerer();
-    // The owner's apps say what arrives; the ghost is handed it with the owner's next message (`inbox.rs`).
-    // `events` in the config names them, and `sources` pollers wake immediately when a matching watcher fires.
-    let watching = crate::abort::Abort::new();
-    let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
-    host.set_inbox(inbox.clone());
-    let polled_host = host.clone();
-    let pollers = crate::sources_poll::Pollers {
-        for_you: host.for_you_store(),
-        inbox: Some(inbox.clone()),
-        env: env.clone(),
-        home: home.to_path_buf(),
-        changed: Arc::new(move || polled_host.sources_changed()),
-        logger: logger.child(json!({ "part": "sources" })),
-    };
-    let poll_control = crate::sources_poll::watch(pollers, config.config_path.clone(), watching.clone());
-    host.set_poll_control(poll_control.clone());
-    let told = host.clone();
-    let event_polls = poll_control.clone();
-    let watchers = crate::inbox::Watchers {
-        inbox,
-        env: env.clone(),
-        home: home.to_path_buf(),
-        on_event: Arc::new(move |sig| {
-            if let Some(outbound) = sig.outbound {
-                told.record_outbound(outbound);
-            }
-            if sig.inbox_changed {
-                told.arrived();
-            }
-            if sig.activity {
-                event_polls.notify_event(&sig.source, sig.app.as_deref(), sig.subcommand.as_deref());
-            }
-        }),
-        logger: logger.child(json!({ "part": "inbox" })),
-    };
-    let inbox_watcher = crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
-    let reminders_host = host.clone();
-    crate::sources_poll::watch_reminders_dir(
-        crate::xdg::documents_dir(&env, home),
-        Arc::new(move || reminders_host.sources_changed()),
-        watching.clone(),
-    );
     let summary = json!({
         "url": format!("http://127.0.0.1:{}", config.port),
         "home": config.home.to_string_lossy(),
@@ -287,9 +245,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         Ok(listening) => listening,
         Err(error) => {
             logger.error("could not bind", json!({ "port": config.port, "error": error }));
-            watching.abort();
-            poll_control.join();
-            let _ = inbox_watcher.join();
             host.shut_down();
             return 1;
         }
@@ -301,9 +256,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let signal = shutdown.wait();
     logger.info("shutting down", json!({ "signal": signal }));
     listening.close();
-    watching.abort();
-    poll_control.join();
-    let _ = inbox_watcher.join();
     host.shut_down();
     logger.info("stopped", serde_json::Value::Null);
     let _ = std::io::stderr().flush();

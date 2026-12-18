@@ -94,28 +94,10 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"ordering.command = ["ghost", "model", "order", "-q", "default"]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]"#));
-    assert!(widget.contains(r#"openingForYou.command = ["ghost", "for-you", "open", "-q", "--", clean]"#));
-    assert!(widget.contains(r#"["ghost", "for-you", "snooze", "-q", "--", next.id]"#));
-    assert!(widget.contains(r#"["ghost", "for-you", "done", "-q", "--", next.id]"#));
-    assert!(widget.contains(r#"["ghost", "for-you", "act", "-q", "--", next.id, "archive"]"#));
-    assert!(card.contains(r#"visible: fyHover.hovered && fyRow.entry.canArchive === true"#));
-    assert!(card.contains(r#"onClicked: if (fyRow.entry.id) card.widget.archiveForYou(fyRow.entry.id)"#));
-    assert!(card.contains(r#"onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id)"#));
-    assert!(card.contains(r#"glyph: "󰄬""#));
-    assert!(widget.contains(r#"actingForYou.command = ["ghost", "for-you", "act", "-q", "--", cleanId, cleanAction]"#));
-    assert!(widget.contains(r#"undoingForYou.command = ["ghost", "for-you", "undo", "-q", "--", clean]"#));
-    assert!(
-        widget
-            .contains(r#"handlingForYou.command = ["ghost", "say", "--aside", "-q", "--", "Handle all For you items: follow `ghost help review`."]"#)
-    );
-    assert!(card.contains("card.widget.handleAllForYou()"));
-    // Visible Ask Ghost icon prefills ghost-bar (never hidden right-click auto-sending `ghost say`).
-    assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--prefill", "Regarding For you item " + cleanId + ": "]"#));
     assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--lane", clean]"#));
-    assert!(!widget.contains("Handle For you item:"));
+    assert!(!widget.contains("for-you") && !widget.contains("forYouDot") && !widget.contains("ghost\", \"inbox\""));
     assert!(!card.contains("Qt.LeftButton | Qt.RightButton"));
-    // Full urgent-red glyph is distinct from For you waiting (neutral glyph + corner red dot), and unread replies have a dedicated section.
-    assert!(widget.contains("conversationUrgent") && widget.contains("forYouWaiting") && widget.contains("id: forYouDot"));
+    assert!(widget.contains("conversationUrgent"));
     assert!(!widget.contains("Commons.Color.accent"));
     assert!(card.contains("card.widget.unreadLanes") && card.contains("card.widget.openLane"));
     assert!(card.contains("card.widget.questionDrafts") && card.contains("card.widget.openDraft(draftRow.modelData.app, draftRow.modelData.id)"));
@@ -123,11 +105,8 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(card.contains("id: optionCol") && card.contains("maximumLineCount: 4"));
     assert!(widget.contains(r#"/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)"#));
     assert!(widget.contains(r#"/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider)"#));
-    // What arrived is read with one fixed command, and no word of an item is ever part of one.
-    assert!(!widget.contains("item.line]") && !widget.contains("item.from]") && !widget.contains("arrived[") && !widget.contains("entry.title]"));
-    // No silent cutoffs on ask_question options, Handled actions, unread replies, drafts, or model pickers.
+    // No silent cutoffs on ask_question options, unread replies, drafts, or model pickers.
     assert!(!widget.contains("optionsShown"));
-    assert!(!widget.contains("logged.length < 8"));
     assert!(!widget.contains("rows.length < 6"));
     assert!(!widget.contains("draftsForQuestion.length < 8"));
     assert!(!widget.contains("kept.length < 200") && !widget.contains("kept.length < 400"));

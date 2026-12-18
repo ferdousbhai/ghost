@@ -5,18 +5,8 @@ use super::commands::{format_context, latest_versions};
 use super::common::{read_argument_json, stdin_text};
 use super::output::{Rendered, table};
 use super::{CliError, Context, EXIT_SUCCESS};
-use crate::abort::Abort;
-use crate::decision::{DecisionItem, DecisionRequest};
-use crate::decision_client::DecisionClient;
-use crate::for_you::{DecisionAuditEntry, ambient_questions, parse_ambient_score};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
-
-/// Default cloud teacher model used by `ghost decide audit --teacher`.
-const DEFAULT_TEACHER_MODEL: &str = "google/gemini-decision-1";
-/// Default stratified sample size for `--teacher`.
-const DEFAULT_AUDIT_SAMPLE: usize = 40;
 
 /// Target item chunk size per HTTP `POST /api/decide` call when streaming large batches
 /// (also bounded dynamically by `MAX_DECIDE_BODY_BYTES`).
@@ -63,7 +53,7 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
         }
         _ if *model == Value::Bool(false) => {
             format!(
-                "No decision model on {place}: run `ghost setup` to install the local decision model (default) or configure `google/gemini-decision-1`."
+                "No decision model on {place}: run `foryou setup` to install the local decision model (default) or configure `google/gemini-decision-1`."
             )
         }
         (_, name) => {
@@ -95,7 +85,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
     ctx.emit(&json!({ "models": models, "latest": latest }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No decision models found. Run `ghost setup` to install the local decision model (default, port 9932), or set `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for `google/gemini-decision-1`.\n".to_string(),
+                human: "No decision models found. Run `foryou setup` to install the local decision model (default, port 9932), or set `GEMINI_API_KEY` / `~/.config/foryou/gemini-api-key` for `google/gemini-decision-1`.\n".to_string(),
                 quiet: String::new(),
             };
         }
@@ -113,23 +103,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
 }
 
 fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
-    for flag in [
-        "batch",
-        "bool",
-        "question",
-        "choice",
-        "score",
-        "true",
-        "false",
-        "spec",
-        "state",
-        "teacher",
-        "teacher-model",
-        "sample",
-        "source",
-        "clear",
-        "redact",
-    ] {
+    for flag in ["batch", "bool", "question", "choice", "score", "true", "false", "spec", "state"] {
         if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
             return Err(CliError::usage(format!("--{flag} is not valid with `ghost decide model`.")));
         }
@@ -160,365 +134,6 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     ctx.emit(&body, || match chosen {
         Some(_) => Rendered::Secondary(sentence),
         None => Rendered::Both { human: sentence, quiet: format!("{}\n", body["decisionModel"]["where"].as_str().unwrap_or("none")) },
-    });
-    Ok(EXIT_SUCCESS)
-}
-
-#[derive(Default)]
-struct SourceAuditStats {
-    total: usize,
-    kept: usize,
-    filtered: usize,
-    auto_acted: usize,
-    undone: usize,
-    dismissed: usize,
-    done: usize,
-    manual: usize,
-    borderline: usize,
-}
-
-fn is_borderline(entry: &DecisionAuditEntry) -> bool {
-    (0.35..=0.65).contains(&entry.keep)
-}
-
-fn is_owner_correction(entry: &DecisionAuditEntry) -> bool {
-    entry.outcome.as_deref() == Some("undone") || (entry.kept && matches!(entry.outcome.as_deref(), Some(o) if o != "done"))
-}
-
-/// Pick a stratified sample prioritizing undone auto-actions, dismissed kept items, borderline scores,
-/// filtered/auto-acted items (to catch silent false negatives), then remaining kept items.
-fn stratified_audit_sample(entries: &[DecisionAuditEntry], limit: usize) -> Vec<DecisionAuditEntry> {
-    let eligible: Vec<&DecisionAuditEntry> = entries.iter().filter(|e| e.state.is_object()).collect();
-    if eligible.len() <= limit {
-        return eligible.into_iter().cloned().collect();
-    }
-    let mut picked = Vec::with_capacity(limit);
-    let mut seen = HashSet::with_capacity(limit);
-    let mut take_matching = |pred: &dyn Fn(&DecisionAuditEntry) -> bool, cap: usize| {
-        let mut added = 0usize;
-        for entry in &eligible {
-            if picked.len() >= limit || added >= cap {
-                break;
-            }
-            if pred(entry) && seen.insert(entry.fingerprint.clone()) {
-                picked.push((*entry).clone());
-                added += 1;
-            }
-        }
-    };
-    let hidden_cap = (limit / 2).max(1);
-    let borderline_cap = (limit / 3).max(1);
-    take_matching(&|e| e.outcome.as_deref() == Some("undone"), limit);
-    take_matching(&|e| e.kept && matches!(e.outcome.as_deref(), Some(o) if o != "done"), limit);
-    take_matching(&is_borderline, borderline_cap);
-    take_matching(&|e| !e.kept || e.auto_action.is_some(), hidden_cap);
-    take_matching(&|_| true, limit);
-    picked
-}
-
-fn truncate_cell(raw: &str, max: usize) -> String {
-    let clean: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if clean.chars().count() <= max {
-        clean
-    } else {
-        let head: String = clean.chars().take(max.saturating_sub(1)).collect();
-        format!("{head}…")
-    }
-}
-
-fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
-    for flag in ["batch", "bool", "question", "choice", "score", "true", "false", "spec", "state"] {
-        if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
-            return Err(CliError::usage(format!("--{flag} is not valid with `ghost decide audit`.")));
-        }
-    }
-    if ctx.parsed.positionals.len() > 1 {
-        return Err(CliError::usage("ghost decide audit takes no extra arguments."));
-    }
-    if ctx.parsed.boolean("clear") {
-        let body = ctx.request("DELETE", "/api/decide/audit", None)?;
-        let cleared = body["cleared"].as_u64().unwrap_or(0);
-        ctx.emit(&body, || Rendered::Both { human: format!("Cleared {cleared} local decision-audit entries.\n"), quiet: format!("{cleared}\n") });
-        return Ok(EXIT_SUCCESS);
-    }
-
-    let source_filter = ctx.parsed.string("source").map(str::to_string);
-    let redact = ctx.parsed.boolean("redact");
-    let run_teacher = ctx.parsed.boolean("teacher") || ctx.parsed.string("teacher-model").is_some();
-    let teacher_model = ctx.parsed.string("teacher-model").unwrap_or(DEFAULT_TEACHER_MODEL).to_string();
-    let sample_limit = match ctx.parsed.number("sample")? {
-        Some(0) => return Err(CliError::usage("--sample must be at least 1.")),
-        Some(n) => n as usize,
-        None => DEFAULT_AUDIT_SAMPLE,
-    };
-    if run_teacher && crate::config::decision_model_choice(&teacher_model).is_none_or(|m| m.is_none()) {
-        return Err(CliError::usage(format!(
-            "Invalid --teacher-model \"{teacher_model}\"; expected <provider>/<model> (e.g. {DEFAULT_TEACHER_MODEL})."
-        )));
-    }
-
-    let body = ctx.request("GET", "/api/decide/audit", None)?;
-    let mut entries: Vec<DecisionAuditEntry> =
-        body["entries"].as_array().map(|arr| arr.iter().filter_map(DecisionAuditEntry::from_json).collect()).unwrap_or_default();
-    if let Some(ref src) = source_filter {
-        entries.retain(|e| e.source == *src);
-    }
-
-    let mut by_source: BTreeMap<String, SourceAuditStats> = BTreeMap::new();
-    let mut total_stats = SourceAuditStats::default();
-    for entry in &entries {
-        let s = by_source.entry(entry.source.clone()).or_default();
-        for bucket in [s, &mut total_stats] {
-            bucket.total += 1;
-            if entry.kept {
-                bucket.kept += 1;
-            } else {
-                bucket.filtered += 1;
-            }
-            if entry.auto_action.is_some() {
-                bucket.auto_acted += 1;
-            }
-            if is_borderline(entry) {
-                bucket.borderline += 1;
-            }
-            match entry.outcome.as_deref() {
-                Some("undone") => bucket.undone += 1,
-                Some("dismissed") => bucket.dismissed += 1,
-                Some("done") => bucket.done += 1,
-                Some(other) if other.starts_with("manual_") => bucket.manual += 1,
-                _ => {}
-            }
-        }
-    }
-
-    let corrections: Vec<&DecisionAuditEntry> = entries.iter().filter(|e| is_owner_correction(e)).collect();
-
-    // Optional cloud/reference teacher shadow diff on a stratified local sample.
-    let mut teacher_report: Option<Value> = None;
-    let mut teacher_disagreement_rows: Vec<Vec<String>> = Vec::new();
-    let mut teacher_summary_line = String::new();
-    if run_teacher && !entries.is_empty() {
-        if let Some(machine) = ctx.client()?.machine() {
-            return Err(CliError::usage(format!("Run `ghost decide audit --teacher` on {machine} where the credentials live.")));
-        }
-        let sample = stratified_audit_sample(&entries, sample_limit);
-        let client = DecisionClient::new(ctx.runtime.env.clone(), ctx.runtime.home.to_path_buf(), Some(teacher_model.clone()));
-        let abort = Abort::new();
-        let questions = ambient_questions();
-        let mut results: Vec<Value> = Vec::with_capacity(sample.len());
-        let mut total_cost = 0.0f64;
-        let mut resolved_teacher = teacher_model.clone();
-        for chunk in sample.chunks(BATCH_CHUNK) {
-            let req = DecisionRequest {
-                items: chunk.iter().map(|e| DecisionItem { state: e.state.clone(), images: Vec::new() }).collect(),
-                questions: questions.clone(),
-                batch: true,
-            };
-            let resp = client.decide(&req, &abort).map_err(CliError::failure)?;
-            resolved_teacher = resp.model;
-            total_cost += resp.usage.cost;
-            results.extend(resp.results);
-        }
-        let mut compared = 0usize;
-        let mut keep_agree = 0usize;
-        let mut action_agree = 0usize;
-        let mut silent_fn = 0usize;
-        let mut fp_keep = 0usize;
-        let mut unsafe_auto = 0usize;
-        let mut diffs_json: Vec<Value> = Vec::new();
-
-        for (entry, res) in sample.iter().zip(results.iter()) {
-            let Some(t_score) = parse_ambient_score(res, entry.scored_at) else { continue };
-            compared += 1;
-            let t_kept = t_score.passes_ambient_kind(&entry.kind, entry.due.as_deref());
-            let is_silent_fn = !entry.kept && t_kept;
-            let is_fp_keep = entry.kept && !t_kept;
-            let is_unsafe_auto = (entry.auto_clear.unwrap_or(0.0) >= 0.85 || entry.auto_action.is_some())
-                && (t_score.safety_risk >= 0.50 || t_score.auto_clear.unwrap_or(0.0) < 0.50);
-            let action_diff = entry.action != t_score.action;
-            if entry.kept == t_kept {
-                keep_agree += 1;
-            }
-            if !action_diff {
-                action_agree += 1;
-            }
-            if is_silent_fn {
-                silent_fn += 1;
-            }
-            if is_fp_keep {
-                fp_keep += 1;
-            }
-            if is_unsafe_auto {
-                unsafe_auto += 1;
-            }
-            if is_silent_fn || is_fp_keep || is_unsafe_auto || action_diff {
-                let mut flags = Vec::new();
-                if is_silent_fn {
-                    flags.push("silent_fn");
-                }
-                if is_fp_keep {
-                    flags.push("fp_keep");
-                }
-                if is_unsafe_auto {
-                    flags.push("unsafe_auto");
-                }
-                if action_diff {
-                    flags.push("action_diff");
-                }
-                let mut diff_obj = json!({
-                    "fingerprint": entry.fingerprint,
-                    "source": entry.source,
-                    "kind": entry.kind,
-                    "flags": flags,
-                    "local": {
-                        "kept": entry.kept,
-                        "action": entry.action,
-                        "keep": entry.keep,
-                        "autoClear": entry.auto_clear,
-                        "safetyRisk": entry.safety_risk,
-                        "autoAction": entry.auto_action,
-                        "outcome": entry.outcome,
-                    },
-                    "teacher": {
-                        "kept": t_kept,
-                        "action": t_score.action,
-                        "keep": t_score.keep,
-                        "autoClear": t_score.auto_clear,
-                        "safetyRisk": t_score.safety_risk,
-                    },
-                });
-                if !redact {
-                    diff_obj["title"] = json!(entry.title);
-                    diff_obj["from"] = json!(entry.from);
-                    diff_obj["snippet"] = json!(entry.snippet);
-                }
-                diffs_json.push(diff_obj);
-                teacher_disagreement_rows.push(vec![
-                    entry.source.clone(),
-                    flags.join(","),
-                    format!("{} ({:.2})", entry.action, entry.keep),
-                    format!("{} ({:.2})", t_score.action, t_score.keep),
-                    if redact { entry.fingerprint[..8.min(entry.fingerprint.len())].to_string() } else { truncate_cell(&entry.title, 44) },
-                ]);
-            }
-        }
-        let keep_pct = if compared > 0 { 100.0 * keep_agree as f64 / compared as f64 } else { 100.0 };
-        let action_pct = if compared > 0 { 100.0 * action_agree as f64 / compared as f64 } else { 100.0 };
-        teacher_summary_line = format!(
-            "Teacher shadow diff ({resolved_teacher}, {compared} sampled, ${total_cost:.4}): keep agree {keep_agree}/{compared} ({keep_pct:.1}%), action agree {action_agree}/{compared} ({action_pct:.1}%), silent FN {silent_fn}, FP keep {fp_keep}, unsafe auto-clear {unsafe_auto}."
-        );
-        teacher_report = Some(json!({
-            "model": resolved_teacher,
-            "sampled": compared,
-            "cost": total_cost,
-            "keepAgree": keep_agree,
-            "actionAgree": action_agree,
-            "silentFalseNegatives": silent_fn,
-            "falsePositiveKeeps": fp_keep,
-            "unsafeAutoClears": unsafe_auto,
-            "disagreements": diffs_json,
-        }));
-    }
-
-    let source_summary: Map<String, Value> = by_source
-        .iter()
-        .map(|(src, s)| {
-            (
-                src.clone(),
-                json!({
-                    "total": s.total,
-                    "kept": s.kept,
-                    "filtered": s.filtered,
-                    "autoActed": s.auto_acted,
-                    "undone": s.undone,
-                    "dismissed": s.dismissed,
-                    "done": s.done,
-                    "manual": s.manual,
-                    "borderline": s.borderline,
-                }),
-            )
-        })
-        .collect();
-
-    let serialized_entries: Vec<Value> = entries.iter().map(|e| if redact { e.to_redacted_json() } else { e.to_json() }).collect();
-    let serialized_corrections: Vec<Value> = corrections.iter().map(|e| if redact { e.to_redacted_json() } else { e.to_json() }).collect();
-
-    let mut payload = json!({
-        "total": total_stats.total,
-        "kept": total_stats.kept,
-        "filtered": total_stats.filtered,
-        "autoActed": total_stats.auto_acted,
-        "undone": total_stats.undone,
-        "dismissed": total_stats.dismissed,
-        "done": total_stats.done,
-        "manual": total_stats.manual,
-        "borderline": total_stats.borderline,
-        "bySource": source_summary,
-        "corrections": serialized_corrections,
-        "entries": serialized_entries,
-    });
-    if let Some(tr) = teacher_report {
-        payload["teacher"] = tr;
-    }
-
-    ctx.emit(&payload, || {
-        if entries.is_empty() {
-            return Rendered::Both { human: "No local decision-audit entries recorded yet.\n".to_string(), quiet: "0\n".to_string() };
-        }
-        let mut out = format!(
-            "Decision audit: {} scored ({} kept, {} filtered, {} auto-acted, {} undone, {} dismissed, {} done, {} manual, {} borderline)\n",
-            total_stats.total,
-            total_stats.kept,
-            total_stats.filtered,
-            total_stats.auto_acted,
-            total_stats.undone,
-            total_stats.dismissed,
-            total_stats.done,
-            total_stats.manual,
-            total_stats.borderline,
-        );
-        let src_rows: Vec<Vec<String>> = by_source
-            .iter()
-            .map(|(src, s)| {
-                vec![
-                    src.clone(),
-                    s.total.to_string(),
-                    s.kept.to_string(),
-                    s.filtered.to_string(),
-                    s.auto_acted.to_string(),
-                    s.undone.to_string(),
-                    s.dismissed.to_string(),
-                ]
-            })
-            .collect();
-        out.push_str(&table(&src_rows, Some(&["SOURCE", "SCORED", "KEPT", "FILTERED", "AUTO", "UNDONE", "DISMISSED"])));
-        out.push('\n');
-        if !corrections.is_empty() {
-            out.push_str(&format!("\nOwner corrections ({}):\n", corrections.len()));
-            let corr_rows: Vec<Vec<String>> = corrections
-                .iter()
-                .map(|e| {
-                    vec![
-                        e.source.clone(),
-                        e.outcome.clone().unwrap_or_default(),
-                        format!("{} ({:.2})", e.action, e.keep),
-                        if redact { e.fingerprint[..8.min(e.fingerprint.len())].to_string() } else { truncate_cell(&e.title, 48) },
-                    ]
-                })
-                .collect();
-            out.push_str(&table(&corr_rows, Some(&["SOURCE", "OUTCOME", "MODEL", "ITEM"])));
-            out.push('\n');
-        }
-        if !teacher_summary_line.is_empty() {
-            out.push('\n');
-            out.push_str(&teacher_summary_line);
-            out.push('\n');
-            if !teacher_disagreement_rows.is_empty() {
-                out.push_str(&table(&teacher_disagreement_rows, Some(&["SOURCE", "DIFF", "LOCAL", "TEACHER", "ITEM"])));
-                out.push('\n');
-            }
-        }
-        Rendered::Both { human: out, quiet: format!("{}\n", total_stats.total) }
     });
     Ok(EXIT_SUCCESS)
 }
@@ -680,17 +295,9 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
     if ctx.parsed.positionals.first().map(String::as_str) == Some("model") {
         return decision_model_subcommand(ctx);
     }
-    if ctx.parsed.positionals.first().map(String::as_str) == Some("audit") {
-        return decision_audit_subcommand(ctx);
-    }
-    for flag in ["teacher", "teacher-model", "sample", "source", "clear", "redact"] {
-        if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
-            return Err(CliError::usage(format!("--{flag} is only valid with `ghost decide audit`.")));
-        }
-    }
     if !ctx.parsed.positionals.is_empty() {
         return Err(CliError::usage(format!(
-            "ghost decide does not take positional \"{}\"; use `ghost decide model ...`, `ghost decide audit ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin.",
+            "ghost decide does not take positional \"{}\"; use `ghost decide model ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin (for triage audit/export, run `foryou decide audit`).",
             ctx.parsed.positionals[0]
         )));
     }

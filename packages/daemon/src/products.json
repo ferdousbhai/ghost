@@ -12,6 +12,15 @@
       "note": "then follow [getting started](https://github.com/ferdousbhai/ghost/blob/master/docs/getting-started.md) to enable it"
     },
     {
+      "id": "foryou",
+      "need": "Local-first cross-app For you attention hub, reversible triage actions, and local decision model setup",
+      "name": "For you",
+      "source": "https://github.com/ferdousbhai/foryou",
+      "cli": "foryou",
+      "skill": "foryou",
+      "install": "git clone https://github.com/ferdousbhai/foryou ~/src/foryou && cargo install --path ~/src/foryou --locked"
+    },
+    {
       "id": "icloud",
       "need": "Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one sign-in",
       "name": "iCloud for Omarchy",

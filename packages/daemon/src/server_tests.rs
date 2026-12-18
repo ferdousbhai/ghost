@@ -524,210 +524,46 @@ fn decision_model_choice_and_decide_route_work_with_batch_usage_and_live_turns()
 }
 
 #[test]
-fn for_you_routes_curate_dismiss_restore_and_inject_context_into_turns() {
-    let daemon = Daemon::answering(replies(&["Checked the ferry and worker."]));
-    let docs = daemon.root.join(".owner/Documents");
-    std::fs::create_dir_all(docs.join("Notes")).unwrap();
-    std::fs::create_dir_all(docs.join("Reminders")).unwrap();
-    let today = crate::clock::now_iso()[..10].to_string();
-    std::fs::write(docs.join("Notes/Ferry.md"), "# Ferry\nLeaves at 09:10.\n").unwrap();
-    std::fs::write(docs.join("Reminders/Trips.md"), format!("- [ ] Confirm ferry tickets 📅 {today}\n")).unwrap();
+fn for_you_and_inbox_routes_proxy_to_foryoud_and_degrade_when_offline() {
+    use crate::http::Server;
+    use std::net::{Ipv4Addr, SocketAddr};
 
-    // Turn on a decision model so ambient & turn-time filtering run.
-    assert_eq!(daemon.put("/api/ghost/decision-model", &json!({ "model": "google/gemini-decision-1" })).status, 200);
+    // Offline `foryoud`: read routes return empty snapshots; mutations return 503 `foryou_unavailable`.
+    let offline = Daemon::start();
+    let feed = offline.get("/api/for-you");
+    assert_eq!((feed.status, feed.json()["items"].as_array().unwrap().len(), feed.json()["unavailable"].as_bool()), (200, 0, Some(true)));
+    let inbox = offline.get("/api/inbox");
+    assert_eq!((inbox.status, inbox.json()["watching"].as_bool()), (200, Some(false)));
+    let actions = offline.get("/api/for-you/actions");
+    assert_eq!((actions.status, actions.json()["actions"].as_array().unwrap().len()), (200, 0));
+    let done_err = offline.post("/api/for-you/done", &json!({ "id": "worker:ci-fix" }));
+    assert_eq!((done_err.status, done_err.code()), (503, "foryou_unavailable".to_string()));
 
-    // Post a sub-agent/worker outcome into For you (with a validated https:// URL).
-    let posted = daemon.post(
-        "/api/for-you",
-        &json!({
-            "id": "worker:ci-fix",
-            "source": "ci-fix",
-            "title": "Branch fix/auth is green",
-            "snippet": "397 tests passed",
-            "url": "https://github.com/ferdousbhai/ghost/pull/1"
-        }),
-    );
-    assert_eq!(posted.status, 201);
-    assert_eq!(posted.json()["item"]["id"], "worker:ci-fix");
-
-    // Force a refresh and inspect GET /api/for-you.
-    let refreshed = daemon.post("/api/for-you/refresh", &json!({}));
-    assert_eq!(refreshed.status, 200);
-    let body = refreshed.json();
-    assert_eq!(body["filtered"], true);
-    let items = body["items"].as_array().unwrap();
-    let worker_item = items.iter().find(|i| i["id"] == "worker:ci-fix").expect("worker item");
-    assert_eq!(worker_item["open"], json!({ "kind": "url", "url": "https://github.com/ferdousbhai/ghost/pull/1" }));
-    // Documents/Notes/*.md are never auto-scanned or injected into For you.
-    assert!(!items.iter().any(|i| i["kind"] == "note" || i["id"] == "note:Ferry.md"));
-    let reminder_item = items.iter().find(|i| i["kind"] == "reminder" && i["due"] == today).expect("reminder item");
-    assert_eq!(reminder_item["open"]["kind"], "file");
-    let reminder_id = reminder_item["id"].as_str().unwrap().to_string();
-
-    // Dismissing hides the item until restored with undo.
-    let dismissed = daemon.post("/api/for-you/dismiss", &json!({ "id": "worker:ci-fix" }));
-    assert_eq!((dismissed.status, dismissed.json()["dismissed"].clone()), (200, json!(true)));
-    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
-    let restored = daemon.post("/api/for-you/dismiss", &json!({ "id": "worker:ci-fix", "undo": true }));
-    assert_eq!((restored.status, restored.json()["dismissed"].clone()), (200, json!(false)));
-    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
-
-    // Snoozing hides an item for the requested hours, exposes it in `snoozed`, and `undo: true` restores it.
-    let snoozed = daemon.post("/api/for-you/snooze", &json!({ "id": "worker:ci-fix", "hours": 24 }));
-    assert_eq!((snoozed.status, snoozed.json()["snoozed"].clone()), (200, json!(true)));
-    assert!(snoozed.json()["until"].as_i64().is_some());
-    let after_snooze = daemon.get("/api/for-you").json();
-    assert!(!after_snooze["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
-    assert!(after_snooze["snoozed"].as_array().unwrap().iter().any(|s| s["id"] == "worker:ci-fix"));
-    let unsnoozed = daemon.post("/api/for-you/snooze", &json!({ "id": "worker:ci-fix", "undo": true }));
-    assert_eq!((unsnoozed.status, unsnoozed.json()["snoozed"].clone()), (200, json!(false)));
-    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
-
-    // Sending an owner turn injects the curated `<for-you>` block ahead of the prompt and logs it under role `inbox`.
-    let turn = daemon.post("/api/messages", &json!({ "prompt": "What is ready for the ferry trip?" }));
-    assert_eq!(turn.status, 200);
-    let calls = daemon.fake.calls();
-    assert!(
-        calls[0].prompt.contains("<for-you>")
-            && calls[0].prompt.contains("Branch fix/auth is green")
-            && !calls[0].prompt.contains("Leaves at 09:10")
-            && calls[0].prompt.ends_with("What is ready for the ferry trip?"),
-        "{}",
-        calls[0].prompt
-    );
-    let transcript = daemon.get("/api/conversation/transcript").json();
-    let messages = transcript["messages"].as_array().unwrap();
-    assert_eq!(messages[0]["role"], "inbox");
-    assert!(messages[0]["content"][0]["text"].as_str().unwrap().contains("<for-you>"));
-
-    // Dismissing an item hides it until its content changes, when it resurfaces automatically.
-    assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "worker:ci-fix" })).status, 200);
-    assert!(!daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
-    assert_eq!(
-        daemon
-            .post(
-                "/api/for-you",
-                &json!({
-                    "id": "worker:ci-fix",
-                    "source": "ci-fix",
-                    "title": "Branch fix/auth is green",
-                    "snippet": "401 tests passed after rebase",
-                    "url": "https://github.com/ferdousbhai/ghost/pull/1"
-                }),
-            )
-            .status,
-        201
-    );
-    assert!(daemon.post("/api/for-you/refresh", &json!({})).json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
-
-    // Completing a reminder ticks `- [ ]` to `- [x]` atomically, records an undoable `"done"` entry,
-    // drops it from For you, and reverses cleanly via `/api/for-you/undo` and `/api/for-you/done { undo: true }`.
-    let done = daemon.post("/api/for-you/done", &json!({ "id": reminder_id }));
-    assert_eq!((done.status, done.json()["ok"].clone(), done.json()["done"].clone()), (200, json!(true), json!(true)));
-    let done_act_id = done.json()["entry"]["id"].as_str().unwrap().to_string();
-    assert_eq!((done.json()["entry"]["action"].as_str(), done.json()["entry"]["canUndo"].as_bool()), (Some("done"), Some(true)));
-    assert_eq!(std::fs::read_to_string(docs.join("Reminders/Trips.md")).unwrap(), format!("- [x] Confirm ferry tickets 📅 {today}\n"));
-    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == reminder_id));
-    assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": reminder_id })).status, 404);
-    let undo_rem = daemon.post("/api/for-you/undo", &json!({ "id": done_act_id }));
-    assert_eq!((undo_rem.status, undo_rem.json()["entry"]["undone"].clone()), (200, json!(true)));
-    assert_eq!(std::fs::read_to_string(docs.join("Reminders/Trips.md")).unwrap(), format!("- [ ] Confirm ferry tickets 📅 {today}\n"));
-    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == reminder_id));
-    assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": reminder_id })).status, 200);
-
-    // Checking off a non-reminder item clears it by fingerprint, records an undoable `"done"` entry,
-    // and restores cleanly via `done { undo: true }`.
-    let worker_done = daemon.post("/api/for-you/done", &json!({ "id": "worker:ci-fix" }));
-    assert_eq!((worker_done.status, worker_done.json()["done"].clone()), (200, json!(true)));
-    assert!(!daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
-    let worker_undone = daemon.post("/api/for-you/done", &json!({ "id": "worker:ci-fix", "undo": true }));
-    assert_eq!(
-        (worker_undone.status, worker_undone.json()["done"].clone(), worker_undone.json()["changed"].clone()),
-        (200, json!(false), json!(true))
-    );
-    assert!(daemon.get("/api/for-you").json()["items"].as_array().unwrap().iter().any(|i| i["id"] == "worker:ci-fix"));
-
-    // End-to-end declarative action + undo via HTTP against a configured source in config.json.
-    let act_script = daemon.root.join("act.sh");
-    let act_log = daemon.root.join("act.log");
-    std::fs::write(&act_script, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n", act_log.display())).unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&act_script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let cfg_path = daemon.root.join(".config/ghost/config.json");
-    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-    std::fs::write(
-        &cfg_path,
-        json!({
-            "decisionModel": "google/gemini-decision-1",
-            "sources": {
-                "mail": {
-                    "command": ["true"],
-                    "actions": {
-                        "archive": [act_script.to_string_lossy(), "archive", "{id}"],
-                        "undo_archive": [act_script.to_string_lossy(), "unarchive", "{id}"]
-                    },
-                    "auto": { "archive": 0.90 },
-                    "dryRun": true
-                }
+    // Stand-in `foryoud` server: `ghostd` forwards GET/POST routes cleanly with `foryoud`'s bearer token.
+    let srv = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+        let raw = req.read_optional_body(64 * 1024).unwrap_or_default();
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/api/for-you") => res.json(200, &json!({ "items": [{ "id": "worker:ci-fix", "title": "Green" }], "recentActions": [] })),
+            ("POST", "/api/for-you/done") => {
+                let body: Value = serde_json::from_slice(&raw).unwrap();
+                res.json(200, &json!({ "ok": true, "id": body["id"], "done": true }));
             }
-        })
-        .to_string(),
-    )
+            _ => res.json(404, &json!({ "error": { "code": "not_found", "message": "missing" } })),
+        }
+    })
     .unwrap();
-    daemon.host.for_you_store().replace_source(
-        "mail",
-        vec![crate::for_you::Candidate {
-            id: "source:mail:m1".into(),
-            kind: "source".into(),
-            source: "mail".into(),
-            title: "Receipt #1".into(),
-            from: "Shop <noreply@shop.example>".into(),
-            from_address: Some("noreply@shop.example".into()),
-            raw_id: Some("m1".into()),
-            snippet: "Paid".into(),
-            due: None,
-            at: 1000,
-            fingerprint: "fp-m1".into(),
-            open: None,
-        }],
-    );
-    let acted = daemon.post("/api/for-you/act", &json!({ "id": "source:mail:m1", "action": "archive" }));
-    assert_eq!(acted.status, 200, "{}", acted.text());
-    let act_id = acted.json()["entry"]["id"].as_str().unwrap().to_string();
-    assert_eq!(acted.json()["entry"]["canUndo"], true);
-    let actions = daemon.get("/api/for-you/actions");
-    assert_eq!(actions.status, 200);
-    assert!(actions.json()["actions"].as_array().unwrap().iter().any(|e| e["id"] == act_id));
-    let undone = daemon.post("/api/for-you/undo", &json!({ "id": act_id }));
-    assert_eq!((undone.status, undone.json()["entry"]["undone"].clone()), (200, json!(true)));
-    assert_eq!(std::fs::read_to_string(&act_log).unwrap(), "archive m1\nunarchive m1\n");
 
-    // Invalid payloads return 400 (matching `for_you.rs` authoritative field bounds without silent truncation).
-    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "   " })).status, 400);
-    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "t".repeat(crate::for_you::MAX_TITLE + 1) })).status, 400);
-    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "ok", "source": "s".repeat(crate::for_you::MAX_SOURCE + 1) })).status, 400);
-    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "ok", "from": "f".repeat(crate::for_you::MAX_FROM + 1) })).status, 400);
-    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "ok", "snippet": "n".repeat(crate::for_you::MAX_SNIPPET + 1) })).status, 400);
-    let exact_title = "t".repeat(crate::for_you::MAX_TITLE);
-    let exact_source = "s".repeat(crate::for_you::MAX_SOURCE);
-    let exact_from = "f".repeat(crate::for_you::MAX_FROM);
-    let exact_snippet = "n".repeat(crate::for_you::MAX_SNIPPET);
-    let exact_ok =
-        daemon.post("/api/for-you", &json!({ "title": exact_title, "source": exact_source, "from": exact_from, "snippet": exact_snippet }));
-    assert_eq!(exact_ok.status, 201);
-    assert_eq!(exact_ok.json()["item"]["title"], json!(exact_title));
-    assert_eq!(exact_ok.json()["item"]["source"], json!(exact_source));
-    assert_eq!(exact_ok.json()["item"]["from"], json!(exact_from));
-    assert_eq!(exact_ok.json()["item"]["snippet"], json!(exact_snippet));
-    assert_eq!(daemon.post("/api/for-you", &json!({ "title": "Bad link", "url": "javascript:alert(1)" })).status, 400);
-    assert_eq!(daemon.post("/api/for-you/done", &json!({ "id": "-bad" })).status, 400);
-    assert_eq!(daemon.post("/api/for-you/act", &json!({ "id": "x", "action": "nuke" })).status, 400);
-    assert_eq!(daemon.post("/api/for-you/act", &json!({ "id": "missing", "action": "archive" })).status, 404);
-    assert_eq!(daemon.post("/api/for-you/undo", &json!({ "id": "missing" })).status, 404);
-    assert_eq!(daemon.post("/api/for-you/dismiss", &json!({ "id": "-bad" })).status, 400);
-    assert_eq!(daemon.post("/api/for-you/snooze", &json!({ "id": "-bad" })).status, 400);
-    assert_eq!(daemon.post("/api/for-you/snooze", &json!({ "id": "note:Ferry.md", "hours": 0 })).status, 400);
-    assert_eq!(daemon.post("/api/for-you/snooze", &json!({ "id": "note:Ferry.md", "hours": 9999 })).status, 400);
+    let token_path = offline.root.join(".state/foryou/api-token");
+    let _ = crate::token::ensure_api_token(&token_path).unwrap();
+    let foryou_cfg = offline.root.join(".config/foryou/config.json");
+    std::fs::create_dir_all(foryou_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&foryou_cfg, json!({ "port": srv.address.port() }).to_string()).unwrap();
+
+    let proxied = offline.get("/api/for-you");
+    assert_eq!((proxied.status, proxied.json()["items"][0]["id"].as_str()), (200, Some("worker:ci-fix")));
+    let proxied_done = offline.post("/api/for-you/done", &json!({ "id": "worker:ci-fix" }));
+    assert_eq!((proxied_done.status, proxied_done.json()["done"].as_bool()), (200, Some(true)));
+    srv.close();
 }
 
 #[test]
@@ -1263,7 +1099,6 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/ghost/model-order", &["PUT"]),
     ("/api/ghost/decision-model", &["PUT"]),
     ("/api/decide", &["POST"]),
-    ("/api/decide/audit", &["GET", "DELETE"]),
     ("/api/messages", &["POST"]),
     ("/api/events", &["GET"]),
     ("/api/conversation", &["GET", "DELETE"]),
@@ -2223,13 +2058,22 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     daemon.fake.set_local_available(true);
     daemon.host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
 
-    // Seed a personal For you item so we verify it is withheld from privacy-split Cloud turns.
-    assert_eq!(
-        daemon
-            .post("/api/for-you", &json!({ "id": "worker:private-tax", "source": "tax", "title": "Private tax receipt", "snippet": "Account 9988" }))
-            .status,
-        201
-    );
+    // Stand-in `foryoud` serving a personal `<for-you>` item so we verify local turns receive it
+    // while privacy-split Cloud turns withhold it completely.
+    let foryou_srv = crate::http::Server::start(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+        let _ = req.read_optional_body(64 * 1024);
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/context") => {
+                res.json(200, &json!({ "block": "<for-you>\ntax · Private tax receipt · Account 9988\n</for-you>", "source": "for-you" }))
+            }
+            _ => res.json(404, &json!({ "error": { "code": "not_found", "message": "missing" } })),
+        }
+    })
+    .unwrap();
+    let _ = crate::token::ensure_api_token(&daemon.root.join(".state/foryou/api-token")).unwrap();
+    let foryou_cfg = daemon.root.join(".config/foryou/config.json");
+    std::fs::create_dir_all(foryou_cfg.parent().unwrap()).unwrap();
+    std::fs::write(&foryou_cfg, json!({ "port": foryou_srv.address.port() }).to_string()).unwrap();
 
     // 1. Confidential personal data question routes to Local on Turn 1.
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
@@ -2278,9 +2122,11 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     assert_eq!((calls[0].lane.as_str(), calls[0].route), ("main", crate::turn::RoutePreference::Local));
     assert_eq!((calls[1].lane.as_str(), calls[1].route), ("l2", crate::turn::RoutePreference::Cloud));
     assert_eq!((calls[2].lane.as_str(), calls[2].route), ("main", crate::turn::RoutePreference::Local));
-    // Privacy boundary: the cloud coding turn received NEITHER the private local lane summary NOR personal `<for-you>` items.
+    // Privacy boundary: the local turn got `<for-you>`, while the cloud coding turn received NEITHER the private local lane summary NOR personal `<for-you>` items.
+    assert!(calls[0].prompt.contains("Private tax receipt") && calls[0].prompt.contains("<for-you>"), "{}", calls[0].prompt);
     assert!(!calls[1].prompt.contains("passport") && !calls[1].prompt.contains("Passport"), "{}", calls[1].prompt);
     assert!(!calls[1].prompt.contains("Private tax receipt") && !calls[1].prompt.contains("<for-you>"), "{}", calls[1].prompt);
+    foryou_srv.close();
 }
 
 #[test]

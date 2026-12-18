@@ -12,7 +12,7 @@ Native Rust daemon (`ghostd`), CLI (`ghost`), GTK4 layer-shell bar (`ghost-bar`)
 | `packages/daemon/src/conversation_host.rs`, `conversation_log.rs`, `lanes.rs`, `sidecars.rs` | Unified append-only log, parallel execution lanes (max 3 concurrent / 6 routable), read marks, Trash reset |
 | `packages/daemon/src/answerer.rs`, `quota.rs`, `turn.rs`, `prompt_policy.rs`, `persona.rs` | Quota-aware multi-runtime dispatch (`local -> agy -> claude -> codex`), system prompt + size budget test |
 | `packages/daemon/src/local_turn.rs`, `omarchy_engine.rs`, `agy_turn.rs`, `claude_turn.rs`, `codex_turn.rs` | Pure-Rust 5-tool local agent and stdio protocol adapters for `agy` ACP, Claude `stream-json`, Codex `app-server` |
-| `packages/daemon/src/decision.rs`, `decision_client.rs`, `for_you.rs`, `sources_poll.rs`, `inbox.rs` | Pure-Rust decision engine (`libcurl`), For you triage + action ledger, event watchers, snapshot pollers |
+| `packages/daemon/src/decision.rs`, `decision_client.rs`, `foryou_client.rs` | Pure-Rust decision engine (`libcurl`) for lane/privacy routing + `ghost decide`, and loopback bridge to standalone `foryoud` (`ferdousbhai/foryou`) |
 | `packages/daemon/src/sources.rs`, `changes.rs`, `push.rs`, `ghosts.rs` | `GHOST_SOURCES` cards, Markdown change diffs, RFC 8291/8292 Web Push, tailnet discovery |
 | `packages/daemon/src/cli/`, `help_topics.rs` | `ghost` CLI and prompt-visible `ghost help <topic>` recipes |
 | `packages/bar/src/` | `ghost-bar` GTK4/omui client + `packages/bar/dev/qa.sh` headless Broadway QA |

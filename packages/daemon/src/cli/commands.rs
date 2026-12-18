@@ -451,34 +451,6 @@ pub fn answer_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost inbox`: what arrived for the owner and waits for their next message to the ghost. It takes nothing from
-/// the inbox: only a turn does.
-pub fn inbox_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let inbox = ctx.request("GET", "/api/inbox", None)?;
-    ctx.emit(&inbox, || {
-        let items = inbox["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-        if inbox["watching"] != true {
-            return primary("Nothing is watched: `events` in ~/.config/ghost/config.json names each app's watch command.\n".to_string());
-        }
-        if items.is_empty() {
-            return primary("Nothing is waiting.\n".to_string());
-        }
-        let mut lines: Vec<String> = items
-            .iter()
-            .map(|item| {
-                let from = item["from"].as_str().filter(|from| !from.is_empty()).map_or_else(String::new, |from| format!("{from}: "));
-                let at = item["at"].as_i64().map(crate::clock::iso).unwrap_or_default();
-                format!("{} · {at} · {from}{}", item["source"].as_str().unwrap_or("?"), item["line"].as_str().unwrap_or_default())
-            })
-            .collect();
-        if let Some(dropped) = inbox["dropped"].as_u64().filter(|dropped| *dropped > 0) {
-            lines.push(format!("and {dropped} older, not kept"));
-        }
-        primary(format!("{}\n", lines.join("\n")))
-    });
-    Ok(EXIT_SUCCESS)
-}
-
 // ── The persona, remote access, status ──────────────────────────────────
 
 /// A verb's optional action and the argument after it; an empty argument counts as none.
