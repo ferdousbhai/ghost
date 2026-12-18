@@ -54,10 +54,10 @@ const SETUP_LINES: &[&str] = &[
     r"# Setup",
     r"Cross-app For you triage, event watchers, and local decision model setup live in standalone `foryou` (`https://github.com/ferdousbhai/foryou`).",
     r"1. Read `Notes/Setup.md` if present (do not re-ask settled services) and check `foryou setup --status --json` (install `foryou` first if missing; migrate an older Ghost config with `foryou setup --import-ghost`).",
-    r"2. Ask what the owner uses (skipping settled groups) and their decision-model choice (`local` 774 MiB private CPU, cloud `google` / `google/gemini-decision-2` with zero download if they already trust Google, or `none`). Install nothing unused.",
+    r"2. Ask what the owner uses (skipping settled groups) and their decision-model choice (`local` 774 MiB private CPU via `omarchy-local-ai`, cloud `google` / `google/gemini-decision-2` with zero download — works anywhere without `omarchy-local-ai`, or `none`). Install nothing unused.",
     r"3. Preview with `foryou setup --apps <csv|ready|none> --decision <local|google|none> --plan --json`. After confirmation, run with `--yes --json`. Run commands needing `sudo` or interactive login in a floating terminal alone: `omarchy-launch-floating-terminal-with-presentation '<command>'`. Never take passwords, keys, or codes in chat.",
     r"   Google (`gmail`): skip if `gwscli auth status` is signed in. Open `https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true` (`omarchy-launch-browser`) for a Desktop client JSON, then in the floating terminal run `gwscli auth setup --oauth_client_file=<file>` and `gwscli auth login gmail calendar`. Ask whether you may answer `ALLOW_ONCE` for read-only Gmail calls and save to `instructions.md` (1-click Gmail writes need one-time `ALLOW_ALWAYS` in a terminal).",
-    r#"4. Re-run `foryou setup --apps <csv> --yes --json` after sign-ins to wire `events`/`sources` (`dryRun: true` shadow mode; never watch duplicate HEY + Cloudmail) and refresh For you. Update/rollback the local model via `foryou setup --update-decision`, `--model-file <gguf>`, or `--rollback-decision`. Undo: `foryou setup --remove-decision` or `foryou setup --disconnect <apps>`."#,
+    r#"4. Re-run `foryou setup --apps <csv> --yes --json` after sign-ins to wire `events`/`sources` (`dryRun: true` shadow mode; never watch duplicate HEY + Cloudmail) and refresh For you. Update or remove the `omarchy-local-ai` decision model via `foryou setup --update-decision` / `--remove-decision` (or `omarchy models update/remove ghost-decision-0.8b`), or disconnect apps with `foryou setup --disconnect <apps>`."#,
     r"5. Update `Notes/Setup.md` (connected, unused, failures) and summarize briefly.",
 ];
 
@@ -87,7 +87,7 @@ const DECIDE_LINES: &[&str] = &[
     r"# Decide",
     r"Classify bulk items with the decision model (`ghost decide`) instead of loading them into context. Returns calibrated `choice`, `bool`, and `score` answers.",
     r"Privacy: `ghost decide model` shows local vs cloud; confirm before sending bulk private items to a cloud decision model for a new workflow.",
-    r"Models: `foryou setup --decision local --yes` runs local `ghost-decision-0.8b` on `127.0.0.1:9932` (update/rollback: `foryou setup --update-decision` / `--rollback-decision`; undo: `foryou setup --remove-decision`). `ghost decide model list`, `ghost decide model <provider>/<model>`, `ghost decide model local`.",
+    r"Models: `omarchy models use ghost-decision-0.8b` (or `foryou setup --decision local --yes`) runs local `ghost-decision-0.8b` via `omarchy-local-ai` (`LLAMA_DECISION_BASE_URL` / `:9932` fallback; update/undo: `foryou setup --update-decision` / `--remove-decision`), or use cloud `google/gemini-decision-2`. `ghost decide model list`, `ghost decide model <provider>/<model>`, `ghost decide model local`.",
     r"1. Batch triage:",
     r"```sh",
     r#"<items-jsonl> | ghost decide --batch \"#,
