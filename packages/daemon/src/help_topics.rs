@@ -81,6 +81,7 @@ const REVIEW_LINES: &[&str] = &[
     r"- Prep read-only across all open items first: check `Review` note (default 7d lookback), `for-you --refresh --json`, `for-you actions`, and installed sources (skip missing; install nothing): chats (`tgcli`, `wacli`, `sigcli`), mail (`gwscli`, `hey`, `icloud`, `cloudmail`), due `Reminders`, calendar (next 7d), `gh` notifications/PRs/CI, and tracked git repos. Use `ghost decide --batch` (`ghost help decide`) for bulk lists. Cross-check related items together; add missing due items to `Reminders` (`ghost help memory`).",
     r"- Ask decisions most urgent first via `ask_question` (skip if nothing waits). Show only the relevant context for each decision — plus exact recipient and full draft/action before any send or change; do not dump an upfront overview of all items or repeat past decisions. Execute only what is approved.",
     r"- Self-tuning check (weekly or when overrides accumulate): inspect `$XDG_DATA_HOME/ghost/decisions.jsonl` for repeated human choices (3+ identical calls -> propose a 1-line standing rule for `instructions.md` via `ask_question`), and check override counts via `ghost decide audit --json` and `for-you decide audit --json` to flag `ghost-decision` flywheel readiness.",
+    r"- Sunday owner flywheel: on Sundays (via `ghost-review.timer` or on demand), run the `owner-flywheel` skill if installed (`mine_signals.py --dry-run` first, propose at most 3–5 one-line rule updates one by one via `ask_question`, and advance the cursor only after approval).",
     r"- Wrap up: update `Review` note (timestamp, open/deferred items, removing done ones, and any broken sources under `## Harness & source issues`), check off handled For you items (`for-you done <id>`), and end with a brief summary (most urgent first; one line if nothing new).",
 ];
 
@@ -183,6 +184,7 @@ mod tests {
         assert!(review.contains("3+ identical calls"), "{review}");
         assert!(review.contains("ghost decide audit"), "{review}");
         assert!(review.contains("ghost-decision"), "{review}");
+        assert!(review.contains("owner-flywheel"), "{review}");
 
         let decide = topic("decide");
         assert!(decide.contains("ghost decide audit"), "{decide}");
