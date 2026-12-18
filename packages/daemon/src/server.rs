@@ -355,6 +355,7 @@ impl Shared {
         responder.set_header("vary", "origin");
         responder.set_header("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS");
         responder.set_header("access-control-allow-headers", "content-type");
+        responder.set_header("access-control-max-age", "600");
         if request.header("access-control-request-private-network") == Some("true") {
             responder.set_header("access-control-allow-private-network", "true");
         }
@@ -637,6 +638,7 @@ impl Shared {
                 let session = context.request.query("session").map(str::trim).filter(|s| !s.is_empty());
                 let all = matches!(context.request.query("all").map(str::trim), Some("1" | "true"));
                 let index = matches!(context.request.query("index").map(str::trim), Some("1" | "true"));
+                let tail = matches!(context.request.query("tail").map(str::trim), Some("1" | "true"));
                 let lane = match context.request.query("lane").map(str::trim).filter(|s| !s.is_empty()) {
                     None => None,
                     Some(s) if crate::lanes::is_valid_lane_id(s) => Some(s),
@@ -670,7 +672,7 @@ impl Shared {
                     return ok(host.search_transcript_scoped(q.unwrap_or(""), lane, role, since, until, session, all, offset, limit)?);
                 }
                 let read_through = crate::clock::now_iso();
-                let mut transcript = host.read_transcript_for(session, limit, offset)?;
+                let mut transcript = host.read_transcript_for(session, limit, offset, tail)?;
                 transcript["readThrough"] = json!(read_through);
                 ok(transcript)
             }

@@ -10,7 +10,7 @@
 use crate::abort::Abort;
 use crate::env::{Env, var};
 use crate::error::GhostError;
-use crate::http::{Address, ClientRequest, send};
+use crate::http::{Address, send_pooled_text};
 use crate::token::read_api_token;
 use crate::xdg::{Base, base_dir, expand_home};
 use serde_json::{Value, json};
@@ -66,6 +66,29 @@ impl ForYouClient {
         DEFAULT_FORYOU_PORT
     }
 
+    fn call_endpoint(
+        addr: SocketAddr,
+        token: &str,
+        method: &str,
+        target: &str,
+        body: Option<&[u8]>,
+        timeout: Duration,
+        abort: Option<&Abort>,
+    ) -> Result<(u16, Value), Option<String>> {
+        let auth = format!("Bearer {token}");
+        let mut headers: Vec<(&str, &str)> = vec![("authorization", auth.as_str())];
+        if body.is_some() {
+            headers.push(("content-type", "application/json"));
+        }
+        let (status, _, text) = send_pooled_text(Address::Socket(addr), method, target, &headers, body, Some(timeout), abort, MAX_RESPONSE_BYTES + 1)
+            .map_err(|e| Some(e.to_string()))?;
+        if text.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(Some("foryoud response exceeded size cap".to_string()));
+        }
+        let parsed = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
+        Ok((status, parsed))
+    }
+
     fn call(
         &self,
         method: &str,
@@ -77,19 +100,7 @@ impl ForYouClient {
         let Some((addr, token)) = self.resolve_endpoint() else {
             return Err(None);
         };
-        let auth = format!("Bearer {token}");
-        let mut headers: Vec<(&str, &str)> = vec![("authorization", auth.as_str())];
-        if body.is_some() {
-            headers.push(("content-type", "application/json"));
-        }
-        let mut resp = send(ClientRequest { address: Address::Socket(addr), method, target, headers: &headers, body, timeout: Some(timeout), abort })
-            .map_err(|e| Some(e.to_string()))?;
-        let text = resp.text(MAX_RESPONSE_BYTES + 1).map_err(|e| Some(e.to_string()))?;
-        if text.len() as u64 > MAX_RESPONSE_BYTES {
-            return Err(Some("foryoud response exceeded size cap".to_string()));
-        }
-        let parsed = if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
-        Ok((resp.status, parsed))
+        Self::call_endpoint(addr, &token, method, target, body, timeout, abort)
     }
 
     /// Ask `foryoud` for curated `<for-you>` / `<inbox>` context to inject into a non-cloud turn.
@@ -104,15 +115,14 @@ impl ForYouClient {
 
     /// Fire-and-forget notification telling `foryoud` to refresh pollers affected by a mutating CLI call.
     pub fn wake(&self, app: Option<&str>, subcommand: Option<&str>) {
-        if self.resolve_endpoint().is_none() {
+        let Some((addr, token)) = self.resolve_endpoint() else {
             return;
-        }
-        let client = self.clone();
+        };
         let app = app.map(str::to_string);
         let sub = subcommand.map(str::to_string);
         std::thread::spawn(move || {
             let payload = serde_json::to_vec(&json!({ "app": app, "subcommand": sub })).unwrap_or_default();
-            let _ = client.call("POST", "/api/wake", Some(&payload), WAKE_TIMEOUT, None);
+            let _ = Self::call_endpoint(addr, &token, "POST", "/api/wake", Some(&payload), WAKE_TIMEOUT, None);
         });
     }
 

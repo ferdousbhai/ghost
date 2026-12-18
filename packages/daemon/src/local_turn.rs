@@ -7,7 +7,7 @@
 use crate::abort::Abort;
 use crate::decision_client::{LlamaModel, ParsedUrl, discover_llama_chat_models, llama_api_key, llama_root};
 use crate::env::Env;
-use crate::http::{Address, ClientRequest, EventReader, send};
+use crate::http::{EventReader, KeepAlive, parse_retry_after, retry_delay, shared_pool};
 use crate::omarchy_engine::{Engine, EngineModel, Hold};
 use crate::process::{ProcessOptions, run_process};
 use crate::turn::{
@@ -383,6 +383,22 @@ pub(crate) fn run_local_loop(
         }
     }
     let mut spills = SpillCleanup(Vec::new());
+    let parsed_endpoint = ParsedUrl::parse(&endpoint.url)?;
+    struct PooledConn {
+        conn: Option<KeepAlive>,
+        abort: Abort,
+    }
+    impl Drop for PooledConn {
+        fn drop(&mut self) {
+            if !self.abort.is_aborted()
+                && let Some(conn) = self.conn.take()
+            {
+                shared_pool().put(conn);
+            }
+        }
+    }
+    let mut pooled =
+        PooledConn { conn: Some(shared_pool().take(&parsed_endpoint.host, parsed_endpoint.port, parsed_endpoint.tls)), abort: input.abort.clone() };
 
     loop {
         if input.abort.is_aborted() {
@@ -396,6 +412,8 @@ pub(crate) fn run_local_loop(
         let mut overflow_retries = 0usize;
         let reply = loop {
             match stream_round_with_retry(
+                pooled.conn.as_mut().expect("pooled connection lives until drop"),
+                &parsed_endpoint,
                 endpoint,
                 &local_persona,
                 &messages,
@@ -582,19 +600,10 @@ fn extract_http_error(body: &str, status: u16) -> String {
     }
 }
 
-fn sleep_abortable(duration: Duration, abort: &Abort) -> bool {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline {
-        if abort.is_aborted() {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
-    }
-    !abort.is_aborted()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn stream_round_with_retry(
+    conn: &mut KeepAlive,
+    parsed: &ParsedUrl,
     endpoint: &LocalEndpoint,
     persona: &str,
     messages: &[Value],
@@ -607,30 +616,32 @@ fn stream_round_with_retry(
 ) -> Result<RoundReply, StreamError> {
     let mut attempt = 0usize;
     loop {
-        match stream_round_once(endpoint, persona, messages, tools, include_stream_options, reasoning_effort, round, abort, on_event) {
+        match stream_round_once(conn, parsed, endpoint, persona, messages, tools, include_stream_options, reasoning_effort, round, abort, on_event) {
             Ok(reply) => return Ok(reply),
             Err(StreamOutcome::Fatal(err)) => return Err(err),
-            Err(StreamOutcome::Retryable(why)) if attempt < MAX_RETRIES && !abort.is_aborted() => {
+            Err(StreamOutcome::Retryable { why, retry_after }) if attempt < MAX_RETRIES && !abort.is_aborted() => {
                 attempt += 1;
                 let notice = format!("Retrying, {} of {}: {}", attempt, MAX_RETRIES, crate::text::prefix(&why, 120));
                 on_event(PassEvent::Thinking { block: "load".to_string(), delta: notice });
-                let delay = Duration::from_millis(500 * attempt as u64);
-                if !sleep_abortable(delay, abort) {
+                let delay = retry_delay(Duration::from_millis(500 * attempt as u64), retry_after, CONNECT_TIMEOUT);
+                if abort.wait(delay) {
                     return Err(StreamError::Aborted);
                 }
             }
-            Err(StreamOutcome::Retryable(why)) => return Err(StreamError::Other(why)),
+            Err(StreamOutcome::Retryable { why, .. }) => return Err(StreamError::Other(why)),
         }
     }
 }
 
 enum StreamOutcome {
     Fatal(StreamError),
-    Retryable(String),
+    Retryable { why: String, retry_after: Option<Duration> },
 }
 
 #[allow(clippy::too_many_arguments)]
 fn stream_round_once(
+    conn: &mut KeepAlive,
+    parsed: &ParsedUrl,
     endpoint: &LocalEndpoint,
     persona: &str,
     messages: &[Value],
@@ -644,7 +655,6 @@ fn stream_round_once(
     if abort.is_aborted() {
         return Err(StreamOutcome::Fatal(StreamError::Aborted));
     }
-    let parsed = ParsedUrl::parse(&endpoint.url).map_err(|e| StreamOutcome::Fatal(StreamError::Other(e)))?;
     let target = if parsed.base_path.ends_with("/chat/completions") { parsed.target("") } else { parsed.target("/chat/completions") };
 
     // Stream directly into a byte buffer to avoid deep-cloning `messages` (and base64 images) on every tool round.
@@ -683,26 +693,19 @@ fn stream_round_once(
         headers.push(("authorization", auth_val));
     }
 
-    let mut response = match send(ClientRequest {
-        address: Address::Named { host: &parsed.host, port: parsed.port, tls: parsed.tls },
-        method: "POST",
-        target: &target,
-        headers: &headers,
-        body: Some(&body),
-        timeout: Some(CONNECT_TIMEOUT),
-        abort: Some(abort),
-    }) {
+    let mut response = match conn.send_stream("POST", &target, &headers, Some(&body), Some(CONNECT_TIMEOUT), Some(abort)) {
         Ok(resp) => resp,
         Err(err) => {
             if abort.is_aborted() {
                 return Err(StreamOutcome::Fatal(StreamError::Aborted));
             }
-            return Err(StreamOutcome::Retryable(format!("Could not reach {} ({}): {err}", endpoint.name, endpoint.url)));
+            return Err(StreamOutcome::Retryable { why: format!("Could not reach {} ({}): {err}", endpoint.name, endpoint.url), retry_after: None });
         }
     };
 
     if !(200..300).contains(&response.status) {
         let status = response.status;
+        let retry_after = parse_retry_after(response.headers());
         let text = response.text(MAX_ERROR_BODY).unwrap_or_default();
         let detail = extract_http_error(&text, status);
         if status == 400 && detail.to_ascii_lowercase().contains("stream_options") {
@@ -715,12 +718,13 @@ fn stream_round_once(
             return Err(StreamOutcome::Fatal(StreamError::ContextOverflow(detail)));
         }
         if matches!(status, 429 | 500 | 502 | 503 | 504) {
-            return Err(StreamOutcome::Retryable(detail));
+            return Err(StreamOutcome::Retryable { why: detail, retry_after });
         }
         return Err(StreamOutcome::Fatal(StreamError::Other(detail)));
     }
 
-    // Long prompt prefill / generation on local hardware can pause between tokens: disable read timeout once headers arrive.
+    // Long prompt prefill / generation on local hardware can pause between tokens: disable read timeout once headers
+    // arrive (which also enables OS TCP keepalive probes so sleeping/dead tailnet peers are still detected).
     let _ = response.set_read_timeout(None);
 
     let text_block = format!("a-{round}");
@@ -731,7 +735,7 @@ fn stream_round_once(
     let mut usage_reported: Option<Usage> = None;
     let mut saw_any_output = false;
 
-    let mut reader = EventReader::new(response.body);
+    let mut reader = EventReader::new(response.body_mut());
     loop {
         let frame = match reader.next_event() {
             Ok(Some(data)) => data,
@@ -741,7 +745,7 @@ fn stream_round_once(
                     return Err(StreamOutcome::Fatal(StreamError::Aborted));
                 }
                 if !saw_any_output {
-                    return Err(StreamOutcome::Retryable(format!("Stream interrupted: {err}")));
+                    return Err(StreamOutcome::Retryable { why: format!("Stream interrupted: {err}"), retry_after: None });
                 }
                 return Err(StreamOutcome::Fatal(StreamError::Other(format!("Local model stream failed: {err}"))));
             }
@@ -2152,5 +2156,87 @@ mod tests {
         assert!(!err, "{slice}");
         assert!(slice.starts_with("[L44998-45000/45000]\nline-44998 "), "{slice}");
         assert!(slice.contains("line-45000 "));
+    }
+
+    #[test]
+    fn local_tool_rounds_reuse_one_keep_alive_connection() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let scratch = Scratch::new();
+        std::fs::write(scratch.0.join("note.txt"), "kept alive\n").unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for round in 0..2 {
+                let mut content_len = 0usize;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let payload = if round == 0 {
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({
+                            "choices": [{
+                                "delta": {
+                                    "tool_calls": [{
+                                        "index": 0,
+                                        "id": "call-ka-1",
+                                        "function": { "name": "read_file", "arguments": "{\"path\":\"note.txt\"}" }
+                                    }]
+                                }
+                            }]
+                        })
+                    )
+                } else {
+                    format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": { "content": "Read complete." } }] }))
+                };
+                let chunked = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(chunked.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let endpoint =
+            LocalEndpoint { url: format!("http://{addr}/v1"), api_key: None, model_id: "test-local".into(), name: "Test".into(), context: 32_768 };
+        let input = PassInput {
+            prompt: "read note.txt".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            persona: String::new(),
+            cwd: scratch.0.clone(),
+            env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut text = String::new();
+        run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| {
+            if let PassEvent::Text { delta, .. } = ev {
+                text.push_str(&delta);
+            }
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(text, "Read complete.");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "both tool rounds must share one TCP keep-alive socket");
     }
 }

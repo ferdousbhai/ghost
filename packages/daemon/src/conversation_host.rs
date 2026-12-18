@@ -2587,20 +2587,30 @@ impl ConversationHost {
     /// `{ messages, total, truncated }`: one page of the live conversation history.
     #[cfg(test)]
     pub fn read_transcript(&self, limit: Option<usize>, offset: Option<usize>) -> Result<Value> {
-        self.read_transcript_for(None, limit, offset)
+        self.read_transcript_for(None, limit, offset, false)
     }
 
     /// `{ messages, total, truncated }`: one page of the renderable history for `session`
     /// (`None` or `"current"` for the live conversation, or an archived session id).
-    pub fn read_transcript_for(&self, session: Option<&str>, limit: Option<usize>, offset: Option<usize>) -> Result<Value> {
+    /// When `tail` is true and `offset` is omitted, returns the newest `limit` messages directly
+    /// and includes `"offset"` indicating where that tail slice begins.
+    pub fn read_transcript_for(&self, session: Option<&str>, limit: Option<usize>, offset: Option<usize>, tail: bool) -> Result<Value> {
         let limit = limit.unwrap_or(DEFAULT_TRANSCRIPT_LIMIT).clamp(1, MAX_TRANSCRIPT_LIMIT);
         let entries = self.read_session_entries(session)?;
-        let page = transcript_page(&entries, offset.unwrap_or(0), limit);
+        let (page, tail_offset) = if tail && offset.is_none() {
+            let (page, start) = crate::conversation_log::transcript_page_tail(&entries, limit);
+            (page, Some(start))
+        } else {
+            (transcript_page(&entries, offset.unwrap_or(0), limit), None)
+        };
         let mut obj = json!({
             "messages": page.messages.iter().map(|message| message.to_json()).collect::<Vec<_>>(),
             "total": page.total,
             "truncated": page.messages.len() < page.total,
         });
+        if let Some(start) = tail_offset {
+            obj["offset"] = json!(start);
+        }
         if let Some(id) = session.filter(|s| *s != "current") {
             obj["session"] = json!(id);
         }

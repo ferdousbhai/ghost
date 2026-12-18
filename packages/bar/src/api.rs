@@ -35,8 +35,11 @@ pub struct Settled {
     pub machine: Option<String>,
 }
 
-/// Where the conversation's newest page starts, when `page`, read from its oldest message, is not all of it.
+/// Where the conversation's newest page starts, when `page` came from an older daemon that ignored `tail=1`.
 fn newest_from(page: &Value) -> Option<u64> {
+    if page["offset"].is_u64() {
+        return None;
+    }
     let count = page["messages"].as_array().map_or(0, Vec::len) as u64;
     (page["truncated"] == true).then(|| page["total"].as_u64().unwrap_or(0).saturating_sub(count))
 }
@@ -71,7 +74,7 @@ pub async fn settle(page_size: u64) -> SettleResult {
         let settled = std::thread::scope(|scope| {
             let mut c_tx = client.clone();
             let transcript = scope.spawn(move || {
-                let first = c_tx.request("GET", &format!("/api/conversation/transcript?limit={page_size}&offset=0"), None, Some(CONTROL_TIMEOUT))?;
+                let first = c_tx.request("GET", &format!("/api/conversation/transcript?limit={page_size}&tail=1"), None, Some(CONTROL_TIMEOUT))?;
                 match newest_from(&first) {
                     Some(from) => {
                         c_tx.request("GET", &format!("/api/conversation/transcript?limit={page_size}&offset={from}"), None, Some(CONTROL_TIMEOUT))
@@ -189,6 +192,7 @@ mod tests {
     fn a_conversation_longer_than_a_page_is_read_from_its_newest_page() {
         assert_eq!(newest_from(&json!({ "messages": [1, 2], "total": 2, "truncated": false })), None);
         assert_eq!(newest_from(&json!({ "messages": [1, 2], "total": 5, "truncated": true })), Some(3));
+        assert_eq!(newest_from(&json!({ "messages": [4, 5], "total": 5, "truncated": true, "offset": 3 })), None);
         assert_eq!(newest_from(&json!({ "messages": [], "total": 0, "truncated": false })), None);
     }
 }

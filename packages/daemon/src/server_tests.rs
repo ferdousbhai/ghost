@@ -1723,6 +1723,7 @@ fn answers_the_preflight_with_the_apps_methods_and_headers_and_private_network_w
     assert_eq!(preflight.header("vary"), Some("origin"));
     assert_eq!(preflight.header("access-control-allow-methods"), Some("GET, POST, PUT, DELETE, OPTIONS"));
     assert_eq!(preflight.header("access-control-allow-headers"), Some("content-type"));
+    assert_eq!(preflight.header("access-control-max-age"), Some("600"));
     assert_eq!(preflight.header("access-control-allow-private-network"), Some("true"));
 
     let plain = daemon.call("OPTIONS", "/api/ghost", &[FROM_APP], None);
@@ -2257,4 +2258,33 @@ fn messages_injects_sanitized_screen_metadata_without_polluting_logged_bubble() 
     // Oversized or non-string `screen` is refused cleanly with 400.
     assert_eq!(daemon.post("/api/messages", &json!({ "prompt": "Hi", "screen": 123 })).status, 400);
     assert_eq!(daemon.post("/api/messages", &json!({ "prompt": "Hi", "screen": "x".repeat(2_001) })).status, 400);
+}
+
+#[test]
+fn transcript_tail_returns_the_newest_page_directly_with_its_starting_offset() {
+    let daemon = Daemon::answering(replies(&["reply 1", "reply 2", "reply 3"]));
+    for prompt in ["turn 1", "turn 2", "turn 3"] {
+        let res = daemon.post_turn(&json!({ "prompt": prompt }));
+        assert_eq!(res.status, 200);
+        let _ = res.events();
+        daemon.wait_settled();
+    }
+    let full = daemon.get("/api/conversation/transcript").json();
+    let total = full["total"].as_u64().unwrap();
+    assert_eq!(total, 6);
+    assert!(full.get("offset").is_none());
+
+    let tail = daemon.get("/api/conversation/transcript?limit=2&tail=1").json();
+    assert_eq!(tail["total"], 6);
+    assert_eq!(tail["offset"], 4);
+    assert_eq!(tail["truncated"], true);
+    let msgs = tail["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(msgs[0]["content"], json!([{ "type": "text", "text": "turn 3" }]));
+    assert_eq!(msgs[1]["content"], json!([{ "type": "text", "text": "reply 3" }]));
+
+    let whole_tail = daemon.get("/api/conversation/transcript?limit=20&tail=1").json();
+    assert_eq!(whole_tail["offset"], 0);
+    assert_eq!(whole_tail["truncated"], false);
+    assert_eq!(whole_tail["messages"].as_array().unwrap().len(), 6);
 }

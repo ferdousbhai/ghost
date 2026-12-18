@@ -10,7 +10,7 @@
 //!   stand_in serve <port> <to> <login>   what Tailscale Serve is to a daemon on loopback port <to>, but for the TLS:
 //!                                        every request to <port> is passed on, stamped as that tailnet login's
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -630,18 +630,32 @@ fn agy(args: &[String]) {
 
 /// One request, passed on with `Tailscale-User-Login` after its request line, and its answer passed back as it
 /// comes; either side closing closes the other, so a reader that leaves a stream is gone for the daemon too.
+/// Forces `connection: close` upstream so each request through this minimal stand-in gets a fresh `Tailscale-User-Login` header.
 fn pass_on(mut client: TcpStream, to: u16, login: &str) -> std::io::Result<()> {
     let mut daemon = TcpStream::connect(("127.0.0.1", to))?;
-    let (mut line, mut byte) = (Vec::new(), [0u8; 1]);
-    while byte[0] != b'\n' {
-        client.read_exact(&mut byte)?;
-        line.push(byte[0]);
+    let mut reader = BufReader::new(client.try_clone()?);
+    let mut first = String::new();
+    if reader.read_line(&mut first)? == 0 {
+        return Ok(());
     }
-    daemon.write_all(&line)?;
+    daemon.write_all(first.as_bytes())?;
     daemon.write_all(format!("tailscale-user-login: {login}\r\n").as_bytes())?;
-    let (mut asking, mut asked) = (client.try_clone()?, daemon.try_clone()?);
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        if line == "\r\n" || line == "\n" {
+            daemon.write_all(b"connection: close\r\n\r\n")?;
+            break;
+        }
+        if !line.to_ascii_lowercase().starts_with("connection:") {
+            daemon.write_all(line.as_bytes())?;
+        }
+    }
+    let mut asked = daemon.try_clone()?;
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut asking, &mut asked);
+        let _ = std::io::copy(&mut reader, &mut asked);
         let _ = asked.shutdown(Shutdown::Both);
     });
     let _ = std::io::copy(&mut daemon, &mut client);

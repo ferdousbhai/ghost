@@ -857,6 +857,13 @@ pub fn transcript_page(entries: &[LogEntry], offset: usize, limit: usize) -> Tra
     page
 }
 
+/// The newest `limit` transcript messages in chronological order, plus their starting `offset`.
+pub fn transcript_page_tail(entries: &[LogEntry], limit: usize) -> (TranscriptPage, usize) {
+    let total: usize = entries.iter().map(message_count).sum();
+    let offset = total.saturating_sub(limit);
+    (transcript_page(entries, offset, limit), offset)
+}
+
 /// One matching transcript message from searching live or archived conversation logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptHit {

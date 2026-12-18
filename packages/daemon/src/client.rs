@@ -8,7 +8,7 @@
 use crate::abort::Abort;
 use crate::config::{GhostAddress, Overrides, load_config};
 use crate::env::Env;
-use crate::http::{Address, ClientRequest, ClientResponse, EventReader, send};
+use crate::http::{Address, ClientRequest, ClientResponse, EventReader, send, send_pooled_text};
 use crate::token::{api_token_path, read_api_token};
 use serde_json::Value;
 use std::fmt;
@@ -147,8 +147,7 @@ impl Client {
     }
 
     /// A response body: null when empty, JSON when it parses, else its text.
-    fn body_of(&self, response: &mut ClientResponse) -> Result<Value, ClientError> {
-        let text = response.text(MAX_RESPONSE_BYTES + 1).map_err(|error| self.unreachable(&error))?;
+    fn parse_body(text: String) -> Result<Value, ClientError> {
         if text.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(ClientError::Protocol("daemon response exceeded maximum size".to_string()));
         }
@@ -156,6 +155,62 @@ impl Client {
             return Ok(Value::Null);
         }
         Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    fn body_of(&self, response: &mut ClientResponse) -> Result<Value, ClientError> {
+        let text = response.text(MAX_RESPONSE_BYTES + 1).map_err(|error| self.unreachable(&error))?;
+        Self::parse_body(text)
+    }
+
+    /// One pooled JSON/upload round-trip reusing persistent HTTP/1.1 keep-alive connections
+    /// (both loopback and remote Tailscale TLS). Retries once on `ConnectionRefused` (if port
+    /// moved) or `401` (if token rotated), never on timeouts or mid-response failures.
+    fn exchange_raw(&mut self, method: &str, target: &str, body: Option<(&str, &[u8])>, timeout: Option<Duration>) -> Result<Value, ClientError> {
+        let mut found_again = false;
+        loop {
+            let (address, bearer) = match &self.found {
+                Found::Here { address, token, .. } => (Address::Socket(*address), token.as_ref().map(|token| format!("Bearer {token}"))),
+                Found::Elsewhere(address) => (Address::Named { host: &address.host, port: address.port, tls: address.tls }, None),
+            };
+            let mut headers = vec![("accept", "application/json")];
+            if let Some((content_type, _)) = body {
+                headers.push(("content-type", content_type));
+            }
+            if let Some(bearer) = &bearer {
+                headers.push(("authorization", bearer));
+            }
+            let raw_body = body.map(|(_, bytes)| bytes);
+            let result = send_pooled_text(address, method, target, &headers, raw_body, timeout, None, MAX_RESPONSE_BYTES + 1);
+            // A request that timed out may have been taken; only one that never connected (or got 401) is sent again.
+            let refused = match &result {
+                Ok((status, _, _)) => *status == 401,
+                Err(error) => error.kind() == io::ErrorKind::ConnectionRefused,
+            };
+            if let (true, false, Found::Here { address: asked, .. }) = (refused, found_again, &self.found) {
+                found_again = true;
+                let found = Self::local(&self.env, &self.home)?;
+                if result.is_ok() || !matches!(&found.found, Found::Here { address, .. } if address == asked) {
+                    *self = found;
+                    continue;
+                }
+            }
+            let (status, _, text) = result.map_err(|error| self.unreachable(&error))?;
+            return match (status, &self.found) {
+                (200..300, _) => Self::parse_body(text),
+                (401, Found::Here { token_path, .. }) => Err(ClientError::Unauthorized { token_path: token_path.clone() }),
+                (401 | 403, Found::Elsewhere(address)) => Err(ClientError::Refused { address: address.origin() }),
+                (status, _) => {
+                    let parsed = Self::parse_body(text)?;
+                    let error = &parsed["error"];
+                    let message = error["message"].as_str().filter(|message| !message.trim().is_empty());
+                    Err(ClientError::Status {
+                        status,
+                        code: error["code"].as_str().map(str::to_string),
+                        message: message.map_or_else(|| format!("daemon returned HTTP {status}"), str::to_string),
+                    })
+                }
+            };
+        }
     }
 
     /// One request and its response head. This machine's daemon is asked
@@ -232,16 +287,15 @@ impl Client {
 
     /// Upload raw binary bytes (such as an image attachment) with an explicit `Content-Type`.
     pub fn upload(&mut self, path: &str, content_type: &str, bytes: &[u8], timeout: Option<Duration>) -> Result<Value, ClientError> {
-        let mut response = self.open_raw("POST", path, Some((content_type, bytes)), "application/json", timeout, None)?;
-        self.body_of(&mut response)
+        self.exchange_raw("POST", path, Some((content_type, bytes)), timeout)
     }
 
     /// A JSON round-trip. `timeout` bounds connecting and the wait for the
     /// answer ([`CONTROL_TIMEOUT`] for anything the daemon answers at once);
     /// None waits for ever, the caller bounding the call.
     pub fn request(&mut self, method: &str, path: &str, body: Option<&Value>, timeout: Option<Duration>) -> Result<Value, ClientError> {
-        let mut response = self.open(method, path, body, "application/json", timeout, None)?;
-        self.body_of(&mut response)
+        let bytes = body.map(|body| body.to_string().into_bytes());
+        self.exchange_raw(method, path, bytes.as_deref().map(|b| ("application/json", b)), timeout)
     }
 
     /// Open an event stream (a POST when there is a body) and hand each

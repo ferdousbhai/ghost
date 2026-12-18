@@ -12,12 +12,12 @@ use crate::abort::Abort;
 use crate::env::Env;
 use crate::process::{ProcessOptions, run_process};
 use serde_json::Value;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
 
@@ -48,7 +48,11 @@ struct EngineCache {
 }
 
 const MAX_ENGINE_OUTPUT_BYTES: usize = 64 * 1024;
-const HOLD_RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+/// Recipe IDs in `omarchy-local-ai` are lowercase alphanumeric segments joined by single `.` or `-`.
+fn is_valid_recipe_id(rid: &str) -> bool {
+    !rid.is_empty() && rid.split(['.', '-']).all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
 
 /// Append `chunk` while keeping the buffer within `MAX_ENGINE_OUTPUT_BYTES` (retaining the tail on overflow
 /// so the final error line is always kept).
@@ -74,6 +78,8 @@ pub struct Engine {
     pinned: PathBuf,
     /// Where the engine keeps its private API key and paired-machine keys: `~/.config/omarchy/agent-local`.
     config_dir: PathBuf,
+    /// Where the engine tracks active model holds (`flock(LOCK_SH)` on `<holds_dir>/<rid>`): `~/.local/state/omarchy/agent-local/holds`.
+    holds_dir: PathBuf,
     /// Its command line.
     command: String,
     env: Env,
@@ -102,31 +108,38 @@ pub struct EngineEndpoint {
     pub context: u64,
 }
 
-/// A model held as in use: the engine's `stop --unless-used` leaves it running until this is dropped.
-pub struct Hold(Option<Child>);
+/// A model held as in use via a shared `flock(LOCK_SH)` on `~/.local/state/omarchy/agent-local/holds/<rid>`.
+/// `omarchy-local-ai`'s `stop --unless-used` leaves the model running until this fd closes (on drop or process exit).
+/// Never unlink the hold file on release: unlinking breaks inode identity against `LOCK_EX | LOCK_NB`.
+pub struct Hold {
+    _file: Option<File>,
+}
 
 impl Hold {
     pub fn none() -> Self {
-        Self(None)
+        Self { _file: None }
     }
-}
 
-impl Drop for Hold {
-    fn drop(&mut self) {
-        // `hold` ends when its standard input closes; bound the wait so a hung child cannot block a turn thread forever.
-        if let Some(mut child) = self.0.take() {
-            drop(child.stdin.take());
-            let deadline = Instant::now() + HOLD_RELEASE_WAIT;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => return,
-                    Ok(None) if Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                }
+    fn acquire(holds_dir: &Path, recipe: &str) -> Self {
+        if !is_valid_recipe_id(recipe) {
+            return Self::none();
+        }
+        if std::fs::create_dir_all(holds_dir).is_err() {
+            return Self::none();
+        }
+        // `OpenOptions::create(true).append(true)` opens with `O_CREAT | O_APPEND | O_CLOEXEC` on Unix
+        // (never truncates, and child processes do not inherit the hold fd).
+        let Ok(file) = OpenOptions::new().create(true).append(true).open(holds_dir.join(recipe)) else {
+            return Self::none();
+        };
+        loop {
+            // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+            if rc == 0 {
+                return Self { _file: Some(file) };
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return Self::none();
             }
         }
     }
@@ -139,6 +152,7 @@ impl Engine {
             network: home.join(".local/state/omarchy/agent-local/network.json"),
             pinned: home.join(".config/omarchy/defaults/local-model"),
             config_dir: home.join(".config/omarchy/agent-local"),
+            holds_dir: home.join(".local/state/omarchy/agent-local/holds"),
             command: "omarchy-local-ai".to_string(),
             env,
             cache: Arc::new(Mutex::new(EngineCache::default())),
@@ -367,19 +381,11 @@ impl Engine {
         }
         let endpoint = self.endpoint(model)?;
         if remote {
-            return Ok((endpoint, Hold(None)));
+            return Ok((endpoint, Hold::none()));
         }
+        // Hold directly in-process via `flock(LOCK_SH)` on `~/.local/state/omarchy/agent-local/holds/<rid>`.
         // Without a hold the pass still runs; the engine may then stop the model under it, which the turn would report.
-        let held = Command::new(&self.command)
-            .args(["hold", &model.recipe])
-            .env_clear()
-            .envs(&self.env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok();
-        Ok((endpoint, Hold(held)))
+        Ok((endpoint, Hold::acquire(&self.holds_dir, &model.recipe)))
     }
 }
 
@@ -396,11 +402,6 @@ case "${1:-}" in
     exits=${STAND_IN_START_EXITS:-0}
     [ "$exits" = 0 ] || { echo 'Loading'; echo 'Error: not enough memory'; }
     exit "$exits"
-    ;;
-  hold)
-    cat > /dev/null
-    [ -n "${STAND_IN_CALLS:-}" ] && echo released >> "$STAND_IN_CALLS"
-    exit 0
     ;;
   *) exit 0 ;;
 esac
@@ -537,10 +538,33 @@ esac
                 context: 65536,
             }
         );
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        assert_eq!(scratch.calls(), "start m\nhold m\n");
+        let hold_path = scratch.0.join(".local/state/omarchy/agent-local/holds/m");
+        assert!(hold_path.is_file(), "hold file must be created under holds/<rid>");
+        assert_eq!(scratch.calls(), "start m\n", "hold must be acquired in-process without spawning omarchy-local-ai hold");
+
+        // While held, an exclusive non-blocking flock (as `stop --unless-used` uses) must fail with WouldBlock.
+        let probe = OpenOptions::new().create(true).append(true).open(&hold_path).unwrap();
+        // SAFETY: `probe.as_raw_fd()` is a live open descriptor owned by `probe`.
+        let locked_while_held = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(locked_while_held, -1);
+        assert_eq!(std::io::Error::last_os_error().kind(), std::io::ErrorKind::WouldBlock);
+        drop(probe);
+
+        // Hold fd must carry FD_CLOEXEC so child tool processes never inherit the shared lock.
+        let hold_fd = hold._file.as_ref().unwrap().as_raw_fd();
+        // SAFETY: `hold_fd` is open while `hold` is live.
+        let fd_flags = unsafe { libc::fcntl(hold_fd, libc::F_GETFD) };
+        assert_ne!(fd_flags & libc::FD_CLOEXEC, 0, "hold fd must set FD_CLOEXEC");
+
         drop(hold);
-        assert_eq!(scratch.calls(), "start m\nhold m\nreleased\n");
+
+        // After drop, the hold file stays on disk (preserving inode identity) and LOCK_EX succeeds immediately.
+        assert!(hold_path.is_file(), "hold file must never be unlinked on release");
+        let probe_after = OpenOptions::new().create(true).append(true).open(&hold_path).unwrap();
+        // SAFETY: `probe_after.as_raw_fd()` is a live open descriptor owned by `probe_after`.
+        let locked_after = unsafe { libc::flock(probe_after.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(locked_after, 0, "exclusive lock must succeed once Hold is dropped");
+        drop(probe_after);
 
         let running = EngineModel { active: true, ..stopped.clone() };
         drop(engine.acquire(&running, Some(&|| told.set(told.get() + 1)), &Abort::new()).unwrap());
@@ -566,10 +590,12 @@ esac
     }
 
     #[test]
-    fn hold_drop_terminates_a_child_that_ignores_stdin_eof() {
-        let child = Command::new("/bin/sleep").arg("60").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let started = Instant::now();
-        drop(Hold(Some(child)));
-        assert!(started.elapsed() < Duration::from_secs(10));
+    fn invalid_recipe_ids_never_create_hold_files() {
+        let scratch = Scratch::new(None);
+        let holds = scratch.0.join(".local/state/omarchy/agent-local/holds");
+        for bad in ["", "../escape", "a/b", ".hidden", "bad-", "UPPER", "a..b", "a--b"] {
+            assert!(Hold::acquire(&holds, bad)._file.is_none(), "expected rejection for {bad:?}");
+        }
+        assert!(Hold::acquire(&holds, "qwen3-32b.v1")._file.is_some());
     }
 }
