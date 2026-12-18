@@ -1492,7 +1492,7 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
     let dec = daemon.run_env(&["decide", "model", "list", "--json"], &[("GEMINI_API_KEY", "test-key"), ("LLAMA_BASE_URL", "http://127.0.0.1:1")]);
     assert_eq!(dec.code, 0, "{}", dec.stderr);
     let dec_json: Value = serde_json::from_str(&dec.stdout).unwrap();
-    assert_eq!(dec_json["latest"], json!([{ "provider": "google", "model": "gemini-decision-1" }]));
+    assert_eq!(dec_json["latest"], json!([{ "provider": "google", "model": "gemini-decision-2" }]));
 
     // Without local models or `agy` installed, `ghost model list` reports an empty list cleanly.
     daemon.env.remove("GHOST_AGENT");
@@ -1848,7 +1848,7 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
                 "owner": "dous",
                 "machine": "casper",
                 "model": { "where": "cloud", "name": "Gemini 4 Neon", "chosen": "gemini-4-neon-high" },
-                "decisionModel": { "where": "cloud", "name": "Gemini Decision 1", "chosen": "google/gemini-decision-1" },
+                "decisionModel": { "where": "cloud", "name": "Gemini Decision 2", "chosen": "google/gemini-decision-2" },
                 "notes": { "path": "/notes" },
                 "usage": { "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 }
             }),
@@ -1864,7 +1864,7 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
             if model == "local" {
                 responder.json(200, &json!({ "decisionModel": false }))
             } else {
-                responder.json(200, &json!({ "decisionModel": { "where": "cloud", "name": "Gemini Decision 1", "chosen": model } }))
+                responder.json(200, &json!({ "decisionModel": { "where": "cloud", "name": "Gemini Decision 2", "chosen": model } }))
             }
         }
         "POST /api/decide" => {
@@ -1881,12 +1881,12 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
                         })
                     })
                     .collect();
-                responder.json(200, &json!({ "model": "google/gemini-decision-1", "where": "cloud", "results": results, "usage": { "input": 40, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.000004 } }))
+                responder.json(200, &json!({ "model": "google/gemini-decision-2", "where": "cloud", "results": results, "usage": { "input": 40, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.000004 } }))
             } else {
                 responder.json(
                     200,
                     &json!({
-                        "model": "google/gemini-decision-1",
+                        "model": "google/gemini-decision-2",
                         "where": "cloud",
                         "answers": {
                             "answer": { "type": "choice", "choice": "spam", "probabilities": { "spam": 0.96, "handle": 0.04 }, "confidence": 0.96 }
@@ -1902,16 +1902,16 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
     // `ghost status` includes the decision model line and JSON field.
     let status = daemon.run(&["status"]);
     assert_eq!(status.code, 0, "{}", status.stderr);
-    assert!(status.stdout.contains("decision model Gemini Decision 1 classifies decisions, a cloud model"), "{}", status.stdout);
+    assert!(status.stdout.contains("decision model Gemini Decision 2 classifies decisions, a cloud model"), "{}", status.stdout);
     let status_json: Value = serde_json::from_str(&daemon.run(&["status", "--json"]).stdout).unwrap();
-    assert_eq!(status_json["decisionModel"]["chosen"], "google/gemini-decision-1");
+    assert_eq!(status_json["decisionModel"]["chosen"], "google/gemini-decision-2");
 
     // `ghost decide model` shows, switches, and resets.
-    assert!(daemon.run(&["decide", "model"]).stdout.contains("Gemini Decision 1 classifies decisions"));
+    assert!(daemon.run(&["decide", "model"]).stdout.contains("Gemini Decision 2 classifies decisions"));
     assert_eq!(daemon.run(&["decide", "model", "-q"]).stdout, "cloud\n");
-    let set = daemon.run(&["decide", "model", "google/gemini-decision-1"]);
+    let set = daemon.run(&["decide", "model", "google/gemini-decision-2"]);
     assert_eq!(set.code, 0);
-    assert!(set.stdout.contains("Gemini Decision 1 classifies decisions"));
+    assert!(set.stdout.contains("Gemini Decision 2 classifies decisions"));
     let reset = daemon.run(&["decide", "model", "local"]);
     assert_eq!(reset.code, 0);
     assert!(reset.stdout.contains("No decision model"));

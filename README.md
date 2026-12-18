@@ -3,7 +3,7 @@
 Always-on local AI daemon (`ghostd`, native Rust, zero Node.js) over your own local-first data: mail, chats, calendar, reminders, notes, and GitHub. Built for [Omarchy](https://omarchy.org).
 
 What sets Ghost apart:
-- **Pure-Rust decision engine + standalone For you integration**: shares a <1 GB local `ghost-decision-0.8b` CPU model (installed via [foryou](https://github.com/ferdousbhai/foryou)) or `google/gemini-decision-1` for on-device lane/privacy routing and `ghost decide`, while optionally consuming cross-app **For you** triage from `foryoud` over loopback.
+- **Pure-Rust decision engine + standalone For you integration**: shares a <1 GB local `ghost-decision-0.8b` CPU model (installed via [foryou](https://github.com/ferdousbhai/foryou)) or cloud `google/gemini-decision-2` for lane/privacy routing and `ghost decide`, while optionally consuming cross-app **For you** triage from `foryoud` over loopback.
 - **Quota-aware multi-runtime turns**: runs a pure-Rust five-tool local agent (`omarchy-local-ai` / `llama.cpp`) and Omarchy's installed CLIs (`agy` ACP, Claude Code `stream-json`, Codex `app-server`) in configurable `modelOrder` (`local -> agy -> claude -> codex`), skipping exhausted Omarchy quotas and failing over live.
 - **One continuous conversation, parallel execution lanes**: reached from the bottom-of-screen GTK4 bar (`ghost-bar`), terminal (`ghost`), or phone ([summonghost.com](https://summonghost.com) over Tailscale Serve); up to 3 lanes run concurrently without manual thread switching.
 - **Plain Markdown memory**: `Notes/` and `Reminders/` live in XDG Documents, owned by you (`Notes/` is never scanned or auto-injected; due `Reminders/` tasks surface in For you).

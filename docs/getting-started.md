@@ -6,7 +6,7 @@ Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`.
 
 - **Omarchy** (no generic Arch/Hyprland support promise).
 - At least one conversational backend: a local model (`omarchy models use best text` or `llama.cpp` on `127.0.0.1:9931`) and/or an installed CLI (`agy`, `claude`, or `codex`). Without one, `ghost-bar` offers any ghost running on your other tailnet machines.
-- Optional decision model for lane/privacy routing and `ghost decide`: local `ghost-decision-0.8b` (`774 MiB` CPU, managed by standalone [foryou](https://github.com/ferdousbhai/foryou) via `foryou setup`; also enables on-device local/cloud privacy routing) or cloud `google/gemini-decision-1` (`GEMINI_API_KEY`).
+- Optional decision model for lane/privacy routing and `ghost decide`: local `ghost-decision-0.8b` (`774 MiB` CPU, managed by standalone [foryou](https://github.com/ferdousbhai/foryou) via `foryou setup`; also enables on-device local/cloud privacy routing) or cloud Gemini Decision 2 (`google/gemini-decision-2`, zero download, `GEMINI_API_KEY`).
 
 ## 1. Install the package
 
@@ -43,7 +43,7 @@ For cross-app **For you** triage (watchers, pollers, bar inbox widget, 1-click r
 - **Conversational turns**: automatic default walks `modelOrder` (default `local -> agy -> claude -> codex`), skipping runtimes exhausted in Omarchy usage state and failing over live on quota rejections. Inspect/pin with `ghost model list`, `ghost model <target>` (`local`, `local/<recipe>`, `llama.cpp/<id>`, `agy`, `claude`, `codex`, `<runtime>/<id>`, or `default`), `ghost model order ...`, or the bar widget right-click menu.
 - **Decision model (lane/privacy routing + `ghost decide`)**: independent of `model`; never falls back to cloud silently.
   - Local (default): install [foryou](https://github.com/ferdousbhai/foryou) and run `foryou setup --decision local --yes` (runs `foryou-decision.service` on `127.0.0.1:9932` CPU; both `foryoud` and `ghostd` share it).
-  - Cloud alternative: set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key` / `~/.config/foryou/gemini-api-key`) and run `ghost decide model google/gemini-decision-1`.
+  - Cloud alternative: set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key` / `~/.config/foryou/gemini-api-key`) and run `ghost decide model google/gemini-decision-2` (or configure via `foryou setup --decision google`).
   - List reachable models with `ghost decide model list`.
 
 ## 4. Data and notes
@@ -83,7 +83,7 @@ ghost new --yes                               # moves conversation/ to Trash
 |---|---|
 | `~/.local/share/ghost/` | Ghost home: `instructions.md`, `conversation/` (log, attachments, session sidecars, `.lanes.json`) |
 | `~/.config/ghost/config.json` | Optional config (`port`, `home`, `remote`, `model`, `modelOrder`, `decisionModel`, `ghost`). Unknown keys or bad JSON error out. |
-| `~/.config/ghost/gemini-api-key` | Optional mode-`0600` API key for `google/gemini-decision-1` (falls back to `~/.config/foryou/gemini-api-key`) |
+| `~/.config/ghost/gemini-api-key` | Optional mode-`0600` API key for `google/gemini-decision-2` (falls back to `~/.config/foryou/gemini-api-key`) |
 | `~/.local/state/ghost/api-token` | Daemon bearer token (mode `0600`) |
 | `~/.local/state/ghost/push.json` | Subscribed Web Push devices and keys |
 

@@ -772,7 +772,7 @@ mod tests {
         let (dir, env) = scratch(None);
         assert_eq!(load(&dir, &env).unwrap().decision_model, None);
         for spec in
-            ["google/gemini-decision-1", "openrouter/~typesafe/jev-latest", "cloudflare-workers-ai/@cf/cloudflare/clef-flash", "llama.cpp/julia-1"]
+            ["google/gemini-decision-2", "openrouter/~typesafe/jev-latest", "cloudflare-workers-ai/@cf/cloudflare/clef-flash", "llama.cpp/julia-1"]
         {
             save_decision_model(&env, &dir, Some(spec)).unwrap();
             assert_eq!(load(&dir, &env).unwrap().decision_model.as_deref(), Some(spec));

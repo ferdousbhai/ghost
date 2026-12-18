@@ -269,7 +269,7 @@ impl Answerer for Fake {
             return Some(crate::turn::Answering {
                 cloud,
                 runtime: None,
-                name: Some(if cloud { "Gemini Decision 1".to_string() } else { spec.strip_prefix("llama.cpp/").unwrap_or(&spec).to_string() }),
+                name: Some(if cloud { "Gemini Decision 2".to_string() } else { spec.strip_prefix("llama.cpp/").unwrap_or(&spec).to_string() }),
                 context: Some(262_144),
                 tier: None,
                 chosen: Some(spec),

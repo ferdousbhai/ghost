@@ -47,10 +47,10 @@ mod tests {
         Answering {
             cloud: true,
             runtime: None,
-            name: Some("Gemini Decision 1".into()),
+            name: Some("Gemini Decision 2".into()),
             context: None,
             tier: None,
-            chosen: Some("google/gemini-decision-1".into()),
+            chosen: Some("google/gemini-decision-2".into()),
         }
     }
 

@@ -474,14 +474,14 @@ fn decision_model_choice_and_decide_route_work_with_batch_usage_and_live_turns()
     assert_eq!((none.status, none.json()["error"]["code"].clone()), (409, json!("no_decision_model")));
 
     // Choose a cloud decision model: saved in config and exposed in GET /api/ghost.
-    let chosen = daemon.put("/api/ghost/decision-model", &json!({ "model": "google/gemini-decision-1" }));
+    let chosen = daemon.put("/api/ghost/decision-model", &json!({ "model": "google/gemini-decision-2" }));
     assert_eq!(chosen.status, 200);
     assert_eq!(
         chosen.json()["decisionModel"],
-        json!({ "where": "cloud", "name": "Gemini Decision 1", "chosen": "google/gemini-decision-1", "context": 262144 })
+        json!({ "where": "cloud", "name": "Gemini Decision 2", "chosen": "google/gemini-decision-2", "context": 262144 })
     );
-    assert_eq!(saved(), Some(json!({ "decisionModel": "google/gemini-decision-1" })));
-    assert_eq!(daemon.get("/api/ghost").json()["decisionModel"]["chosen"], "google/gemini-decision-1");
+    assert_eq!(saved(), Some(json!({ "decisionModel": "google/gemini-decision-2" })));
+    assert_eq!(daemon.get("/api/ghost").json()["decisionModel"]["chosen"], "google/gemini-decision-2");
 
     // Start a live turn (held on gate) and verify POST /api/decide still succeeds without 409 conversation_busy!
     let turn_stream = daemon.open("POST", "/api/messages", &[JSON], Some(br#"{"prompt":"triage"}"#));
@@ -490,7 +490,7 @@ fn decision_model_choice_and_decide_route_work_with_batch_usage_and_live_turns()
     let single = daemon.post("/api/decide", &json!({ "state": { "subject": "Weekly digest" }, "questions": questions }));
     assert_eq!(single.status, 200);
     let single_body = single.json();
-    assert_eq!(single_body["model"], "google/gemini-decision-1");
+    assert_eq!(single_body["model"], "google/gemini-decision-2");
     assert_eq!(single_body["where"], "cloud");
     assert_eq!(single_body["answers"]["action"]["choice"], "archive");
     assert_eq!(single_body["answers"]["urgent"]["type"], "bool");
@@ -1885,7 +1885,7 @@ fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_runn
         FakeTurn { ..says("Token expiry checked.") },
     ];
     let daemon = Daemon::answering(turns);
-    daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+    daemon.host.choose_decision(Some("google/gemini-decision-2".into()));
 
     // 1. First turn starts on "main" and holds at gate_main.
     let main_resp = daemon.open_turn(&turn_body("Refactor auth middleware"));
@@ -1894,7 +1894,7 @@ fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_runn
 
     // 2. While "main" is running, decision model picks "new" -> runs immediately in parallel on "l2"!
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-1".into(),
+        model: "google/gemini-decision-2".into(),
         cloud: true,
         results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "new", "confidence": 0.99 } } })],
         usage: crate::turn::Usage::default(),
@@ -1915,7 +1915,7 @@ fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_runn
 
     // 3. Follow-up to the aside ("What terminal?"): decision model routes back to idle "l2"!
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-1".into(),
+        model: "google/gemini-decision-2".into(),
         cloud: true,
         results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "l2", "confidence": 0.98 } } })],
         usage: crate::turn::Usage::default(),
@@ -1931,7 +1931,7 @@ fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_runn
 
     // 5. Follow-up routed to running "main" with `queueIfBusy: true` emits one `queued` SSE event!
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-1".into(),
+        model: "google/gemini-decision-2".into(),
         cloud: true,
         results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "main", "confidence": 0.97 } } })],
         usage: crate::turn::Usage::default(),
@@ -2133,10 +2133,10 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
 fn cloud_decision_model_never_runs_privacy_split_routing() {
     let daemon = Daemon::answering(vec![says("Kept on default order.")]);
     daemon.fake.set_local_available(true);
-    daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+    daemon.host.choose_decision(Some("google/gemini-decision-2".into()));
     // Even if a reply would classify as `cloud`, a cloud decider must never be called for privacy-split routing.
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-1".into(),
+        model: "google/gemini-decision-2".into(),
         cloud: true,
         results: vec![json!({ "ok": true, "answers": { "route": { "choice": "cloud", "confidence": 0.99 } } })],
         usage: crate::turn::Usage::default(),
@@ -2153,7 +2153,7 @@ fn cloud_decision_model_never_runs_privacy_split_routing() {
 #[test]
 fn explicit_lane_on_post_messages_pins_that_lane_without_lane_routing_and_aside_overrides_it() {
     let daemon = Daemon::answering(vec![says("Main reply."), says("Aside reply."), says("Pinned reply."), says("Fresh aside reply.")]);
-    daemon.host.choose_decision(Some("google/gemini-decision-1".into()));
+    daemon.host.choose_decision(Some("google/gemini-decision-2".into()));
 
     // Create two lanes: "main" and "l2" (via aside).
     let _ = daemon.post_turn(&turn_body("First topic"));
