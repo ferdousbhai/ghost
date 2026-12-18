@@ -12,7 +12,9 @@ use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -184,30 +186,133 @@ fn validate_outgoing(method: &str, target: &str, host: &str, headers: &[(&str, &
     Ok(())
 }
 
-/// A connection: the socket itself, or TLS over it.
+/// Cloned stream handle used solely to shut down a blocked socket on `Abort`.
+enum ShutdownHandle {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl ShutdownHandle {
+    fn shutdown(&self, how: Shutdown) {
+        match self {
+            Self::Tcp(stream) => {
+                let _ = stream.shutdown(how);
+            }
+            Self::Unix(stream) => {
+                let _ = stream.shutdown(how);
+            }
+        }
+    }
+}
+
+/// Server-side accepted socket: loopback TCP or owner-only Unix domain socket.
+enum ServerStream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl ServerStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(s) => Ok(Self::Tcp(s.try_clone()?)),
+            Self::Unix(s) => Ok(Self::Unix(s.try_clone()?)),
+        }
+    }
+
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        match self {
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Unix(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl Write for ServerStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write_vectored(bufs),
+            Self::Unix(s) => s.write_vectored(bufs),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+/// A connection: loopback TCP, local Unix domain socket, or TLS over TCP.
 pub(crate) enum Connection {
     Plain(TcpStream),
+    Unix(UnixStream),
     Tls(crate::curl::Stream),
 }
 
 impl Connection {
-    fn socket(&self) -> &TcpStream {
+    fn as_raw_fd(&self) -> libc::c_int {
         match self {
-            Self::Plain(socket) => socket,
-            Self::Tls(stream) => stream.socket(),
+            Self::Plain(socket) => socket.as_raw_fd(),
+            Self::Unix(socket) => socket.as_raw_fd(),
+            Self::Tls(stream) => stream.socket().as_raw_fd(),
+        }
+    }
+
+    fn clone_shutdown_handle(&self) -> io::Result<ShutdownHandle> {
+        match self {
+            Self::Plain(socket) => Ok(ShutdownHandle::Tcp(socket.try_clone()?)),
+            Self::Unix(socket) => Ok(ShutdownHandle::Unix(socket.try_clone()?)),
+            Self::Tls(stream) => Ok(ShutdownHandle::Tcp(stream.socket().try_clone()?)),
+        }
+    }
+
+    fn clone_server_stream(&self) -> io::Result<ServerStream> {
+        match self {
+            Self::Plain(socket) => Ok(ServerStream::Tcp(socket.try_clone()?)),
+            Self::Unix(socket) => Ok(ServerStream::Unix(socket.try_clone()?)),
+            Self::Tls(stream) => Ok(ServerStream::Tcp(stream.socket().try_clone()?)),
         }
     }
 
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        if timeout.is_none() {
-            enable_tcp_keepalive(self.socket());
-        }
         match self {
-            Self::Plain(socket) => socket.set_read_timeout(timeout),
+            Self::Plain(socket) => {
+                if timeout.is_none() {
+                    enable_tcp_keepalive(socket);
+                }
+                socket.set_read_timeout(timeout)
+            }
+            Self::Unix(socket) => socket.set_read_timeout(timeout),
             Self::Tls(stream) => {
+                if timeout.is_none() {
+                    enable_tcp_keepalive(stream.socket());
+                }
                 stream.set_read_timeout(timeout);
                 Ok(())
             }
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(socket) => socket.set_write_timeout(timeout),
+            Self::Unix(socket) => socket.set_write_timeout(timeout),
+            Self::Tls(_) => Ok(()),
         }
     }
 }
@@ -216,6 +321,7 @@ impl Read for Connection {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(socket) => socket.read(buffer),
+            Self::Unix(socket) => socket.read(buffer),
             Self::Tls(stream) => stream.read(buffer),
         }
     }
@@ -225,6 +331,7 @@ impl Write for Connection {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(socket) => socket.write(buffer),
+            Self::Unix(socket) => socket.write(buffer),
             Self::Tls(stream) => stream.write(buffer),
         }
     }
@@ -232,6 +339,7 @@ impl Write for Connection {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::Plain(socket) => socket.flush(),
+            Self::Unix(socket) => socket.flush(),
             Self::Tls(stream) => stream.flush(),
         }
     }
@@ -422,7 +530,8 @@ pub struct Request {
     pub path: String,
     query: Vec<(String, String)>,
     headers: Vec<(String, String)>,
-    pub(crate) peer: SocketAddr,
+    /// Peer TCP address; `None` when the request arrived over the local owner-only Unix socket.
+    pub(crate) peer: Option<SocketAddr>,
     body: Option<Body>,
     conn: Arc<ConnSlot>,
 }
@@ -434,7 +543,7 @@ impl Request {
     }
 
     /// A query parameter's decoded value; the first when repeated.
-    pub(crate) fn query(&self, name: &str) -> Option<&str> {
+    pub fn query(&self, name: &str) -> Option<&str> {
         self.query.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
     }
 
@@ -477,7 +586,7 @@ impl Request {
 
 /// Answers one request, once.
 pub struct Responder {
-    stream: TcpStream,
+    stream: ServerStream,
     headers: Vec<(String, String)>,
     done: Arc<AtomicBool>,
     wake: Mutex<Option<Arc<WakeFd>>>,
@@ -551,7 +660,7 @@ impl Responder {
         }
     }
 
-    pub(crate) fn json(self, status: u16, body: &Value) {
+    pub fn json(self, status: u16, body: &Value) {
         self.bytes(status, &[("content-type", "application/json; charset=utf-8"), ("cache-control", "no-store")], body.to_string().as_bytes());
     }
 
@@ -658,7 +767,7 @@ impl Responder {
 }
 
 pub struct EventStream {
-    stream: TcpStream,
+    stream: ServerStream,
 }
 
 impl EventStream {
@@ -675,7 +784,7 @@ impl Drop for EventStream {
 }
 
 /// Write `head` followed by `body` with vectored I/O so large bodies are never copied.
-fn write_both(stream: &mut TcpStream, mut head: &[u8], mut body: &[u8]) -> io::Result<()> {
+fn write_both<W: Write>(stream: &mut W, mut head: &[u8], mut body: &[u8]) -> io::Result<()> {
     while !head.is_empty() || !body.is_empty() {
         let written = if head.is_empty() {
             stream.write(body)
@@ -717,7 +826,7 @@ fn wait_next_request(reader: &BufReader<Connection>, stop_wake: &WakeFd, stopped
     if !reader.buffer().is_empty() {
         return !stopped.is_aborted();
     }
-    let fd = reader.get_ref().socket().as_raw_fd();
+    let fd = reader.get_ref().as_raw_fd();
     let deadline = Instant::now() + idle_timeout;
     let mut pfds = [
         libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 },
@@ -767,11 +876,11 @@ fn wait_next_request(reader: &BufReader<Connection>, stop_wake: &WakeFd, stopped
 
 fn accept_next(
     mut reader: BufReader<Connection>,
-    peer: SocketAddr,
+    peer: Option<SocketAddr>,
     server_allows_keep_alive: bool,
 ) -> io::Result<(Request, Responder, Arc<ConnSlot>)> {
     reader.get_ref().set_read_timeout(Some(IO_TIMEOUT))?;
-    let mut writer = reader.get_ref().socket().try_clone()?;
+    let mut writer = reader.get_ref().clone_server_stream()?;
     let head = read_head(&mut reader)?;
     let mut slots = [httparse::EMPTY_HEADER; 96];
     let mut parsed = httparse::Request::new(&mut slots);
@@ -816,17 +925,98 @@ fn accept_next(
     Ok((request, responder, conn))
 }
 
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn serve_connection<F: Fn(Request, Responder) + Send + Sync + 'static>(
+    conn: Connection,
+    peer: Option<SocketAddr>,
+    handle: Arc<F>,
+    active_count: Arc<AtomicUsize>,
+    active_guard: ActiveGuard,
+    stopped: Abort,
+    stop_wake: Arc<WakeFd>,
+) {
+    let _guard = active_guard;
+    if let Connection::Plain(ref s) = conn
+        && s.set_nodelay(true).is_err()
+    {
+        return;
+    }
+    if conn.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(conn);
+    for served in 0..MAX_KEEP_ALIVE_REQUESTS {
+        if served > 0 && !wait_next_request(&reader, &stop_wake, &stopped, KEEP_ALIVE_IDLE_TIMEOUT) {
+            break;
+        }
+        if stopped.is_aborted() {
+            break;
+        }
+        let allow_ka = served + 1 < MAX_KEEP_ALIVE_REQUESTS && active_count.load(Ordering::Relaxed) < KEEP_ALIVE_BUSY_THRESHOLD;
+        // A malformed request is answered with silence: nothing a
+        // request carries may take the daemon down.
+        let Ok((request, responder, slot)) = accept_next(reader, peer, allow_ka) else {
+            break;
+        };
+        handle(request, responder);
+        if !slot.keep_alive_sent.load(Ordering::Acquire) || stopped.is_aborted() {
+            break;
+        }
+        let Some(next_reader) = slot.reader.lock().unwrap().take() else {
+            break;
+        };
+        reader = next_reader;
+    }
+}
+
+/// Bind an owner-only (`0600`) Unix socket inside a `0700` parent directory (safe to unlink stale file
+/// because the caller already exclusively bound the matching loopback TCP port).
+fn bind_unix_socket(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        crate::private_file::ensure_private_dir(parent)?;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let listener = UnixListener::bind(path)?;
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(listener)
+}
+
 /// A listening server; dropping the handle does not stop it, `close` does.
 pub struct Server {
     pub(crate) address: SocketAddr,
+    pub(crate) unix_path: Option<PathBuf>,
     stop: Abort,
     stop_wake: Arc<WakeFd>,
 }
 
 impl Server {
-    /// Bind and serve: each connection runs on its own thread (bounded at `MAX_SERVER_CONNECTIONS`)
-    /// and reuses persistent HTTP/1.1 keep-alive connections up to `KEEP_ALIVE_IDLE_TIMEOUT`.
+    /// Bind and serve on TCP only.
     pub fn start(address: SocketAddr, handle: impl Fn(Request, Responder) + Send + Sync + 'static) -> io::Result<Server> {
+        Self::start_with_unix(address, |_| None, handle)
+    }
+
+    /// Bind and serve on mandatory loopback TCP `address`, plus an optional owner-only (`0600`) Unix socket
+    /// resolved from the bound TCP port (e.g. `$XDG_RUNTIME_DIR/ghost/ghostd.sock`).
+    /// If binding the optional Unix socket fails, TCP continues serving cleanly (`unix_path` is `None`).
+    pub fn start_with_unix(
+        address: SocketAddr,
+        unix_for_port: impl FnOnce(u16) -> Option<PathBuf>,
+        handle: impl Fn(Request, Responder) + Send + Sync + 'static,
+    ) -> io::Result<Server> {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         let stop = Abort::new();
@@ -835,13 +1025,43 @@ impl Server {
         let stop_wake_srv = stop_wake.clone();
         let handle = Arc::new(handle);
         let active = Arc::new(AtomicUsize::new(0));
-        std::thread::spawn(move || {
-            struct ActiveGuard(Arc<AtomicUsize>);
-            impl Drop for ActiveGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::AcqRel);
+
+        let unix_path = match unix_for_port(address.port()) {
+            Some(path) => match bind_unix_socket(&path) {
+                Ok(unix_listener) => {
+                    let handle_u = handle.clone();
+                    let active_u = active.clone();
+                    let stopped_u = stop.clone();
+                    let wake_u = stop_wake.clone();
+                    std::thread::spawn(move || {
+                        for connection in unix_listener.incoming() {
+                            if stopped_u.is_aborted() {
+                                break;
+                            }
+                            let Ok(stream) = connection else { continue };
+                            if active_u.fetch_add(1, Ordering::AcqRel) >= MAX_SERVER_CONNECTIONS {
+                                active_u.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
+                            let handle = handle_u.clone();
+                            let active_count = active_u.clone();
+                            let active_guard = ActiveGuard(active_u.clone());
+                            let stopped = stopped_u.clone();
+                            let stop_wake = wake_u.clone();
+                            let _ = std::thread::Builder::new().spawn(move || {
+                                serve_connection(Connection::Unix(stream), None, handle, active_count, active_guard, stopped, stop_wake);
+                            });
+                        }
+                    });
+                    Some(path)
                 }
-            }
+                Err(_) => None,
+            },
+            None => None,
+        };
+
+        std::thread::spawn(move || {
             for connection in listener.incoming() {
                 if stopped.is_aborted() {
                     break;
@@ -859,45 +1079,28 @@ impl Server {
                 let stopped = stopped.clone();
                 let stop_wake = stop_wake_srv.clone();
                 let _ = std::thread::Builder::new().spawn(move || {
-                    let _guard = active_guard;
-                    if stream.set_nodelay(true).is_err() || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
-                        return;
-                    }
-                    let mut reader = BufReader::new(Connection::Plain(stream));
-                    for served in 0..MAX_KEEP_ALIVE_REQUESTS {
-                        if served > 0 && !wait_next_request(&reader, &stop_wake, &stopped, KEEP_ALIVE_IDLE_TIMEOUT) {
-                            break;
-                        }
-                        if stopped.is_aborted() {
-                            break;
-                        }
-                        let allow_ka = served + 1 < MAX_KEEP_ALIVE_REQUESTS && active_count.load(Ordering::Relaxed) < KEEP_ALIVE_BUSY_THRESHOLD;
-                        // A malformed request is answered with silence: nothing a
-                        // request carries may take the daemon down.
-                        let Ok((request, responder, slot)) = accept_next(reader, peer, allow_ka) else {
-                            break;
-                        };
-                        handle(request, responder);
-                        if !slot.keep_alive_sent.load(Ordering::Acquire) || stopped.is_aborted() {
-                            break;
-                        }
-                        let Some(next_reader) = slot.reader.lock().unwrap().take() else {
-                            break;
-                        };
-                        reader = next_reader;
-                    }
+                    serve_connection(Connection::Plain(stream), Some(peer), handle, active_count, active_guard, stopped, stop_wake);
                 });
             }
         });
-        Ok(Server { address, stop, stop_wake })
+        Ok(Server { address, unix_path, stop, stop_wake })
+    }
+
+    /// The bound loopback TCP port.
+    pub fn local_port(&self) -> u16 {
+        self.address.port()
     }
 
     /// Stop accepting and wake all idle keep-alive connections. Requests already running finish on their own.
-    pub(crate) fn close(&self) {
+    pub fn close(&self) {
         self.stop.abort();
         self.stop_wake.wake();
-        // Wake the accept loop so it sees the flag.
+        // Wake the accept loops so they see the flag.
         let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
+        if let Some(path) = &self.unix_path {
+            let _ = UnixStream::connect(path);
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -930,11 +1133,11 @@ impl ClientResponse {
     }
 }
 
-/// Where a request goes: a socket address, spoken to in plain HTTP (the
-/// daemon on loopback), or a named host, over TLS or not.
+/// Where a request goes: loopback TCP, a local Unix domain socket, or a named host over TLS or plain HTTP.
 #[derive(Clone, Copy, Debug)]
 pub enum Address<'a> {
     Socket(SocketAddr),
+    Unix(&'a Path),
     Named { host: &'a str, port: u16, tls: bool },
 }
 
@@ -993,6 +1196,12 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
     };
     let (mut stream, host) = match request.address {
         Address::Socket(address) => (plain(connect(&[address], request.timeout)?)?, address.to_string()),
+        Address::Unix(path) => {
+            let unix = UnixStream::connect(path)?;
+            unix.set_read_timeout(request.timeout)?;
+            unix.set_write_timeout(request.timeout)?;
+            (Connection::Unix(unix), "localhost".to_string())
+        }
         // The peer's certificate is verified against the trust store and the name asked for, and an abort ends
         // the connecting too. Nothing here can turn the verifying off.
         Address::Named { host, port, tls: true } => {
@@ -1006,9 +1215,9 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
     validate_outgoing(request.method, request.target, &host, request.headers)?;
     let guard = match request.abort {
         Some(abort) => {
-            let handle = stream.socket().try_clone()?;
+            let handle = stream.clone_shutdown_handle()?;
             Some(abort.on_abort(move || {
-                let _ = handle.shutdown(Shutdown::Both);
+                handle.shutdown(Shutdown::Both);
             }))
         }
         None => None,
@@ -1024,6 +1233,8 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
     match (&mut stream, request.body) {
         (Connection::Plain(socket), Some(body)) => write_both(socket, head.as_bytes(), body)?,
         (Connection::Plain(socket), None) => socket.write_all(head.as_bytes())?,
+        (Connection::Unix(socket), Some(body)) => write_both(socket, head.as_bytes(), body)?,
+        (Connection::Unix(socket), None) => socket.write_all(head.as_bytes())?,
         (Connection::Tls(tls), Some(body)) if body.len() <= 16_384 => {
             let mut message = head.into_bytes();
             message.extend_from_slice(body);
@@ -1059,7 +1270,7 @@ fn pooled_conn_alive(reader: &BufReader<Connection>) -> bool {
     if !reader.buffer().is_empty() {
         return false;
     }
-    let fd = reader.get_ref().socket().as_raw_fd();
+    let fd = reader.get_ref().as_raw_fd();
     let mut pfd = libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
     // SAFETY: `fd` is owned by `reader` for the duration of this non-blocking check.
     let ready = unsafe { libc::poll(&raw mut pfd, 1, 0) };
@@ -1150,14 +1361,17 @@ impl Drop for KeepAliveStream<'_> {
     }
 }
 
-/// A reusable HTTP/1.1 keep-alive connection to one `(host, port, tls)` peer.
-/// Reuses the underlying TCP/TLS socket across sequential requests (eliminating
-/// per-item TLS handshakes in decision batches and multi-round turns) and
-/// reconnects once if a pooled connection was closed by the peer while idle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PoolKey {
+    Tcp { host: String, port: u16, tls: bool },
+    Unix(PathBuf),
+}
+
+/// A reusable HTTP/1.1 keep-alive connection to one TCP/TLS peer or local Unix socket.
+/// Reuses the underlying socket across sequential requests (eliminating per-request
+/// TCP/TLS handshakes and `TIME_WAIT` sockets) and reconnects once if closed while idle.
 pub(crate) struct KeepAlive {
-    host: String,
-    port: u16,
-    tls: bool,
+    key: PoolKey,
     host_header: String,
     conn: Option<BufReader<Connection>>,
 }
@@ -1167,7 +1381,11 @@ impl KeepAlive {
         let default = if tls { 443 } else { 80 };
         let bare = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_string() };
         let host_header = if port == default { bare } else { format!("{bare}:{port}") };
-        Self { host: host.to_string(), port, tls, host_header, conn: None }
+        Self { key: PoolKey::Tcp { host: host.to_string(), port, tls }, host_header, conn: None }
+    }
+
+    pub(crate) fn unix(path: &Path) -> Self {
+        Self { key: PoolKey::Unix(path.to_path_buf()), host_header: "localhost".to_string(), conn: None }
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -1179,19 +1397,26 @@ impl KeepAlive {
     }
 
     fn open(&self, timeout: Option<Duration>, abort: Option<&Abort>) -> io::Result<BufReader<Connection>> {
-        let stream = if self.tls {
-            Connection::Tls(crate::curl::connect(&self.host, self.port, timeout, abort, None)?)
-        } else {
-            let socket = if let Ok(ip) = self.host.parse::<IpAddr>() {
-                connect(&[SocketAddr::new(ip, self.port)], timeout)?
-            } else {
-                let addresses: Vec<SocketAddr> = (self.host.as_str(), self.port).to_socket_addrs()?.collect();
-                connect(&addresses, timeout)?
-            };
-            socket.set_nodelay(true)?;
-            socket.set_read_timeout(timeout)?;
-            socket.set_write_timeout(timeout)?;
-            Connection::Plain(socket)
+        let stream = match &self.key {
+            PoolKey::Tcp { host, port, tls: true } => Connection::Tls(crate::curl::connect(host, *port, timeout, abort, None)?),
+            PoolKey::Tcp { host, port, tls: false } => {
+                let socket = if let Ok(ip) = host.parse::<IpAddr>() {
+                    connect(&[SocketAddr::new(ip, *port)], timeout)?
+                } else {
+                    let addresses: Vec<SocketAddr> = (host.as_str(), *port).to_socket_addrs()?.collect();
+                    connect(&addresses, timeout)?
+                };
+                socket.set_nodelay(true)?;
+                socket.set_read_timeout(timeout)?;
+                socket.set_write_timeout(timeout)?;
+                Connection::Plain(socket)
+            }
+            PoolKey::Unix(path) => {
+                let socket = UnixStream::connect(path)?;
+                socket.set_read_timeout(timeout)?;
+                socket.set_write_timeout(timeout)?;
+                Connection::Unix(socket)
+            }
         };
         Ok(BufReader::new(stream))
     }
@@ -1227,14 +1452,12 @@ impl KeepAlive {
                 None => self.open(timeout, abort)?,
             };
             let _ = reader.get_ref().set_read_timeout(timeout);
-            if let Connection::Plain(socket) = reader.get_ref() {
-                let _ = socket.set_write_timeout(timeout);
-            }
+            let _ = reader.get_ref().set_write_timeout(timeout);
             let guard = match abort {
                 Some(abort) => {
-                    let handle = reader.get_ref().socket().try_clone()?;
+                    let handle = reader.get_ref().clone_shutdown_handle()?;
                     Some(abort.on_abort(move || {
-                        let _ = handle.shutdown(Shutdown::Both);
+                        handle.shutdown(Shutdown::Both);
                     }))
                 }
                 None => None,
@@ -1242,6 +1465,8 @@ impl KeepAlive {
             let write_res = match (reader.get_mut(), body) {
                 (Connection::Plain(socket), Some(body)) => write_both(socket, head.as_bytes(), body),
                 (Connection::Plain(socket), None) => socket.write_all(head.as_bytes()),
+                (Connection::Unix(socket), Some(body)) => write_both(socket, head.as_bytes(), body),
+                (Connection::Unix(socket), None) => socket.write_all(head.as_bytes()),
                 (Connection::Tls(tls), Some(body)) if body.len() <= 16_384 => {
                     let mut message = Vec::with_capacity(head.len() + body.len());
                     message.extend_from_slice(head.as_bytes());
@@ -1329,14 +1554,7 @@ impl KeepAlive {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PoolKey {
-    host: String,
-    port: u16,
-    tls: bool,
-}
-
-/// Bounded thread-safe pool of reusable HTTP/1.1 `KeepAlive` connections keyed by `(host, port, tls)`.
+/// Bounded thread-safe pool of reusable HTTP/1.1 `KeepAlive` connections keyed by TCP/TLS peer or Unix socket path.
 pub(crate) struct KeepAlivePool {
     idle: Mutex<Vec<(PoolKey, Instant, KeepAlive)>>,
     max_idle: usize,
@@ -1350,17 +1568,28 @@ impl KeepAlivePool {
     pub(crate) fn take(&self, host: &str, port: u16, tls: bool) -> KeepAlive {
         let mut idle = self.idle.lock().unwrap();
         idle.retain(|(_, at, conn)| at.elapsed() < POOL_IDLE_TTL && conn.is_alive());
-        if let Some(pos) = idle.iter().rposition(|(k, _, _)| k.port == port && k.tls == tls && k.host == host) {
+        if let Some(pos) =
+            idle.iter().rposition(|(k, _, _)| matches!(k, PoolKey::Tcp { host: h, port: p, tls: t } if *p == port && *t == tls && h == host))
+        {
             return idle.remove(pos).2;
         }
         KeepAlive::new(host, port, tls)
+    }
+
+    pub(crate) fn take_unix(&self, path: &Path) -> KeepAlive {
+        let mut idle = self.idle.lock().unwrap();
+        idle.retain(|(_, at, conn)| at.elapsed() < POOL_IDLE_TTL && conn.is_alive());
+        if let Some(pos) = idle.iter().rposition(|(k, _, _)| matches!(k, PoolKey::Unix(p) if p == path)) {
+            return idle.remove(pos).2;
+        }
+        KeepAlive::unix(path)
     }
 
     pub(crate) fn put(&self, conn: KeepAlive) {
         if !conn.is_open() || !conn.is_alive() {
             return;
         }
-        let key = PoolKey { host: conn.host.clone(), port: conn.port, tls: conn.tls };
+        let key = conn.key.clone();
         let mut idle = self.idle.lock().unwrap();
         idle.retain(|(_, at, c)| at.elapsed() < POOL_IDLE_TTL && c.is_alive());
         if idle.len() >= self.max_idle {
@@ -1370,13 +1599,13 @@ impl KeepAlivePool {
     }
 }
 
-/// Process-wide HTTP/1.1 keep-alive connection pool for loopback and Tailscale clients.
+/// Process-wide HTTP/1.1 keep-alive connection pool for loopback, Unix socket, and Tailscale clients.
 pub(crate) fn shared_pool() -> &'static KeepAlivePool {
     static POOL: OnceLock<KeepAlivePool> = OnceLock::new();
     POOL.get_or_init(|| KeepAlivePool::new(POOL_MAX_IDLE))
 }
 
-/// Send one request/response exchange through the shared `KeepAlivePool`, reusing persistent TCP/TLS sockets.
+/// Send one request/response exchange through the shared `KeepAlivePool`, reusing persistent TCP/Unix/TLS sockets.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_pooled_text(
     address: Address<'_>,
@@ -1391,6 +1620,7 @@ pub(crate) fn send_pooled_text(
     let pool = shared_pool();
     let mut conn = match address {
         Address::Socket(addr) => pool.take(&addr.ip().to_string(), addr.port(), false),
+        Address::Unix(path) => pool.take_unix(path),
         Address::Named { host, port, tls } => pool.take(host, port, tls),
     };
     let result = conn.send_text_with_headers(method, target, headers, body, timeout, abort, max_bytes);
@@ -1933,7 +2163,7 @@ mod tests {
         let peers = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
         let peers_srv = peers.clone();
         let server = Server::start(local(), move |mut request, responder| {
-            peers_srv.lock().unwrap().push(request.peer);
+            peers_srv.lock().unwrap().push(request.peer.expect("tcp peer"));
             if request.method == "POST" {
                 let body = request.read_body(1024).unwrap();
                 responder.bytes(200, &[], &body);
@@ -1961,6 +2191,57 @@ mod tests {
         assert_eq!(seen[0], seen[1], "GET then POST must reuse the same TCP peer port");
         assert_eq!(seen[1], seen[2], "POST then GET must reuse the same TCP peer port");
         server.close();
+    }
+
+    #[test]
+    fn unix_socket_listener_sets_0600_mode_reuses_keep_alive_and_cleans_up_on_close() {
+        let dir = std::env::temp_dir().join(format!("ghost-unix-{}", crate::random::uuid()));
+        let sock = dir.join("ghostd.sock");
+        let sock_for_srv = sock.clone();
+        let peers = Arc::new(Mutex::new(Vec::new()));
+        let peers_srv = peers.clone();
+        let server = Server::start_with_unix(
+            local(),
+            move |_| Some(sock_for_srv),
+            move |mut request, responder| {
+                peers_srv.lock().unwrap().push(request.peer);
+                let body = if request.method == "POST" { request.read_body(1024).unwrap() } else { Vec::new() };
+                if body.is_empty() {
+                    responder.json(200, &json!({ "path": request.path }));
+                } else {
+                    responder.bytes(200, &[("content-type", "text/plain")], &body);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(server.unix_path.as_deref(), Some(sock.as_path()));
+        assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let (st1, hdr1, b1) = send_pooled_text(Address::Unix(&sock), "GET", "/u1", &[], None, Some(Duration::from_secs(5)), None, 4096).unwrap();
+        assert_eq!((st1, b1.as_str()), (200, "{\"path\":\"/u1\"}"));
+        assert!(connection_header_has(&hdr1, "keep-alive"));
+        let (st2, _, b2) =
+            send_pooled_text(Address::Unix(&sock), "POST", "/u2", &[], Some(b"unix-ok"), Some(Duration::from_secs(5)), None, 4096).unwrap();
+        assert_eq!((st2, b2.as_str()), (200, "unix-ok"));
+
+        // Direct one-shot `send` works over Unix socket too (used by SSE streams).
+        let mut resp = send(ClientRequest {
+            address: Address::Unix(&sock),
+            method: "GET",
+            target: "/u3",
+            headers: &[],
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            abort: None,
+        })
+        .unwrap();
+        assert_eq!((resp.status, resp.text(4096).unwrap().as_str()), (200, "{\"path\":\"/u3\"}"));
+        assert_eq!(peers.lock().unwrap().as_slice(), &[None, None, None]);
+
+        server.close();
+        assert!(!sock.exists(), "socket file should be removed on Server::close()");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

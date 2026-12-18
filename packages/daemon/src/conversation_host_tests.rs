@@ -657,7 +657,7 @@ fn a_newline_free_commands_output_is_bounded_and_keeps_its_actual_trailing_bytes
     // Nothing answers here, so the long output is not a conversation to hand off.
     let host = ConversationHost::new(home.options(None));
     turn(&host, "!printf '%0600000d' 0; printf tail");
-    let entries = read_log(&home.conversation_dir()).unwrap().unwrap();
+    let entries = crate::conversation_log::read_log(&home.conversation_dir()).unwrap().unwrap();
     let Some(LogEntry::Command { output, .. }) = entries.iter().find(|entry| matches!(entry, LogEntry::Command { .. })) else {
         panic!("Owner command was not logged.");
     };
@@ -978,7 +978,10 @@ fn what_the_ghost_is_thinking_or_writing_is_said_a_line_at_a_time_and_not_at_eve
     env.insert("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string());
     let host = ConversationHost::new(ConversationHostOptions { env, ..home.options(Some(Fake::new(Vec::new()))) });
     let _turn = host.admit_turn("Check timetable").unwrap();
-    let doing = || stored(&runtime.join("ghost").join("state.json")).unwrap_or(Value::Null)["doing"].clone();
+    let doing = || {
+        host.flush_publish();
+        stored(&runtime.join("ghost").join("state.json")).unwrap_or(Value::Null)["doing"].clone()
+    };
     let mut told = None;
     host.doing_words("main", "Thinking", "The owner wants a boat.\n\nI will check the timetable\n", &mut told);
     assert_eq!(doing(), "Thinking: I will check the timetable");
@@ -1023,7 +1026,10 @@ fn the_ghost_says_how_it_stands_in_a_file_of_the_sessions_runtime_directory() {
     env.insert("XDG_RUNTIME_DIR".to_string(), runtime.display().to_string());
     let host = ConversationHost::new(ConversationHostOptions { env, ..home.options(Some(fake.clone())) });
     let file = runtime.join("ghost").join("state.json");
-    let said = || stored(&file).unwrap_or(Value::Null);
+    let said = || {
+        host.flush_publish();
+        stored(&file).unwrap_or(Value::Null)
+    };
     let (events, running) = start(&host, "book the boat");
     fake.wait_for_calls(1);
     // While the turn runs before asking.
@@ -1075,12 +1081,14 @@ fn state_file_reports_when_a_newer_binary_is_on_disk() {
     };
     let host = ConversationHost::new(ConversationHostOptions { env: env.clone(), running_source: Some(current), ..home.options(None) });
     host.publish();
+    host.flush_publish();
     assert_eq!(stored(&file).unwrap()["restartNeeded"], false);
 
     let stale =
         crate::running_source::RunningSource { version: "0.19.0".into(), commit: None, root: None, entry, started_at: clock::now_ms() - 60_000 };
     let host = ConversationHost::new(ConversationHostOptions { env, running_source: Some(stale), ..home.options(None) });
     host.publish();
+    host.flush_publish();
     assert_eq!(stored(&file).unwrap()["restartNeeded"], true);
 }
 
@@ -1955,4 +1963,192 @@ fn multi_output_turn_exposes_live_parts_updates_waiting_doing_alerts_with_latest
     assert_eq!(after_idle["unreadLanes"][0]["preview"], "Dev server exited.");
     let second_alert = alerts.wait("idle alert", |seen| seen.len() >= 2);
     assert_eq!(second_alert[1]["body"], "Dev server exited.");
+}
+
+#[test]
+fn hot_doing_and_announce_never_run_probes_inline_and_coalesce_state_writes_while_dirty_wakes_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SlowProbeAnswerer {
+        probes: AtomicUsize,
+        model_label: Mutex<String>,
+        probe_delay: Duration,
+    }
+    impl Answerer for SlowProbeAnswerer {
+        fn turn(&self, _input: &crate::turn::PassInput, on_event: &mut dyn FnMut(PassEvent)) -> std::result::Result<(), String> {
+            *self.model_label.lock().unwrap() = "after-turn".to_string();
+            on_event(PassEvent::Text { block: "b".into(), delta: "ok".into() });
+            Ok(())
+        }
+        fn choose_model(&self, named: Option<String>) {
+            *self.model_label.lock().unwrap() = named.unwrap_or_else(|| "default".to_string());
+        }
+        fn snapshot(&self) -> crate::turn::RuntimeSnapshot {
+            let count = self.probes.fetch_add(1, Ordering::SeqCst);
+            if count > 0 {
+                std::thread::sleep(self.probe_delay);
+            }
+            let name = self.model_label.lock().unwrap().clone();
+            crate::turn::RuntimeSnapshot {
+                model: Some(crate::turn::Answering {
+                    cloud: false,
+                    runtime: Some("local".into()),
+                    name: Some(name),
+                    context: None,
+                    tier: None,
+                    chosen: None,
+                }),
+                model_order: crate::quota::DEFAULT_ORDER.to_vec(),
+                runtimes: Vec::new(),
+                deciding: None,
+            }
+        }
+    }
+
+    let home = Scratch::new();
+    let runtime = home.root.join("run");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let mut env = home.env();
+    env.insert("XDG_RUNTIME_DIR".into(), runtime.display().to_string());
+    let answerer = Arc::new(SlowProbeAnswerer {
+        probes: AtomicUsize::new(0),
+        model_label: Mutex::new("initial".into()),
+        probe_delay: Duration::from_millis(80),
+    });
+    let host = ConversationHost::new(ConversationHostOptions { env, answerer: Some(answerer.clone()), ..home.options(None) });
+    host.keep_saying();
+
+    // Wait for the initial background discovery probe to land in the cached snapshot.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while answerer.probes.load(Ordering::SeqCst) == 0 {
+        assert!(std::time::Instant::now() < deadline, "background runtime probe did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(host.answering().and_then(|a| a.name).as_deref(), Some("initial"));
+    let probes_after_init = answerer.probes.load(Ordering::SeqCst);
+
+    // Burst of 20 hot `doing()` updates + `announce()` must return immediately without re-probing.
+    let _admitted = host.admit_turn("burst").unwrap();
+    let started = std::time::Instant::now();
+    for i in 0..20 {
+        host.doing("main", Some(format!("Step {i}")));
+    }
+    host.announce();
+    assert!(started.elapsed() < Duration::from_millis(50), "hot path blocked for {:?}", started.elapsed());
+    assert_eq!(answerer.probes.load(Ordering::SeqCst), probes_after_init, "hot doing/announce must not run probes");
+    host.flush_publish();
+    let state = stored(&runtime.join("ghost/state.json")).unwrap();
+    assert_eq!(state["doing"], "Step 19");
+    drop(_admitted);
+
+    // Explicit `choose_model` immediately refreshes the snapshot and publishes the new model.
+    host.choose_model(Some("pinned-model".into()));
+    assert_eq!(host.answering().and_then(|a| a.name).as_deref(), Some("pinned-model"));
+    host.flush_publish();
+    assert_eq!(stored(&runtime.join("ghost/state.json")).unwrap()["model"]["name"], "pinned-model");
+
+    // Completing a turn triggers a non-blocking dirty-wake of the background discovery loop.
+    let before_turn = answerer.probes.load(Ordering::SeqCst);
+    turn(&host, "trigger turn end refresh");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.answering().and_then(|a| a.name).as_deref() != Some("after-turn") {
+        assert!(std::time::Instant::now() < deadline, "turn-end dirty-wake did not refresh snapshot");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(answerer.probes.load(Ordering::SeqCst) > before_turn);
+    host.shut_down();
+}
+
+#[test]
+fn read_mark_cache_tracks_writes_and_external_edits_or_deletes() {
+    let home = Scratch::new();
+    let fake = Fake::new(replies(&["hello"]));
+    let host = home.host(&fake);
+    turn(&host, "hi");
+    assert_eq!(host.cached_read_state().read_at, None);
+
+    let first = host.mark_read(1_765_000_000_000).unwrap();
+    assert_eq!(host.cached_read_state().read_at.as_deref(), Some(first.as_str()));
+
+    // External update to `.read.json` invalidates the cached stamp cleanly.
+    let later = "2026-12-18T12:00:00.000Z";
+    std::fs::write(crate::sidecars::read_path(&home.ghost().conversation_dir()), json!({ "readAt": later }).to_string()).unwrap();
+    assert_eq!(host.cached_read_state().read_at.as_deref(), Some(later));
+
+    // External removal resets to empty.
+    std::fs::remove_file(crate::sidecars::read_path(&home.ghost().conversation_dir())).unwrap();
+    assert_eq!(host.cached_read_state().read_at, None);
+}
+
+#[test]
+fn cached_log_arc_entries_avoid_deep_clones_across_appends() {
+    let home = Scratch::new();
+    let fake = Fake::new(replies(&["First answer.", "Second answer."]));
+    let host = home.host(&fake);
+
+    turn(&host, "First question");
+    let before = host.cached_log_snapshot();
+    assert!(before.len() >= 2);
+
+    // Hold `before` alive across a second turn; appending must keep every existing `Arc<LogEntry>` pointer identical.
+    turn(&host, "Second question");
+    let after = host.cached_log_snapshot();
+    assert!(after.len() > before.len());
+    for (idx, prev) in before.iter().enumerate() {
+        assert!(Arc::ptr_eq(prev, &after[idx]), "entry {idx} was unexpectedly deep-cloned across append");
+    }
+}
+
+#[test]
+fn archived_search_and_index_use_rebuildable_fts5_sidecar_and_purge_cleanly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Scratch::new();
+    let fake = Fake::new(replies(&["Booked the Lisbon ferry ticket.", "Current session reply about Berlin."]));
+    let host = home.host(&fake);
+
+    // Seed a Notes file outside the archive to prove the archive FTS5 sidecar never indexes Documents/Notes.
+    let notes_dir = home.owner_home().join("Documents/Notes");
+    std::fs::create_dir_all(&notes_dir).unwrap();
+    std::fs::write(notes_dir.join("Secret.md"), "ultra-secret-notes-canary-9911").unwrap();
+
+    turn(&host, "Find the Lisbon ferry booking");
+    host.delete_conversation().unwrap();
+
+    let archive_dir = home.ghost().archive_dir();
+    let db_path = crate::archive_index::index_path(&archive_dir);
+    assert!(db_path.exists(), "archiving should populate .search.sqlite");
+    assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // Start a new live conversation so `--all` merges live in-memory hits with FTS5 archived hits.
+    turn(&host, "Plan Berlin train");
+
+    let sessions = host.list_sessions().unwrap();
+    let list = sessions["sessions"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    let archived_id = list.iter().find(|s| s["current"] == false).unwrap()["id"].as_str().unwrap().to_string();
+
+    // Cross-session search hits both live and archived sessions, never Notes.
+    let found_all = host.search_transcript_scoped("Lisbon OR Berlin", None, None, None, None, None, true, None, None).unwrap();
+    let matches = found_all["matches"].as_array().unwrap();
+    assert!(matches.iter().any(|m| m["session"] == archived_id && m["snippet"].as_str().unwrap().contains("Lisbon")));
+    assert!(matches.iter().any(|m| m["session"] == "current" && m["snippet"].as_str().unwrap().contains("Berlin")));
+
+    let notes_search = host.search_transcript_scoped("ultra-secret-notes-canary-9911", None, None, None, None, None, true, None, None).unwrap();
+    assert_eq!(notes_search["totalMatches"], 0, "Notes must never be indexed by archive FTS5");
+
+    // Corrupt `.search.sqlite`; next search/index must automatically rebuild and still match.
+    std::fs::write(&db_path, b"corrupted-not-sqlite").unwrap();
+    let rebuilt = host.search_transcript_scoped("ferry", None, None, None, None, Some(&archived_id), false, None, None).unwrap();
+    assert_eq!(rebuilt["totalMatches"], 2);
+    assert_eq!(std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let indexed = host.index_transcript_scoped(None, None, None, None, true, None, None).unwrap();
+    let buckets = indexed["buckets"].as_array().unwrap();
+    assert!(buckets.iter().any(|b| b["session"] == archived_id));
+    assert!(buckets.iter().any(|b| b["session"] == "current"));
+
+    // Deleting all archived sessions purges `.search.sqlite`.
+    host.delete_archived_session(None).unwrap();
+    assert!(!db_path.exists(), "purging archives must remove .search.sqlite");
 }

@@ -11,7 +11,8 @@ use crate::http::{EventReader, KeepAlive, parse_retry_after, retry_delay, shared
 use crate::omarchy_engine::{Engine, EngineModel, Hold};
 use crate::process::{ProcessOptions, run_process};
 use crate::turn::{
-    Answering, ElicitationReply, NO_FIT, OwnerQuestion, PassEvent, PassInput, Usage, characters, newest, openai_user_message, tool_model_content,
+    Answering, ElicitationReply, NO_FIT, OwnerQuestion, PassEvent, PassInput, Usage, characters, materialize_user_attachments, newest,
+    tool_model_content,
 };
 use crate::xdg::expand_home;
 use serde_json::{Value, json};
@@ -365,8 +366,16 @@ pub(crate) fn run_local_loop(
     };
     let mut budget = history_char_budget(endpoint.context, &local_persona);
     let mut messages = input.history.clone();
-    messages.push(openai_user_message(&input.cwd, &input.prompt));
-    messages = fit_history_window(messages, budget, endpoint.context);
+    messages.push(json!({ "role": "user", "content": input.prompt }));
+    // Trim history to the context budget *before* reading and base64-encoding any image attachments.
+    let before = messages.len();
+    messages = newest(messages, budget);
+    materialize_user_attachments(&mut messages, &input.cwd);
+    if messages.len() < before
+        && let Some(first) = messages.first_mut()
+    {
+        prepend_omission_notice(first, endpoint.context);
+    }
 
     let tools = local_tools();
     let mut include_stream_options = true;
@@ -1745,6 +1754,7 @@ mod tests {
             lane: "main".into(),
             route: crate::turn::RoutePreference::Auto,
             history: vec![json!({ "role": "user", "content": "Hi earlier" }), json!({ "role": "assistant", "content": "Hey!" })],
+            log: None,
             persona: "Be concise.".into(),
             cwd: scratch.0.clone(),
             env,
@@ -1834,6 +1844,7 @@ mod tests {
                 json!({ "role": "user", "content": big }),
                 json!({ "role": "assistant", "content": "Old answer 2" }),
             ],
+            log: None,
             persona: "Short.".into(),
             cwd: scratch.0.clone(),
             env: Env::new(),
@@ -1900,6 +1911,7 @@ mod tests {
             lane: "main".into(),
             route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
+            log: None,
             persona: String::new(),
             cwd: scratch.0.clone(),
             env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
@@ -2061,6 +2073,7 @@ mod tests {
             lane: "main".into(),
             route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
+            log: None,
             persona: "Be thorough.".into(),
             cwd: scratch.0.clone(),
             env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
@@ -2111,6 +2124,7 @@ mod tests {
             lane: "main".into(),
             route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
+            log: None,
             persona: String::new(),
             cwd: scratch.0.clone(),
             env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
@@ -2221,6 +2235,7 @@ mod tests {
             lane: "main".into(),
             route: crate::turn::RoutePreference::Auto,
             history: Vec::new(),
+            log: None,
             persona: String::new(),
             cwd: scratch.0.clone(),
             env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
@@ -2238,5 +2253,115 @@ mod tests {
         server.join().unwrap();
         assert_eq!(text, "Read complete.");
         assert_eq!(accepts.load(Ordering::SeqCst), 1, "both tool rounds must share one TCP keep-alive socket");
+    }
+
+    #[test]
+    fn trims_history_before_base64_encoding_attachments() {
+        let scratch = Scratch::new();
+        let dropped_bytes = b"\x89PNG\r\n\x1a\nDROPPED-IMAGE-BYTES";
+        let kept_bytes = b"\x89PNG\r\n\x1a\nKEPT-IMAGE-BYTES";
+        let dropped_rel = crate::attachments::save_attachment(&scratch.0, dropped_bytes).unwrap();
+        let kept_rel = crate::attachments::save_attachment(&scratch.0, kept_bytes).unwrap();
+
+        let entries = vec![
+            crate::conversation_log::LogEntry::User {
+                at: "2026-04-10T10:00:00Z".into(),
+                text: format!("![old]({dropped_rel})\n{}", "a".repeat(3_500)),
+                origin: None,
+                lane: None,
+            },
+            crate::conversation_log::LogEntry::Assistant {
+                at: "2026-04-10T10:00:05Z".into(),
+                content: vec![crate::conversation_log::AssistantPart::Text { text: "Saw old.".into() }],
+                error: None,
+                lane: None,
+            },
+            crate::conversation_log::LogEntry::User {
+                at: "2026-04-10T10:01:00Z".into(),
+                text: format!("![kept]({kept_rel})\nInspect kept."),
+                origin: None,
+                lane: None,
+            },
+            crate::conversation_log::LogEntry::Assistant {
+                at: "2026-04-10T10:01:05Z".into(),
+                content: vec![crate::conversation_log::AssistantPart::Text { text: "Saw kept.".into() }],
+                error: None,
+                lane: None,
+            },
+        ];
+
+        // Raw history never touches disk or base64, yet `characters()` accounts for the 3,000-char image budget.
+        let raw = crate::turn::conversation_messages_raw(&entries);
+        assert!(raw[0]["content"].is_string());
+        assert!(raw[2]["content"].is_string());
+        assert!(characters(&raw) >= 3_500 + 6_000);
+
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_srv = captured.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            *captured_srv.lock().unwrap() = String::from_utf8(body).unwrap();
+            let payload = format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": { "content": "Done." } }] }));
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{payload}");
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        // 3,000-token context => 4,578-char history budget: keeps turn 2 (~3,043 chars + omission notice) + prompt,
+        // trims turn 1 (~6,530 chars) *before* base64 encoding.
+        let endpoint =
+            LocalEndpoint { url: format!("http://{addr}/v1"), api_key: None, model_id: "test-local".into(), name: "Test".into(), context: 3_000 };
+        let input = PassInput {
+            prompt: "Follow up.".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: raw,
+            log: None,
+            persona: String::new(),
+            cwd: scratch.0.clone(),
+            env: Env::new(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut said = String::new();
+        run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| {
+            if let PassEvent::Text { delta, .. } = ev {
+                said.push_str(&delta);
+            }
+        })
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(said, "Done.");
+
+        let body_str = captured.lock().unwrap();
+        let payload: Value = serde_json::from_str(&body_str).unwrap();
+        let msgs = payload["messages"].as_array().unwrap();
+        let kept_b64 = crate::turn::b64_standard(kept_bytes);
+        let dropped_b64 = crate::turn::b64_standard(dropped_bytes);
+        let wire = payload.to_string();
+        assert!(wire.contains(&kept_b64), "kept turn image must be base64-encoded after trimming: {wire}");
+        assert!(!wire.contains(&dropped_b64), "trimmed-out turn image must never be base64-encoded: {wire}");
+        // First kept user turn carries the omission marker alongside the materialized image_url.
+        let first_user = msgs.iter().find(|m| m["role"] == "user").unwrap();
+        let parts = first_user["content"].as_array().unwrap();
+        assert!(parts.iter().any(|p| p["type"] == "image_url"));
+        assert!(parts.iter().any(|p| p["text"].as_str().is_some_and(|t| t.starts_with("[Earlier conversation turns were omitted"))));
     }
 }

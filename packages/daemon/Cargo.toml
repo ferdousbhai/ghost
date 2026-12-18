@@ -23,6 +23,8 @@ path = "src/bin/ghost.rs"
 test = false
 
 [dependencies]
+# Zero-DOM direct JSON deserialization for `.conversation.jsonl` (already in Cargo.lock via serde_json).
+serde = { version = "1.0", default-features = false, features = ["std"] }
 # Key order is kept, so config.json is written back as the owner wrote it.
 serde_json = { version = "1.0", features = ["preserve_order"] }
 # Process groups, signals, local time.

@@ -8,8 +8,10 @@ use crate::conversation_log::{AssistantPart, LogEntry};
 use crate::env::Env;
 use crate::text;
 use serde_json::{Map, Value, json};
+use std::borrow::Borrow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// One selectable option in an interactive `ask_question` elicitation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -774,6 +776,9 @@ pub struct PassInput {
     pub route: RoutePreference,
     /// Prior conversation messages in OpenAI chat format for this lane (local turns; CLIs use per-lane sessions).
     pub history: Vec<Value>,
+    /// Shared cached conversation log snapshot from `ConversationHost` so fallback history/handoff builders
+    /// avoid re-reading `.conversation.jsonl` from disk.
+    pub log: Option<Arc<[Arc<LogEntry>]>>,
     /// The ghost's whole system prompt.
     pub persona: String,
     /// The conversation's directory, where commands run and session sidecars live.
@@ -801,6 +806,21 @@ pub struct Answering {
     pub tier: Option<String>,
     /// Explicitly configured model id (`<model>` or `<provider>/<model>`); None for default/auto.
     pub chosen: Option<String>,
+}
+
+/// Combined runtime, quota, and decision-model discovery snapshot cached off the hot path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuntimeSnapshot {
+    pub model: Option<Answering>,
+    pub model_order: Vec<crate::quota::RuntimeKind>,
+    pub runtimes: Vec<crate::quota::RuntimeSummary>,
+    pub deciding: Option<Answering>,
+}
+
+impl Default for RuntimeSnapshot {
+    fn default() -> Self {
+        Self { model: None, model_order: crate::quota::DEFAULT_ORDER.to_vec(), runtimes: Vec::new(), deciding: None }
+    }
 }
 
 /// Encode `Answering` as JSON for `GET /api/ghost` and `state.json` (`false` when unavailable).
@@ -962,14 +982,15 @@ pub(crate) fn openai_user_message(cwd: &Path, text: &str) -> Value {
     }
 }
 
-/// Project Ghost's conversation log into OpenAI chat messages for local-model replay.
-/// Thinking, document-change diffs, notices, and source cards are omitted so KV caches stay hot.
-pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Value> {
+/// Project Ghost's conversation log into raw OpenAI chat messages WITHOUT reading or base64-encoding
+/// image attachments from disk. Call [`materialize_user_attachments`] *after* trimming history to the
+/// model's context window so dropped turns never pay disk I/O or base64 encoding cost.
+pub(crate) fn conversation_messages_raw<E: Borrow<LogEntry>>(entries: &[E]) -> Vec<Value> {
     let mut messages = Vec::new();
-    for entry in entries {
-        match entry {
+    for raw_entry in entries {
+        match raw_entry.borrow() {
             LogEntry::User { text, .. } => {
-                messages.push(openai_user_message(cwd, text));
+                messages.push(json!({ "role": "user", "content": text }));
             }
             LogEntry::Command { command, output, excluded: false, .. } => {
                 let body = format!("I ran this myself:\n$ {command}\n{}", printed(output));
@@ -1032,9 +1053,46 @@ pub(crate) fn conversation_messages(entries: &[LogEntry], cwd: &Path) -> Vec<Val
     messages
 }
 
+/// Convert plain-string `user` messages referencing `](attachments/...)` into multimodal base64 `image_url`
+/// payloads. Skips replayed owner `!command` messages and already-materialized array messages.
+pub(crate) fn materialize_user_attachments(messages: &mut [Value], cwd: &Path) {
+    for msg in messages {
+        if msg.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(text) = msg.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        if !text.contains("](attachments/") || text.starts_with("I ran this myself:\n$ ") {
+            continue;
+        }
+        *msg = openai_user_message(cwd, text);
+    }
+}
+
+/// Project Ghost's conversation log into OpenAI chat messages for local-model replay.
+/// Thinking, document-change diffs, notices, and source cards are omitted so KV caches stay hot.
+#[cfg(test)]
+pub(crate) fn conversation_messages<E: Borrow<LogEntry>>(entries: &[E], cwd: &Path) -> Vec<Value> {
+    let mut messages = conversation_messages_raw(entries);
+    materialize_user_attachments(&mut messages, cwd);
+    messages
+}
+
 fn message_chars(message: &Value) -> usize {
     let content = match &message["content"] {
-        Value::String(s) => s.len(),
+        Value::String(s) => {
+            let image_est = if message.get("role").and_then(Value::as_str) == Some("user")
+                && s.contains("](attachments/")
+                && !s.starts_with("I ran this myself:\n$ ")
+            {
+                // Approximate image token footprint (~1,000 tokens ≈ 3,000 chars) before disk read/base64.
+                extract_attachment_names(s).len().saturating_mul(3_000)
+            } else {
+                0
+            };
+            s.len().saturating_add(image_est)
+        }
         Value::Array(parts) => parts
             .iter()
             .map(|p| {
@@ -1088,14 +1146,17 @@ pub(crate) fn newest(mut messages: Vec<Value>, budget: usize) -> Vec<Value> {
     messages
 }
 
-/// Build a compact `<prior-conversation>` handoff slice from `.conversation.jsonl` for `lane` up to
+/// Build a compact `<prior-conversation>` handoff slice from parsed log entries for `lane` up to
 /// that lane's last assistant reply, used once when switching or failing over to a CLI runtime that has no session yet.
-pub(crate) fn handoff_context(cwd: &Path, lane: &str, max_chars: usize) -> Option<String> {
-    let entries = crate::conversation_log::read_log(cwd).ok()??;
-    let last_assistant = entries.iter().rposition(|e| matches!(e, LogEntry::Assistant { .. }) && e.lane_id() == lane)?;
+pub(crate) fn handoff_context_from_entries<E: Borrow<LogEntry>>(entries: &[E], lane: &str, max_chars: usize) -> Option<String> {
+    let last_assistant = entries.iter().rposition(|e| {
+        let e = e.borrow();
+        matches!(e, LogEntry::Assistant { .. }) && e.lane_id() == lane
+    })?;
     let primary = crate::lanes::is_primary(lane);
     let mut turns: Vec<String> = Vec::new();
-    for entry in &entries[..=last_assistant] {
+    for raw_entry in &entries[..=last_assistant] {
+        let entry = raw_entry.borrow();
         if entry.lane_id() != lane {
             continue;
         }
@@ -1143,6 +1204,13 @@ pub(crate) fn handoff_context(cwd: &Path, lane: &str, max_chars: usize) -> Optio
     kept.reverse();
     let body = escape_closing_tag_ci(&kept.join("\n\n"), "prior-conversation");
     Some(format!("<prior-conversation>\nPrior turns (context only; search older via `ghost show --search`):\n\n{body}\n</prior-conversation>"))
+}
+
+/// Build a compact `<prior-conversation>` handoff slice from `.conversation.jsonl` for `lane` up to
+/// that lane's last assistant reply, used once when switching or failing over to a CLI runtime that has no session yet.
+pub(crate) fn handoff_context(cwd: &Path, lane: &str, max_chars: usize) -> Option<String> {
+    let entries = crate::conversation_log::read_log(cwd).ok()??;
+    handoff_context_from_entries(&entries, lane, max_chars)
 }
 
 // ── Shared CLI subprocess lifecycle helpers (`agy`, `claude`, `codex`) ────
@@ -1735,6 +1803,10 @@ pub trait Answerer: Send + Sync {
     /// Run a structured decision-model classification over one item or a batch.
     fn decide(&self, _request: &crate::decision::DecisionRequest, _abort: &Abort) -> Result<crate::decision::DecisionResponse, String> {
         Err(crate::decision::NO_DECISION_MODEL.to_string())
+    }
+    /// Collect conversational model, fallback order, runtime/quota summaries, and decision model in one pass.
+    fn snapshot(&self) -> RuntimeSnapshot {
+        RuntimeSnapshot { model: self.answering(), model_order: self.model_order(), runtimes: self.runtimes(), deciding: self.deciding() }
     }
 }
 

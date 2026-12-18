@@ -328,8 +328,11 @@ impl Shared {
         }
         let presented = bearer_token(request.header("authorization"));
         let token_ok = !presented.is_empty() && token_matches(api_token, presented);
-        let owner_by_tailnet =
-            || self.options.remote.as_ref().is_some_and(|remote| remote.identify(request.header("tailscale-user-login"), request.peer.ip()));
+        let owner_by_tailnet = || {
+            request.peer.is_some_and(|peer| {
+                self.options.remote.as_ref().is_some_and(|remote| remote.identify(request.header("tailscale-user-login"), peer.ip()))
+            })
+        };
         if !token_ok && !owner_by_tailnet() {
             responder.set_header("www-authenticate", "Bearer");
             return Err(GhostError::new("unauthorized", "This API needs the machine-local bearer token. Run `ghostd api-token`.", 401));
@@ -457,13 +460,16 @@ impl Shared {
                 // The ghost's notes are the owner's to read, edit and delete: where they are.
                 let notes = options.host.notes_path();
                 let identity = options.host.identity();
+                let snap = options.host.runtime_snapshot();
+                let model_order: Vec<Value> = snap.model_order.iter().map(|rt| json!(rt.as_str())).collect();
+                let runtimes: Vec<Value> = snap.runtimes.iter().map(|rt| rt.to_json()).collect();
                 ok(json!({
                     "owner": identity.owner,
                     "machine": identity.machine,
-                    "model": answering(&options.host),
-                    "modelOrder": model_order_json(&options.host),
-                    "runtimes": runtimes_json(&options.host),
-                    "decisionModel": deciding(&options.host),
+                    "model": crate::turn::model_json(snap.model.clone()),
+                    "modelOrder": model_order,
+                    "runtimes": runtimes,
+                    "decisionModel": crate::turn::model_json(snap.deciding.clone()),
                     "notes": { "path": notes.to_string_lossy() },
                     "usage": options.host.spent(),
                 }))
@@ -798,14 +804,30 @@ fn resolve_api_token(options: &ServerOptions) -> std::result::Result<Option<Stri
     }
 }
 
-/// Bind `127.0.0.1:<port>` and serve the API. Closing the server stops it
-/// accepting; the streams still open end with the host, whose shutdown aborts
-/// the running turn and closes the event subscriptions.
+/// Optional owner-only Unix domain socket path for same-host clients alongside `127.0.0.1:<port>`:
+/// `$XDG_RUNTIME_DIR/ghost/ghostd.sock` for the default port `7717`, and `ghostd-<port>.sock` for
+/// non-default/canary ports so parallel or test daemons sharing `$XDG_RUNTIME_DIR` never collide.
+pub fn daemon_socket_path(env: &Env, port: u16) -> Option<std::path::PathBuf> {
+    let runtime = env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
+    let name = if port == crate::config::DEFAULT_PORT { "ghostd.sock".to_string() } else { format!("ghostd-{port}.sock") };
+    let path = std::path::Path::new(runtime).join("ghost").join(name);
+    // Stay comfortably within Linux `sockaddr_un.sun_path` (108 bytes including NUL).
+    (path.as_os_str().len() <= 104).then_some(path)
+}
+
+/// Bind `127.0.0.1:<port>` (mandatory for Tailscale Serve) and an optional owner-only (`0600`)
+/// Unix socket (`$XDG_RUNTIME_DIR/ghost/ghostd.sock`) for same-host clients.
 pub fn start_daemon_server(options: ServerOptions) -> std::result::Result<Server, String> {
     let api_token = resolve_api_token(&options)?;
     let address = SocketAddr::from(([127, 0, 0, 1], options.port));
+    let env_for_sock = options.env.clone();
     let shared = Arc::new(Shared { api_token, options });
-    Server::start(address, move |request, responder| shared.serve(request, responder)).map_err(|error| error.to_string())
+    Server::start_with_unix(
+        address,
+        move |bound_port| daemon_socket_path(&env_for_sock, bound_port),
+        move |request, responder| shared.serve(request, responder),
+    )
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

@@ -6,9 +6,9 @@ use crate::abort::Abort;
 use crate::attachments::{Attachment, read_attachment, save_attachment};
 use crate::clock;
 use crate::conversation_log::{
-    AssistantPart, LogEntry, LogState, Origin, append_log, archive_log_file, archive_session_path, bounded_entry, delete_all_archived_sessions,
-    delete_archived_session, index_sessions, is_valid_session_id, list_archived_sessions, log_path, log_state, new_conversation_entry, read_log,
-    read_log_file, search_sessions, summarize_session, transcript_page,
+    AssistantPart, LogEntry, LogState, Origin, TranscriptBucket, TranscriptHit, append_log, archive_log_file, archive_session_path, bounded_entry,
+    delete_all_archived_sessions, delete_archived_session, index_sessions, is_valid_session_id, list_archived_sessions, log_path, log_state,
+    new_conversation_entry, read_log_arcs, read_log_file_arcs, search_sessions, summarize_session, transcript_page,
 };
 use crate::env::Env;
 use crate::error::{GhostError, Result};
@@ -17,13 +17,13 @@ use crate::log::Logger;
 use crate::persona::{GhostSystemPromptInput, build_ghost_system_prompt};
 use crate::process::{ProcessOptions, run_process, signal_name};
 use crate::prompt_policy::policy_sections;
-use crate::sidecars::{read_read_state, write_read_state};
+use crate::sidecars::{ReadState, read_path, read_read_state, write_read_state};
 use crate::text;
-use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, RoutePreference};
+use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, RoutePreference, RuntimeSnapshot};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 /// The live tail of a tool's output shown on its card.
@@ -309,7 +309,8 @@ type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
 #[derive(Default)]
 struct LogCache {
     stamp: Option<FileStamp>,
-    entries: Arc<Vec<LogEntry>>,
+    entries: Vec<Arc<LogEntry>>,
+    snapshot: Option<Arc<[Arc<LogEntry>]>>,
     state: LogState,
 }
 
@@ -319,6 +320,63 @@ fn file_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
         Ok(meta) => Ok(Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+#[derive(Default)]
+struct ReadMarkCache {
+    loaded: bool,
+    stamp: Option<FileStamp>,
+    state: ReadState,
+}
+
+/// Coalesce bursty `doing()` updates onto the single writer thread without stalling streaming turns.
+const PUBLISH_DEBOUNCE: Duration = Duration::from_millis(120);
+/// Keep `state.json` fresh every half minute so the bar widget detects a gone daemon.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+/// Periodic background refresh cadence for runtime/decision/quota discovery.
+const RUNTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct RuntimeCacheState {
+    snapshot: Option<Arc<RuntimeSnapshot>>,
+    dirty_gen: u64,
+    loaded_gen: u64,
+    probing: bool,
+    worker_started: bool,
+    stopped: bool,
+}
+
+struct RuntimeCache {
+    state: Mutex<RuntimeCacheState>,
+    changed: Condvar,
+}
+
+impl RuntimeCache {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(RuntimeCacheState::default()), changed: Condvar::new() })
+    }
+}
+
+#[derive(Default)]
+struct PublishState {
+    requested: u64,
+    written: u64,
+    flush_at: Option<Instant>,
+    last_write: Option<Instant>,
+    heartbeat: bool,
+    worker_started: bool,
+    stopped: bool,
+}
+
+struct Publisher {
+    state: Mutex<PublishState>,
+    changed: Condvar,
+}
+
+impl Publisher {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { state: Mutex::new(PublishState::default()), changed: Condvar::new() })
     }
 }
 
@@ -333,18 +391,29 @@ struct Inner {
     env: Env,
     push: Arc<crate::push::Push>,
     state: Mutex<State>,
-    /// Held across a rewrite of the read mark, so two of them cannot interleave a read and a write.
-    read_mark: Mutex<()>,
+    /// Held across reads/writes of `.read.json`, caching the parsed read marks in memory.
+    read_mark: Mutex<ReadMarkCache>,
     /// Serializes writes and shutdown removal of the widget's `state.json`.
     state_file: Mutex<()>,
     /// Cached parsed `.conversation.jsonl` and its summary, validated against file metadata on read.
     log_cache: Mutex<LogCache>,
-    /// Signalled when the daemon shuts down.
-    wake: std::sync::Condvar,
+    /// Background coalesced runtime/decision/quota discovery snapshot (`Arc<RuntimeSnapshot>`).
+    runtime_cache: Arc<RuntimeCache>,
+    /// Single debounced background writer + heartbeat loop for `$XDG_RUNTIME_DIR/ghost/state.json`.
+    publisher: Arc<Publisher>,
     /// The owner's documents, the ghost's notes among them, as last seen (`changes.rs`): made at the first pass.
     watch: Mutex<Option<crate::changes::Watch>>,
     /// Thin loopback bridge to standalone `for-youd` (`for_you_client.rs`).
     for_you: crate::for_you_client::ForYouClient,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.runtime_cache.state.lock().unwrap().stopped = true;
+        self.runtime_cache.changed.notify_all();
+        self.publisher.state.lock().unwrap().stopped = true;
+        self.publisher.changed.notify_all();
+    }
 }
 
 #[derive(Clone)]
@@ -425,7 +494,7 @@ const FAILURE_NOTICE: &str = "771700";
 const DOING_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
 
 /// One loaded live or archived conversation log paired with its optional session tag.
-type ScopedSession = (Option<String>, Arc<Vec<LogEntry>>);
+type ScopedSession = (Option<String>, Arc<[Arc<LogEntry>]>);
 
 struct PassResult {
     content: Vec<AssistantPart>,
@@ -492,10 +561,11 @@ impl ConversationHost {
                 env,
                 push: options.push,
                 state: Mutex::new(State::default()),
-                read_mark: Mutex::new(()),
+                read_mark: Mutex::new(ReadMarkCache::default()),
                 state_file: Mutex::new(()),
                 log_cache: Mutex::new(LogCache::default()),
-                wake: std::sync::Condvar::new(),
+                runtime_cache: RuntimeCache::new(),
+                publisher: Publisher::new(),
                 watch: Mutex::new(None),
                 for_you,
             }),
@@ -551,7 +621,7 @@ impl ConversationHost {
     }
 
     /// Read the conversation log and its summary, serving from cache when the file metadata is unchanged.
-    fn cached_log(&self) -> Result<(Arc<Vec<LogEntry>>, LogState)> {
+    fn cached_log(&self) -> Result<(Arc<[Arc<LogEntry>]>, LogState)> {
         let dir = self.dir();
         let path = log_path(&dir);
         let mut cache = self.inner.log_cache.lock().unwrap();
@@ -560,21 +630,31 @@ impl ConversationHost {
             if cache.stamp.is_some() {
                 *cache = LogCache::default();
             }
-            return Ok((Arc::default(), LogState::default()));
+            return Ok((Arc::from([]), LogState::default()));
         }
         if cache.stamp == stamp {
-            return Ok((cache.entries.clone(), cache.state.clone()));
+            let cache = &mut *cache;
+            let entries = &cache.entries;
+            let snap = cache.snapshot.get_or_insert_with(|| Arc::from(entries.as_slice())).clone();
+            return Ok((snap, cache.state.clone()));
         }
-        let entries = read_log(&dir)?.unwrap_or_default();
+        let entries = read_log_arcs(&dir)?.unwrap_or_default();
         let state = log_state(&entries);
-        let entries = Arc::new(entries);
+        let snap: Arc<[Arc<LogEntry>]> = Arc::from(entries.as_slice());
         cache.stamp = file_stamp(&path)?;
-        cache.entries = entries.clone();
+        cache.entries = entries;
+        cache.snapshot = Some(snap.clone());
         cache.state = state.clone();
-        Ok((entries, state))
+        Ok((snap, state))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_log_snapshot(&self) -> Arc<[Arc<LogEntry>]> {
+        self.cached_log().map(|(entries, _)| entries).unwrap_or_else(|_| Arc::from([]))
     }
 
     /// Append to the conversation log and update the in-memory cache incrementally when it was warm.
+    /// Stores entries as `Vec<Arc<LogEntry>>` so active readers holding a snapshot never trigger deep clones.
     fn append_entries(&self, entries: &[LogEntry]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -589,19 +669,20 @@ impl ConversationHost {
         let after = file_stamp(&path)?;
         if warm || fresh_start {
             let cache = &mut *cache;
-            let list = Arc::make_mut(&mut cache.entries);
             if fresh_start {
-                list.clear();
+                cache.entries.clear();
                 cache.state = LogState::default();
             }
             for entry in entries {
                 let stored = bounded_entry(entry);
                 cache.state.observe(&stored);
-                list.push(stored);
+                cache.entries.push(Arc::new(stored));
             }
+            cache.snapshot = None;
             cache.stamp = after;
         } else {
             cache.stamp = None;
+            cache.snapshot = None;
         }
         Ok(())
     }
@@ -660,8 +741,180 @@ impl ConversationHost {
         self.inner.state.lock().unwrap().listeners.retain(|listener| listener.id != id);
     }
 
+    /// Read global and per-lane read marks from memory under `read_mark`, re-reading disk only when `.read.json` metadata changes.
+    fn cached_read_state(&self) -> ReadState {
+        let dir = self.dir();
+        let path = read_path(&dir);
+        let mut cache = self.inner.read_mark.lock().unwrap();
+        let stamp = file_stamp(&path).ok().flatten();
+        if cache.loaded && cache.stamp == stamp {
+            return cache.state.clone();
+        }
+        let state = read_read_state(&dir);
+        cache.loaded = true;
+        cache.stamp = file_stamp(&path).ok().flatten();
+        cache.state = state.clone();
+        state
+    }
+
+    fn probe_runtime_snapshot(&self) -> RuntimeSnapshot {
+        self.inner.answerer.as_ref().map_or_else(RuntimeSnapshot::default, |a| a.snapshot())
+    }
+
+    /// Return the latest cached runtime/decision/quota discovery snapshot without running probes on hot paths.
+    /// Cold-populates once (singleflight) if no background refresh has completed yet.
+    pub fn runtime_snapshot(&self) -> Arc<RuntimeSnapshot> {
+        let cache = &self.inner.runtime_cache;
+        let target_gen = {
+            let mut state = cache.state.lock().unwrap();
+            loop {
+                if let Some(snap) = &state.snapshot {
+                    return snap.clone();
+                }
+                if state.stopped {
+                    return Arc::new(RuntimeSnapshot::default());
+                }
+                if state.probing {
+                    state = cache.changed.wait(state).unwrap();
+                    continue;
+                }
+                state.probing = true;
+                break state.dirty_gen;
+            }
+        };
+        struct ProbeReset<'a>(&'a RuntimeCache);
+        impl Drop for ProbeReset<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock().unwrap();
+                state.probing = false;
+                self.0.changed.notify_all();
+            }
+        }
+        let _reset = ProbeReset(cache);
+        let snap = Arc::new(self.probe_runtime_snapshot());
+        let mut state = cache.state.lock().unwrap();
+        state.snapshot = Some(snap.clone());
+        state.loaded_gen = state.loaded_gen.max(target_gen);
+        snap
+    }
+
+    /// Non-blocking runtime snapshot for the background `state.json` writer: uses the cached `Arc<RuntimeSnapshot>`
+    /// when warm, falls back to default while an initial background probe is still in flight, and populates once
+    /// when no background probe loop was started (e.g. unit tests without `keep_saying()`).
+    fn runtime_snapshot_for_publish(&self) -> Arc<RuntimeSnapshot> {
+        let (cached, worker_started) = {
+            let state = self.inner.runtime_cache.state.lock().unwrap();
+            (state.snapshot.clone(), state.worker_started)
+        };
+        match cached {
+            Some(snap) => snap,
+            None if worker_started => Arc::new(RuntimeSnapshot::default()),
+            None => self.runtime_snapshot(),
+        }
+    }
+
+    /// Synchronously refresh the cached `RuntimeSnapshot` after an explicit model/order/decision config mutation.
+    fn refresh_runtime_snapshot_now(&self) {
+        let cache = &self.inner.runtime_cache;
+        let target_gen = {
+            let mut state = cache.state.lock().unwrap();
+            state.dirty_gen = state.dirty_gen.saturating_add(1);
+            let wanted = state.dirty_gen;
+            while state.probing && !state.stopped {
+                state = cache.changed.wait(state).unwrap();
+            }
+            if state.stopped {
+                return;
+            }
+            state.probing = true;
+            wanted
+        };
+        struct ProbeReset<'a>(&'a RuntimeCache);
+        impl Drop for ProbeReset<'_> {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock().unwrap();
+                state.probing = false;
+                self.0.changed.notify_all();
+            }
+        }
+        let _reset = ProbeReset(cache);
+        let snap = Arc::new(self.probe_runtime_snapshot());
+        let mut state = cache.state.lock().unwrap();
+        state.snapshot = Some(snap);
+        state.loaded_gen = state.loaded_gen.max(target_gen);
+    }
+
+    /// Non-blocking dirty-wake of the background runtime/decision/quota discovery loop (e.g. on turn end).
+    fn wake_runtime_refresh(&self) {
+        let cache = &self.inner.runtime_cache;
+        let mut state = cache.state.lock().unwrap();
+        state.dirty_gen = state.dirty_gen.saturating_add(1);
+        cache.changed.notify_all();
+    }
+
+    /// Start the single background coalesced runtime/decision/quota probe loop (idempotent).
+    fn start_runtime_refresh_loop(&self) {
+        let cache = self.inner.runtime_cache.clone();
+        {
+            let mut state = cache.state.lock().unwrap();
+            if state.worker_started || state.stopped {
+                return;
+            }
+            state.worker_started = true;
+        }
+        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
+        std::thread::spawn(move || {
+            let mut last_probe: Option<Instant> = None;
+            loop {
+                let target_gen = {
+                    let mut state = cache.state.lock().unwrap();
+                    loop {
+                        if state.stopped || weak.strong_count() == 0 {
+                            return;
+                        }
+                        let due = state.snapshot.is_none()
+                            || state.dirty_gen > state.loaded_gen
+                            || last_probe.is_none_or(|at| at.elapsed() >= RUNTIME_REFRESH_INTERVAL);
+                        if due && !state.probing {
+                            state.probing = true;
+                            break state.dirty_gen;
+                        }
+                        let wait = if state.probing {
+                            Duration::from_millis(50)
+                        } else {
+                            last_probe.map_or(Duration::ZERO, |at| RUNTIME_REFRESH_INTERVAL.saturating_sub(at.elapsed()))
+                        };
+                        let (next, _) = cache.changed.wait_timeout(state, wait.max(Duration::from_millis(1))).unwrap();
+                        state = next;
+                    }
+                };
+                let Some(inner) = weak.upgrade() else {
+                    let mut state = cache.state.lock().unwrap();
+                    state.probing = false;
+                    cache.changed.notify_all();
+                    return;
+                };
+                let host = ConversationHost { inner };
+                let snap = Arc::new(host.probe_runtime_snapshot());
+                last_probe = Some(Instant::now());
+                let changed = {
+                    let mut state = cache.state.lock().unwrap();
+                    let changed = state.snapshot.as_ref().is_none_or(|prev| prev.as_ref() != snap.as_ref());
+                    state.snapshot = Some(snap);
+                    state.loaded_gen = state.loaded_gen.max(target_gen);
+                    state.probing = false;
+                    cache.changed.notify_all();
+                    changed
+                };
+                if changed {
+                    host.schedule_publish(true);
+                }
+            }
+        });
+    }
+
     fn announce(&self) {
-        self.publish();
+        self.schedule_publish(true);
         let event = json!({ "type": "conversation-updated", "updatedAt": clock::now_iso() });
         let listeners: Vec<_> = self.inner.state.lock().unwrap().listeners.iter().map(|listener| listener.listen.clone()).collect();
         for listen in listeners {
@@ -689,7 +942,7 @@ impl ConversationHost {
         let Ok((_, log)) = self.cached_log() else {
             return (running_count, doing, question, false, 0, false, open_records.len());
         };
-        let read_state = read_read_state(&dir);
+        let read_state = self.cached_read_state();
         let mut unread_count = 0usize;
         let mut failed = false;
         let mut open_ids: HashSet<String> = open_records.into_iter().map(|r| r.id).collect();
@@ -711,18 +964,18 @@ impl ConversationHost {
         (running_count, doing, question, unread, unread_count, failed, open_ids.len())
     }
 
-    /// Say how the ghost stands now: written whenever that changes, and again every half minute (`keep_saying`),
-    /// so a file gone old tells of a daemon that is gone. Nothing of what was said is in it but an open question.
-    fn publish(&self) {
+    /// Write `state.json` atomically from in-memory caches (`cached_log`, `cached_read_state`, `RuntimeSnapshot`).
+    fn write_state_file(&self) {
         let Some(path) = self.state_path() else { return };
         if self.inner.state.lock().unwrap().shutting_down {
             return;
         }
         let (running_count, doing, question, unread, unread_count, failed, open_lanes_count) = self.state_summary();
-        let model = crate::turn::model_json(self.answering());
-        let model_order: Vec<&str> = self.model_order().into_iter().map(crate::quota::RuntimeKind::as_str).collect();
-        let runtimes: Vec<Value> = self.runtimes().into_iter().map(|r| r.to_json()).collect();
-        let decision_model = crate::turn::model_json(self.deciding());
+        let snap = self.runtime_snapshot_for_publish();
+        let model = crate::turn::model_json(snap.model.clone());
+        let model_order: Vec<&str> = snap.model_order.iter().map(|rt| rt.as_str()).collect();
+        let runtimes: Vec<Value> = snap.runtimes.iter().map(|r| r.to_json()).collect();
+        let decision_model = crate::turn::model_json(snap.deciding.clone());
         let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
         let said = json!({
             "at": clock::now_ms() / 1000,
@@ -748,6 +1001,106 @@ impl ConversationHost {
             let _ = crate::private_file::ensure_private_dir(dir);
         }
         let _ = crate::private_file::write_json_atomic(&path, &said);
+    }
+
+    fn ensure_publisher_worker(&self, state: &mut PublishState) {
+        if state.worker_started || state.stopped {
+            return;
+        }
+        state.worker_started = true;
+        let publisher = self.inner.publisher.clone();
+        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
+        std::thread::spawn(move || {
+            loop {
+                let target_seq = {
+                    let mut state = publisher.state.lock().unwrap();
+                    loop {
+                        if state.stopped || weak.strong_count() == 0 {
+                            return;
+                        }
+                        let now = Instant::now();
+                        let pending_due = state.requested > state.written && state.flush_at.is_none_or(|due| now >= due);
+                        let heartbeat_due = state.heartbeat && state.last_write.is_none_or(|at| at.elapsed() >= HEARTBEAT_INTERVAL);
+                        if pending_due || heartbeat_due {
+                            state.flush_at = None;
+                            break state.requested;
+                        }
+                        let mut wait: Option<Duration> = None;
+                        if state.requested > state.written
+                            && let Some(due) = state.flush_at
+                        {
+                            wait = Some(due.saturating_duration_since(now));
+                        }
+                        if state.heartbeat {
+                            let hb = state.last_write.map_or(Duration::ZERO, |at| HEARTBEAT_INTERVAL.saturating_sub(at.elapsed()));
+                            wait = Some(wait.map_or(hb, |w| w.min(hb)));
+                        }
+                        state = match wait {
+                            Some(dur) => publisher.changed.wait_timeout(state, dur.max(Duration::from_millis(1))).unwrap().0,
+                            None => publisher.changed.wait(state).unwrap(),
+                        };
+                    }
+                };
+                let Some(inner) = weak.upgrade() else { return };
+                let host = ConversationHost { inner };
+                host.write_state_file();
+                let mut state = publisher.state.lock().unwrap();
+                state.written = state.written.max(target_seq);
+                state.last_write = Some(Instant::now());
+                publisher.changed.notify_all();
+            }
+        });
+    }
+
+    /// Queue a coalesced `state.json` write on the single background writer thread without blocking the caller.
+    /// `immediate = true` flushes right away (e.g. turn start/end, question, model switch); `immediate = false`
+    /// coalesces rapid `doing()` bursts within `PUBLISH_DEBOUNCE`.
+    fn schedule_publish(&self, immediate: bool) {
+        if self.state_path().is_none() || self.inner.state.lock().unwrap().shutting_down {
+            return;
+        }
+        let publisher = &self.inner.publisher;
+        let mut state = publisher.state.lock().unwrap();
+        if state.stopped {
+            return;
+        }
+        let already_immediate = state.requested > state.written && state.flush_at.is_none();
+        state.requested = state.requested.saturating_add(1);
+        if immediate {
+            state.flush_at = None;
+        } else if !already_immediate {
+            let due = state.last_write.filter(|at| at.elapsed() < PUBLISH_DEBOUNCE).map(|at| at + PUBLISH_DEBOUNCE);
+            state.flush_at = match (state.flush_at, due) {
+                (Some(prev), Some(next)) => Some(prev.min(next)),
+                (None, Some(next)) => Some(next),
+                (prev, None) => prev,
+            };
+        }
+        self.ensure_publisher_worker(&mut state);
+        publisher.changed.notify_all();
+    }
+
+    /// Say how the ghost stands now: coalesced onto the background writer thread.
+    fn publish(&self) {
+        self.schedule_publish(true);
+    }
+
+    /// Wait until all queued `state.json` publishes have been written to disk (test helper).
+    #[cfg(test)]
+    fn flush_publish(&self) {
+        if self.state_path().is_none() {
+            return;
+        }
+        let publisher = &self.inner.publisher;
+        let mut state = publisher.state.lock().unwrap();
+        if state.requested > state.written {
+            state.flush_at = None;
+            publisher.changed.notify_all();
+        }
+        let target = state.requested;
+        while state.written < target && !state.stopped {
+            state = publisher.changed.wait(state).unwrap();
+        }
     }
 
     /// Append streamed text from the current pass onto the active lane so clients reconnecting mid-turn
@@ -796,7 +1149,7 @@ impl ConversationHost {
         }
     }
 
-    /// What the running lane is doing, said at once.
+    /// What the running lane is doing, queued onto the debounced `state.json` writer without blocking the turn thread.
     fn doing(&self, lane: &str, what: Option<String>) {
         {
             let mut state = self.inner.state.lock().unwrap();
@@ -804,7 +1157,7 @@ impl ConversationHost {
                 active.doing = what;
             }
         }
-        self.publish();
+        self.schedule_publish(false);
     }
 
     /// A turn that failed leaves the ghost stuck on something the owner has to act on (no credit, no network, no
@@ -852,26 +1205,27 @@ impl ConversationHost {
         std::thread::spawn(move || {
             let Ok(persona) = host.render_persona() else { return };
             answerer.warm_session(&host.dir(), &persona);
+            host.refresh_runtime_snapshot_now();
             host.publish();
         });
     }
 
-    /// Say how the ghost stands every half minute until the host shuts down, on a thread of its own.
+    /// Start the background runtime/decision/quota discovery loop and half-minute `state.json` heartbeat.
     pub fn keep_saying(&self) {
+        self.start_runtime_refresh_loop();
         if self.state_path().is_none() {
             return;
         }
-        let host = self.clone();
-        std::thread::spawn(move || {
-            loop {
-                host.publish();
-                let state = host.inner.state.lock().unwrap();
-                let (state, _) = host.inner.wake.wait_timeout_while(state, Duration::from_secs(30), |state| !state.shutting_down).unwrap();
-                if state.shutting_down {
-                    return;
-                }
-            }
-        });
+        let publisher = &self.inner.publisher;
+        let mut state = publisher.state.lock().unwrap();
+        if state.stopped {
+            return;
+        }
+        state.heartbeat = true;
+        state.requested = state.requested.saturating_add(1);
+        state.flush_at = None;
+        self.ensure_publisher_worker(&mut state);
+        publisher.changed.notify_all();
     }
 
     // ── Persona ───────────────────────────────────────────────────────
@@ -978,15 +1332,14 @@ impl ConversationHost {
             (candidates, viewing, pinned_route)
         };
 
-        let deciding = self.deciding();
-        let has_decision = deciding.is_some();
+        let snap = self.runtime_snapshot();
+        let has_decision = snap.deciding.is_some();
         // Privacy-split local/cloud routing requires a local decision model so Ghost never sends
         // private prompt text to a cloud decider just to decide whether to keep the turn local.
-        let can_route_runtime = deciding.is_some_and(|d| !d.cloud) && self.answering().is_some_and(|a| a.chosen.is_none()) && {
-            let rts = self.runtimes();
-            rts.iter().any(|r| r.id == crate::quota::RuntimeKind::Local && r.available)
-                && rts.iter().any(|r| r.id.is_cloud() && r.available && !r.exhausted)
-        };
+        let can_route_runtime = snap.deciding.as_ref().is_some_and(|d| !d.cloud)
+            && snap.model.as_ref().is_some_and(|a| a.chosen.is_none())
+            && snap.runtimes.iter().any(|r| r.id == crate::quota::RuntimeKind::Local && r.available)
+            && snap.runtimes.iter().any(|r| r.id.is_cloud() && r.available && !r.exhausted);
         let decision = crate::lanes::route_prompt(
             crate::lanes::RouteInput {
                 prompt: &clean_prompt,
@@ -1131,10 +1484,10 @@ impl ConversationHost {
             return String::new();
         }
         let Ok((entries, _)) = self.cached_log() else { return String::new() };
-        let start = entries.iter().rposition(|e| matches!(e, LogEntry::Assistant { .. }) && e.lane_id() == lane).map_or(0, |at| at + 1);
+        let start = entries.iter().rposition(|e| matches!(e.as_ref(), LogEntry::Assistant { .. }) && e.lane_id() == lane).map_or(0, |at| at + 1);
         let mut parts = Vec::new();
         for entry in &entries[start..] {
-            if let LogEntry::Command { command, output, excluded: false, .. } = entry {
+            if let LogEntry::Command { command, output, excluded: false, .. } = entry.as_ref() {
                 parts.push(format!("I ran this myself:\n$ {command}\n{}", crate::turn::printed(output)));
             }
         }
@@ -1143,20 +1496,21 @@ impl ConversationHost {
 
     /// Collect prior conversation history for `lane` (excluding any pending `!command` outputs already packed into
     /// the current pass's prompt) so local-model passes replay only that lane cleanly without cross-lane leakage.
+    /// Leaves user image attachments un-encoded so `local_turn` trims history *before* base64 encoding.
     fn prior_history(&self, lane: &str) -> Vec<Value> {
         let Ok((entries, _)) = self.cached_log() else { return Vec::new() };
         let primary = crate::lanes::is_primary(lane);
-        let lane_entries: Vec<LogEntry> =
-            entries.iter().filter(|e| e.lane_id() == lane && (primary || !matches!(e, LogEntry::Command { .. }))).cloned().collect();
+        let lane_entries: Vec<&LogEntry> =
+            entries.iter().map(Arc::as_ref).filter(|e| e.lane_id() == lane && (primary || !matches!(e, LogEntry::Command { .. }))).collect();
         let last_assistant_end = lane_entries.iter().rposition(|e| matches!(e, LogEntry::Assistant { .. })).map_or(0, |at| at + 1);
-        let mut prior = Vec::with_capacity(lane_entries.len());
+        let mut prior: Vec<&LogEntry> = Vec::with_capacity(lane_entries.len());
         prior.extend_from_slice(&lane_entries[..last_assistant_end]);
-        for entry in &lane_entries[last_assistant_end..] {
+        for &entry in &lane_entries[last_assistant_end..] {
             if !matches!(entry, LogEntry::Command { excluded: false, .. }) {
-                prior.push(entry.clone());
+                prior.push(entry);
             }
         }
-        crate::turn::conversation_messages(&prior, &self.dir())
+        crate::turn::conversation_messages_raw(&prior)
     }
 
     /// The passes of one turn on `lane`: the prompt, then each queued follow-up for that lane.
@@ -1293,7 +1647,7 @@ impl ConversationHost {
 
     /// What a turn would be answered by now; None, nothing here can answer one.
     pub fn answering(&self) -> Option<Answering> {
-        self.inner.answerer.as_ref()?.answering()
+        self.runtime_snapshot().model.clone()
     }
 
     /// The owner's choice of model (`None` for automatic default), from the next pass on.
@@ -1301,12 +1655,13 @@ impl ConversationHost {
         if let Some(answerer) = &self.inner.answerer {
             answerer.choose_model(named);
         }
+        self.refresh_runtime_snapshot_now();
         self.announce();
     }
 
     /// Effective fallback runtime priority order for automatic default mode.
     pub fn model_order(&self) -> Vec<crate::quota::RuntimeKind> {
-        self.inner.answerer.as_ref().map_or_else(|| crate::quota::DEFAULT_ORDER.to_vec(), |a| a.model_order())
+        self.runtime_snapshot().model_order.clone()
     }
 
     /// Update the fallback runtime priority order (`None` restores default `local → agy → claude → codex`).
@@ -1314,17 +1669,18 @@ impl ConversationHost {
         if let Some(answerer) = &self.inner.answerer {
             answerer.choose_model_order(order);
         }
+        self.refresh_runtime_snapshot_now();
         self.announce();
     }
 
     /// Availability and quota summaries for runtimes in `model_order` order.
     pub fn runtimes(&self) -> Vec<crate::quota::RuntimeSummary> {
-        self.inner.answerer.as_ref().map_or_else(Vec::new, |a| a.runtimes())
+        self.runtime_snapshot().runtimes.clone()
     }
 
     /// What decision model would classify requests now; None, none is available.
     pub fn deciding(&self) -> Option<Answering> {
-        self.inner.answerer.as_ref()?.deciding()
+        self.runtime_snapshot().deciding.clone()
     }
 
     /// The owner's choice of decision model (`None` for local auto, or `Some("<provider>/<model>")`).
@@ -1332,6 +1688,7 @@ impl ConversationHost {
         if let Some(answerer) = &self.inner.answerer {
             answerer.choose_decision(named);
         }
+        self.refresh_runtime_snapshot_now();
         self.announce();
     }
 
@@ -1784,7 +2141,9 @@ impl ConversationHost {
         crate::sources::start_file(sources_path);
         env.insert(crate::sources::VARIABLE.to_string(), sources_path.to_string_lossy().into_owned());
         let steer = self.inner.state.lock().unwrap().active.get(lane).map(|active| active.steer.clone()).unwrap_or_default();
-        let input = PassInput { prompt, lane: lane.to_string(), route, history, persona, cwd: dir.clone(), env, steer, abort: abort.clone(), elicit };
+        let log = self.cached_log().ok().map(|(entries, _)| entries);
+        let input =
+            PassInput { prompt, lane: lane.to_string(), route, history, log, persona, cwd: dir.clone(), env, steer, abort: abort.clone(), elicit };
         let outcome = answerer.turn(&input, &mut on_event);
         // What its harness never took is queued as before, and runs as the passes after this one.
         let unsteered = {
@@ -1827,26 +2186,30 @@ impl ConversationHost {
         }
         let lane = lane.to_string();
         push.notify_with(|| {
-            let text =
-                if failed {
-                    terminal["errorMessage"].as_str().unwrap_or("").to_string()
-                } else {
-                    let entries = self.cached_log().map(|(entries, _)| entries).unwrap_or_default();
-                    match entries.iter().rev().find(|entry| {
-                        entry.lane_id() == lane && matches!(entry, LogEntry::Assistant { .. } | LogEntry::Command { excluded: false, .. })
-                    }) {
-                        Some(LogEntry::Assistant { content, .. }) => content
-                            .iter()
-                            .rev()
-                            .find_map(|part| match part {
-                                AssistantPart::Text { text } if !text.trim().is_empty() => Some(text.clone()),
-                                _ => None,
-                            })
-                            .unwrap_or_default(),
-                        Some(LogEntry::Command { output, .. }) => output.clone(),
-                        _ => String::new(),
-                    }
-                };
+            let text = if failed {
+                terminal["errorMessage"].as_str().unwrap_or("").to_string()
+            } else {
+                let entries = self.cached_log().map(|(entries, _)| entries).unwrap_or_else(|_| Arc::from([]));
+                match entries
+                    .iter()
+                    .rev()
+                    .find(|entry| {
+                        entry.lane_id() == lane && matches!(entry.as_ref(), LogEntry::Assistant { .. } | LogEntry::Command { excluded: false, .. })
+                    })
+                    .map(Arc::as_ref)
+                {
+                    Some(LogEntry::Assistant { content, .. }) => content
+                        .iter()
+                        .rev()
+                        .find_map(|part| match part {
+                            AssistantPart::Text { text } if !text.trim().is_empty() => Some(text.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    Some(LogEntry::Command { output, .. }) => output.clone(),
+                    _ => String::new(),
+                }
+            };
             let url = self.inner.app_url.as_ref().and_then(|link| link());
             let excerpt = text.split_whitespace().collect::<Vec<_>>().join(" ");
             // What the app's service worker shows (280 chars total including any prefix).
@@ -2181,7 +2544,7 @@ impl ConversationHost {
         };
         let (_, log) = self.cached_log()?;
         let updated_at = log.active_at.filter(|_| log.message_count > 0);
-        let read_state = read_read_state(&dir);
+        let read_state = self.cached_read_state();
         let mut unread_entries: Vec<(&str, &crate::conversation_log::LaneLogState)> = if log.message_count > 0 {
             log.lanes
                 .iter()
@@ -2530,10 +2893,17 @@ impl ConversationHost {
     pub fn mark_read_for(&self, lane: Option<&str>, opened_at_ms: i64) -> Result<String> {
         self.require_conversation()?;
         let dir = self.dir();
+        let path = read_path(&dir);
         let mut read_at = clock::iso(opened_at_ms);
         {
-            let _writing = self.inner.read_mark.lock().unwrap();
-            let mut state = read_read_state(&dir);
+            let mut cache = self.inner.read_mark.lock().unwrap();
+            let stamp = file_stamp(&path).ok().flatten();
+            if !cache.loaded || cache.stamp != stamp {
+                cache.state = read_read_state(&dir);
+                cache.loaded = true;
+                cache.stamp = stamp;
+            }
+            let mut state = cache.state.clone();
             if let Some(lane_id) = lane {
                 if let Some(earlier) = state.effective_read_at(lane_id).filter(|earlier| *earlier > read_at.as_str()) {
                     read_at = earlier.to_string();
@@ -2547,6 +2917,9 @@ impl ConversationHost {
                 state.lanes.retain(|_, ts| ts.as_str() > read_at.as_str());
             }
             write_read_state(&dir, &state)?;
+            cache.state = state;
+            cache.stamp = file_stamp(&path).ok().flatten();
+            cache.loaded = true;
         }
         self.announce();
         Ok(read_at)
@@ -2565,7 +2938,7 @@ impl ConversationHost {
         self.inner.ghost.archive_dir()
     }
 
-    fn read_session_entries(&self, session: Option<&str>) -> Result<Arc<Vec<LogEntry>>> {
+    fn read_session_entries(&self, session: Option<&str>) -> Result<Arc<[Arc<LogEntry>]>> {
         match session {
             None | Some("current") => {
                 let (entries, _) = self.cached_log()?;
@@ -2576,9 +2949,9 @@ impl ConversationHost {
                     return Err(GhostError::invalid("\"session\" must be a valid session identifier."));
                 }
                 let path = archive_session_path(&self.archive_dir(), id);
-                read_log_file(&path)
+                read_log_file_arcs(&path)
                     .map_err(|err| GhostError::internal(format!("Could not read archived session: {err}")))?
-                    .map(Arc::new)
+                    .map(Arc::from)
                     .ok_or_else(|| GhostError::not_found(format!("Archived session '{id}' not found.")))
             }
         }
@@ -2617,6 +2990,16 @@ impl ConversationHost {
         Ok(obj)
     }
 
+    fn require_archived_session(&self, id: &str) -> Result<()> {
+        if !is_valid_session_id(id) {
+            return Err(GhostError::invalid("\"session\" must be a valid session identifier."));
+        }
+        if !archive_session_path(&self.archive_dir(), id).exists() {
+            return Err(GhostError::not_found(format!("Archived session '{id}' not found.")));
+        }
+        Ok(())
+    }
+
     fn load_scoped_sessions(&self, session: Option<&str>, all: bool) -> Result<Vec<ScopedSession>> {
         if all {
             let (live_entries, _) = self.cached_log()?;
@@ -2626,8 +3009,8 @@ impl ConversationHost {
             let mut out = Vec::with_capacity(archived_ids.len() + 1);
             out.push((Some("current".to_string()), live_entries));
             for id in archived_ids {
-                if let Ok(Some(entries)) = read_log_file(&archive_session_path(&archive_dir, &id)) {
-                    out.push((Some(id), Arc::new(entries)));
+                if let Ok(Some(entries)) = read_log_file_arcs(&archive_session_path(&archive_dir, &id)) {
+                    out.push((Some(id), Arc::from(entries)));
                 }
             }
             Ok(out)
@@ -2640,6 +3023,7 @@ impl ConversationHost {
 
     /// Search or filter live and/or archived conversation logs by query terms, lane, role, and/or ISO date bounds,
     /// returning ranked snippets with exact `offset` (and `session` when cross-session/archived) indices.
+    /// Archived sessions are queried through the rebuildable `0600` SQLite FTS5 sidecar index.
     #[allow(clippy::too_many_arguments)]
     pub fn search_transcript_scoped(
         &self,
@@ -2655,22 +3039,56 @@ impl ConversationHost {
     ) -> Result<Value> {
         let offset = offset.unwrap_or(0);
         let limit = limit.unwrap_or(20).clamp(1, MAX_TRANSCRIPT_LIMIT);
-        let loaded = self.load_scoped_sessions(session, all)?;
-        let refs: Vec<(Option<&str>, &[LogEntry])> = loaded.iter().map(|(id, e)| (id.as_deref(), e.as_slice())).collect();
-        let found = search_sessions(&refs, query, lane, role, since, until, offset, limit);
+        let found = if all {
+            let (live_entries, _) = self.cached_log()?;
+            match crate::archive_index::search_archived(&self.archive_dir(), None, query, lane, role, since, until) {
+                Ok((arch_total, arch_hits)) => {
+                    let live_found = search_sessions(&[(Some("current"), live_entries.as_ref())], query, lane, role, since, until, 0, usize::MAX);
+                    let mut merged = live_found.matches;
+                    merged.extend(arch_hits);
+                    merged.sort_by(TranscriptHit::rank_cmp);
+                    let total_matches = merged.len();
+                    let matches = merged.into_iter().skip(offset).take(limit).collect();
+                    crate::conversation_log::TranscriptSearch { matches, total_matches, total_messages: live_found.total_messages + arch_total }
+                }
+                Err(_) => {
+                    let loaded = self.load_scoped_sessions(session, true)?;
+                    let refs: Vec<(Option<&str>, &[Arc<LogEntry>])> = loaded.iter().map(|(id, e)| (id.as_deref(), e.as_ref())).collect();
+                    search_sessions(&refs, query, lane, role, since, until, offset, limit)
+                }
+            }
+        } else if let Some(id) = session.filter(|s| *s != "current") {
+            self.require_archived_session(id)?;
+            match crate::archive_index::search_archived(&self.archive_dir(), Some(id), query, lane, role, since, until) {
+                Ok((total_messages, mut hits)) => {
+                    hits.sort_by(TranscriptHit::rank_cmp);
+                    let total_matches = hits.len();
+                    let matches = hits.into_iter().skip(offset).take(limit).collect();
+                    crate::conversation_log::TranscriptSearch { matches, total_matches, total_messages }
+                }
+                Err(_) => {
+                    let entries = self.read_session_entries(Some(id))?;
+                    search_sessions(&[(Some(id), entries.as_ref())], query, lane, role, since, until, offset, limit)
+                }
+            }
+        } else {
+            let (live_entries, _) = self.cached_log()?;
+            search_sessions(&[(None, live_entries.as_ref())], query, lane, role, since, until, offset, limit)
+        };
         let truncated = offset.saturating_add(found.matches.len()) < found.total_matches;
         Ok(json!({
             "query": query,
             "all": all,
             "offset": offset,
             "truncated": truncated,
-            "matches": found.matches.iter().map(crate::conversation_log::TranscriptHit::to_json).collect::<Vec<_>>(),
+            "matches": found.matches.iter().map(TranscriptHit::to_json).collect::<Vec<_>>(),
             "totalMatches": found.total_matches,
             "total": found.total_messages,
         }))
     }
 
     /// Timeline/lane bucket index over live and/or archived conversation logs (`ghost show --index`).
+    /// Archived sessions are indexed through the rebuildable `0600` SQLite sidecar.
     #[allow(clippy::too_many_arguments)]
     pub fn index_transcript_scoped(
         &self,
@@ -2684,15 +3102,48 @@ impl ConversationHost {
     ) -> Result<Value> {
         let offset = offset.unwrap_or(0);
         let limit = limit.unwrap_or(40).clamp(1, MAX_TRANSCRIPT_LIMIT);
-        let loaded = self.load_scoped_sessions(session, all)?;
-        let refs: Vec<(Option<&str>, &[LogEntry])> = loaded.iter().map(|(id, e)| (id.as_deref(), e.as_slice())).collect();
-        let indexed = index_sessions(&refs, lane, since, until, offset, limit);
+        let indexed = if all {
+            let (live_entries, _) = self.cached_log()?;
+            match crate::archive_index::index_archived(&self.archive_dir(), None, lane, since, until) {
+                Ok((arch_total, arch_buckets)) => {
+                    let live = index_sessions(&[(Some("current"), live_entries.as_ref())], lane, since, until, 0, usize::MAX);
+                    let mut buckets = live.buckets;
+                    buckets.extend(arch_buckets);
+                    buckets.sort_by(TranscriptBucket::rank_cmp);
+                    let total_buckets = buckets.len();
+                    let buckets = buckets.into_iter().skip(offset).take(limit).collect();
+                    crate::conversation_log::TranscriptIndex { buckets, total_buckets, total_messages: live.total_messages + arch_total }
+                }
+                Err(_) => {
+                    let loaded = self.load_scoped_sessions(session, true)?;
+                    let refs: Vec<(Option<&str>, &[Arc<LogEntry>])> = loaded.iter().map(|(id, e)| (id.as_deref(), e.as_ref())).collect();
+                    index_sessions(&refs, lane, since, until, offset, limit)
+                }
+            }
+        } else if let Some(id) = session.filter(|s| *s != "current") {
+            self.require_archived_session(id)?;
+            match crate::archive_index::index_archived(&self.archive_dir(), Some(id), lane, since, until) {
+                Ok((total_messages, mut buckets)) => {
+                    buckets.sort_by(TranscriptBucket::rank_cmp);
+                    let total_buckets = buckets.len();
+                    let buckets = buckets.into_iter().skip(offset).take(limit).collect();
+                    crate::conversation_log::TranscriptIndex { buckets, total_buckets, total_messages }
+                }
+                Err(_) => {
+                    let entries = self.read_session_entries(Some(id))?;
+                    index_sessions(&[(Some(id), entries.as_ref())], lane, since, until, offset, limit)
+                }
+            }
+        } else {
+            let (live_entries, _) = self.cached_log()?;
+            index_sessions(&[(None, live_entries.as_ref())], lane, since, until, offset, limit)
+        };
         let truncated = offset.saturating_add(indexed.buckets.len()) < indexed.total_buckets;
         Ok(json!({
             "all": all,
             "offset": offset,
             "truncated": truncated,
-            "buckets": indexed.buckets.iter().map(crate::conversation_log::TranscriptBucket::to_json).collect::<Vec<_>>(),
+            "buckets": indexed.buckets.iter().map(TranscriptBucket::to_json).collect::<Vec<_>>(),
             "totalBuckets": indexed.total_buckets,
             "total": indexed.total_messages,
         }))
@@ -2770,6 +3221,7 @@ impl ConversationHost {
             state.foreground = None;
         }
         *self.inner.log_cache.lock().unwrap() = LogCache::default();
+        *self.inner.read_mark.lock().unwrap() = ReadMarkCache::default();
         self.inner.logger.info("trashed the conversation", json!({ "archivedSession": archived }));
         self.announce();
         Ok(())
@@ -2786,7 +3238,16 @@ impl ConversationHost {
             let aborts: Vec<_> = state.active.values().map(|a| a.abort.clone()).collect();
             (aborts, closers)
         };
-        self.inner.wake.notify_all();
+        {
+            let mut runtime = self.inner.runtime_cache.state.lock().unwrap();
+            runtime.stopped = true;
+            self.inner.runtime_cache.changed.notify_all();
+        }
+        {
+            let mut pub_state = self.inner.publisher.state.lock().unwrap();
+            pub_state.stopped = true;
+            self.inner.publisher.changed.notify_all();
+        }
         // The ghost says nothing more of how it stands: its file goes with it.
         {
             let _file = self.inner.state_file.lock().unwrap();
@@ -2830,6 +3291,7 @@ impl TurnAdmission {
         let host = self.host.clone();
         let abort = self.abort.clone();
         let lane = self.lane.clone();
+        host.wake_runtime_refresh();
         if closed_by_handoff {
             let _ = host.mark_read_for(Some(&lane), clock::now_ms());
             return;

@@ -504,3 +504,62 @@ fn notice_parts_round_trip_are_searchable_and_lane_preview_prefers_latest_text_o
     assert_eq!(idx2.buckets.len(), 1);
     assert_eq!(idx2.buckets[0].date, "2026-03-02");
 }
+
+#[test]
+fn direct_deserializer_handles_all_variants_and_lenient_edge_cases() {
+    let dir = Scratch::new();
+    let lines = [
+        // Conversation header with extra unknown field
+        json!({"type":"conversation","v":1,"createdAt":AT,"extra":123}).to_string(),
+        // User with primary lane normalized to None and extra unknown nested field ignored
+        json!({"type":"user","at":AT,"text":"Hello","origin":"follow_up","lane":"main","extra":{"nested":true}}).to_string(),
+        // User with unknown origin is rejected (matches legacy from_json)
+        json!({"type":"user","at":AT,"text":"Skip me","origin":"unknown"}).to_string(),
+        // Command with wrong excluded type defaults to false
+        json!({"type":"command","at":AT,"command":"ls","output":"ok","excluded":"nope"}).to_string(),
+        // Assistant with Change, Thinking, ToolCall, Notice, Sources, missing-args ToolCall skipped, unknown part skipped
+        json!({
+            "type":"assistant",
+            "at":AT,
+            "lane":"l3",
+            "content":[
+                {"type":"thinking","text":"pondering"},
+                {"type":"text","text":"Changed note","change":{"path":"Notes/A.md","added":2,"removed":1}},
+                {"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"},"output":"done","failed":false},
+                {"type":"toolCall","id":"c2","name":"bash"},
+                {"type":"notice","text":"heads up","detail":"details","failed":true},
+                {"type":"sources","cited":[{"app":"hey","id":"m1","read":true,"title":"Flight","from":"airline","at":1700000000000_i64,"text":"board 9am","extra":1}],"also":[{"app":"notes","id":"n1","title":"Trip"}]},
+                {"type":"futurePart","payload":[1,2,3]}
+            ]
+        })
+        .to_string(),
+        // Malformed JSON is skipped cleanly without dropping neighbors
+        "{not valid json".to_string(),
+        // Known assistant entry with non-array content keeps its index slot with empty content
+        json!({"type":"assistant","at":AT,"content":"not-an-array"}).to_string(),
+    ];
+    std::fs::write(log_path(&dir.0), format!("{}\n", lines.join("\n"))).unwrap();
+
+    let arcs = read_log_arcs(&dir.0).unwrap().unwrap();
+    assert_eq!(arcs.len(), 5);
+    assert!(matches!(arcs[0].as_ref(), LogEntry::Conversation { created_at } if created_at == AT));
+    assert!(matches!(arcs[1].as_ref(), LogEntry::User { text, origin: Some(Origin::FollowUp), lane: None, .. } if text == "Hello"));
+    assert!(matches!(arcs[2].as_ref(), LogEntry::Command { command, output, excluded: false, .. } if command == "ls" && output == "ok"));
+    let LogEntry::Assistant { content, lane, .. } = arcs[3].as_ref() else { panic!("expected assistant") };
+    assert_eq!(lane.as_deref(), Some("l3"));
+    assert_eq!(content.len(), 5);
+    assert!(matches!(&content[0], AssistantPart::Thinking { text } if text == "pondering"));
+    assert!(matches!(&content[1], AssistantPart::Change { path, added: 2, removed: 1, .. } if path == "Notes/A.md"));
+    assert!(
+        matches!(&content[2], AssistantPart::ToolCall { id, name, arguments, output: Some(out), failed: false } if id == "c1" && name == "bash" && *arguments == json!({"command":"ls"}) && out == "done")
+    );
+    assert!(matches!(&content[3], AssistantPart::Notice { text, detail: Some(d), failed: true } if text == "heads up" && d == "details"));
+    let AssistantPart::Sources { cited, also } = &content[4] else { panic!("expected sources") };
+    assert_eq!(cited.len(), 1);
+    assert_eq!(cited[0].app, "hey");
+    assert!(cited[0].read);
+    assert_eq!(cited[0].at, Some(1_700_000_000_000));
+    assert_eq!(also.len(), 1);
+    assert_eq!(also[0].id, "n1");
+    assert!(matches!(arcs[4].as_ref(), LogEntry::Assistant { content, .. } if content.is_empty()));
+}

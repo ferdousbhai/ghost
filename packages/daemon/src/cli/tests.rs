@@ -928,6 +928,19 @@ fn status_says_how_long_the_conversation_is_when_it_moved_and_what_it_waits_on()
     // --json carries the row as ghostd sent it; -q stays the one word.
     assert_eq!(serde_json::from_str::<Value>(&status(&busy, &["status", "--json"])).unwrap()["conversation"], busy);
     assert_eq!(status(&busy, &["status", "-q"]), "ok\n");
+
+    // --conversation fetches ONLY GET /api/conversation (never /api/remote, /api/ghost, or /api/status).
+    let conv_only = busy.clone();
+    let only_conv_daemon = fake(move |request, responder| match request.line().as_str() {
+        "GET /api/conversation" => responder.json(200, &conv_only),
+        _ => unexpected(responder),
+    });
+    let res_json = only_conv_daemon.run(&["status", "--conversation", "--json"]);
+    assert_eq!((res_json.code, res_json.stderr.as_str()), (0, ""));
+    assert_eq!(serde_json::from_str::<Value>(&res_json.stdout).unwrap(), json!({ "conversation": busy }));
+    let res_human = only_conv_daemon.run(&["status", "--conversation"]);
+    assert_eq!((res_human.code, res_human.stderr.as_str()), (0, ""));
+    assert_eq!(res_human.stdout, "conversation   12 messages, updated 2h, running, asking, unread\n");
 }
 
 // ── ghost say ───────────────────────────────────────────────────────────

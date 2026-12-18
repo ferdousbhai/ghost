@@ -228,13 +228,26 @@ BarWidget {
     hoverPreview = false
   }
   // Live parallel runs (`workingLanes`), open/waiting threads (`openLanes`), and in-flight question context,
-  // loaded on demand from `ghost status --json` (state.json carries no message prose).
+  // loaded on demand from lightweight `ghost status --conversation --json` (skipping `/api/remote` tailscale
+  // probes; full `ghost status --json` runs only when opening the clicked settings card).
   property var workingLanes: []
   property var openLanes: []
   property string questionSaid: ""
   property var questionDrafts: []
+  property bool convPending: false
+  property double lastConvStatusAtMs: 0
   property bool reachPending: false
   property double lastStatusAtMs: 0
+  function refreshConversation(force) {
+    if (!fresh) return
+    if (convStatus.running) {
+      if (force) convPending = true
+      return
+    }
+    if (!force && lastConvStatusAtMs > 0 && (Date.now() - lastConvStatusAtMs) < 1000) return
+    convPending = false
+    convStatus.running = true
+  }
   function refreshStatus(force) {
     if (!fresh) return
     if (reaching.running) {
@@ -248,27 +261,27 @@ BarWidget {
   onQuestionIdChanged: {
     questionSaid = ""
     questionDrafts = []
-    if (questionId !== "" && popupOpen) refreshStatus(true)
+    if (questionId !== "" && popupOpen) refreshConversation(true)
   }
   onRunningChanged: {
     if (!running) workingLanes = []
-    if (popupOpen) refreshStatus(true)
+    if (popupOpen) refreshConversation(true)
   }
   onRunningCountChanged: {
-    if (popupOpen) refreshStatus(true)
+    if (popupOpen) refreshConversation(true)
   }
   onDoingChanged: {
-    if (popupOpen && running) refreshStatus(false)
+    if (popupOpen && running) refreshConversation(false)
   }
   onUnreadChanged: {
-    if (popupOpen) refreshStatus(true)
+    if (popupOpen) refreshConversation(true)
   }
   onOpenLanesCountChanged: {
     if (openLanesCount === 0 && !unread && !failed) openLanes = []
-    else if (popupOpen) refreshStatus(true)
+    else if (popupOpen) refreshConversation(true)
   }
   onFailedChanged: {
-    if (popupOpen) refreshStatus(true)
+    if (popupOpen) refreshConversation(true)
   }
   // While the card is open and turns are actively running, refresh live `doing` text across parallel runs.
   Timer {
@@ -276,15 +289,15 @@ BarWidget {
     interval: 1500
     repeat: true
     running: root.popupOpen && root.running && root.fresh
-    onTriggered: root.refreshStatus(true)
+    onTriggered: root.refreshConversation(true)
   }
   // Whether a phone can reach the ghost is asked of it when the full card
-  // opens (or live lanes when hovering), never on an idle background timer.
+  // opens (hover only queries lightweight `--conversation`), never on an idle background timer.
   property var reach: null
   onPopupOpenChanged: {
     if (popupOpen && fresh) {
       if (hoverPreview) {
-        if (running || unread || failed || openLanesCount > 0 || questionText !== "") refreshStatus(false)
+        if (running || unread || failed || openLanesCount > 0 || questionText !== "") refreshConversation(false)
       } else {
         if (!reaching.running && (lastStatusAtMs === 0 || (Date.now() - lastStatusAtMs) >= 1000)) reach = null
         refreshStatus(false)
@@ -326,7 +339,7 @@ BarWidget {
       hoverCloseTimer.stop()
       if (!root.popupOpen && root.hasHoverContent) {
         if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
-        if (root.running || root.unread || root.failed || root.openLanesCount > 0 || root.questionText !== "") root.refreshStatus(false)
+        if (root.running || root.unread || root.failed || root.openLanesCount > 0 || root.questionText !== "") root.refreshConversation(false)
         hoverOpenTimer.restart()
       }
     } else {
@@ -602,6 +615,29 @@ BarWidget {
     root.openLanes = open
   }
   Process {
+    id: convStatus
+    command: ["ghost", "status", "--conversation", "--json"]
+    onExited: {
+      if (root.convPending && root.fresh) {
+        root.convPending = false
+        convStatus.running = true
+      }
+    }
+    stdout: StdioCollector {
+      onStreamFinished: {
+        root.lastConvStatusAtMs = Date.now()
+        try {
+          root.parseLanes(JSON.parse(String(text)))
+        } catch (e) {
+          root.questionSaid = ""
+          root.questionDrafts = []
+          root.workingLanes = []
+          root.openLanes = []
+        }
+      }
+    }
+  }
+  Process {
     id: reaching
     command: ["ghost", "status", "--json"]
     onExited: {
@@ -613,6 +649,7 @@ BarWidget {
     stdout: StdioCollector {
       onStreamFinished: {
         root.lastStatusAtMs = Date.now()
+        root.lastConvStatusAtMs = root.lastStatusAtMs
         try {
           var status = JSON.parse(String(text))
           var remote = status && typeof status.remote === "object" && status.remote ? status.remote : {}

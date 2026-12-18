@@ -275,11 +275,11 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "status",
-            "status [--json] [-q]",
+            "status [--conversation] [--json] [-q]",
             "Check the daemon, and say what the conversation is doing.",
             "ghost status --json",
             (0, 0),
-            none,
+            &["conversation"],
             none,
             commands::status_command,
         ),

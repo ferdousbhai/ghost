@@ -71,7 +71,7 @@ impl Source {
         (!said.is_empty()).then(|| text::prefix(&said, most).to_string())
     }
 
-    fn from_parts(app: &str, id: &str, read: bool, title: &str, from: Option<&str>, at: Option<i64>, text: Option<&str>) -> Option<Self> {
+    pub(crate) fn from_parts(app: &str, id: &str, read: bool, title: &str, from: Option<&str>, at: Option<i64>, text: Option<&str>) -> Option<Self> {
         // An app is a command's name and nothing else: it is what a client runs to open the item.
         let app = Self::clip(app, 40).filter(|app| app.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))?;
         if id.is_empty() || id.len() > 1_000 || id.trim_start().starts_with('-') || id.chars().any(char::is_control) {

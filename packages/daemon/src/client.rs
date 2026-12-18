@@ -67,8 +67,8 @@ impl std::error::Error for ClientError {}
 /// Where the ghost is.
 #[derive(Clone)]
 enum Found {
-    /// This machine's daemon, on loopback, with the token in its file.
-    Here { address: SocketAddr, token_path: PathBuf, token: Option<String> },
+    /// This machine's daemon, on loopback (and optional owner-only Unix socket), with the token in its file.
+    Here { address: SocketAddr, unix_socket: Option<PathBuf>, token_path: PathBuf, token: Option<String> },
     /// Another machine's, at its Serve address. No token file is read.
     Elsewhere(GhostAddress),
 }
@@ -104,7 +104,8 @@ impl Client {
             None => {
                 let token_path = api_token_path(env, home);
                 let token = read_api_token(&token_path).map_err(ClientError::Configuration)?;
-                Found::Here { address: SocketAddr::from((Ipv4Addr::LOCALHOST, config.port)), token_path, token }
+                let unix_socket = crate::server::daemon_socket_path(env, config.port);
+                Found::Here { address: SocketAddr::from((Ipv4Addr::LOCALHOST, config.port)), unix_socket, token_path, token }
             }
         };
         Ok(Self { env: env.clone(), home: home.to_path_buf(), found })
@@ -163,14 +164,16 @@ impl Client {
     }
 
     /// One pooled JSON/upload round-trip reusing persistent HTTP/1.1 keep-alive connections
-    /// (both loopback and remote Tailscale TLS). Retries once on `ConnectionRefused` (if port
-    /// moved) or `401` (if token rotated), never on timeouts or mid-response failures.
+    /// (preferring the owner-only local Unix socket when present, else loopback TCP or remote Tailscale TLS).
+    /// Retries once on `ConnectionRefused` (if port moved) or `401` (if token rotated), never on timeouts or mid-response failures.
     fn exchange_raw(&mut self, method: &str, target: &str, body: Option<(&str, &[u8])>, timeout: Option<Duration>) -> Result<Value, ClientError> {
         let mut found_again = false;
         loop {
-            let (address, bearer) = match &self.found {
-                Found::Here { address, token, .. } => (Address::Socket(*address), token.as_ref().map(|token| format!("Bearer {token}"))),
-                Found::Elsewhere(address) => (Address::Named { host: &address.host, port: address.port, tls: address.tls }, None),
+            let (tcp_or_remote, unix_sock, bearer) = match &self.found {
+                Found::Here { address, unix_socket, token, .. } => {
+                    (Address::Socket(*address), unix_socket.as_deref(), token.as_ref().map(|token| format!("Bearer {token}")))
+                }
+                Found::Elsewhere(address) => (Address::Named { host: &address.host, port: address.port, tls: address.tls }, None, None),
             };
             let mut headers = vec![("accept", "application/json")];
             if let Some((content_type, _)) = body {
@@ -180,7 +183,17 @@ impl Client {
                 headers.push(("authorization", bearer));
             }
             let raw_body = body.map(|(_, bytes)| bytes);
-            let result = send_pooled_text(address, method, target, &headers, raw_body, timeout, None, MAX_RESPONSE_BYTES + 1);
+            let result = match unix_sock.filter(|path| path.exists()) {
+                Some(sock) => {
+                    match send_pooled_text(Address::Unix(sock), method, target, &headers, raw_body, timeout, None, MAX_RESPONSE_BYTES + 1) {
+                        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                            send_pooled_text(tcp_or_remote, method, target, &headers, raw_body, timeout, None, MAX_RESPONSE_BYTES + 1)
+                        }
+                        other => other,
+                    }
+                }
+                None => send_pooled_text(tcp_or_remote, method, target, &headers, raw_body, timeout, None, MAX_RESPONSE_BYTES + 1),
+            };
             // A request that timed out may have been taken; only one that never connected (or got 401) is sent again.
             let refused = match &result {
                 Ok((status, _, _)) => *status == 401,
@@ -228,9 +241,11 @@ impl Client {
     ) -> Result<ClientResponse, ClientError> {
         let mut found_again = false;
         loop {
-            let (address, bearer) = match &self.found {
-                Found::Here { address, token, .. } => (Address::Socket(*address), token.as_ref().map(|token| format!("Bearer {token}"))),
-                Found::Elsewhere(address) => (Address::Named { host: &address.host, port: address.port, tls: address.tls }, None),
+            let (tcp_or_remote, unix_sock, bearer) = match &self.found {
+                Found::Here { address, unix_socket, token, .. } => {
+                    (Address::Socket(*address), unix_socket.as_deref(), token.as_ref().map(|token| format!("Bearer {token}")))
+                }
+                Found::Elsewhere(address) => (Address::Named { host: &address.host, port: address.port, tls: address.tls }, None, None),
             };
             let mut headers = vec![("accept", accept)];
             if let Some((content_type, _)) = body {
@@ -240,7 +255,17 @@ impl Client {
                 headers.push(("authorization", bearer));
             }
             let raw_body = body.map(|(_, bytes)| bytes);
-            let result = send(ClientRequest { address, method, target, headers: &headers, body: raw_body, timeout, abort });
+            let result = match unix_sock.filter(|path| path.exists()) {
+                Some(sock) => {
+                    match send(ClientRequest { address: Address::Unix(sock), method, target, headers: &headers, body: raw_body, timeout, abort }) {
+                        Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                            send(ClientRequest { address: tcp_or_remote, method, target, headers: &headers, body: raw_body, timeout, abort })
+                        }
+                        other => other,
+                    }
+                }
+                None => send(ClientRequest { address: tcp_or_remote, method, target, headers: &headers, body: raw_body, timeout, abort }),
+            };
             // A request that timed out may have been taken; only one that never connected is sent again.
             let refused = match &result {
                 Ok(response) => response.status == 401,
@@ -303,6 +328,18 @@ impl Client {
     /// is aborted from another thread, which closes the connection and
     /// returns Ok. A turn is not stopped by leaving its stream.
     pub fn stream(&mut self, path: &str, body: Option<&Value>, abort: Option<&Abort>, on_event: &mut dyn FnMut(&Value)) -> Result<(), ClientError> {
+        self.stream_with_open(path, body, abort, &mut || {}, on_event)
+    }
+
+    /// Like [`Client::stream`], calling `on_open` as soon as the 2xx SSE response head is received.
+    pub fn stream_with_open(
+        &mut self,
+        path: &str,
+        body: Option<&Value>,
+        abort: Option<&Abort>,
+        on_open: &mut dyn FnMut(),
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<(), ClientError> {
         let aborted = || abort.is_some_and(Abort::is_aborted);
         let method = if body.is_some() { "POST" } else { "GET" };
         let response = match self.open(method, path, body, "text/event-stream", Some(STREAM_OPEN_TIMEOUT), abort) {
@@ -311,6 +348,7 @@ impl Client {
         };
         // The head is in: from here a silent stream is a turn at work, not a dead daemon.
         response.set_read_timeout(None).map_err(|error| self.unreachable(&error))?;
+        on_open();
         let mut events = EventReader::new(response.body);
         loop {
             match events.next_event() {

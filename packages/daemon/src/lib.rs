@@ -3,6 +3,7 @@
 pub mod abort;
 mod agy_turn;
 mod answerer;
+mod archive_index;
 pub mod attachments;
 mod changes;
 mod claude_turn;

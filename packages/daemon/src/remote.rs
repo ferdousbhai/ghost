@@ -20,7 +20,7 @@ use crate::error::GhostError;
 use crate::process::{CommandFailure, CommandResult, run_command};
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Runs `tailscale` with these arguments; a test hands in a script.
@@ -110,15 +110,69 @@ type ServeActive = Box<dyn Fn() -> bool + Send + Sync>;
 const OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
 const SERVE_CACHE_TTL: Duration = Duration::from_secs(5);
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+const STATUS_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct Singleflight<T> {
+    state: Mutex<SingleflightState<T>>,
+    done: Condvar,
+}
+
+struct SingleflightState<T> {
+    cached: Option<(T, Instant)>,
+    in_flight: bool,
+}
+
+impl<T: Clone> Singleflight<T> {
+    fn new() -> Self {
+        Self { state: Mutex::new(SingleflightState { cached: None, in_flight: false }), done: Condvar::new() }
+    }
+
+    fn get_or_probe(&self, ttl_for: impl Fn(&T) -> Duration, probe: impl FnOnce() -> T) -> T {
+        {
+            let mut state = self.state.lock().unwrap();
+            loop {
+                if let Some((val, at)) = &state.cached
+                    && at.elapsed() < ttl_for(val)
+                {
+                    return val.clone();
+                }
+                if state.in_flight {
+                    state = self.done.wait(state).unwrap();
+                    continue;
+                }
+                state.in_flight = true;
+                break;
+            }
+        }
+        struct Reset<'a, T>(&'a Singleflight<T>);
+        impl<T> Drop for Reset<'_, T> {
+            fn drop(&mut self) {
+                let mut state = self.0.state.lock().unwrap();
+                state.in_flight = false;
+                self.0.done.notify_all();
+            }
+        }
+        let _reset = Reset(self);
+        let value = probe();
+        let mut state = self.state.lock().unwrap();
+        state.cached = Some((value.clone(), Instant::now()));
+        value
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        self.state.lock().unwrap().cached = None;
+    }
+}
 
 pub struct RemoteAccess {
     self_login: SelfLogin,
     serve_active: ServeActive,
     configured_owner: Option<String>,
-    /// TTL-cached owner login so logout/account changes take effect without restarting ghostd.
-    owner: Mutex<Option<(Option<String>, Instant)>>,
-    /// TTL-cached Serve-active flag so `Tailscale-User-Login` is refused while Serve is off.
-    serve_cache: Mutex<Option<(bool, Instant)>>,
+    /// Singleflight TTL-cached owner login so logout/account changes take effect without restarting ghostd.
+    owner: Singleflight<Option<String>>,
+    /// Singleflight TTL-cached Serve-active flag so `Tailscale-User-Login` is refused while Serve is off.
+    serve_cache: Singleflight<bool>,
 }
 
 impl RemoteAccess {
@@ -148,7 +202,7 @@ impl RemoteAccess {
 
     /// Test seam over both `tailscale status` and `tailscale serve status`.
     pub fn with_probes(config: &RemoteConfig, self_login: SelfLogin, serve_active: ServeActive) -> Self {
-        Self { self_login, serve_active, configured_owner: config.owner.clone(), owner: Mutex::new(None), serve_cache: Mutex::new(None) }
+        Self { self_login, serve_active, configured_owner: config.owner.clone(), owner: Singleflight::new(), serve_cache: Singleflight::new() }
     }
 
     /// Whether a request is the owner's, calling through Tailscale Serve: it
@@ -164,14 +218,7 @@ impl RemoteAccess {
     }
 
     fn is_serve_active(&self) -> bool {
-        if let Some((active, at)) = *self.serve_cache.lock().unwrap()
-            && at.elapsed() < SERVE_CACHE_TTL
-        {
-            return active;
-        }
-        let active = (self.serve_active)();
-        *self.serve_cache.lock().unwrap() = Some((active, Instant::now()));
-        active
+        self.serve_cache.get_or_probe(|_| SERVE_CACHE_TTL, || (self.serve_active)())
     }
 
     /// The configured owner, else the login this node is signed in as.
@@ -179,15 +226,10 @@ impl RemoteAccess {
         if let Some(owner) = &self.configured_owner {
             return Some(owner.clone());
         }
-        if let Some((cached, at)) = self.owner.lock().unwrap().clone() {
-            let ttl = if cached.is_some() { OWNER_CACHE_TTL } else { NEGATIVE_CACHE_TTL };
-            if at.elapsed() < ttl {
-                return cached;
-            }
-        }
-        let resolved = (self.self_login)().as_deref().and_then(normalise_login);
-        *self.owner.lock().unwrap() = Some((resolved.clone(), Instant::now()));
-        resolved
+        self.owner.get_or_probe(
+            |cached| if cached.is_some() { OWNER_CACHE_TTL } else { NEGATIVE_CACHE_TTL },
+            || (self.self_login)().as_deref().and_then(normalise_login),
+        )
     }
 }
 
@@ -272,13 +314,15 @@ fn served_over_https(config: &Value, target: &str) -> bool {
     })
 }
 
-/// What Tailscale Serve exposes of this daemon. `status()` probes live; `machine_url()` caches
-/// for a short TTL so turn-end push alerts do not spawn two `tailscale` subprocesses on every turn.
+/// What Tailscale Serve exposes of this daemon. `status()` uses a short-TTL singleflight cache
+/// (`STATUS_CACHE_TTL`) so bursts of `/api/remote` callers share one `tailscale` probe pair;
+/// `machine_url()` caches for a slightly longer TTL for turn-end push alerts.
 pub struct RemoteServe {
     target: String,
     run: TailscaleRunner,
     owner: Option<String>,
     app: Option<String>,
+    status_cache: Singleflight<RemoteStatus>,
     url_cache: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
 }
 
@@ -291,6 +335,7 @@ impl RemoteServe {
             run,
             owner: config.owner.clone(),
             app: config.apps.first().cloned(),
+            status_cache: Singleflight::new(),
             url_cache: std::sync::Mutex::new(None),
         }
     }
@@ -344,7 +389,7 @@ impl RemoteServe {
     }
 
     pub fn status(&self) -> RemoteStatus {
-        let status = self.status_live();
+        let status = self.status_cache.get_or_probe(|_| STATUS_CACHE_TTL, || self.status_live());
         *self.url_cache.lock().unwrap() = Some((std::time::Instant::now(), Self::machine_url_of(&status)));
         status
     }

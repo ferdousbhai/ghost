@@ -116,6 +116,7 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(!widget.contains("draftsForQuestion.length < 8"));
     assert!(!widget.contains("kept.length < 200") && !widget.contains("kept.length < 400"));
     // What the ghost is doing reaches the bar's own tooltip, which the widget cannot make plain: angle brackets are neutralized.
+    assert!(widget.contains(r#"["ghost", "status", "--conversation", "--json"]"#));
     assert!(widget.contains("root.unmarked(root.doing)"));
     assert!(widget.contains(r#".replace(/</g, "\u2039").replace(/>/g, "\u203a")"#));
     assert_eq!(widget.matches("tooltipText:").count(), 1);

@@ -276,7 +276,7 @@ fn resolves_the_owner_once_it_is_known_and_asks_again_until_then() {
     );
     assert!(!admitted(&access, "owner@example.com"));
     // Force cache expiry by clearing cached timestamp via test probe.
-    *access.owner.lock().unwrap() = None;
+    access.owner.clear();
     assert!(admitted(&access, "owner@example.com"));
     assert!(admitted(&access, "owner@example.com"));
     assert_eq!(asked.load(Ordering::SeqCst), 2);
@@ -334,4 +334,55 @@ fn reads_a_node_out_of_tailscale_status() {
     assert_eq!(failed("", ""), "tailscale exited with code 4");
     assert!(read_tailscale_node(&answering(CommandResult { stdout: "<html>".into(), ..Default::default() })).is_err());
     assert_eq!(read_tailscale_node(&missing_binary()), Err(CommandFailure::Missing));
+}
+
+#[test]
+fn remote_serve_status_caches_within_ttl_and_coalesces_concurrent_singleflight_probes() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let fake = FakeTailscale::new().https();
+    let calls_c = calls.clone();
+    let entered_c = entered.clone();
+    let release_c = release.clone();
+    let runner: TailscaleRunner = Arc::new(move |args| {
+        calls_c.fetch_add(1, Ordering::SeqCst);
+        if args == ["status", "--json"] {
+            {
+                *entered_c.0.lock().unwrap() = true;
+                entered_c.1.notify_all();
+            }
+            let mut go = release_c.0.lock().unwrap();
+            while !*go {
+                go = release_c.1.wait(go).unwrap();
+            }
+        }
+        fake.answer(args)
+    });
+    let serve = Arc::new(RemoteServe::new(7717, &remote(None, &[APP]), runner));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let s = serve.clone();
+        handles.push(std::thread::spawn(move || s.status()));
+    }
+    {
+        let mut started = entered.0.lock().unwrap();
+        while !*started {
+            started = entered.1.wait(started).unwrap();
+        }
+    }
+    // Give sibling threads a moment to park on the singleflight condvar before releasing.
+    std::thread::sleep(Duration::from_millis(30));
+    {
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+    }
+    for h in handles {
+        assert_eq!(h.join().unwrap().state, "on");
+    }
+    // All 4 concurrent callers shared exactly one `(status --json, serve status --json)` pair.
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Subsequent call within TTL hits cache with zero subprocess spawns.
+    assert_eq!(serve.status().state, "on");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

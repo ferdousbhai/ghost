@@ -16,7 +16,10 @@ use crate::decision_client::DecisionClient;
 use crate::env::Env;
 use crate::local_turn::{LocalBackend, LocalChoice};
 use crate::quota::{DEFAULT_ORDER, QuotaTracker, RuntimeKind, RuntimeSummary, looks_like_quota_error};
-use crate::turn::{Answerer, Answering, NO_MODEL, PassEvent, PassInput, RoutePreference, conversation_messages, handoff_context};
+use crate::turn::{
+    Answerer, Answering, NO_MODEL, PassEvent, PassInput, RoutePreference, RuntimeSnapshot, conversation_messages_raw, handoff_context,
+    handoff_context_from_entries,
+};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -270,7 +273,11 @@ impl GhostAnswerer {
         if Self::has_cli_session(rt, &input.cwd, &input.lane) {
             return Cow::Borrowed(&input.prompt);
         }
-        match handoff_context(&input.cwd, &input.lane, HANDOFF_MAX_CHARS) {
+        let ctx = match &input.log {
+            Some(entries) => handoff_context_from_entries(entries.as_ref(), &input.lane, HANDOFF_MAX_CHARS),
+            None => handoff_context(&input.cwd, &input.lane, HANDOFF_MAX_CHARS),
+        };
+        match ctx {
             Some(ctx) => Cow::Owned(format!("{ctx}\n\n{}", input.prompt)),
             None => Cow::Borrowed(&input.prompt),
         }
@@ -284,20 +291,29 @@ impl GhostAnswerer {
         // If failover jumped from a CLI runtime to Local, replay this lane's entries up to its last assistant reply.
         let lane = &input.lane;
         let primary = crate::lanes::is_primary(lane);
-        let reloaded = crate::conversation_log::read_log(&input.cwd)
-            .ok()
-            .flatten()
-            .and_then(|entries| {
-                let last_assistant =
-                    entries.iter().rposition(|e| matches!(e, crate::conversation_log::LogEntry::Assistant { .. }) && e.lane_id() == lane)?;
-                let filtered: Vec<_> = entries[..=last_assistant]
-                    .iter()
-                    .filter(|e| e.lane_id() == lane && (primary || !matches!(e, crate::conversation_log::LogEntry::Command { .. })))
-                    .cloned()
-                    .collect();
-                Some(conversation_messages(&filtered, &input.cwd))
-            })
-            .unwrap_or_default();
+        let build_raw = |entries: &[&crate::conversation_log::LogEntry]| -> Option<Vec<serde_json::Value>> {
+            let last_assistant =
+                entries.iter().rposition(|e| matches!(e, crate::conversation_log::LogEntry::Assistant { .. }) && e.lane_id() == lane)?;
+            let filtered: Vec<&crate::conversation_log::LogEntry> = entries[..=last_assistant]
+                .iter()
+                .copied()
+                .filter(|e| e.lane_id() == lane && (primary || !matches!(e, crate::conversation_log::LogEntry::Command { .. })))
+                .collect();
+            Some(conversation_messages_raw(&filtered))
+        };
+        let reloaded = if let Some(cached) = &input.log {
+            let refs: Vec<&crate::conversation_log::LogEntry> = cached.iter().map(std::sync::Arc::as_ref).collect();
+            build_raw(&refs).unwrap_or_default()
+        } else {
+            crate::conversation_log::read_log(&input.cwd)
+                .ok()
+                .flatten()
+                .and_then(|entries| {
+                    let refs: Vec<&crate::conversation_log::LogEntry> = entries.iter().collect();
+                    build_raw(&refs)
+                })
+                .unwrap_or_default()
+        };
         if reloaded.is_empty() {
             return self.local.turn(choice, input, on_event);
         }
@@ -306,6 +322,7 @@ impl GhostAnswerer {
             lane: input.lane.clone(),
             route: input.route,
             history: reloaded,
+            log: input.log.clone(),
             persona: input.persona.clone(),
             cwd: input.cwd.clone(),
             env: input.env.clone(),
@@ -624,6 +641,104 @@ impl Answerer for GhostAnswerer {
     fn decide(&self, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         self.decisions.decide(request, abort)
     }
+
+    fn snapshot(&self) -> RuntimeSnapshot {
+        let order = self.order.lock().unwrap().clone();
+        let chosen = self.named.lock().unwrap().clone();
+        let mut local_auto: Option<Option<Answering>> = None;
+        let mut summaries: Vec<RuntimeSummary> = order
+            .iter()
+            .copied()
+            .map(|id| {
+                let available = match id {
+                    RuntimeKind::Local => local_auto.get_or_insert_with(|| self.local.answering(LocalChoice::Auto, None)).is_some(),
+                    RuntimeKind::Agy => find_agent(&self.env).is_some(),
+                    RuntimeKind::Claude => find_claude(&self.env).is_some(),
+                    RuntimeKind::Codex => find_codex(&self.env).is_some(),
+                };
+                let quota = if id.is_cloud() { self.quota.status(id) } else { Default::default() };
+                RuntimeSummary {
+                    id,
+                    available,
+                    active: false,
+                    exhausted: available && quota.exhausted,
+                    remaining_percent: quota.remaining_percent,
+                    resets_at: quota.resets_at,
+                    tier: quota.tier,
+                }
+            })
+            .collect();
+        let tier_of = |rt: RuntimeKind| summaries.iter().find(|s| s.id == rt).and_then(|s| s.tier.clone());
+        let (active_rt, model) = match classify(chosen.as_deref()) {
+            ModelTarget::Default => {
+                let selected =
+                    summaries.iter().find(|s| s.available && !s.exhausted).or_else(|| summaries.iter().find(|s| s.available)).map(|s| s.id);
+                let ans = selected.and_then(|rt| match rt {
+                    RuntimeKind::Local => local_auto.take().flatten().or_else(|| self.local.answering(LocalChoice::Auto, None)),
+                    RuntimeKind::Agy => self.agy.answering(None, None, tier_of(rt)),
+                    RuntimeKind::Claude => self.claude.answering(None, None, tier_of(rt)),
+                    RuntimeKind::Codex => self.codex.answering(None, None, tier_of(rt)),
+                });
+                (selected, ans)
+            }
+            ModelTarget::LocalAuto => {
+                let ans = local_auto
+                    .take()
+                    .flatten()
+                    .map(|mut a| {
+                        a.chosen = chosen.clone();
+                        a
+                    })
+                    .or_else(|| self.local.answering(LocalChoice::Auto, chosen.clone()));
+                (ans.is_some().then_some(RuntimeKind::Local), ans)
+            }
+            ModelTarget::LocalOmarchy(recipe) => {
+                let ans = self.local.answering(LocalChoice::Omarchy(recipe), chosen.clone());
+                (ans.is_some().then_some(RuntimeKind::Local), ans)
+            }
+            ModelTarget::LocalLlama(id) => {
+                let ans = self.local.answering(LocalChoice::Llama(id), chosen.clone());
+                (ans.is_some().then_some(RuntimeKind::Local), ans)
+            }
+            ModelTarget::AgyDefault => {
+                let avail = summaries.iter().any(|s| s.id == RuntimeKind::Agy && s.available);
+                let ans = self.agy.answering(None, chosen.clone(), tier_of(RuntimeKind::Agy));
+                (avail.then_some(RuntimeKind::Agy), ans)
+            }
+            ModelTarget::AgyModel(id) => {
+                let avail = summaries.iter().any(|s| s.id == RuntimeKind::Agy && s.available);
+                let ans = self.agy.answering(Some(id), chosen.clone(), tier_of(RuntimeKind::Agy));
+                (avail.then_some(RuntimeKind::Agy), ans)
+            }
+            ModelTarget::ClaudeDefault => {
+                let avail = summaries.iter().any(|s| s.id == RuntimeKind::Claude && s.available);
+                let ans = self.claude.answering(None, chosen.clone(), tier_of(RuntimeKind::Claude));
+                (avail.then_some(RuntimeKind::Claude), ans)
+            }
+            ModelTarget::ClaudeModel(id) => {
+                let avail = summaries.iter().any(|s| s.id == RuntimeKind::Claude && s.available);
+                let ans = self.claude.answering(Some(id), chosen.clone(), tier_of(RuntimeKind::Claude));
+                (avail.then_some(RuntimeKind::Claude), ans)
+            }
+            ModelTarget::CodexDefault => {
+                let avail = summaries.iter().any(|s| s.id == RuntimeKind::Codex && s.available);
+                let ans = self.codex.answering(None, chosen.clone(), tier_of(RuntimeKind::Codex));
+                (avail.then_some(RuntimeKind::Codex), ans)
+            }
+            ModelTarget::CodexModel(id) => {
+                let avail = summaries.iter().any(|s| s.id == RuntimeKind::Codex && s.available);
+                let ans = self.codex.answering(Some(id), chosen.clone(), tier_of(RuntimeKind::Codex));
+                (avail.then_some(RuntimeKind::Codex), ans)
+            }
+        };
+        if let Some(active_rt) = active_rt
+            && let Some(entry) = summaries.iter_mut().find(|s| s.id == active_rt)
+        {
+            entry.active = true;
+        }
+        let deciding = self.decisions.deciding();
+        RuntimeSnapshot { model, model_order: order, runtimes: summaries, deciding }
+    }
 }
 
 #[cfg(test)]
@@ -681,6 +796,7 @@ mod tests {
             lane: "main".into(),
             route: RoutePreference::Auto,
             history: Vec::new(),
+            log: None,
             persona: "Brief.".into(),
             cwd: conv,
             env: env.clone(),
@@ -842,6 +958,7 @@ for line in sys.stdin:
             lane: "main".into(),
             route: RoutePreference::Auto,
             history: Vec::new(),
+            log: None,
             persona: "Brief.".into(),
             cwd: conv,
             env: env.clone(),
@@ -944,6 +1061,7 @@ for line in sys.stdin:
             lane: "main".into(),
             route: RoutePreference::Auto,
             history: Vec::new(),
+            log: None,
             persona: "Brief.".into(),
             cwd: conv,
             env: env.clone(),
@@ -1081,6 +1199,7 @@ for line in sys.stdin:
                 lane: lane.into(),
                 route,
                 history: Vec::new(),
+                log: None,
                 persona: "Brief.".into(),
                 cwd: conv.clone(),
                 env: env.clone(),

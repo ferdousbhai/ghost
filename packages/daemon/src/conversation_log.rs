@@ -6,11 +6,15 @@
 //! The file is one JSON object per line, appended only. Lengths and limits
 //! are in characters, and a cut never lands inside one.
 use crate::text;
-use serde_json::{Map, Value, json};
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Value, json};
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A stored text is cut here; the transcript marks truncated entries `contentTruncated`.
 pub const MAX_LOG_TEXT: usize = 200_000;
@@ -101,41 +105,596 @@ impl AssistantPart {
             }
         }
     }
+}
 
-    /// The part a logged value holds, or None for a shape this version does not write.
-    fn from_json(value: &Value) -> Option<Self> {
-        let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
-        match value.get("type").and_then(Value::as_str) {
-            Some("text") => match (text("text"), value.get("change")) {
-                (Some(shown), Some(change)) => Some(Self::Change {
-                    text: shown,
-                    path: change["path"].as_str().unwrap_or_default().to_string(),
-                    added: change["added"].as_u64().unwrap_or(0) as usize,
-                    removed: change["removed"].as_u64().unwrap_or(0) as usize,
-                }),
-                (shown, _) => shown.map(|text| Self::Text { text }),
-            },
-            Some("thinking") => text("text").map(|text| Self::Thinking { text }),
-            Some("sources") => {
-                let list = |key: &str| value[key].as_array().into_iter().flatten().filter_map(crate::sources::Source::from_json).collect();
-                Some(Self::Sources { cited: list("cited"), also: list("also") })
+/// Direct single-pass lenient `serde` deserializers for `.conversation.jsonl` lines so `read_log()`
+/// never builds an intermediate `serde_json::Value` DOM or clones 200 KB strings.
+mod direct_de {
+    use super::*;
+
+    pub(super) struct LenientString(pub Option<String>);
+    impl<'de> de::Deserialize<'de> for LenientString {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = LenientString;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                    Ok(LenientString(Some(v.to_string())))
+                }
+                fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                    Ok(LenientString(Some(v)))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(LenientString(None))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(LenientString(None))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(LenientString(None))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(LenientString(None))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientString(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientString(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(LenientString(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(LenientString(None))
+                }
             }
-            Some("toolCall") => match (text("id"), text("name"), value.get("arguments")) {
-                (Some(id), Some(name), Some(arguments)) => Some(Self::ToolCall {
-                    id,
-                    name,
-                    arguments: arguments.clone(),
-                    failed: value.get("failed") == Some(&Value::Bool(true)),
-                    output: text("output"),
-                }),
-                _ => None,
-            },
-            Some("notice") => text("text").map(|label| Self::Notice {
-                text: label,
-                detail: text("detail").filter(|s| !s.is_empty()),
-                failed: value.get("failed") == Some(&Value::Bool(true)),
-            }),
-            _ => None,
+            d.deserialize_any(V)
+        }
+    }
+
+    pub(super) struct LenientBool(pub Option<bool>);
+    impl<'de> de::Deserialize<'de> for LenientBool {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = LenientBool;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                    Ok(LenientBool(Some(v)))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(LenientBool(None))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(LenientBool(None))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(LenientBool(None))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(LenientBool(None))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientBool(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientBool(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(LenientBool(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(LenientBool(None))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    pub(super) struct LenientI64(pub Option<i64>);
+    impl<'de> de::Deserialize<'de> for LenientI64 {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = LenientI64;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(LenientI64(Some(v)))
+                }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(LenientI64(i64::try_from(v).ok()))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(LenientI64(None))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(LenientI64(None))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(LenientI64(None))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientI64(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientI64(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(LenientI64(None))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(LenientI64(None))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct LenientUsize(usize);
+    impl<'de> de::Deserialize<'de> for LenientUsize {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = LenientUsize;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("any JSON value")
+                }
+                fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                    Ok(LenientUsize(v as usize))
+                }
+                fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                    Ok(LenientUsize(if v >= 0 { v as usize } else { 0 }))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(LenientUsize(0))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(LenientUsize(0))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(LenientUsize(0))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientUsize(0))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientUsize(0))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(LenientUsize(0))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(LenientUsize(0))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct LenientChange {
+        path: String,
+        added: usize,
+        removed: usize,
+    }
+    impl<'de> de::Deserialize<'de> for LenientChange {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = LenientChange;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("change object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let (mut path, mut added, mut removed) = (String::new(), 0usize, 0usize);
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "path" => {
+                                if let Some(s) = map.next_value::<LenientString>()?.0 {
+                                    path = s;
+                                }
+                            }
+                            "added" => added = map.next_value::<LenientUsize>()?.0,
+                            "removed" => removed = map.next_value::<LenientUsize>()?.0,
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+                    Ok(LenientChange { path, added, removed })
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(LenientChange { path: String::new(), added: 0, removed: 0 })
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(LenientChange { path: String::new(), added: 0, removed: 0 })
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(LenientChange { path: String::new(), added: 0, removed: 0 })
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(LenientChange { path: String::new(), added: 0, removed: 0 })
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(LenientChange { path: String::new(), added: 0, removed: 0 })
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientChange { path: String::new(), added: 0, removed: 0 })
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientChange { path: String::new(), added: 0, removed: 0 })
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(LenientChange { path: String::new(), added: 0, removed: 0 })
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct DirectSource(Option<crate::sources::Source>);
+    impl<'de> de::Deserialize<'de> for DirectSource {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = DirectSource;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("source object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let (mut app, mut id, mut title, mut from, mut text) = (None, None, None, None, None);
+                    let (mut how_read, mut read_flag, mut at) = (false, false, None);
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "app" => app = map.next_value::<LenientString>()?.0,
+                            "id" => id = map.next_value::<LenientString>()?.0,
+                            "title" => title = map.next_value::<LenientString>()?.0,
+                            "from" => from = map.next_value::<LenientString>()?.0,
+                            "text" => text = map.next_value::<LenientString>()?.0,
+                            "how" => how_read = map.next_value::<LenientString>()?.0.as_deref() == Some("read"),
+                            "read" => read_flag = map.next_value::<LenientBool>()?.0 == Some(true),
+                            "at" => at = map.next_value::<LenientI64>()?.0,
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+                    let parsed = match (app.as_deref(), id.as_deref(), title.as_deref()) {
+                        (Some(a), Some(i), Some(t)) => {
+                            crate::sources::Source::from_parts(a, i, how_read || read_flag, t, from.as_deref(), at, text.as_deref())
+                        }
+                        _ => None,
+                    };
+                    Ok(DirectSource(parsed))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(DirectSource(None))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(DirectSource(None))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(DirectSource(None))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(DirectSource(None))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(DirectSource(None))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(DirectSource(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(DirectSource(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(DirectSource(None))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct LenientSources(Vec<crate::sources::Source>);
+    impl<'de> de::Deserialize<'de> for LenientSources {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = LenientSources;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("sources array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(item) = seq.next_element::<DirectSource>()? {
+                        if let Some(src) = item.0 {
+                            out.push(src);
+                        }
+                    }
+                    Ok(LenientSources(out))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(LenientSources(Vec::new()))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(LenientSources(Vec::new()))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(LenientSources(Vec::new()))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(LenientSources(Vec::new()))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(LenientSources(Vec::new()))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientSources(Vec::new()))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientSources(Vec::new()))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(LenientSources(Vec::new()))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct DirectPart(Option<AssistantPart>);
+    impl<'de> de::Deserialize<'de> for DirectPart {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = DirectPart;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("assistant part object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let (mut kind, mut text, mut id, mut name, mut output, mut detail) = (None, None, None, None, None, None);
+                    let (mut arguments, mut failed, mut change) = (None, false, None);
+                    let (mut cited, mut also) = (Vec::new(), Vec::new());
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "type" => kind = map.next_value::<LenientString>()?.0,
+                            "text" => text = map.next_value::<LenientString>()?.0,
+                            "id" => id = map.next_value::<LenientString>()?.0,
+                            "name" => name = map.next_value::<LenientString>()?.0,
+                            "output" => output = map.next_value::<LenientString>()?.0,
+                            "detail" => detail = map.next_value::<LenientString>()?.0,
+                            "arguments" => arguments = Some(map.next_value::<Value>()?),
+                            "failed" => failed = map.next_value::<LenientBool>()?.0 == Some(true),
+                            "change" => change = Some(map.next_value::<LenientChange>()?),
+                            "cited" => cited = map.next_value::<LenientSources>()?.0,
+                            "also" => also = map.next_value::<LenientSources>()?.0,
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+                    let part = match kind.as_deref() {
+                        Some("text") => match (text, change) {
+                            (Some(shown), Some(ch)) => {
+                                Some(AssistantPart::Change { text: shown, path: ch.path, added: ch.added, removed: ch.removed })
+                            }
+                            (Some(text), None) => Some(AssistantPart::Text { text }),
+                            _ => None,
+                        },
+                        Some("thinking") => text.map(|text| AssistantPart::Thinking { text }),
+                        Some("sources") => Some(AssistantPart::Sources { cited, also }),
+                        Some("toolCall") => match (id, name, arguments) {
+                            (Some(id), Some(name), Some(arguments)) => Some(AssistantPart::ToolCall { id, name, arguments, failed, output }),
+                            _ => None,
+                        },
+                        Some("notice") => text.map(|label| AssistantPart::Notice { text: label, detail: detail.filter(|s| !s.is_empty()), failed }),
+                        _ => None,
+                    };
+                    Ok(DirectPart(part))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(DirectPart(None))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(DirectPart(None))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(DirectPart(None))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(DirectPart(None))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(DirectPart(None))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(DirectPart(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(DirectPart(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(DirectPart(None))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    struct LenientParts(Vec<AssistantPart>);
+    impl<'de> de::Deserialize<'de> for LenientParts {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = LenientParts;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("parts array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(part) = seq.next_element::<DirectPart>()? {
+                        if let Some(p) = part.0 {
+                            out.push(p);
+                        }
+                    }
+                    Ok(LenientParts(out))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(LenientParts(Vec::new()))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(LenientParts(Vec::new()))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(LenientParts(Vec::new()))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(LenientParts(Vec::new()))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(LenientParts(Vec::new()))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientParts(Vec::new()))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(LenientParts(Vec::new()))
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(LenientParts(Vec::new()))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+
+    enum OriginField {
+        Absent,
+        Valid(Origin),
+        Invalid,
+    }
+
+    pub(super) struct DirectLogLine(pub Option<LogEntry>);
+    impl<'de> de::Deserialize<'de> for DirectLogLine {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = DirectLogLine;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("log entry object")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let (mut kind, mut created_at, mut at, mut text, mut lane, mut error, mut command, mut output) =
+                        (None, None, None, None, None, None, None, None);
+                    let mut origin = OriginField::Absent;
+                    let mut content = Vec::new();
+                    let mut exit_code: Option<i32> = None;
+                    let mut excluded = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        match key.as_str() {
+                            "type" => kind = map.next_value::<LenientString>()?.0,
+                            "createdAt" => created_at = map.next_value::<LenientString>()?.0,
+                            "at" => at = map.next_value::<LenientString>()?.0,
+                            "text" => text = map.next_value::<LenientString>()?.0,
+                            "origin" => {
+                                origin = match map.next_value::<LenientString>()?.0.as_deref() {
+                                    Some("follow_up") => OriginField::Valid(Origin::FollowUp),
+                                    Some("inbox") => OriginField::Valid(Origin::Inbox),
+                                    _ => OriginField::Invalid,
+                                };
+                            }
+                            "lane" => lane = map.next_value::<LenientString>()?.0,
+                            "content" => content = map.next_value::<LenientParts>()?.0,
+                            "error" => error = map.next_value::<LenientString>()?.0,
+                            "command" => command = map.next_value::<LenientString>()?.0,
+                            "output" => output = map.next_value::<LenientString>()?.0,
+                            "exitCode" => exit_code = map.next_value::<LenientI64>()?.0.and_then(|c| i32::try_from(c).ok()),
+                            "excluded" => excluded = map.next_value::<LenientBool>()?.0.unwrap_or(false),
+                            _ => {
+                                let _: IgnoredAny = map.next_value()?;
+                            }
+                        }
+                    }
+                    let clean_lane = |raw: Option<String>| -> Option<String> {
+                        let s = raw?;
+                        let trimmed = s.trim();
+                        (!crate::lanes::is_primary(trimmed) && crate::lanes::is_valid_lane_id(trimmed)).then(|| trimmed.to_string())
+                    };
+                    let parsed = match kind.as_deref() {
+                        Some("conversation") => Some(LogEntry::Conversation { created_at: created_at.unwrap_or_default() }),
+                        Some("user") => {
+                            let origin = match origin {
+                                OriginField::Absent => None,
+                                OriginField::Valid(o) => Some(o),
+                                OriginField::Invalid => return Ok(DirectLogLine(None)),
+                            };
+                            Some(LogEntry::User { at: at.unwrap_or_default(), text: text.unwrap_or_default(), origin, lane: clean_lane(lane) })
+                        }
+                        Some("assistant") => Some(LogEntry::Assistant {
+                            at: at.unwrap_or_default(),
+                            content,
+                            error: error.filter(|e| !e.is_empty()),
+                            lane: clean_lane(lane),
+                        }),
+                        Some("command") => Some(LogEntry::Command {
+                            at: at.unwrap_or_default(),
+                            command: command.unwrap_or_default(),
+                            output: output.unwrap_or_default(),
+                            exit_code,
+                            excluded,
+                        }),
+                        _ => None,
+                    };
+                    Ok(DirectLogLine(parsed))
+                }
+                fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                    Ok(DirectLogLine(None))
+                }
+                fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                    Ok(DirectLogLine(None))
+                }
+                fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                    Ok(DirectLogLine(None))
+                }
+                fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                    Ok(DirectLogLine(None))
+                }
+                fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                    Ok(DirectLogLine(None))
+                }
+                fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(DirectLogLine(None))
+                }
+                fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                    Ok(DirectLogLine(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                    while seq.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(DirectLogLine(None))
+                }
+            }
+            d.deserialize_any(V)
         }
     }
 }
@@ -208,7 +767,7 @@ impl LogEntry {
     }
 
     /// When the entry was added; None for the `conversation` line, which has `created_at`.
-    fn at(&self) -> Option<&str> {
+    pub(crate) fn at(&self) -> Option<&str> {
         match self {
             Self::Conversation { .. } => None,
             Self::User { at, .. } | Self::Assistant { at, .. } | Self::Command { at, .. } => Some(at),
@@ -243,56 +802,6 @@ impl LogEntry {
                 json!({ "type": "command", "at": at, "command": command, "output": output, "exitCode": exit_code, "excluded": excluded })
             }
         }
-    }
-
-    /// The entry a parsed line holds, or None for a line this version does not
-    /// write. A known entry is never refused for a missing field (it reads as
-    /// empty): every entry read keeps its place in the count that names them.
-    fn from_json(value: &Value) -> Option<Self> {
-        let entry: &Map<String, Value> = value.as_object()?;
-        let text = |key: &str| entry.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-        let at = || text("at");
-        Some(match entry.get("type")?.as_str()? {
-            "conversation" => Self::Conversation { created_at: text("createdAt") },
-            "user" => {
-                let origin = match entry.get("origin") {
-                    None => None,
-                    Some(Value::String(origin)) if origin == "follow_up" => Some(Origin::FollowUp),
-                    Some(Value::String(origin)) if origin == "inbox" => Some(Origin::Inbox),
-                    Some(_) => return None,
-                };
-                let lane = entry
-                    .get("lane")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|l| !crate::lanes::is_primary(l) && crate::lanes::is_valid_lane_id(l))
-                    .map(str::to_string);
-                Self::User { at: at(), text: text("text"), origin, lane }
-            }
-            "assistant" => Self::Assistant {
-                at: at(),
-                content: entry
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .map(|parts| parts.iter().filter_map(AssistantPart::from_json).collect())
-                    .unwrap_or_default(),
-                error: entry.get("error").and_then(Value::as_str).filter(|error| !error.is_empty()).map(str::to_string),
-                lane: entry
-                    .get("lane")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|l| !crate::lanes::is_primary(l) && crate::lanes::is_valid_lane_id(l))
-                    .map(str::to_string),
-            },
-            "command" => Self::Command {
-                at: at(),
-                command: text("command"),
-                output: text("output"),
-                exit_code: entry.get("exitCode").and_then(Value::as_i64).and_then(|code| i32::try_from(code).ok()),
-                excluded: entry.get("excluded").and_then(Value::as_bool).unwrap_or(false),
-            },
-            _ => return None,
-        })
     }
 }
 
@@ -370,20 +879,48 @@ pub fn append_log(conversation_dir: &Path, entries: &[LogEntry]) -> io::Result<(
     std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(log_path(conversation_dir))?.write_all(lines.as_bytes())
 }
 
-/// Every well-formed entry from `path`, or None when absent; a torn last line from a crash is skipped.
-pub fn read_log_file(path: &Path) -> io::Result<Option<Vec<LogEntry>>> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
+/// Stream `.jsonl` lines from `path` directly into `T` without buffering the whole file or a `serde_json::Value` DOM.
+fn stream_log_file<T>(path: &Path, mut wrap: impl FnMut(LogEntry) -> T) -> io::Result<Option<Vec<T>>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    // A partial line is what a crash mid-append leaves; the rest stands.
-    Ok(Some(bytes.split(|byte| *byte == b'\n').filter_map(parse_entry).collect()))
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut entries = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        // A partial line is what a crash mid-append leaves; the rest stands.
+        if let Some(entry) = parse_entry(line) {
+            entries.push(wrap(entry));
+        }
+    }
+    Ok(Some(entries))
+}
+
+/// Every well-formed entry from `path`, or None when absent; a torn last line from a crash is skipped.
+pub fn read_log_file(path: &Path) -> io::Result<Option<Vec<LogEntry>>> {
+    stream_log_file(path, |e| e)
+}
+
+/// Every well-formed entry from `path` wrapped directly in `Arc<LogEntry>` for zero-clone log caching.
+pub fn read_log_file_arcs(path: &Path) -> io::Result<Option<Vec<Arc<LogEntry>>>> {
+    stream_log_file(path, Arc::new)
 }
 
 /// Every well-formed entry, or None when the conversation has no log; a torn last line from a crash is skipped.
 pub fn read_log(conversation_dir: &Path) -> io::Result<Option<Vec<LogEntry>>> {
     read_log_file(&log_path(conversation_dir))
+}
+
+/// Every well-formed entry wrapped in `Arc<LogEntry>`, or None when the conversation has no log.
+pub fn read_log_arcs(conversation_dir: &Path) -> io::Result<Option<Vec<Arc<LogEntry>>>> {
+    read_log_file_arcs(&log_path(conversation_dir))
 }
 
 /// Valid archived session IDs: safe portable filename stems (never `"current"`, never starting with `.`).
@@ -426,11 +963,11 @@ impl SessionSummary {
 }
 
 /// Derive a `SessionSummary` directly from parsed entries (no sidecar index required).
-pub fn summarize_session(id: String, current: bool, entries: &[LogEntry], bytes: u64) -> SessionSummary {
+pub fn summarize_session<E: Borrow<LogEntry>>(id: String, current: bool, entries: &[E], bytes: u64) -> SessionSummary {
     let state = log_state(entries);
-    let created_at = entries.iter().find_map(|entry| match entry {
+    let created_at = entries.iter().find_map(|entry| match entry.borrow() {
         LogEntry::Conversation { created_at } => Some(created_at.clone()),
-        _ => entry.at().map(str::to_string),
+        other => other.at().map(str::to_string),
     });
     SessionSummary { id, current, created_at, updated_at: state.active_at, message_count: state.message_count, preview: state.preview, bytes }
 }
@@ -475,6 +1012,7 @@ pub fn archive_log_file(src_conversation_dir: &Path, archive_dir: &Path, now_ms:
     let tmp = archive_dir.join(format!(".{id}.tmp.{}", std::process::id()));
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?.write_all(&raw)?;
     std::fs::rename(&tmp, &dst)?;
+    crate::archive_index::on_archive_created(archive_dir);
     Ok(Some(id))
 }
 
@@ -501,8 +1039,12 @@ pub fn list_archived_session_ids(archive_dir: &Path) -> io::Result<Vec<String>> 
     Ok(ids)
 }
 
-/// List archived sessions in `archive_dir`, sorted newest-first.
+/// List archived sessions in `archive_dir`, sorted newest-first. Uses the rebuildable SQLite FTS5
+/// sidecar index when available, falling back cleanly to direct `.jsonl` scans if the index cannot open.
 pub fn list_archived_sessions(archive_dir: &Path) -> io::Result<Vec<SessionSummary>> {
+    if let Ok(indexed) = crate::archive_index::list_sessions(archive_dir) {
+        return Ok(indexed);
+    }
     let dir = match std::fs::read_dir(archive_dir) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -535,23 +1077,29 @@ pub fn list_archived_sessions(archive_dir: &Path) -> io::Result<Vec<SessionSumma
     Ok(sessions)
 }
 
-/// Permanently remove one archived session file (privacy wipe). Returns `true` if deleted.
+/// Permanently remove one archived session file (privacy wipe) and drop it from the sidecar index. Returns `true` if deleted.
 pub fn delete_archived_session(archive_dir: &Path, id: &str) -> io::Result<bool> {
     if !is_valid_session_id(id) {
         return Ok(false);
     }
     match std::fs::remove_file(archive_session_path(archive_dir, id)) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            crate::archive_index::on_archive_deleted(archive_dir, id);
+            Ok(true)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
 }
 
-/// Permanently remove all archived session files (privacy wipe). Returns count removed.
+/// Permanently remove all archived session files and purge the sidecar search index (privacy wipe). Returns count removed.
 pub fn delete_all_archived_sessions(archive_dir: &Path) -> io::Result<usize> {
     let dir = match std::fs::read_dir(archive_dir) {
         Ok(dir) => dir,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            crate::archive_index::purge_index(archive_dir);
+            return Ok(0);
+        }
         Err(error) => return Err(error),
     };
     let mut removed = 0usize;
@@ -564,6 +1112,7 @@ pub fn delete_all_archived_sessions(archive_dir: &Path) -> io::Result<usize> {
             removed += 1;
         }
     }
+    crate::archive_index::purge_index(archive_dir);
     Ok(removed)
 }
 
@@ -680,10 +1229,18 @@ impl LogState {
     }
 }
 
-pub fn log_state(entries: &[LogEntry]) -> LogState {
+pub(crate) fn first_line_for_index(text: &str) -> Option<String> {
+    first_line(text.split('\n'))
+}
+
+pub(crate) fn prompt_title_for_index(text: &str) -> Option<String> {
+    prompt_title(text)
+}
+
+pub fn log_state<E: Borrow<LogEntry>>(entries: &[E]) -> LogState {
     let mut state = LogState::default();
     for entry in entries {
-        state.observe(entry);
+        state.observe(entry.borrow());
     }
     state
 }
@@ -809,7 +1366,7 @@ fn entry_messages(entry: &LogEntry, entry_id: &str, skip: usize, take: usize) ->
 }
 
 /// How many transcript messages an entry shows: a `!command` is two, the owner's words and its output.
-fn message_count(entry: &LogEntry) -> usize {
+pub(crate) fn message_count(entry: &LogEntry) -> usize {
     match entry {
         LogEntry::Command { excluded, .. } => {
             if *excluded {
@@ -827,11 +1384,10 @@ fn parse_entry(bytes: &[u8]) -> Option<LogEntry> {
     if bytes.is_empty() {
         return None;
     }
-    let parsed: Value = match std::str::from_utf8(bytes) {
-        Ok(line) => serde_json::from_str(line).ok()?,
-        Err(_) => serde_json::from_str(&String::from_utf8_lossy(bytes)).ok()?,
-    };
-    LogEntry::from_json(&parsed)
+    match std::str::from_utf8(bytes) {
+        Ok(line) => serde_json::from_str::<direct_de::DirectLogLine>(line).ok()?.0,
+        Err(_) => serde_json::from_str::<direct_de::DirectLogLine>(&String::from_utf8_lossy(bytes)).ok()?.0,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -842,10 +1398,11 @@ pub struct TranscriptPage {
 }
 
 /// Messages `offset..offset + limit` of the conversation, each named by its entry's place in the log.
-pub fn transcript_page(entries: &[LogEntry], offset: usize, limit: usize) -> TranscriptPage {
+pub fn transcript_page<E: Borrow<LogEntry>>(entries: &[E], offset: usize, limit: usize) -> TranscriptPage {
     let end = offset.saturating_add(limit);
     let mut page = TranscriptPage::default();
     for (index, entry) in entries.iter().enumerate() {
+        let entry = entry.borrow();
         let count = message_count(entry);
         let first = page.total;
         page.total += count;
@@ -858,8 +1415,8 @@ pub fn transcript_page(entries: &[LogEntry], offset: usize, limit: usize) -> Tra
 }
 
 /// The newest `limit` transcript messages in chronological order, plus their starting `offset`.
-pub fn transcript_page_tail(entries: &[LogEntry], limit: usize) -> (TranscriptPage, usize) {
-    let total: usize = entries.iter().map(message_count).sum();
+pub fn transcript_page_tail<E: Borrow<LogEntry>>(entries: &[E], limit: usize) -> (TranscriptPage, usize) {
+    let total: usize = entries.iter().map(|e| message_count(e.borrow())).sum();
     let offset = total.saturating_sub(limit);
     (transcript_page(entries, offset, limit), offset)
 }
@@ -880,6 +1437,24 @@ pub struct TranscriptHit {
 }
 
 impl TranscriptHit {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        session: Option<String>,
+        offset: usize,
+        entry_id: String,
+        at: String,
+        role: &'static str,
+        lane: Option<String>,
+        snippet: String,
+        score: usize,
+    ) -> Self {
+        Self { session, offset, entry_id, at, role, lane, snippet, score }
+    }
+
+    pub(crate) fn rank_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.score.cmp(&self.score).then_with(|| other.at.cmp(&self.at)).then_with(|| other.offset.cmp(&self.offset))
+    }
+
     pub fn to_json(&self) -> Value {
         let mut obj = json!({
             "offset": self.offset,
@@ -921,6 +1496,10 @@ pub struct TranscriptBucket {
 }
 
 impl TranscriptBucket {
+    pub(crate) fn rank_cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.last_at.cmp(&self.last_at).then_with(|| other.date.cmp(&self.date)).then_with(|| other.last_offset.cmp(&self.last_offset))
+    }
+
     pub fn to_json(&self) -> Value {
         let mut obj = json!({
             "date": self.date,
@@ -965,7 +1544,7 @@ fn push_searchable(out: &mut String, piece: &str) {
     out.push_str(trimmed);
 }
 
-fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &'static str, bool, String)> {
+pub(crate) fn entry_searchable_messages(entry: &LogEntry, entry_id: &str) -> Vec<(String, &'static str, bool, String)> {
     match entry {
         LogEntry::User { text, origin, .. } => {
             let role = match origin {
@@ -1030,7 +1609,7 @@ fn collapse_whitespace(text: &str) -> String {
 /// Lightweight ASCII English stemmer for words >= 4 letters (`moved`/`moving`/`move` -> `mov`,
 /// `invoices`/`invoiced`/`invoice` -> `invoic`, `cities`/`city` -> `cit`). Both query and document
 /// words must be >= 4 ASCII letters so short words like `not` never collide with `note`/`notes`.
-fn ascii_stem(word: &str) -> Option<&str> {
+pub(crate) fn ascii_stem(word: &str) -> Option<&str> {
     if word.len() < 4 || !word.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
@@ -1059,11 +1638,11 @@ fn ascii_stem(word: &str) -> Option<&str> {
 }
 
 #[derive(Debug, Default)]
-struct QueryClause {
-    phrases: Vec<String>,
-    terms: Vec<String>,
-    neg_phrases: Vec<String>,
-    neg_terms: Vec<String>,
+pub(crate) struct QueryClause {
+    pub(crate) phrases: Vec<String>,
+    pub(crate) terms: Vec<String>,
+    pub(crate) neg_phrases: Vec<String>,
+    pub(crate) neg_terms: Vec<String>,
 }
 
 impl QueryClause {
@@ -1073,7 +1652,7 @@ impl QueryClause {
 }
 
 /// Parse query into `OR`-separated clauses supporting `"quoted phrases"`, `-term`, and `-"quoted phrase"`.
-fn parse_query_clauses(query: &str) -> Vec<QueryClause> {
+pub(crate) fn parse_query_clauses(query: &str) -> Vec<QueryClause> {
     let mut clauses: Vec<QueryClause> = Vec::new();
     let mut current = QueryClause::default();
     let chars: Vec<char> = query.chars().collect();
@@ -1138,7 +1717,7 @@ fn parse_query_clauses(query: &str) -> Vec<QueryClause> {
 }
 
 /// Score one parsed clause against lowercased text, returning `(score, matched_needles)` for snippet centering.
-fn score_clause(clause: &QueryClause, lower: &str, role: &str) -> Option<(usize, Vec<String>)> {
+pub(crate) fn score_clause(clause: &QueryClause, lower: &str, role: &str) -> Option<(usize, Vec<String>)> {
     if clause.neg_phrases.iter().any(|p| lower.contains(p.as_str())) || clause.neg_terms.iter().any(|t| lower.contains(t.as_str())) {
         return None;
     }
@@ -1185,7 +1764,7 @@ fn score_clause(clause: &QueryClause, lower: &str, role: &str) -> Option<(usize,
     Some((score + role_bonus + 1, matched_needles))
 }
 
-fn match_snippet(raw: &str, needles: &[String], max_chars: usize) -> String {
+pub(crate) fn match_snippet(raw: &str, needles: &[String], max_chars: usize) -> String {
     let flat = collapse_whitespace(raw);
     let chars: Vec<char> = flat.chars().collect();
     if chars.len() <= max_chars {
@@ -1208,7 +1787,7 @@ fn match_snippet(raw: &str, needles: &[String], max_chars: usize) -> String {
     out
 }
 
-fn matches_date_window(at: &str, since: Option<&str>, until: Option<&str>) -> bool {
+pub(crate) fn matches_date_window(at: &str, since: Option<&str>, until: Option<&str>) -> bool {
     if let Some(s) = since
         && (at.is_empty() || at < s)
     {
@@ -1226,7 +1805,7 @@ fn matches_date_window(at: &str, since: Option<&str>, until: Option<&str>) -> bo
     true
 }
 
-fn matches_role_filter(wanted: Option<&str>, role: &str, is_command: bool) -> bool {
+pub(crate) fn matches_role_filter(wanted: Option<&str>, role: &str, is_command: bool) -> bool {
     match wanted {
         None => true,
         Some("command") => is_command,
@@ -1238,8 +1817,8 @@ fn matches_role_filter(wanted: Option<&str>, role: &str, is_command: bool) -> bo
 /// (`"phrases"`, `OR`, `-exclude`, inflection-aware term matching), lane, role, and/or ISO date bounds,
 /// ranked by match strength then timestamp then offset.
 #[allow(clippy::too_many_arguments)]
-pub fn search_sessions(
-    sessions: &[(Option<&str>, &[LogEntry])],
+pub fn search_sessions<E: Borrow<LogEntry>>(
+    sessions: &[(Option<&str>, &[E])],
     query: &str,
     lane: Option<&str>,
     role_filter: Option<&str>,
@@ -1266,7 +1845,8 @@ pub fn search_sessions(
 
     for &(session_id, entries) in sessions {
         let mut session_offset = 0usize;
-        for (index, entry) in entries.iter().enumerate() {
+        for (index, raw_entry) in entries.iter().enumerate() {
+            let entry = raw_entry.borrow();
             let count = message_count(entry);
             let first = session_offset;
             session_offset += count;
@@ -1344,8 +1924,8 @@ pub fn search_sessions(
 
 /// Group messages across one or more sessions into `(session, YYYY-MM-DD, lane)` timeline buckets
 /// with exact offset ranges and first-prompt previews (`ghost show --index`).
-pub fn index_sessions(
-    sessions: &[(Option<&str>, &[LogEntry])],
+pub fn index_sessions<E: Borrow<LogEntry>>(
+    sessions: &[(Option<&str>, &[E])],
     lane: Option<&str>,
     since: Option<&str>,
     until: Option<&str>,
@@ -1357,7 +1937,8 @@ pub fn index_sessions(
 
     for &(session_id, entries) in sessions {
         let mut session_offset = 0usize;
-        for entry in entries {
+        for raw_entry in entries {
+            let entry = raw_entry.borrow();
             let count = message_count(entry);
             let first = session_offset;
             session_offset += count;

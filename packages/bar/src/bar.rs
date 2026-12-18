@@ -978,8 +978,13 @@ pub struct Bar {
     live_gen: Cell<u64>,
     /// Number of active lanes reported by the daemon (`start` or `settle`).
     running_count: Cell<usize>,
-    /// Whether the 1 s background refresh timer is armed while a background turn is running and the bar is visible.
-    bg_poll: Cell<bool>,
+    /// Persistent `GET /api/events` SSE subscriber active while the bar is visible (zero polling timers).
+    events: RefCell<Option<api::EventsSubscription>>,
+    /// Cached newest transcript window so SSE events and re-summons fetch only deltas from `loaded_end`.
+    transcript_cache: RefCell<Option<api::TranscriptCache>>,
+    /// Coalesces bursts of SSE invalidations while a `settle()` is already in flight.
+    settle_in_flight: Cell<usize>,
+    settle_again: Cell<bool>,
     /// Whether the window is currently hidden (drives the arrival fade even when omui's activate handler runs first).
     hidden: Cell<bool>,
     /// The answer on screen ended while the owner could see it: putting the bar away puts it away for good.
@@ -1725,7 +1730,10 @@ impl Bar {
             live_lane: RefCell::new(None),
             live_gen: Cell::new(0),
             running_count: Cell::new(0),
-            bg_poll: Cell::new(false),
+            events: RefCell::new(None),
+            transcript_cache: RefCell::new(None),
+            settle_in_flight: Cell::new(0),
+            settle_again: Cell::new(false),
             hidden: Cell::new(true),
             seen: Cell::new(false),
             shown: Cell::new(0),
@@ -2304,6 +2312,7 @@ impl Bar {
             return self.shrink();
         }
         self.settle_gen.set(self.settle_gen.get().wrapping_add(1));
+        self.stop_events();
         self.shown.set(self.shown.get() + 1);
         self.hidden.set(true);
         self.window.set_visible(false);
@@ -2334,6 +2343,7 @@ impl Bar {
     /// The capsule off the screen too: the turn runs on, and the desktop's widget says the rest.
     fn dismiss(self: &Rc<Self>) {
         self.last_typed.set(None);
+        self.stop_events();
         self.whole();
         self.shown.set(self.shown.get() + 1);
         self.hidden.set(true);
@@ -2730,7 +2740,7 @@ impl Bar {
         }
         self.render_lane_tabs();
         self.shape();
-        self.ensure_bg_poll();
+        self.ensure_events();
         if let Some(body) = mark_body {
             glib::spawn_future_local(async move {
                 let _ = api::call("PUT", "/api/conversation/read".to_string(), Some(body)).await;
@@ -3237,7 +3247,7 @@ impl Bar {
         self.tell();
     }
 
-    /// Display exchange `to`, pin its lane for a follow-up reply, and keep background status polling alive when needed.
+    /// Display exchange `to`, pin its lane for a follow-up reply, and keep `/api/events` SSE subscribed.
     fn show_step(self: &Rc<Self>, to: usize, trigger_settle: bool) {
         let Some(exchange) = self.exchanges.borrow().get(to).cloned() else { return };
         let is_running = exchange.running;
@@ -3254,7 +3264,7 @@ impl Bar {
         self.render_lane_tabs();
         self.shape();
         if trigger_settle || is_running {
-            self.ensure_bg_poll();
+            self.ensure_events();
             let this = self.clone();
             glib::spawn_future_local(async move { this.settle().await });
         }
@@ -3334,11 +3344,32 @@ impl Bar {
         if self.live.borrow().is_some() {
             return;
         }
+        struct SettleGuard(Rc<Bar>);
+        impl Drop for SettleGuard {
+            fn drop(&mut self) {
+                let remaining = self.0.settle_in_flight.get().saturating_sub(1);
+                self.0.settle_in_flight.set(remaining);
+                if remaining == 0
+                    && self.0.settle_again.replace(false)
+                    && self.0.window.is_visible()
+                    && !self.0.away.get()
+                    && self.0.live.borrow().is_none()
+                {
+                    let next = self.0.clone();
+                    glib::spawn_future_local(async move { next.settle().await });
+                }
+            }
+        }
+        self.settle_in_flight.set(self.settle_in_flight.get().saturating_add(1));
+        let _guard = SettleGuard(self.clone());
         let ticket = self.settle_gen.get().wrapping_add(1);
         self.settle_gen.set(ticket);
+        let cached_end = self.transcript_cache.borrow().as_ref().map(|c| (c.machine.clone(), c.loaded_end()));
         // Nothing on this machine could answer: the owner's other machines are asked for a ghost instead.
-        let settled = match api::settle(PAGE).await {
+        let settled = match api::settle(PAGE, cached_end).await {
             api::SettleResult::Wanting => {
+                self.stop_events();
+                *self.transcript_cache.borrow_mut() = None;
                 if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
                     return;
                 }
@@ -3360,9 +3391,34 @@ impl Bar {
             self.model.set_text(&model);
         }
         let transcript = match settled.transcript {
-            Ok(transcript) => transcript,
+            Ok(api::TranscriptUpdate::Full(page)) => {
+                let mut cache = api::TranscriptCache::default();
+                cache.replace_from_full(settled.machine.clone(), &page);
+                *self.transcript_cache.borrow_mut() = Some(cache);
+                page
+            }
+            Ok(api::TranscriptUpdate::Delta(delta)) => {
+                let mut slot = self.transcript_cache.borrow_mut();
+                if let Some(cache) = slot.as_mut()
+                    && cache.apply_delta(&delta, PAGE)
+                {
+                    cache.to_transcript_json()
+                } else {
+                    *slot = None;
+                    self.settle_again.set(true);
+                    return;
+                }
+            }
+            Ok(api::TranscriptUpdate::Unchanged) => match self.transcript_cache.borrow().as_ref() {
+                Some(cache) => cache.to_transcript_json(),
+                None => {
+                    self.settle_again.set(true);
+                    return;
+                }
+            },
             Err(error) => {
                 // Why the daemon cannot be asked, until the bar is put away: summoned again, it asks again.
+                *self.transcript_cache.borrow_mut() = None;
                 self.seen.set(true);
                 return self.note(&error, true);
             }
@@ -3549,93 +3605,38 @@ impl Bar {
         // The answer area's name tells a screen reader, and the scripted QA, that what it shows is all there is.
         self.scroll.update_property(&[Property::Label("Answer")]);
         self.fade_when_done();
-        self.ensure_bg_poll();
+        self.ensure_events();
     }
 
-    /// Lightweight 1s poll while background lanes run: checks only `GET /api/conversation` and skips the full
-    /// 2,000-message transcript fetch + `/api/ghost` + model scan until `messageCount` changes or all background turns finish.
-    async fn poll_bg(self: &Rc<Self>) {
-        if self.live.borrow().is_some() {
-            return;
-        }
-        let Some(conv) = api::poll_conversation().await else {
-            return self.settle().await;
-        };
-        if self.live.borrow().is_some() {
-            return;
-        }
-        let bg_running = conv["runningCount"].as_u64().unwrap_or(0) as usize;
-        let msg_count = conv["messageCount"].as_u64().unwrap_or(0);
-        let prev_total = self.last_transcript.borrow().as_ref().map(|s| s.total);
-        let next_question_id = OwnerQuestion::from_json(&conv["question"]).map(|q| q.id);
-        let cur_question_id = self.active_question.borrow().as_ref().map(|lq| lq.question.id.clone());
-        if bg_running == 0 || bg_running != self.running_count.get() || prev_total != Some(msg_count) || next_question_id != cur_question_id {
-            return self.settle().await;
-        }
-        let active_lanes = active_lanes_of(Some(&conv));
-        let unread_lanes = unread_lanes_of(Some(&conv));
-        if *self.active_lanes.borrow() == active_lanes && *self.unread_lanes.borrow() == unread_lanes && self.running_count.get() == bg_running {
-            return;
-        }
-        *self.active_lanes.borrow_mut() = active_lanes.clone();
-        *self.unread_lanes.borrow_mut() = unread_lanes.clone();
-        self.running_count.set(bg_running);
-        // Refresh the currently displayed exchange in place if it matches one of the active lanes.
-        {
-            let mut exs = self.exchanges.borrow_mut();
-            for running in &active_lanes {
-                let (segments, said) = segments_for_running(running);
-                if let Some(ex) = exs.iter_mut().rev().find(|e| e.lane == running.lane && e.running) {
-                    ex.doing = running.doing.clone();
-                    ex.said = said;
-                    ex.segments = segments;
-                    ex.queued = running.queued.clone();
-                    ex.steering = running.steering.clone();
-                    ex.drafts = running.drafts.clone();
-                }
-            }
-        }
-        if let Some(at) = self.at.get()
-            && let Some(exchange) = self.exchanges.borrow().get(at).cloned()
-            && exchange.running
-        {
-            self.present(&exchange);
-        } else if self.at.get().is_none()
-            && !self.has_question()
-            && self.asked.get_visible()
-            && let Some(lane) = self.shown_lane.borrow().clone()
-            && let Some(exchange) = self.exchanges.borrow().iter().rfind(|e| e.lane == lane && e.running).cloned()
-        {
-            self.set_segments(&exchange.segments, true);
-            self.set_note(&running_note(&exchange), false);
-            self.shape();
-        }
-        self.render_lane_tabs();
-        self.tell();
-    }
-
-    /// While the bar is visible and idle with one or more background lanes running, refresh once a second so
-    /// stepped-to running turns show live `doing` progress and swap cleanly into their completed reply.
-    fn ensure_bg_poll(self: &Rc<Self>) {
-        if self.running_count.get() == 0 || !self.window.is_visible() || self.away.get() || self.live.borrow().is_some() {
-            return;
-        }
-        if self.bg_poll.replace(true) {
+    /// Subscribe to `ghostd`'s `GET /api/events` SSE stream while the bar is visible, eliminating
+    /// 1 s background polling loops and refreshing via incremental deltas on push notifications.
+    fn ensure_events(self: &Rc<Self>) {
+        if !self.window.is_visible() || self.away.get() || self.events.borrow().is_some() {
             return;
         }
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_secs(1), move || {
-            let Some(this) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if this.running_count.get() == 0 || !this.window.is_visible() || this.away.get() || this.live.borrow().is_some() {
-                this.bg_poll.set(false);
-                return glib::ControlFlow::Break;
+        let sub = api::subscribe_events(move |_signal| {
+            if let Some(this) = weak.upgrade() {
+                this.on_daemon_event();
             }
-            let poll = this.clone();
-            glib::spawn_future_local(async move { poll.poll_bg().await });
-            glib::ControlFlow::Continue
         });
+        *self.events.borrow_mut() = Some(sub);
+    }
+
+    fn stop_events(&self) {
+        *self.events.borrow_mut() = None;
+    }
+
+    fn on_daemon_event(self: &Rc<Self>) {
+        if !self.window.is_visible() || self.away.get() || self.live.borrow().is_some() {
+            return;
+        }
+        if self.settle_in_flight.get() > 0 {
+            self.settle_again.set(true);
+            return;
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move { this.settle().await });
     }
 
     /// A capsule that says the ghost stopped goes off the screen by itself after a moment: the widget keeps the
@@ -4008,6 +4009,8 @@ impl Bar {
             this.busy_use.set(false);
             match result {
                 Ok(()) => {
+                    this.stop_events();
+                    *this.transcript_cache.borrow_mut() = None;
                     this.clear();
                     this.seen.set(false);
                     this.settle().await;

@@ -2288,3 +2288,75 @@ fn transcript_tail_returns_the_newest_page_directly_with_its_starting_offset() {
     assert_eq!(whole_tail["truncated"], false);
     assert_eq!(whole_tail["messages"].as_array().unwrap().len(), 6);
 }
+
+#[test]
+fn daemon_unix_socket_accepts_bearer_token_and_refuses_tailscale_login_spoof() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("ghost-srv-unix-{}", crate::random::uuid()));
+    let runtime = dir.join("rt");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let token_path = dir.join("api-token");
+    let config_path = dir.join("config.json");
+    let mut env = Env::from([
+        ("HOME".into(), dir.display().to_string()),
+        ("XDG_RUNTIME_DIR".into(), runtime.display().to_string()),
+        ("GHOSTD_API_TOKEN_FILE".into(), token_path.display().to_string()),
+        ("GHOSTD_CONFIG".into(), config_path.display().to_string()),
+    ]);
+    let ghost = Home::open(dir.join("ghost")).unwrap();
+    let host = ConversationHost::new(ConversationHostOptions {
+        ghost: ghost.clone(),
+        owner_home: dir.clone(),
+        logger: Logger::silent(),
+        app_url: None,
+        answerer: None,
+        env: env.clone(),
+        push: crate::push::Push::new(dir.join("push.json"), Logger::silent()),
+        notifier: None,
+        running_source: None,
+    });
+    let remote_cfg = RemoteConfig { owner: Some("owner@example.com".into()), apps: vec!["https://summonghost.com".into()] };
+    let tailscale: crate::remote::TailscaleRunner = Arc::new(|_| Err(crate::process::CommandFailure::Missing));
+    let server = start_daemon_server(ServerOptions {
+        ghost,
+        host: host.clone(),
+        running_source: RunningSource { version: "0.23.0".into(), commit: None, root: None, entry: dir.join("ghostd"), started_at: 0 },
+        logger: Logger::silent(),
+        api_token: ApiToken::File,
+        remote: Some(Arc::new(RemoteAccess::with_probes(&remote_cfg, Box::new(|| Some("owner@example.com".into())), Box::new(|| true)))),
+        remote_apps: remote_cfg.apps.clone(),
+        remote_serve: Arc::new(RemoteServe::new(0, &remote_cfg, tailscale)),
+        port: 0,
+        env: env.clone(),
+        home: dir.clone(),
+    })
+    .unwrap();
+    let sock = server.unix_path.clone().expect("daemon should bind optional unix socket");
+    assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // Tailscale-User-Login MUST NOT authenticate over the Unix socket (Serve only proxies TCP loopback).
+    let (status, _, _) = crate::http::send_pooled_text(
+        crate::http::Address::Unix(&sock),
+        "GET",
+        "/api/status",
+        &[("tailscale-user-login", "owner@example.com")],
+        None,
+        Some(Duration::from_secs(5)),
+        None,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(status, 401);
+
+    // Same-host `Client::discover` automatically uses the Unix socket with the 0600 bearer token.
+    env.insert("GHOSTD_PORT".into(), server.address.port().to_string());
+    let mut client = crate::client::Client::discover(&env, &dir).unwrap();
+    let body = client.request("GET", "/api/status", None, Some(Duration::from_secs(5))).unwrap();
+    assert_eq!(body["version"], "0.23.0");
+
+    server.close();
+    host.shut_down();
+    assert!(!sock.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

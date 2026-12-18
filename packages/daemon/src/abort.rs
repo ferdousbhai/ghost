@@ -89,7 +89,7 @@ impl Abort {
     }
 
     /// Sleep up to `duration`; true when aborted before or during it.
-    pub(crate) fn wait(&self, duration: Duration) -> bool {
+    pub fn wait(&self, duration: Duration) -> bool {
         if self.is_aborted() {
             return true;
         }

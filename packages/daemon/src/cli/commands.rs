@@ -569,12 +569,39 @@ pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
 }
 
+fn conversation_summary_line(conversation: &Value, now: i64) -> String {
+    let mut said = match conversation.get("messageCount").and_then(Value::as_u64).unwrap_or(0) {
+        0 => vec!["empty".to_string()],
+        1 => vec!["1 message".to_string()],
+        count => vec![format!("{count} messages")],
+    };
+    if let Some(updated) = conversation.get("updatedAt").and_then(Value::as_str) {
+        said.push(format!("updated {}", relative_time(updated, now)));
+    }
+    let states =
+        [(conversation["running"] == true, "running"), (!conversation["question"].is_null(), "asking"), (conversation["unread"] == true, "unread")];
+    said.extend(states.iter().filter(|(holds, _)| *holds).map(|(_, word)| word.to_string()));
+    format!("conversation   {}", said.join(", "))
+}
+
 /// `ghost status`: that the daemon answers and accepts the token, what it
 /// runs, whether the code on disk has changed under it, where the ghost's
 /// notes are, and what the conversation is doing.
+/// With `--conversation`, fetches only `GET /api/conversation` (skipping `/api/remote`,
+/// `/api/ghost`, and `/api/status` — zero `tailscale` subprocess spawns).
 /// Of a ghost on another machine it leads with the address, and every line
 /// about that machine says so.
 pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
+    if ctx.parsed.boolean("conversation") {
+        let conversation = ctx.request("GET", "/api/conversation", None)?;
+        let now = crate::clock::now_ms();
+        let body = json!({ "conversation": conversation });
+        ctx.emit(&body, || {
+            let line = conversation_summary_line(&body["conversation"], now);
+            Rendered::Both { human: format!("{line}\n"), quiet: "ok\n".to_string() }
+        });
+        return Ok(EXIT_SUCCESS);
+    }
     let about = ctx.request("GET", "/api/ghost", None)?;
     // Whose ghost it is and where: it has no name of its own.
     let ghost = match (about["owner"].as_str(), about["machine"].as_str()) {
@@ -679,21 +706,7 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
             lines.push(format!("app            {url}"));
         }
         // The conversation: how long it is, when it last moved, and what it waits on.
-        let mut said = match conversation.get("messageCount").and_then(Value::as_u64).unwrap_or(0) {
-            0 => vec!["empty".to_string()],
-            1 => vec!["1 message".to_string()],
-            count => vec![format!("{count} messages")],
-        };
-        if let Some(updated) = conversation.get("updatedAt").and_then(Value::as_str) {
-            said.push(format!("updated {}", relative_time(updated, now)));
-        }
-        let states = [
-            (conversation["running"] == true, "running"),
-            (!conversation["question"].is_null(), "asking"),
-            (conversation["unread"] == true, "unread"),
-        ];
-        said.extend(states.iter().filter(|(holds, _)| *holds).map(|(_, word)| word.to_string()));
-        lines.push(format!("conversation   {}", said.join(", ")));
+        lines.push(conversation_summary_line(&conversation, now));
         Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet: "ok\n".to_string() }
     });
     Ok(EXIT_SUCCESS)
