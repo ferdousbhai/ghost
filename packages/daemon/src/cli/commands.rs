@@ -358,12 +358,103 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost stop`: stop the running turn, whichever client started it.
+/// `ghost stop`: stop the running turn, one targeted lane, or all running turns.
 pub fn stop_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let body = if ctx.parsed.boolean("all") { json!({ "all": true }) } else { json!({}) };
-    let response = ctx.request("POST", "/api/conversation/stop", Some(&body))?;
+    let mut payload = Map::new();
+    if ctx.parsed.boolean("all") {
+        payload.insert("all".to_string(), Value::Bool(true));
+    }
+    if let Some(lane) = ctx.parsed.string("lane").map(str::trim).filter(|s| !s.is_empty()) {
+        if !crate::lanes::is_valid_lane_id(lane) {
+            return Err(CliError::usage("--lane must be a valid lane identifier."));
+        }
+        payload.insert("lane".to_string(), json!(lane));
+    }
+    let response = ctx.request("POST", "/api/conversation/stop", Some(&Value::Object(payload)))?;
     ctx.emit(&response, || Rendered::Secondary("Stopped.\n".to_string()));
     Ok(EXIT_SUCCESS)
+}
+
+/// `ghost lane [list | close <id> [--reopen] | handoff <id>]`: inspect working/open threads,
+/// close/reopen one immediately, or run a wrap-up handoff turn that saves durable notes and closes it.
+pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
+    let action = ctx.parsed.positionals.first().cloned().unwrap_or_else(|| "list".to_string());
+    let target = ctx.parsed.positionals.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let extra = ctx.parsed.positionals.len() > 1;
+    match action.as_str() {
+        "list" => {
+            if extra {
+                return Err(CliError::usage("ghost lane list takes no extra arguments."));
+            }
+            let conv = ctx.request("GET", "/api/conversation", None)?;
+            let active = conv["activeLanes"].as_array().cloned().unwrap_or_default();
+            let open = conv["openLanes"].as_array().cloned().unwrap_or_default();
+            let payload = json!({ "activeLanes": active, "openLanes": open });
+            ctx.emit(&payload, || {
+                if active.is_empty() && open.is_empty() {
+                    return Rendered::Both { human: "No working or open threads.\n".to_string(), quiet: String::new() };
+                }
+                let mut rows = Vec::new();
+                let mut quiet_lines = Vec::new();
+                for lane in &active {
+                    let id = lane["lane"].as_str().unwrap_or("main");
+                    let asked = lane["asked"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+                    let doing = lane["doing"].as_str().filter(|s| !s.is_empty()).unwrap_or("Working");
+                    rows.push(vec![id.to_string(), "working".to_string(), asked.to_string(), doing.to_string()]);
+                    quiet_lines.push(id.to_string());
+                }
+                for lane in &open {
+                    let id = lane["lane"].as_str().unwrap_or("main");
+                    let state = if lane["failed"] == Value::Bool(true) {
+                        "failed"
+                    } else if lane["unread"] == Value::Bool(true) {
+                        "unread"
+                    } else {
+                        "open"
+                    };
+                    let title = lane["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+                    let preview = lane["preview"].as_str().unwrap_or("");
+                    rows.push(vec![id.to_string(), state.to_string(), title.to_string(), preview.to_string()]);
+                    quiet_lines.push(id.to_string());
+                }
+                Rendered::Both {
+                    human: format!("{}\n", table(&rows, Some(&["LANE", "STATE", "THREAD", "STATUS"]))),
+                    quiet: format!("{}\n", quiet_lines.join("\n")),
+                }
+            });
+            Ok(EXIT_SUCCESS)
+        }
+        "close" => {
+            let Some(lane) = target else {
+                return Err(CliError::usage("ghost lane close requires a lane id (see `ghost lane list`)."));
+            };
+            if !crate::lanes::is_valid_lane_id(&lane) {
+                return Err(CliError::usage("lane must be a valid lane identifier."));
+            }
+            let reopen = ctx.parsed.boolean("reopen");
+            let mut body = json!({ "lane": lane });
+            if reopen {
+                body["reopen"] = Value::Bool(true);
+            }
+            let response = ctx.request("POST", "/api/conversation/lanes/close", Some(&body))?;
+            ctx.emit(&response, || {
+                Rendered::Secondary(if reopen { format!("Reopened thread {lane}.\n") } else { format!("Closed thread {lane}.\n") })
+            });
+            Ok(EXIT_SUCCESS)
+        }
+        "handoff" => {
+            let Some(lane) = target else {
+                return Err(CliError::usage("ghost lane handoff requires a lane id (see `ghost lane list`)."));
+            };
+            if !crate::lanes::is_valid_lane_id(&lane) {
+                return Err(CliError::usage("lane must be a valid lane identifier."));
+            }
+            let response = ctx.request("POST", "/api/conversation/lanes/handoff", Some(&json!({ "lane": lane })))?;
+            ctx.emit(&response, || Rendered::Secondary(format!("Handing off thread {lane}…\n")));
+            Ok(EXIT_SUCCESS)
+        }
+        other => Err(CliError::usage(format!("Unknown lane action \"{other}\": use list, close <id>, or handoff <id>."))),
+    }
 }
 
 /// `ghost new --yes`: start over, the conversation so far moved to recoverable Trash.

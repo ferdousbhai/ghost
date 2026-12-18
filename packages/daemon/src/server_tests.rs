@@ -358,7 +358,7 @@ fn read_json(path: &Path) -> Value {
 
 /// `GET /api/conversation` while nothing has been said.
 fn nothing_said() -> Value {
-    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "failed": false, "unreadLanes": [], "running": false, "runningCount": 0, "activeLanes": [], "question": null })
+    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "failed": false, "unreadLanes": [], "openLanes": [], "running": false, "runningCount": 0, "activeLanes": [], "question": null })
 }
 
 // ── GET /api/ghost, instructions ────────────────────────────────────────
@@ -845,6 +845,8 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     let mut running = daemon.conversation();
     assert!(running.as_object_mut().unwrap().remove("updatedAt").is_some_and(|at| at.is_string()));
     let unread_lanes = running.as_object_mut().unwrap().remove("unreadLanes").unwrap();
+    let open_lanes_mid = running.as_object_mut().unwrap().remove("openLanes").unwrap();
+    assert_eq!(open_lanes_mid, json!([]));
     assert_eq!(unread_lanes.as_array().unwrap().len(), 1);
     assert_eq!(unread_lanes[0]["lane"], "main");
     assert_eq!(unread_lanes[0]["title"], "Who are you?");
@@ -864,6 +866,9 @@ fn the_conversation_has_nothing_before_anything_is_said_shows_a_running_turn_to_
     assert!(crate::clock::parse_iso(updated_at.as_str().unwrap()).is_some(), "{updated_at}");
     let unread_lanes = row.as_object_mut().unwrap().remove("unreadLanes").expect("unreadLanes");
     assert_eq!(unread_lanes, json!([{ "lane": "main", "title": "Who are you?", "preview": "held", "updatedAt": updated_at, "failed": false }]));
+    let open_lanes = row.as_object_mut().unwrap().remove("openLanes").expect("openLanes");
+    assert_eq!(open_lanes.as_array().unwrap().len(), 1);
+    assert_eq!((open_lanes[0]["lane"].as_str(), open_lanes[0]["unread"].as_bool()), (Some("main"), Some(true)));
     assert_eq!(
         row,
         json!({ "preview": "Who are you?", "messageCount": 2, "unread": true, "failed": false, "running": false, "runningCount": 0, "activeLanes": [], "question": null })
@@ -1109,6 +1114,8 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/conversation/sessions", &["GET", "DELETE"]),
     ("/api/conversation/sessions/:id", &["DELETE"]),
     ("/api/conversation/stop", &["POST"]),
+    ("/api/conversation/lanes/close", &["POST"]),
+    ("/api/conversation/lanes/handoff", &["POST"]),
     ("/api/conversation/answer", &["POST"]),
     ("/api/conversation/queue", &["GET", "POST"]),
     ("/api/conversation/steer", &["POST"]),
@@ -2049,6 +2056,56 @@ fn caps_parallel_lanes_at_max_running_and_routes_concurrent_questions_by_id() {
     }
     daemon.wait_settled();
     assert_eq!(daemon.conversation()["runningCount"], 0);
+}
+
+#[test]
+fn open_threads_stay_visible_until_closed_or_handed_off() {
+    let gate = Gate::default();
+    let daemon = Daemon::answering(vec![
+        says("First answer."),
+        says("Second thread answer."),
+        FakeTurn { gate: Some(gate.clone()), ..says("Saved follow-up to Notes/Auth.md.") },
+    ]);
+
+    assert_eq!(daemon.post_turn(&turn_body("Refactor auth")).events().last(), Some(&json!({ "type": "done" })));
+    assert_eq!(daemon.post_turn(&json!({ "prompt": "Check flights", "aside": true })).events().last(), Some(&json!({ "type": "done" })));
+    daemon.wait_settled();
+
+    // Mark everything read: unread clears, but both unexpired threads stay in `openLanes`.
+    assert_eq!(daemon.put("/api/conversation/read", &json!({ "openedAt": crate::clock::now_ms() })).status, 200);
+    let conv = daemon.conversation();
+    assert_eq!(conv["unread"], json!(false));
+    assert_eq!(conv["openLanes"].as_array().unwrap().len(), 2);
+
+    // 1. Direct close drops `main` from `openLanes`; reopen restores it.
+    let closed = daemon.post("/api/conversation/lanes/close", &json!({ "lane": "main" }));
+    assert_eq!((closed.status, closed.json()), (200, json!({ "ok": true, "lane": "main", "closed": true })));
+    let after_close = daemon.conversation();
+    assert_eq!(after_close["openLanes"].as_array().unwrap().len(), 1);
+    assert_eq!(after_close["openLanes"][0]["lane"], "l2");
+
+    let reopened = daemon.post("/api/conversation/lanes/close", &json!({ "lane": "main", "reopen": true }));
+    assert_eq!((reopened.status, reopened.json()), (200, json!({ "ok": true, "lane": "main", "closed": false })));
+    assert_eq!(daemon.conversation()["openLanes"].as_array().unwrap().len(), 2);
+
+    // 2. Handoff runs a detached wrap-up turn on `l2`, showing under `activeLanes` while running,
+    // refusing close while running (409), and auto-closing `l2` once the handoff completes cleanly.
+    let handoff = daemon.post("/api/conversation/lanes/handoff", &json!({ "lane": "l2" }));
+    assert_eq!((handoff.status, handoff.json()), (202, json!({ "ok": true, "lane": "l2", "started": true })));
+    daemon.fake.wait_for_calls(3);
+    let mid = daemon.conversation();
+    assert_eq!(mid["runningCount"], 1);
+    assert_eq!(mid["activeLanes"][0]["lane"], "l2");
+    assert!(mid["activeLanes"][0]["asked"].as_str().unwrap().starts_with("Handing off:"));
+    assert_eq!(daemon.post("/api/conversation/lanes/close", &json!({ "lane": "l2" })).status, 409);
+
+    gate.release();
+    daemon.wait_settled();
+    let final_conv = daemon.conversation();
+    assert_eq!(final_conv["runningCount"], 0);
+    assert_eq!(final_conv["unread"], json!(false));
+    let remaining: Vec<&str> = final_conv["openLanes"].as_array().unwrap().iter().filter_map(|l| l["lane"].as_str()).collect();
+    assert_eq!(remaining, vec!["main"]);
 }
 
 #[test]

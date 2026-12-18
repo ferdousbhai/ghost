@@ -376,6 +376,9 @@ pub enum AdmitOutcome {
 }
 
 /// An admitted turn on one lane: that lane stays active until `run` returns (or this is dropped).
+/// Wrap-up prompt used by explicit "Hand off" on an open thread (`ghost lane handoff <lane>`).
+const HANDOFF_PROMPT: &str = "Wrap up and hand off this thread: if there are durable decisions, open items, or follow-ups worth keeping, save them to the right file in Notes/ or Reminders/ (skip if nothing durable needs saving). Reply in 1-2 short lines confirming what was saved or that nothing needed saving.";
+
 pub struct TurnAdmission {
     host: ConversationHost,
     lane: String,
@@ -383,6 +386,7 @@ pub struct TurnAdmission {
     prompt: String,
     screen: Option<String>,
     command: Option<OwnerCommand>,
+    close_on_finish: bool,
     abort: Abort,
     active: bool,
 }
@@ -673,22 +677,30 @@ impl ConversationHost {
     }
 
     /// Lightweight summary of conversation status for `state.json` without cloning active lane `said`/`parts`/`drafts`.
-    fn state_summary(&self) -> (usize, Option<String>, Option<Value>, bool, usize, bool) {
-        let (running_count, doing, question) = {
-            let state = self.inner.state.lock().unwrap();
-            (state.active.len(), state.active_doing(), state.active_question().map(|pending| pending.question.to_json()))
+    fn state_summary(&self) -> (usize, Option<String>, Option<Value>, bool, usize, bool, usize) {
+        let dir = self.dir();
+        let now_ms = clock::now_ms();
+        let (running_count, doing, question, running_ids, open_records) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let running_ids: HashSet<String> = state.active.keys().cloned().collect();
+            let open_records = state.lanes.open_lanes(&dir, &running_ids, now_ms);
+            (state.active.len(), state.active_doing(), state.active_question().map(|pending| pending.question.to_json()), running_ids, open_records)
         };
         let Ok((_, log)) = self.cached_log() else {
-            return (running_count, doing, question, false, 0, false);
+            return (running_count, doing, question, false, 0, false, open_records.len());
         };
-        let read_state = read_read_state(&self.dir());
+        let read_state = read_read_state(&dir);
         let mut unread_count = 0usize;
         let mut failed = false;
+        let mut open_ids: HashSet<String> = open_records.into_iter().map(|r| r.id).collect();
         if log.message_count > 0 {
             for (lane_id, info) in &log.lanes {
                 if !info.updated_at.is_empty() && read_state.effective_read_at(lane_id).is_none_or(|r| info.updated_at.as_str() > r) {
                     unread_count += 1;
                     failed |= info.failed;
+                    if !running_ids.contains(lane_id) {
+                        open_ids.insert(lane_id.clone());
+                    }
                 }
             }
         }
@@ -696,7 +708,7 @@ impl ConversationHost {
             || (log.lanes.is_empty()
                 && log.message_count > 0
                 && log.active_at.as_deref().is_some_and(|u| read_state.read_at.as_deref().is_none_or(|r| u > r)));
-        (running_count, doing, question, unread, unread_count, failed)
+        (running_count, doing, question, unread, unread_count, failed, open_ids.len())
     }
 
     /// Say how the ghost stands now: written whenever that changes, and again every half minute (`keep_saying`),
@@ -706,7 +718,7 @@ impl ConversationHost {
         if self.inner.state.lock().unwrap().shutting_down {
             return;
         }
-        let (running_count, doing, question, unread, unread_count, failed) = self.state_summary();
+        let (running_count, doing, question, unread, unread_count, failed, open_lanes_count) = self.state_summary();
         let model = crate::turn::model_json(self.answering());
         let model_order: Vec<&str> = self.model_order().into_iter().map(crate::quota::RuntimeKind::as_str).collect();
         let runtimes: Vec<Value> = self.runtimes().into_iter().map(|r| r.to_json()).collect();
@@ -724,6 +736,7 @@ impl ConversationHost {
             "question": question,
             "unread": unread,
             "unreadCount": unread_count,
+            "openLanesCount": open_lanes_count,
             "failed": failed,
             "restartNeeded": restart_needed,
         });
@@ -935,6 +948,7 @@ impl ConversationHost {
                 prompt: prompt.to_string(),
                 screen: None,
                 command: Some(command),
+                close_on_finish: false,
                 abort,
                 active: true,
             }));
@@ -1067,6 +1081,7 @@ impl ConversationHost {
                     prompt: clean_prompt,
                     screen: opts.screen,
                     command: None,
+                    close_on_finish: false,
                     abort,
                     active: true,
                 }));
@@ -2124,12 +2139,15 @@ impl ConversationHost {
     // ── The conversation's state ──────────────────────────────────────
 
     /// The conversation at a glance: `{ preview, updatedAt, messageCount,
-    /// unread, failed, unreadLanes, running, runningCount, activeLanes, question }`.
+    /// unread, failed, unreadLanes, openLanes, running, runningCount, activeLanes, question }`.
     pub fn conversation(&self) -> Result<Value> {
         let dir = self.dir();
+        let now_ms = clock::now_ms();
         // An owner command logs when it ends, so a running one shows before anything is logged.
-        let (running_count, active_lanes, question) = {
-            let state = self.inner.state.lock().unwrap();
+        let (running_count, active_lanes, question, running_ids, open_records) = {
+            let mut state = self.inner.state.lock().unwrap();
+            let running_ids: HashSet<String> = state.active.keys().cloned().collect();
+            let open_records = state.lanes.open_lanes(&dir, &running_ids, now_ms);
             let mut lanes: Vec<&ActiveLane> = state.active.values().collect();
             lanes.sort_by_key(|a| a.started_seq);
             let active_lanes: Vec<Value> = lanes
@@ -2159,7 +2177,7 @@ impl ConversationHost {
                     entry
                 })
                 .collect();
-            (state.active.len(), active_lanes, state.active_question().map(|pending| pending.question.to_json()))
+            (state.active.len(), active_lanes, state.active_question().map(|pending| pending.question.to_json()), running_ids, open_records)
         };
         let (_, log) = self.cached_log()?;
         let updated_at = log.active_at.filter(|_| log.message_count > 0);
@@ -2192,6 +2210,72 @@ impl ConversationHost {
         let unread = !unread_lanes.is_empty()
             || (log.lanes.is_empty() && updated_at.as_ref().is_some_and(|u| read_state.read_at.as_deref().is_none_or(|r| u.as_str() > r)));
         let failed = unread_entries.iter().any(|(_, info)| info.failed);
+
+        // Open threads: every non-running thread that hasn't been closed/handed off and hasn't expired,
+        // plus any unread/failed non-running thread (urgent threads first, then newest unexpired).
+        let open_by_id: HashMap<&str, &crate::lanes::LaneRecord> = open_records.iter().map(|r| (r.id.as_str(), r)).collect();
+        let mut open_lanes: Vec<Value> = Vec::new();
+        let mut included: HashSet<&str> = HashSet::new();
+        for (lane_id, info) in &unread_entries {
+            if running_ids.contains(*lane_id) {
+                continue;
+            }
+            included.insert(*lane_id);
+            let rec = open_by_id.get(*lane_id).copied();
+            let updated_ms = rec.map(|r| r.updated_at).or_else(|| clock::parse_iso(&info.updated_at)).unwrap_or(now_ms);
+            let age_ms = now_ms.saturating_sub(updated_ms).max(0);
+            let expires_in_secs = (crate::lanes::LANE_IDLE_EXPIRY_MS.saturating_sub(age_ms).max(0) / 1000) as u64;
+            let title = if !info.title.is_empty() {
+                info.title.as_str()
+            } else {
+                rec.filter(|r| !r.first_user.is_empty()).map_or(*lane_id, |r| r.first_user.as_str())
+            };
+            open_lanes.push(json!({
+                "lane": lane_id,
+                "title": title,
+                "preview": info.preview,
+                "updatedAt": info.updated_at,
+                "ageSecs": (age_ms / 1000) as u64,
+                "expiresInSecs": expires_in_secs,
+                "unread": true,
+                "failed": info.failed,
+                "route": rec.and_then(|r| r.route).and_then(RoutePreference::as_str),
+            }));
+        }
+        for rec in &open_records {
+            if !included.insert(rec.id.as_str()) {
+                continue;
+            }
+            let log_info = log.lanes.get(&rec.id);
+            let title = if !rec.first_user.is_empty() {
+                rec.first_user.as_str()
+            } else if !rec.last_user.is_empty() {
+                rec.last_user.as_str()
+            } else {
+                log_info.filter(|i| !i.title.is_empty()).map_or(rec.id.as_str(), |i| i.title.as_str())
+            };
+            let preview = if !rec.last_assistant.is_empty() {
+                rec.last_assistant.as_str()
+            } else if let Some(info) = log_info.filter(|i| !i.preview.is_empty()) {
+                info.preview.as_str()
+            } else {
+                rec.last_user.as_str()
+            };
+            let age_ms = now_ms.saturating_sub(rec.updated_at).max(0);
+            let expires_in_secs = (crate::lanes::LANE_IDLE_EXPIRY_MS.saturating_sub(age_ms).max(0) / 1000) as u64;
+            open_lanes.push(json!({
+                "lane": rec.id,
+                "title": title,
+                "preview": preview,
+                "updatedAt": clock::iso(rec.updated_at),
+                "ageSecs": (age_ms / 1000) as u64,
+                "expiresInSecs": expires_in_secs,
+                "unread": false,
+                "failed": false,
+                "route": rec.route.and_then(RoutePreference::as_str),
+            }));
+        }
+
         Ok(json!({
             "preview": log.preview,
             "updatedAt": updated_at,
@@ -2199,11 +2283,128 @@ impl ConversationHost {
             "unread": unread,
             "failed": failed,
             "unreadLanes": unread_lanes,
+            "openLanes": open_lanes,
             "running": running_count > 0,
             "runningCount": running_count,
             "activeLanes": active_lanes,
             "question": question,
         }))
+    }
+
+    /// Close (or reopen) an open thread so it leaves (or returns to) the bar hover and automatic routing.
+    /// Closing also marks that lane read without deleting anything from `.conversation.jsonl`.
+    pub fn close_lane(&self, lane: &str, reopen: bool) -> Result<bool> {
+        if !crate::lanes::is_valid_lane_id(lane) {
+            return Err(GhostError::invalid("lane must be a valid lane identifier."));
+        }
+        let dir = self.dir();
+        if reopen {
+            let found = {
+                let mut state = self.inner.state.lock().unwrap();
+                state.lanes.reopen_lane(&dir, lane, clock::now_ms())
+            };
+            if !found {
+                return Err(GhostError::not_found(format!("Thread \"{lane}\" was not found.")));
+            }
+            self.announce();
+            return Ok(true);
+        }
+        let closed_in_store = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.active.contains_key(lane) {
+                return Err(GhostError::new("lane_running", format!("Thread \"{lane}\" is still working; stop it first."), 409));
+            }
+            state.lanes.close_lane(&dir, lane)
+        };
+        let in_log = self.cached_log().ok().is_some_and(|(_, log)| log.lanes.contains_key(lane));
+        if !closed_in_store && !in_log {
+            return Err(GhostError::not_found(format!("Thread \"{lane}\" was not found.")));
+        }
+        if log_path(&dir).exists() {
+            let _ = self.mark_read_for(Some(lane), clock::now_ms());
+        } else {
+            self.announce();
+        }
+        Ok(true)
+    }
+
+    /// Start a detached wrap-up turn on `lane` to flush durable decisions/open items into `Notes/` or `Reminders/`,
+    /// then automatically close and mark the lane read once the wrap-up succeeds.
+    pub fn handoff_lane(&self, lane: &str) -> Result<TurnAdmission> {
+        if !crate::lanes::is_valid_lane_id(lane) {
+            return Err(GhostError::invalid("lane must be a valid lane identifier."));
+        }
+        let dir = self.dir();
+        let abort = Abort::new();
+        let (route, topic) = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.shutting_down {
+                return Err(GhostError::new("shutting_down", "The daemon is shutting down.", 503));
+            }
+            if state.reserved {
+                return Err(GhostError::new("conversation_busy", "The conversation is being cleared.", 409));
+            }
+            if state.active.contains_key(lane) {
+                return Err(GhostError::new("lane_running", format!("Thread \"{lane}\" is already working."), 409));
+            }
+            if state.active.len() >= crate::lanes::MAX_RUNNING_LANES {
+                return Err(GhostError::new(
+                    "conversation_busy",
+                    format!("{} turns are already running; wait for one to finish or stop one.", crate::lanes::MAX_RUNNING_LANES),
+                    409,
+                ));
+            }
+            let route = state.lanes.lane_route(&dir, lane);
+            let open_match = state.lanes.open_lanes(&dir, &HashSet::new(), clock::now_ms()).into_iter().find(|r| r.id == lane);
+            let log_title = self.cached_log().ok().and_then(|(_, log)| log.lanes.get(lane).map(|i| i.title.clone()));
+            if open_match.is_none() && route.is_none() && log_title.is_none() {
+                return Err(GhostError::not_found(format!("Thread \"{lane}\" was not found.")));
+            }
+            let topic = open_match
+                .as_ref()
+                .filter(|r| !r.first_user.is_empty())
+                .map(|r| r.first_user.clone())
+                .or(log_title.filter(|t| !t.is_empty()))
+                .unwrap_or_else(|| lane.to_string());
+            let effective_route = route.unwrap_or(RoutePreference::Auto);
+            state.next_started = state.next_started.saturating_add(1);
+            let started_seq = state.next_started;
+            state.active.insert(
+                lane.to_string(),
+                ActiveLane {
+                    id: lane.to_string(),
+                    asked: crate::text::clean_line(&format!("Handing off: {topic}"), 60),
+                    route: effective_route,
+                    abort: abort.clone(),
+                    is_command: false,
+                    follow_ups: Vec::new(),
+                    steer: Default::default(),
+                    steering: Vec::new(),
+                    emit: None,
+                    question: None,
+                    doing: Some("Handing off".to_string()),
+                    said: String::new(),
+                    question_said: String::new(),
+                    parts: Vec::new(),
+                    drafts: Vec::new(),
+                    started_seq,
+                },
+            );
+            state.foreground = Some(lane.to_string());
+            (effective_route, topic)
+        };
+        let _ = topic;
+        Ok(TurnAdmission {
+            host: self.clone(),
+            lane: lane.to_string(),
+            route,
+            prompt: HANDOFF_PROMPT.to_string(),
+            screen: None,
+            command: None,
+            close_on_finish: true,
+            abort,
+            active: true,
+        })
     }
 
     /// The sidecars are written beside a log, never into a directory that has none.
@@ -2603,9 +2804,14 @@ impl TurnAdmission {
         // A turn that failed outside its passes (its log could not be written) is still a turn that ended.
         let terminal = outcome.unwrap_or_else(|error| error_event(if self.abort.is_aborted() { "aborted" } else { "error" }, &error.message));
         emit(terminal.clone());
+        let closed_by_handoff = self.close_on_finish && terminal["type"] == "done" && !self.abort.is_aborted();
         {
             let mut state = self.host.inner.state.lock().unwrap();
             state.active.remove(&self.lane);
+            if closed_by_handoff {
+                let dir = self.host.dir();
+                state.lanes.close_lane(&dir, &self.lane);
+            }
             if state.foreground.as_deref() == Some(self.lane.as_str()) {
                 state.foreground = state.newest_active_id();
             }
@@ -2614,6 +2820,10 @@ impl TurnAdmission {
         let host = self.host.clone();
         let abort = self.abort.clone();
         let lane = self.lane.clone();
+        if closed_by_handoff {
+            let _ = host.mark_read_for(Some(&lane), clock::now_ms());
+            return;
+        }
         host.announce();
         // An alert observes a settled turn; a slow push service never holds the conversation busy.
         std::thread::spawn(move || {

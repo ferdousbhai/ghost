@@ -156,7 +156,7 @@ fn conversation(host: &ConversationHost) -> Value {
 
 /// The conversation before anything is said.
 fn nothing_said() -> Value {
-    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "failed": false, "unreadLanes": [], "running": false, "runningCount": 0, "activeLanes": [], "question": null })
+    json!({ "preview": null, "updatedAt": null, "messageCount": 0, "unread": false, "failed": false, "unreadLanes": [], "openLanes": [], "running": false, "runningCount": 0, "activeLanes": [], "question": null })
 }
 
 /// A sidecar as it is on disk, or None when there is no such file.
@@ -1155,7 +1155,7 @@ fn the_conversation_has_no_preview_and_no_time_until_something_is_said() {
         json!({ "preview": "Plan the zine", "messageCount": 2, "unread": true, "failed": false, "running": false, "question": null }),
     );
     assert!(clock::parse_iso(row["updatedAt"].as_str().unwrap()).is_some_and(|at| at >= before), "{row}");
-    assert_eq!(row.as_object().unwrap().len(), 10);
+    assert_eq!(row.as_object().unwrap().len(), 11);
 
     host.mark_read(clock::now_ms() + 60_000).unwrap();
     assert_carries(&conversation(&host), json!({ "preview": "Plan the zine", "messageCount": 2, "unread": false }));

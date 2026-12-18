@@ -99,7 +99,12 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(!card.contains("Qt.LeftButton | Qt.RightButton"));
     assert!(widget.contains("conversationUrgent"));
     assert!(!widget.contains("Commons.Color.accent"));
-    assert!(card.contains("card.widget.unreadLanes") && card.contains("card.widget.openLane"));
+    assert!(card.contains("card.widget.workingLanes") && card.contains("card.widget.stopLane"));
+    assert!(card.contains("card.widget.openLanes") && card.contains("card.widget.openLane"));
+    assert!(card.contains("card.widget.handoffLane") && card.contains("card.widget.closeLane"));
+    assert!(widget.contains(r#"stopping.command = ["ghost", "stop", "-q", "--lane", clean]"#));
+    assert!(widget.contains(r#"laneAction.command = ["ghost", "lane", "close", "-q", "--", clean]"#));
+    assert!(widget.contains(r#"laneAction.command = ["ghost", "lane", "handoff", "-q", "--", clean]"#));
     assert!(card.contains("card.widget.questionDrafts") && card.contains("card.widget.openDraft(draftRow.modelData.app, draftRow.modelData.id)"));
     assert!(widget.contains("formatQuestionContext(typeof a.questionSaid === \"string\" ? a.questionSaid : (a.said || \"\"))"));
     assert!(card.contains("id: optionCol") && card.contains("maximumLineCount: 4"));

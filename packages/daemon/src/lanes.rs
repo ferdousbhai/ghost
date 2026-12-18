@@ -148,6 +148,8 @@ pub struct LaneRecord {
     pub last_seen_other_at: i64,
     /// Last decision-routed runtime preference for this lane (`Local` or `Cloud`).
     pub route: Option<RoutePreference>,
+    /// True once the owner explicitly closed or handed off this thread (drops out of hover & routing).
+    pub closed: bool,
 }
 
 impl LaneRecord {
@@ -162,6 +164,9 @@ impl LaneRecord {
         if let Some(route) = self.route.and_then(RoutePreference::as_str) {
             obj.insert("route".to_string(), json!(route));
         }
+        if self.closed {
+            obj.insert("closed".to_string(), json!(true));
+        }
         Value::Object(obj)
     }
 
@@ -173,7 +178,8 @@ impl LaneRecord {
         let updated_at = v.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
         let last_seen_other_at = v.get("lastSeenOtherAt").and_then(Value::as_i64).unwrap_or(0);
         let route = v.get("route").and_then(Value::as_str).and_then(RoutePreference::parse);
-        Some(Self { id, first_user, last_user, last_assistant, updated_at, last_seen_other_at, route })
+        let closed = v.get("closed").and_then(Value::as_bool).unwrap_or(false);
+        Some(Self { id, first_user, last_user, last_assistant, updated_at, last_seen_other_at, route, closed })
     }
 }
 
@@ -308,6 +314,7 @@ impl LaneStore {
                 existing.route = Some(next_route);
             }
             existing.updated_at = now_ms;
+            existing.closed = false;
         } else {
             let first_user = compact_text(user_text, FIRST_USER_MAX);
             self.lanes.push(LaneRecord {
@@ -318,6 +325,7 @@ impl LaneStore {
                 updated_at: now_ms,
                 last_seen_other_at: now_ms,
                 route: recorded_route,
+                closed: false,
             });
         }
         if self.lanes.len() > MAX_ROUTABLE_LANES {
@@ -343,13 +351,50 @@ impl LaneStore {
         }
     }
 
+    /// Mark `lane` closed / handed off so it drops out of open-thread surfaces and automatic routing.
+    /// Returns `true` if the lane existed (even if already closed).
+    pub fn close_lane(&mut self, dir: &Path, lane: &str) -> bool {
+        self.load_if_needed(dir);
+        let Some(existing) = self.lanes.iter_mut().find(|l| l.id == lane) else {
+            return false;
+        };
+        if !existing.closed {
+            existing.closed = true;
+            self.save(dir);
+        }
+        true
+    }
+
+    /// Reopen a previously closed lane and refresh its expiry timestamp.
+    pub fn reopen_lane(&mut self, dir: &Path, lane: &str, now_ms: i64) -> bool {
+        self.load_if_needed(dir);
+        let Some(existing) = self.lanes.iter_mut().find(|l| l.id == lane) else {
+            return false;
+        };
+        existing.closed = false;
+        existing.updated_at = now_ms;
+        self.lanes.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        self.save(dir);
+        true
+    }
+
+    /// Return all non-running, non-closed, non-expired idle lanes ordered newest-first.
+    pub fn open_lanes(&mut self, dir: &Path, running_ids: &HashSet<String>, now_ms: i64) -> Vec<LaneRecord> {
+        self.load_if_needed(dir);
+        self.lanes
+            .iter()
+            .filter(|rec| !rec.closed && !running_ids.contains(&rec.id) && now_ms.saturating_sub(rec.updated_at) <= LANE_IDLE_EXPIRY_MS)
+            .cloned()
+            .collect()
+    }
+
     /// Look up the recorded privacy/runtime route for `lane` (even if idle past `LANE_IDLE_EXPIRY_MS`).
     pub fn lane_route(&mut self, dir: &Path, lane: &str) -> Option<RoutePreference> {
         self.load_if_needed(dir);
         self.lanes.iter().find(|l| l.id == lane).and_then(|l| l.route)
     }
 
-    /// Build the ordered list of routable candidate lanes (all running lanes + non-expired idle lanes).
+    /// Build the ordered list of routable candidate lanes (all running lanes + non-expired, non-closed idle lanes).
     pub fn candidates(&mut self, dir: &Path, running_ids: &HashSet<String>, viewing_lane: Option<&str>, now_ms: i64) -> Vec<LaneCandidate> {
         self.load_if_needed(dir);
         let mut out: Vec<LaneCandidate> = Vec::new();
@@ -358,7 +403,7 @@ impl LaneStore {
         for rec in &self.lanes {
             let running = running_ids.contains(&rec.id);
             let age_ms = now_ms.saturating_sub(rec.updated_at);
-            if !running && age_ms > LANE_IDLE_EXPIRY_MS {
+            if !running && (rec.closed || age_ms > LANE_IDLE_EXPIRY_MS) {
                 continue;
             }
             seen.insert(rec.id.clone());
@@ -1021,9 +1066,20 @@ mod tests {
         assert!(ctx.contains("ANA NH848 tomorrow 10:15 AM from SFO."));
         assert!(reloaded.other_lanes_context(&dir, "main", RoutePreference::Local, 1_031_000).is_none());
 
+        // Closing a lane hides it from open_lanes & automatic routing; reopening restores it cleanly.
+        assert_eq!(reloaded.open_lanes(&dir, &empty, 1_030_000).len(), 2);
+        assert!(reloaded.close_lane(&dir, "l2"));
+        let after_close = reloaded.open_lanes(&dir, &empty, 1_030_000);
+        assert_eq!(after_close.len(), 1);
+        assert_eq!(after_close[0].id, "main");
+        assert_eq!(reloaded.candidates(&dir, &empty, None, 1_030_000).len(), 1);
+        assert!(reloaded.reopen_lane(&dir, "l2", 1_032_000));
+        assert_eq!(reloaded.open_lanes(&dir, &empty, 1_032_000).len(), 2);
+
         // Expired idle lanes drop out after LANE_IDLE_EXPIRY_MS unless running.
-        let far_future = 1_030_000 + LANE_IDLE_EXPIRY_MS + 10_000;
+        let far_future = 1_032_000 + LANE_IDLE_EXPIRY_MS + 10_000;
         assert!(reloaded.candidates(&dir, &HashSet::new(), None, far_future).is_empty());
+        assert!(reloaded.open_lanes(&dir, &HashSet::new(), far_future).is_empty());
         let running = HashSet::from(["main".to_string()]);
         let running_only = reloaded.candidates(&dir, &running, None, far_future);
         assert_eq!(running_only.len(), 1);

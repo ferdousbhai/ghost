@@ -24,7 +24,7 @@ ghost say --aside "Quick unrelated check"
 | [docs/self-maintenance.md](docs/self-maintenance.md) | Running from a checkout, canary testing, transient-unit restarts, rollback |
 | `packages/daemon/` | `ghostd` daemon + `ghost` CLI (HTTP/SSE, lanes, local/agy/claude/codex runtimes, decision engine, `foryoud` bridge) |
 | [packages/bar/README.md](packages/bar/README.md) | `ghost-bar` GTK4 layer-shell prompt/capsule (omui) and QA harness |
-| `packages/plugin/` | Omarchy shell bar icon, waiting-replies hover card, settings card, and completion glow |
+| `packages/plugin/` | Omarchy shell bar icon, parallel working runs + open threads hover card (with Hand off / Close), settings card, and completion glow |
 | [packages/web/README.md](packages/web/README.md) | Static `summonghost.com` phone client (no backend) |
 | [packaging/release/README.md](packaging/release/README.md) | Release pipeline and Omarchy package feed |
 

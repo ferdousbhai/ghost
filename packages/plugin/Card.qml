@@ -1,5 +1,5 @@
 // What drops from the bar on hover or on right click for Ghost settings:
-// open questions, unread parallel replies, running status, model/fallback
+// open questions, parallel working runs, open/unhanded-off threads, model/fallback
 // order, decision model, and remote reach. Everything it shows comes from Widget.qml.
 //
 // Every text here is Plain (`Text.PlainText`), which never reads words as markup.
@@ -208,8 +208,9 @@ Column {
     card.widget.answerMulti(chosen)
   }
 
-  // Only show the separate running-status row when work is happening outside a lone inline question.
+  // Show Working whenever parallel runs are active outside a lone inline question.
   readonly property bool showRunningRow: card.widget.running && (card.widget.questionText === "" || card.widget.runningCount > 1)
+  readonly property bool showWorkingSection: card.widget.workingLanes.length > 0 || card.showRunningRow
 
   // Its question, and the answers it offers: a click gives one (or toggles multi-select), or jump straight to Ghost.
   Column {
@@ -400,15 +401,122 @@ Column {
     }
   }
 
-  // Live status banners: running turn (inline Stop) and pending update (inline Restart) under one divider.
+  // Working right now: lists every active parallel run (1..3) with live `doing` status, click to jump to that lane, and per-lane Stop.
   Column {
-    visible: card.showRunningRow || card.widget.restartNeeded
+    visible: card.showWorkingSection
     width: parent.width
     spacing: Style.space(4)
 
     PanelSeparator { visible: !card.compact || card.widget.questionText !== ""; foreground: card.ink }
     Item {
-      visible: card.showRunningRow
+      width: parent.width
+      height: Math.max(workingTitle.implicitHeight, stopAllBtn.visible ? stopAllBtn.implicitHeight : 0)
+
+      PanelSectionHeader {
+        id: workingTitle
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.width - (stopAllBtn.visible ? stopAllBtn.width + Style.space(8) : 0)
+        text: {
+          var n = card.widget.workingLanes.length > 0 ? card.widget.workingLanes.length : card.widget.runningCount
+          return card.words.tn("card.working", n).arg(Commons.I18n.formatNumber(n))
+        }
+        foreground: card.ink
+        elide: Text.ElideRight
+      }
+      PillButton {
+        id: stopAllBtn
+        visible: card.widget.workingLanes.length > 1 || (card.widget.workingLanes.length === 0 && card.widget.runningCount > 1)
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.t("card.stop.all")
+        onClicked: card.widget.stopAll()
+      }
+    }
+    Column {
+      visible: card.widget.workingLanes.length > 0
+      width: parent.width
+      spacing: 0
+
+      Repeater {
+        model: card.widget.workingLanes
+        delegate: Item {
+          id: workRow
+          required property var modelData
+          required property int index
+          width: card.width
+          height: Math.max(workBody.implicitHeight, workStopBtn.implicitHeight) + Style.space(8)
+
+          HoverHandler { id: workHover }
+          Rectangle {
+            visible: workRow.index > 0
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: 1
+            color: Qt.alpha(card.ink, 0.08)
+          }
+          Rectangle {
+            anchors.fill: parent
+            radius: Style.cornerRadius
+            color: workHover.hovered ? Style.hoverFill : "transparent"
+          }
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: card.widget.openLane(workRow.modelData.lane)
+          }
+          Plain {
+            id: workDot
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            text: "●"
+            font.pixelSize: Style.font.caption
+            color: Commons.Color.warning
+          }
+          Column {
+            id: workBody
+            anchors.left: workDot.right
+            anchors.leftMargin: Style.space(6)
+            anchors.right: workStopBtn.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
+            Plain {
+              width: parent.width
+              text: workRow.modelData.asked || workRow.modelData.lane
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              opacity: 0.95
+            }
+            Plain {
+              width: parent.width
+              text: {
+                var status = (workRow.modelData.doing || "") !== "" ? workRow.modelData.doing : card.words.t("doing.thinking")
+                var q = Number(workRow.modelData.queued) || 0
+                return q > 0 ? status + " · " + card.words.t("card.queued").arg(Commons.I18n.formatNumber(q)) : status
+              }
+              font.family: (workRow.modelData.doing || "") !== "" ? (Style.font.monoFamily || Style.font.family) : Style.font.family
+              font.pixelSize: Style.font.caption
+              opacity: (workRow.modelData.doing || "") !== "" ? 0.85 : card.faint
+            }
+          }
+          PillButton {
+            id: workStopBtn
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.words.t("card.stop")
+            onClicked: card.widget.stopLane(workRow.modelData.lane)
+          }
+        }
+      }
+    }
+    // Brief fallback while `ghost status --json` loads the per-lane list.
+    Item {
+      visible: card.widget.workingLanes.length === 0 && card.showRunningRow
       width: parent.width
       height: Math.max(doingLine.implicitHeight, stopBtn.implicitHeight)
 
@@ -431,8 +539,149 @@ Column {
         onClicked: card.widget.stop()
       }
     }
+  }
+
+  // Open threads: every thread that has not been closed/handed off yet and has not expired (plus any unread/failed/asking thread).
+  // Click opens that thread in ghost-bar; hovering a row reveals 1-click Hand off (flush to Notes/Reminders & close) and ✓ (close now).
+  Column {
+    visible: card.widget.openLanes.length > 0
+    width: parent.width
+    spacing: Style.space(4)
+
+    PanelSeparator {
+      visible: !card.compact || card.widget.questionText !== "" || card.showWorkingSection
+      foreground: card.ink
+    }
     Item {
-      visible: card.widget.restartNeeded
+      width: parent.width
+      height: Math.max(threadsTitle.implicitHeight, threadsChatBtn.implicitHeight)
+
+      PanelSectionHeader {
+        id: threadsTitle
+        anchors.left: parent.left
+        anchors.verticalCenter: parent.verticalCenter
+        width: parent.width - threadsChatBtn.width - Style.space(8)
+        text: card.words.tn("card.threads", card.widget.openLanes.length).arg(Commons.I18n.formatNumber(card.widget.openLanes.length))
+        foreground: card.ink
+        elide: Text.ElideRight
+      }
+      PillButton {
+        id: threadsChatBtn
+        anchors.right: parent.right
+        anchors.verticalCenter: parent.verticalCenter
+        text: card.words.t("card.chat")
+        onClicked: card.widget.summon()
+      }
+    }
+    Column {
+      width: parent.width
+      spacing: 0
+
+      Repeater {
+        model: card.widget.openLanes
+        delegate: Item {
+          id: threadRow
+          required property var modelData
+          required property int index
+          readonly property bool urgent: threadRow.modelData.unread === true || threadRow.modelData.failed === true || threadRow.modelData.asking === true
+          readonly property bool showActions: rowHover.hovered && threadRow.modelData.asking !== true
+          width: card.width
+          height: Math.max(threadBody.implicitHeight, threadActions.implicitHeight) + Style.space(8)
+
+          HoverHandler { id: rowHover }
+          Rectangle {
+            visible: threadRow.index > 0
+            anchors.top: parent.top
+            anchors.left: parent.left
+            anchors.right: parent.right
+            height: 1
+            color: Qt.alpha(card.ink, 0.08)
+          }
+          Rectangle {
+            anchors.fill: parent
+            radius: Style.cornerRadius
+            color: rowHover.hovered ? Style.hoverFill : "transparent"
+          }
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: card.widget.openLane(threadRow.modelData.lane)
+          }
+          Plain {
+            id: threadDot
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            text: threadRow.urgent ? "●" : "○"
+            font.pixelSize: Style.font.caption
+            color: threadRow.urgent ? Commons.Color.urgent : card.ink
+            opacity: threadRow.urgent ? 1 : 0.45
+          }
+          Column {
+            id: threadBody
+            anchors.left: threadDot.right
+            anchors.leftMargin: Style.space(6)
+            anchors.right: threadRow.showActions ? threadActions.left : (threadAge.visible ? threadAge.left : parent.right)
+            anchors.rightMargin: Style.space(6)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
+            Plain {
+              width: parent.width
+              text: threadRow.modelData.title || threadRow.modelData.lane
+              font.pixelSize: Style.font.bodySmall
+              font.bold: threadRow.urgent
+              opacity: threadRow.urgent ? 0.95 : 0.85
+            }
+            Plain {
+              visible: (threadRow.modelData.preview || "") !== ""
+              width: parent.width
+              text: threadRow.modelData.preview || ""
+              font.pixelSize: Style.font.caption
+              color: threadRow.modelData.failed ? Commons.Color.urgent : card.ink
+              opacity: threadRow.modelData.failed ? 0.95 : card.faint
+            }
+          }
+          Plain {
+            id: threadAge
+            visible: !threadRow.showActions && (threadRow.modelData.ageText || "") !== ""
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(6)
+            anchors.verticalCenter: parent.verticalCenter
+            text: threadRow.modelData.ageText || ""
+            font.pixelSize: Style.font.caption
+            opacity: card.faint
+          }
+          Row {
+            id: threadActions
+            visible: threadRow.showActions
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(4)
+
+            PillButton {
+              text: card.words.t("card.handoff")
+              onClicked: card.widget.handoffLane(threadRow.modelData.lane)
+            }
+            PillButton {
+              text: "✓"
+              onClicked: card.widget.closeLane(threadRow.modelData.lane)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Pending update banner under its own divider when a newer `ghostd` binary is on disk.
+  Column {
+    visible: card.widget.restartNeeded
+    width: parent.width
+    spacing: Style.space(4)
+
+    PanelSeparator { visible: !card.compact || card.widget.questionText !== "" || card.showWorkingSection || card.widget.openLanes.length > 0; foreground: card.ink }
+    Item {
       width: parent.width
       height: Math.max(restartLine.implicitHeight, restartBtn.visible ? restartBtn.implicitHeight : 0)
 
@@ -454,110 +703,6 @@ Column {
         text: card.words.t("card.restart.button")
         strong: true
         onClicked: card.widget.restart()
-      }
-    }
-  }
-
-  // Dedicated Replies / Waiting section ABOVE For you: lists unread/failed/asking parallel chat lanes
-  // separately from decision-scored external For you items. Clicking a row jumps straight to that lane in ghost-bar.
-  Column {
-    visible: card.widget.unreadLanes.length > 0
-    width: parent.width
-    spacing: Style.space(4)
-
-    PanelSeparator {
-      visible: !card.compact || card.widget.questionText !== "" || card.showRunningRow || card.widget.restartNeeded
-      foreground: card.ink
-    }
-    Item {
-      width: parent.width
-      height: Math.max(repliesTitle.implicitHeight, repliesChatBtn.implicitHeight)
-
-      PanelSectionHeader {
-        id: repliesTitle
-        anchors.left: parent.left
-        anchors.verticalCenter: parent.verticalCenter
-        width: parent.width - repliesChatBtn.width - Style.space(8)
-        text: card.words.tn("card.replies", card.widget.unreadLanes.length).arg(Commons.I18n.formatNumber(card.widget.unreadLanes.length))
-        foreground: card.ink
-        elide: Text.ElideRight
-      }
-      PillButton {
-        id: repliesChatBtn
-        anchors.right: parent.right
-        anchors.verticalCenter: parent.verticalCenter
-        text: card.words.t("card.chat")
-        onClicked: card.widget.summon()
-      }
-    }
-    Column {
-      width: parent.width
-      spacing: 0
-
-      Repeater {
-        model: card.widget.unreadLanes
-        delegate: Item {
-          id: replyRow
-          required property var modelData
-          required property int index
-          width: card.width
-          height: replyBody.implicitHeight + Style.space(8)
-
-          Rectangle {
-            visible: replyRow.index > 0
-            anchors.top: parent.top
-            anchors.left: parent.left
-            anchors.right: parent.right
-            height: 1
-            color: Qt.alpha(card.ink, 0.08)
-          }
-          Rectangle {
-            anchors.fill: parent
-            radius: Style.cornerRadius
-            color: replyMouse.containsMouse ? Style.hoverFill : "transparent"
-          }
-          Plain {
-            id: replyDot
-            anchors.left: parent.left
-            anchors.leftMargin: Style.space(4)
-            anchors.verticalCenter: parent.verticalCenter
-            text: "●"
-            font.pixelSize: Style.font.caption
-            color: Commons.Color.urgent
-          }
-          Column {
-            id: replyBody
-            anchors.left: replyDot.right
-            anchors.leftMargin: Style.space(6)
-            anchors.right: parent.right
-            anchors.rightMargin: Style.space(4)
-            anchors.verticalCenter: parent.verticalCenter
-            spacing: Style.space(1)
-
-            Plain {
-              width: parent.width
-              text: replyRow.modelData.title || replyRow.modelData.lane
-              font.pixelSize: Style.font.bodySmall
-              font.bold: true
-              opacity: 0.95
-            }
-            Plain {
-              visible: (replyRow.modelData.preview || "") !== ""
-              width: parent.width
-              text: replyRow.modelData.preview || ""
-              font.pixelSize: Style.font.caption
-              color: replyRow.modelData.failed ? Commons.Color.urgent : card.ink
-              opacity: replyRow.modelData.failed ? 0.95 : card.faint
-            }
-          }
-          MouseArea {
-            id: replyMouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: card.widget.openLane(replyRow.modelData.lane)
-          }
-        }
       }
     }
   }

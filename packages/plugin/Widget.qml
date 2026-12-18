@@ -6,8 +6,9 @@
 // the file: nothing here polls the daemon. A file gone old means the daemon is gone.
 //
 // Left click summons ghost-bar (opening directly to any unread reply, error,
-// or open question). Hovering when replies, a question, or an update wait opens
-// the compact popover. Right click opens the Ghost settings card (Card.qml).
+// or open question). Hovering when Ghost is working (1+ parallel runs), has an
+// open question, has open threads (unread or unexpired and not yet handed off),
+// or has an update ready opens the compact popover. Right click opens settings.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -63,6 +64,7 @@ BarWidget {
   readonly property string doing: fresh ? clipped(said.doing, lineLength) : ""
   readonly property bool unread: fresh && said.unread === true
   readonly property int unreadCount: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.unreadCount) || (unread ? 1 : 0)))) : 0
+  readonly property int openLanesCount: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.openLanesCount) || (unread ? unreadCount : 0)))) : 0
   readonly property bool failed: fresh && said.failed === true
   // The ghostd binary on disk is newer than the running daemon.
   readonly property bool restartNeeded: fresh && said.restartNeeded === true
@@ -214,20 +216,21 @@ BarWidget {
   }
 
   // The card, open or not; the shell closes it by close() on a click
-  // anywhere else. `hoverPreview` shows the compact popover (unread replies,
-  // questions, update notice).
+  // anywhere else. `hoverPreview` shows the compact popover (working parallel
+  // runs, open questions, open/unhanded-off threads, and update notice).
   property bool popupOpen: false
   property bool hoverPreview: false
-  readonly property bool hasHoverContent: fresh && (questionText !== "" || unread || failed || restartNeeded)
+  readonly property bool hasHoverContent: fresh && (running || questionText !== "" || unread || failed || openLanesCount > 0 || restartNeeded)
   function close() {
     hoverOpenTimer.stop()
     hoverCloseTimer.stop()
     popupOpen = false
     hoverPreview = false
   }
-  // Unread/asking parallel lanes (excluding the foreground question already shown inline) and in-flight question context,
+  // Live parallel runs (`workingLanes`), open/waiting threads (`openLanes`), and in-flight question context,
   // loaded on demand from `ghost status --json` (state.json carries no message prose).
-  property var unreadLanes: []
+  property var workingLanes: []
+  property var openLanes: []
   property string questionSaid: ""
   property var questionDrafts: []
   property bool reachPending: false
@@ -247,21 +250,41 @@ BarWidget {
     questionDrafts = []
     if (questionId !== "" && popupOpen) refreshStatus(true)
   }
+  onRunningChanged: {
+    if (!running) workingLanes = []
+    if (popupOpen) refreshStatus(true)
+  }
+  onRunningCountChanged: {
+    if (popupOpen) refreshStatus(true)
+  }
+  onDoingChanged: {
+    if (popupOpen && running) refreshStatus(false)
+  }
   onUnreadChanged: {
-    if (!unread && !failed) unreadLanes = []
+    if (popupOpen) refreshStatus(true)
+  }
+  onOpenLanesCountChanged: {
+    if (openLanesCount === 0 && !unread && !failed) openLanes = []
     else if (popupOpen) refreshStatus(true)
   }
   onFailedChanged: {
-    if (!unread && !failed) unreadLanes = []
-    else if (popupOpen) refreshStatus(true)
+    if (popupOpen) refreshStatus(true)
+  }
+  // While the card is open and turns are actively running, refresh live `doing` text across parallel runs.
+  Timer {
+    id: liveWorkTimer
+    interval: 1500
+    repeat: true
+    running: root.popupOpen && root.running && root.fresh
+    onTriggered: root.refreshStatus(true)
   }
   // Whether a phone can reach the ghost is asked of it when the full card
-  // opens (or unread lanes when unread/failed/asking), never on a timer.
+  // opens (or live lanes when hovering), never on an idle background timer.
   property var reach: null
   onPopupOpenChanged: {
     if (popupOpen && fresh) {
       if (hoverPreview) {
-        if (unread || failed || questionText !== "") refreshStatus(false)
+        if (running || unread || failed || openLanesCount > 0 || questionText !== "") refreshStatus(false)
       } else {
         if (!reaching.running && (lastStatusAtMs === 0 || (Date.now() - lastStatusAtMs) >= 1000)) reach = null
         refreshStatus(false)
@@ -303,7 +326,7 @@ BarWidget {
       hoverCloseTimer.stop()
       if (!root.popupOpen && root.hasHoverContent) {
         if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
-        if (root.unread || root.failed || root.questionText !== "") root.refreshStatus(false)
+        if (root.running || root.unread || root.failed || root.openLanesCount > 0 || root.questionText !== "") root.refreshStatus(false)
         hoverOpenTimer.restart()
       }
     } else {
@@ -497,11 +520,18 @@ BarWidget {
     if (nl > 0 && nl < 240) tail = tail.slice(nl + 1).trimStart()
     return "\u2026" + tail
   }
-  function parseReplies(status) {
+  function formatAge(secs) {
+    var s = Math.max(0, Math.floor(Number(secs) || 0))
+    if (s < 60) return "now"
+    if (s < 3600) return Math.floor(s / 60) + "m"
+    return Math.floor(s / 3600) + "h"
+  }
+  function parseLanes(status) {
     var conv = status && typeof status.conversation === "object" && status.conversation ? status.conversation : {}
     var active = Array.isArray(conv.activeLanes) ? conv.activeLanes : []
     var activeSet = {}
-    var rows = []
+    var working = []
+    var open = []
     var saidForQuestion = ""
     var draftsForQuestion = []
     for (var i = 0; i < active.length; i++) {
@@ -509,49 +539,67 @@ BarWidget {
       var lid = root.cleanLaneId(a.lane)
       if (lid === "") continue
       activeSet[lid] = true
-      if (a.question && typeof a.question === "object") {
-        var qid = root.clipped(a.question.id, 128)
-        // Skip the foreground question already rendered inline in the "It asks" card; capture its in-flight prose/drafts instead.
-        if (qid !== "" && qid === root.questionId) {
-          saidForQuestion = root.formatQuestionContext(typeof a.questionSaid === "string" ? a.questionSaid : (a.said || ""))
-          var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (a.draft && typeof a.draft === "object" ? [a.draft] : [])
-          for (var k = 0; k < rawDrafts.length; k++) {
-            var d = rawDrafts[k] && typeof rawDrafts[k] === "object" ? rawDrafts[k] : null
-            if (!d) continue
-            var dApp = String(d.app || "").trim()
-            var dId = String(d.id || "").trim()
-            var dText = root.clipped(d.text || "", root.contextLength)
-            if (["wacli", "tgcli", "sigcli", "cloudmail", "icloud"].indexOf(dApp) >= 0 && dId !== "" && dId.length <= 1000 && !dId.startsWith("-") && !/[\x00-\x1f\x7f]/.test(dId) && dText !== "") {
-              draftsForQuestion.push({ app: dApp, id: dId, title: root.clipped(d.title || dApp, 80), text: dText })
-            }
+      var qObj = a.question && typeof a.question === "object" ? a.question : null
+      var qid = qObj ? root.clipped(qObj.id, 128) : ""
+      var isForegroundQuestion = qid !== "" && qid === root.questionId
+      if (isForegroundQuestion) {
+        saidForQuestion = root.formatQuestionContext(typeof a.questionSaid === "string" ? a.questionSaid : (a.said || ""))
+        var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (a.draft && typeof a.draft === "object" ? [a.draft] : [])
+        for (var k = 0; k < rawDrafts.length; k++) {
+          var d = rawDrafts[k] && typeof rawDrafts[k] === "object" ? rawDrafts[k] : null
+          if (!d) continue
+          var dApp = String(d.app || "").trim()
+          var dId = String(d.id || "").trim()
+          var dText = root.clipped(d.text || "", root.contextLength)
+          if (["wacli", "tgcli", "sigcli", "cloudmail", "icloud"].indexOf(dApp) >= 0 && dId !== "" && dId.length <= 1000 && !dId.startsWith("-") && !/[\x00-\x1f\x7f]/.test(dId) && dText !== "") {
+            draftsForQuestion.push({ app: dApp, id: dId, title: root.clipped(d.title || dApp, 80), text: dText })
           }
-          continue
         }
-        rows.push({
+        // Keep a lone foreground question inline only; if other parallel runs are active, show them in Working.
+        continue
+      }
+      if (qObj) {
+        open.push({
           lane: lid,
           title: root.clipped(a.asked || lid, 80),
-          preview: root.clipped(a.question.text || strings.t("state.asking"), 120),
+          preview: root.clipped(qObj.text || strings.t("state.asking"), 120),
+          unread: true,
           failed: false,
-          asking: true
+          asking: true,
+          ageText: ""
         })
+        continue
       }
+      var followCount = Array.isArray(a.followUp) ? a.followUp.length : 0
+      working.push({
+        lane: lid,
+        asked: root.clipped(a.asked || lid, 80),
+        doing: root.clipped(a.doing || "", 120),
+        queued: followCount
+      })
     }
-    var unreadList = Array.isArray(conv.unreadLanes) ? conv.unreadLanes : []
-    for (var j = 0; j < unreadList.length; j++) {
-      var u = unreadList[j] && typeof unreadList[j] === "object" ? unreadList[j] : {}
+    var rawOpen = Array.isArray(conv.openLanes) ? conv.openLanes : (Array.isArray(conv.unreadLanes) ? conv.unreadLanes : [])
+    var seenOpen = {}
+    for (var j = 0; j < rawOpen.length; j++) {
+      var u = rawOpen[j] && typeof rawOpen[j] === "object" ? rawOpen[j] : {}
       var ulid = root.cleanLaneId(u.lane)
-      if (ulid === "" || activeSet[ulid]) continue
-      rows.push({
+      if (ulid === "" || activeSet[ulid] || seenOpen[ulid]) continue
+      seenOpen[ulid] = true
+      var isUnread = u.unread === undefined ? true : (u.unread === true)
+      open.push({
         lane: ulid,
         title: root.clipped(u.title || ulid, 80),
         preview: root.clipped(u.preview || "", 120),
+        unread: isUnread,
         failed: u.failed === true,
-        asking: false
+        asking: false,
+        ageText: typeof u.ageSecs === "number" ? root.formatAge(u.ageSecs) : ""
       })
     }
     root.questionSaid = saidForQuestion
     root.questionDrafts = draftsForQuestion
-    root.unreadLanes = rows
+    root.workingLanes = working
+    root.openLanes = open
   }
   Process {
     id: reaching
@@ -574,12 +622,13 @@ BarWidget {
             host: root.clipped(remote.hostname, 253),
             link: /^https:\/\//.test(String(app.url || "")) ? root.clipped(app.url, 400) : ""
           }
-          root.parseReplies(status)
+          root.parseLanes(status)
         } catch (e) {
           root.reach = { on: false, host: "", link: "" }
           root.questionSaid = ""
           root.questionDrafts = []
-          root.unreadLanes = []
+          root.workingLanes = []
+          root.openLanes = []
         }
       }
     }
@@ -634,8 +683,46 @@ BarWidget {
     openingDraft.command = [dApp, "open", dId]
     openingDraft.running = true
   }
-  Process { id: stopping; command: ["ghost", "stop", "-q"] }
-  function stop() { stopping.running = true }
+  Process { id: stopping }
+  function stop() {
+    stopping.running = false
+    stopping.command = ["ghost", "stop", "-q"]
+    stopping.running = true
+  }
+  function stopAll() {
+    stopping.running = false
+    stopping.command = ["ghost", "stop", "-q", "--all"]
+    stopping.running = true
+  }
+  function stopLane(laneId) {
+    var clean = cleanLaneId(laneId)
+    if (clean === "") return
+    stopping.running = false
+    stopping.command = ["ghost", "stop", "-q", "--lane", clean]
+    stopping.running = true
+  }
+  Process {
+    id: laneAction
+    onExited: if (root.popupOpen && root.fresh) root.refreshStatus(true)
+  }
+  function closeLane(laneId) {
+    var clean = cleanLaneId(laneId)
+    if (clean === "" || laneAction.running) return
+    var kept = []
+    for (var i = 0; i < openLanes.length; i++) if (openLanes[i].lane !== clean) kept.push(openLanes[i])
+    openLanes = kept
+    laneAction.command = ["ghost", "lane", "close", "-q", "--", clean]
+    laneAction.running = true
+  }
+  function handoffLane(laneId) {
+    var clean = cleanLaneId(laneId)
+    if (clean === "" || laneAction.running) return
+    var kept = []
+    for (var i = 0; i < openLanes.length; i++) if (openLanes[i].lane !== clean) kept.push(openLanes[i])
+    openLanes = kept
+    laneAction.command = ["ghost", "lane", "handoff", "-q", "--", clean]
+    laneAction.running = true
+  }
   Process { id: restarting; command: ["systemctl", "--user", "restart", "ghostd.service"] }
   function restart() {
     close()

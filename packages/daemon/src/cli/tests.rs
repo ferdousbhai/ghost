@@ -680,7 +680,10 @@ fn prints_the_usage_screen_with_no_verb() {
     // Every summary starts in one column, two spaces past the longest usage.
     let widest = commands().iter().map(|command| command.doc.usage.chars().count()).max().unwrap();
     assert!(
-        bare.stdout.contains(&format!("\n  {:<widest$}  Stop the running turn (or all running turns with --all).\n", "stop [--all] [--json] [-q]")),
+        bare.stdout.contains(&format!(
+            "\n  {:<widest$}  Stop the running turn, one specific lane, or all running turns with --all.\n",
+            "stop [--lane <id>] [--all] [--json] [-q]"
+        )),
         "{}",
         bare.stdout
     );
@@ -691,7 +694,7 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "show", "archive", "new", "answer", "instructions", "status", "use", "model", "decide", "help"]);
+    assert_eq!(verbs, ["say", "stop", "lane", "show", "archive", "new", "answer", "instructions", "status", "use", "model", "decide", "help"]);
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -719,7 +722,7 @@ fn refuses_a_malformed_verb_before_asking_the_daemon_anything() {
         assert_eq!(result.code, 2, "{args:?}: {}", result.stderr);
     }
     assert!(daemon.seen().is_empty());
-    assert_eq!(daemon.run(&["stop", "now"]).stderr, "ghost: Usage: ghost stop [--all] [--json] [-q]\n");
+    assert_eq!(daemon.run(&["stop", "now"]).stderr, "ghost: Usage: ghost stop [--lane <id>] [--all] [--json] [-q]\n");
     assert_eq!(daemon.run(&["say"]).stderr, "ghost: Message text cannot be empty.\n");
     assert_eq!(daemon.run(&["instructions", "edit"]).stderr, "ghost: ghost instructions takes `show` or `set <file>`\n");
     assert_eq!(daemon.run(&["show", "--limit", "many"]).stderr, "ghost: --limit must be a whole number.\n");
@@ -1970,4 +1973,35 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
     // Validation errors fail offline with exit 2.
     assert_eq!(daemon.run(&["decide", "--question", "Pick?", "--choice", "only=one"]).code, 2);
     assert_eq!(daemon.run(&["decide", "model", "bad"]).code, 2);
+}
+
+#[test]
+fn lane_and_targeted_stop_cli_round_trip() {
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "GET /api/conversation" => responder.json(
+            200,
+            &json!({
+                "activeLanes": [{ "lane": "l2", "asked": "Refactor auth", "doing": "Running tests" }],
+                "openLanes": [{ "lane": "main", "title": "Flights", "preview": "ANA tomorrow", "unread": false, "failed": false }]
+            }),
+        ),
+        "POST /api/conversation/stop" => responder.json(200, &json!({ "stopped": true })),
+        "POST /api/conversation/lanes/close" => responder.json(200, &json!({ "ok": true, "lane": "main", "closed": true })),
+        "POST /api/conversation/lanes/handoff" => responder.json(202, &json!({ "ok": true, "lane": "main", "started": true })),
+        _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "No." } })),
+    });
+
+    let listed = daemon.run(&["lane"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    assert!(listed.stdout.contains("Refactor auth") && listed.stdout.contains("Flights"), "{}", listed.stdout);
+    assert_eq!(daemon.run(&["stop", "--lane", "l2", "-q"]).code, 0);
+    assert_eq!(daemon.run(&["lane", "close", "main", "-q"]).code, 0);
+    assert_eq!(daemon.run(&["lane", "close", "main", "--reopen", "-q"]).code, 0);
+    assert_eq!(daemon.run(&["lane", "handoff", "main", "-q"]).code, 0);
+
+    let reqs = daemon.requests();
+    assert!(reqs.contains(&sent("POST /api/conversation/stop", json!({ "lane": "l2" }))));
+    assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main" }))));
+    assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "reopen": true }))));
+    assert!(reqs.contains(&sent("POST /api/conversation/lanes/handoff", json!({ "lane": "main" }))));
 }
