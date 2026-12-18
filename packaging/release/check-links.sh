@@ -10,9 +10,10 @@ set -euo pipefail
 # <glibc>, loads where it was built and nowhere else.
 #
 # A library may be linked only if it is named here, which is a decision: its
-# name must be the same on every ring. glibc, GTK with what it is made of, and
-# libcurl, which is libcurl.so.4 whichever OpenSSL it was itself built with.
-allowed='libc.so.6 libm.so.6 libgcc_s.so.1 libcurl.so.4
+# name must be the same on every ring. glibc, GTK with what it is made of,
+# libcurl (libcurl.so.4 whichever OpenSSL it was itself built with), and
+# libsqlite3 (libsqlite3.so.0 for the rebuildable archive FTS5 index).
+allowed='libc.so.6 libm.so.6 libgcc_s.so.1 libcurl.so.4 libsqlite3.so.0
 libglib-2.0.so.0 libgobject-2.0.so.0 libgio-2.0.so.0
 libgtk-4.so.1 libgtk4-layer-shell.so.0 libpango-1.0.so.0 libpangocairo-1.0.so.0
 libcairo.so.2 libcairo-gobject.so.2 libgdk_pixbuf-2.0.so.0 libgraphene-1.0.so.0 libharfbuzz.so.0'
