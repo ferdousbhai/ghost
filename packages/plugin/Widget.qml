@@ -751,15 +751,6 @@ BarWidget {
     laneAction.command = ["ghost", "lane", "close", "-q", "--", clean]
     laneAction.running = true
   }
-  function handoffLane(laneId) {
-    var clean = cleanLaneId(laneId)
-    if (clean === "" || laneAction.running) return
-    var kept = []
-    for (var i = 0; i < openLanes.length; i++) if (openLanes[i].lane !== clean) kept.push(openLanes[i])
-    openLanes = kept
-    laneAction.command = ["ghost", "lane", "handoff", "-q", "--", clean]
-    laneAction.running = true
-  }
   Process { id: restarting; command: ["systemctl", "--user", "restart", "ghostd.service"] }
   function restart() {
     close()

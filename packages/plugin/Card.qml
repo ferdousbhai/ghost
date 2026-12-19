@@ -541,8 +541,8 @@ Column {
     }
   }
 
-  // Open threads: every thread that has not been closed/handed off yet and has not expired (plus any unread/failed/asking thread).
-  // Click opens that thread in ghost-bar; hovering a row reveals 1-click Hand off (flush to Notes/Reminders & close) and ✓ (close now).
+  // Open threads: every thread that has not been closed yet and has not expired (plus any unread/failed/asking thread).
+  // Click opens that thread in ghost-bar; hovering a row reveals 1-click ✓ (closes immediately, with ghost-decision handling any needed handoff in the background).
   Column {
     visible: card.widget.openLanes.length > 0
     width: parent.width
@@ -660,10 +660,6 @@ Column {
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(4)
 
-            PillButton {
-              text: card.words.t("card.handoff")
-              onClicked: card.widget.handoffLane(threadRow.modelData.lane)
-            }
             PillButton {
               text: "✓"
               onClicked: card.widget.closeLane(threadRow.modelData.lane)

@@ -1116,7 +1116,6 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/conversation/sessions/:id", &["DELETE"]),
     ("/api/conversation/stop", &["POST"]),
     ("/api/conversation/lanes/close", &["POST"]),
-    ("/api/conversation/lanes/handoff", &["POST"]),
     ("/api/conversation/answer", &["POST"]),
     ("/api/conversation/queue", &["GET", "POST"]),
     ("/api/conversation/steer", &["POST"]),
@@ -2061,16 +2060,19 @@ fn caps_parallel_lanes_at_max_running_and_routes_concurrent_questions_by_id() {
 }
 
 #[test]
-fn open_threads_stay_visible_until_closed_or_handed_off() {
+fn open_threads_stay_visible_until_closed_and_close_runs_decision_gated_handoff() {
     let gate = Gate::default();
     let daemon = Daemon::answering(vec![
         says("First answer."),
-        says("Second thread answer."),
-        FakeTurn { gate: Some(gate.clone()), ..says("Saved follow-up to Notes/Auth.md.") },
+        says("We should standardize on Workers Assets and migrate docs next week."),
+        FakeTurn { gate: Some(gate.clone()), ..says("Saved decision to Notes/Arch.md.") },
     ]);
 
     assert_eq!(daemon.post_turn(&turn_body("Refactor auth")).events().last(), Some(&json!({ "type": "done" })));
-    assert_eq!(daemon.post_turn(&json!({ "prompt": "Check flights", "aside": true })).events().last(), Some(&json!({ "type": "done" })));
+    assert_eq!(
+        daemon.post_turn(&json!({ "prompt": "Cloudflare Pages vs Workers?", "aside": true })).events().last(),
+        Some(&json!({ "type": "done" }))
+    );
     daemon.wait_settled();
 
     // Mark everything read: unread clears, but both unexpired threads stay in `openLanes`.
@@ -2079,9 +2081,14 @@ fn open_threads_stay_visible_until_closed_or_handed_off() {
     assert_eq!(conv["unread"], json!(false));
     assert_eq!(conv["openLanes"].as_array().unwrap().len(), 2);
 
-    // 1. Direct close drops `main` from `openLanes`; reopen restores it.
-    let closed = daemon.post("/api/conversation/lanes/close", &json!({ "lane": "main" }));
+    // Removed manual handoff route returns 404.
+    assert_eq!(daemon.post("/api/conversation/lanes/handoff", &json!({ "lane": "l2" })).status, 404);
+
+    // 1. Direct close with `handoff: false` drops `main` without consulting decision model; reopen restores it.
+    daemon.host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
+    let closed = daemon.post("/api/conversation/lanes/close", &json!({ "lane": "main", "handoff": false }));
     assert_eq!((closed.status, closed.json()), (200, json!({ "ok": true, "lane": "main", "closed": true })));
+    assert_eq!(daemon.fake.decision_calls(), 0);
     let after_close = daemon.conversation();
     assert_eq!(after_close["openLanes"].as_array().unwrap().len(), 1);
     assert_eq!(after_close["openLanes"][0]["lane"], "l2");
@@ -2090,10 +2097,38 @@ fn open_threads_stay_visible_until_closed_or_handed_off() {
     assert_eq!((reopened.status, reopened.json()), (200, json!({ "ok": true, "lane": "main", "closed": false })));
     assert_eq!(daemon.conversation()["openLanes"].as_array().unwrap().len(), 2);
 
-    // 2. Handoff runs a detached wrap-up turn on `l2`, showing under `activeLanes` while running,
-    // refusing close while running (409), and auto-closing `l2` once the handoff completes cleanly.
-    let handoff = daemon.post("/api/conversation/lanes/handoff", &json!({ "lane": "l2" }));
-    assert_eq!((handoff.status, handoff.json()), (202, json!({ "ok": true, "lane": "l2", "started": true })));
+    // 2. When ghost-decision says `drop`, closing `main` runs 0 wrap-up turns.
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": { "handoff": { "choice": "drop", "probabilities": { "handoff": 0.12, "drop": 0.88 }, "confidence": 0.88 } }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    assert_eq!(daemon.post("/api/conversation/lanes/close", &json!({ "lane": "main" })).status, 200);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while daemon.fake.decision_calls() < 1 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(daemon.fake.decision_calls(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(daemon.fake.calls().len(), 2, "drop decision must not launch a wrap-up turn");
+
+    // 3. When ghost-decision says `handoff` (p >= 0.60), closing `l2` immediately returns 200 and
+    // triggers a silent background wrap-up turn that keeps `l2` closed and read when done.
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": { "handoff": { "choice": "handoff", "probabilities": { "handoff": 0.91, "drop": 0.09 }, "confidence": 0.91 } }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let closed_l2 = daemon.post("/api/conversation/lanes/close", &json!({ "lane": "l2" }));
+    assert_eq!((closed_l2.status, closed_l2.json()), (200, json!({ "ok": true, "lane": "l2", "closed": true })));
     daemon.fake.wait_for_calls(3);
     let mid = daemon.conversation();
     assert_eq!(mid["runningCount"], 1);
@@ -2106,8 +2141,90 @@ fn open_threads_stay_visible_until_closed_or_handed_off() {
     let final_conv = daemon.conversation();
     assert_eq!(final_conv["runningCount"], 0);
     assert_eq!(final_conv["unread"], json!(false));
-    let remaining: Vec<&str> = final_conv["openLanes"].as_array().unwrap().iter().filter_map(|l| l["lane"].as_str()).collect();
-    assert_eq!(remaining, vec!["main"]);
+    assert!(final_conv["openLanes"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn idle_expiry_handoff_respects_read_state_privacy_boundary_and_runs_once() {
+    let daemon = Daemon::answering(vec![
+        says("Local tax deadline is Jan 15."),
+        says("Unread thread reply."),
+        says("Saved Jan 15 deadline to Reminders/Bills.md."),
+    ]);
+    daemon.fake.set_local_available(true);
+
+    // 1. Create a Local-routed lane (`main`) via local decision model.
+    daemon.host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": { "route": { "choice": "local", "probabilities": { "local": 0.95, "cloud": 0.05 }, "confidence": 0.95 } }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    assert_eq!(daemon.post_turn(&turn_body("Check my tax filing deadline")).events().last(), Some(&json!({ "type": "done" })));
+    assert_eq!(daemon.fake.calls()[0].route, crate::turn::RoutePreference::Local);
+
+    // 2. Create a second lane (`l2`) that stays UNREAD.
+    assert_eq!(daemon.post_turn(&json!({ "prompt": "Quick unread question", "aside": true })).events().last(), Some(&json!({ "type": "done" })));
+    daemon.wait_settled();
+
+    // Mark ONLY `main` read; leave `l2` unread.
+    assert_eq!(daemon.put("/api/conversation/read", &json!({ "lane": "main", "openedAt": crate::clock::now_ms() })).status, 200);
+
+    // Age both lanes past 4h (`LANE_IDLE_EXPIRY_MS`).
+    let expired_at = crate::clock::now_ms() - crate::lanes::LANE_IDLE_EXPIRY_MS - 60_000;
+    daemon.host.set_lane_updated_at_for_test("main", expired_at);
+    daemon.host.set_lane_updated_at_for_test("l2", expired_at);
+
+    // Privacy check: switching to a CLOUD decision model must NOT send the `Local` lane to cloud.
+    let before_cloud = daemon.fake.decision_calls();
+    daemon.host.choose_decision(Some("google/gemini-decision-2".into()));
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "google/gemini-decision-2".into(),
+        cloud: true,
+        results: vec![json!({
+            "ok": true,
+            "answers": { "handoff": { "choice": "handoff", "probabilities": { "handoff": 0.95, "drop": 0.05 }, "confidence": 0.95 } }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    daemon.host.sweep_expired_lanes_for_handoff();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(daemon.fake.decision_calls(), before_cloud, "cloud decision model must never inspect a Local lane");
+    assert_eq!(daemon.fake.calls().len(), 2, "unread l2 must not be swept and Local main must fail closed on cloud decider");
+
+    // Switch back to the LOCAL decision model (without touching `main`):
+    // sweep must pick up untouched read `main`, preserve `RoutePreference::Local`, and skip unread `l2`.
+    daemon.host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
+    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": { "handoff": { "choice": "handoff", "probabilities": { "handoff": 0.92, "drop": 0.08 }, "confidence": 0.92 } }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    daemon.host.sweep_expired_lanes_for_handoff();
+    daemon.fake.wait_for_calls(3);
+    daemon.wait_settled();
+    let handoff_call = &daemon.fake.calls()[2];
+    assert_eq!(handoff_call.lane, "main");
+    assert_eq!(handoff_call.route, crate::turn::RoutePreference::Local, "Local lane handoff must stay Local");
+
+    // Second sweep must be a no-op (main already checked, l2 still unread).
+    let calls_after = daemon.fake.decision_calls();
+    daemon.host.sweep_expired_lanes_for_handoff();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert_eq!(daemon.fake.decision_calls(), calls_after);
+    assert_eq!(daemon.fake.calls().len(), 3);
+    // Unread `l2` stays visible in openLanes; `main` stays silently closed & read.
+    let conv = daemon.conversation();
+    let open_ids: Vec<&str> = conv["openLanes"].as_array().unwrap().iter().filter_map(|l| l["lane"].as_str()).collect();
+    assert_eq!(open_ids, vec!["l2"]);
 }
 
 #[test]

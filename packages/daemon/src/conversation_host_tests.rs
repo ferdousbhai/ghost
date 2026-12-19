@@ -2212,7 +2212,7 @@ fn lanes_audit_captures_routing_overrides_and_wipes_on_delete_conversation() {
     assert_eq!(after_t2[0].chosen_lane, "new");
 
     // Immediately closing the newly auto-opened lane tags `override_lane` (`closed_new_lane`).
-    host.close_lane("l2", false).unwrap();
+    host.close_lane("l2", false, false).unwrap();
     let after_close = host.lane_decision_audit();
     assert_eq!(after_close[0].outcome.as_deref(), Some("override_lane"));
     assert_eq!(after_close[0].override_reason.as_deref(), Some("closed_new_lane"));

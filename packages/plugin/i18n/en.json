@@ -16,7 +16,6 @@
   "card.stop.all": "Stop all",
   "card.queued": "+%1 queued",
   "card.threads": { "one": "1 open thread", "other": "%1 open threads" },
-  "card.handoff": "Hand off",
   "card.chat": "Chat",
   "card.away": "ghostd is not running: systemctl --user start ghostd",
   "card.question": "It asks",

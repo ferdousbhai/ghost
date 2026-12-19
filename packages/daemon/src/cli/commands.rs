@@ -375,8 +375,8 @@ pub fn stop_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost lane [list | close <id> [--reopen] | handoff <id>]`: inspect working/open threads,
-/// close/reopen one immediately, or run a wrap-up handoff turn that saves durable notes and closes it.
+/// `ghost lane [list | close <id> [--reopen | --no-handoff]]`: inspect working/open threads,
+/// or close/reopen one (closing triggers a background decision-gated handoff unless `--no-handoff`).
 pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
     let action = ctx.parsed.positionals.first().cloned().unwrap_or_else(|| "list".to_string());
     let target = ctx.parsed.positionals.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -432,9 +432,15 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
                 return Err(CliError::usage("lane must be a valid lane identifier."));
             }
             let reopen = ctx.parsed.boolean("reopen");
+            let no_handoff = ctx.parsed.boolean("no-handoff");
+            if reopen && no_handoff {
+                return Err(CliError::usage("Use either --reopen or --no-handoff, not both."));
+            }
             let mut body = json!({ "lane": lane });
             if reopen {
                 body["reopen"] = Value::Bool(true);
+            } else if no_handoff {
+                body["handoff"] = Value::Bool(false);
             }
             let response = ctx.request("POST", "/api/conversation/lanes/close", Some(&body))?;
             ctx.emit(&response, || {
@@ -442,18 +448,7 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
             });
             Ok(EXIT_SUCCESS)
         }
-        "handoff" => {
-            let Some(lane) = target else {
-                return Err(CliError::usage("ghost lane handoff requires a lane id (see `ghost lane list`)."));
-            };
-            if !crate::lanes::is_valid_lane_id(&lane) {
-                return Err(CliError::usage("lane must be a valid lane identifier."));
-            }
-            let response = ctx.request("POST", "/api/conversation/lanes/handoff", Some(&json!({ "lane": lane })))?;
-            ctx.emit(&response, || Rendered::Secondary(format!("Handing off thread {lane}…\n")));
-            Ok(EXIT_SUCCESS)
-        }
-        other => Err(CliError::usage(format!("Unknown lane action \"{other}\": use list, close <id>, or handoff <id>."))),
+        other => Err(CliError::usage(format!("Unknown lane action \"{other}\": use list or close <id>."))),
     }
 }
 

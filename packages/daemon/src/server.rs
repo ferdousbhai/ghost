@@ -130,7 +130,6 @@ enum Route {
     SessionDelete(String),
     Stop,
     LaneClose,
-    LaneHandoff,
     Answer,
     QueueGet,
     QueuePost,
@@ -205,7 +204,6 @@ routes! {
     ["api", "conversation", "sessions", :id] => { "DELETE" => Matched::SessionDelete(id) },
     ["api", "conversation", "stop"] => { "POST" => Matched::Found(Route::Stop) },
     ["api", "conversation", "lanes", "close"] => { "POST" => Matched::Found(Route::LaneClose) },
-    ["api", "conversation", "lanes", "handoff"] => { "POST" => Matched::Found(Route::LaneHandoff) },
     ["api", "conversation", "answer"] => { "POST" => Matched::Found(Route::Answer) },
     ["api", "conversation", "queue"] => { "GET" => Matched::Found(Route::QueueGet), "POST" => Matched::Found(Route::QueuePost) },
     ["api", "conversation", "steer"] => { "POST" => Matched::Found(Route::SteerPost) },
@@ -707,15 +705,9 @@ impl Shared {
                 let body = context.body()?;
                 let lane = optional_lane_field(&body, "lane")?.ok_or_else(|| GhostError::invalid("\"lane\" must be a non-empty lane identifier."))?;
                 let reopen = body.get("reopen").and_then(Value::as_bool).unwrap_or(false);
-                host.close_lane(&lane, reopen)?;
+                let handoff = body.get("handoff").and_then(Value::as_bool).unwrap_or(true);
+                host.close_lane(&lane, reopen, handoff)?;
                 ok(json!({ "ok": true, "lane": lane, "closed": !reopen }))
-            }
-            Route::LaneHandoff => {
-                let body = context.body()?;
-                let lane = optional_lane_field(&body, "lane")?.ok_or_else(|| GhostError::invalid("\"lane\" must be a non-empty lane identifier."))?;
-                let admission = host.handoff_lane(&lane)?;
-                std::thread::spawn(move || admission.run(Arc::new(|_| {})));
-                Ok(Reply::Json(202, json!({ "ok": true, "lane": lane, "started": true })))
             }
             Route::Answer => {
                 let body = context.body()?;
