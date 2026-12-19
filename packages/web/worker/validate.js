@@ -54,7 +54,7 @@ export const MODELS = {
   "ghost-agent-4b": {
     id: "ghost-agent-4b",
     name: "Ghost Agent 4B",
-    summary: "Local 5-tool personal assistant (~2.4 GiB Q4_K_M or ~4.0 GiB Q8_0).",
+    summary: "Local 3-tool personal assistant (~2.4 GiB Q4_K_M or ~4.0 GiB Q8_0).",
     baseModel: "Qwen/Qwen3-4B-Instruct-2507",
     repoUrl: "https://github.com/ferdousbhai/ghost-agent.git",
     defaultQuant: "Q4_K_M",

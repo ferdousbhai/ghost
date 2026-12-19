@@ -1,5 +1,5 @@
 //! Multi-runtime conversational answerer:
-//! routes each pass across the pure-Rust local five-tool agent
+//! routes each pass across the pure-Rust local three-tool agent
 //! ([`LocalBackend`]: `omarchy-local-ai` or standalone `llama.cpp`) and
 //! Omarchy's installed agent CLIs — `agy` ACP ([`AgyBackend`]), Claude Code
 //! `stream-json` ([`ClaudeBackend`]), and Codex `app-server`
@@ -170,7 +170,7 @@ pub fn has_any_model(env: &Env, home: &Path) -> bool {
     LocalBackend::new(env.clone(), home.to_path_buf()).answering(LocalChoice::Auto, None).is_some()
 }
 
-/// Composes the local five-tool backend, `agy` ACP, Claude Code `stream-json`,
+/// Composes the local three-tool backend, `agy` ACP, Claude Code `stream-json`,
 /// Codex `app-server`, Omarchy quota tracking, and the pure-Rust decision engine.
 pub struct GhostAnswerer {
     env: Env,

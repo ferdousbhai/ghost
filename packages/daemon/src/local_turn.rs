@@ -1,9 +1,22 @@
 //! Pure-Rust local conversational agent:
 //! streams OpenAI-compatible `/chat/completions` over `http::send` (`libcurl`
 //! TLS for paired tailnet models + plain TCP for loopback `omarchy-local-ai`
-//! and standalone `llama.cpp` servers) with five native tools (`bash`,
-//! `read_file`, `edit_file`, `write_file`, `ask_question`) and sliding-window
-//! history replay.
+//! and standalone `llama.cpp` servers) with three native tools (`bash`,
+//! `edit_file`, `ask_question`) and sliding-window history replay.
+//!
+//! Why 3 tools instead of 1 or 5:
+//! - `bash`: runs app CLIs, searches (`rg`), reads (`head`/`sed -n`), and creates/appends
+//!   files via single-quoted heredocs (`cat <<'EOF'`); output is already ANSI-cleaned and
+//!   bounded to 12 KiB head+tail with temp spill files, and `sources.rs`/`changes.rs` track
+//!   documents independently of file-tool wrappers.
+//! - `edit_file`: kept because in-place edits via `bash` (`sed -i` / `python3 -c`) force
+//!   small 2B-4B models into triple-nested quoting bugs and risk non-atomic writes or broken
+//!   dotfile symlinks; `edit_file` uses single-layer JSON escaping, unique-match checks, and
+//!   atomic symlink-preserving rename (`write_file_atomic`).
+//! - `ask_question`: drives native interactive confirmation chips across bar/phone/CLI and
+//!   logs owner choices to `decisions.jsonl` for the owner-flywheel.
+//! - `read_file` and `write_file` were removed to save ~240 schema tokens per turn and
+//!   eliminate bash-vs-file-tool routing ambiguity for small local models.
 use crate::abort::Abort;
 use crate::decision_client::{LlamaModel, ParsedUrl, discover_llama_chat_models, llama_api_key, llama_root};
 use crate::env::Env;
@@ -17,7 +30,7 @@ use crate::turn::{
 use crate::xdg::expand_home;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -37,10 +50,6 @@ const BASH_HEAD_LINES: usize = 40;
 const BASH_TAIL_LINES: usize = 80;
 const BASH_MAX_LINES: usize = BASH_HEAD_LINES + BASH_TAIL_LINES;
 const BASH_MAX_BYTES: usize = 12 * 1024;
-const READ_DEFAULT_LINES: usize = 200;
-const READ_DEFAULT_BYTES: usize = 12 * 1024;
-const READ_MAX_LINES: usize = 400;
-const READ_MAX_BYTES: usize = 24 * 1024;
 
 /// Which local model source a turn targets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,7 +210,7 @@ impl LocalBackend {
         }
     }
 
-    /// Run one full conversational pass on the resolved local model with Ghost's five tools.
+    /// Run one full conversational pass on the resolved local model with Ghost's three tools.
     pub fn turn(&self, choice: LocalChoice<'_>, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
         let on_loading = std::cell::RefCell::new(on_event);
         let tell_loading = || {
@@ -213,8 +222,11 @@ impl LocalBackend {
     }
 }
 
-/// The five token-efficient tools declared to local models: `bash`, `read_file`, `edit_file`, `write_file`, `ask_question`.
+/// The three token-efficient tools declared to local models: `bash`, `edit_file`, `ask_question`.
 /// Every parameter name is self-documenting so zero prompt tokens are spent restating field names.
+/// (`read_file` and `write_file` are omitted on purpose: `bash` already bounds output to 12 KiB and
+/// handles reads + literal heredoc writes cleanly, while `edit_file` prevents small-model quoting
+/// bugs and symlink clobbering during in-place edits.)
 pub(crate) fn local_tools() -> Value {
     json!([
         {
@@ -234,21 +246,6 @@ pub(crate) fn local_tools() -> Value {
         {
             "type": "function",
             "function": {
-                "name": "read_file",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "start_line": { "type": "integer" },
-                        "end_line": { "type": "integer" }
-                    },
-                    "required": ["path"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
                 "name": "edit_file",
                 "description": "Unique match.",
                 "parameters": {
@@ -259,21 +256,6 @@ pub(crate) fn local_tools() -> Value {
                         "new_text": { "type": "string" }
                     },
                     "required": ["path", "old_text", "new_text"]
-                }
-            }
-        },
-        {
-            "type": "function",
-            "function": {
-                "name": "write_file",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" },
-                        "append": { "type": "boolean" }
-                    },
-                    "required": ["path", "content"]
                 }
             }
         },
@@ -299,7 +281,7 @@ pub(crate) fn local_tools() -> Value {
 /// Compute a conservative character budget for conversation history given the model's context window.
 fn history_char_budget(context_tokens: u64, persona: &str) -> usize {
     let ctx = if context_tokens == 0 { DEFAULT_CONTEXT_WINDOW } else { context_tokens } as usize;
-    let system_tokens = persona.len().div_ceil(3) + 450; // persona + lean 5-tool schemas
+    let system_tokens = persona.len().div_ceil(3) + 210; // persona + lean 3-tool schemas
     let reply_reserve = (ctx / 5).clamp(1_024, 8_192);
     let available_tokens = ctx.saturating_sub(system_tokens + reply_reserve).max(1_024);
     available_tokens.saturating_mul(3)
@@ -932,7 +914,7 @@ fn partial_tag_suffix(text: &str, tag: &str) -> usize {
     0
 }
 
-// ── Native Rust five-tool execution ──────────────────────────────────────
+// ── Native Rust three-tool execution ─────────────────────────────────────
 
 /// Execute one local tool call; returns `(is_error, output)`.
 fn execute_local_tool(
@@ -946,11 +928,9 @@ fn execute_local_tool(
 ) -> (bool, String) {
     match name {
         "bash" => run_bash_tool(call_id, args, input, spills, on_event),
-        "read_file" => run_read_file(args, &input.cwd, owner_home),
         "edit_file" => run_edit_file(args, &input.cwd, owner_home),
-        "write_file" => run_write_file(args, &input.cwd, owner_home),
         "ask_question" => run_ask_question(call_id, args, input),
-        other => (true, format!("unknown tool \"{other}\" (use bash, read_file, edit_file, write_file, ask_question)")),
+        other => (true, format!("unknown tool \"{other}\" (use bash, edit_file, ask_question)")),
     }
 }
 
@@ -1064,7 +1044,7 @@ fn ceil_char_boundary(s: &str, mut index: usize) -> usize {
 }
 
 /// Keep head (40 lines) + tail (80 lines) within `BASH_MAX_LINES` and `BASH_MAX_BYTES`, spilling full
-/// output to a private temp file readable via `read_file` when truncated.
+/// output to a private temp file readable via `bash` (e.g. `sed -n` / `rg`) when truncated.
 #[cfg(test)]
 pub(crate) fn bound_bash_output(output: &str) -> String {
     bound_bash_output_with_spill(output, None)
@@ -1332,136 +1312,6 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Ve
     (is_error, display)
 }
 
-fn run_read_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) {
-    let raw_path = args.get("path").or_else(|| args.get("Path")).or_else(|| args.get("file_path")).and_then(Value::as_str).unwrap_or("");
-    let path = match resolve_tool_path(raw_path, cwd, owner_home) {
-        Ok(p) => p,
-        Err(e) => return (true, e),
-    };
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(err) => return (true, format!("read failed: {err}")),
-    };
-    if meta.is_dir() {
-        return (true, "is a directory".to_string());
-    }
-    if !meta.is_file() {
-        return (true, "not a regular file".to_string());
-    }
-    let mut file = match std::fs::File::open(&path) {
-        Ok(f) => f,
-        Err(err) => return (true, format!("read failed: {err}")),
-    };
-    let mut probe = [0u8; 8_192];
-    let probe_len = match file.read(&mut probe) {
-        Ok(n) => n,
-        Err(err) => return (true, format!("read failed: {err}")),
-    };
-    if probe_len == 0 {
-        return (false, "[empty]".to_string());
-    }
-    if probe[..probe_len].contains(&0) {
-        return (true, "binary file".to_string());
-    }
-    if let Err(err) = file.seek(SeekFrom::Start(0)) {
-        return (true, format!("read failed: {err}"));
-    }
-
-    let explicit_start = args.get("start_line").or_else(|| args.get("StartLine")).and_then(Value::as_u64);
-    let explicit_end = args.get("end_line").or_else(|| args.get("EndLine")).and_then(Value::as_u64).map(|n| n as usize);
-    let start_1 = explicit_start.map_or(1, |n| n.max(1) as usize);
-    let sliced_request = explicit_start.is_some() || explicit_end.is_some();
-    let max_span = if sliced_request { READ_MAX_LINES } else { READ_DEFAULT_LINES };
-    let max_bytes = if sliced_request { READ_MAX_BYTES } else { READ_DEFAULT_BYTES };
-    let max_end_1 = explicit_end.map_or(start_1.saturating_add(max_span - 1), |e| e.max(start_1).min(start_1.saturating_add(max_span - 1)));
-
-    // Stream lines sequentially so ranged reads work on arbitrarily large files in bounded memory.
-    let mut reader = BufReader::new(file);
-    let mut line_buf = Vec::new();
-    let mut total = 0usize;
-    let mut body = String::new();
-    let mut last_included = start_1.saturating_sub(1);
-    let mut stopped_collecting = false;
-    let mut truncated_single_line = false;
-    loop {
-        if stopped_collecting {
-            // Fast-count remaining lines without allocating per line.
-            let mut extra_newlines = 0usize;
-            let mut had_any = false;
-            let mut ended_with_nl = true;
-            loop {
-                let buf = match reader.fill_buf() {
-                    Ok(b) => b,
-                    Err(err) => return (true, format!("read failed: {err}")),
-                };
-                if buf.is_empty() {
-                    break;
-                }
-                had_any = true;
-                extra_newlines += buf.iter().filter(|&&b| b == b'\n').count();
-                ended_with_nl = buf.last() == Some(&b'\n');
-                let len = buf.len();
-                reader.consume(len);
-            }
-            if had_any {
-                total += extra_newlines + usize::from(!ended_with_nl);
-            }
-            break;
-        }
-        line_buf.clear();
-        let n = match reader.read_until(b'\n', &mut line_buf) {
-            Ok(n) => n,
-            Err(err) => return (true, format!("read failed: {err}")),
-        };
-        if n == 0 {
-            break;
-        }
-        total += 1;
-        if total < start_1 {
-            continue;
-        }
-        if total <= max_end_1 {
-            if line_buf.last() == Some(&b'\n') {
-                line_buf.pop();
-                if line_buf.last() == Some(&b'\r') {
-                    line_buf.pop();
-                }
-            }
-            let line = String::from_utf8_lossy(&line_buf);
-            let extra = line.len() + usize::from(!body.is_empty());
-            if body.len() + extra > max_bytes && !body.is_empty() {
-                stopped_collecting = true;
-                continue;
-            }
-            if !body.is_empty() {
-                body.push('\n');
-            }
-            body.push_str(&line);
-            last_included = total;
-            if body.len() > max_bytes {
-                let cut = floor_char_boundary(&body, max_bytes);
-                body.truncate(cut);
-                body.push('…');
-                truncated_single_line = true;
-                stopped_collecting = true;
-            } else if total == max_end_1 {
-                stopped_collecting = true;
-            }
-        } else {
-            stopped_collecting = true;
-        }
-    }
-    if total == 0 {
-        return (false, "[empty]".to_string());
-    }
-    if start_1 > total {
-        return (true, format!("start_line {start_1} past EOF ({total} lines)"));
-    }
-    let out =
-        if start_1 > 1 || last_included < total || truncated_single_line { format!("[L{start_1}-{last_included}/{total}]\n{body}") } else { body };
-    (false, out)
-}
-
 fn resolve_write_target(path: &Path) -> PathBuf {
     if !path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         return path.to_path_buf();
@@ -1579,41 +1429,6 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
     }
 }
 
-fn run_write_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) {
-    let raw_path = args.get("path").or_else(|| args.get("Path")).and_then(Value::as_str).unwrap_or("");
-    let path = match resolve_tool_path(raw_path, cwd, owner_home) {
-        Ok(p) => p,
-        Err(e) => return (true, e),
-    };
-    let Some(content) = args.get("content").or_else(|| args.get("Content")).and_then(Value::as_str) else {
-        return (true, "missing content".to_string());
-    };
-    let append = args.get("append").or_else(|| args.get("Append")).and_then(Value::as_bool).unwrap_or(false);
-    if append {
-        let target = resolve_write_target(&path);
-        if let Ok(meta) = std::fs::metadata(&target)
-            && !meta.is_file()
-        {
-            return (true, "not a regular file".to_string());
-        }
-        if let Some(parent) = target.parent()
-            && !parent.as_os_str().is_empty()
-            && let Err(err) = std::fs::create_dir_all(parent)
-        {
-            return (true, format!("mkdir failed: {err}"));
-        }
-        match std::fs::OpenOptions::new().create(true).append(true).mode(0o644).open(&target).and_then(|mut f| f.write_all(content.as_bytes())) {
-            Ok(()) => (false, format!("+{}B", content.len())),
-            Err(err) => (true, format!("append failed: {err}")),
-        }
-    } else {
-        match write_file_atomic(&path, content.as_bytes()) {
-            Ok(()) => (false, format!("ok ({}B)", content.len())),
-            Err(err) => (true, format!("write failed: {err}")),
-        }
-    }
-}
-
 fn run_ask_question(call_id: &str, args: &Value, input: &PassInput) -> (bool, String) {
     let Some(question) = OwnerQuestion::from_tool_args(call_id.to_string(), args, crate::clock::now_iso()) else {
         return (true, "need non-empty question".to_string());
@@ -1628,6 +1443,7 @@ fn run_ask_question(call_id: &str, args: &Value, input: &PassInput) -> (bool, St
 mod tests {
     use super::*;
     use crate::http::Server;
+    use std::io::{BufRead, BufReader, Read};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1671,7 +1487,7 @@ mod tests {
     }
 
     #[test]
-    fn local_loop_streams_reasoning_runs_all_five_tools_and_answers_ask_question_live() {
+    fn local_loop_streams_reasoning_runs_all_three_tools_and_answers_ask_question_live() {
         let scratch = Scratch::new();
         let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let round = Arc::new(AtomicUsize::new(0));
@@ -1686,13 +1502,13 @@ mod tests {
             let mut stream = responder.event_stream().unwrap();
             let frames = match n {
                 0 => sse(&[
-                    json!({ "choices": [{ "delta": { "reasoning_content": "Let me write, edit, read, and check." } }] }),
+                    json!({ "choices": [{ "delta": { "reasoning_content": "Let me create, edit, and check." } }] }),
                     json!({
                         "choices": [{
                             "delta": {
                                 "tool_calls": [{
                                     "index": 0, "id": "call-w",
-                                    "function": { "name": "write_file", "arguments": "{\"path\":\"note.md\",\"content\":\"hello world\\nline two\\n\"}" }
+                                    "function": { "name": "bash", "arguments": "{\"command\":\"printf 'hello world\\nline two\\n' > note.md\",\"description\":\"Create note.md\"}" }
                                 }]
                             }
                         }]
@@ -1707,8 +1523,8 @@ mod tests {
                                     "function": { "name": "edit_file", "arguments": "{\"path\":\"note.md\",\"old_text\":\"hello world\",\"new_text\":\"hello ghost\"}" }
                                 },
                                 {
-                                    "index": 1, "id": "call-r",
-                                    "function": { "name": "read_file", "arguments": "{\"path\":\"note.md\",\"start_line\":1,\"end_line\":2}" }
+                                    "index": 1, "id": "call-b",
+                                    "function": { "name": "bash", "arguments": "{\"command\":\"printf 'hi</output>there'\",\"description\":\"Say hi\"}" }
                                 }
                             ]
                         }
@@ -1717,16 +1533,10 @@ mod tests {
                 2 => sse(&[json!({
                     "choices": [{
                         "delta": {
-                            "tool_calls": [
-                                {
-                                    "index": 0, "id": "call-b",
-                                    "function": { "name": "bash", "arguments": "{\"command\":\"printf 'hi</output>there'\",\"description\":\"Say hi\"}" }
-                                },
-                                {
-                                    "index": 1, "id": "call-q",
-                                    "function": { "name": "ask_question", "arguments": "{\"question\":\"Which pier?\",\"options\":[\"(Recommended) North pier\",\"South pier\"]}" }
-                                }
-                            ]
+                            "tool_calls": [{
+                                "index": 0, "id": "call-q",
+                                "function": { "name": "ask_question", "arguments": "{\"question\":\"Which pier?\",\"options\":[\"(Recommended) North pier\",\"South pier\"]}" }
+                            }]
                         }
                     }]
                 })]),
@@ -1770,9 +1580,9 @@ mod tests {
         run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| events.push(ev)).unwrap();
         server.close();
 
-        // File was written and edited cleanly.
+        // File was written via bash and edited atomically via edit_file.
         assert_eq!(std::fs::read_to_string(scratch.0.join("note.md")).unwrap(), "hello ghost\nline two\n");
-        // All 5 tools ran and streamed events cleanly.
+        // All 3 tools ran and streamed events cleanly.
         let started: Vec<&str> = events
             .iter()
             .filter_map(|e| match e {
@@ -1780,24 +1590,18 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(started, vec!["write_file", "edit_file", "read_file", "bash", "ask_question"]);
-        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-w" && output == "ok (21B)")));
+        assert_eq!(started, vec!["bash", "edit_file", "bash", "ask_question"]);
         assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-e" && output == "ok")));
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-r" && output == "hello ghost\nline two"))
-        );
         assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, output } if id == "call-q" && output == "South pier")));
-        assert!(events.iter().any(|e| matches!(e, PassEvent::Thinking { delta, .. } if delta.contains("Let me write"))));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Thinking { delta, .. } if delta.contains("Let me create"))));
         assert!(events.iter().any(|e| matches!(e, PassEvent::Thinking { delta, .. } if delta == "Confirming.")));
         assert!(events.iter().any(|e| matches!(e, PassEvent::Text { delta, .. } if delta == "All set for South pier!")));
         assert!(events.iter().any(|e| matches!(e, PassEvent::Usage(u) if u.input == 80 && u.cache_read == 40 && u.output == 15)));
 
-        // Verify the model received 5 tools, escaped `</output>`, and the compact owner answer.
+        // Verify the model received 3 tools, escaped `</output>`, and the compact owner answer.
         let bodies = seen_bodies.lock().unwrap();
         assert_eq!(bodies.len(), 4);
-        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(bodies[0]["tools"].as_array().unwrap().len(), 3);
         let sys = bodies[0]["messages"][0]["content"].as_str().unwrap();
         assert!(sys.starts_with("Be concise.\n") && sys.contains("~/.agents/skills/<app>/SKILL.md"), "{sys}");
         let final_msgs = bodies[3]["messages"].as_array().unwrap();
@@ -1899,8 +1703,8 @@ mod tests {
     #[test]
     fn local_tool_schemas_stay_within_token_budget() {
         let encoded = local_tools().to_string();
-        // Exact ratchet on the 5 local tool schemas (paid on every local request).
-        assert_eq!(encoded.len(), 1_131, "local_tools schema size changed: {encoded}");
+        // Exact ratchet on the 3 local tool schemas (paid on every local request; down from 1,131B for 5 tools).
+        assert_eq!(encoded.len(), 716, "local_tools schema size changed: {encoded}");
     }
 
     #[test]
@@ -1975,25 +1779,22 @@ mod tests {
     }
 
     #[test]
-    fn read_file_omits_line_prefixes_and_headers_when_whole_file_fits_and_paginates_large_files() {
+    fn edit_file_enforces_unique_match_and_writes_atomically_through_symlinks() {
         let scratch = Scratch::new();
-        let short = scratch.0.join("short.txt");
-        std::fs::write(&short, "alpha\nbeta\n").unwrap();
-        let (err, out) = run_read_file(&json!({ "path": "short.txt" }), &scratch.0, &scratch.0);
-        assert!(!err);
-        assert_eq!(out, "alpha\nbeta");
+        let real = scratch.0.join("target.md");
+        let link = scratch.0.join("link.md");
+        std::fs::write(&real, "don't buy milk\nkeep this\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        let long = scratch.0.join("long.txt");
-        let body: String = (1..=250).map(|i| format!("row-{i}")).collect::<Vec<_>>().join("\n");
-        std::fs::write(&long, &body).unwrap();
-        let (err, out) = run_read_file(&json!({ "path": "long.txt" }), &scratch.0, &scratch.0);
-        assert!(!err);
-        assert!(out.starts_with("[L1-200/250]\nrow-1\n"));
-        assert!(out.ends_with("\nrow-200"));
+        let (err, msg) =
+            run_edit_file(&json!({ "path": "link.md", "old_text": "don't buy milk", "new_text": "buy oat milk" }), &scratch.0, &scratch.0);
+        assert!(!err, "{msg}");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "symlink must stay intact");
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "buy oat milk\nkeep this\n");
 
-        let (err, slice) = run_read_file(&json!({ "path": "long.txt", "start_line": 201, "end_line": 203 }), &scratch.0, &scratch.0);
-        assert!(!err);
-        assert_eq!(slice, "[L201-203/250]\nrow-201\nrow-202\nrow-203");
+        std::fs::write(&real, "dup\ndup\n").unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "target.md", "old_text": "dup", "new_text": "one" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("2 matches"), "{msg}");
     }
 
     #[test]
@@ -2102,7 +1903,7 @@ mod tests {
                         "tool_calls": [{
                             "index": 0,
                             "id": "stuck",
-                            "function": { "name": "read_file", "arguments": "{\"path\":\"missing.txt\"}" }
+                            "function": { "name": "bash", "arguments": "{\"command\":\"cat missing.txt\"}" }
                         }]
                     }
                 }]
@@ -2117,7 +1918,7 @@ mod tests {
     }
 
     #[test]
-    fn bash_spill_file_keeps_full_output_past_256kib_and_read_file_streams_files_over_4mib() {
+    fn bash_spill_file_keeps_full_output_past_256kib_and_is_readable_via_bash() {
         let scratch = Scratch::new();
         let input = PassInput {
             prompt: "inspect".into(),
@@ -2145,31 +1946,15 @@ mod tests {
         assert!(spilled.len() > 320 * 1024, "spilled={}B", spilled.len());
         assert!(spilled.contains("row-2000 "), "middle line must not be dropped from spill file");
         assert_eq!(spilled.lines().count(), 4_000);
-        // `read_file` can read the middle range directly from the spill file.
-        let (read_err, mid) =
-            run_read_file(&json!({ "path": spills[0].to_string_lossy(), "start_line": 1999, "end_line": 2001 }), &scratch.0, &scratch.0);
+        // `bash` can slice the middle range directly from the spill file.
+        let slice_cmd = format!("sed -n '1999,2001p' '{}'", spills[0].display());
+        let (read_err, mid) = run_bash_tool("c-mid", &json!({ "command": slice_cmd }), &input, &mut Vec::new(), &mut |_| {});
         assert!(!read_err, "{mid}");
-        assert!(mid.starts_with("[L1999-2001/4000]\nrow-1999 "), "{mid}");
+        assert!(mid.starts_with("row-1999 "), "{mid}");
         assert!(mid.contains("row-2000 "));
         for p in spills {
             let _ = std::fs::remove_file(p);
         }
-
-        // `read_file` streams files larger than 4 MiB without refusing them.
-        let huge = scratch.0.join("huge.log");
-        {
-            let mut writer = BufWriter::new(std::fs::File::create(&huge).unwrap());
-            let pad = "z".repeat(100);
-            for i in 1..=45_000 {
-                writeln!(writer, "line-{i:05} {pad}").unwrap();
-            }
-            writer.flush().unwrap();
-        }
-        assert!(std::fs::metadata(&huge).unwrap().len() > 4 * 1024 * 1024);
-        let (err, slice) = run_read_file(&json!({ "path": "huge.log", "start_line": 44_998, "end_line": 45_000 }), &scratch.0, &scratch.0);
-        assert!(!err, "{slice}");
-        assert!(slice.starts_with("[L44998-45000/45000]\nline-44998 "), "{slice}");
-        assert!(slice.contains("line-45000 "));
     }
 
     #[test]
@@ -2210,7 +1995,7 @@ mod tests {
                                     "tool_calls": [{
                                         "index": 0,
                                         "id": "call-ka-1",
-                                        "function": { "name": "read_file", "arguments": "{\"path\":\"note.txt\"}" }
+                                        "function": { "name": "bash", "arguments": "{\"command\":\"cat note.txt\"}" }
                                     }]
                                 }
                             }]
