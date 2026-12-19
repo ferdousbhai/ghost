@@ -22,6 +22,7 @@ use ghostd::{
     attachments::MAX_ATTACHMENT_BYTES,
     env,
     ghosts::{Ghost, GhostAddress, Tailnet},
+    quota::{RuntimeKind, signed_out_runtime},
     sources::DraftCard,
     turn::{OwnerQuestion, StepItem, format_steps_lines, steps_of},
     xdg,
@@ -139,18 +140,60 @@ const ASK: &str = "Chat with your ghost";
 const ANSWER: &str = "Type something";
 /// What a prompt sent while another client's turn runs on its lane says as it waits there.
 const QUEUED: &str = "Queued behind what the ghost is doing";
-/// What a machine with no model of its own is told: while its owner's other machines are asked for a ghost, over
-/// the ones found, and, with none, what is missing and how to get one.
-const NO_MODEL: &str = "No model on this machine";
-const HOW: &str = "Set up a local model (`omarchy models use best text`), install `agy`, `claude`, or `codex`, or turn Tailscale Serve on where your ghost is (`ghost status` there says how).";
+/// What a machine with no model of its own is told, over the ways in.
+const NO_MODEL: &str = "No model on this machine.";
+/// What a machine whose models are all signed out or missing is told, over the ways in.
+const NONE_ANSWERS: &str = "No model can answer yet.";
+/// How Omarchy sets up a local model.
+const LOCAL_SETUP: &str = "omarchy models use best text";
+/// Omarchy's terminal for a command that asks for a browser, a code or a password.
+const TERMINAL: &str = "omarchy-launch-floating-terminal-with-presentation";
+const CLOUDS: [RuntimeKind; 3] = [RuntimeKind::Agy, RuntimeKind::Claude, RuntimeKind::Codex];
 
-/// The one line over what the tailnet came to: the ghosts to choose from, or why there is none.
-fn offering(found: &Result<Vec<Ghost>, Tailnet>) -> String {
-    match found {
-        Ok(ghosts) if ghosts.is_empty() => format!("{NO_MODEL}, and no ghost found on your tailnet. {HOW}"),
-        Ok(_) => format!("{NO_MODEL}. Use the ghost on:"),
-        Err(problem) => format!("{NO_MODEL}, and {}, so no ghost on another can be looked for. {HOW}", problem.clause()),
+/// What a row that is not one of a question's answers does when it is chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RowAction {
+    /// Use the ghost at this address, as `ghost use` does.
+    Ghost(GhostAddress),
+    /// Run this command alone in Omarchy's terminal: a sign-in (`omarchy agent account add`), or a local model's
+    /// setup. Ghost keeps no sign-in of its own.
+    Terminal(String),
+}
+
+/// The ways in for a machine where nothing answers, in order: the owner's ghosts on other machines, a sign-in to
+/// each cloud model that `signs_in` says is missing or lapsed, and, when `local`, a local model.
+fn ways_in(ghosts: Vec<Ghost>, signs_in: impl Fn(RuntimeKind) -> bool, local: bool) -> Vec<(Offered, RowAction)> {
+    let mut ways: Vec<(Offered, RowAction)> = ghosts
+        .into_iter()
+        .filter_map(|ghost| Some(((format!("Use the ghost on {}", ghost.machine), None), RowAction::Ghost(ghost.address?))))
+        .collect();
+    for runtime in CLOUDS.into_iter().filter(|runtime| signs_in(*runtime)) {
+        if let (Some(account), Some(command)) = (runtime.account_name(), runtime.sign_in_command()) {
+            ways.push(((format!("Sign in with {account}"), None), RowAction::Terminal(command)));
+        }
     }
+    if local {
+        ways.push((("Set up a local model".to_string(), None), RowAction::Terminal(LOCAL_SETUP.to_string())));
+    }
+    ways
+}
+
+/// Whether a runtime in `GET /api/ghost`'s `runtimes` can take a turn first: installed, signed in, quota left.
+fn ready(runtime: &Value) -> bool {
+    runtime["available"] == true && runtime["exhausted"] != true && runtime["signedOut"] != true
+}
+
+/// The ways in a ghost whose models are all signed out or missing offers (`GET /api/ghost`), or none while one can
+/// answer.
+fn ways_in_for(ghost: &Value) -> Vec<(Offered, RowAction)> {
+    let Some(runtimes) = ghost["runtimes"].as_array().filter(|runtimes| !runtimes.is_empty()) else { return Vec::new() };
+    if runtimes.iter().any(ready) {
+        return Vec::new();
+    }
+    let of = |runtime: RuntimeKind| runtimes.iter().find(|entry| entry["id"] == runtime.as_str());
+    // Only runtimes in the ghost's model order: one left out of it would not answer once signed in.
+    let signs_in = |runtime| of(runtime).is_some_and(|entry| entry["available"] != true || entry["signedOut"] == true);
+    ways_in(Vec::new(), signs_in, of(RuntimeKind::Local).is_some_and(|entry| entry["available"] != true))
 }
 
 /// `ASK`, naming the machine when the ghost is on another: its commands run there, not here.
@@ -162,7 +205,8 @@ fn asking(machine: Option<&str>) -> String {
 fn model_named(ghost: &Value) -> String {
     let name = ghost["model"]["name"].as_str().unwrap_or_default();
     let name = name.rsplit('/').next().unwrap_or_default();
-    if !name.is_empty() && ghost["model"]["where"] == "cloud" { format!("{CLOUD} {name}") } else { name.to_string() }
+    // Two spaces: the glyph is drawn wider than the one cell it advances, and would touch the name.
+    if !name.is_empty() && ghost["model"]["where"] == "cloud" { format!("{CLOUD}  {name}") } else { name.to_string() }
 }
 /// Omarchy's glyph for a cloud, and for a ghost.
 const CLOUD: &str = "\u{f0163}";
@@ -938,8 +982,8 @@ pub struct Bar {
     choice: Cell<usize>,
     /// Active live `ask_question` elicitation waiting on the owner's reply.
     active_question: RefCell<Option<LiveQuestion>>,
-    /// Where each row's ghost is, while the rows are machines; empty while they are a question's answers.
-    machines: RefCell<Vec<GhostAddress>>,
+    /// What each row does while the rows are ways in (`RowAction`); empty while they are a question's answers.
+    actions: RefCell<Vec<RowAction>>,
     /// The machine the configured ghost lives on (`None` for this machine), cached off the GTK main thread.
     machine: RefCell<Option<String>>,
     /// The conversation so far, as the log has it.
@@ -1710,7 +1754,7 @@ impl Bar {
             offered: RefCell::new(Vec::new()),
             choice: Cell::new(0),
             active_question: RefCell::new(None),
-            machines: RefCell::new(Vec::new()),
+            actions: RefCell::new(Vec::new()),
             machine: RefCell::new(initial_machine),
             exchanges: RefCell::new(Vec::new()),
             unread_lanes: RefCell::new(Vec::new()),
@@ -1827,7 +1871,7 @@ impl Bar {
             // A question's answers are numbered: while an option row is active and nothing is typed, its number picks (or toggles) it.
             // Once moved onto the prompt row (Down past the last option, or clicking the prompt), digits type normally.
             let numbered = key.to_unicode().and_then(|key| key.to_digit(10)).and_then(|digit| (digit as usize).checked_sub(1));
-            let on_option = this.choosing() && this.machines.borrow().is_empty() && this.choice.get() < this.offered.borrow().len();
+            let on_option = this.choosing() && this.actions.borrow().is_empty() && this.choice.get() < this.offered.borrow().len();
             if let Some(index) = numbered.filter(|index| !control && !other && on_option && *index < this.offered.borrow().len().min(NUMBERED)) {
                 this.pick(index);
                 return glib::Propagation::Stop;
@@ -2452,7 +2496,7 @@ impl Bar {
         self.set_label(&self.question_step, "");
         self.set_label(&self.question_label, "");
         self.clear_drafts();
-        if self.machines.borrow().is_empty() {
+        if self.actions.borrow().is_empty() {
             omui::clear(&self.options);
             self.options.set_visible(false);
             self.offered.borrow_mut().clear();
@@ -2652,7 +2696,7 @@ impl Bar {
         self.set_label(&self.asked, "");
         self.set_segments(&[], false);
         self.set_note("", false);
-        self.machines.borrow_mut().clear();
+        self.actions.borrow_mut().clear();
         self.clear_question();
         self.render_lane_tabs();
         self.shape();
@@ -2775,6 +2819,7 @@ impl Bar {
         self.set_segments(&exchange.segments, false);
         self.set_cards(&exchange.sources, &exchange.also);
         self.set_note("", false);
+        self.offer_sign_in_for(exchange.failed.then_some(exchange.said.as_str()));
         self.shape();
     }
 
@@ -2862,6 +2907,8 @@ impl Bar {
                 .column_spacing(6)
                 .max_children_per_line(8)
                 .css_classes(["bar-source-flow"])
+                // As wide as its pills, so a line's spare width is not shared out between them as gaps.
+                .halign(gtk::Align::Start)
                 .build();
             for card in items {
                 let child = gtk::FlowBoxChild::builder().child(&chip_of(card)).focusable(false).build();
@@ -3373,7 +3420,8 @@ impl Bar {
                 if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
                     return;
                 }
-                self.note(&format!("{NO_MODEL}. Looking for your ghost on another…"), false);
+                // The sign-ins at once; the owner's ghosts on other machines join them, first, once they answer.
+                self.offer(Ok(Vec::new()));
                 let found = api::others().await;
                 if self.settle_gen.get() == ticket && self.live.borrow().is_none() {
                     self.offer(found);
@@ -3386,6 +3434,8 @@ impl Bar {
             return;
         }
         *self.machine.borrow_mut() = settled.machine.clone();
+        // A ghost here whose models are all signed out or missing: the ways in, while nothing else is on screen.
+        let ways = if settled.machine.is_none() { ways_in_for(&settled.ghost) } else { Vec::new() };
         let model = model_named(&settled.ghost);
         if self.model.text().as_str() != model {
             self.model.set_text(&model);
@@ -3580,6 +3630,14 @@ impl Bar {
             self.set_drafts(q_drafts);
         } else {
             self.clear_question();
+            let quiet = self.live.borrow().is_none() && self.at.get().is_none() && !self.is_failed();
+            if !ways.is_empty() && quiet {
+                self.offer_ways(NONE_ANSWERS, ways);
+            } else if ways.is_empty() && self.status.text() == NONE_ANSWERS {
+                // Signed in since: the ways in go.
+                self.set_note("", false);
+                self.drop_ways();
+            }
         }
         // Optimistically clear the marked-read lane from our tab badges before sending PUT /api/conversation/read.
         if let Some((Some(ref lane), _)) = mark_read_body {
@@ -3674,7 +3732,7 @@ impl Bar {
             self.clear_question();
             return;
         };
-        self.machines.borrow_mut().clear();
+        self.actions.borrow_mut().clear();
         self.set_note("", false);
         self.set_label(&self.question_step, &step_label);
         self.set_label(&self.question_label, &q_text);
@@ -3696,6 +3754,7 @@ impl Bar {
                 words.append(&meaning);
             }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.set_valign(gtk::Align::Center);
             if multi_select {
                 let is_checked = checked.contains(&index);
                 let box_mark = gtk::Label::builder()
@@ -3931,8 +3990,8 @@ impl Bar {
         self.tell();
     }
 
-    /// The rows under what is on screen, each a button: the machines whose ghost can be used.
-    fn rows(self: &Rc<Self>, offered: &[Offered], machines: Vec<GhostAddress>) {
+    /// The rows under what is on screen, each a button: the ways in, each doing its `RowAction`.
+    fn rows(self: &Rc<Self>, offered: &[Offered], actions: Vec<RowAction>) {
         omui::clear(&self.options);
         let labels: Vec<String> = offered.iter().map(|(label, _)| label.clone()).collect();
         for (index, (text, description)) in offered.iter().enumerate() {
@@ -3946,6 +4005,8 @@ impl Bar {
                 words.append(&meaning);
             }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            // A row is laid out taller than one wrapped line needs: what it says sits in its middle.
+            row.set_valign(gtk::Align::Center);
             row.append(&words);
             let button = gtk::Button::builder().child(&row).css_classes(["chip"]).focus_on_click(false).build();
             button.update_property(&[Property::Label(text)]);
@@ -3959,15 +4020,18 @@ impl Bar {
         }
         self.options.set_visible(!labels.is_empty());
         *self.offered.borrow_mut() = labels;
-        *self.machines.borrow_mut() = machines;
+        *self.actions.borrow_mut() = actions;
         self.choice.set(0);
         self.choose(0);
     }
 
-    /// The row at `index` is chosen: that machine's ghost is the one to use, or that question answer is picked/toggled.
+    /// The row at `index` is chosen: its way in is taken, or that question answer is picked/toggled.
     fn pick(self: &Rc<Self>, index: usize) {
-        if let Some(address) = self.machines.borrow().get(index).cloned() {
-            return self.use_ghost(address);
+        let action = self.actions.borrow().get(index).cloned();
+        match action {
+            Some(RowAction::Ghost(address)) => return self.use_ghost(address),
+            Some(RowAction::Terminal(command)) => return self.run_in_terminal(&command),
+            None => {}
         }
         if self.is_multi_select() {
             self.toggle_checked(index);
@@ -3985,16 +4049,65 @@ impl Bar {
         }
     }
 
-    /// What a machine with no model is shown in place of its conversation: one line, and under it a row for each
-    /// of the owner's other machines whose ghost answers. With none, the line says what is missing and nothing is
-    /// offered. It stays until the bar is put away, and is looked for again when it is summoned.
+    /// What a machine with no model is shown in place of its conversation: one line, and under it the ways in: the
+    /// owner's ghosts on other machines that answer, a sign-in to each cloud model, and a local model. It stays until
+    /// the bar is put away, and is looked for again when it is summoned. A tailnet that cannot be asked offers no
+    /// ghost; the sign-ins still stand.
     fn offer(self: &Rc<Self>, found: Result<Vec<Ghost>, Tailnet>) {
+        self.offer_ways(NO_MODEL, ways_in(found.unwrap_or_default(), |_| true, true));
+    }
+
+    /// `line` over the rows of `ways`, unless they are on screen already, so the arrows keep their place.
+    fn offer_ways(self: &Rc<Self>, line: &str, ways: Vec<(Offered, RowAction)>) {
+        let (labels, actions): (Vec<Offered>, Vec<RowAction>) = ways.into_iter().unzip();
+        if *self.actions.borrow() == actions && self.options.get_visible() && self.status.text() == line {
+            return;
+        }
         self.seen.set(true);
-        self.set_note(&offering(&found), false);
-        let (labels, addresses): (Vec<Offered>, Vec<GhostAddress>) =
-            found.unwrap_or_default().into_iter().filter_map(|ghost| Some(((ghost.machine, None), ghost.address?))).unzip();
-        self.rows(&labels, addresses);
+        self.set_note(line, false);
+        self.rows(&labels, actions);
         self.shape();
+    }
+
+    /// Under a failure that says a model is signed out, on this machine, a row that signs in to it; under anything
+    /// else, no such row.
+    fn offer_sign_in_for(self: &Rc<Self>, failure: Option<&str>) {
+        let runtime = failure.and_then(signed_out_runtime).filter(|_| self.machine.borrow().is_none());
+        if let Some(runtime) = runtime {
+            let (labels, actions): (Vec<Offered>, Vec<RowAction>) = ways_in(Vec::new(), |other| other == runtime, false).into_iter().unzip();
+            if *self.actions.borrow() != actions {
+                self.rows(&labels, actions);
+            }
+        } else if self.actions.borrow().iter().any(|action| matches!(action, RowAction::Terminal(_))) {
+            self.drop_ways();
+        }
+    }
+
+    /// The ways in off the screen.
+    fn drop_ways(&self) {
+        self.actions.borrow_mut().clear();
+        self.offered.borrow_mut().clear();
+        omui::clear(&self.options);
+        self.options.set_visible(false);
+    }
+
+    /// A way in that asks for a browser, a code or a password runs alone in Omarchy's terminal, which needs the
+    /// keyboard, so the bar is put away. Summoned again, it asks again what can answer.
+    fn run_in_terminal(self: &Rc<Self>, command: &str) {
+        let launched = std::process::Command::new(TERMINAL)
+            .arg(command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match launched {
+            Ok(mut child) => {
+                // Reaped once the terminal is done, so no zombie stays.
+                std::thread::spawn(move || child.wait());
+                self.put_away();
+            }
+            Err(_) => self.note(&format!("Run `{command}` in a terminal."), true),
+        }
     }
 
     /// The owner chose a machine: its ghost is asked and saved, as `ghost use` does it, and the prompt is that
@@ -4093,8 +4206,8 @@ impl Bar {
             }
             return;
         }
-        // Enter on the machine picker with nothing typed picks the highlighted machine.
-        if prompt.is_empty() && !has_attachments && self.choosing() && !self.machines.borrow().is_empty() {
+        // Enter on the ways in with nothing typed takes the highlighted one.
+        if prompt.is_empty() && !has_attachments && self.choosing() && !self.actions.borrow().is_empty() {
             return self.pick(self.choice.get());
         }
         if prompt.is_empty() && !has_attachments {
@@ -4153,7 +4266,7 @@ impl Bar {
         self.live_segments.borrow_mut().clear();
         self.live_question_from.set(0);
         self.set_segments(&[], true);
-        self.machines.borrow_mut().clear();
+        self.actions.borrow_mut().clear();
         self.clear_question();
         self.seen.set(false);
         self.set_label(&self.asked, &format_asked_display(display_prompt));
@@ -4535,7 +4648,11 @@ impl Bar {
                 let (cards, also) = cards_of(event);
                 self.cards(&cards, &also);
             }
-            "error" => self.note(&event["errorMessage"].as_str().map_or_else(|| "The turn failed.".to_string(), plain), true),
+            "error" => {
+                let message = event["errorMessage"].as_str().map_or_else(|| "The turn failed.".to_string(), plain);
+                self.note(&message, true);
+                self.offer_sign_in_for(Some(&message));
+            }
             _ => {}
         }
     }
@@ -4573,7 +4690,7 @@ mod tests {
 
     #[test]
     fn the_model_is_named_without_its_provider_and_a_cloud_one_is_marked() {
-        assert_eq!(model_named(&json!({ "model": { "where": "cloud", "name": "anthropic/claude-opus-5-5" } })), format!("{CLOUD} claude-opus-5-5"));
+        assert_eq!(model_named(&json!({ "model": { "where": "cloud", "name": "anthropic/claude-opus-5-5" } })), format!("{CLOUD}  claude-opus-5-5"));
         assert_eq!(model_named(&json!({ "model": { "where": "local", "name": "qwen3" } })), "qwen3");
         assert_eq!(model_named(&json!({ "model": false })), "");
     }
@@ -4589,17 +4706,37 @@ mod tests {
     }
 
     #[test]
-    fn a_machine_with_no_model_is_told_which_ghosts_it_can_use_or_what_is_missing() {
+    fn a_machine_where_nothing_answers_is_offered_its_ghosts_then_a_sign_in_to_each_cloud_model_then_a_local_one() {
         let alarm = Ghost { machine: "alarm".into(), address: GhostAddress::parse("alarm.tailnet.ts.net"), in_use: false };
-        assert_eq!(offering(&Ok(vec![alarm])), "No model on this machine. Use the ghost on:");
+        let labels = |ways: &[(Offered, RowAction)]| ways.iter().map(|((label, _), _)| label.clone()).collect::<Vec<_>>();
+        let first_run = ways_in(vec![alarm.clone()], |_| true, true);
         assert_eq!(
-            offering(&Ok(Vec::new())),
-            "No model on this machine, and no ghost found on your tailnet. Set up a local model (`omarchy models use best text`), install `agy`, `claude`, or `codex`, or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
+            labels(&first_run),
+            ["Use the ghost on alarm", "Sign in with Gemini", "Sign in with Claude", "Sign in with ChatGPT", "Set up a local model"]
         );
+        assert_eq!(first_run[0].1, RowAction::Ghost(alarm.address.clone().unwrap()));
+        // Signing in is Omarchy's, alone in its terminal: Ghost keeps none of its own.
         assert_eq!(
-            offering(&Err(Tailnet::Missing)),
-            "No model on this machine, and Tailscale is not installed here, so no ghost on another can be looked for. Set up a local model (`omarchy models use best text`), install `agy`, `claude`, or `codex`, or turn Tailscale Serve on where your ghost is (`ghost status` there says how)."
+            first_run.iter().skip(1).map(|(_, action)| action.clone()).collect::<Vec<_>>(),
+            [
+                RowAction::Terminal("omarchy agent account add agy".into()),
+                RowAction::Terminal("omarchy agent account add claude".into()),
+                RowAction::Terminal("omarchy agent account add codex".into()),
+                RowAction::Terminal("omarchy models use best text".into()),
+            ]
         );
+
+        // A ghost here whose models are all signed out or missing offers just those; one that can answer, nothing.
+        let runtime =
+            |id: &str, available: bool, signed_out: bool| json!({ "id": id, "available": available, "exhausted": false, "signedOut": signed_out });
+        let stuck = json!({ "runtimes": [runtime("local", true, false), runtime("agy", true, true), runtime("claude", false, false), runtime("codex", true, false)] });
+        assert!(ways_in_for(&stuck).is_empty(), "local and Codex can answer");
+        let stuck = json!({ "runtimes": [runtime("local", false, false), runtime("agy", true, true), runtime("claude", false, false), runtime("codex", true, true)] });
+        assert_eq!(labels(&ways_in_for(&stuck)), ["Sign in with Gemini", "Sign in with Claude", "Sign in with ChatGPT", "Set up a local model"]);
+        let exhausted =
+            json!({ "runtimes": [{ "id": "claude", "available": true, "exhausted": true, "signedOut": false }, runtime("codex", false, false)] });
+        assert_eq!(labels(&ways_in_for(&exhausted)), ["Sign in with ChatGPT"], "an exhausted plan needs no sign-in, and Gemini is not in the order");
+        assert!(ways_in_for(&json!({})).is_empty(), "an older ghost that does not say");
     }
 
     #[test]

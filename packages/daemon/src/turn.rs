@@ -847,7 +847,7 @@ pub fn model_json(chosen: Option<Answering>) -> Value {
 }
 
 /// What a turn ends in when no local model or agent CLI can answer on this machine.
-pub const NO_MODEL: &str = "No model answers on this machine: set up a local model (`omarchy models use best text` or `llama serve`), install and sign in to `agy`, `claude`, or `codex`, or connect to a ghost on another machine (`ghost use`).";
+pub const NO_MODEL: &str = "No model answers on this machine: sign in to Gemini, Claude, or ChatGPT (`omarchy agent account add agy`, `claude`, or `codex`), set up a local model (`omarchy models use best text` or `llama serve`), or connect to a ghost on another machine (`ghost use`).";
 
 /// How a context-length refusal starts.
 pub const NO_FIT: &str = "The conversation no longer fits the model's context";

@@ -12,8 +12,10 @@ set -Eeuo pipefail
 # `steer.jsonl` steers the prompt it queues behind that turn into it.
 # `offer.jsonl`, `offer-click.jsonl` and
 # `offer-none.jsonl` are a bar on a machine with no model, no daemon and a home of its own, whose `tailscale`, first
-# on its PATH, lists that stand-in as the owner's other machine, or lists none. Any failed command, GLib warning or
-# critical fails the run. The gate (`.githooks/verify`) runs it.
+# on its PATH, lists that stand-in as the owner's other machine, or lists none. `signed-out.jsonl` is a ghost whose
+# only model's sign-in Omarchy found lapsed. Every bar has a stand-in for Omarchy's terminal first on its PATH, which
+# notes the command a sign-in runs and opens nothing. Any failed command, GLib warning or critical fails the run. The
+# gate (`.githooks/verify`) runs it.
 #
 #   dev/qa.sh [script.jsonl ...]           every script under dev/qa when none is named
 #   GHOST_BAR_QA_BINARY=<path>          a bar already built with `--features qa`
@@ -130,6 +132,11 @@ run_script() {
   trap 'exit 143' TERM
 
   echo "qa: ${script#"$here/"}"
+  # Omarchy's terminal, which a sign-in runs in: its command noted, nothing opened.
+  mkdir -p "$root/terminal"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> %q\n' "$root/terminal.log" > "$root/terminal/omarchy-launch-floating-terminal-with-presentation"
+  chmod 755 "$root/terminal/omarchy-launch-floating-terminal-with-presentation"
+  export PATH="$root/terminal:$PATH"
   local elsewhere=() qa_root=$root machine=$root/machine
   local no_model=(HOME="$machine" GHOST_AGENT=/nonexistent GHOST_CLAUDE=/nonexistent GHOST_CODEX=/nonexistent LLAMA_BASE_URL=http://127.0.0.1:1 GHOSTD_CONFIG="$machine/config.json" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token PATH="$machine/bin:$PATH")
   stand_in_slow=0
@@ -154,6 +161,13 @@ run_script() {
       stand_in_ghostd
       stand_in_serve
       elsewhere=(GHOST_AT="http://127.0.0.1:$serve_port" GHOSTD_PORT=1 GHOSTD_API_TOKEN_FILE=/nonexistent/api-token)
+      ;;
+    signed-out.jsonl)
+      stand_in_home
+      # What `omarchy agent usage update` writes once it finds a sign-in lapsed.
+      mkdir -p "$XDG_STATE_HOME/omarchy/agents/usage"
+      printf '{"schemaVersion":1,"usageStatusText":"Sign-in expired","limits":[]}\n' > "$XDG_STATE_HOME/omarchy/agents/usage/agy.json"
+      stand_in_ghostd
       ;;
     queued.jsonl|steer.jsonl)
       stand_in_home
@@ -185,6 +199,13 @@ run_script() {
     unread=$(curl -fsS -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" \
       "http://127.0.0.1:$GHOSTD_PORT/api/conversation" | jq -r '.unread')
     [[ $unread == false ]] || { echo "qa: the conversation is still unread after its answer was on screen ($unread)"; status=1; }
+  fi
+  # A way in that signs in ran Omarchy's sign-in for that model, alone in Omarchy's terminal.
+  if (( status == 0 )) && [[ $name == offer-none.jsonl || $name == signed-out.jsonl ]]; then
+    local ran expected="omarchy agent account add claude"
+    [[ $name == signed-out.jsonl ]] && expected="omarchy agent account add agy"
+    ran=$(cat "$root/terminal.log" 2>/dev/null || true)
+    [[ $ran == "$expected" ]] || { echo "qa: the sign-in ran \"$ran\", not \"$expected\""; status=1; }
   fi
   # The prompt the bar sent waited behind that turn, and was asked and answered after it.
   if (( status == 0 )) && [[ $name == queued.jsonl ]]; then

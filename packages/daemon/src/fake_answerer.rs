@@ -255,6 +255,7 @@ impl Answerer for Fake {
                 available: id == crate::quota::RuntimeKind::Agy || (local_ready && id == crate::quota::RuntimeKind::Local),
                 active: id == crate::quota::RuntimeKind::Agy,
                 exhausted: false,
+                signed_out: false,
                 remaining_percent: None,
                 resets_at: None,
                 tier: None,

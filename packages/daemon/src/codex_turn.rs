@@ -403,7 +403,7 @@ fn looks_like_auth_error(msg: &str) -> bool {
 fn format_codex_error(raw: &str) -> String {
     let trimmed = raw.trim();
     if looks_like_auth_error(trimmed) {
-        return "codex is not signed in: run `codex login`.".to_string();
+        return crate::quota::RuntimeKind::Codex.signed_out_message();
     }
     if trimmed.is_empty() { "Codex returned an error.".to_string() } else { trimmed.to_string() }
 }

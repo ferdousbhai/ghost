@@ -60,7 +60,7 @@ impl RuntimeKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Local => "Local",
-            Self::Agy => "agy",
+            Self::Agy => "Gemini",
             Self::Claude => "Claude",
             Self::Codex => "Codex",
         }
@@ -70,7 +70,7 @@ impl RuntimeKind {
         self != Self::Local
     }
 
-    /// Filename stem under `$XDG_STATE_HOME/omarchy/agents/usage/<name>.json`.
+    /// Filename stem under `$XDG_STATE_HOME/omarchy/agents/usage/<name>.json`, and Omarchy's name for the agent.
     pub fn usage_agent(self) -> Option<&'static str> {
         match self {
             Self::Local => None,
@@ -79,6 +79,37 @@ impl RuntimeKind {
             Self::Codex => Some("codex"),
         }
     }
+
+    /// The account a cloud runtime signs in with, as a sign-in button names it.
+    pub fn account_name(self) -> Option<&'static str> {
+        match self {
+            Self::Local => None,
+            Self::Agy => Some("Gemini"),
+            Self::Claude => Some("Claude"),
+            Self::Codex => Some("ChatGPT"),
+        }
+    }
+
+    /// Omarchy's sign-in for a cloud runtime: it installs the CLI when missing and runs the provider's own login, so
+    /// Ghost keeps no sign-in of its own.
+    pub fn sign_in_command(self) -> Option<String> {
+        self.usage_agent().map(|agent| format!("omarchy agent account add {agent}"))
+    }
+
+    /// What a turn fails with when this runtime's CLI is signed out.
+    pub fn signed_out_message(self) -> String {
+        let agent = self.usage_agent().unwrap_or(self.as_str());
+        format!("{} {SIGNED_OUT}{agent}`.", self.display_name())
+    }
+}
+
+/// What every signed-out turn failure says before the agent's name, which `signed_out_runtime` reads back.
+const SIGNED_OUT: &str = "is not signed in: run `omarchy agent account add ";
+
+/// The runtime a failure says is signed out (`RuntimeKind::signed_out_message`).
+pub fn signed_out_runtime(message: &str) -> Option<RuntimeKind> {
+    let (_, rest) = message.split_once(SIGNED_OUT)?;
+    RuntimeKind::parse(rest.split('`').next()?).filter(|runtime| runtime.is_cloud())
 }
 
 /// Snapshot of one runtime's quota availability.
@@ -93,6 +124,8 @@ pub struct QuotaStatus {
     pub tier: Option<String>,
     /// Whether Omarchy flagged the cached limits as stale.
     pub stale: bool,
+    /// Whether Omarchy found the sign-in lapsed or missing.
+    pub signed_out: bool,
 }
 
 /// Per-runtime summary surfaced in `GET /api/ghost`, `state.json`, and `ghost model order`.
@@ -102,18 +135,25 @@ pub struct RuntimeSummary {
     pub available: bool,
     pub active: bool,
     pub exhausted: bool,
+    pub signed_out: bool,
     pub remaining_percent: Option<u8>,
     pub resets_at: Option<String>,
     pub tier: Option<String>,
 }
 
 impl RuntimeSummary {
+    /// Installed, signed in and with quota left: a turn can go there first.
+    pub fn ready(&self) -> bool {
+        self.available && !self.exhausted && !self.signed_out
+    }
+
     pub fn to_json(&self) -> Value {
         let mut obj = Map::new();
         obj.insert("id".to_string(), json!(self.id.as_str()));
         obj.insert("available".to_string(), json!(self.available));
         obj.insert("active".to_string(), json!(self.active));
         obj.insert("exhausted".to_string(), json!(self.exhausted));
+        obj.insert("signedOut".to_string(), json!(self.signed_out));
         if let Some(pct) = self.remaining_percent {
             obj.insert("remainingPercent".to_string(), json!(pct));
         }
@@ -148,6 +188,7 @@ struct ParsedLimit {
 struct ParsedUsage {
     tier: Option<String>,
     stale: bool,
+    signed_out: bool,
     fetched_at: Option<u64>,
     limits: Vec<ParsedLimit>,
 }
@@ -252,6 +293,14 @@ impl QuotaTracker {
         }
     }
 
+    /// Record that `runtime`'s CLI just refused a turn as signed out: Omarchy's usage state is asked again, so its
+    /// record, and every surface that reads it, says so.
+    pub fn record_signed_out(&self, runtime: RuntimeKind) {
+        if !cfg!(test) {
+            self.trigger_usage_refresh(runtime);
+        }
+    }
+
     /// Best-effort detached refresh via `omarchy agent usage update --limits-only <agent>`, throttled.
     fn trigger_usage_refresh(&self, runtime: RuntimeKind) {
         let Some(agent) = runtime.usage_agent() else { return };
@@ -318,6 +367,8 @@ fn parse_usage_file(path: &Path) -> Option<ParsedUsage> {
     let doc: Value = serde_json::from_str(&text).ok()?;
     let tier = doc["tierLabel"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let stale = doc["limitsStale"].as_bool().unwrap_or(false);
+    // Omarchy's agents panel reads these two as a lapsed or missing sign-in (its `signedOut`).
+    let signed_out = matches!(doc["usageStatusText"].as_str(), Some("Sign-in expired" | "Waiting for auth"));
     let fetched_at = doc["limitsFetchedAt"].as_u64();
 
     let mut limits = Vec::new();
@@ -332,7 +383,7 @@ fn parse_usage_file(path: &Path) -> Option<ParsedUsage> {
             limits.push(ParsedLimit { general: is_general_limit(label, title), used: used.clamp(0.0, 1.0), resets_at, reset_ms });
         }
     }
-    Some(ParsedUsage { tier, stale, fetched_at, limits })
+    Some(ParsedUsage { tier, stale, signed_out, fetched_at, limits })
 }
 
 fn evaluate_usage(usage: &ParsedUsage, now_ms: i64) -> (QuotaStatus, Option<u64>) {
@@ -356,7 +407,14 @@ fn evaluate_usage(usage: &ParsedUsage, now_ms: i64) -> (QuotaStatus, Option<u64>
     let remaining_percent = max_used.map(|u| ((1.0 - u).clamp(0.0, 1.0) * 100.0).round() as u8);
 
     (
-        QuotaStatus { exhausted, remaining_percent, resets_at: constraining_reset.map(str::to_string), tier: usage.tier.clone(), stale: usage.stale },
+        QuotaStatus {
+            exhausted,
+            remaining_percent,
+            resets_at: constraining_reset.map(str::to_string),
+            tier: usage.tier.clone(),
+            stale: usage.stale,
+            signed_out: usage.signed_out,
+        },
         usage.fetched_at,
     )
 }
@@ -512,6 +570,29 @@ mod tests {
         assert_eq!(parse_iso_ms("2024-02-29T00:00:00Z"), Some(1_709_164_800_000));
         assert_eq!(parse_iso_ms("2025-02-29T00:00:00Z"), None);
         assert_eq!(parse_iso_ms("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn a_sign_in_omarchy_found_lapsed_or_missing_is_signed_out_and_each_failure_names_its_runtime() {
+        let s = Scratch::new();
+        let tracker = QuotaTracker::new(s.env(), s.0.clone());
+        s.write_usage("claude", json!({ "schemaVersion": 1, "usageStatusText": "Sign-in expired", "limits": [] }));
+        s.write_usage("codex", json!({ "schemaVersion": 1, "usageStatusText": "Waiting for auth" }));
+        s.write_usage("agy", json!({ "schemaVersion": 1, "usageStatusText": "Limits paused", "limits": [] }));
+        assert!(tracker.status(RuntimeKind::Claude).signed_out);
+        assert!(tracker.status(RuntimeKind::Codex).signed_out);
+        // Any other trouble is Omarchy's to report, and the CLI is still tried.
+        assert!(!tracker.status(RuntimeKind::Agy).signed_out);
+
+        for runtime in [RuntimeKind::Agy, RuntimeKind::Claude, RuntimeKind::Codex] {
+            let message = runtime.signed_out_message();
+            assert_eq!(signed_out_runtime(&message), Some(runtime), "{message}");
+            assert!(message.contains(&runtime.sign_in_command().unwrap()), "{message}");
+            assert!(!looks_like_quota_error(&message), "{message}");
+        }
+        assert_eq!(RuntimeKind::Claude.signed_out_message(), "Claude is not signed in: run `omarchy agent account add claude`.");
+        assert_eq!(signed_out_runtime("Tailscale is not signed in here"), None);
+        assert_eq!(RuntimeKind::Local.sign_in_command(), None);
     }
 
     #[test]

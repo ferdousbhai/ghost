@@ -373,10 +373,10 @@ fn names_the_machines_one_ghost() {
     let model = json!({ "where": "cloud", "name": "agy", "chosen": null });
     let model_order = json!(["local", "agy", "claude", "codex"]);
     let runtimes = json!([
-        { "id": "local", "available": false, "active": false, "exhausted": false },
-        { "id": "agy", "available": true, "active": true, "exhausted": false },
-        { "id": "claude", "available": false, "active": false, "exhausted": false },
-        { "id": "codex", "available": false, "active": false, "exhausted": false },
+        { "id": "local", "available": false, "active": false, "exhausted": false, "signedOut": false },
+        { "id": "agy", "available": true, "active": true, "exhausted": false, "signedOut": false },
+        { "id": "claude", "available": false, "active": false, "exhausted": false, "signedOut": false },
+        { "id": "codex", "available": false, "active": false, "exhausted": false, "signedOut": false },
     ]);
     // And what the model was asked since ghostd started: nothing yet.
     let usage = json!({ "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 });

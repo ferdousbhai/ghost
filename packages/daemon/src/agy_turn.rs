@@ -215,7 +215,7 @@ fn format_rpc_error(error: &Value) -> String {
     let code = error["code"].as_i64();
     let msg = error["message"].as_str().map(str::trim).filter(|s| !s.is_empty());
     if code == Some(-32000) || msg.is_some_and(|m| m.to_ascii_lowercase().contains("authentication required")) {
-        return "agy is not signed in: run `agy login` or `agy acp --login`.".to_string();
+        return crate::quota::RuntimeKind::Agy.signed_out_message();
     }
     match (msg, error["data"].as_str().map(str::trim).filter(|s| !s.is_empty())) {
         (Some(m), Some(d)) if !m.contains(d) => format!("{m}: {d}"),
@@ -1503,7 +1503,7 @@ for msg in requests:
         backend.reset_session();
         write_session_file(&conv, SESSION_FILE, "unauth-session");
         let err = backend.turn(None, &input, &mut |_| {}).unwrap_err();
-        assert!(err.contains("agy login") && err.contains("agy acp --login"), "{err}");
+        assert_eq!(crate::quota::signed_out_runtime(&err), Some(crate::quota::RuntimeKind::Agy), "{err}");
         backend.shut_down();
     }
 

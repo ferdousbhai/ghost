@@ -1,14 +1,18 @@
 # The bar on a machine with no model and no ghost set, on a tailnet where no other machine has one (dev/qa.sh gives
-# this bar a `tailscale` that lists no other machine): one line says what is missing and how to get it, and nothing
-# is offered.
+# this bar a `tailscale` that lists no other machine): one line says what is missing, and under it the ways in: a
+# sign-in to each cloud model, then a local model. A sign-in is Omarchy's, alone in its terminal (dev/qa.sh's
+# stand-in for it notes the command), so the bar goes away and leaves that terminal the keyboard.
 
 {"do":"wait","role":"window","name":"Ghost","visible":true}
-{"do":"wait","role":"label","name":"No model on this machine, and no ghost found on your tailnet. Set up a local model (`omarchy models use best text`), install `agy`, `claude`, or `codex`, or turn Tailscale Serve on where your ghost is (`ghost status` there says how).","visible":true,"timeout_ms":15000}
-{"do":"wait","role":"button","name":"localhost","visible":false}
-{"do":"shot","path":"qa-bar-offer-none.png"}
-# Enter with nothing typed does nothing: there is no row to take.
-{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"No model on this machine.","visible":true,"timeout_ms":15000}
+{"do":"wait","role":"button","name":"Sign in with Gemini","visible":true}
+{"do":"wait","role":"button","name":"Sign in with Claude","visible":true}
+{"do":"wait","role":"button","name":"Sign in with ChatGPT","visible":true}
+{"do":"wait","role":"button","name":"Set up a local model","visible":true}
 {"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
-{"do":"key","keys":"Escape"}
+{"do":"shot","path":"qa-bar-offer-none.png"}
+# Down moves to the second way in, and Enter takes it.
+{"do":"key","keys":"Down"}
+{"do":"key","keys":"Return"}
 {"do":"wait","role":"window","name":"Ghost","visible":false}
 {"do":"quit"}

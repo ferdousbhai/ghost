@@ -389,7 +389,7 @@ fn looks_like_auth_error(msg: &str) -> bool {
 fn format_claude_error(raw: &str) -> String {
     let trimmed = raw.trim();
     if looks_like_auth_error(trimmed) {
-        return "claude is not signed in: run `claude login`.".to_string();
+        return crate::quota::RuntimeKind::Claude.signed_out_message();
     }
     if trimmed.is_empty() { "Claude Code returned an error.".to_string() } else { trimmed.to_string() }
 }

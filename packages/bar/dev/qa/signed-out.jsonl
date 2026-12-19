@@ -1,0 +1,15 @@
+# The bar on a ghost whose models are all signed out or missing (dev/qa.sh gives its ghostd an Omarchy usage record
+# that says the stand-in `agy`'s sign-in lapsed, and no other model): one line says nothing can answer, and under it
+# a sign-in to each, then a local model. A click signs in to Gemini in Omarchy's terminal (dev/qa.sh's stand-in for it
+# notes the command), and the bar goes away and leaves that terminal the keyboard.
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"label","name":"No model can answer yet.","visible":true,"timeout_ms":15000}
+{"do":"wait","role":"button","name":"Sign in with Gemini","visible":true}
+{"do":"wait","role":"button","name":"Sign in with Claude","visible":true}
+{"do":"wait","role":"button","name":"Sign in with ChatGPT","visible":true}
+{"do":"wait","role":"button","name":"Set up a local model","visible":true}
+{"do":"shot","path":"qa-bar-signed-out.png"}
+{"do":"click","role":"button","name":"Sign in with Gemini"}
+{"do":"wait","role":"window","name":"Ghost","visible":false}
+{"do":"quit"}

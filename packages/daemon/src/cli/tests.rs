@@ -1658,7 +1658,7 @@ fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
     );
     assert_eq!(
         answers(&json!(false), None),
-        "No model answers on this machine: set up a local model (`omarchy models use best text`) or install `agy`, `claude`, or `codex`."
+        "No model answers on this machine: sign in to Gemini, Claude, or ChatGPT (`omarchy agent account add agy`, `claude`, or `codex`) or set up a local model (`omarchy models use best text`)."
     );
 }
 
@@ -1788,7 +1788,7 @@ fn use_writes_nothing_and_says_which_thing_failed() {
         failed(&["use", &no_model]),
         (
             1,
-            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or install `agy` there.\n"
+            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or sign in to Gemini, Claude, or ChatGPT there (`omarchy agent account add agy`, `claude`, or `codex`).\n"
                 .to_string()
         )
     );

@@ -59,7 +59,12 @@ Column {
     if (id === "codex") return card.words.t("card.model.codex")
     return id
   }
+  // A cloud runtime that is not installed or whose sign-in lapsed is signed in to from its row.
+  function needsSignIn(rt) {
+    return rt.id !== "local" && (!rt.available || rt.signedOut)
+  }
   function runtimeQuota(rt) {
+    if (card.needsSignIn(rt)) return card.words.t("card.model.signin")
     if (!rt.available) return card.words.t("card.model.quota.off")
     if (rt.exhausted) return card.words.t("card.model.quota.exhausted")
     if (rt.hasQuota) return card.words.t("card.model.quota.left").arg(rt.remainingPercent)
@@ -821,8 +826,18 @@ Column {
               horizontalAlignment: LayoutMirroring.enabled ? Text.AlignLeft : Text.AlignRight
               text: card.runtimeQuota(rtRow.modelData)
               font.pixelSize: Style.font.caption
+              font.underline: signInMouse.enabled && signInMouse.containsMouse
               color: rtRow.modelData.exhausted ? Commons.Color.urgent : card.ink
-              opacity: rtRow.modelData.exhausted ? 0.95 : card.faint
+              opacity: rtRow.modelData.exhausted || signInMouse.enabled ? 0.95 : card.faint
+              MouseArea {
+                id: signInMouse
+                anchors.fill: parent
+                anchors.margins: -Style.space(4)
+                enabled: card.needsSignIn(rtRow.modelData)
+                hoverEnabled: true
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: card.widget.signIn(rtRow.modelData.id)
+              }
             }
             Row {
               id: rtBtns

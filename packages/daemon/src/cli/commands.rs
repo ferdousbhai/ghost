@@ -900,7 +900,9 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
             format!("{shown}{detail} answers, a cloud model: every turn leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
-            format!("No model answers on {place}: set up a local model (`omarchy models use best text`) or install `agy`, `claude`, or `codex`.")
+            format!(
+                "No model answers on {place}: sign in to Gemini, Claude, or ChatGPT (`omarchy agent account add agy`, `claude`, or `codex`) or set up a local model (`omarchy models use best text`)."
+            )
         }
         (_, name) => format!("{}{detail} answers, on {place}.", name.unwrap_or("A local model")),
     }
@@ -918,6 +920,7 @@ fn format_order_summary(order: Option<&Value>, runtimes: Option<&Value>) -> Opti
         .map(|id| {
             let info = rt_list.and_then(|arr| arr.iter().find(|r| r["id"].as_str() == Some(id)));
             match info {
+                Some(r) if r["signedOut"] == true => format!("{id} (signed out)"),
                 Some(r) if r["exhausted"] == true => format!("{id} (0%)"),
                 Some(r) if r["available"] == true => match r["remainingPercent"].as_u64() {
                     Some(pct) => format!("{id} ({pct}%)"),
@@ -964,7 +967,7 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
     ctx.emit(&json!({ "models": models }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No models found. Set up a local model (`omarchy models use best text`) or sign in to `agy`, `claude`, or `codex`.\n"
+                human: "No models found. Sign in to Gemini, Claude, or ChatGPT (`omarchy agent account add agy`, `claude`, or `codex`) or set up a local model (`omarchy models use best text`).\n"
                     .to_string(),
                 quiet: String::new(),
             };
@@ -1005,8 +1008,14 @@ fn model_order_command(ctx: &mut Context) -> Result<i32, CliError> {
                             if r["active"] == true {
                                 tags.push("active".to_string());
                             }
+                            let sign_in = crate::quota::RuntimeKind::parse(id).and_then(crate::quota::RuntimeKind::sign_in_command);
                             if r["available"] != true {
-                                tags.push(if *id == "local" { "not set up".to_string() } else { "not installed".to_string() });
+                                tags.push(match &sign_in {
+                                    Some(command) => format!("not signed in: {command}"),
+                                    None => "not set up".to_string(),
+                                });
+                            } else if r["signedOut"] == true {
+                                tags.push(format!("signed out: {}", sign_in.unwrap_or_default()));
                             } else if r["exhausted"] == true {
                                 tags.push("quota exhausted".to_string());
                             } else if let Some(pct) = r["remainingPercent"].as_u64() {

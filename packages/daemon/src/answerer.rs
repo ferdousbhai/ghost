@@ -15,7 +15,7 @@ use crate::decision::{DecisionRequest, DecisionResponse};
 use crate::decision_client::DecisionClient;
 use crate::env::Env;
 use crate::local_turn::{LocalBackend, LocalChoice};
-use crate::quota::{DEFAULT_ORDER, QuotaTracker, RuntimeKind, RuntimeSummary, looks_like_quota_error};
+use crate::quota::{DEFAULT_ORDER, QuotaTracker, RuntimeKind, RuntimeSummary, looks_like_quota_error, signed_out_runtime};
 use crate::turn::{
     Answerer, Answering, NO_MODEL, PassEvent, PassInput, RoutePreference, RuntimeSnapshot, conversation_messages_raw, handoff_context,
     handoff_context_from_entries,
@@ -238,24 +238,25 @@ impl GhostAnswerer {
         }
     }
 
-    /// Ordered candidate runtimes for automatic default mode: installed non-exhausted
-    /// runtimes first (in `modelOrder`), falling back to installed exhausted runtimes only
-    /// if every installed runtime appears exhausted (so stale cache files never hard-lock).
+    /// Ordered candidate runtimes for automatic default mode: installed, signed-in, non-exhausted
+    /// runtimes first (in `modelOrder`), falling back to installed exhausted or signed-out runtimes only
+    /// if every installed runtime appears so (so stale cache files never hard-lock).
     fn default_candidates(&self) -> Vec<RuntimeKind> {
         let order = self.order.lock().unwrap().clone();
         let mut ready = Vec::new();
-        let mut exhausted = Vec::new();
+        let mut held = Vec::new();
         for rt in order {
             if !self.runtime_available(rt) {
                 continue;
             }
-            if rt.is_cloud() && self.quota.status(rt).exhausted {
-                exhausted.push(rt);
+            let quota = if rt.is_cloud() { self.quota.status(rt) } else { Default::default() };
+            if quota.exhausted || quota.signed_out {
+                held.push(rt);
             } else {
                 ready.push(rt);
             }
         }
-        if !ready.is_empty() { ready } else { exhausted }
+        if !ready.is_empty() { ready } else { held }
     }
 
     fn has_cli_session(rt: RuntimeKind, cwd: &Path, lane: &str) -> bool {
@@ -407,18 +408,27 @@ impl Answerer for GhostAnswerer {
                     match self.run_runtime(rt, None, input, &mut wrapped) {
                         Ok(()) => return Ok(()),
                         Err(err) => {
-                            if rt.is_cloud() && looks_like_quota_error(&err) {
+                            let why = if !rt.is_cloud() {
+                                None
+                            } else if looks_like_quota_error(&err) {
                                 self.quota.record_exhausted(rt, None);
-                                if !saw_output
-                                    && !input.abort.is_aborted()
-                                    && let Some(&next) = candidates.get(idx + 1)
-                                {
-                                    on_event(PassEvent::Thinking {
-                                        block: "load".to_string(),
-                                        delta: format!("{} quota reached; switching to {}…", rt.display_name(), next.display_name()),
-                                    });
-                                    continue;
-                                }
+                                Some("quota reached")
+                            } else if signed_out_runtime(&err) == Some(rt) {
+                                self.quota.record_signed_out(rt);
+                                Some("is not signed in")
+                            } else {
+                                None
+                            };
+                            if let Some(why) = why
+                                && !saw_output
+                                && !input.abort.is_aborted()
+                                && let Some(&next) = candidates.get(idx + 1)
+                            {
+                                on_event(PassEvent::Thinking {
+                                    block: "load".to_string(),
+                                    delta: format!("{} {why}; switching to {}…", rt.display_name(), next.display_name()),
+                                });
+                                continue;
                             }
                             return Err(err);
                         }
@@ -575,6 +585,7 @@ impl Answerer for GhostAnswerer {
                     available,
                     active: false,
                     exhausted: available && quota.exhausted,
+                    signed_out: available && quota.signed_out,
                     remaining_percent: quota.remaining_percent,
                     resets_at: quota.resets_at,
                     tier: quota.tier,
@@ -582,9 +593,7 @@ impl Answerer for GhostAnswerer {
             })
             .collect();
         let active_rt = match classify(chosen.as_deref()) {
-            ModelTarget::Default => {
-                summaries.iter().find(|s| s.available && !s.exhausted).or_else(|| summaries.iter().find(|s| s.available)).map(|s| s.id)
-            }
+            ModelTarget::Default => summaries.iter().find(|s| s.ready()).or_else(|| summaries.iter().find(|s| s.available)).map(|s| s.id),
             ModelTarget::LocalAuto => summaries.iter().find(|s| s.id == RuntimeKind::Local && s.available).map(|s| s.id),
             ModelTarget::LocalOmarchy(recipe) => self.local.answering(LocalChoice::Omarchy(recipe), None).map(|_| RuntimeKind::Local),
             ModelTarget::LocalLlama(id) => self.local.answering(LocalChoice::Llama(id), None).map(|_| RuntimeKind::Local),
@@ -662,6 +671,7 @@ impl Answerer for GhostAnswerer {
                     available,
                     active: false,
                     exhausted: available && quota.exhausted,
+                    signed_out: available && quota.signed_out,
                     remaining_percent: quota.remaining_percent,
                     resets_at: quota.resets_at,
                     tier: quota.tier,
@@ -671,8 +681,7 @@ impl Answerer for GhostAnswerer {
         let tier_of = |rt: RuntimeKind| summaries.iter().find(|s| s.id == rt).and_then(|s| s.tier.clone());
         let (active_rt, model) = match classify(chosen.as_deref()) {
             ModelTarget::Default => {
-                let selected =
-                    summaries.iter().find(|s| s.available && !s.exhausted).or_else(|| summaries.iter().find(|s| s.available)).map(|s| s.id);
+                let selected = summaries.iter().find(|s| s.ready()).or_else(|| summaries.iter().find(|s| s.available)).map(|s| s.id);
                 let ans = selected.and_then(|rt| match rt {
                     RuntimeKind::Local => local_auto.take().flatten().or_else(|| self.local.answering(LocalChoice::Auto, None)),
                     RuntimeKind::Agy => self.agy.answering(None, None, tier_of(rt)),
@@ -1008,6 +1017,102 @@ for line in sys.stdin:
         assert_eq!(said_l2, "CODEX:Flight?");
         assert!(has_codex_session(&input_l2.cwd, "l2"));
         assert!(!said_l2.contains("Remember blue ferry"));
+        answerer.shut_down();
+    }
+
+    #[test]
+    fn a_signed_out_runtime_is_passed_over_and_a_live_sign_in_refusal_fails_over() {
+        let scratch = EngineScratch::new(None);
+        let usage_dir = scratch.0.join("state/omarchy/agents/usage");
+        std::fs::create_dir_all(&usage_dir).unwrap();
+        // Omarchy found `agy`'s sign-in lapsed.
+        std::fs::write(usage_dir.join("agy.json"), json!({ "schemaVersion": 1, "usageStatusText": "Sign-in expired", "limits": [] }).to_string())
+            .unwrap();
+        let fake_agy = scratch.0.join("fake-agy");
+        write_exec(&fake_agy, "#!/bin/sh\nexit 1\n");
+        // Claude answers its handshake, then refuses the turn as Claude Code does when its login is gone.
+        let fake_claude = scratch.0.join("fake-claude");
+        write_exec(
+            &fake_claude,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        print(json.dumps({"type":"control_response","response":{"subtype":"success","request_id":msg["request_id"],"response":{"models":[]}}}), flush=True)
+    elif msg.get("type") == "user":
+        print(json.dumps({"type":"result","subtype":"error_during_execution","is_error":True,"result":"Not logged in \u00b7 Please run /login"}), flush=True)
+"#,
+        );
+        let fake_codex = scratch.0.join("fake-codex");
+        write_exec(
+            &fake_codex,
+            r#"#!/usr/bin/env python3
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"id": rid, "result": {}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"id": rid, "result": {"thread": {"id": "t-codex"}}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({"id": rid, "result": {"turn": {"id": "turn-1"}}}), flush=True)
+        print(json.dumps({"method": "item/agentMessage/delta", "params": {"itemId": "m1", "delta": "CODEX"}}), flush=True)
+        print(json.dumps({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}}), flush=True)
+"#,
+        );
+        let env = Env::from([
+            ("GHOST_AGENT".into(), fake_agy.to_string_lossy().into_owned()),
+            ("GHOST_CLAUDE".into(), fake_claude.to_string_lossy().into_owned()),
+            ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+        ]);
+        let local = LocalBackend::new(env.clone(), scratch.0.clone()).with_engine(scratch.engine(0));
+        let answerer = GhostAnswerer::new(env.clone(), scratch.0.clone(), None, None, None).with_local(local);
+
+        // `agy` is installed but signed out: Claude answers first, and `agy` says why it does not.
+        assert_eq!(answerer.answering().unwrap().runtime.as_deref(), Some("claude"));
+        let rts = answerer.runtimes();
+        let agy = rts.iter().find(|r| r.id == RuntimeKind::Agy).unwrap();
+        assert!(agy.available && agy.signed_out && !agy.ready() && !agy.active, "{agy:?}");
+        assert_eq!(agy.to_json()["signedOut"], true);
+        assert!(rts.iter().find(|r| r.id == RuntimeKind::Claude).unwrap().active);
+
+        let conv = scratch.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+        let input = PassInput {
+            prompt: "Hello?".into(),
+            lane: "main".into(),
+            route: RoutePreference::Auto,
+            history: Vec::new(),
+            log: None,
+            persona: "Brief.".into(),
+            cwd: conv,
+            env: env.clone(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut said = String::new();
+        let mut notices = Vec::new();
+        answerer
+            .turn(&input, &mut |ev| match ev {
+                PassEvent::Text { delta, .. } => said.push_str(&delta),
+                PassEvent::Thinking { block, delta } if block == "load" => notices.push(delta),
+                _ => {}
+            })
+            .unwrap();
+        assert!(notices.iter().any(|n| n == "Claude is not signed in; switching to Codex…"), "{notices:?}");
+        assert_eq!(said, "CODEX");
+
+        // Pinned to Claude, the refusal is the turn's failure, and it names Omarchy's sign-in.
+        answerer.choose_model(Some("claude".into()));
+        let err = answerer.turn(&input, &mut |_| {}).unwrap_err();
+        assert_eq!(err, "Claude is not signed in: run `omarchy agent account add claude`.");
         answerer.shut_down();
     }
 

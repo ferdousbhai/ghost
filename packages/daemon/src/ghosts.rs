@@ -161,7 +161,7 @@ pub fn use_ghost(env: &Env, home: &Path, address: Option<&GhostAddress>) -> Resu
             }
             Probe::NoModel => {
                 return Err(Refusal::Failed(format!(
-                    "The ghost on {machine} has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or install `agy` there."
+                    "The ghost on {machine} has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or sign in to Gemini, Claude, or ChatGPT there (`omarchy agent account add agy`, `claude`, or `codex`)."
                 )));
             }
         }

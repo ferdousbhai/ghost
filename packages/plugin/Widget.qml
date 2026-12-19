@@ -36,7 +36,7 @@ BarWidget {
   readonly property int contextLength: 2400
 
   // What ghostd last said: { at, model: false | { where, runtime?, name, chosen },
-  // modelOrder: [...], runtimes: [{ id, available, active, exhausted, remainingPercent?, resetsAt?, tier? }],
+  // modelOrder: [...], runtimes: [{ id, available, active, exhausted, signedOut, remainingPercent?, resetsAt?, tier? }],
   // decisionModel: false | { where, name, chosen },
   // running, runningCount, doing, question: null | { id, text, multiSelect, allowOther,
   // options: [{ value, label, description? }], questions: [...] }, unread, unreadCount, failed, restartNeeded }.
@@ -109,6 +109,7 @@ BarWidget {
         available: entry.available === true,
         active: entry.active === true,
         exhausted: entry.exhausted === true,
+        signedOut: entry.signedOut === true,
         hasQuota: typeof entry.remainingPercent === "number",
         remainingPercent: typeof entry.remainingPercent === "number" ? Math.max(0, Math.min(100, Math.round(entry.remainingPercent))) : -1,
         tier: clipped(entry.tier, 40)
@@ -476,6 +477,18 @@ BarWidget {
     choosing.running = false
     choosing.command = ["ghost", "model", "-q", "codex"]
     choosing.running = true
+  }
+  // Signing in is Omarchy's (`omarchy agent account add`): it installs a missing CLI and runs the provider's own
+  // login in a terminal of its own, so the card closes and the terminal has the keyboard.
+  readonly property var signInRuntimes: ["agy", "claude", "codex"]
+  Process { id: signingIn }
+  function signIn(runtimeId) {
+    var id = String(runtimeId || "")
+    if (signInRuntimes.indexOf(id) === -1) return
+    close()
+    signingIn.running = false
+    signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "omarchy agent account add " + id]
+    signingIn.running = true
   }
   Process { id: ordering }
   function moveRuntime(runtimeId, delta) {
