@@ -27,7 +27,7 @@ Current architecture (pivoted 2026-12-11) and verification boundary. Working rul
 - **Live desktop compositor**: Broadway QA (11 scenarios) and plugin tests pass; live dictation, focus-loss hide, completion edge glow, and failure notifications are untested on a real desktop.
 - **Sign-in hand-off on a real desktop**: Broadway QA proves the bar runs `omarchy agent account add <agent>` in Omarchy's terminal and steps aside; the card's **Sign in** link and the browser login through Omarchy's terminal are not yet run from Ghost on a live desktop.
 - **Remote `ghost-bar`**: tested on stand-ins only.
-- **Phone page (`packages/web`)**: last published at `0.22.0` (Sources, For you drawer, cloud composer label, lanes, Steer on a queued message); none of it is checked on a real phone yet. Remaining items in [packages/web/README.md](../packages/web/README.md#not-yet-verified).
+- **Phone page (`packages/web`)**: live worker matches `HEAD` (deployed from `51e6e7a2`, with Google sign-in and Stripe unconfigured/off); none of it is checked on a real phone yet. Remaining items in [packages/web/README.md](../packages/web/README.md#not-yet-verified).
 - **Upstream Arch recipe**: `omacom/omarchy-pkgs#5522` brings `pkgbuilds/ghost/PKGBUILD` in line with `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in` (drops `pi-coding-agent`/`nodejs`/`npm`, updates `pkgdesc`/`optdepends`; awaiting maintainer merge).
 
 ## Compatibility and packaging notes

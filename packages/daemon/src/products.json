@@ -23,7 +23,7 @@
     },
     {
       "id": "ghost-decision",
-      "need": "774 MiB Apache-2.0 CPU decision model for Ghost and For you: 98.0% held-out accuracy (196/200), 0 critical errors and 0 privacy leaks",
+      "need": "774 MiB Apache-2.0 CPU decision model for Ghost and For you: 99.0% held-out accuracy (198/200), 0 critical errors and 0 privacy leaks",
       "name": "Ghost Decision 0.8B",
       "source": "https://github.com/ferdousbhai/ghost-decision",
       "install": "omarchy models use ghost-decision-0.8b",
