@@ -1,5 +1,6 @@
 /**
- * Shared validation for tailnet hostnames, training recipes, and uploaded shards.
+ * Shared validation for tailnet hostnames, training recipes, 90%-margin
+ * token pricing quotes, and uploaded shards.
  */
 
 export const MAX_MACHINES = 64;
@@ -7,6 +8,8 @@ export const MAX_FORGOTTEN = 128;
 export const MAX_SHARD_BYTES = 15 * 1024 * 1024;
 export const MAX_SHARD_ROWS = 20000;
 export const MAX_ARTIFACT_BYTES = 8 * 1024 * 1024 * 1024;
+export const MAX_CHECKPOINT_BYTES = 1024 * 1024 * 1024;
+export const VM_BOOT_FEE_CENTS = 25;
 
 export const ALLOWED_GCP_ZONES = [
   "asia-southeast1-a",
@@ -23,6 +26,17 @@ export const ALLOWED_GCP_ZONES = [
   "europe-west4-b",
 ];
 
+/** Prepaid credit packs sold via Stripe Checkout (sizes keep Stripe fixed fees <= 3%). */
+export const CREDIT_PACKS = [
+  { id: "pack_10", label: "$10", cents: 1000, description: "Starter prepaid training credits" },
+  { id: "pack_25", label: "$25", cents: 2500, description: "Standard prepaid training credits" },
+  { id: "pack_100", label: "$100", cents: 10000, description: "Power user prepaid training credits" },
+];
+
+/**
+ * Per-1M train token rates calibrated for >=90% gross margin over ephemeral
+ * GCP L4 Spot/Standard compute + 30-day R2 artifact/checkpoint storage.
+ */
 export const MODELS = {
   "ghost-decision-0.8b": {
     id: "ghost-decision-0.8b",
@@ -32,9 +46,9 @@ export const MODELS = {
     repoUrl: "https://github.com/ferdousbhai/ghost-decision.git",
     defaultQuant: "Q8_0",
     allowedQuants: ["Q8_0"],
+    rateCentsPerM: 150,
+    minCents: 150,
     estMinutes: 18,
-    estSpotUsd: "$0.10",
-    estStdUsd: "$0.28",
     installHint: "mv <file.gguf> ~/.local/share/ghost/decision/ghost-decision-0.8b-Q8_0.gguf && systemctl --user restart ghost-decision.service",
   },
   "ghost-agent-4b": {
@@ -45,17 +59,51 @@ export const MODELS = {
     repoUrl: "https://github.com/ferdousbhai/ghost-agent.git",
     defaultQuant: "Q4_K_M",
     allowedQuants: ["Q4_K_M", "Q8_0"],
+    rateCentsPerM: 400,
+    minCents: 400,
     estMinutes: 30,
-    estSpotUsd: "$0.16",
-    estStdUsd: "$0.45",
     installHint: "mkdir -p ~/.local/share/ghost/models && mv <file.gguf> ~/.local/share/ghost/models/",
   },
 };
 
 export const GPU_TIERS = {
-  "l4-spot": { id: "l4-spot", label: "GCP L4 Spot (~$0.30/hr)", spot: true },
-  "l4-standard": { id: "l4-standard", label: "GCP L4 Standard (~$0.85/hr)", spot: false },
+  "l4-spot": { id: "l4-spot", label: "GCP L4 Spot (1x rate)", spot: true, multiplier: 1.0 },
+  "l4-standard": { id: "l4-standard", label: "GCP L4 Dedicated (1.5x rate)", spot: false, multiplier: 1.5 },
 };
+
+/** Computes Tinker-style token quote and upfront credit reservation in integer USD cents. */
+export function estimateRunQuote({ targetModel, gpuTier = "l4-spot", shardBytes = 0, epochs = 3 }) {
+  const recipe = MODELS[targetModel];
+  if (!recipe) throw new Error(`Unknown model: ${targetModel}`);
+  const tier = GPU_TIERS[gpuTier] || GPU_TIERS["l4-spot"];
+  const clampedEpochs = Math.max(1, Math.min(5, Math.round(Number(epochs) || 3)));
+  const bytes = Math.max(0, Math.floor(Number(shardBytes) || 0));
+  // ~4 UTF-8 bytes per token on English/JSONL ChatML; includes 1.15x safety margin for tokenizer overhead.
+  const estimatedTokens = Math.max(1000, Math.ceil((bytes / 4) * 1.15) * clampedEpochs);
+  const rateCentsPerM = Math.round(recipe.rateCentsPerM * tier.multiplier);
+  const minCents = Math.round(recipe.minCents * tier.multiplier);
+  const tokenCents = Math.ceil((estimatedTokens / 1_000_000) * rateCentsPerM);
+  const reservedCents = Math.max(minCents, tokenCents);
+  return { epochs: clampedEpochs, estimatedTokens, rateCentsPerM, minCents, reservedCents };
+}
+
+/**
+ * Computes final settled charge (always <= reservedCents).
+ * - Launch failure before boot or GCP Spot preemption: $0 (100% refunded).
+ * - User cancel or user-data failure after VM booted: covers actual tokens trained, min $0.25 boot fee.
+ * - Succeeded run: actual tokens billed at quoted rate (at least model minCents, capped at reservedCents).
+ */
+export function computeFinalCharge({ actualTokens = 0, rateCentsPerM = 0, minCents = 0, reservedCents = 0, outcome, vmBooted = false }) {
+  if (reservedCents <= 0) return 0;
+  if (outcome === "launch_failed" || outcome === "preempted") return 0;
+  const tok = Math.max(0, Math.floor(Number(actualTokens) || 0));
+  const tokenCents = tok > 0 ? Math.ceil((tok / 1_000_000) * rateCentsPerM) : 0;
+  if (outcome === "succeeded") {
+    return Math.min(reservedCents, Math.max(minCents, tokenCents));
+  }
+  if (!vmBooted) return 0;
+  return Math.min(reservedCents, Math.max(VM_BOOT_FEE_CENTS, tokenCents));
+}
 
 /** Exact same 4+ label .ts.net[:port] normalization as public/js/net.js. */
 export function normalizeHost(input) {
@@ -193,8 +241,8 @@ export function validateTrainingShard(text, targetModel) {
   return { ok: true, rows, bytes };
 }
 
-export function sanitizeFilename(name, fallback = "model.gguf") {
+export function sanitizeFilename(name, fallback = "model.gguf", ext = ".gguf") {
   const base = String(name || "").split(/[\\/]/).pop() || fallback;
   const clean = base.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
-  return clean && clean.endsWith(".gguf") ? clean : fallback;
+  return clean && clean.endsWith(ext) ? clean : fallback;
 }

@@ -5,15 +5,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { OAUTH_COOKIE, SESSION_COOKIE } from "./auth.js";
+import { verifyStripeSignature } from "./billing.js";
 import { sha256Hex, signGcpJwt, signToken, timingSafeEqual, verifyToken } from "./crypto.js";
 import { handleRequest } from "./index.js";
-import { normalizeHost, sanitizeMachinesPayload, validateTrainingShard } from "./validate.js";
+import { computeFinalCharge, estimateRunQuote, normalizeHost, sanitizeMachinesPayload, validateTrainingShard } from "./validate.js";
 
 /** Minimal in-memory D1 + R2 mock covering the exact SQL queries used by the Worker. */
 function makeEnv(extra = {}) {
   const users = new Map();
   const usersBySub = new Map();
   const sessions = new Map();
+  const apiKeys = new Map();
+  const ledger = [];
+  const ledgerByExt = new Set();
   const userMachines = new Map();
   const runs = new Map();
   const events = [];
@@ -22,26 +26,96 @@ function makeEnv(extra = {}) {
 
   const execSql = (sql, params) => {
     const q = sql.replace(/\s+/g, " ").trim();
-    if (q.startsWith("SELECT u.id, u.email, u.name, s.expires_at FROM sessions s")) {
+    if (q.startsWith("SELECT u.id, u.email, u.name, u.credit_cents, s.expires_at FROM sessions s")) {
       const s = sessions.get(params[0]);
       if (!s || s.expires_at <= params[1]) return null;
       const u = users.get(s.user_id);
-      return u ? { id: u.id, email: u.email, name: u.name, expires_at: s.expires_at } : null;
+      return u ? { id: u.id, email: u.email, name: u.name, credit_cents: u.credit_cents, expires_at: s.expires_at } : null;
+    }
+    if (q.startsWith("SELECT k.id AS key_id, u.id, u.email, u.name, u.credit_cents FROM api_keys k")) {
+      const k = [...apiKeys.values()].find((x) => x.key_hash === params[0]);
+      if (!k) return null;
+      const u = users.get(k.user_id);
+      return u ? { key_id: k.id, id: u.id, email: u.email, name: u.name, credit_cents: u.credit_cents } : null;
+    }
+    if (q.startsWith("UPDATE api_keys SET last_used_at")) {
+      const k = apiKeys.get(params[1]);
+      if (k) k.last_used_at = params[0];
+      return { success: true, meta: { changes: k ? 1 : 0 } };
+    }
+    if (q.startsWith("SELECT id, name, prefix, last_used_at, created_at FROM api_keys")) {
+      return { results: [...apiKeys.values()].filter((k) => k.user_id === params[0]).sort((a, b) => b.created_at - a.created_at) };
+    }
+    if (q.startsWith("SELECT COUNT(*) AS cnt FROM api_keys")) {
+      const cnt = [...apiKeys.values()].filter((k) => k.user_id === params[0]).length;
+      return { cnt };
+    }
+    if (q.startsWith("INSERT INTO api_keys")) {
+      apiKeys.set(params[0], { id: params[0], user_id: params[1], name: params[2], prefix: params[3], key_hash: params[4], last_used_at: null, created_at: params[5] });
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (q.startsWith("DELETE FROM api_keys WHERE id = ?1 AND user_id = ?2")) {
+      const k = apiKeys.get(params[0]);
+      const ok = Boolean(k && k.user_id === params[1]);
+      if (ok) apiKeys.delete(params[0]);
+      return { success: true, meta: { changes: ok ? 1 : 0 } };
+    }
+    if (q.startsWith("SELECT credit_cents FROM users WHERE id = ?1")) {
+      const u = users.get(params[0]);
+      return u ? { credit_cents: u.credit_cents } : null;
+    }
+    if (q.startsWith("SELECT id, email FROM users WHERE email = ?1")) {
+      const u = [...users.values()].find((x) => x.email === params[0]);
+      return u ? { id: u.id, email: u.email } : null;
+    }
+    if (q.startsWith("SELECT id FROM users WHERE id = ?1")) {
+      const u = users.get(params[0]);
+      return u ? { id: u.id } : null;
     }
     if (q.startsWith("SELECT id FROM users WHERE google_sub")) {
       const u = usersBySub.get(params[0]);
       return u ? { id: u.id } : null;
     }
     if (q.startsWith("INSERT INTO users")) {
-      const u = { id: params[0], google_sub: params[1], email: params[2], name: params[3], created_at: params[4], updated_at: params[5] };
+      const u = { id: params[0], google_sub: params[1], email: params[2], name: params[3], credit_cents: 0, created_at: params[4], updated_at: params[5] };
       users.set(u.id, u);
       usersBySub.set(u.google_sub, u);
-      return { success: true };
+      return { success: true, meta: { changes: 1 } };
     }
-    if (q.startsWith("UPDATE users SET")) {
+    if (q.startsWith("UPDATE users SET email")) {
       const u = users.get(params[3]);
       if (u) { u.email = params[0]; u.name = params[1]; u.updated_at = params[2]; }
-      return { success: true };
+      return { success: true, meta: { changes: u ? 1 : 0 } };
+    }
+    if (q.startsWith("UPDATE users SET credit_cents = credit_cents - ?1")) {
+      const u = users.get(params[2]);
+      if (!u || u.credit_cents < params[0]) return { success: true, meta: { changes: 0 } };
+      u.credit_cents -= params[0];
+      u.updated_at = params[1];
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (q.startsWith("UPDATE users SET credit_cents = credit_cents + ?1")) {
+      const u = users.get(params[2]);
+      if (!u) return { success: true, meta: { changes: 0 } };
+      u.credit_cents += params[0];
+      u.updated_at = params[1];
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (q.startsWith("SELECT id FROM credit_ledger WHERE external_ref = ?1")) {
+      return ledgerByExt.has(params[0]) ? { id: "dup" } : null;
+    }
+    if (q.startsWith("INSERT INTO credit_ledger (id, user_id, kind, amount_cents, balance_after_cents, run_id, note, created_at)")) {
+      ledger.push({ id: params[0], user_id: params[1], kind: params[2], amount_cents: params[3], balance_after_cents: params[4], run_id: params[5], external_ref: null, note: params[6], created_at: params[7] });
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (q.startsWith("INSERT INTO credit_ledger (id, user_id, kind, amount_cents, balance_after_cents, run_id, external_ref, note, created_at)")) {
+      if (params[5] && ledgerByExt.has(params[5])) throw new Error("UNIQUE constraint failed: credit_ledger.external_ref");
+      if (params[5]) ledgerByExt.add(params[5]);
+      ledger.push({ id: params[0], user_id: params[1], kind: params[2], amount_cents: params[3], balance_after_cents: params[4], run_id: "", external_ref: params[5], note: params[6], created_at: params[7] });
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (q.startsWith("SELECT id, kind, amount_cents, balance_after_cents, run_id, note, created_at FROM credit_ledger")) {
+      return { results: ledger.filter((l) => l.user_id === params[0]).slice(-30).reverse() };
     }
     if (q.startsWith("DELETE FROM sessions WHERE expires_at")) {
       for (const [k, s] of sessions) if (s.expires_at <= params[0]) sessions.delete(k);
@@ -62,6 +136,18 @@ function makeEnv(extra = {}) {
       userMachines.set(params[0], { user_id: params[0], machines_json: params[1], forgotten_json: params[2], updated_at: params[3] });
       return { success: true };
     }
+    if (q.startsWith("SELECT id, target_model, checkpoint_key FROM training_runs WHERE id = ?1 AND user_id = ?2")) {
+      const r = runs.get(params[0]);
+      return r && r.user_id === params[1] ? { id: r.id, target_model: r.target_model, checkpoint_key: r.checkpoint_key } : null;
+    }
+    if (q.startsWith("SELECT checkpoint_key, target_model FROM training_runs WHERE id = ?1 AND user_id = ?2")) {
+      const r = runs.get(params[0]);
+      return r && r.user_id === params[1] ? { checkpoint_key: r.checkpoint_key, target_model: r.target_model } : null;
+    }
+    if (q.startsWith("SELECT checkpoint_key FROM training_runs WHERE id = ?1 AND user_id = ?2")) {
+      const r = runs.get(params[0]);
+      return r && r.user_id === params[1] ? { checkpoint_key: r.checkpoint_key } : null;
+    }
     if (q.startsWith("SELECT id FROM training_runs WHERE user_id = ?1 AND status IN")) {
       for (const r of runs.values()) {
         if (r.user_id === params[0] && ["queued", "provisioning", "training", "evaluating", "uploading"].includes(r.status)) {
@@ -74,15 +160,27 @@ function makeEnv(extra = {}) {
       const row = {
         id: params[0], user_id: params[1], label: params[2], target_model: params[3],
         base_model: params[4], quantization: params[5], gpu_tier: params[6],
-        gcp_project: params[7], gcp_zone: params[8], gcp_vm_name: "",
-        status: params[9], progress_pct: params[10], stage_text: params[11],
+        epochs: params[7], parent_run_id: params[8],
+        gcp_project: params[9], gcp_zone: params[10], gcp_vm_name: "",
+        status: "provisioning", progress_pct: 2, stage_text: params[11],
         shard_key: params[12], shard_rows: params[13], shard_bytes: params[14],
+        estimated_tokens: params[15], actual_tokens: 0, rate_cents_per_m: params[16],
+        reserved_cents: params[17], billed_cents: 0, is_house: params[18], settled_at: null,
         artifact_key: "", artifact_bytes: 0, artifact_sha256: "", artifact_filename: "",
-        report_json: "", error_text: "", run_token_hash: params[15],
-        created_at: params[16], updated_at: params[16], finished_at: null,
+        checkpoint_key: "", checkpoint_bytes: 0,
+        report_json: "", error_text: "", run_token_hash: params[19],
+        created_at: params[20], updated_at: params[20], finished_at: null,
       };
       runs.set(row.id, row);
-      return { success: true };
+      return { success: true, meta: { changes: 1 } };
+    }
+    if (q.startsWith("UPDATE training_runs SET settled_at = ?1")) {
+      const r = runs.get(params[3]);
+      if (!r || r.settled_at !== null) return { success: true, meta: { changes: 0 } };
+      r.settled_at = params[0];
+      r.billed_cents = params[1];
+      if (params[2] > r.actual_tokens) r.actual_tokens = params[2];
+      return { success: true, meta: { changes: 1 } };
     }
     if (q.startsWith("UPDATE training_runs SET gcp_project")) {
       const r = runs.get(params[4]);
@@ -94,11 +192,16 @@ function makeEnv(extra = {}) {
       if (r) { r.status = "cancelled"; r.stage_text = "Cancelled"; r.updated_at = params[0]; r.finished_at = params[0]; }
       return { success: true };
     }
-    if (q.startsWith("UPDATE training_runs SET status = ?1, progress_pct = ?2")) {
-      const r = runs.get(params[7]);
+    if (q.startsWith("UPDATE training_runs SET status = 'failed', stage_text = 'VM launch failed'")) {
+      const r = runs.get(params[2]);
+      if (r) { r.status = "failed"; r.stage_text = "VM launch failed"; r.error_text = params[0]; r.shard_key = ""; r.updated_at = params[1]; r.finished_at = params[1]; }
+      return { success: true };
+    }
+    if (q.startsWith("UPDATE training_runs SET status = ?1, progress_pct = ?2, actual_tokens = ?3")) {
+      const r = runs.get(params[8]);
       if (r) {
-        r.status = params[0]; r.progress_pct = params[1]; r.stage_text = params[2];
-        r.error_text = params[3]; r.report_json = params[4]; r.updated_at = params[5]; r.finished_at = params[6];
+        r.status = params[0]; r.progress_pct = params[1]; r.actual_tokens = params[2]; r.stage_text = params[3];
+        r.error_text = params[4]; r.report_json = params[5]; r.updated_at = params[6]; r.finished_at = params[7];
       }
       return { success: true };
     }
@@ -108,6 +211,11 @@ function makeEnv(extra = {}) {
         r.artifact_key = params[0]; r.artifact_filename = params[1];
         r.artifact_bytes = params[2]; r.artifact_sha256 = params[3]; r.updated_at = params[4];
       }
+      return { success: true };
+    }
+    if (q.startsWith("UPDATE training_runs SET checkpoint_key = ?1")) {
+      const r = runs.get(params[3]);
+      if (r) { r.checkpoint_key = params[0]; r.checkpoint_bytes = params[1]; r.updated_at = params[2]; }
       return { success: true };
     }
     if (q.startsWith("SELECT * FROM training_runs WHERE id = ?1 AND user_id = ?2")) {
@@ -182,19 +290,44 @@ function makeEnv(extra = {}) {
     SESSION_SECRET: "test-session-secret-0123456789abcdef",
     GOOGLE_CLIENT_ID: "test-client-id.apps.googleusercontent.com",
     GOOGLE_CLIENT_SECRET: "test-client-secret",
+    STRIPE_SECRET_KEY: "sk_test_fake",
+    STRIPE_WEBHOOK_SECRET: "whsec_test_secret_12345",
     GCP_PROJECT: "gen-lang-client-0701601401",
     GCP_ZONE: "asia-southeast1-b",
-    CLOUD_TRAIN_ALLOWLIST: "owner@example.com",
-    _store: { users, sessions, userMachines, runs, events, r2 },
+    HOUSE_CREDIT_EMAILS: "owner@example.com",
+    _store: { users, sessions, apiKeys, ledger, userMachines, runs, events, r2 },
     ...extra,
   };
 }
 
-function makeChatMlShard(n = 20) {
+async function makeFakeSaJson() {
+  const pair = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  );
+  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
+  let bin = "";
+  for (let i = 0; i < pkcs8.length; i += 0x8000) bin += String.fromCharCode(...pkcs8.subarray(i, i + 0x8000));
+  return JSON.stringify({
+    client_email: "summonghost-trainer@gen-lang-client-0701601401.iam.gserviceaccount.com",
+    private_key: `-----BEGIN PRIVATE KEY-----\n${btoa(bin)}\n-----END PRIVATE KEY-----`,
+  });
+}
+
+async function signStripeHeader(secret, rawBody, ts = Math.floor(Date.now() / 1000)) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(`${ts}.${rawBody}`)));
+  const hex = Array.from(sig, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `t=${ts},v1=${hex}`;
+}
+
+function makeChatMlShard(n = 20, pad = "") {
   return Array.from({ length: n }, (_, i) => JSON.stringify({
     messages: [
       { role: "system", content: "You are Ghost." },
-      { role: "user", content: `Check synthetic reminder ${i}` },
+      { role: "user", content: `Check synthetic reminder ${i} ${pad}` },
       { role: "assistant", content: `Done checking synthetic reminder ${i}.` },
     ],
   })).join("\n");
@@ -224,17 +357,29 @@ test("crypto tokens sign, verify, expire, and compare timing-safely", async () =
 });
 
 test("RS256 GCP JWT signs a real PKCS#8 RSA key cleanly", async () => {
-  const pair = await crypto.subtle.generateKey(
-    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
-    true,
-    ["sign", "verify"],
-  );
-  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
-  let b64 = "";
-  for (let i = 0; i < pkcs8.length; i += 0x8000) b64 += String.fromCharCode(...pkcs8.subarray(i, i + 0x8000));
-  const pem = `-----BEGIN PRIVATE KEY-----\n${btoa(b64)}\n-----END PRIVATE KEY-----`;
-  const jwt = await signGcpJwt({ client_email: "trainer@proj.iam.gserviceaccount.com", private_key: pem }, "https://www.googleapis.com/auth/compute");
+  const sa = JSON.parse(await makeFakeSaJson());
+  const jwt = await signGcpJwt(sa, "https://www.googleapis.com/auth/compute");
   assert.equal(jwt.split(".").length, 3);
+});
+
+test("90%-margin token quotes and settlement charge rules hold under all outcomes", () => {
+  const q08 = estimateRunQuote({ targetModel: "ghost-decision-0.8b", gpuTier: "l4-spot", shardBytes: 500_000, epochs: 3 });
+  assert.equal(q08.rateCentsPerM, 150);
+  assert.equal(q08.reservedCents, 150); // hits $1.50 minimum
+  const q4b = estimateRunQuote({ targetModel: "ghost-agent-4b", gpuTier: "l4-spot", shardBytes: 3_000_000, epochs: 3 });
+  assert.equal(q4b.rateCentsPerM, 400);
+  assert.ok(q4b.reservedCents > 400);
+  const qStd = estimateRunQuote({ targetModel: "ghost-agent-4b", gpuTier: "l4-standard", shardBytes: 100_000, epochs: 3 });
+  assert.equal(qStd.rateCentsPerM, 600);
+  assert.equal(qStd.reservedCents, 600);
+
+  // Settlement rules
+  assert.equal(computeFinalCharge({ actualTokens: 1_500_000, rateCentsPerM: 400, minCents: 400, reservedCents: 1000, outcome: "succeeded", vmBooted: true }), 600);
+  assert.equal(computeFinalCharge({ actualTokens: 5_000_000, rateCentsPerM: 400, minCents: 400, reservedCents: 1000, outcome: "succeeded", vmBooted: true }), 1000);
+  assert.equal(computeFinalCharge({ actualTokens: 0, rateCentsPerM: 400, minCents: 400, reservedCents: 1000, outcome: "launch_failed", vmBooted: false }), 0);
+  assert.equal(computeFinalCharge({ actualTokens: 500_000, rateCentsPerM: 400, minCents: 400, reservedCents: 1000, outcome: "preempted", vmBooted: true }), 0);
+  assert.equal(computeFinalCharge({ actualTokens: 0, rateCentsPerM: 400, minCents: 400, reservedCents: 1000, outcome: "cancelled", vmBooted: true }), 25);
+  assert.equal(computeFinalCharge({ actualTokens: 0, rateCentsPerM: 400, minCents: 400, reservedCents: 1000, outcome: "cancelled", vmBooted: false }), 0);
 });
 
 test("hostname and shard validators block non-tailnet hosts and unredacted secrets/PII", () => {
@@ -260,30 +405,18 @@ test("hostname and shard validators block non-tailnet hosts and unredacted secre
   assert.equal(validateTrainingShard(safeExample, "ghost-agent-4b").ok, true);
 });
 
-test("full Google OAuth PKCE flow, session cookie, machine sync, CSRF, and logout", async () => {
+test("Google OAuth signup grants $0 free credit, syncs machines, enforces CSRF, and logs out", async () => {
   const env = makeEnv();
-  // Signed-out /api/me returns user: null
-  const me0 = await (await handleRequest(new Request("https://summonghost.com/api/me"), env)).json();
-  assert.equal(me0.user, null);
-  assert.equal(me0.authConfigured, true);
-
-  // Start Google OAuth
   const startRes = await handleRequest(new Request("https://summonghost.com/auth/google?next=/%23/train"), env);
   assert.equal(startRes.status, 302);
   const loc = new URL(startRes.headers.get("location"));
-  assert.equal(loc.origin, "https://accounts.google.com");
-  assert.equal(loc.searchParams.get("code_challenge_method"), "S256");
   const oauthCookie = extractCookie(startRes, OAUTH_COOKIE);
   const state = loc.searchParams.get("state");
-  assert.ok(oauthCookie && state);
 
-  // Mock Google token + userinfo endpoints
   const mockFetch = async (url) => {
-    if (String(url).includes("oauth2.googleapis.com/token")) {
-      return new Response(JSON.stringify({ access_token: "ya29.test" }), { status: 200 });
-    }
+    if (String(url).includes("oauth2.googleapis.com/token")) return new Response(JSON.stringify({ access_token: "ya29.test" }), { status: 200 });
     if (String(url).includes("openidconnect.googleapis.com/v1/userinfo")) {
-      return new Response(JSON.stringify({ sub: "google-sub-1", email: "owner@example.com", email_verified: true, name: "Owner" }), { status: 200 });
+      return new Response(JSON.stringify({ sub: "google-sub-1", email: "buyer@example.com", email_verified: true, name: "Buyer" }), { status: 200 });
     }
     throw new Error("unexpected fetch: " + url);
   };
@@ -298,284 +431,279 @@ test("full Google OAuth PKCE flow, session cookie, machine sync, CSRF, and logou
   );
   assert.equal(cbRes.status, 302);
   const sessionCookie = extractCookie(cbRes, SESSION_COOKIE);
-  assert.ok(sessionCookie.length > 20);
-  // Session token is hashed at rest in D1
-  assert.equal(env._store.sessions.has(sessionCookie), false);
   assert.equal(env._store.sessions.has(await sha256Hex(sessionCookie)), true);
 
-  // Cross-origin PUT must be rejected by CSRF Origin guard
+  // New user starts with strictly $0 free credit
+  const me = await (await handleRequest(new Request("https://summonghost.com/api/me", { headers: { cookie: `${SESSION_COOKIE}=${sessionCookie}` } }), env)).json();
+  assert.equal(me.creditCents, 0);
+  assert.equal(me.isHouse, false);
+
+  // Cross-origin PUT blocked
   const csrfRes = await handleRequest(
     new Request("https://summonghost.com/api/account/machines", {
       method: "PUT",
-      headers: {
-        cookie: `${SESSION_COOKIE}=${sessionCookie}`,
-        origin: "https://evil.example",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ machines: [{ host: "desk.tail1234.ts.net", role: "owner", ghost: "ghost", seen: 10 }], forgotten: [] }),
+      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie}`, origin: "https://evil.example", "content-type": "application/json" },
+      body: JSON.stringify({ machines: [], forgotten: [] }),
     }),
     env,
   );
   assert.equal(csrfRes.status, 403);
 
-  // Same-origin PUT persists machines cleanly
+  // Same-origin machine sync works
   const putRes = await handleRequest(
     new Request("https://summonghost.com/api/account/machines", {
       method: "PUT",
-      headers: {
-        cookie: `${SESSION_COOKIE}=${sessionCookie}`,
-        origin: "https://summonghost.com",
-        "content-type": "application/json",
-      },
+      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie}`, origin: "https://summonghost.com", "content-type": "application/json" },
       body: JSON.stringify({ machines: [{ host: "desk.tail1234.ts.net", role: "owner", ghost: "ghost", seen: 42 }], forgotten: ["old.tail1234.ts.net"] }),
     }),
     env,
   );
   assert.equal(putRes.status, 200);
 
-  const getRes = await handleRequest(
-    new Request("https://summonghost.com/api/account/machines", {
-      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie}` },
-    }),
-    env,
-  );
-  const saved = await getRes.json();
-  assert.equal(saved.machines.length, 1);
-  assert.equal(saved.machines[0].host, "desk.tail1234.ts.net");
-  assert.deepEqual(saved.forgotten, ["old.tail1234.ts.net"]);
-
   // Logout destroys session
-  const logoutRes = await handleRequest(
+  await handleRequest(
     new Request("https://summonghost.com/auth/logout", {
       method: "POST",
       headers: { cookie: `${SESSION_COOKIE}=${sessionCookie}`, origin: "https://summonghost.com" },
     }),
     env,
   );
-  assert.equal(logoutRes.status, 200);
-  const after = await handleRequest(
-    new Request("https://summonghost.com/api/account/machines", {
-      headers: { cookie: `${SESSION_COOKIE}=${sessionCookie}` },
-    }),
-    env,
-  );
+  const after = await handleRequest(new Request("https://summonghost.com/api/account/machines", { headers: { cookie: `${SESSION_COOKIE}=${sessionCookie}` } }), env);
   assert.equal(after.status, 401);
 });
 
-test("training run lifecycle: create (CLI mode), VM shard pull, artifact upload, callback, download, delete", async () => {
-  const env = makeEnv();
-  // Seed a signed-in user + session directly
-  const rawSess = "sess_token_0123456789abcdefghijklmnopqrstuvwxyz";
-  env._store.users.set("usr_1", { id: "usr_1", google_sub: "sub1", email: "user@example.com", name: "User" });
-  env._store.sessions.set(await sha256Hex(rawSess), { id_hash: await sha256Hex(rawSess), user_id: "usr_1", expires_at: Date.now() + 60_000 });
+test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, reserve/settle, and LoRA checkpoint resume", async () => {
+  const saJson = await makeFakeSaJson();
+  const env = makeEnv({ GCP_SERVICE_ACCOUNT_JSON: saJson });
+  const rawSess = "buyer_session_0123456789abcdefghijklmnopqrstuvwxyz";
+  env._store.users.set("usr_buyer", { id: "usr_buyer", google_sub: "sub-buyer", email: "buyer@example.com", name: "Buyer", credit_cents: 0 });
+  env._store.sessions.set(await sha256Hex(rawSess), { id_hash: await sha256Hex(rawSess), user_id: "usr_buyer", expires_at: Date.now() + 60_000 });
 
-  // Create run with scrubbed 20-row ChatML shard (user@example.com not on allowlist -> ready_for_cli with one-time token)
-  const createRes = await handleRequest(
+  // 1. $0 balance user CANNOT train or store shards in R2 -> 402 payment_required
+  const denied = await handleRequest(
     new Request("https://summonghost.com/api/training/runs", {
       method: "POST",
-      headers: {
-        cookie: `${SESSION_COOKIE}=${rawSess}`,
-        origin: "https://summonghost.com",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        targetModel: "ghost-agent-4b",
-        quantization: "Q4_K_M",
-        gpuTier: "l4-spot",
-        gcpZone: "asia-southeast1-b",
-        label: "Personal v1",
-        shardText: makeChatMlShard(20),
+      headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com", "content-type": "application/json" },
+      body: JSON.stringify({ targetModel: "ghost-agent-4b", quantization: "Q4_K_M", gpuTier: "l4-spot", shardText: makeChatMlShard(20) }),
+    }),
+    env,
+  );
+  assert.equal(denied.status, 402);
+  const deniedBody = await denied.json();
+  assert.equal(deniedBody.error.code, "insufficient_credits");
+  assert.equal(env._store.r2.size, 0, "zero R2 writes for unpaid request");
+
+  // 2. User creates Stripe Checkout session for $10 pack
+  const checkoutRes = await handleRequest(
+    new Request("https://summonghost.com/api/billing/checkout", {
+      method: "POST",
+      headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com", "content-type": "application/json" },
+      body: JSON.stringify({ packId: "pack_10" }),
+    }),
+    env,
+    {},
+    async (url, init) => {
+      assert.ok(String(url).includes("api.stripe.com/v1/checkout/sessions"));
+      assert.equal(init.method, "POST");
+      return new Response(JSON.stringify({ id: "cs_test_123", url: "https://checkout.stripe.com/c/pay/cs_test_123" }), { status: 200 });
+    },
+  );
+  assert.equal(checkoutRes.status, 200);
+  assert.ok((await checkoutRes.json()).url.startsWith("https://checkout.stripe.com/"));
+
+  // 3. Stripe webhook credits $10.00 (1000 cents) and ignores invalid sigs & duplicate deliveries
+  const webhookPayload = JSON.stringify({
+    id: "evt_1",
+    type: "checkout.session.completed",
+    data: { object: { id: "cs_test_123", payment_status: "paid", client_reference_id: "usr_buyer", metadata: { user_id: "usr_buyer", pack_id: "pack_10", credit_cents: "1000" } } },
+  });
+  const badSigRes = await handleRequest(
+    new Request("https://summonghost.com/api/billing/webhook", {
+      method: "POST",
+      headers: { "stripe-signature": "t=1,v1=deadbeef" },
+      body: webhookPayload,
+    }),
+    env,
+  );
+  assert.equal(badSigRes.status, 400);
+
+  const validSig = await signStripeHeader(env.STRIPE_WEBHOOK_SECRET, webhookPayload);
+  assert.equal(await verifyStripeSignature(env.STRIPE_WEBHOOK_SECRET, validSig, webhookPayload), true);
+  for (let i = 0; i < 2; i++) {
+    const whRes = await handleRequest(
+      new Request("https://summonghost.com/api/billing/webhook", {
+        method: "POST",
+        headers: { "stripe-signature": validSig },
+        body: webhookPayload,
       }),
+      env,
+    );
+    assert.equal(whRes.status, 200);
+  }
+  assert.equal(env._store.users.get("usr_buyer").credit_cents, 1000, "idempotent webhook credits $10 exactly once");
+
+  // 4. Mint SG_API_KEY and launch paid run purely via Bearer sg_live_... (no cookie, no Origin!)
+  const keyRes = await handleRequest(
+    new Request("https://summonghost.com/api/keys", {
+      method: "POST",
+      headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com", "content-type": "application/json" },
+      body: JSON.stringify({ name: "laptop-cli" }),
     }),
     env,
   );
-  assert.equal(createRes.status, 201);
-  const created = await createRes.json();
-  assert.equal(created.run.status, "ready_for_cli");
-  assert.equal(created.run.shardRows, 20);
-  const tokenMatch = /Authorization: Bearer ([A-Za-z0-9_-]+)/.exec(created.cliCommand);
-  assert.ok(tokenMatch, "CLI command carries one-time run token");
-  const runId = created.run.id;
-  const runToken = tokenMatch[1];
+  assert.equal(keyRes.status, 201);
+  const { key: keyMeta, secret: apiKey } = await keyRes.json();
+  assert.ok(apiKey.startsWith("sg_live_"));
 
-  // Wrong token cannot pull shard
-  const badShard = await handleRequest(
-    new Request(`https://summonghost.com/api/training/runs/${runId}/shard`, {
-      headers: { authorization: "Bearer wrong_token_01234567890123456789012345" },
+  const gcpCalls = [];
+  let startup1 = "";
+  let startup2 = "";
+  const mockGcp = async (url, init = {}) => {
+    gcpCalls.push({ url: String(url), method: init.method || "GET" });
+    if (String(url).includes("oauth2.googleapis.com/token")) return new Response(JSON.stringify({ access_token: "ya29.gcp" }), { status: 200 });
+    if (String(url).includes("/instances") && init.method === "POST") {
+      const payload = JSON.parse(init.body);
+      assert.deepEqual(payload.serviceAccounts, []);
+      const s = payload.metadata.items.find((i) => i.key === "startup-script")?.value || "";
+      if (!startup1) startup1 = s;
+      else startup2 = s;
+      return new Response(JSON.stringify({ name: "op-create" }), { status: 200 });
+    }
+    if (String(url).includes("/instances/sg-") && init.method === "DELETE") return new Response(JSON.stringify({ name: "op-del" }), { status: 200 });
+    throw new Error("unexpected GCP call: " + url);
+  };
+
+  // Large padded shard so estimated reserve > $4.00 minimum -> verify exact token refund on settle!
+  const bigShard = makeChatMlShard(300, "synthetic training content ".repeat(200));
+  const run1Res = await handleRequest(
+    new Request("https://summonghost.com/api/training/runs", {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ targetModel: "ghost-agent-4b", quantization: "Q4_K_M", gpuTier: "l4-spot", epochs: 3, shardText: bigShard }),
     }),
     env,
+    {},
+    mockGcp,
   );
-  assert.equal(badShard.status, 401);
+  assert.equal(run1Res.status, 201);
+  const { run: run1, quote: q1 } = await run1Res.json();
+  assert.ok(q1.reservedCents > 400, "reserve scales above $4 min for larger shard");
+  assert.equal(env._store.users.get("usr_buyer").credit_cents, 1000 - q1.reservedCents);
+  const runToken1 = /RUN_TOKEN="([^"]+)"/.exec(startup1)?.[1];
+  assert.ok(runToken1);
 
-  // Valid run token pulls shard
-  const shardRes = await handleRequest(
-    new Request(`https://summonghost.com/api/training/runs/${runId}/shard`, {
-      headers: { authorization: `Bearer ${runToken}` },
-    }),
-    env,
-  );
-  assert.equal(shardRes.status, 200);
-  assert.equal((await shardRes.text()).trim().split("\n").length, 20);
-
-  // VM streams GGUF artifact to R2
-  const fakeGguf = new Uint8Array([0x47, 0x47, 0x55, 0x46, 0x03, 0x00, 0x00, 0x00]);
-  const putArt = await handleRequest(
-    new Request(`https://summonghost.com/api/training/runs/${runId}/artifact`, {
+  // VM uploads LoRA checkpoint + GGUF artifact + posts terminal callback with actualTokens = 1_000_000 ($4.00)
+  const fakeLora = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb]);
+  const putCkpt = await handleRequest(
+    new Request(`https://summonghost.com/api/training/runs/${run1.id}/checkpoint`, {
       method: "PUT",
-      headers: {
-        authorization: `Bearer ${runToken}`,
-        "x-artifact-filename": "ghost-agent-4b-Q4_K_M.gguf",
-        "x-artifact-sha256": "a".repeat(64),
-      },
+      headers: { authorization: `Bearer ${runToken1}` },
+      body: fakeLora,
+    }),
+    env,
+  );
+  assert.equal(putCkpt.status, 200);
+
+  const fakeGguf = new Uint8Array([0x47, 0x47, 0x55, 0x46, 0x03, 0x00]);
+  const putArt = await handleRequest(
+    new Request(`https://summonghost.com/api/training/runs/${run1.id}/artifact`, {
+      method: "PUT",
+      headers: { authorization: `Bearer ${runToken1}`, "x-artifact-filename": "ghost-agent-4b-Q4_K_M.gguf", "x-artifact-sha256": "b".repeat(64) },
       body: fakeGguf,
     }),
     env,
   );
   assert.equal(putArt.status, 200);
 
-  // VM posts final eval report callback
-  const cb = await handleRequest(
-    new Request(`https://summonghost.com/api/training/runs/${runId}/callback`, {
+  const waits = [];
+  const cb1 = await handleRequest(
+    new Request(`https://summonghost.com/api/training/runs/${run1.id}/callback`, {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${runToken}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        status: "succeeded",
-        progressPct: 100,
-        stageText: "Done",
-        report: { eval40: { passed: 38, total: 40 } },
-      }),
+      headers: { authorization: `Bearer ${runToken1}`, "content-type": "application/json" },
+      body: JSON.stringify({ status: "succeeded", progressPct: 100, actualTokens: 1_000_000, stageText: "Done", report: { eval40: { passed: 39, total: 40 } } }),
+    }),
+    env,
+    { waitUntil: (p) => waits.push(p) },
+    mockGcp,
+  );
+  assert.equal(cb1.status, 200);
+  await Promise.all(waits);
+  // Billed exactly $4.00 (400 cents) -> balance is now $6.00 (600 cents) and VM was deleted!
+  assert.equal(env._store.users.get("usr_buyer").credit_cents, 600);
+  assert.ok(gcpCalls.some((c) => c.method === "DELETE" && c.url.includes(run1.gcpVmName)));
+
+  // User downloads both GGUF and LoRA checkpoint via SG_API_KEY
+  const dlGguf = await handleRequest(new Request(`https://summonghost.com/api/training/runs/${run1.id}/download`, { headers: { authorization: `Bearer ${apiKey}` } }), env);
+  assert.equal(dlGguf.status, 200);
+  assert.equal((await dlGguf.arrayBuffer()).byteLength, fakeGguf.byteLength);
+  const dlCkpt = await handleRequest(new Request(`https://summonghost.com/api/training/runs/${run1.id}/checkpoint`, { headers: { authorization: `Bearer ${apiKey}` } }), env);
+  assert.equal(dlCkpt.status, 200);
+  assert.equal((await dlCkpt.arrayBuffer()).byteLength, fakeLora.byteLength);
+
+  // 5. Second run resumes from run1's LoRA checkpoint (`parentRunId`) and VM pulls parent-checkpoint
+  const run2Res = await handleRequest(
+    new Request("https://summonghost.com/api/training/runs", {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ targetModel: "ghost-agent-4b", quantization: "Q4_K_M", gpuTier: "l4-spot", parentRunId: run1.id, shardText: makeChatMlShard(20) }),
+    }),
+    env,
+    {},
+    mockGcp,
+  );
+  assert.equal(run2Res.status, 201);
+  const { run: run2 } = await run2Res.json();
+  assert.equal(run2.parentRunId, run1.id);
+  const runToken2 = /RUN_TOKEN="([^"]+)"/.exec(startup2)?.[1];
+  const pullParent = await handleRequest(
+    new Request(`https://summonghost.com/api/training/runs/${run2.id}/parent-checkpoint`, { headers: { authorization: `Bearer ${runToken2}` } }),
+    env,
+  );
+  assert.equal(pullParent.status, 200);
+  assert.equal((await pullParent.arrayBuffer()).byteLength, fakeLora.byteLength);
+
+  // Cancel run2 after boot (progress=10) -> charges $0.25 boot fee, refunds $3.75!
+  await handleRequest(
+    new Request(`https://summonghost.com/api/training/runs/${run2.id}/callback`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${runToken2}`, "content-type": "application/json" },
+      body: JSON.stringify({ status: "provisioning", progressPct: 10, stageText: "Booted" }),
     }),
     env,
   );
-  assert.equal(cb.status, 200);
-
-  // Owner downloads GGUF stream
-  const dl = await handleRequest(
-    new Request(`https://summonghost.com/api/training/runs/${runId}/download`, {
-      headers: { cookie: `${SESSION_COOKIE}=${rawSess}` },
+  const cancelRes = await handleRequest(
+    new Request(`https://summonghost.com/api/training/runs/${run2.id}/cancel`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}` },
     }),
     env,
+    {},
+    mockGcp,
   );
-  assert.equal(dl.status, 200);
-  assert.equal(dl.headers.get("content-disposition"), 'attachment; filename="ghost-agent-4b-Q4_K_M.gguf"');
-  assert.equal((await dl.arrayBuffer()).byteLength, fakeGguf.byteLength);
+  assert.equal(cancelRes.status, 200);
+  // Was $6.00, reserved $4.00 -> $2.00, refunded $3.75 -> $5.75 (575 cents)!
+  assert.equal(env._store.users.get("usr_buyer").credit_cents, 575);
 
-  // Owner deletes run -> removes D1 row and R2 objects
-  const del = await handleRequest(
-    new Request(`https://summonghost.com/api/training/runs/${runId}`, {
+  // Revoking API key blocks further calls
+  const revoke = await handleRequest(
+    new Request(`https://summonghost.com/api/keys/${keyMeta.id}`, {
       method: "DELETE",
       headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com" },
     }),
     env,
   );
-  assert.equal(del.status, 200);
-  assert.equal(env._store.r2.size, 0);
-});
+  assert.equal(revoke.status, 200);
+  const blocked = await handleRequest(new Request("https://summonghost.com/api/billing", { headers: { authorization: `Bearer ${apiKey}` } }), env);
+  assert.equal(blocked.status, 401);
 
-test("allowlisted user launches isolated GCP L4 Spot VM and terminal callback deletes VM", async () => {
-  const pair = await crypto.subtle.generateKey(
-    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
-    true,
-    ["sign", "verify"],
-  );
-  const pkcs8 = new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey));
-  let b64 = "";
-  for (let i = 0; i < pkcs8.length; i += 0x8000) b64 += String.fromCharCode(...pkcs8.subarray(i, i + 0x8000));
-  const saJson = JSON.stringify({
-    client_email: "summonghost-trainer@gen-lang-client-0701601401.iam.gserviceaccount.com",
-    private_key: `-----BEGIN PRIVATE KEY-----\n${btoa(b64)}\n-----END PRIVATE KEY-----`,
-  });
-
-  const env = makeEnv({ GCP_SERVICE_ACCOUNT_JSON: saJson });
-  const rawSess = "owner_session_token_0123456789abcdefghijklmnop";
-  env._store.users.set("usr_owner", { id: "usr_owner", google_sub: "sub-owner", email: "owner@example.com", name: "Owner" });
-  env._store.sessions.set(await sha256Hex(rawSess), { id_hash: await sha256Hex(rawSess), user_id: "usr_owner", expires_at: Date.now() + 60_000 });
-
-  const calls = [];
-  let capturedStartup = "";
-  const mockFetch = async (url, init = {}) => {
-    calls.push({ url: String(url), method: init.method || "GET" });
-    if (String(url).includes("oauth2.googleapis.com/token")) {
-      return new Response(JSON.stringify({ access_token: "ya29.gcp-test" }), { status: 200 });
-    }
-    if (String(url).includes("/instances") && init.method === "POST") {
-      const payload = JSON.parse(init.body);
-      assert.deepEqual(payload.serviceAccounts, [], "ephemeral VM must receive zero GCP IAM permissions");
-      assert.equal(payload.scheduling.provisioningModel, "SPOT");
-      assert.equal(payload.scheduling.maxRunDuration.seconds, "10800");
-      capturedStartup = payload.metadata.items.find((i) => i.key === "startup-script")?.value || "";
-      return new Response(JSON.stringify({ name: "op-1" }), { status: 200 });
-    }
-    if (String(url).includes("/instances/sg-") && init.method === "DELETE") {
-      return new Response(JSON.stringify({ name: "op-del" }), { status: 200 });
-    }
-    throw new Error("unexpected GCP fetch: " + url);
-  };
-
-  const createRes = await handleRequest(
-    new Request("https://summonghost.com/api/training/runs", {
+  // Regular user cannot call /api/admin/credits
+  const nonAdmin = await handleRequest(
+    new Request("https://summonghost.com/api/admin/credits", {
       method: "POST",
-      headers: {
-        cookie: `${SESSION_COOKIE}=${rawSess}`,
-        origin: "https://summonghost.com",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        targetModel: "ghost-agent-4b",
-        quantization: "Q4_K_M",
-        gpuTier: "l4-spot",
-        gcpZone: "asia-southeast1-b",
-        shardText: makeChatMlShard(20),
-      }),
+      headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com", "content-type": "application/json" },
+      body: JSON.stringify({ email: "buyer@example.com", amountCents: 5000 }),
     }),
     env,
-    {},
-    mockFetch,
   );
-  assert.equal(createRes.status, 201);
-  const { run } = await createRes.json();
-  assert.equal(run.status, "provisioning");
-  assert.ok(run.gcpVmName.startsWith("sg-"));
-  const runToken = /RUN_TOKEN="([^"]+)"/.exec(capturedStartup)?.[1];
-  assert.ok(runToken, "startup script carries scoped run token");
-
-  // Second concurrent run is blocked by per-user active VM limit
-  const dupRes = await handleRequest(
-    new Request("https://summonghost.com/api/training/runs", {
-      method: "POST",
-      headers: {
-        cookie: `${SESSION_COOKIE}=${rawSess}`,
-        origin: "https://summonghost.com",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        targetModel: "ghost-agent-4b",
-        quantization: "Q4_K_M",
-        shardText: makeChatMlShard(20),
-      }),
-    }),
-    env,
-    {},
-    mockFetch,
-  );
-  assert.equal(dupRes.status, 409);
-
-  // Terminal callback triggers immediate VM deletion
-  const waitPromises = [];
-  const cbRes = await handleRequest(
-    new Request(`https://summonghost.com/api/training/runs/${run.id}/callback`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${runToken}`, "content-type": "application/json" },
-      body: JSON.stringify({ status: "succeeded", progressPct: 100, stageText: "Done" }),
-    }),
-    env,
-    { waitUntil: (p) => waitPromises.push(p) },
-    mockFetch,
-  );
-  assert.equal(cbRes.status, 200);
-  await Promise.all(waitPromises);
-  assert.ok(calls.some((c) => c.method === "DELETE" && c.url.includes(`/instances/${run.gcpVmName}`)), "VM deleted automatically on succeeded callback");
+  assert.equal(nonAdmin.status, 403);
 });

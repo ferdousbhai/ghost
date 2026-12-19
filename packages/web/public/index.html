@@ -141,17 +141,18 @@
   </header>
   <div class="scroll train-scroll">
     <div id="train-signed-out" class="train-card">
-      <h2>Customize Ghost on Google Cloud</h2>
-      <p>Sign in with Google to sync your Tailscale machines across devices and launch custom LoRA fine-tunes on ephemeral NVIDIA L4 GPUs. Chat over Tailscale always works without an account.</p>
+      <h2>Train Ghost on Google Cloud</h2>
+      <p>Sign in with Google to sync your Tailscale machines across devices and run prepaid LoRA fine-tunes on isolated NVIDIA L4 GPUs. Chat over Tailscale always works without an account.</p>
       <table class="tradeoff-table">
         <thead>
-          <tr><th>Model</th><th>GGUF size</th><th>L4 time</th><th>Spot / Std</th></tr>
+          <tr><th>Model</th><th>Artifacts (30d)</th><th>Rate / 1M tok</th><th>Min run</th></tr>
         </thead>
         <tbody>
-          <tr><td>Ghost Decision 0.8B</td><td>~774 MiB Q8_0</td><td>~18 min</td><td>$0.10 / $0.28</td></tr>
-          <tr><td>Ghost Agent 4B</td><td>~2.4 GiB Q4_K_M</td><td>~30 min</td><td>$0.16 / $0.45</td></tr>
+          <tr><td>Ghost Decision 0.8B</td><td>Q8_0 GGUF + LoRA</td><td>$1.50 Spot / $2.25 Ded.</td><td>$1.50</td></tr>
+          <tr><td>Ghost Agent 4B</td><td>Q4/Q8 GGUF + LoRA</td><td>$4.00 Spot / $6.00 Ded.</td><td>$4.00</td></tr>
         </tbody>
       </table>
+      <p class="faint">Prepaid credits via Stripe ($10 / $25 / $100). Billed on exact trained tokens; unused reserve refunded on settle.</p>
       <div class="train-cta">
         <a id="train-signin" class="pill" href="/auth/google?next=%2F%23%2Ftrain">Sign in with Google</a>
       </div>
@@ -159,8 +160,24 @@
     </div>
 
     <div id="train-signed-in" hidden>
+      <div id="billing-card" class="train-card">
+        <div class="run-head">
+          <div>
+            <h2>Prepaid credits</h2>
+            <div id="billing-balance" class="balance-amount">$0.00</div>
+          </div>
+          <div id="billing-packs" class="topup-packs"></div>
+        </div>
+        <p id="billing-note" class="sub" role="status"></p>
+        <p id="billing-error" class="error" role="status"></p>
+        <details id="billing-ledger-wrap" class="work">
+          <summary>Credit ledger</summary>
+          <div id="billing-ledger" class="run-events"></div>
+        </details>
+      </div>
+
       <form id="train-form" class="train-card">
-        <h2>New training run</h2>
+        <h2>New LoRA training run</h2>
         <div class="field-grid">
           <label class="field">
             <span>Model</span>
@@ -175,8 +192,24 @@
             <select id="train-tier" name="gpuTier"></select>
           </label>
           <label class="field">
+            <span>Epochs</span>
+            <select id="train-epochs" name="epochs">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+            </select>
+          </label>
+          <label class="field">
             <span>GCP Zone</span>
             <select id="train-zone" name="gcpZone"></select>
+          </label>
+          <label class="field">
+            <span>Resume LoRA checkpoint</span>
+            <select id="train-parent" name="parentRunId">
+              <option value="">Base model (fresh LoRA)</option>
+            </select>
           </label>
         </div>
         <p id="train-model-hint" class="faint"></p>
@@ -189,22 +222,34 @@
           <input id="train-shard" name="shard" type="file" accept=".jsonl,.ndjson,application/jsonl,text/plain" required>
         </label>
         <p id="train-shard-meta" class="sub"></p>
+        <p id="train-quote" class="quote-line" hidden></p>
         <div class="train-cta">
           <button id="train-submit" class="pill" type="submit">Launch on Google Cloud L4</button>
         </div>
         <p id="train-error" class="error" role="status"></p>
       </form>
 
-      <div id="train-cli-box" class="train-card" hidden>
-        <div class="run-head">
-          <strong>Self-hosted GCP command</strong>
-          <button id="train-cli-copy" class="for-you-btn" type="button">Copy</button>
+      <details id="keys-card" class="train-card keys-details">
+        <summary>API keys (<code>SG_API_KEY</code>)</summary>
+        <form id="key-form" class="add-row">
+          <input id="key-name" maxlength="60" placeholder="laptop-cli" aria-label="API key name">
+          <button id="key-create" class="pill" type="submit">Create key</button>
+        </form>
+        <div id="key-secret-box" hidden>
+          <p class="faint">Copy this key now; it is not shown again.</p>
+          <div class="run-head">
+            <pre class="cmd-box"><code id="key-secret-val"></code></pre>
+            <button id="key-secret-copy" class="for-you-btn" type="button">Copy</button>
+          </div>
         </div>
-        <pre class="cmd-box"><code id="train-cli-code"></code></pre>
-      </div>
+        <p id="key-error" class="error" role="status"></p>
+        <div id="key-list" class="run-events"></div>
+        <pre class="cmd-box"><code>export SG_API_KEY="sg_live_..."
+curl -H "Authorization: Bearer $SG_API_KEY" https://summonghost.com/api/training/runs</code></pre>
+      </details>
 
       <div class="runs-wrap">
-        <h2 class="section-heading">Runs</h2>
+        <h2 class="section-heading">Runs &amp; checkpoints</h2>
         <div id="train-runs"></div>
       </div>
     </div>

@@ -2,12 +2,12 @@
  * Ephemeral Google Cloud Compute Engine L4 GPU VM orchestration via REST API.
  * Uses pure Web Crypto RS256 Service Account JWT signing (zero npm dependencies).
  *
- * Security boundary:
- * - The ephemeral VM receives NO GCP IAM service account (`serviceAccounts: []`).
- * - It only holds a one-time run-scoped bearer token to pull its own shard, post
- *   progress/eval metrics, and stream the finished GGUF back to R2.
- * - The Worker deletes the VM immediately on terminal callback or user cancel, and
- *   GCP enforces a hard 3-hour `maxRunDuration` safety ceiling.
+ * Tinker-style checkpointing & metering:
+ * - Optional parent LoRA checkpoint is downloaded and merged into the base weights
+ *   before training so weekly flywheel runs continue from the previous checkpoint.
+ * - Reports exact tokenizer-counted `actualTokens` back to the Worker for settlement.
+ * - Streams both quantized `.gguf` and compact `lora.tar.gz` checkpoint to R2.
+ * - The ephemeral VM receives zero GCP IAM permissions (`serviceAccounts: []`).
  */
 import { signGcpJwt } from "./crypto.js";
 import { GPU_TIERS, MODELS } from "./validate.js";
@@ -58,13 +58,16 @@ export function buildStartupScript({
   targetModel,
   baseModel,
   quantization,
-  hasShard,
+  epochs = 3,
+  hasShard = true,
+  hasParentCheckpoint = false,
 }) {
   const recipe = MODELS[targetModel];
   if (!recipe) throw new Error(`Unknown model recipe: ${targetModel}`);
   const q = (quantization || recipe.defaultQuant).replace(/[^A-Za-z0-9_,-]/g, "");
   const repoUrl = recipe.repoUrl;
   const safeBase = String(baseModel || recipe.baseModel).replace(/[^A-Za-z0-9._/-]/g, "");
+  const safeEpochs = Math.max(1, Math.min(5, Math.round(Number(epochs) || 3)));
   const isDecision = targetModel === "ghost-decision-0.8b";
 
   return `#!/usr/bin/env bash
@@ -79,22 +82,25 @@ RUN_TOKEN=${JSON.stringify(runToken)}
 TARGET_MODEL=${JSON.stringify(targetModel)}
 BASE_MODEL=${JSON.stringify(safeBase)}
 QUANT=${JSON.stringify(q)}
+EPOCHS=${safeEpochs}
 HAS_SHARD=${hasShard ? "1" : "0"}
+HAS_PARENT=${hasParentCheckpoint ? "1" : "0"}
 REPO_URL=${JSON.stringify(repoUrl)}
 WORK="/opt/summonghost-run"
 mkdir -p "$WORK/out" "$WORK/data"
 DONE=0
+ACTUAL_TOKENS=0
 
 report() {
   local status="$1" pct="$2" stage="$3" err="\${4:-}" rep="\${5:-}"
-  python3 - "$status" "$pct" "$stage" "$err" "$rep" <<'PY' | curl -fsS -X POST \
+  python3 - "$status" "$pct" "$stage" "$err" "$rep" "$ACTUAL_TOKENS" <<'PY' | curl -fsS -X POST \
     -H "Authorization: Bearer $RUN_TOKEN" \
     -H "Content-Type: application/json" \
     --data-binary @- \
     "$API_ORIGIN/api/training/runs/$RUN_ID/callback" >/dev/null || true
 import json, sys
-status, pct, stage, err, rep_path = sys.argv[1:6]
-payload = {"status": status, "progressPct": int(pct), "stageText": stage}
+status, pct, stage, err, rep_path, toks = sys.argv[1:7]
+payload = {"status": status, "progressPct": int(pct), "stageText": stage, "actualTokens": int(toks or 0)}
 if err:
     payload["error"] = err[-1500:]
 if rep_path:
@@ -130,54 +136,84 @@ if [[ "$HAS_SHARD" -eq 1 ]]; then
     -o "$WORK/custom_shard.jsonl"
 fi
 
-if [[ "${isDecision ? "1" : "0"}" -eq 1 ]]; then
-  report "training" 25 "Preparing Ghost Decision train/val split"
-  python3 - "$WORK/custom_shard.jsonl" "$WORK/data" <<'PY'
-import pathlib, random, sys
-src = pathlib.Path(sys.argv[1])
-out = pathlib.Path(sys.argv[2])
-out.mkdir(parents=True, exist_ok=True)
+EFFECTIVE_BASE="$BASE_MODEL"
+if [[ "$HAS_PARENT" -eq 1 ]]; then
+  report "provisioning" 22 "Downloading parent LoRA checkpoint to resume from"
+  mkdir -p "$WORK/parent_lora" "$WORK/merged_base"
+  curl -fsSL -H "Authorization: Bearer $RUN_TOKEN" \
+    "$API_ORIGIN/api/training/runs/$RUN_ID/parent-checkpoint" \
+    -o "$WORK/parent_lora.tar.gz"
+  tar -xzf "$WORK/parent_lora.tar.gz" -C "$WORK/parent_lora"
+  python3 - "$BASE_MODEL" "$WORK/parent_lora" "$WORK/merged_base" <<'PY'
+import pathlib, sys, torch
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+base_id, lora_root, out_dir = sys.argv[1:4]
+adapters = list(pathlib.Path(lora_root).rglob("adapter_config.json"))
+if not adapters:
+    raise RuntimeError("Parent checkpoint archive missing adapter_config.json")
+lora_dir = str(adapters[0].parent)
+tok = AutoTokenizer.from_pretrained(base_id)
+model = AutoModelForCausalLM.from_pretrained(base_id, torch_dtype=torch.bfloat16, device_map="auto")
+model = PeftModel.from_pretrained(model, lora_dir).merge_and_unload()
+model.save_pretrained(out_dir, safe_serialization=True)
+tok.save_pretrained(out_dir)
+PY
+  EFFECTIVE_BASE="$WORK/merged_base"
+fi
+
+report "training" 28 "Splitting dataset and metering exact training tokens"
+ACTUAL_TOKENS="$(python3 - "$WORK/custom_shard.jsonl" "$WORK/data" "$EFFECTIVE_BASE" "$EPOCHS" <<'PY'
+import json, pathlib, random, sys
+from transformers import AutoTokenizer
+src, out_dir, base_id, epochs = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+out_dir.mkdir(parents=True, exist_ok=True)
 rows = [ln.strip() for ln in src.read_text().splitlines() if ln.strip()]
 rng = random.Random(42)
 rng.shuffle(rows)
 n_val = max(2, len(rows) // 10)
-(out / "val.jsonl").write_text("\\n".join(rows[:n_val]) + "\\n")
-(out / "train.jsonl").write_text("\\n".join(rows[n_val:]) + "\\n")
+val_rows, tr_rows = rows[:n_val], rows[n_val:]
+(out_dir / "val.jsonl").write_text("\\n".join(val_rows) + "\\n")
+(out_dir / "train.jsonl").write_text("\\n".join(tr_rows) + "\\n")
+tok = AutoTokenizer.from_pretrained(base_id)
+total = 0
+for ln in tr_rows:
+    obj = json.loads(ln)
+    if isinstance(obj.get("messages"), list):
+        txt = "\\n".join(str(m.get("content", "")) for m in obj["messages"] if isinstance(m, dict))
+    else:
+        txt = json.dumps(obj, ensure_ascii=False)
+    total += len(tok.encode(txt, add_special_tokens=False))
+print(max(1000, total * epochs))
 PY
-  report "training" 35 "Fine-tuning Ghost Decision 0.8B on NVIDIA L4"
+)"
+
+if [[ "${isDecision ? "1" : "0"}" -eq 1 ]]; then
+  report "training" 38 "Fine-tuning Ghost Decision 0.8B ($ACTUAL_TOKENS train tokens)"
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$WORK/repo/train.py" \
-    --base-repo "$BASE_MODEL" \
+    --base-repo "$EFFECTIVE_BASE" \
     --work-dir "$WORK/repo" \
     --data-dir "$WORK/data" \
-    --out-dir "$WORK/out"
+    --out-dir "$WORK/out" \
+    --epochs "$EPOCHS"
   GGUF="$(find "$WORK/out" -maxdepth 2 -name '*Q8_0*.gguf' | head -n 1)"
+  LORA_TGZ="$(find "$WORK/out" -maxdepth 2 -name '*lora*.tar.gz' | head -n 1 || true)"
   REPORT_JSON="$(find "$WORK/out" -maxdepth 2 -name '*report*.json' | head -n 1 || true)"
 else
-  report "training" 25 "Splitting custom ChatML shard (90/10 train/val)"
-  python3 - "$WORK/custom_shard.jsonl" "$WORK/data" <<'PY'
-import pathlib, random, sys
-src = pathlib.Path(sys.argv[1])
-out = pathlib.Path(sys.argv[2])
-out.mkdir(parents=True, exist_ok=True)
-rows = [ln.strip() for ln in src.read_text().splitlines() if ln.strip()]
-rng = random.Random(42)
-rng.shuffle(rows)
-n_val = max(2, len(rows) // 10)
-(out / "val.jsonl").write_text("\\n".join(rows[:n_val]) + "\\n")
-(out / "train.jsonl").write_text("\\n".join(rows[n_val:]) + "\\n")
-PY
-  report "training" 35 "Fine-tuning Ghost Agent 4B LoRA on NVIDIA L4"
+  report "training" 38 "Fine-tuning Ghost Agent 4B LoRA ($ACTUAL_TOKENS train tokens)"
   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$WORK/repo/train.py" \
-    --base-model "$BASE_MODEL" \
+    --base-model "$EFFECTIVE_BASE" \
     --slug "ghost-agent-4b" \
     --work-dir "$WORK/work" \
     --data-dir "$WORK/data" \
     --out-dir "$WORK/out" \
+    --epochs "$EPOCHS" \
     --quants "$QUANT"
   GGUF="$(find "$WORK/out" -maxdepth 2 -name "ghost-agent-4b-${q}.gguf" | head -n 1)"
   if [[ -z "$GGUF" ]]; then
     GGUF="$(find "$WORK/out" -maxdepth 2 -name '*.gguf' | head -n 1)"
   fi
+  LORA_TGZ="$(find "$WORK/out" -maxdepth 2 -name '*lora*.tar.gz' | head -n 1 || true)"
   REPORT_JSON="$WORK/out/training_report.json"
 fi
 
@@ -185,7 +221,16 @@ fi
 SHA="$(sha256sum "$GGUF" | awk '{print $1}')"
 FNAME="$(basename "$GGUF")"
 
-report "uploading" 88 "Uploading $FNAME to Cloudflare R2"
+if [[ -n "\${LORA_TGZ:-}" && -s "$LORA_TGZ" ]]; then
+  report "uploading" 84 "Saving LoRA checkpoint to Cloudflare R2"
+  curl -fsS -X PUT \
+    -H "Authorization: Bearer $RUN_TOKEN" \
+    -H "Content-Type: application/gzip" \
+    --upload-file "$LORA_TGZ" \
+    "$API_ORIGIN/api/training/runs/$RUN_ID/checkpoint" >/dev/null || true
+fi
+
+report "uploading" 90 "Uploading $FNAME to Cloudflare R2"
 curl -fsS -X PUT \
   -H "Authorization: Bearer $RUN_TOKEN" \
   -H "Content-Type: application/octet-stream" \
@@ -195,7 +240,7 @@ curl -fsS -X PUT \
   "$API_ORIGIN/api/training/runs/$RUN_ID/artifact" >/dev/null
 
 DONE=1
-report "succeeded" 100 "Training complete; GGUF ready to download" "" "\${REPORT_JSON:-}"
+report "succeeded" 100 "Training complete; GGUF and LoRA checkpoint ready" "" "\${REPORT_JSON:-}"
 `;
 }
 

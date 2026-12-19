@@ -16,7 +16,7 @@
     "TRAINING_BUCKET": { "type": "r2", "name": "summonghost-training" },
     "GCP_PROJECT": { "type": "text", "value": "gen-lang-client-0701601401" },
     "GCP_ZONE": { "type": "text", "value": "asia-southeast1-b" },
-    "CLOUD_TRAIN_ALLOWLIST": { "type": "text", "value": "ferdousbd@gmail.com" }
+    "HOUSE_CREDIT_EMAILS": { "type": "text", "value": "ferdousbd@gmail.com" }
   },
   "manifest": {
     "type": "partial",

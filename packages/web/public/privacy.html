@@ -41,12 +41,13 @@
 <h2>Optional Google Sign-In</h2>
 <p>If you choose to sign in with Google, we store:</p>
 <ul>
-<li>Your Google account subject ID, verified email address, display name, and a hashed HttpOnly session cookie (valid 30 days or until you sign out).</li>
+<li>Your Google account subject ID, verified email address, display name, hashed HttpOnly session cookie (valid 30 days or until sign-out), hashed API keys you create, and your prepaid credit ledger.</li>
 <li>Your synced list of Tailscale <code>.ts.net</code> machine hostnames and removed hostnames, so your device list follows you across browsers. Conversation text and push signing keys are never uploaded.</li>
-<li>Training shards (<code>.jsonl</code>) you explicitly upload, run status logs, evaluation reports, and the trained <code>.gguf</code> weights produced for your runs.</li>
+<li>Training shards (<code>.jsonl</code>) you explicitly upload, run status logs, evaluation reports, LoRA checkpoints, and the trained <code>.gguf</code> weights produced for your runs.</li>
 </ul>
-<h2>Cloudflare and Google Cloud</h2>
-<p>Account records and run metadata are stored in Cloudflare D1; uploaded training shards and finished model weights are stored in Cloudflare R2. When you start a hosted training run, an isolated ephemeral Google Cloud Compute Engine GPU VM downloads your shard, trains your model, uploads the resulting <code>.gguf</code> back to R2, and is deleted immediately on completion or cancellation. Deleting a run deletes its shard, logs, and model file from our storage.</p>
+<h2>Cloudflare, Google Cloud, and Stripe</h2>
+<p>Account records, credit ledger entries, and run metadata are stored in Cloudflare D1; uploaded training shards (auto-deleted after 7 days) and finished model weights and LoRA checkpoints (auto-deleted after 30 days) are stored in Cloudflare R2. When you start a hosted training run, an isolated ephemeral Google Cloud Compute Engine GPU VM downloads your shard, trains your model, uploads the resulting <code>.gguf</code> and LoRA checkpoint back to R2, and is deleted immediately on completion or cancellation. Deleting a run deletes its shard, logs, checkpoint, and model file immediately.</p>
+<p>Prepaid credit purchases are processed by Stripe under Stripe's privacy policy. We never receive or store your full card number.</p>
 <p>Cloudflare handles web requests (including IP addresses) to serve and protect the site under its privacy policy. We do not run third-party analytics or ad trackers.</p>
 <h2>Alerts</h2>
 <p>If you turn alerts on, this browser creates a signing key and push subscription and hands them only to your own machines over Tailscale. Your machines send encrypted alerts directly through your browser's push service. The signing key stays in this browser until you turn alerts off.</p>

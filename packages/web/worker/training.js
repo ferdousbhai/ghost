@@ -1,14 +1,19 @@
 /**
- * Google Cloud Ghost training runs CRUD, R2 shard/artifact streaming,
- * VM lifecycle callbacks, and self-hosted CLI fallback.
+ * Tinker-style Google Cloud Ghost training runs:
+ * - Prepaid credits strictly required for every hosted run (zero free compute/R2).
+ * - Atomic reserve -> exact token metering -> idempotent settle/refund.
+ * - LoRA checkpoint storage & resume (`parentRunId`) + streaming GGUF download.
  */
-import { apiError, assertSameOrigin, canDispatchCloudGpu, isGcpConfigured, json } from "./auth.js";
+import { apiError, assertSameOriginIfCookie, isGcpConfigured, isHouseUser, json } from "./auth.js";
+import { addCredits, getUserCreditCents, reserveCredits, settleRunCredits } from "./billing.js";
 import { randomHex, randomToken, sha256Hex, timingSafeEqual } from "./crypto.js";
 import { deleteTrainingVm, getTrainingVmStatus, launchTrainingVm } from "./gcp.js";
 import {
   ALLOWED_GCP_ZONES,
+  estimateRunQuote,
   GPU_TIERS,
   MAX_ARTIFACT_BYTES,
+  MAX_CHECKPOINT_BYTES,
   MODELS,
   sanitizeFilename,
   validateTrainingShard,
@@ -17,6 +22,12 @@ import {
 const ACTIVE_STATUSES = new Set(["queued", "provisioning", "training", "evaluating", "uploading"]);
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled"]);
 const RECONCILE_AFTER_MS = 90 * 1000;
+
+function minCentsOfRun(row) {
+  const recipe = MODELS[row.target_model];
+  const tier = GPU_TIERS[row.gpu_tier] || GPU_TIERS["l4-spot"];
+  return recipe ? Math.round(recipe.minCents * tier.multiplier) : 150;
+}
 
 function serializeRun(row, events = null) {
   let report = null;
@@ -36,6 +47,8 @@ function serializeRun(row, events = null) {
     baseModel: row.base_model,
     quantization: row.quantization,
     gpuTier: row.gpu_tier,
+    epochs: Number(row.epochs) || 3,
+    parentRunId: row.parent_run_id || "",
     gcpProject: row.gcp_project || "",
     gcpZone: row.gcp_zone || "",
     gcpVmName: row.gcp_vm_name || "",
@@ -45,10 +58,19 @@ function serializeRun(row, events = null) {
     hasShard: Boolean(row.shard_key),
     shardRows: row.shard_rows || 0,
     shardBytes: row.shard_bytes || 0,
+    estimatedTokens: Number(row.estimated_tokens) || 0,
+    actualTokens: Number(row.actual_tokens) || 0,
+    rateCentsPerM: Number(row.rate_cents_per_m) || 0,
+    reservedCents: Number(row.reserved_cents) || 0,
+    billedCents: Number(row.billed_cents) || 0,
+    isHouse: Boolean(row.is_house),
+    settledAt: row.settled_at || null,
     hasArtifact: Boolean(row.artifact_key),
     artifactBytes: row.artifact_bytes || 0,
     artifactSha256: row.artifact_sha256 || "",
     artifactFilename: artifactName,
+    hasCheckpoint: Boolean(row.checkpoint_key),
+    checkpointBytes: Number(row.checkpoint_bytes) || 0,
     installCommand,
     report,
     error: row.error_text || "",
@@ -67,28 +89,6 @@ function serializeRun(row, events = null) {
   return out;
 }
 
-function buildCliCommand(run, origin, runToken) {
-  const recipe = MODELS[run.target_model];
-  const zone = run.gcp_zone || "asia-southeast1-b";
-  const spotFlag = run.gpu_tier === "l4-spot" ? "SPOT" : "STANDARD";
-  if (run.target_model === "ghost-agent-4b") {
-    return [
-      `git clone --depth 1 ${recipe.repoUrl} ghost-agent && cd ghost-agent`,
-      run.shard_key
-        ? `curl -fsSL -H "Authorization: Bearer ${runToken}" "${origin}/api/training/runs/${run.id}/shard" -o custom_shard.jsonl`
-        : `# Prepare data/train.jsonl and data/val.jsonl (zero-PII ChatML)`,
-      `GCP_PROJECT="<your-gcp-project>" GCP_ZONE="${zone}" GCP_MODEL="${spotFlag}" bash run_gcp_l4.sh "${run.base_model}" ghost-agent-4b "${run.quantization}"`,
-    ].join("\n");
-  }
-  return [
-    `git clone --depth 1 ${recipe.repoUrl} ghost-decision && cd ghost-decision`,
-    run.shard_key
-      ? `curl -fsSL -H "Authorization: Bearer ${runToken}" "${origin}/api/training/runs/${run.id}/shard" -o custom_shard.jsonl`
-      : `# Uses tracked raw_shards/ base recipe`,
-    `python3 build_dataset.py && python3 train.py --base-repo "${run.base_model}" --out-dir out/local`,
-  ].join("\n");
-}
-
 async function addEvent(env, runId, level, message, now = Date.now()) {
   await env.DB.prepare(
     "INSERT INTO training_events (run_id, level, message, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -101,14 +101,23 @@ async function reconcileVmIfStale(env, row, now = Date.now(), fetchImpl = fetch)
   try {
     const vmStatus = await getTrainingVmStatus(env, row.gcp_project, row.gcp_zone, row.gcp_vm_name, fetchImpl);
     if (vmStatus === "NOT_FOUND" || vmStatus === "TERMINATED") {
-      const msg = row.gpu_tier === "l4-spot"
-        ? "GCP Spot L4 VM stopped or was preempted before finishing. Retry or pick Standard L4."
+      const preempted = row.gpu_tier === "l4-spot";
+      const msg = preempted
+        ? "GCP Spot L4 VM was preempted before finishing. Prepaid credits refunded in full."
         : "GCP L4 VM stopped before reporting completion.";
       await env.DB.prepare(
         "UPDATE training_runs SET status = 'failed', stage_text = ?1, error_text = ?2, updated_at = ?3, finished_at = ?3 WHERE id = ?4 AND status = ?5",
       ).bind("VM stopped", msg, now, row.id, row.status).run();
+      await settleRunCredits(env, row, {
+        outcome: preempted ? "preempted" : "failed",
+        actualTokens: Number(row.actual_tokens) || 0,
+        minCents: minCentsOfRun(row),
+        vmBooted: (row.progress_pct || 0) >= 5,
+        note: preempted ? "Full refund after GCP Spot preemption" : "Settlement after unexpected VM stop",
+      });
       await addEvent(env, row.id, "error", msg, now);
-      return { ...row, status: "failed", stage_text: "VM stopped", error_text: msg, updated_at: now, finished_at: now };
+      const refreshed = await env.DB.prepare("SELECT * FROM training_runs WHERE id = ?1").bind(row.id).first();
+      return refreshed || row;
     }
   } catch {
     // Keep current DB status if GCP status probe fails transiently.
@@ -127,7 +136,7 @@ export async function handleListRuns(user, env, fetchImpl = fetch) {
     const fresh = await reconcileVmIfStale(env, row, now, fetchImpl);
     runs.push(serializeRun(fresh));
   }
-  return json({ runs });
+  return json({ runs, creditCents: await getUserCreditCents(env, user.id) });
 }
 
 export async function handleGetRun(runId, user, env, fetchImpl = fetch) {
@@ -158,8 +167,9 @@ async function parseCreateInput(request) {
       quantization: String(form.get("quantization") || ""),
       gpuTier: String(form.get("gpuTier") || "l4-spot"),
       gcpZone: String(form.get("gcpZone") || ""),
+      epochs: Number(form.get("epochs") || 3),
+      parentRunId: String(form.get("parentRunId") || "").trim(),
       label: String(form.get("label") || ""),
-      mode: String(form.get("mode") || "cloud"),
       shardText,
     };
   }
@@ -169,15 +179,19 @@ async function parseCreateInput(request) {
     quantization: String(body?.quantization || ""),
     gpuTier: String(body?.gpuTier || "l4-spot"),
     gcpZone: String(body?.gcpZone || ""),
+    epochs: Number(body?.epochs || 3),
+    parentRunId: String(body?.parentRunId || "").trim(),
     label: String(body?.label || ""),
-    mode: String(body?.mode || "cloud"),
     shardText: typeof body?.shardText === "string" ? body.shardText : "",
   };
 }
 
 export async function handleCreateRun(request, user, env, fetchImpl = fetch) {
-  const csrf = assertSameOrigin(request);
+  const csrf = assertSameOriginIfCookie(request, user);
   if (csrf) return csrf;
+  if (!isGcpConfigured(env)) {
+    return apiError(503, "gcp_unconfigured", "Hosted Google Cloud training is not configured on this server.");
+  }
 
   let input;
   try {
@@ -219,44 +233,90 @@ export async function handleCreateRun(request, user, env, fetchImpl = fetch) {
     );
   }
 
-  const wantsCloud = input.mode !== "cli" && canDispatchCloudGpu(env, user);
-  if (wantsCloud) {
-    const active = await env.DB.prepare(
-      "SELECT id FROM training_runs WHERE user_id = ?1 AND status IN ('queued','provisioning','training','evaluating','uploading') LIMIT 1",
-    ).bind(user.id).first();
-    if (active) {
-      return apiError(409, "run_in_progress", "One cloud training run is already active. Wait for it or cancel it first.");
+  // Optional Tinker-style LoRA checkpoint resume validation.
+  let parentRunId = "";
+  if (input.parentRunId) {
+    const parent = await env.DB.prepare(
+      "SELECT id, target_model, checkpoint_key FROM training_runs WHERE id = ?1 AND user_id = ?2",
+    ).bind(input.parentRunId, user.id).first();
+    if (!parent || !parent.checkpoint_key) {
+      return apiError(400, "invalid_parent", "Selected parent checkpoint does not exist or has no saved LoRA weights.");
     }
+    if (parent.target_model !== recipe.id) {
+      return apiError(400, "parent_model_mismatch", "Parent checkpoint model must match the selected target model.");
+    }
+    parentRunId = parent.id;
+  }
+
+  const active = await env.DB.prepare(
+    "SELECT id FROM training_runs WHERE user_id = ?1 AND status IN ('queued','provisioning','training','evaluating','uploading') LIMIT 1",
+  ).bind(user.id).first();
+  if (active) {
+    return apiError(409, "run_in_progress", "One cloud training run is already active. Wait for it or stop it first.");
+  }
+
+  const quote = estimateRunQuote({
+    targetModel: recipe.id,
+    gpuTier,
+    shardBytes: shardCheck.bytes,
+    epochs: input.epochs,
+  });
+  const house = isHouseUser(env, user);
+  const runId = "run_" + randomHex(10);
+
+  // Anything we pay for (GCP GPU + R2 shard/checkpoint/artifact) MUST be backed by prepaid credits.
+  let reservedCents = 0;
+  let balanceAfterCents = await getUserCreditCents(env, user.id);
+  if (!house) {
+    const resv = await reserveCredits(
+      env,
+      user.id,
+      quote.reservedCents,
+      runId,
+      `Reserve ${recipe.name} (${quote.epochs} ep, ~${Math.round(quote.estimatedTokens / 1000)}k tok)`,
+    );
+    if (!resv.ok) {
+      return apiError(
+        402,
+        "insufficient_credits",
+        `Need $${(quote.reservedCents / 100).toFixed(2)} in prepaid credits to start this run (current balance: $${(resv.balanceCents / 100).toFixed(2)}). Top up credits first.`,
+        { quote, balanceCents: resv.balanceCents, shortfallCents: quote.reservedCents - resv.balanceCents },
+      );
+    }
+    reservedCents = quote.reservedCents;
+    balanceAfterCents = resv.balanceCents;
   }
 
   const now = Date.now();
-  const runId = "run_" + randomHex(10);
   const runToken = randomToken(32);
   const runTokenHash = await sha256Hex(runToken);
+  const shardKey = `shards/${user.id}/${runId}.jsonl`;
 
-  let shardKey = "";
-  let shardRows = 0;
-  let shardBytes = 0;
-  if (shardCheck) {
-    shardKey = `shards/${user.id}/${runId}.jsonl`;
-    shardRows = shardCheck.rows;
-    shardBytes = shardCheck.bytes;
+  try {
     await env.TRAINING_BUCKET.put(shardKey, input.shardText, {
       httpMetadata: { contentType: "application/x-ndjson" },
     });
+  } catch (err) {
+    if (!house && reservedCents > 0) {
+      await addCredits(env, {
+        userId: user.id,
+        amountCents: reservedCents,
+        kind: "refund",
+        externalRef: `r2fail:${runId}`,
+        note: "Full refund: shard upload failed",
+      }).catch(() => {});
+    }
+    return apiError(500, "storage_failed", err?.message || "Failed to upload shard to R2.");
   }
-
-  const initialStatus = wantsCloud ? "provisioning" : "ready_for_cli";
-  const initialStage = wantsCloud
-    ? `Requesting ${GPU_TIERS[gpuTier].label} in ${gcpZone}`
-    : "Ready to run on your own Google Cloud project";
 
   await env.DB.prepare(
     `INSERT INTO training_runs (
       id, user_id, label, target_model, base_model, quantization, gpu_tier,
-      gcp_project, gcp_zone, gcp_vm_name, status, progress_pct, stage_text,
-      shard_key, shard_rows, shard_bytes, run_token_hash, created_at, updated_at
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17)`,
+      epochs, parent_run_id, gcp_project, gcp_zone, gcp_vm_name, status, progress_pct, stage_text,
+      shard_key, shard_rows, shard_bytes,
+      estimated_tokens, actual_tokens, rate_cents_per_m, reserved_cents, billed_cents, is_house,
+      run_token_hash, created_at, updated_at
+    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', 'provisioning', 2, ?12, ?13, ?14, ?15, ?16, 0, ?17, ?18, 0, ?19, ?20, ?21, ?21)`,
   ).bind(
     runId,
     user.id,
@@ -265,72 +325,87 @@ export async function handleCreateRun(request, user, env, fetchImpl = fetch) {
     recipe.baseModel,
     quant,
     gpuTier,
-    wantsCloud ? (env.GCP_PROJECT || "") : "",
+    quote.epochs,
+    parentRunId,
+    env.GCP_PROJECT || "",
     gcpZone,
-    initialStatus,
-    wantsCloud ? 2 : 0,
-    initialStage,
+    `Requesting ${GPU_TIERS[gpuTier].label} in ${gcpZone}`,
     shardKey,
-    shardRows,
-    shardBytes,
+    shardCheck.rows,
+    shardCheck.bytes,
+    quote.estimatedTokens,
+    quote.rateCentsPerM,
+    reservedCents,
+    house ? 1 : 0,
     runTokenHash,
     now,
   ).run();
 
   const origin = new URL(request.url).origin;
-
-  if (wantsCloud) {
-    try {
-      const launched = await launchTrainingVm(
-        env,
-        {
-          apiOrigin: origin,
-          runId,
-          runToken,
-          targetModel: recipe.id,
-          baseModel: recipe.baseModel,
-          quantization: quant,
-          gpuTier,
-          gcpProject: env.GCP_PROJECT,
-          gcpZone,
-          hasShard: Boolean(shardKey),
-        },
-        fetchImpl,
-      );
-      await env.DB.prepare(
-        "UPDATE training_runs SET gcp_project = ?1, gcp_zone = ?2, gcp_vm_name = ?3, updated_at = ?4 WHERE id = ?5",
-      ).bind(launched.project, launched.zone, launched.vmName, Date.now(), runId).run();
-      await addEvent(env, runId, "info", `Created GCP VM ${launched.vmName} (${gpuTier}) in ${launched.zone}`, Date.now());
-    } catch (err) {
-      const msg = err?.message || "Failed to create Google Cloud L4 VM.";
-      await env.DB.prepare(
-        "UPDATE training_runs SET status = 'failed', stage_text = 'VM launch failed', error_text = ?1, updated_at = ?2, finished_at = ?2 WHERE id = ?3",
-      ).bind(msg.slice(0, 1500), Date.now(), runId).run();
-      await addEvent(env, runId, "error", msg, Date.now());
-      const failedRow = await env.DB.prepare("SELECT * FROM training_runs WHERE id = ?1").bind(runId).first();
-      return json({ run: serializeRun(failedRow), error: { code: "gcp_launch_failed", message: msg } }, 502);
+  try {
+    const launched = await launchTrainingVm(
+      env,
+      {
+        apiOrigin: origin,
+        runId,
+        runToken,
+        targetModel: recipe.id,
+        baseModel: recipe.baseModel,
+        quantization: quant,
+        gpuTier,
+        epochs: quote.epochs,
+        gcpProject: env.GCP_PROJECT,
+        gcpZone,
+        hasShard: true,
+        hasParentCheckpoint: Boolean(parentRunId),
+      },
+      fetchImpl,
+    );
+    await env.DB.prepare(
+      "UPDATE training_runs SET gcp_project = ?1, gcp_zone = ?2, gcp_vm_name = ?3, updated_at = ?4 WHERE id = ?5",
+    ).bind(launched.project, launched.zone, launched.vmName, Date.now(), runId).run();
+    await addEvent(
+      env,
+      runId,
+      "info",
+      `Created GCP VM ${launched.vmName} (${gpuTier}, ${quote.epochs} ep${parentRunId ? `, resuming ${parentRunId}` : ""}) in ${launched.zone}`,
+      Date.now(),
+    );
+  } catch (err) {
+    const msg = err?.message || "Failed to create Google Cloud L4 VM.";
+    await env.TRAINING_BUCKET.delete(shardKey).catch(() => {});
+    const failRow = await env.DB.prepare("SELECT * FROM training_runs WHERE id = ?1").bind(runId).first();
+    await env.DB.prepare(
+      "UPDATE training_runs SET status = 'failed', stage_text = 'VM launch failed', error_text = ?1, shard_key = '', updated_at = ?2, finished_at = ?2 WHERE id = ?3",
+    ).bind(msg.slice(0, 1500), Date.now(), runId).run();
+    if (failRow) {
+      await settleRunCredits(env, failRow, {
+        outcome: "launch_failed",
+        vmBooted: false,
+        note: "Full refund: GCP VM did not start",
+      });
     }
-  } else {
-    await addEvent(env, runId, "info", "Created self-hosted training run; copy the CLI command to launch on your GCP project.", now);
+    await addEvent(env, runId, "error", `${msg} (prepaid reserve refunded)`, Date.now());
+    const failedUpdated = await env.DB.prepare("SELECT * FROM training_runs WHERE id = ?1").bind(runId).first();
+    return json(
+      { run: serializeRun(failedUpdated), creditCents: await getUserCreditCents(env, user.id), error: { code: "gcp_launch_failed", message: msg } },
+      502,
+    );
   }
 
   const row = await env.DB.prepare("SELECT * FROM training_runs WHERE id = ?1").bind(runId).first();
-  const payload = { run: serializeRun(row) };
-  if (!wantsCloud) {
-    payload.cliCommand = buildCliCommand(row, origin, runToken);
-  }
-  return json(payload, 201);
+  return json({ run: serializeRun(row), quote, creditCents: balanceAfterCents }, 201);
 }
 
 export async function handleCancelRun(runId, request, user, env, fetchImpl = fetch) {
-  const csrf = assertSameOrigin(request);
+  const csrf = assertSameOriginIfCookie(request, user);
   if (csrf) return csrf;
   const row = await env.DB.prepare(
     "SELECT * FROM training_runs WHERE id = ?1 AND user_id = ?2",
   ).bind(runId, user.id).first();
   if (!row) return apiError(404, "not_found", "Training run not found.");
   if (TERMINAL_STATUSES.has(row.status)) {
-    return json({ run: serializeRun(row) });
+    return json({ run: serializeRun(row), creditCents: await getUserCreditCents(env, user.id) });
   }
   let deleteNote = "Cancelled by user";
   if (row.gcp_vm_name && isGcpConfigured(env)) {
@@ -345,13 +420,26 @@ export async function handleCancelRun(runId, request, user, env, fetchImpl = fet
   await env.DB.prepare(
     "UPDATE training_runs SET status = 'cancelled', stage_text = 'Cancelled', updated_at = ?1, finished_at = ?1 WHERE id = ?2",
   ).bind(now, runId).run();
-  await addEvent(env, runId, "warn", deleteNote, now);
+  const settled = await settleRunCredits(env, row, {
+    outcome: "cancelled",
+    actualTokens: Number(row.actual_tokens) || 0,
+    minCents: minCentsOfRun(row),
+    vmBooted: (row.progress_pct || 0) >= 5,
+    note: "Unused reserve refunded on cancel",
+  });
+  await addEvent(
+    env,
+    runId,
+    "warn",
+    `${deleteNote}${settled.refundCents > 0 ? ` (refunded $${(settled.refundCents / 100).toFixed(2)})` : ""}`,
+    now,
+  );
   const updated = await env.DB.prepare("SELECT * FROM training_runs WHERE id = ?1").bind(runId).first();
-  return json({ run: serializeRun(updated) });
+  return json({ run: serializeRun(updated), creditCents: await getUserCreditCents(env, user.id) });
 }
 
 export async function handleDeleteRun(runId, request, user, env, fetchImpl = fetch) {
-  const csrf = assertSameOrigin(request);
+  const csrf = assertSameOriginIfCookie(request, user);
   if (csrf) return csrf;
   const row = await env.DB.prepare(
     "SELECT * FROM training_runs WHERE id = ?1 AND user_id = ?2",
@@ -360,10 +448,20 @@ export async function handleDeleteRun(runId, request, user, env, fetchImpl = fet
   if (row.gcp_vm_name && !TERMINAL_STATUSES.has(row.status) && isGcpConfigured(env)) {
     await deleteTrainingVm(env, row.gcp_project, row.gcp_zone, row.gcp_vm_name, fetchImpl).catch(() => {});
   }
+  if (!row.settled_at) {
+    await settleRunCredits(env, row, {
+      outcome: "cancelled",
+      actualTokens: Number(row.actual_tokens) || 0,
+      minCents: minCentsOfRun(row),
+      vmBooted: (row.progress_pct || 0) >= 5,
+      note: "Refund on run delete",
+    });
+  }
   if (row.shard_key) await env.TRAINING_BUCKET.delete(row.shard_key).catch(() => {});
   if (row.artifact_key) await env.TRAINING_BUCKET.delete(row.artifact_key).catch(() => {});
+  if (row.checkpoint_key) await env.TRAINING_BUCKET.delete(row.checkpoint_key).catch(() => {});
   await env.DB.prepare("DELETE FROM training_runs WHERE id = ?1 AND user_id = ?2").bind(runId, user.id).run();
-  return json({ ok: true });
+  return json({ ok: true, creditCents: await getUserCreditCents(env, user.id) });
 }
 
 export async function handleDownloadArtifact(runId, user, env) {
@@ -372,10 +470,28 @@ export async function handleDownloadArtifact(runId, user, env) {
   ).bind(runId, user.id).first();
   if (!row?.artifact_key) return apiError(404, "not_found", "No trained GGUF artifact for this run.");
   const obj = await env.TRAINING_BUCKET.get(row.artifact_key);
-  if (!obj) return apiError(404, "not_found", "Artifact file is no longer in storage.");
-  const filename = sanitizeFilename(row.artifact_filename, `${runId}.gguf`);
+  if (!obj) return apiError(404, "not_found", "Artifact file expired or is no longer in storage.");
+  const filename = sanitizeFilename(row.artifact_filename, `${runId}.gguf`, ".gguf");
   const headers = new Headers({
     "content-type": "application/octet-stream",
+    "content-disposition": `attachment; filename="${filename}"`,
+    "cache-control": "private, no-store",
+    "x-content-type-options": "nosniff",
+  });
+  if (typeof obj.size === "number") headers.set("content-length", String(obj.size));
+  return new Response(obj.body, { status: 200, headers });
+}
+
+export async function handleDownloadCheckpoint(runId, user, env) {
+  const row = await env.DB.prepare(
+    "SELECT checkpoint_key, target_model FROM training_runs WHERE id = ?1 AND user_id = ?2",
+  ).bind(runId, user.id).first();
+  if (!row?.checkpoint_key) return apiError(404, "not_found", "No LoRA checkpoint saved for this run.");
+  const obj = await env.TRAINING_BUCKET.get(row.checkpoint_key);
+  if (!obj) return apiError(404, "not_found", "LoRA checkpoint expired or is no longer in storage.");
+  const filename = sanitizeFilename(`${row.target_model}-${runId}-lora.tar.gz`, `${runId}-lora.tar.gz`, ".tar.gz");
+  const headers = new Headers({
+    "content-type": "application/gzip",
     "content-disposition": `attachment; filename="${filename}"`,
     "cache-control": "private, no-store",
     "x-content-type-options": "nosniff",
@@ -404,10 +520,23 @@ export async function handleVmGetShard(runId, request, env) {
   if (!obj) return apiError(404, "not_found", "Shard not found.");
   return new Response(obj.body, {
     status: 200,
-    headers: {
-      "content-type": "application/x-ndjson; charset=utf-8",
-      "cache-control": "no-store",
-    },
+    headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+export async function handleVmGetParentCheckpoint(runId, request, env) {
+  const row = await authenticateRunToken(request, runId, env);
+  if (!row) return apiError(401, "unauthorized", "Invalid run token.");
+  if (!row.parent_run_id) return apiError(404, "no_parent", "Run does not resume from a parent checkpoint.");
+  const parent = await env.DB.prepare(
+    "SELECT checkpoint_key FROM training_runs WHERE id = ?1 AND user_id = ?2",
+  ).bind(row.parent_run_id, row.user_id).first();
+  if (!parent?.checkpoint_key) return apiError(404, "not_found", "Parent LoRA checkpoint not found.");
+  const obj = await env.TRAINING_BUCKET.get(parent.checkpoint_key);
+  if (!obj) return apiError(404, "not_found", "Parent LoRA checkpoint expired.");
+  return new Response(obj.body, {
+    status: 200,
+    headers: { "content-type": "application/gzip", "cache-control": "no-store" },
   });
 }
 
@@ -436,6 +565,9 @@ export async function handleVmCallback(runId, request, env, ctx, fetchImpl = fet
   const pct = typeof body?.progressPct === "number" && Number.isFinite(body.progressPct)
     ? Math.max(0, Math.min(100, Math.round(body.progressPct)))
     : row.progress_pct;
+  const actualTokens = typeof body?.actualTokens === "number" && Number.isFinite(body.actualTokens) && body.actualTokens > 0
+    ? Math.max(Number(row.actual_tokens) || 0, Math.floor(body.actualTokens))
+    : (Number(row.actual_tokens) || 0);
   const stageText = typeof body?.stageText === "string"
     ? body.stageText.trim().slice(0, 200)
     : row.stage_text;
@@ -450,22 +582,35 @@ export async function handleVmCallback(runId, request, env, ctx, fetchImpl = fet
 
   await env.DB.prepare(
     `UPDATE training_runs
-     SET status = ?1, progress_pct = ?2, stage_text = ?3, error_text = ?4, report_json = ?5, updated_at = ?6, finished_at = ?7
-     WHERE id = ?8`,
-  ).bind(status, pct, stageText, errorText, reportJson, now, finishedAt, runId).run();
+     SET status = ?1, progress_pct = ?2, actual_tokens = ?3, stage_text = ?4, error_text = ?5, report_json = ?6, updated_at = ?7, finished_at = ?8
+     WHERE id = ?9`,
+  ).bind(status, pct, actualTokens, stageText, errorText, reportJson, now, finishedAt, runId).run();
 
   if (stageText) {
     const level = status === "failed" ? "error" : "info";
     await addEvent(env, runId, level, stageText, now);
   }
 
-  // Immediately reap the ephemeral GCP VM once the run reaches a terminal state.
-  if (TERMINAL_STATUSES.has(status) && row.gcp_vm_name && isGcpConfigured(env)) {
-    const reap = deleteTrainingVm(env, row.gcp_project, row.gcp_zone, row.gcp_vm_name, fetchImpl)
-      .then(() => addEvent(env, runId, "info", `Deleted ephemeral GCP VM ${row.gcp_vm_name}`, Date.now()))
-      .catch(() => {});
-    if (ctx?.waitUntil) ctx.waitUntil(reap);
-    else await reap;
+  if (TERMINAL_STATUSES.has(status)) {
+    const settled = await settleRunCredits(env, row, {
+      outcome: status === "succeeded" ? "succeeded" : "failed",
+      actualTokens: actualTokens || Number(row.estimated_tokens) || 0,
+      minCents: minCentsOfRun(row),
+      vmBooted: true,
+      note: status === "succeeded"
+        ? `Settled ${Math.round((actualTokens || row.estimated_tokens || 0) / 1000)}k tokens`
+        : "Partial refund after training failure",
+    });
+    if (settled.settled && settled.refundCents > 0) {
+      await addEvent(env, runId, "info", `Settled $${(settled.billedCents / 100).toFixed(2)}; refunded $${(settled.refundCents / 100).toFixed(2)}`, Date.now());
+    }
+    if (row.gcp_vm_name && isGcpConfigured(env)) {
+      const reap = deleteTrainingVm(env, row.gcp_project, row.gcp_zone, row.gcp_vm_name, fetchImpl)
+        .then(() => addEvent(env, runId, "info", `Deleted ephemeral GCP VM ${row.gcp_vm_name}`, Date.now()))
+        .catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(reap);
+      else await reap;
+    }
   }
 
   return json({ ok: true });
@@ -481,7 +626,7 @@ export async function handleVmPutArtifact(runId, request, env) {
   if (contentLength > MAX_ARTIFACT_BYTES) {
     return apiError(413, "too_large", "Artifact exceeds 8 GiB limit.");
   }
-  const filename = sanitizeFilename(request.headers.get("x-artifact-filename"), `${row.target_model}-${runId}.gguf`);
+  const filename = sanitizeFilename(request.headers.get("x-artifact-filename"), `${row.target_model}-${runId}.gguf`, ".gguf");
   const sha = String(request.headers.get("x-artifact-sha256") || "").toLowerCase();
   const cleanSha = /^[0-9a-f]{64}$/.test(sha) ? sha : "";
   const artifactKey = `artifacts/${row.user_id}/${row.id}/${filename}`;
@@ -498,4 +643,27 @@ export async function handleVmPutArtifact(runId, request, env) {
   ).bind(artifactKey, filename, bytes, cleanSha, now, runId).run();
   await addEvent(env, runId, "info", `Stored ${filename} (${Math.round(bytes / (1024 * 1024))} MiB) in R2`, now);
   return json({ ok: true, filename, bytes });
+}
+
+export async function handleVmPutCheckpoint(runId, request, env) {
+  const row = await authenticateRunToken(request, runId, env);
+  if (!row) return apiError(401, "unauthorized", "Invalid run token.");
+  if (row.status === "cancelled") return apiError(409, "cancelled", "Run was cancelled.");
+  if (!request.body) return apiError(400, "empty_body", "Checkpoint upload body is empty.");
+
+  const contentLength = Number(request.headers.get("content-length") || 0);
+  if (contentLength > MAX_CHECKPOINT_BYTES) {
+    return apiError(413, "too_large", "LoRA checkpoint exceeds 1 GiB limit.");
+  }
+  const checkpointKey = `checkpoints/${row.user_id}/${row.id}/lora.tar.gz`;
+  const putRes = await env.TRAINING_BUCKET.put(checkpointKey, request.body, {
+    httpMetadata: { contentType: "application/gzip" },
+  });
+  const bytes = typeof putRes?.size === "number" ? putRes.size : contentLength;
+  const now = Date.now();
+  await env.DB.prepare(
+    "UPDATE training_runs SET checkpoint_key = ?1, checkpoint_bytes = ?2, updated_at = ?3 WHERE id = ?4",
+  ).bind(checkpointKey, bytes, now, runId).run();
+  await addEvent(env, runId, "info", `Saved resumable LoRA checkpoint (${Math.round(bytes / (1024 * 1024))} MiB)`, now);
+  return json({ ok: true, bytes });
 }

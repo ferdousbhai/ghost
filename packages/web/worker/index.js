@@ -2,31 +2,43 @@
  * SummonGhost Cloudflare Worker entrypoint.
  *
  * Serves static assets for all page routes (logged-out Tailscale chat never hits
- * this script) and handles optional Google OAuth, synced machine lists, and
- * Google Cloud Ghost training runs under /auth/* and /api/*.
+ * this script) and handles optional Google OAuth, synced machine lists, Tinker-style
+ * prepaid billing (Stripe Checkout + D1 ledger), `SG_API_KEY` CLI auth, and
+ * Google Cloud LoRA training runs under /auth/* and /api/*.
  */
 import {
   apiError,
-  getSessionUser,
+  authenticateUser,
   handleAuthCallback,
   handleAuthGoogle,
   handleAuthLogout,
   handleMe,
 } from "./auth.js";
+import {
+  handleAdminGrantCredits,
+  handleCreateCheckout,
+  handleGetBilling,
+  handleStripeWebhook,
+} from "./billing.js";
+import { handleCreateKey, handleDeleteKey, handleListKeys } from "./keys.js";
 import { handleGetMachines, handlePutMachines } from "./machines.js";
 import {
   handleCancelRun,
   handleCreateRun,
   handleDeleteRun,
   handleDownloadArtifact,
+  handleDownloadCheckpoint,
   handleGetRun,
   handleListRuns,
   handleVmCallback,
+  handleVmGetParentCheckpoint,
   handleVmGetShard,
   handleVmPutArtifact,
+  handleVmPutCheckpoint,
 } from "./training.js";
 
 const RUN_ID_RE = /^run_[0-9a-f]{12,32}$/;
+const KEY_ID_RE = /^key_[0-9a-f]{10,32}$/;
 
 async function routeApi(request, env, ctx, fetchImpl = fetch) {
   const url = new URL(request.url);
@@ -38,27 +50,51 @@ async function routeApi(request, env, ctx, fetchImpl = fetch) {
   if (path === "/auth/google/callback" && method === "GET") return handleAuthCallback(request, env, fetchImpl);
   if (path === "/auth/logout" && method === "POST") return handleAuthLogout(request, env);
 
-  // Current account & capability probe (works both signed in and signed out)
+  // Stripe webhook (verified via Stripe-Signature HMAC-SHA256)
+  if (path === "/api/billing/webhook" && method === "POST") return handleStripeWebhook(request, env);
+
+  // Current account & capability probe (works signed out, cookie, or SG_API_KEY)
   if (path === "/api/me" && method === "GET") return handleMe(request, env);
 
   // Ephemeral GCP VM run-token-authenticated endpoints
-  const vmMatch = /^\/api\/training\/runs\/([^/]+)\/(shard|callback|artifact)$/.exec(path);
+  const vmMatch = /^\/api\/training\/runs\/([^/]+)\/(shard|parent-checkpoint|callback|artifact|checkpoint)$/.exec(path);
   if (vmMatch) {
     const [, runId, action] = vmMatch;
     if (!RUN_ID_RE.test(runId)) return apiError(400, "invalid_id", "Invalid training run id.");
     if (action === "shard" && method === "GET") return handleVmGetShard(runId, request, env);
+    if (action === "parent-checkpoint" && method === "GET") return handleVmGetParentCheckpoint(runId, request, env);
     if (action === "callback" && method === "POST") return handleVmCallback(runId, request, env, ctx, fetchImpl);
     if (action === "artifact" && method === "PUT") return handleVmPutArtifact(runId, request, env);
-    return apiError(405, "method_not_allowed", "Method not allowed.");
+    if (action === "checkpoint" && method === "PUT") return handleVmPutCheckpoint(runId, request, env);
+    // GET /checkpoint falls through to authenticated user download below!
+    if (!(action === "checkpoint" && method === "GET")) {
+      return apiError(405, "method_not_allowed", "Method not allowed.");
+    }
   }
 
-  // Session-authenticated account endpoints
-  const user = await getSessionUser(request, env);
-  if (!user) return apiError(401, "unauthorized", "Sign in with Google to use this feature.");
+  // Session-cookie or SG_API_KEY authenticated endpoints
+  const user = await authenticateUser(request, env);
+  if (!user) return apiError(401, "unauthorized", "Sign in with Google or pass Authorization: Bearer sg_live_...");
 
   if (path === "/api/account/machines") {
     if (method === "GET") return handleGetMachines(user, env);
     if (method === "PUT") return handlePutMachines(request, user, env);
+    return apiError(405, "method_not_allowed", "Method not allowed.");
+  }
+
+  if (path === "/api/billing" && method === "GET") return handleGetBilling(user, env);
+  if (path === "/api/billing/checkout" && method === "POST") return handleCreateCheckout(request, user, env, fetchImpl);
+  if (path === "/api/admin/credits" && method === "POST") return handleAdminGrantCredits(request, user, env);
+
+  if (path === "/api/keys") {
+    if (method === "GET") return handleListKeys(user, env);
+    if (method === "POST") return handleCreateKey(request, user, env);
+    return apiError(405, "method_not_allowed", "Method not allowed.");
+  }
+  const keyMatch = /^\/api\/keys\/([^/]+)$/.exec(path);
+  if (keyMatch) {
+    if (!KEY_ID_RE.test(keyMatch[1])) return apiError(400, "invalid_id", "Invalid API key id.");
+    if (method === "DELETE") return handleDeleteKey(keyMatch[1], request, user, env);
     return apiError(405, "method_not_allowed", "Method not allowed.");
   }
 
@@ -68,7 +104,7 @@ async function routeApi(request, env, ctx, fetchImpl = fetch) {
     return apiError(405, "method_not_allowed", "Method not allowed.");
   }
 
-  const runMatch = /^\/api\/training\/runs\/([^/]+)(?:\/(cancel|download))?$/.exec(path);
+  const runMatch = /^\/api\/training\/runs\/([^/]+)(?:\/(cancel|download|checkpoint))?$/.exec(path);
   if (runMatch) {
     const [, runId, sub] = runMatch;
     if (!RUN_ID_RE.test(runId)) return apiError(400, "invalid_id", "Invalid training run id.");
@@ -79,6 +115,7 @@ async function routeApi(request, env, ctx, fetchImpl = fetch) {
     }
     if (sub === "cancel" && method === "POST") return handleCancelRun(runId, request, user, env, fetchImpl);
     if (sub === "download" && method === "GET") return handleDownloadArtifact(runId, user, env);
+    if (sub === "checkpoint" && method === "GET") return handleDownloadCheckpoint(runId, user, env);
     return apiError(405, "method_not_allowed", "Method not allowed.");
   }
 

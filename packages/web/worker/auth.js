@@ -1,7 +1,9 @@
 /**
- * Optional Google OAuth 2.0 (Authorization Code + PKCE S256) and D1 sessions.
+ * Optional Google OAuth 2.0 (Authorization Code + PKCE S256), D1 sessions,
+ * and dual Cookie / `SG_API_KEY` authentication.
  * Signed-out visitors never hit auth and keep zero server state.
  */
+import { isStripeConfigured } from "./billing.js";
 import {
   cookieHeader,
   parseCookies,
@@ -13,7 +15,8 @@ import {
   timingSafeEqual,
   verifyToken,
 } from "./crypto.js";
-import { ALLOWED_GCP_ZONES, GPU_TIERS, MODELS } from "./validate.js";
+import { getApiKeyUser } from "./keys.js";
+import { ALLOWED_GCP_ZONES, CREDIT_PACKS, GPU_TIERS, MODELS } from "./validate.js";
 
 export const OAUTH_COOKIE = "__Host-sg_oauth";
 export const SESSION_COOKIE = "__Host-sg_session";
@@ -28,11 +31,11 @@ export function isGcpConfigured(env) {
   return Boolean(env?.GCP_SERVICE_ACCOUNT_JSON && env?.GCP_PROJECT && env?.GCP_ZONE);
 }
 
-export function canDispatchCloudGpu(env, user) {
-  if (!user?.email || !isGcpConfigured(env)) return false;
-  const raw = String(env.CLOUD_TRAIN_ALLOWLIST || "").trim();
+/** Owner/house accounts listed in HOUSE_CREDIT_EMAILS train on house billing and can grant credits. */
+export function isHouseUser(env, user) {
+  if (!user?.email) return false;
+  const raw = String(env?.HOUSE_CREDIT_EMAILS || "").trim();
   if (!raw) return false;
-  if (raw === "*") return true;
   const email = user.email.toLowerCase();
   return raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).includes(email);
 }
@@ -51,8 +54,10 @@ export function json(data, status = 200, extraHeaders = {}) {
   });
 }
 
-export function apiError(status, code, message) {
-  return json({ error: { code, message } }, status);
+export function apiError(status, code, message, extra = null) {
+  const payload = { error: { code, message } };
+  if (extra && typeof extra === "object") Object.assign(payload, extra);
+  return json(payload, status);
 }
 
 /** CSRF defense for cookie-authenticated mutations: exact same-origin Origin header required. */
@@ -65,6 +70,12 @@ export function assertSameOrigin(request) {
   return null;
 }
 
+/** Enforces Origin CSRF guard for browser cookie sessions, while permitting Bearer SG_API_KEY CLI calls. */
+export function assertSameOriginIfCookie(request, user) {
+  if (user?.authMethod === "api_key") return null;
+  return assertSameOrigin(request);
+}
+
 export async function getSessionUser(request, env, now = Date.now()) {
   if (!env?.DB) return null;
   const cookies = parseCookies(request.headers.get("cookie"));
@@ -72,13 +83,25 @@ export async function getSessionUser(request, env, now = Date.now()) {
   if (!raw || raw.length < 24 || raw.length > 128) return null;
   const idHash = await sha256Hex(raw);
   const row = await env.DB.prepare(
-    `SELECT u.id, u.email, u.name, s.expires_at
+    `SELECT u.id, u.email, u.name, u.credit_cents, s.expires_at
      FROM sessions s
      JOIN users u ON u.id = s.user_id
      WHERE s.id_hash = ?1 AND s.expires_at > ?2`,
   ).bind(idHash, now).first();
   if (!row) return null;
-  return { id: row.id, email: row.email, name: row.name || "" };
+  return {
+    id: row.id,
+    email: row.email,
+    name: row.name || "",
+    creditCents: Number(row.credit_cents) || 0,
+    authMethod: "cookie",
+  };
+}
+
+export async function authenticateUser(request, env, now = Date.now()) {
+  const fromCookie = await getSessionUser(request, env, now);
+  if (fromCookie) return fromCookie;
+  return getApiKeyUser(request, env, now);
 }
 
 function safeReturnTo(raw) {
@@ -194,8 +217,9 @@ export async function handleAuthCallback(request, env, fetchImpl = fetch) {
       .run();
   } else {
     userId = "usr_" + randomHex(12);
+    // Zero free starter credit: all hosted compute and storage are prepaid.
     await env.DB.prepare(
-      "INSERT INTO users (id, google_sub, email, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      "INSERT INTO users (id, google_sub, email, name, credit_cents, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
     ).bind(userId, String(profile.sub), email, name, now, now).run();
   }
 
@@ -232,16 +256,20 @@ export async function handleAuthLogout(request, env) {
 }
 
 export async function handleMe(request, env) {
-  const user = await getSessionUser(request, env);
+  const user = await authenticateUser(request, env);
+  const house = isHouseUser(env, user);
   return json({
-    user,
+    user: user ? { id: user.id, email: user.email, name: user.name } : null,
+    creditCents: user ? user.creditCents : 0,
+    isHouse: house,
     authConfigured: isAuthConfigured(env),
     gcpConfigured: isGcpConfigured(env),
-    canCloudTrain: canDispatchCloudGpu(env, user),
+    stripeConfigured: isStripeConfigured(env),
     gcpProject: env?.GCP_PROJECT || "",
     gcpZone: env?.GCP_ZONE || "asia-southeast1-b",
     allowedZones: ALLOWED_GCP_ZONES,
     models: Object.values(MODELS),
     gpuTiers: Object.values(GPU_TIERS),
+    creditPacks: CREDIT_PACKS,
   });
 }

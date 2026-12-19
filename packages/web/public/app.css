@@ -348,3 +348,19 @@ body.page { height: auto; min-height: 100%; overflow: auto; display: block; }
 .event-row { display: flex; gap: .6rem; font-size: .8rem; color: var(--dim); }
 .event-row.event-error { color: var(--rose); }
 .event-row.event-warn { color: var(--amber); }
+.balance-amount { font: 600 1.45rem var(--mono); color: var(--strong); margin-top: .2rem; }
+.topup-packs { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+.pack-btn { font-family: var(--mono); font-size: .82rem; font-weight: 600; color: var(--amber); border: 1px solid var(--amber-line); background: var(--amber-soft); border-radius: 1rem; padding: .35rem .75rem; }
+.pack-btn:hover { background: var(--amber-fill); color: var(--on-amber); }
+.pack-btn:disabled { opacity: .5; cursor: default; }
+.quote-line { font-family: var(--mono); font-size: .8rem; color: var(--amber); background: var(--deep); border: 1px solid var(--amber-line); border-radius: .6rem; padding: .45rem .65rem; }
+.quote-line.shortfall { color: var(--rose); border-color: var(--rose); }
+.keys-details > summary { cursor: pointer; font: 600 .92rem var(--mono); color: var(--amber); list-style: none; }
+.keys-details > summary::-webkit-details-marker { display: none; }
+.keys-details[open] > summary { margin-bottom: .35rem; }
+.keys-details input { flex: 1; min-width: 0; background: var(--deep); border: 1px solid var(--line); border-radius: 1.3rem; padding: .45rem .9rem; font-size: 16px; outline: none; }
+.keys-details input:focus { border-color: var(--amber-line); }
+.key-row, .ledger-row { display: flex; align-items: center; gap: .6rem; justify-content: space-between; font-size: .82rem; padding: .3rem 0; border-top: 1px solid var(--line); }
+.ledger-pos { font-family: var(--mono); color: var(--green); }
+.ledger-neg { font-family: var(--mono); color: var(--dim); }
+.run-downloads { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; }

@@ -43,7 +43,7 @@ check(scripts.length > 0, "no scripts listed");
 for (const name of scripts) document.write(`<script type="module" src="public/js/${name}"><\/script>`);
 </script>
 <script type="module">
-import { authNoticeFromHash, isTrainHash } from "./public/js/account.js";
+import { authNoticeFromHash, billingNoticeFromHash, formatUsd, isTrainHash, previewQuote } from "./public/js/account.js";
 import { renderMarkdown } from "./public/js/markdown.js";
 import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
 import { load, mergeMachines, save } from "./public/js/store.js";
@@ -125,12 +125,16 @@ try {
   same(readded.machines.map((m) => m.host), ["old.tail1.ts.net"], "mergeMachines keeps host re-added locally after remote deletion");
   same(readded.forgotten, [], "mergeMachines clears forgotten when host is active");
 
-  // Train route hash matching and OAuth error notices.
+  // Train route hash matching, OAuth/billing notices, and client-side quote preview.
   equal(isTrainHash("#/train"), true, "isTrainHash plain");
   equal(isTrainHash("#/train?auth=cancelled"), true, "isTrainHash with query");
   equal(isTrainHash("#/desk.tail1.ts.net"), false, "isTrainHash rejects machine host");
   check(authNoticeFromHash("#/train?auth=unconfigured").includes("GOOGLE_CLIENT_ID"), "authNoticeFromHash explains unconfigured OAuth");
   equal(authNoticeFromHash("#/train"), "", "authNoticeFromHash empty without query");
+  check(billingNoticeFromHash("#/train?billing=success").includes("Payment completed"), "billingNoticeFromHash handles Stripe return");
+  equal(formatUsd(425), "$4.25", "formatUsd");
+  const q = previewQuote({ model: { rateCentsPerM: 400, minCents: 400 }, tier: { multiplier: 1.5 }, shardBytes: 100000, epochs: 3 });
+  equal(q.reservedCents, 600, "previewQuote applies 1.5x Dedicated multiplier and minimum");
 } catch (error) {
   failures.push(`sw.js: ${error.message}`);
 }

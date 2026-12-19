@@ -37,8 +37,9 @@
 <h2>Your machines and your ghosts</h2>
 <p>Ghost runs on your computers under its open-source license (<a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>). If you configure Ghost to use a cloud AI model or decision model, your machines send requests to those third-party providers under their terms. You are responsible for what you ask your ghosts to do and for the actions they take for you. AI output can be wrong; review it before relying on it.</p>
 <p>A machine lets this app in only when you allow it, and Ghost's <code>remote.apps</code> setting turns that off. Whoever controls this site's code could act as you on machines that let it in, so turn it off if you do not trust it.</p>
-<h2>Training data and models</h2>
-<p>You keep ownership of any training shards you upload and models trained from them. Only upload data you have the right to use and scrub personal secrets or keys before uploading. We may enforce quota, size, or concurrency limits on hosted Google Cloud runs.</p>
+<h2>Prepaid credits, training data, and models</h2>
+<p>Hosted Google Cloud training requires prepaid credits purchased via Stripe Checkout. Before each run starts, estimated token cost is reserved from your balance; when the run completes, you are billed for exact trained tokens (subject to the model's minimum run charge) and any unused reserve is returned to your credit balance. GCP Spot preemptions or VM launch failures refund 100% of the reserve; cancelling or failing after a VM boots incurs a $0.25 setup fee plus any tokens trained, with the remainder refunded. Uploaded shards expire after 7 days and finished GGUFs and LoRA checkpoints expire after 30 days; download your weights before expiry.</p>
+<p>You keep ownership of any training shards you upload and models trained from them. Only upload data you have the right to use and scrub personal secrets or keys before uploading. We may enforce concurrency or size limits on hosted GPU runs.</p>
 <h2>Acceptable use</h2>
 <p>Don't use the app to break the law, reach systems or accounts you are not allowed to, abuse hosted GPU compute, or disrupt the site.</p>
 <h2>No warranty</h2>

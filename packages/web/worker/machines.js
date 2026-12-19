@@ -2,7 +2,7 @@
  * Optional cloud sync for the signed-in user's Tailscale machine list.
  * Stores only normalized .ts.net hostnames and metadata (never conversations or push keys).
  */
-import { apiError, assertSameOrigin, json } from "./auth.js";
+import { apiError, assertSameOriginIfCookie, json } from "./auth.js";
 import { sanitizeMachinesPayload } from "./validate.js";
 
 export async function handleGetMachines(user, env) {
@@ -20,7 +20,7 @@ export async function handleGetMachines(user, env) {
 }
 
 export async function handlePutMachines(request, user, env) {
-  const csrf = assertSameOrigin(request);
+  const csrf = assertSameOriginIfCookie(request, user);
   if (csrf) return csrf;
   let body;
   try {
