@@ -16,7 +16,6 @@ path = "src/main.rs"
 omui = { git = "https://github.com/ferdousbhai/omui", rev = "cb2ee3edab959e51fff0de90a6cb2ad0e46a012e" }
 # The bar's place on the screen edge; the system library is one Omarchy's own dictation app already needs.
 gtk4-layer-shell = "0.9"
-pulldown-cmark = { version = "0.13", default-features = false }
 serde_json = "1.0"
 # The client of the daemon's API that the `ghost` command uses: one way of finding ghostd and asking it.
 ghostd = { path = "../daemon" }

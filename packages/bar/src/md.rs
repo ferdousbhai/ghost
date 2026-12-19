@@ -3,11 +3,11 @@
 use std::fmt::Write as _;
 
 use omui::gtk::{self, glib, prelude::*};
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 /// The colours of a line a document gained and one it lost.
 const ADDED: &str = "#3fb950";
 const REMOVED: &str = "#f85149";
+const MAX_INLINE_DEPTH: usize = 16;
 
 /// One block of the answer: its Pango markup and how it is shown.
 #[derive(Debug, PartialEq)]
@@ -87,165 +87,704 @@ fn allowed_url(url: &str, allow_file: bool) -> bool {
     false
 }
 
-fn blocks(md: &str, allow_file: bool) -> Vec<Block> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut lists: Vec<Option<u64>> = Vec::new();
-    let mut in_item = false;
-    let mut item_marker = String::new();
-    let mut heading = false;
-    let mut link_open: Vec<bool> = Vec::new();
-    // Active code block: its text and whether the fence said `diff`.
-    let mut code: Option<(String, bool)> = None;
-    let flush = |cur: &mut String, out: &mut Vec<Block>, heading: bool, in_item: bool, lists: &Vec<Option<u64>>, marker: &mut String| {
-        let markup = cur.trim().to_owned();
-        cur.clear();
-        if markup.is_empty() {
-            return;
+/// Count leading columns (4-column tabs), stopping once `max_cols` would be exceeded.
+fn strip_indent(line: &str, max_cols: usize) -> (usize, &str) {
+    let (mut col, mut i, bytes) = (0, 0, line.as_bytes());
+    while i < bytes.len() && col < max_cols {
+        let step = match bytes[i] {
+            b' ' => 1,
+            b'\t' => 4 - (col % 4),
+            _ => break,
+        };
+        if col + step > max_cols {
+            break;
         }
-        out.push(if heading {
-            Block::Heading(markup)
-        } else if in_item {
-            // Only the first paragraph of a list item carries its bullet/number; later paragraphs stay indented.
-            let shown = std::mem::take(marker);
-            Block::Item { depth: lists.len().saturating_sub(1), marker: shown, markup }
-        } else {
-            Block::Para(markup)
-        });
+        col += step;
+        i += 1;
+    }
+    (col, &line[i..])
+}
+
+/// Strip leading blockquote `>` prefixes so quoted prose renders as normal blocks.
+fn strip_blockquote(mut line: &str) -> &str {
+    while let (indent, rest) = strip_indent(line, usize::MAX)
+        && indent <= 3
+        && let Some(after) = rest.strip_prefix('>')
+    {
+        line = after.strip_prefix([' ', '\t']).unwrap_or(after);
+    }
+    line
+}
+
+/// Parse a fenced code opening line (` ``` ` / ` ~~~ `, 3+ chars); returns `(fence_char, fence_len, is_diff)`.
+fn parse_fence_open(rest: &str) -> Option<(u8, usize, bool)> {
+    let ch = *rest.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == ch).count();
+    let info = &rest[len..];
+    if len < 3 || (ch == b'`' && info.as_bytes().contains(&b'`')) {
+        return None;
+    }
+    Some((ch, len, info.split_whitespace().next() == Some("diff")))
+}
+
+fn is_fence_close(rest: &str, ch: u8, min_len: usize) -> bool {
+    let run = rest.bytes().take_while(|&b| b == ch).count();
+    run >= min_len && rest[run..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+/// Parse an ATX heading (`#`..`######` followed by whitespace or EOL) and return its inner text.
+fn parse_atx_heading(rest: &str) -> Option<&str> {
+    let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+    let after = rest.get(hashes..)?;
+    if !(1..=6).contains(&hashes) || (!after.is_empty() && !matches!(after.as_bytes()[0], b' ' | b'\t')) {
+        return None;
+    }
+    let trimmed = after.trim_matches([' ', '\t']);
+    let body = trimmed.trim_end_matches('#');
+    Some(if body.len() < trimmed.len() && (body.is_empty() || body.ends_with([' ', '\t'])) { body.trim_end_matches([' ', '\t']) } else { trimmed })
+}
+
+fn is_thematic_break(rest: &str) -> bool {
+    let mut non_ws = rest.bytes().filter(|&b| b != b' ' && b != b'\t');
+    let Some(ch) = non_ws.next().filter(|&b| matches!(b, b'-' | b'*' | b'_')) else { return false };
+    let mut count = 1usize;
+    for b in non_ws {
+        if b != ch {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+struct ParsedItem<'a> {
+    ordered: Option<u64>,
+    delim: u8,
+    marker_width: usize,
+    content: &'a str,
+}
+
+/// Parse an ordered (`1. `) or unordered (`- `, `* `, `+ `) list marker.
+fn parse_list_item(rest: &str) -> Option<ParsedItem<'_>> {
+    let bytes = rest.as_bytes();
+    let (ordered, delim, marker_len) = match *bytes.first()? {
+        b @ (b'-' | b'*' | b'+') => (None, b, 1),
+        b if b.is_ascii_digit() => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            let delim = *bytes.get(digits)?;
+            if digits > 9 || (delim != b'.' && delim != b')') {
+                return None;
+            }
+            (Some(rest[..digits].parse().ok()?), delim, digits + 1)
+        }
+        _ => return None,
     };
-    for ev in Parser::new_ext(md, Options::ENABLE_STRIKETHROUGH) {
-        match ev {
-            Event::Start(Tag::Heading { .. }) => {
-                flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker);
-                heading = true;
+    let after = &rest[marker_len..];
+    if !after.is_empty() && !matches!(after.as_bytes()[0], b' ' | b'\t') {
+        return None;
+    }
+    let (spaces, content) = strip_indent(after, usize::MAX);
+    let pad = if content.is_empty() { 1 } else { spaces.min(4) };
+    Some(ParsedItem { ordered, delim, marker_width: marker_len + pad, content })
+}
+
+fn format_code_block(body: &str, diff: bool) -> String {
+    let trimmed = body.trim_end();
+    let mut buf = String::with_capacity(trimmed.len());
+    if !diff {
+        push_escaped(&mut buf, trimmed);
+        return buf;
+    }
+    // An added line and a removed one are told apart at a glance, on a dark theme or a light one.
+    for (index, line) in trimmed.lines().enumerate() {
+        if index > 0 {
+            buf.push('\n');
+        }
+        match line.as_bytes().first() {
+            Some(b'+') => {
+                let _ = write!(buf, "<span foreground=\"{ADDED}\">");
+                push_escaped(&mut buf, line);
+                buf.push_str("</span>");
             }
-            Event::End(TagEnd::Heading(_)) => {
-                flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker);
-                heading = false;
+            Some(b'-') => {
+                let _ = write!(buf, "<span foreground=\"{REMOVED}\">");
+                push_escaped(&mut buf, line);
+                buf.push_str("</span>");
             }
-            Event::Start(Tag::List(start)) => {
-                flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker);
-                lists.push(start);
-            }
-            Event::End(TagEnd::List(_)) => {
-                flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker);
-                lists.pop();
-                in_item = !lists.is_empty();
-                item_marker.clear();
-            }
-            Event::Start(Tag::Item) => {
-                flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker);
-                in_item = true;
-                item_marker = match lists.last_mut() {
-                    Some(Some(n)) => {
-                        let m = format!("{n}.");
-                        *n += 1;
-                        m
-                    }
-                    _ => "•".into(),
-                };
-            }
-            Event::End(TagEnd::Item) => {
-                flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker);
-                item_marker.clear();
-            }
-            Event::End(TagEnd::Paragraph) => flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker),
-            Event::Start(Tag::CodeBlock(kind)) => {
-                flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker);
-                let diff = matches!(&kind, pulldown_cmark::CodeBlockKind::Fenced(language) if language.as_ref() == "diff");
-                code = Some((String::new(), diff));
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                if let Some((c, diff)) = code.take() {
-                    let trimmed = c.trim_end();
-                    let markup = if diff {
-                        // An added line and a removed one are told apart at a glance, on a dark theme or a light one.
-                        let mut buf = String::with_capacity(trimmed.len());
-                        for (index, line) in trimmed.lines().enumerate() {
-                            if index > 0 {
-                                buf.push('\n');
-                            }
-                            match line.as_bytes().first() {
-                                Some(b'+') => {
-                                    let _ = write!(buf, "<span foreground=\"{ADDED}\">");
-                                    push_escaped(&mut buf, line);
-                                    buf.push_str("</span>");
-                                }
-                                Some(b'-') => {
-                                    let _ = write!(buf, "<span foreground=\"{REMOVED}\">");
-                                    push_escaped(&mut buf, line);
-                                    buf.push_str("</span>");
-                                }
-                                _ => push_escaped(&mut buf, line),
-                            }
-                        }
-                        buf
-                    } else {
-                        let mut buf = String::with_capacity(trimmed.len());
-                        push_escaped(&mut buf, trimmed);
-                        buf
-                    };
-                    out.push(Block::Code(markup));
-                }
-            }
-            // A link is the label's own: a click opens it with the owner's program for it, restricted to safe schemes.
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                if allowed_url(&dest_url, allow_file) {
-                    cur.push_str("<a href=\"");
-                    push_escaped(&mut cur, &dest_url);
-                    cur.push_str("\">");
-                    link_open.push(true);
-                } else {
-                    link_open.push(false);
-                }
-            }
-            Event::End(TagEnd::Link) => {
-                if link_open.pop() == Some(true) {
-                    cur.push_str("</a>");
-                }
-            }
-            Event::Start(Tag::Strong) => cur.push_str("<b>"),
-            Event::End(TagEnd::Strong) => cur.push_str("</b>"),
-            Event::Start(Tag::Emphasis) => cur.push_str("<i>"),
-            Event::End(TagEnd::Emphasis) => cur.push_str("</i>"),
-            Event::Start(Tag::Strikethrough) => cur.push_str("<s>"),
-            Event::End(TagEnd::Strikethrough) => cur.push_str("</s>"),
-            Event::Code(t) => {
-                cur.push_str("<tt>");
-                push_escaped(&mut cur, &t);
-                cur.push_str("</tt>");
-            }
-            Event::Text(t) => match code.as_mut() {
-                Some((c, _)) => c.push_str(&t),
-                None => push_escaped(&mut cur, &t),
-            },
-            // Inline/block HTML (including angle-bracket placeholders like `<machine>`) is shown verbatim, escaped.
-            Event::InlineHtml(t) | Event::Html(t) => match code.as_mut() {
-                Some((c, _)) => c.push_str(&t),
-                None => push_escaped(&mut cur, &t),
-            },
-            Event::SoftBreak => cur.push(' '),
-            Event::HardBreak => cur.push('\n'),
-            _ => {}
+            _ => push_escaped(&mut buf, line),
         }
     }
-    flush(&mut cur, &mut out, heading, in_item, &lists, &mut item_marker);
+    buf
+}
+
+/// Find the closing run of exactly `run_len` backticks starting from `from`.
+fn find_code_span_close(bytes: &[u8], from: usize, run_len: usize) -> Option<usize> {
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            if i - start == run_len {
+                return Some(start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Advance past an inline code span starting at `i` (or past the unmatched backtick run).
+fn skip_code_span(bytes: &[u8], i: usize) -> usize {
+    let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+    find_code_span_close(bytes, i + run, run).map_or(i + run, |close| close + run)
+}
+
+fn unescape_dest(raw: &str) -> String {
+    if !raw.as_bytes().contains(&b'\\') {
+        return raw.to_owned();
+    }
+    let (bytes, mut out, mut i) = (raw.as_bytes(), String::with_capacity(raw.len()), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+        } else {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
     out
+}
+
+/// Scan `[label](dest)` starting at `start` (`bytes[start] == b'['`) in linear time.
+/// Returns `(label, dest, end_index)`.
+fn scan_link(s: &str, start: usize) -> Option<(&str, String, usize)> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+    let (mut i, mut depth) = (start + 1, 0usize);
+    let close_bracket = loop {
+        match *bytes.get(i)? {
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
+            b'`' => i = skip_code_span(bytes, i),
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' if depth == 0 => break i,
+            b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    };
+    if bytes.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    let mut j = close_bracket + 2;
+    while bytes.get(j).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n')) {
+        j += 1;
+    }
+    let dest = if bytes.get(j) == Some(&b'<') {
+        j += 1;
+        let dest_start = j;
+        while let Some(&b) = bytes.get(j) {
+            match b {
+                b'\\' if bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) => j += 2,
+                b'>' => break,
+                b'\n' | b'<' => return None,
+                _ => j += 1,
+            }
+        }
+        if bytes.get(j) != Some(&b'>') {
+            return None;
+        }
+        let d = unescape_dest(&s[dest_start..j]);
+        j += 1;
+        d
+    } else {
+        let (dest_start, mut parens) = (j, 0usize);
+        while let Some(&b) = bytes.get(j) {
+            match b {
+                b'\\' if bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) => j += 2,
+                b'(' if parens < 8 => {
+                    parens += 1;
+                    j += 1;
+                }
+                b'(' => return None,
+                b')' if parens == 0 => break,
+                b')' => {
+                    parens -= 1;
+                    j += 1;
+                }
+                b if b <= b' ' || b == 0x7f => break,
+                _ => j += 1,
+            }
+        }
+        if parens != 0 {
+            return None;
+        }
+        unescape_dest(&s[dest_start..j])
+    };
+    // Optional whitespace and optional quoted/parenthesized title before `)`.
+    let ws = j;
+    while bytes.get(j).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n')) {
+        j += 1;
+    }
+    if j > ws
+        && let Some(&q) = bytes.get(j).filter(|b| matches!(b, b'"' | b'\'' | b'('))
+    {
+        let close = if q == b'(' { b')' } else { q };
+        j += 1;
+        while let Some(&b) = bytes.get(j) {
+            if b == b'\\' && bytes.get(j + 1).is_some_and(u8::is_ascii_punctuation) {
+                j += 2;
+            } else if b == close {
+                j += 1;
+                break;
+            } else {
+                j += 1;
+            }
+        }
+        while bytes.get(j).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n')) {
+            j += 1;
+        }
+    }
+    (bytes.get(j) == Some(&b')')).then(|| (&s[start + 1..close_bracket], dest, j + 1))
+}
+
+/// Scan `<https://...>`, `<http://...>`, `<mailto:...>`, or `<file:///...>` autolinks.
+fn scan_autolink(s: &str, start: usize, allow_file: bool) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'>' => {
+                let inner = &s[start + 1..i];
+                return allowed_url(inner, allow_file).then_some((inner, i + 1));
+            }
+            b'<' | b'\n' | b' ' | b'\t' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Find the closing run for `*`, `_`, or `~` emphasis/strong/strikethrough, skipping code spans and link URLs.
+fn find_emph_close(s: &str, from: usize, ch: u8, width: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 2,
+            b'`' => i = skip_code_span(bytes, i),
+            b'[' => i = scan_link(s, i).map_or(i + 1, |(_, _, end)| end),
+            b if b == ch => {
+                let start = i;
+                while i < bytes.len() && bytes[i] == ch {
+                    i += 1;
+                }
+                let run = i - start;
+                if start == from || s[..start].chars().next_back().is_none_or(char::is_whitespace) {
+                    continue;
+                }
+                if ch == b'_' && s[start + width.min(run)..].chars().next().is_some_and(char::is_alphanumeric) {
+                    continue;
+                }
+                let ok = match (ch, width) {
+                    (b'~', w) => run == w,
+                    (_, 1) => run == 1 || run == 3,
+                    (_, 2) => run == 2 || run == 3,
+                    (_, 3) => run >= 3,
+                    _ => false,
+                };
+                if ok {
+                    return Some(start);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Render Markdown inline text into Pango markup, optionally recording every link destination visited.
+fn push_inline(out: &mut String, s: &str, allow_file: bool, in_link: bool, depth: usize, on_link: &mut impl FnMut(&str)) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                let spaces = s[..i].bytes().rev().take_while(|&b| b == b' ').count();
+                if spaces >= 2 {
+                    let trim = spaces.min(out.bytes().rev().take_while(|&b| b == b' ').count());
+                    out.truncate(out.len() - trim);
+                    out.push('\n');
+                } else {
+                    if spaces == 1 && out.ends_with(' ') {
+                        out.pop();
+                    }
+                    out.push(' ');
+                }
+                i += 1;
+            }
+            b'\\' if bytes.get(i + 1) == Some(&b'\n') => {
+                out.push('\n');
+                i += 2;
+            }
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
+                push_escaped(out, &s[i + 1..i + 2]);
+                i += 2;
+            }
+            b'`' => {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                if let Some(close) = find_code_span_close(bytes, i + run, run) {
+                    let raw = &s[i + run..close];
+                    let norm = if raw.as_bytes().contains(&b'\n') { raw.replace('\n', " ") } else { raw.to_owned() };
+                    let trimmed = if norm.len() >= 2 && norm.starts_with(' ') && norm.ends_with(' ') && norm.bytes().any(|b| b != b' ') {
+                        &norm[1..norm.len() - 1]
+                    } else {
+                        norm.as_str()
+                    };
+                    out.push_str("<tt>");
+                    push_escaped(out, trimmed);
+                    out.push_str("</tt>");
+                    i = close + run;
+                } else {
+                    out.push_str(&s[i..i + run]);
+                    i += run;
+                }
+            }
+            b'!' if bytes.get(i + 1) == Some(&b'[') => {
+                if let Some((alt, _, end)) = scan_link(s, i + 1) {
+                    if depth < MAX_INLINE_DEPTH {
+                        push_inline(out, alt, allow_file, in_link, depth + 1, on_link);
+                    } else {
+                        push_escaped(out, alt);
+                    }
+                    i = end;
+                } else {
+                    out.push('!');
+                    i += 1;
+                }
+            }
+            b'[' => {
+                if let Some((label, dest, end)) = scan_link(s, i) {
+                    on_link(&dest);
+                    let open = !in_link && allowed_url(&dest, allow_file);
+                    if open {
+                        out.push_str("<a href=\"");
+                        push_escaped(out, &dest);
+                        out.push_str("\">");
+                    }
+                    if depth < MAX_INLINE_DEPTH {
+                        push_inline(out, label, allow_file, in_link || open, depth + 1, on_link);
+                    } else {
+                        push_escaped(out, label);
+                    }
+                    if open {
+                        out.push_str("</a>");
+                    }
+                    i = end;
+                } else {
+                    out.push('[');
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if let Some((url, end)) = scan_autolink(s, i, allow_file) {
+                    on_link(url);
+                    if !in_link {
+                        out.push_str("<a href=\"");
+                        push_escaped(out, url);
+                        out.push_str("\">");
+                        push_escaped(out, url);
+                        out.push_str("</a>");
+                    } else {
+                        push_escaped(out, url);
+                    }
+                    i = end;
+                } else {
+                    out.push_str("&lt;");
+                    i += 1;
+                }
+            }
+            b'~' if depth < MAX_INLINE_DEPTH => {
+                let run = bytes[i..].iter().take_while(|&&b| b == b'~').count();
+                if run == 2
+                    && !s[i + 2..].chars().next().is_none_or(char::is_whitespace)
+                    && let Some(close) = find_emph_close(s, i + 2, b'~', 2)
+                {
+                    out.push_str("<s>");
+                    push_inline(out, &s[i + 2..close], allow_file, in_link, depth + 1, on_link);
+                    out.push_str("</s>");
+                    i = close + 2;
+                } else {
+                    out.push_str(&s[i..i + run]);
+                    i += run;
+                }
+            }
+            b'*' | b'_' if depth < MAX_INLINE_DEPTH => {
+                let ch = bytes[i];
+                let run = bytes[i..].iter().take_while(|&&b| b == ch).count();
+                let can_open = (ch != b'_' || !s[..i].chars().next_back().is_some_and(char::is_alphanumeric))
+                    && !s[i + run..].chars().next().is_none_or(char::is_whitespace);
+                let widths: &[usize] = match run {
+                    1 => &[1],
+                    2 => &[2],
+                    _ => &[3, 2, 1],
+                };
+                if can_open && let Some((w, close)) = widths.iter().find_map(|&w| find_emph_close(s, i + w, ch, w).map(|c| (w, c))) {
+                    let (open_tag, close_tag) = match w {
+                        1 => ("<i>", "</i>"),
+                        2 => ("<b>", "</b>"),
+                        _ => ("<i><b>", "</b></i>"),
+                    };
+                    out.push_str(open_tag);
+                    push_inline(out, &s[i + w..close], allow_file, in_link, depth + 1, on_link);
+                    out.push_str(close_tag);
+                    i = close + w;
+                } else {
+                    out.push_str(&s[i..i + run]);
+                    i += run;
+                }
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\\' | b'`' | b'!' | b'[' | b'<' | b'~' | b'*' | b'_') {
+                    i += 1;
+                }
+                push_escaped(out, &s[start..i]);
+            }
+        }
+    }
+}
+
+struct ListLevel {
+    marker_col: usize,
+    content_col: usize,
+    ordered: Option<u64>,
+    delim: u8,
+}
+
+fn push_list_level(lists: &mut Vec<ListLevel>, indent: usize, item: &ParsedItem<'_>) -> String {
+    lists.push(ListLevel { marker_col: indent, content_col: indent + item.marker_width, ordered: item.ordered.map(|n| n + 1), delim: item.delim });
+    item.ordered.map_or_else(|| "•".into(), |n| format!("{n}."))
+}
+
+fn pop_lists_to(lists: &mut Vec<ListLevel>, indent: usize, in_item: &mut bool, item_marker: &mut String, clear_marker: bool) {
+    while lists.last().is_some_and(|l| indent < l.content_col) {
+        lists.pop();
+    }
+    *in_item = !lists.is_empty();
+    if clear_marker || !*in_item {
+        item_marker.clear();
+    }
+}
+
+fn render_inline(text: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> String {
+    let mut rendered = String::with_capacity(text.len());
+    push_inline(&mut rendered, text, allow_file, false, 0, on_link);
+    rendered.trim().to_owned()
+}
+
+fn join_para_lines(para: &mut Vec<String>) -> String {
+    let mut joined = String::new();
+    for (idx, line) in para.iter().enumerate() {
+        if idx > 0 {
+            joined.push('\n');
+            joined.push_str(line.trim_start_matches([' ', '\t']));
+        } else {
+            joined.push_str(line);
+        }
+    }
+    para.clear();
+    joined
+}
+
+fn flush_para(
+    para: &mut Vec<String>,
+    out: &mut Vec<Block>,
+    in_item: bool,
+    lists: &[ListLevel],
+    marker: &mut String,
+    allow_file: bool,
+    on_link: &mut impl FnMut(&str),
+) {
+    if para.is_empty() {
+        return;
+    }
+    let markup = render_inline(&join_para_lines(para), allow_file, on_link);
+    if markup.is_empty() {
+        return;
+    }
+    out.push(if in_item {
+        // Only the first paragraph of a list item carries its bullet/number; later paragraphs stay indented.
+        Block::Item { depth: lists.len().saturating_sub(1), marker: std::mem::take(marker), markup }
+    } else {
+        Block::Para(markup)
+    });
+}
+
+fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut para: Vec<String> = Vec::new();
+    let mut lists: Vec<ListLevel> = Vec::new();
+    let mut in_item = false;
+    let mut item_marker = String::new();
+    let mut after_blank = false;
+    let mut fence: Option<(u8, usize, usize, bool, Vec<String>)> = None;
+
+    for raw in md.split('\n') {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some((fch, flen, findent, is_diff, ref mut body)) = fence {
+            let (indent, rest) = strip_indent(raw, usize::MAX);
+            if indent <= findent + 3 && is_fence_close(rest, fch, flen) {
+                out.push(Block::Code(format_code_block(&body.join("\n"), is_diff)));
+                fence = None;
+            } else {
+                body.push(strip_indent(raw, findent).1.to_owned());
+            }
+            continue;
+        }
+
+        let line = strip_blockquote(raw);
+        if line.trim().is_empty() {
+            flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
+            after_blank = true;
+            continue;
+        }
+
+        let (indent, rest) = strip_indent(line, usize::MAX);
+        let base_indent = lists.last().map_or(0, |l| l.content_col);
+        let rel_indent = indent.saturating_sub(base_indent);
+
+        // Setext heading underline right under a top-level paragraph.
+        let setext = rest.trim_end_matches([' ', '\t']);
+        if !para.is_empty()
+            && !after_blank
+            && lists.is_empty()
+            && indent <= 3
+            && let Some(&ch) = setext.as_bytes().first().filter(|b| matches!(b, b'=' | b'-'))
+            && setext.bytes().all(|b| b == ch)
+        {
+            let markup = render_inline(&join_para_lines(&mut para), allow_file, on_link);
+            if !markup.is_empty() {
+                out.push(Block::Heading(markup));
+            }
+            continue;
+        }
+
+        // Fenced code block.
+        if rel_indent <= 3
+            && let Some((fch, flen, is_diff)) = parse_fence_open(rest)
+        {
+            flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
+            if after_blank {
+                pop_lists_to(&mut lists, indent, &mut in_item, &mut item_marker, false);
+            }
+            after_blank = false;
+            fence = Some((fch, flen, indent, is_diff, Vec::new()));
+            continue;
+        }
+
+        // ATX heading.
+        if rel_indent <= 3
+            && let Some(text) = parse_atx_heading(rest)
+        {
+            flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
+            pop_lists_to(&mut lists, indent, &mut in_item, &mut item_marker, true);
+            after_blank = false;
+            let markup = render_inline(text, allow_file, on_link);
+            if !markup.is_empty() {
+                out.push(Block::Heading(markup));
+            }
+            continue;
+        }
+
+        // Thematic break (`---`, `***`, `___`), checked before list items so `- - -` isn't a bullet.
+        if rel_indent <= 3 && is_thematic_break(rest) {
+            flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
+            pop_lists_to(&mut lists, indent, &mut in_item, &mut item_marker, true);
+            after_blank = false;
+            continue;
+        }
+
+        // List item (ordered or unordered), supporting nested lists and multi-paragraph items.
+        if let Some(item) = parse_list_item(rest) {
+            let is_sibling = lists.last().is_some_and(|l| indent < l.content_col);
+            let can_interrupt = is_sibling || para.is_empty() || after_blank || item.ordered.is_none() || item.ordered == Some(1);
+            if can_interrupt && (lists.is_empty() || indent <= base_indent + 3) {
+                flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
+                after_blank = false;
+                if lists.last().is_some_and(|l| indent >= l.content_col) {
+                    item_marker = push_list_level(&mut lists, indent, &item);
+                } else {
+                    while lists.last().is_some_and(|l| indent < l.marker_col) {
+                        lists.pop();
+                    }
+                    if let Some(top) = lists.last_mut().filter(|l| l.delim == item.delim && l.ordered.is_some() == item.ordered.is_some()) {
+                        top.content_col = indent + item.marker_width;
+                        item_marker = match top.ordered.as_mut() {
+                            Some(n) => {
+                                let m = format!("{n}.");
+                                *n += 1;
+                                m
+                            }
+                            None => "•".into(),
+                        };
+                    } else {
+                        lists.pop();
+                        item_marker = push_list_level(&mut lists, indent, &item);
+                    }
+                }
+                in_item = true;
+                if !item.content.is_empty() {
+                    para.push(item.content.to_owned());
+                }
+                continue;
+            }
+        }
+
+        // Plain paragraph line (or indented continuation paragraph of a list item).
+        if after_blank || para.is_empty() {
+            pop_lists_to(&mut lists, indent, &mut in_item, &mut item_marker, false);
+        }
+        after_blank = false;
+        para.push(rest.to_owned());
+    }
+
+    if let Some((_, _, _, is_diff, body)) = fence {
+        out.push(Block::Code(format_code_block(&body.join("\n"), is_diff)));
+    }
+    flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
+    out
+}
+
+fn blocks(md: &str, allow_file: bool) -> Vec<Block> {
+    parse_blocks(md, allow_file, &mut |_| {})
 }
 
 /// The last document the answer links to: a local `file:///` Markdown document, as a change to a document is
 /// shown (the daemon's `changes.rs`). It is what Enter on an empty prompt opens.
 pub fn last_document(md: &str) -> Option<String> {
-    Parser::new(md)
-        .filter_map(|event| match event {
-            Event::Start(Tag::Link { dest_url, .. })
-                if dest_url.starts_with("file:///") && allowed_url(&dest_url, true) && dest_url.to_ascii_lowercase().ends_with(".md") =>
-            {
-                Some(dest_url.to_string())
-            }
-            _ => None,
-        })
-        .last()
+    let mut last = None;
+    parse_blocks(md, true, &mut |dest| {
+        if dest.starts_with("file:///") && allowed_url(dest, true) && dest.to_ascii_lowercase().ends_with(".md") {
+            last = Some(dest.to_owned());
+        }
+    });
+    last
 }
 
 fn apply_markup(label: &gtk::Label, markup: &str) {
@@ -391,6 +930,47 @@ mod tests {
         assert_eq!(b[2], Block::Item { depth: 0, marker: "".into(), markup: "Continue carefully with &lt;machine&gt;.".into() });
         assert!(matches!(&b[3], Block::Item { marker, .. } if marker == "2."));
         assert!(matches!(&b[4], Block::Item { marker, .. } if marker == "•"));
+    }
+
+    #[test]
+    fn inline_spans_fences_nested_lists_and_code_ignored_by_last_document() {
+        // Inline formatting, snake_case preservation, code spans, strikethrough, escapes, balanced-paren URLs.
+        let b = blocks(
+            "Use `foo_bar` and snake_case_var with *em*, **bold**, ~~old~~, \\*lit\\*, [wiki](https://en.wikipedia.org/wiki/Foo_(bar)).",
+            true,
+        );
+        assert_eq!(
+            b[0],
+            Block::Para(
+                "Use <tt>foo_bar</tt> and snake_case_var with <i>em</i>, <b>bold</b>, <s>old</s>, *lit*, <a href=\"https://en.wikipedia.org/wiki/Foo_(bar)\">wiki</a>."
+                    .into()
+            )
+        );
+        // 4-backtick diff fence wrapping a nested 3-backtick fence (as changes.rs emits).
+        let nested_diff = "````diff\n-old\n+```sh\n+date\n+```\n````";
+        assert_eq!(
+            blocks(nested_diff, true)[0],
+            Block::Code(
+                "<span foreground=\"#f85149\">-old</span>\n<span foreground=\"#3fb950\">+```sh</span>\n<span foreground=\"#3fb950\">+date</span>\n<span foreground=\"#3fb950\">+```</span>"
+                    .into()
+            )
+        );
+        // Nested lists and unclosed streaming fence produce valid markup.
+        let nested = "- parent\n  - child\n    1. grand\n\n```rust\nlet x = 1 < 2;";
+        let nb = blocks(nested, true);
+        assert_eq!(nb[0], Block::Item { depth: 0, marker: "•".into(), markup: "parent".into() });
+        assert_eq!(nb[1], Block::Item { depth: 1, marker: "•".into(), markup: "child".into() });
+        assert_eq!(nb[2], Block::Item { depth: 2, marker: "1.".into(), markup: "grand".into() });
+        assert_eq!(nb[3], Block::Code("let x = 1 &lt; 2;".into()));
+        // Links inside code blocks or inline code spans are ignored by last_document.
+        let doc = "[real](file:///home/o/a.md)\n```\n[fake](file:///home/o/b.md)\n```\n`[inline](file:///home/o/c.md)`";
+        assert_eq!(last_document(doc).as_deref(), Some("file:///home/o/a.md"));
+        // Hard breaks and soft breaks, plus non-ASCII after backslash never panics.
+        assert_eq!(blocks("a  \nb\\\nc\nd", true)[0], Block::Para("a\nb\nc d".into()));
+        assert_eq!(
+            blocks("**caf\\é** [\\é](https://example.com \"\\é\")", true)[0],
+            Block::Para("<b>caf\\é</b> <a href=\"https://example.com\">\\é</a>".into())
+        );
     }
 
     #[test]

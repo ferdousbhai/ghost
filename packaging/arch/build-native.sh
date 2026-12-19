@@ -57,6 +57,7 @@ if [[ ! -f /cache/target/.rustc-version || "$(cat /cache/target/.rustc-version)"
   printf "%s\n" "$rustc_version" > /cache/target/.rustc-version
 fi
 cd /build
+bash packaging/check-deps.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 version=$(bash packaging/release/verify-release-version.sh .)

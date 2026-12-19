@@ -27,6 +27,7 @@ exec > >(tee "$gitdir/ghost-verify-last.log") 2>&1
 
 # rustup's own directory when no cargo is on PATH.
 command -v cargo >/dev/null || PATH="$HOME/.cargo/bin:$PATH"
+bash packaging/check-deps.sh
 cargo fmt --all --check
 
 # Non-Cargo checks (the summonghost.com page in headless Chromium and the

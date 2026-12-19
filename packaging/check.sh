@@ -10,6 +10,7 @@ for script in "$here"/*.sh "$here"/*/*.sh "$here"/omarchy/bin/*; do
   bash -n "$script"
 done
 
+bash "$here/check-deps.sh"
 bash "$here/release/test-payload.sh"
 bash "$here/release/test-release-version.sh"
 bash "$here/release/test-install-script.sh"
