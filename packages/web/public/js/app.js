@@ -4,10 +4,11 @@
  * messaging app shows its chats. The route lives in the hash, `#/<host>`, so
  * the back button walks out.
  */
+import { initAccount, isTrainHash, pushCloudMachines, renderTrainView } from "./account.js";
 import { renderMarkdown } from "./markdown.js";
 import { api, base, label, normalizeHost, request, seg, shortName, tailnetOf } from "./net.js";
 import * as push from "./push.js";
-import { load, save } from "./store.js";
+import { load, mergeMachines, save } from "./store.js";
 import { activeBubbles, asking, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, worked } from "./thread.js";
 import { stepsOf, toolCall } from "./tool-call.js";
 
@@ -38,12 +39,56 @@ const saved = load();
  */
 const machines = saved.machines.map((m) => ({ ...m, status: "unknown", error: null, conv: null, last: "" }));
 const forgotten = new Set(saved.forgotten);
+let localUpdatedAt = saved.updatedAt || 0;
 let storageWorks = true;
 
 const machineOf = (host) => machines.find((m) => m.host === host);
-function persist() {
-  storageWorks = save(machines, [...forgotten]);
+function persist(syncRemote = true) {
+  localUpdatedAt = Date.now();
+  storageWorks = save(machines, [...forgotten], localUpdatedAt);
+  if (syncRemote) pushCloudMachines(machines, forgotten);
   renderBanner();
+}
+
+function applyRemoteMachines(remote) {
+  const merged = mergeMachines(
+    { machines, forgotten: [...forgotten], updatedAt: localUpdatedAt },
+    remote,
+  );
+  const nextHosts = new Set(merged.machines.map((m) => m.host));
+  for (let i = machines.length - 1; i >= 0; i--) {
+    if (!nextHosts.has(machines[i].host)) machines.splice(i, 1);
+  }
+  const added = [];
+  for (const rm of merged.machines) {
+    const existing = machineOf(rm.host);
+    if (existing) {
+      if (rm.seen > existing.seen) {
+        existing.seen = rm.seen;
+        if (rm.role) existing.role = rm.role;
+        if (rm.ghost) existing.ghost = rm.ghost;
+      }
+    } else {
+      const m = { ...rm, status: "unknown", error: null, conv: null, last: "" };
+      machines.push(m);
+      added.push(m);
+    }
+  }
+  forgotten.clear();
+  for (const h of merged.forgotten) forgotten.add(h);
+  localUpdatedAt = merged.updatedAt || Date.now();
+  storageWorks = save(machines, [...forgotten], localUpdatedAt);
+  const remoteHosts = new Set((remote?.machines || []).map((m) => m.host));
+  const remoteForgotten = new Set(Array.isArray(remote?.forgotten) ? remote.forgotten : []);
+  const changed = machines.length !== remoteHosts.size
+    || machines.some((m) => !remoteHosts.has(m.host))
+    || forgotten.size !== remoteForgotten.size
+    || [...forgotten].some((h) => !remoteForgotten.has(h));
+  if (changed) {
+    pushCloudMachines(machines, forgotten);
+  }
+  renderHome();
+  for (const m of added) refreshMachine(m);
 }
 
 function addMachine(host, fields = {}) {
@@ -339,6 +384,17 @@ let route = null;
 let stray = null;
 
 function applyRoute() {
+  if (isTrainHash(location.hash)) {
+    const wasChat = !!route;
+    route = null;
+    stray = null;
+    document.body.dataset.view = "train";
+    document.title = "Train · SummonGhost";
+    if (wasChat) openChat();
+    renderHome();
+    renderTrainView();
+    return;
+  }
   const asked = routeHost(location.hash);
   const next = machineOf(asked) ? asked : null;
   const changed = next !== route;
@@ -358,6 +414,7 @@ function applyRoute() {
     $("add-error").textContent = "";
   }
   renderHome();
+  renderTrainView();
   if (!changed) return;
   openChat();
   // Back at the list: each chat's last word may have changed since it was drawn.
@@ -1689,6 +1746,7 @@ function takeAddLink() {
 }
 
 takeAddLink();
+initAccount({ onRemoteMachines: applyRemoteMachines });
 refreshAll();
 applyRoute();
 

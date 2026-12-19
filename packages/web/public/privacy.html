@@ -7,47 +7,53 @@
 <link rel="icon" href="/icons/ghost.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
 <title>Privacy Policy · SummonGhost</title>
-<meta name="description" content="SummonGhost privacy policy: zero servers, no accounts, no analytics, and direct connections to your own machines over Tailscale.">
+<meta name="description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and Google Cloud training.">
 <link rel="canonical" href="https://summonghost.com/privacy">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SummonGhost">
 <meta property="og:title" content="Privacy Policy · SummonGhost">
-<meta property="og:description" content="SummonGhost privacy policy: zero servers, no accounts, no analytics, and direct connections to your own machines over Tailscale.">
+<meta property="og:description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and Google Cloud training.">
 <meta property="og:url" content="https://summonghost.com/privacy">
 <meta property="og:image" content="https://summonghost.com/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="SummonGhost: talk to the ghosts on your own computers from any device on your Tailscale network.">
+<meta property="og:image:alt" content="SummonGhost: talk to your ghosts over Tailscale and train custom Ghost models on Google Cloud.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Privacy Policy · SummonGhost">
-<meta name="twitter:description" content="SummonGhost privacy policy: zero servers, no accounts, no analytics, and direct connections to your own machines over Tailscale.">
+<meta name="twitter:description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and Google Cloud training.">
 <meta name="twitter:image" content="https://summonghost.com/og-card.png">
-<meta name="twitter:image:alt" content="SummonGhost: talk to the ghosts on your own computers from any device on your Tailscale network.">
+<meta name="twitter:image:alt" content="SummonGhost: talk to your ghosts over Tailscale and train custom Ghost models on Google Cloud.">
 </head>
 <body class="page">
 <header><a href="/"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8zM9 10h.01M15 10h.01"/></svg><span>SummonGhost</span></a></header>
 <article>
 <h1>Privacy Policy</h1>
-<p class="updated">Updated November 25, 2026</p>
+<p class="updated">Updated December 19, 2026</p>
 <h2>Who we are</h2>
-<p>SummonGhost, Inc. ("we") publishes summonghost.com, a web app that lets you talk to Ghost, the open-source app on your own computers.</p>
-<h2>What we collect</h2>
-<p>Nothing. summonghost.com has no server of its own, no accounts, no cookies, no analytics and no third-party scripts. Cloudflare serves its files and nothing else.</p>
-<h2>Where your data goes</h2>
-<p>Your browser talks straight to your own machines over your Tailscale network. Your messages, photos and conversations travel directly between this browser and those machines, and are kept on those machines by Ghost. They never pass through us.</p>
-<p>If Ghost on your machine is configured to use a cloud AI model or a cloud decision model, Ghost on that machine sends your prompts, context, or photos to the AI provider you configured, under that provider's terms and privacy policy. Local models keep everything on your machine.</p>
-<p>Tailscale tells each machine who is calling. That happens inside your own tailnet, under Tailscale's terms and policy.</p>
-<h2>What stays in your browser</h2>
-<p>The list of machines you add—and the hostnames of machines you remove so auto-discovery does not re-add them—is kept in this browser's storage. It stays on this device; clear the site's data in your browser to delete all stored hostnames. The app also keeps a copy of its own files so it opens offline.</p>
+<p>SummonGhost, Inc. ("we") publishes summonghost.com, a web app for talking to Ghost on your own computers over Tailscale and managing optional Google Cloud training runs.</p>
+<h2>Without signing in</h2>
+<p>You do not need an account to chat with your ghosts. Without signing in, we collect nothing: no account, no cookies, no analytics, and no third-party scripts. Your machine list stays in this browser's storage.</p>
+<h2>Where chat data goes</h2>
+<p>Your browser talks straight to your own machines over your Tailscale network. Your messages, photos, and conversations travel directly between this browser and those machines, and stay on those machines. They never pass through our servers, even when you are signed in.</p>
+<p>If Ghost on your machine is configured to use a cloud AI model or decision model, Ghost sends prompts or context to the provider you configured under that provider's privacy policy. Local models keep everything on your machine.</p>
+<p>Tailscale tells each machine who is calling inside your own tailnet, under Tailscale's terms and policy.</p>
+<h2>Optional Google Sign-In</h2>
+<p>If you choose to sign in with Google, we store:</p>
+<ul>
+<li>Your Google account subject ID, verified email address, display name, and a hashed HttpOnly session cookie (valid 30 days or until you sign out).</li>
+<li>Your synced list of Tailscale <code>.ts.net</code> machine hostnames and removed hostnames, so your device list follows you across browsers. Conversation text and push signing keys are never uploaded.</li>
+<li>Training shards (<code>.jsonl</code>) you explicitly upload, run status logs, evaluation reports, and the trained <code>.gguf</code> weights produced for your runs.</li>
+</ul>
+<h2>Cloudflare and Google Cloud</h2>
+<p>Account records and run metadata are stored in Cloudflare D1; uploaded training shards and finished model weights are stored in Cloudflare R2. When you start a hosted training run, an isolated ephemeral Google Cloud Compute Engine GPU VM downloads your shard, trains your model, uploads the resulting <code>.gguf</code> back to R2, and is deleted immediately on completion or cancellation. Deleting a run deletes its shard, logs, and model file from our storage.</p>
+<p>Cloudflare handles web requests (including IP addresses) to serve and protect the site under its privacy policy. We do not run third-party analytics or ad trackers.</p>
 <h2>Alerts</h2>
-<p>If you turn alerts on, this browser makes a signing key and a push subscription and gives both to your own machines, and to nothing else. Each machine then sends its alerts to your browser's push service (Apple, Google, Mozilla or Microsoft), encrypted so that only this device can read them. They do not pass through us. The key is kept in this browser's storage until you turn alerts off.</p>
-<h2>Cloudflare</h2>
-<p>Like any web host, Cloudflare handles the requests that load the app's files, including your IP address, and may keep short-lived logs to run and protect its network under its own privacy policy. We do not use those logs to track anyone.</p>
+<p>If you turn alerts on, this browser creates a signing key and push subscription and hands them only to your own machines over Tailscale. Your machines send encrypted alerts directly through your browser's push service. The signing key stays in this browser until you turn alerts off.</p>
 <h2>Children</h2>
 <p>The app is not directed to children under 13.</p>
 <h2>Changes</h2>
-<p>We will update this page if this ever changes. The date above shows the latest version.</p>
+<p>We will update this page if this changes. The date above shows the latest version.</p>
 <h2>Contact</h2>
 <p>SummonGhost, Inc. · <a href="mailto:privacy@summonghost.com">privacy@summonghost.com</a></p>
 </article>

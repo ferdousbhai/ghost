@@ -1,8 +1,26 @@
 {
   "name": "summonghost",
-  "compatibilityDate": "2025-12-23",
-  "assets": { "htmlHandling": "auto-trailing-slash", "notFoundHandling": "404-page" },
+  "compatibilityDate": "2026-12-19",
+  "assets": {
+    "htmlHandling": "auto-trailing-slash",
+    "notFoundHandling": "404-page",
+    "runWorkerFirst": ["/api/*", "/auth/*"]
+  },
   "domains": ["summonghost.com", "www.summonghost.com"],
   "workersDev": false,
-  "previewUrls": false
+  "previewUrls": false,
+  "observability": { "enabled": true },
+  "env": {
+    "ASSETS": { "type": "assets" },
+    "DB": { "type": "d1", "id": "1b6b4290-f977-4fdd-9363-ee610964f843", "name": "summonghost" },
+    "TRAINING_BUCKET": { "type": "r2", "name": "summonghost-training" },
+    "GCP_PROJECT": { "type": "text", "value": "gen-lang-client-0701601401" },
+    "GCP_ZONE": { "type": "text", "value": "asia-southeast1-b" },
+    "CLOUD_TRAIN_ALLOWLIST": { "type": "text", "value": "ferdousbd@gmail.com" }
+  },
+  "manifest": {
+    "type": "partial",
+    "mainModule": "index.js",
+    "modules": {}
+  }
 }

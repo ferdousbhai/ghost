@@ -5,7 +5,7 @@
  */
 const CACHE = "summonghost-shell";
 const SHELL = [
-  "/", "/app.css", "/js/app.js", "/js/net.js", "/js/store.js", "/js/push.js", "/js/markdown.js", "/js/thread.js", "/js/tool-call.js",
+  "/", "/app.css", "/js/app.js", "/js/account.js", "/js/net.js", "/js/store.js", "/js/push.js", "/js/markdown.js", "/js/thread.js", "/js/tool-call.js",
   "/manifest.webmanifest", "/icons/ghost.svg", "/icons/icon-192.png", "/icons/icon-512.png",
 ];
 

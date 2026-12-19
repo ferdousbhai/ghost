@@ -17,7 +17,7 @@ Native Rust daemon (`ghostd`), CLI (`ghost`), GTK4 layer-shell bar (`ghost-bar`)
 | `packages/daemon/src/cli/`, `help_topics.rs` | `ghost` CLI and prompt-visible `ghost help <topic>` recipes |
 | `packages/bar/src/` | `ghost-bar` GTK4/omui client + `packages/bar/dev/qa.sh` headless Broadway QA |
 | `packages/plugin/` | `Widget.qml`, `Card.qml`, `Glow.qml` (driven solely by `$XDG_RUNTIME_DIR/ghost/state.json` + `ghost` CLI) |
-| `packages/web/` | Static `summonghost.com` client (`check.sh` in headless Chromium; `publish.sh` only on owner's go) |
+| `packages/web/` | `summonghost.com` client + optional Google-auth Cloudflare Worker (`check.sh` in headless Chromium + Node Worker tests; `publish.sh` via `cf` alone) |
 
 ## Non-obvious rules and gotchas
 

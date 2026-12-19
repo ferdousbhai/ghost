@@ -6,23 +6,23 @@
 <meta name="theme-color" content="#e1e2e7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#16161e" media="(prefers-color-scheme: dark)">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Talk to the ghosts on your own computers from any device on your Tailscale network.">
+<meta name="description" content="Talk to the ghosts on your own computers over Tailscale and manage custom Google Cloud Ghost training runs.">
 <link rel="canonical" href="https://summonghost.com/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SummonGhost">
 <meta property="og:title" content="SummonGhost">
-<meta property="og:description" content="Talk to the ghosts on your own computers from any device on your Tailscale network.">
+<meta property="og:description" content="Talk to the ghosts on your own computers over Tailscale and manage custom Google Cloud Ghost training runs.">
 <meta property="og:url" content="https://summonghost.com/">
 <meta property="og:image" content="https://summonghost.com/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="SummonGhost: talk to the ghosts on your own computers from any device on your Tailscale network.">
+<meta property="og:image:alt" content="SummonGhost: talk to your ghosts over Tailscale and train custom Ghost models on Google Cloud.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="SummonGhost">
-<meta name="twitter:description" content="Talk to the ghosts on your own computers from any device on your Tailscale network.">
+<meta name="twitter:description" content="Talk to the ghosts on your own computers over Tailscale and manage custom Google Cloud Ghost training runs.">
 <meta name="twitter:image" content="https://summonghost.com/og-card.png">
-<meta name="twitter:image:alt" content="SummonGhost: talk to the ghosts on your own computers from any device on your Tailscale network.">
+<meta name="twitter:image:alt" content="SummonGhost: talk to your ghosts over Tailscale and train custom Ghost models on Google Cloud.">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="SummonGhost">
@@ -42,6 +42,7 @@
   <symbol id="i-send" viewBox="0 0 24 24"><path d="m3 3 3 9-3 9 19-9z"/><path d="M6 12h16"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-train" viewBox="0 0 24 24"><path d="M4 17 10 11 14 15 20 7"/><path d="M16 7h4v4"/></symbol>
 </svg>
 
 <div id="banner" role="status"></div>
@@ -50,13 +51,22 @@
   <header>
     <svg class="glyph"><use href="#i-ghost"/></svg>
     <h1>SummonGhost</h1>
+    <a id="account-signin" class="account-btn" href="#/train">Sign in</a>
+    <details id="account-menu" class="tools" hidden>
+      <summary aria-label="Account menu"><span id="account-avatar" class="account-avatar"></span></summary>
+      <div>
+        <div id="account-email" class="menu-email"></div>
+        <a class="menu-link" href="#/train">Train on Google Cloud</a>
+        <button id="account-logout" type="button">Sign out</button>
+      </div>
+    </details>
     <button id="add-toggle" class="round small" type="button" aria-label="Add a machine" title="Add a machine"><svg class="icon"><use href="#i-plus"/></svg></button>
   </header>
   <div class="scroll">
     <div id="first-run" hidden>
       <svg class="glyph hero"><use href="#i-ghost"/></svg>
       <h2>Your ghost on each machine, from anywhere on your tailnet</h2>
-      <p>SummonGhost talks straight to Ghost on your own computers over Tailscale. It has no server and no account, and nothing you do here goes anywhere but your machines.</p>
+      <p>SummonGhost talks straight to Ghost on your own computers over Tailscale. No account is needed for chat; sign in with Google to sync machines across devices and run custom model training on Google Cloud.</p>
       <ol>
         <li>On a computer with Ghost, run <code>tailscale serve --bg --https=443 http://127.0.0.1:7717</code>.</li>
         <li>Open the link that <code>ghost status</code> then prints, or type the machine's name below.</li>
@@ -73,6 +83,15 @@
       <p id="add-error" class="error" role="status"></p>
     </form>
     <div id="machines"></div>
+    <div class="side-section">
+      <a id="train-entry" class="chat-row train-row" href="#/train">
+        <span class="avatar"><svg class="glyph"><use href="#i-train"/></svg></span>
+        <span class="row-text">
+          <span class="row-top"><span class="row-name">Train Ghost</span></span>
+          <span class="row-bottom"><span id="train-entry-sub" class="row-last">Google Cloud L4 · Sign in</span></span>
+        </span>
+      </a>
+    </div>
     <div id="alerts" class="alerts" hidden><button id="alerts-toggle" class="pill" type="button"></button><p id="alerts-note" class="faint" role="status"></p></div>
     <footer class="legal"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>
   </div>
@@ -111,6 +130,85 @@
       <button id="send" class="round" aria-label="Send" disabled><svg class="icon"><use id="send-icon" href="#i-send"/></svg></button>
     </div>
   </form>
+</section>
+
+<section id="train" class="pane main" aria-label="Google Cloud training">
+  <header>
+    <a id="train-back" class="round small back" href="#/" aria-label="Machines"><svg class="icon"><use href="#i-back"/></svg></a>
+    <span class="avatar small"><svg class="glyph"><use href="#i-train"/></svg></span>
+    <div class="titles"><div class="chat-title">Train Ghost</div><div id="train-sub" class="sub">Google Cloud L4</div></div>
+    <button id="train-refresh" class="for-you-btn" type="button" hidden>Refresh</button>
+  </header>
+  <div class="scroll train-scroll">
+    <div id="train-signed-out" class="train-card">
+      <h2>Customize Ghost on Google Cloud</h2>
+      <p>Sign in with Google to sync your Tailscale machines across devices and launch custom LoRA fine-tunes on ephemeral NVIDIA L4 GPUs. Chat over Tailscale always works without an account.</p>
+      <table class="tradeoff-table">
+        <thead>
+          <tr><th>Model</th><th>GGUF size</th><th>L4 time</th><th>Spot / Std</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>Ghost Decision 0.8B</td><td>~774 MiB Q8_0</td><td>~18 min</td><td>$0.10 / $0.28</td></tr>
+          <tr><td>Ghost Agent 4B</td><td>~2.4 GiB Q4_K_M</td><td>~30 min</td><td>$0.16 / $0.45</td></tr>
+        </tbody>
+      </table>
+      <div class="train-cta">
+        <a id="train-signin" class="pill" href="/auth/google?next=%2F%23%2Ftrain">Sign in with Google</a>
+      </div>
+      <p id="train-auth-note" class="error" role="status"></p>
+    </div>
+
+    <div id="train-signed-in" hidden>
+      <form id="train-form" class="train-card">
+        <h2>New training run</h2>
+        <div class="field-grid">
+          <label class="field">
+            <span>Model</span>
+            <select id="train-model" name="targetModel"></select>
+          </label>
+          <label class="field">
+            <span>Quantization</span>
+            <select id="train-quant" name="quantization"></select>
+          </label>
+          <label class="field">
+            <span>GPU</span>
+            <select id="train-tier" name="gpuTier"></select>
+          </label>
+          <label class="field">
+            <span>GCP Zone</span>
+            <select id="train-zone" name="gcpZone"></select>
+          </label>
+        </div>
+        <p id="train-model-hint" class="faint"></p>
+        <label class="field">
+          <span>Label</span>
+          <input id="train-label" name="label" maxlength="80" placeholder="Personal v1">
+        </label>
+        <label class="field">
+          <span>Scrubbed .jsonl shard</span>
+          <input id="train-shard" name="shard" type="file" accept=".jsonl,.ndjson,application/jsonl,text/plain" required>
+        </label>
+        <p id="train-shard-meta" class="sub"></p>
+        <div class="train-cta">
+          <button id="train-submit" class="pill" type="submit">Launch on Google Cloud L4</button>
+        </div>
+        <p id="train-error" class="error" role="status"></p>
+      </form>
+
+      <div id="train-cli-box" class="train-card" hidden>
+        <div class="run-head">
+          <strong>Self-hosted GCP command</strong>
+          <button id="train-cli-copy" class="for-you-btn" type="button">Copy</button>
+        </div>
+        <pre class="cmd-box"><code id="train-cli-code"></code></pre>
+      </div>
+
+      <div class="runs-wrap">
+        <h2 class="section-heading">Runs</h2>
+        <div id="train-runs"></div>
+      </div>
+    </div>
+  </div>
 </section>
 
 <section id="placeholder" class="pane main" aria-hidden="true">

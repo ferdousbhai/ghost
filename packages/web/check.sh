@@ -33,3 +33,11 @@ else
   printf 'Web check failed: %s\n' "${found:-Chromium did not run the checks}" >&2
   exit 1
 fi
+
+if [[ -f "$here/worker/test.mjs" ]]; then
+  if command -v node >/dev/null 2>&1; then
+    node --test "$here/worker/test.mjs"
+  else
+    printf 'Web worker check skipped (node not installed)\n' >&2
+  fi
+fi

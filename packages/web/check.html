@@ -43,9 +43,10 @@ check(scripts.length > 0, "no scripts listed");
 for (const name of scripts) document.write(`<script type="module" src="public/js/${name}"><\/script>`);
 </script>
 <script type="module">
+import { authNoticeFromHash, isTrainHash } from "./public/js/account.js";
 import { renderMarkdown } from "./public/js/markdown.js";
 import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
-import { load, save } from "./public/js/store.js";
+import { load, mergeMachines, save } from "./public/js/store.js";
 import { activeBubbles, asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
 import { stepsOf, toolCall } from "./public/js/tool-call.js";
 
@@ -109,6 +110,27 @@ try {
   same(loadedStore.machines.map((m) => m.host), ["good.tail1.ts.net"], "store.load validates machine hosts");
   same(loadedStore.forgotten, ["drop.tail1.ts.net"], "store.load validates forgotten hosts");
   save([], []);
+
+  // mergeMachines: syncs new devices from server, honors newer remote deletions, keeps newer local additions.
+  const merged = mergeMachines(
+    { machines: [{ host: "local.tail1.ts.net", role: "owner", ghost: "ghost", seen: 10 }, { host: "old.tail1.ts.net", role: "owner", ghost: "ghost", seen: 5 }], forgotten: [], updatedAt: 100 },
+    { machines: [{ host: "phone.tail1.ts.net", role: "owner", ghost: "ghost", seen: 20 }], forgotten: ["old.tail1.ts.net"], updatedAt: 200 },
+  );
+  same(merged.machines.map((m) => m.host).sort(), ["local.tail1.ts.net", "phone.tail1.ts.net"], "mergeMachines combines local+remote and drops newer remote deletion");
+  same(merged.forgotten, ["old.tail1.ts.net"], "mergeMachines keeps forgotten host");
+  const readded = mergeMachines(
+    { machines: [{ host: "old.tail1.ts.net", role: "owner", ghost: "ghost", seen: 30 }], forgotten: [], updatedAt: 300 },
+    { machines: [], forgotten: ["old.tail1.ts.net"], updatedAt: 200 },
+  );
+  same(readded.machines.map((m) => m.host), ["old.tail1.ts.net"], "mergeMachines keeps host re-added locally after remote deletion");
+  same(readded.forgotten, [], "mergeMachines clears forgotten when host is active");
+
+  // Train route hash matching and OAuth error notices.
+  equal(isTrainHash("#/train"), true, "isTrainHash plain");
+  equal(isTrainHash("#/train?auth=cancelled"), true, "isTrainHash with query");
+  equal(isTrainHash("#/desk.tail1.ts.net"), false, "isTrainHash rejects machine host");
+  check(authNoticeFromHash("#/train?auth=unconfigured").includes("GOOGLE_CLIENT_ID"), "authNoticeFromHash explains unconfigured OAuth");
+  equal(authNoticeFromHash("#/train"), "", "authNoticeFromHash empty without query");
 } catch (error) {
   failures.push(`sw.js: ${error.message}`);
 }
