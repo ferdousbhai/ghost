@@ -3385,9 +3385,13 @@ impl Bar {
         self.copy_button.set_visible(can_copy);
         self.panel_footer.set_visible(self.turn_counter.get_visible() || can_copy);
 
-        // The ghost is the widget's colours: urgent red while asking, yellow and breathing while working.
-        omui::set_class(&self.ghost, "asking", asking || disambig);
-        omui::set_class(&self.ghost, "working", (live || self.running_count.get() > 0) && !asking && !disambig);
+        // The ghost and prompt frame share the widget's colours: urgent red while asking, yellow while working.
+        let is_asking = asking || disambig;
+        let is_working = (live || self.running_count.get() > 0) && !is_asking;
+        omui::set_class(&self.ghost, "asking", is_asking);
+        omui::set_class(&self.ghost, "working", is_working);
+        omui::set_class(&self.prompt, "asking", is_asking);
+        omui::set_class(&self.prompt, "working", is_working);
         // A failure looks like one: what went wrong, on screen now or as the turn left it.
         omui::set_class(&self.panel, "failed", self.is_failed());
         let any = [

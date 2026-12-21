@@ -63,18 +63,66 @@ button.bar-lane-new {
 .bar-panel-action:hover, .bar-microphone:hover, .bar-capture:hover { color: @om_text; background: alpha(@om_text, 0.08); }
 .bar-panel-action.copied { color: @om_success; }
 .bar-status { color: @om_dim_text; font-family: monospace; font-size: 0.92em; }
-/* The prompt: a two-row composer card matching the answer panel, with the input row over a quiet meta footer. */
+/* The prompt: a two-row composer card matching the answer panel, with a subtle breathing aura so an open prompt is hard to miss. */
 .bar-entry {
-  background: alpha(@om_canvas, 0.96);
-  border: 1px solid alpha(@om_accent, 0.45);
+  background: mix(alpha(@om_canvas, 0.98), @om_accent, 0.04);
+  border: 1.5px solid alpha(@om_accent, 0.58);
   border-radius: 22px;
   padding: 14px 24px 11px 24px;
-  box-shadow: 0 0 0 1px alpha(@om_accent, 0.10), 0 0 22px alpha(@om_accent, 0.20), 0 16px 44px @om_shadow;
+  box-shadow: 0 0 0 1px alpha(@om_accent, 0.14), 0 0 18px alpha(@om_accent, 0.22), 0 16px 44px @om_shadow;
+  animation: bar-entry-glow 2600ms ease-in-out infinite alternate;
   transition: box-shadow 160ms ease-out, border-color 160ms ease-out;
 }
 .bar-entry:focus-within {
-  border-color: alpha(@om_accent, 0.82);
-  box-shadow: 0 0 0 1px alpha(@om_accent, 0.20), 0 0 32px alpha(@om_accent, 0.34), 0 16px 44px @om_shadow;
+  animation: bar-entry-glow-focus 2400ms ease-in-out infinite alternate;
+}
+.bar-entry.working {
+  background: mix(alpha(@om_canvas, 0.98), @om_warning, 0.04);
+  animation: bar-entry-working 1600ms ease-in-out infinite alternate;
+}
+.bar-entry.asking {
+  background: mix(alpha(@om_canvas, 0.98), @om_danger, 0.05);
+  animation: bar-entry-asking 1400ms ease-in-out infinite alternate;
+}
+@keyframes bar-entry-glow {
+  from {
+    border-color: alpha(@om_accent, 0.50);
+    box-shadow: 0 0 0 1px alpha(@om_accent, 0.12), 0 0 16px alpha(@om_accent, 0.18), 0 16px 44px @om_shadow;
+  }
+  to {
+    border-color: alpha(@om_accent, 0.85);
+    box-shadow: 0 0 0 2px alpha(@om_accent, 0.24), 0 0 30px alpha(@om_accent, 0.36), 0 16px 44px @om_shadow;
+  }
+}
+@keyframes bar-entry-glow-focus {
+  from {
+    border-color: alpha(@om_accent, 0.62);
+    box-shadow: 0 0 0 1px alpha(@om_accent, 0.18), 0 0 20px alpha(@om_accent, 0.26), 0 16px 44px @om_shadow;
+  }
+  to {
+    border-color: alpha(@om_accent, 0.98);
+    box-shadow: 0 0 0 2px alpha(@om_accent, 0.32), 0 0 36px alpha(@om_accent, 0.48), 0 16px 44px @om_shadow;
+  }
+}
+@keyframes bar-entry-working {
+  from {
+    border-color: alpha(@om_warning, 0.48);
+    box-shadow: 0 0 0 1px alpha(@om_warning, 0.12), 0 0 16px alpha(@om_warning, 0.18), 0 16px 44px @om_shadow;
+  }
+  to {
+    border-color: alpha(@om_warning, 0.88);
+    box-shadow: 0 0 0 2px alpha(@om_warning, 0.26), 0 0 30px alpha(@om_warning, 0.36), 0 16px 44px @om_shadow;
+  }
+}
+@keyframes bar-entry-asking {
+  from {
+    border-color: alpha(@om_danger, 0.58);
+    box-shadow: 0 0 0 1px alpha(@om_danger, 0.16), 0 0 18px alpha(@om_danger, 0.24), 0 16px 44px @om_shadow;
+  }
+  to {
+    border-color: alpha(@om_danger, 0.96);
+    box-shadow: 0 0 0 2px alpha(@om_danger, 0.30), 0 0 34px alpha(@om_danger, 0.44), 0 16px 44px @om_shadow;
+  }
 }
 /* Full-width input line: ghost glyph and text entry alone, never crowded by hints or metadata. */
 .bar-input { font-size: 1.3em; }
@@ -101,11 +149,21 @@ button.bar-lane-new {
   border-radius: 4px;
 }
 .bar-attach-remove:hover { color: @om_danger; background: alpha(@om_danger, 0.12); }
-/* The ghost, at the prompt's head: whose prompt this is. */
-.bar-ghost { color: @om_accent; font-size: 1.1em; margin-right: 2px; transition: color 200ms ease-out; }
-/* As the desktop's widget shows it: yellow and breathing while it works, red while its question waits. */
+/* The ghost, at the prompt's head: whose prompt this is, gently floating while open so it catches the eye. */
+.bar-ghost {
+  color: @om_accent;
+  font-size: 1.1em;
+  margin-right: 2px;
+  animation: bar-ghost-float 2200ms ease-in-out infinite alternate;
+  transition: color 200ms ease-out;
+}
+/* As the desktop's widget shows it: yellow and breathing while it works, red and pulsing while its question waits. */
 .bar-ghost.working { color: @om_warning; animation: bar-breath 1100ms ease-in-out infinite alternate; }
-.bar-ghost.asking { color: @om_danger; }
+.bar-ghost.asking { color: @om_danger; animation: bar-breath 1200ms ease-in-out infinite alternate; }
+@keyframes bar-ghost-float {
+  from { opacity: 0.85; transform: translateY(1px); }
+  to { opacity: 1; transform: translateY(-2px); }
+}
 @keyframes bar-breath { from { opacity: 1; } to { opacity: 0.35; } }
 /* Quiet footer inside the prompt: active model on the left, contextual cue and dictation mic on the right. */
 .bar-meta { font-size: 0.82em; }
