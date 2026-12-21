@@ -28,7 +28,7 @@
       "source": "https://github.com/ferdousbhai/ghost-decision",
       "install": "omarchy models use ghost-decision-0.8b",
       "site": "/ghost-decision",
-      "note": "weights on [Hugging Face](https://huggingface.co/ferdous/ghost-decision-0.8b-GGUF); runs on CPU via [omarchy-local-ai](https://github.com/ferdousbhai/omarchy-local-ai)"
+      "note": "weights on [Hugging Face](https://huggingface.co/ferdous/ghost-decision-0.8b-GGUF); runs on CPU via [omarchy-local-ai](https://github.com/omacom/omarchy-local-ai)"
     },
     {
       "id": "ghost-agent",
@@ -37,7 +37,7 @@
       "source": "https://github.com/ferdousbhai/ghost-agent",
       "install": "omarchy models use ghost-agent-4b",
       "site": "/ghost-agent",
-      "note": "weights on [Hugging Face](https://huggingface.co/ferdous/ghost-agent-4b-GGUF); runs locally via [omarchy-local-ai](https://github.com/ferdousbhai/omarchy-local-ai)"
+      "note": "weights on [Hugging Face](https://huggingface.co/ferdous/ghost-agent-4b-GGUF); runs locally via [omarchy-local-ai](https://github.com/omacom/omarchy-local-ai)"
     },
     {
       "id": "icloud",
