@@ -37,13 +37,13 @@ Item {
   property real phase: 0
   readonly property bool lit: strength > 0.01 || flare > 0.01
 
-  // The theme's own colours, flowing round the ring: its yellow, its red, a
-  // violet between red and accent, and its accent.
+  // Ghost's warm orange palette flowing round the ring: amber, flame orange,
+  // deep ember orange, and urgent coral-red.
   readonly property var palette: [
     Commons.Color.warning,
-    Commons.Color.urgent,
-    Qt.rgba((Commons.Color.urgent.r + Commons.Color.accent.r) / 2, (Commons.Color.urgent.g + Commons.Color.accent.g) / 2, (Commons.Color.urgent.b + Commons.Color.accent.b) / 2, 1),
-    Commons.Color.accent
+    Qt.color("#f97316"),
+    Qt.color("#ea580c"),
+    Commons.Color.urgent
   ]
 
   function read(text) {

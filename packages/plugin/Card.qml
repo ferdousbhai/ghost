@@ -361,9 +361,9 @@ Column {
         width: card.width
         height: optionCol.implicitHeight + Style.space(8)
         radius: Style.cornerRadius
-        color: option.isPicked ? Qt.alpha(Commons.Color.accent, 0.18) : optionMouse.containsMouse ? Style.hoverFill : "transparent"
+        color: option.isPicked ? Qt.alpha("#f97316", 0.18) : optionMouse.containsMouse ? Style.hoverFill : "transparent"
         border.width: 1
-        border.color: option.isPicked ? Qt.alpha(Commons.Color.accent, 0.7) : Qt.alpha(card.ink, optionMouse.containsMouse ? 0.45 : 0.18)
+        border.color: option.isPicked ? Qt.alpha("#f97316", 0.72) : Qt.alpha(card.ink, optionMouse.containsMouse ? 0.45 : 0.18)
 
         Column {
           id: optionCol

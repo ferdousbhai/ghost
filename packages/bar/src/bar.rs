@@ -1606,10 +1606,19 @@ fn fixed_width_frame(child: &impl IsA<gtk::Widget>, layout: &fixed_width::FixedW
     frame
 }
 
+/// Ghost's signature orange accent, installed just above `omui`'s theme tokens so every accent border, glow,
+/// cursor, selection, link, chip, and ghost glyph renders orange across both dark and light desktop themes.
+const GHOST_ACCENT_CSS: &str = "@define-color om_accent #f97316;\n@define-color om_accent_fg #16161e;\n";
+
 /// The surface: nothing of a window, above everything else. On a layer shell it is the whole screen, clear but for
 /// the bar near its bottom edge, so a click anywhere off the bar reaches it and puts the bar away; and it has the
 /// keyboard for as long as it is on screen, whatever else appears there (dictation's indicator does).
 fn surface(app: &gtk::Application) -> gtk::ApplicationWindow {
+    if let Some(display) = gdk::Display::default() {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(GHOST_ACCENT_CSS);
+        gtk::style_context_add_provider_for_display(&display, &provider, omui::APP_PRIORITY + 2);
+    }
     let window = gtk::ApplicationWindow::builder().application(app).title("Ghost").decorated(false).default_width(WIDTH).build();
     window.add_css_class("bar-window");
     // Asked of a Wayland display alone: the library logs a critical on any other.
