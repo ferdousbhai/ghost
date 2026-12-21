@@ -37,6 +37,10 @@ button.bar-lane-tab.active {
   border-color: alpha(@om_accent, 0.65);
   background: alpha(@om_accent, 0.12);
 }
+button.bar-lane-new {
+  padding: 3px 9px;
+  font-weight: 600;
+}
 .bar-lane-dot { font-size: 0.65em; color: alpha(@om_text, 0.35); }
 .bar-lane-dot.urgent { color: @om_danger; }
 .bar-lane-dot.working { color: @om_warning; }

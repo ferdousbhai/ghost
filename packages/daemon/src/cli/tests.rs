@@ -52,6 +52,14 @@ fn run_with(args: &[&str], env: &Env, home: &Path, stdin: Stdin) -> Output {
     run_unlocked(ghost_cli, args, env, home, stdin)
 }
 
+fn run_with_tty(args: &[&str], env: &Env, home: &Path, stdin: Stdin) -> Output {
+    let _shared = SIGNALS.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let runtime = CliRuntime { env, home, stdout: &mut stdout, stderr: &mut stderr, stdin, stdout_is_tty: true };
+    let code = ghost_cli(&strings(args), runtime);
+    Output { code, stdout: String::from_utf8(stdout).unwrap(), stderr: String::from_utf8(stderr).unwrap() }
+}
+
 /// One request as the fake daemon saw it.
 #[derive(Clone, Debug)]
 struct Seen {
@@ -97,7 +105,7 @@ fn fake(handle: impl Fn(&Seen, Responder) + Send + Sync + 'static) -> Fake {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
     let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut request: Request, responder| {
-        let query: Vec<String> = ["index", "q", "all", "session", "lane", "role", "since", "until", "limit", "offset"]
+        let query: Vec<String> = ["index", "q", "all", "closed", "session", "lane", "role", "since", "until", "limit", "offset"]
             .iter()
             .filter_map(|key| Some(format!("{key}={}", request.query(key)?)))
             .collect();
@@ -662,7 +670,7 @@ fn help_is_available_without_contacting_the_daemon_for_every_command() {
     let say = offline(&["say", "-h"], &[]);
     assert_eq!(
         say.stdout,
-        "Usage: ghost say [text] [--follow-up] [--steer] [--aside] [--json] [-q]\n\nSend a turn, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n\nExample: ghost say \"What is on today?\"\n"
+        "Usage: ghost say [text] [--lane <id>] [--follow-up] [--steer] [--aside] [--json] [-q]\n\nSend a turn, target a thread with --lane, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n\nExample: ghost say \"What is on today?\"\n"
     );
     let new = offline(&["new", "--help"], &[]);
     assert_eq!(
@@ -688,8 +696,8 @@ fn prints_the_usage_screen_with_no_verb() {
         bare.stdout
     );
     assert!(bare.stdout.contains(&format!(
-        "\n  {:<widest$}  Send a turn, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n",
-        "say [text] [--follow-up] [--steer] [--aside] [--json] [-q]"
+        "\n  {:<widest$}  Send a turn, target a thread with --lane, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n",
+        "say [text] [--lane <id>] [--follow-up] [--steer] [--aside] [--json] [-q]"
     )));
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
@@ -2193,4 +2201,74 @@ fn lane_and_targeted_stop_cli_round_trip() {
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main" }))));
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "handoff": false }))));
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "reopen": true }))));
+}
+
+#[test]
+fn say_lane_disambiguation_and_lane_list_closed_filters() {
+    let daemon = fake(|request, responder| match (request.line().as_str(), request.query.as_str()) {
+        ("GET /api/conversation", "closed=1") => responder.json(
+            200,
+            &json!({
+                "activeLanes": [],
+                "openLanes": [{ "lane": "l2", "title": "Active thread", "preview": "Still open", "unread": false, "failed": false }],
+                "closedLanes": [{ "lane": "main", "title": "Old flights", "preview": "Done", "unread": false, "failed": false }]
+            }),
+        ),
+        ("POST /api/messages", _) => {
+            let body = request.body.as_ref().unwrap();
+            if body.get("confirmAmbiguous").and_then(Value::as_bool) == Some(true) && body.get("lane").is_none() && body.get("aside").is_none() {
+                events(
+                    responder,
+                    &[json!({
+                        "type": "choose_lane",
+                        "auditId": "aud-1",
+                        "recommended": "l2",
+                        "options": [
+                            { "lane": "l2", "title": "Active thread", "preview": "Still open", "probability": 0.55 },
+                            { "lane": "main", "title": "Flights", "preview": "ANA", "probability": 0.35 },
+                            { "lane": "new", "title": "New conversation", "probability": 0.10 }
+                        ]
+                    })],
+                );
+                return;
+            }
+            events(
+                responder,
+                &[
+                    json!({ "type": "text_delta", "delta": "Picked!" }),
+                    json!({ "type": "done", "lane": body.get("lane").and_then(Value::as_str).unwrap_or("l2") }),
+                ],
+            );
+        }
+        _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "No." } })),
+    });
+
+    // `ghost lane list --closed` and `--all` pass `closed=1` and filter appropriately.
+    let closed_only = daemon.run(&["lane", "list", "--closed"]);
+    assert_eq!(closed_only.code, 0, "{}", closed_only.stderr);
+    assert!(closed_only.stdout.contains("Old flights"), "{}", closed_only.stdout);
+    assert!(!closed_only.stdout.contains("Active thread"), "{}", closed_only.stdout);
+
+    let all_lanes = daemon.run(&["lane", "list", "--all"]);
+    assert_eq!(all_lanes.code, 0, "{}", all_lanes.stderr);
+    assert!(all_lanes.stdout.contains("Active thread") && all_lanes.stdout.contains("Old flights"), "{}", all_lanes.stdout);
+    assert_eq!(daemon.run(&["lane", "list", "--all", "--closed"]).code, 2);
+
+    // `ghost say --lane l2` targets the lane directly without `confirmAmbiguous`.
+    let pinned = daemon.run(&["say", "--lane", "l2", "check this"]);
+    assert_eq!(pinned.code, 0, "{}", pinned.stderr);
+    assert_eq!(pinned.stdout, "Picked!\n");
+    assert_eq!(daemon.run(&["say", "--lane", "l2", "--aside", "nope"]).code, 2);
+
+    // Interactive TTY `ghost say` handles `choose_lane` and resends with picked lane + auditId.
+    let tty_in = Stdin { reader: Box::new(Cursor::new("2\n".to_string())), is_tty: true };
+    let disambig = run_with_tty(&["say", "what about tomorrow?"], &daemon.env, &daemon.dir, tty_in);
+    assert_eq!(disambig.code, 0, "{}", disambig.stderr);
+    assert_eq!(disambig.stdout, "Picked!\n");
+    assert!(disambig.stderr.contains("Which conversation?"), "{}", disambig.stderr);
+
+    let reqs = daemon.requests();
+    assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "check this", "lane": "l2" }))));
+    assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "what about tomorrow?", "confirmAmbiguous": true }))));
+    assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "what about tomorrow?", "lane": "main", "auditId": "aud-1" }))));
 }

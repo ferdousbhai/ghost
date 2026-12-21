@@ -1184,7 +1184,8 @@ impl LogState {
                 if !at.is_empty() {
                     lane.updated_at = at.clone();
                 }
-                if (origin.is_none() || (matches!(origin, Some(Origin::FollowUp)) && lane.title.is_empty()))
+                if lane.title.is_empty()
+                    && (origin.is_none() || matches!(origin, Some(Origin::FollowUp)))
                     && let Some(title) = prompt_title(text)
                 {
                     lane.title = title;
@@ -1419,6 +1420,40 @@ pub fn transcript_page_tail<E: Borrow<LogEntry>>(entries: &[E], limit: usize) ->
     let total: usize = entries.iter().map(|e| message_count(e.borrow())).sum();
     let offset = total.saturating_sub(limit);
     (transcript_page(entries, offset, limit), offset)
+}
+
+/// Messages `offset..offset + limit` filtered to one lane, keeping each message's stable global `entryId`.
+pub fn transcript_page_for_lane<E: Borrow<LogEntry>>(entries: &[E], lane: &str, offset: usize, limit: usize) -> TranscriptPage {
+    let primary = crate::lanes::is_primary(lane);
+    let end = offset.saturating_add(limit);
+    let mut page = TranscriptPage::default();
+    for (index, entry) in entries.iter().enumerate() {
+        let entry = entry.borrow();
+        if entry.lane_id() != lane || (!primary && matches!(entry, LogEntry::Command { .. })) {
+            continue;
+        }
+        let count = message_count(entry);
+        let first = page.total;
+        page.total += count;
+        if count == 0 || first >= end || page.total <= offset {
+            continue;
+        }
+        page.messages.extend(entry_messages(entry, &format!("e{index}"), offset.saturating_sub(first), end - offset.max(first)));
+    }
+    page
+}
+
+/// The newest `limit` renderable transcript messages for one lane, plus their starting lane-scoped `offset`.
+pub fn transcript_page_tail_for_lane<E: Borrow<LogEntry>>(entries: &[E], lane: &str, limit: usize) -> (TranscriptPage, usize) {
+    let primary = crate::lanes::is_primary(lane);
+    let total: usize = entries
+        .iter()
+        .map(Borrow::borrow)
+        .filter(|e| e.lane_id() == lane && (primary || !matches!(e, LogEntry::Command { .. })))
+        .map(message_count)
+        .sum();
+    let offset = total.saturating_sub(limit);
+    (transcript_page_for_lane(entries, lane, offset, limit), offset)
 }
 
 /// One matching transcript message from searching live or archived conversation logs.

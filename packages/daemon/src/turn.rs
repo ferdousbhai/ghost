@@ -1171,7 +1171,7 @@ pub(crate) fn handoff_context_from_entries<E: Borrow<LogEntry>>(entries: &[E], l
                 let snippet = text::prefix(output.trim(), 400);
                 turns.push(format!("Owner ran `$ {command}`:\n{snippet}"));
             }
-            LogEntry::Assistant { content, .. } => {
+            LogEntry::Assistant { content, error, .. } => {
                 let mut texts = Vec::new();
                 for part in content {
                     if let AssistantPart::Text { text } = part {
@@ -1183,6 +1183,8 @@ pub(crate) fn handoff_context_from_entries<E: Borrow<LogEntry>>(entries: &[E], l
                 }
                 if !texts.is_empty() {
                     turns.push(format!("Ghost: {}", texts.join("\n")));
+                } else if let Some(err) = error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    turns.push(format!("Ghost (failed): {}", text::prefix(err, 240)));
                 }
             }
             _ => {}

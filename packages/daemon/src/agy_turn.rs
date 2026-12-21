@@ -666,13 +666,13 @@ impl AcpClient {
         }
 
         if self.session_id.is_none() {
-            let mut opened: Option<(String, Value)> = None;
+            let mut opened: Option<(String, Value, bool)> = None;
             if let Some(sid) = disk_session {
                 let params = self.session_params(persona, Some(&sid));
                 match self.call_control("session/resume", params, abort) {
                     Ok(res) => {
                         let resolved = res["sessionId"].as_str().filter(|s| !s.is_empty()).unwrap_or(&sid).to_string();
-                        opened = Some((resolved, res));
+                        opened = Some((resolved, res, false));
                     }
                     Err(err) if allow_new && looks_like_missing_conversation(&err) => {
                         remove_session_file(&self.cwd, session_file);
@@ -691,10 +691,9 @@ impl AcpClient {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "`agy acp` session/new did not return a sessionId.".to_string())?
                     .to_string();
-                write_session_file(&self.cwd, session_file, &sid);
-                opened = Some((sid, res));
+                opened = Some((sid, res, true));
             }
-            if let Some((sid, res)) = opened {
+            if let Some((sid, res, is_new)) = opened {
                 meta.lock().unwrap().ingest_session(&res);
                 self.has_model_catalog = res["models"]["availableModels"].as_array().is_some_and(|a| !a.is_empty());
                 self.default_model_id = res["models"]["currentModelId"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
@@ -703,6 +702,27 @@ impl AcpClient {
                 self.applied_model = None;
                 // Stay in `auto` mode (non-fatal if a minimal test server omits modes).
                 let _ = self.call_control("session/set_mode", json!({ "sessionId": sid, "modeId": "auto" }), abort);
+                // Persist a newly created session only after model selection succeeds below;
+                // otherwise an offline/failed `session/set_model` would leave an empty session
+                // file on disk that suppresses `<prior-conversation>` on the next retry.
+                let desired = chosen_model.map(str::to_string);
+                let target = desired.as_deref().or(self.default_model_id.as_deref());
+                if let Some(model_id) = target
+                    && let Err(err) = self.call_control("session/set_model", json!({ "sessionId": sid, "modelId": model_id }), abort)
+                {
+                    if is_new {
+                        self.session_id = None;
+                    }
+                    if !self.has_model_catalog && looks_like_unknown_model(&err) {
+                        return Err(AGY_MODEL_LIST_UNREACHABLE.to_string());
+                    }
+                    return Err(err);
+                }
+                self.applied_model = desired;
+                if is_new {
+                    write_session_file(&self.cwd, session_file, &sid);
+                }
+                return Ok(Some(sid));
             }
         }
 
@@ -988,6 +1008,7 @@ impl AgyBackend {
         let slot = self.clients.slot(&input.lane);
         let mut guard = slot.lock().unwrap();
 
+        let had_disk_session = read_session_file(&input.cwd, &session_file).is_some();
         let (client, reused) =
             Self::ensure_connected(&mut guard, &input.lane, &agent, &input.cwd, &documents, &input.env, &self.meta, &self.idle_sink)?;
         let session_id = match client.ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort)) {
@@ -1017,7 +1038,14 @@ impl AgyBackend {
             }
         };
 
-        let result = guard.as_mut().expect("connected").run_prompt(&session_id, prompt_text, input, &self.meta, on_event);
+        let mut saw_progress = false;
+        let mut track_event = |ev: PassEvent| {
+            if matches!(ev, PassEvent::Text { .. } | PassEvent::ToolStart { .. } | PassEvent::Taken(_)) {
+                saw_progress = true;
+            }
+            on_event(ev);
+        };
+        let result = guard.as_mut().expect("connected").run_prompt(&session_id, prompt_text, input, &self.meta, &mut track_event);
         if guard.as_ref().is_some_and(|c| c.holds_untaken) {
             *guard = None;
         }
@@ -1029,6 +1057,14 @@ impl AgyBackend {
                 Ok(())
             }
             Err(err) => {
+                // If a brand-new session errored before producing any output or tool call, drop its
+                // empty disk session file so the next retry replays `<prior-conversation>`.
+                if !had_disk_session && !saw_progress {
+                    remove_session_file(&input.cwd, &session_file);
+                    if let Some(c) = guard.as_mut() {
+                        c.session_id = None;
+                    }
+                }
                 if guard.as_mut().is_some_and(|c| !c.is_alive()) {
                     *guard = None;
                 }
@@ -1610,8 +1646,28 @@ for line in sys.stdin:
         let bad = backend.turn(Some("nonexistent-model"), &input, &mut |_| {}).unwrap_err();
         assert!(bad.contains("Unknown model ID: nonexistent-model"), "{bad}");
 
+        // 4. Fresh lane failing offline on `session/set_model` must NOT persist an empty session file
+        //    so a subsequent online retry replays `<prior-conversation>` handoff context.
+        std::fs::write(&mode_file, "offline").unwrap();
+        let fresh_input = PassInput {
+            prompt: "Send message to Emy".into(),
+            lane: "l19".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            log: None,
+            persona: String::new(),
+            cwd: conv.clone(),
+            env: env.clone(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let fresh_err = backend.turn(Some("gemini-4-neon-xhigh"), &fresh_input, &mut |_| {}).unwrap_err();
+        assert_eq!(fresh_err, AGY_MODEL_LIST_UNREACHABLE);
+        assert!(!has_session_for(&conv, "l19"), "offline set_model failure must not persist an empty .agy-session file for a brand-new lane");
+
         let spawns: Vec<String> = std::fs::read_to_string(&spawn_log).unwrap().lines().map(str::to_string).collect();
-        assert_eq!(spawns, vec!["offline", "offline", "online"]);
+        assert_eq!(spawns, vec!["offline", "offline", "online", "offline"]);
         backend.shut_down();
     }
 

@@ -233,9 +233,12 @@ Column {
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
         width: parent.width - questionBtns.width - Style.space(8)
-        text: card.widget.questionCount > 1
-          ? card.words.tn("card.question.many", card.widget.questionCount).arg(card.widget.questionCount)
-          : card.words.t("card.question")
+        text: {
+          var base = card.widget.questionCount > 1
+            ? card.words.tn("card.question.many", card.widget.questionCount).arg(card.widget.questionCount)
+            : card.words.t("card.question")
+          return card.widget.questionTitle !== "" ? base + " · " + card.widget.questionTitle : base
+        }
         foreground: card.ink
         elide: Text.ElideRight
       }
@@ -252,7 +255,7 @@ Column {
         }
         PillButton {
           text: card.widget.questionCount > 1 ? card.words.t("card.answer.open") : card.words.t("card.type")
-          onClicked: card.widget.summon()
+          onClicked: card.widget.openQuestionLane()
         }
         PillButton {
           visible: card.widget.running && !card.showRunningRow
@@ -546,8 +549,8 @@ Column {
     }
   }
 
-  // Open threads: every thread that has not been closed yet and has not expired (plus any unread/failed/asking thread).
-  // Click opens that thread in ghost-bar; hovering a row reveals 1-click ✓ (closes immediately, with ghost-decision handling any needed handoff in the background).
+  // Open threads: every open thread (plus any unread/failed/2nd-asking thread).
+  // Click opens and continues that thread directly in ghost-bar; hovering a row reveals 1-click Close.
   Column {
     visible: card.widget.openLanes.length > 0
     width: parent.width
@@ -559,23 +562,23 @@ Column {
     }
     Item {
       width: parent.width
-      height: Math.max(threadsTitle.implicitHeight, threadsChatBtn.implicitHeight)
+      height: Math.max(threadsTitle.implicitHeight, threadsNewBtn.implicitHeight)
 
       PanelSectionHeader {
         id: threadsTitle
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
-        width: parent.width - threadsChatBtn.width - Style.space(8)
+        width: parent.width - threadsNewBtn.width - Style.space(8)
         text: card.words.tn("card.threads", card.widget.openLanes.length).arg(Commons.I18n.formatNumber(card.widget.openLanes.length))
         foreground: card.ink
         elide: Text.ElideRight
       }
       PillButton {
-        id: threadsChatBtn
+        id: threadsNewBtn
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        text: card.words.t("card.chat")
-        onClicked: card.widget.summon()
+        text: card.words.t("card.new")
+        onClicked: card.widget.newChat()
       }
     }
     Column {
@@ -666,7 +669,7 @@ Column {
             spacing: Style.space(4)
 
             PillButton {
-              text: "✓"
+              text: card.words.t("card.close")
               onClicked: card.widget.closeLane(threadRow.modelData.lane)
             }
           }

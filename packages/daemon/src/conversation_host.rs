@@ -265,6 +265,10 @@ struct State {
     spent: (u64, crate::turn::Usage),
     /// Number of passes currently executing inside `run_pass` (gates `watch.settle()` without startup race).
     running_passes: usize,
+    /// Monotonic revision bumped whenever conversation/thread metadata changes (exposed in `state.json`).
+    lanes_rev: u64,
+    /// Last timestamp a debounced `lane-progress` SSE event was sent to connected listeners.
+    last_progress_emit: Option<Instant>,
 }
 
 impl State {
@@ -451,12 +455,19 @@ pub struct TurnOptions {
     /// Optional desktop `<screen>` metadata captured when the owner submitted from the local bar
     /// (window titles + geometry only; never pixels; skipped on privacy-split Cloud turns).
     pub screen: Option<String>,
+    /// When true (interactive clients), ambiguous automatic lane routing returns `AdmitOutcome::ChooseLane`
+    /// instead of silently guessing below `AUTO_ROUTE_MIN_PROB`.
+    pub confirm_ambiguous: bool,
+    /// Audit ID from a prior `ChooseLane` response, so the owner's explicit pick resolves that audit record.
+    pub audit_id: Option<String>,
 }
 
-/// Result of admitting a prompt: either a new turn stream or an atomic follow-up queue on a running lane.
+/// Result of admitting a prompt: a new turn stream, an atomic follow-up queue on a running lane,
+/// or an interactive thread disambiguation request when automatic routing is ambiguous.
 pub enum AdmitOutcome {
     Turn(TurnAdmission),
     Queued { lane: String, follow_up: Vec<String> },
+    ChooseLane { audit_id: String, recommended: String, options: Vec<Value> },
 }
 
 /// An admitted turn on one lane: that lane stays active until `run` returns (or this is dropped).
@@ -659,7 +670,7 @@ impl ConversationHost {
         if self.append_entries(&[entry]).is_err() {
             return;
         }
-        self.inner.state.lock().unwrap().lanes.observe_finish(&dir, lane, &reply_text, clock::now_ms());
+        self.inner.state.lock().unwrap().lanes.observe_proactive_finish(&dir, lane, &reply_text, clock::now_ms());
         self.announce();
         self.alert(lane, &json!({ "type": "done" }), &Abort::new());
     }
@@ -963,9 +974,36 @@ impl ConversationHost {
     }
 
     fn announce(&self) {
+        let listeners: Vec<_> = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.lanes_rev = state.lanes_rev.saturating_add(1);
+            // Reset the progress throttle so fast turns that emit `conversation-updated`
+            // on start/end don't also emit an immediate redundant `lane-progress` frame.
+            state.last_progress_emit = Some(Instant::now());
+            state.listeners.iter().map(|listener| listener.listen.clone()).collect()
+        };
         self.schedule_publish(true);
         let event = json!({ "type": "conversation-updated", "updatedAt": clock::now_iso() });
-        let listeners: Vec<_> = self.inner.state.lock().unwrap().listeners.iter().map(|listener| listener.listen.clone()).collect();
+        for listen in listeners {
+            listen(&event);
+        }
+    }
+
+    /// Emit a lightweight debounced `lane-progress` SSE invalidation while background viewers are connected
+    /// so `ghost-bar` and `summonghost.com` show live tool progress on detached/background lanes with zero polling.
+    fn announce_progress(&self, lane: &str) {
+        let listeners: Vec<_> = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.listeners.is_empty() {
+                return;
+            }
+            if state.last_progress_emit.is_some_and(|at| at.elapsed() < Duration::from_millis(900)) {
+                return;
+            }
+            state.last_progress_emit = Some(Instant::now());
+            state.listeners.iter().map(|listener| listener.listen.clone()).collect()
+        };
+        let event = json!({ "type": "lane-progress", "lane": lane, "updatedAt": clock::now_iso() });
         for listen in listeners {
             listen(&event);
         }
@@ -979,17 +1017,21 @@ impl ConversationHost {
     }
 
     /// Lightweight summary of conversation status for `state.json` without cloning active lane `said`/`parts`/`drafts`.
-    fn state_summary(&self) -> (usize, Option<String>, Option<Value>, bool, usize, bool, usize) {
+    #[allow(clippy::type_complexity)]
+    fn state_summary(&self) -> (usize, Option<String>, Option<Value>, Option<String>, bool, usize, bool, usize, u64) {
         let dir = self.dir();
-        let now_ms = clock::now_ms();
-        let (running_count, doing, question, running_ids, open_records) = {
+        let (running_count, doing, question, question_lane, running_ids, open_records, lanes_rev) = {
             let mut state = self.inner.state.lock().unwrap();
             let running_ids: HashSet<String> = state.active.keys().cloned().collect();
-            let open_records = state.lanes.open_lanes(&dir, &running_ids, now_ms);
-            (state.active.len(), state.active_doing(), state.active_question().map(|pending| pending.question.to_json()), running_ids, open_records)
+            let open_records = state.lanes.open_lanes(&dir, &running_ids);
+            let (q_lane, q_json) = match state.active_question_with_lane() {
+                Some((lane_id, pending)) => (Some(lane_id.to_string()), Some(pending.question.to_json())),
+                None => (None, None),
+            };
+            (state.active.len(), state.active_doing(), q_json, q_lane, running_ids, open_records, state.lanes_rev)
         };
         let Ok((_, log)) = self.cached_log() else {
-            return (running_count, doing, question, false, 0, false, open_records.len());
+            return (running_count, doing, question, question_lane, false, 0, false, open_records.len(), lanes_rev);
         };
         let read_state = self.cached_read_state();
         let mut unread_count = 0usize;
@@ -1010,7 +1052,7 @@ impl ConversationHost {
             || (log.lanes.is_empty()
                 && log.message_count > 0
                 && log.active_at.as_deref().is_some_and(|u| read_state.read_at.as_deref().is_none_or(|r| u > r)));
-        (running_count, doing, question, unread, unread_count, failed, open_ids.len())
+        (running_count, doing, question, question_lane, unread, unread_count, failed, open_ids.len(), lanes_rev)
     }
 
     /// Write `state.json` atomically from in-memory caches (`cached_log`, `cached_read_state`, `RuntimeSnapshot`).
@@ -1019,7 +1061,7 @@ impl ConversationHost {
         if self.inner.state.lock().unwrap().shutting_down {
             return;
         }
-        let (running_count, doing, question, unread, unread_count, failed, open_lanes_count) = self.state_summary();
+        let (running_count, doing, question, question_lane, unread, unread_count, failed, open_lanes_count, lanes_rev) = self.state_summary();
         let snap = self.runtime_snapshot_for_publish();
         let model = crate::turn::model_json(snap.model.clone());
         let model_order: Vec<&str> = snap.model_order.iter().map(|rt| rt.as_str()).collect();
@@ -1036,9 +1078,11 @@ impl ConversationHost {
             "runningCount": running_count,
             "doing": doing,
             "question": question,
+            "questionLane": question_lane,
             "unread": unread,
             "unreadCount": unread_count,
             "openLanesCount": open_lanes_count,
+            "lanesRev": lanes_rev,
             "failed": failed,
             "restartNeeded": restart_needed,
         });
@@ -1093,9 +1137,7 @@ impl ConversationHost {
                 let Some(inner) = weak.upgrade() else { return };
                 let host = ConversationHost { inner };
                 host.write_state_file();
-                if ran_heartbeat {
-                    host.sweep_expired_lanes_for_handoff();
-                }
+                let _ = ran_heartbeat;
                 let mut state = publisher.state.lock().unwrap();
                 state.written = state.written.max(target_seq);
                 state.last_write = Some(Instant::now());
@@ -1199,6 +1241,8 @@ impl ConversationHost {
         if let Some(active) = state.active.get_mut(lane) {
             active.parts = rendered;
         }
+        drop(state);
+        self.announce_progress(lane);
     }
 
     /// What the running lane is doing, queued onto the debounced `state.json` writer without blocking the turn thread.
@@ -1210,6 +1254,7 @@ impl ConversationHost {
             }
         }
         self.schedule_publish(false);
+        self.announce_progress(lane);
     }
 
     /// A turn that failed leaves the ghost stuck on something the owner has to act on (no credit, no network, no
@@ -1303,6 +1348,7 @@ impl ConversationHost {
         match self.admit_turn_with_options(prompt, TurnOptions::default(), &Abort::new())? {
             AdmitOutcome::Turn(admission) => Ok(admission),
             AdmitOutcome::Queued { .. } => unreachable!("queue_if_busy is false"),
+            AdmitOutcome::ChooseLane { .. } => unreachable!("confirm_ambiguous is false"),
         }
     }
 
@@ -1383,7 +1429,7 @@ impl ConversationHost {
             let pinned_route = pinned_lane.as_deref().and_then(|id| state.lanes.lane_route(&dir, id));
             (candidates, viewing, pinned_route)
         };
-        if force_new || pinned_lane.is_some() {
+        if opts.audit_id.is_none() && (force_new || pinned_lane.is_some()) {
             self.inner.lane_audit.lock().unwrap().observe_explicit_resend(
                 &self.inner.ghost.lanes_audit_file(),
                 &clean_prompt,
@@ -1411,10 +1457,73 @@ impl ConversationHost {
                 candidates: &candidates,
                 has_decision_model: has_decision,
                 can_route_runtime,
+                confirm_ambiguous: opts.confirm_ambiguous,
             },
             &|req, a| self.decide_internal(req, a),
             caller_abort,
         );
+
+        if let crate::lanes::RouteOutcome::Ambiguous { recommended, options } = decision.lane {
+            let audit_lane = if recommended != "new" && crate::lanes::is_valid_lane_id(&recommended) {
+                recommended.clone()
+            } else {
+                crate::lanes::PRIMARY_LANE.to_string()
+            };
+            let audit_id = audit_trace
+                .map(|trace| self.inner.lane_audit.lock().unwrap().record(&self.inner.ghost.lanes_audit_file(), trace, audit_lane, clock::now_ms()))
+                .unwrap_or_default();
+            let (_, log) = self.cached_log().unwrap_or_else(|_| (Arc::from([]), LogState::default()));
+            let read_state = self.cached_read_state();
+            let active_asked: HashMap<String, (String, Option<String>)> = {
+                let state = self.inner.state.lock().unwrap();
+                state.active.iter().map(|(id, a)| (id.clone(), (a.asked.clone(), a.doing.clone()))).collect()
+            };
+            let enriched: Vec<Value> = options
+                .into_iter()
+                .map(|opt| {
+                    if opt.lane == "new" {
+                        return json!({
+                            "lane": "new",
+                            "title": "New conversation",
+                            "probability": opt.probability,
+                        });
+                    }
+                    let cand = candidates.iter().find(|c| c.id == opt.lane);
+                    let log_info = log.lanes.get(&opt.lane);
+                    let active_info = active_asked.get(&opt.lane);
+                    let title = cand
+                        .filter(|c| !c.first_user.is_empty())
+                        .map(|c| c.first_user.as_str())
+                        .or_else(|| log_info.filter(|i| !i.title.is_empty()).map(|i| i.title.as_str()))
+                        .or_else(|| active_info.filter(|(a, _)| !a.is_empty()).map(|(a, _)| a.as_str()))
+                        .unwrap_or(opt.lane.as_str());
+                    let preview = active_info
+                        .and_then(|(_, doing)| doing.as_deref())
+                        .or_else(|| cand.filter(|c| !c.last_assistant.is_empty()).map(|c| c.last_assistant.as_str()))
+                        .or_else(|| log_info.filter(|i| !i.preview.is_empty()).map(|i| i.preview.as_str()))
+                        .or_else(|| cand.filter(|c| !c.last_user.is_empty()).map(|c| c.last_user.as_str()))
+                        .unwrap_or("");
+                    let running = active_info.is_some() || cand.is_some_and(|c| c.running);
+                    let unread = !running
+                        && log_info.is_some_and(|i| {
+                            !i.updated_at.is_empty() && read_state.effective_read_at(&opt.lane).is_none_or(|r| i.updated_at.as_str() > r)
+                        });
+                    let failed = log_info.is_some_and(|i| i.failed);
+                    let age_secs = cand.map_or(0, |c| c.age_secs);
+                    json!({
+                        "lane": opt.lane,
+                        "title": title,
+                        "preview": preview,
+                        "running": running,
+                        "unread": unread,
+                        "failed": failed,
+                        "ageSecs": age_secs,
+                        "probability": opt.probability,
+                    })
+                })
+                .collect();
+            return Ok(AdmitOutcome::ChooseLane { audit_id, recommended, options: enriched });
+        }
 
         let abort = Abort::new();
         let (admitted_lane, queued_emit) = {
@@ -1429,6 +1538,7 @@ impl ConversationHost {
             let mut lane_id = match decision.lane {
                 crate::lanes::RouteOutcome::New => state.lanes.next_lane_id(&dir, &running_ids),
                 crate::lanes::RouteOutcome::Existing(id) => id,
+                crate::lanes::RouteOutcome::Ambiguous { .. } => unreachable!("handled above"),
             };
 
             // Privacy guard: never queue a `Local`-routed follow-up onto a running `Cloud` lane
@@ -1465,7 +1575,7 @@ impl ConversationHost {
             } else {
                 state.next_started = state.next_started.saturating_add(1);
                 let started_seq = state.next_started;
-                let asked_label = crate::text::clean_line(&clean_prompt, 60);
+                let asked_label = crate::lanes::compact_text(&clean_prompt, 60);
                 state.active.insert(
                     lane_id.clone(),
                     ActiveLane {
@@ -1491,6 +1601,17 @@ impl ConversationHost {
                 (lane_id, None)
             }
         };
+
+        if let Some(ref aid) = opts.audit_id {
+            let chosen_target = if force_new { "new" } else { pinned_lane.as_deref().unwrap_or(&admitted_lane) };
+            self.inner.lane_audit.lock().unwrap().resolve_disambiguation(
+                &self.inner.ghost.lanes_audit_file(),
+                aid,
+                chosen_target,
+                &admitted_lane,
+                clock::now_ms(),
+            );
+        }
 
         if let Some(trace) = audit_trace {
             self.inner.lane_audit.lock().unwrap().record(&self.inner.ghost.lanes_audit_file(), trace, admitted_lane.clone(), clock::now_ms());
@@ -2614,14 +2735,21 @@ impl ConversationHost {
 
     /// The conversation at a glance: `{ preview, updatedAt, messageCount,
     /// unread, failed, unreadLanes, openLanes, running, runningCount, activeLanes, question }`.
+    #[cfg(test)]
     pub fn conversation(&self) -> Result<Value> {
+        self.conversation_with_closed(false)
+    }
+
+    /// Same as [`conversation`], optionally including `"closedLanes"` for `ghost lane list --all` / `--closed`.
+    pub fn conversation_with_closed(&self, include_closed: bool) -> Result<Value> {
         let dir = self.dir();
         let now_ms = clock::now_ms();
         // An owner command logs when it ends, so a running one shows before anything is logged.
-        let (running_count, active_lanes, question, running_ids, open_records) = {
+        let (running_count, active_lanes, question, running_ids, open_records, closed_records) = {
             let mut state = self.inner.state.lock().unwrap();
             let running_ids: HashSet<String> = state.active.keys().cloned().collect();
-            let open_records = state.lanes.open_lanes(&dir, &running_ids, now_ms);
+            let open_records = state.lanes.open_lanes(&dir, &running_ids);
+            let closed_records = if include_closed { state.lanes.closed_lanes(&dir, &running_ids) } else { Vec::new() };
             let mut lanes: Vec<&ActiveLane> = state.active.values().collect();
             lanes.sort_by_key(|a| a.started_seq);
             let active_lanes: Vec<Value> = lanes
@@ -2651,11 +2779,19 @@ impl ConversationHost {
                     entry
                 })
                 .collect();
-            (state.active.len(), active_lanes, state.active_question().map(|pending| pending.question.to_json()), running_ids, open_records)
+            (
+                state.active.len(),
+                active_lanes,
+                state.active_question().map(|pending| pending.question.to_json()),
+                running_ids,
+                open_records,
+                closed_records,
+            )
         };
         let (_, log) = self.cached_log()?;
         let updated_at = log.active_at.filter(|_| log.message_count > 0);
         let read_state = self.cached_read_state();
+        let open_by_id: HashMap<&str, &crate::lanes::LaneRecord> = open_records.iter().map(|r| (r.id.as_str(), r)).collect();
         let mut unread_entries: Vec<(&str, &crate::conversation_log::LaneLogState)> = if log.message_count > 0 {
             log.lanes
                 .iter()
@@ -2669,12 +2805,22 @@ impl ConversationHost {
         };
         // Sort newest-updated/completed lane first so clients show the lane that most recently demanded attention.
         unread_entries.sort_by(|(id_a, a), (id_b, b)| b.updated_at.cmp(&a.updated_at).then_with(|| id_a.cmp(id_b)));
+        fn stable_title<'a>(lane_id: &'a str, info: &'a crate::conversation_log::LaneLogState, rec: Option<&'a crate::lanes::LaneRecord>) -> &'a str {
+            if let Some(r) = rec.filter(|r| !r.first_user.is_empty()) {
+                r.first_user.as_str()
+            } else if !info.title.is_empty() {
+                info.title.as_str()
+            } else {
+                lane_id
+            }
+        }
         let unread_lanes: Vec<Value> = unread_entries
             .iter()
             .map(|(lane_id, info)| {
+                let rec = open_by_id.get(*lane_id).copied();
                 json!({
                     "lane": lane_id,
-                    "title": info.title,
+                    "title": stable_title(lane_id, info, rec),
                     "preview": info.preview,
                     "updatedAt": info.updated_at,
                     "failed": info.failed,
@@ -2685,9 +2831,8 @@ impl ConversationHost {
             || (log.lanes.is_empty() && updated_at.as_ref().is_some_and(|u| read_state.read_at.as_deref().is_none_or(|r| u.as_str() > r)));
         let failed = unread_entries.iter().any(|(_, info)| info.failed);
 
-        // Open threads: every non-running thread that hasn't been closed/handed off and hasn't expired,
-        // plus any unread/failed non-running thread (urgent threads first, then newest unexpired).
-        let open_by_id: HashMap<&str, &crate::lanes::LaneRecord> = open_records.iter().map(|r| (r.id.as_str(), r)).collect();
+        // Open threads: every non-running thread that has not been closed (plus any unread/failed non-running thread),
+        // urgent threads first, then newest open threads — no time-based clock expiry.
         let mut open_lanes: Vec<Value> = Vec::new();
         let mut included: HashSet<&str> = HashSet::new();
         for (lane_id, info) in &unread_entries {
@@ -2698,19 +2843,12 @@ impl ConversationHost {
             let rec = open_by_id.get(*lane_id).copied();
             let updated_ms = rec.map(|r| r.updated_at).or_else(|| clock::parse_iso(&info.updated_at)).unwrap_or(now_ms);
             let age_ms = now_ms.saturating_sub(updated_ms).max(0);
-            let expires_in_secs = (crate::lanes::LANE_IDLE_EXPIRY_MS.saturating_sub(age_ms).max(0) / 1000) as u64;
-            let title = if !info.title.is_empty() {
-                info.title.as_str()
-            } else {
-                rec.filter(|r| !r.first_user.is_empty()).map_or(*lane_id, |r| r.first_user.as_str())
-            };
             open_lanes.push(json!({
                 "lane": lane_id,
-                "title": title,
+                "title": stable_title(lane_id, info, rec),
                 "preview": info.preview,
                 "updatedAt": info.updated_at,
                 "ageSecs": (age_ms / 1000) as u64,
-                "expiresInSecs": expires_in_secs,
                 "unread": true,
                 "failed": info.failed,
                 "route": rec.and_then(|r| r.route).and_then(RoutePreference::as_str),
@@ -2736,21 +2874,19 @@ impl ConversationHost {
                 rec.last_user.as_str()
             };
             let age_ms = now_ms.saturating_sub(rec.updated_at).max(0);
-            let expires_in_secs = (crate::lanes::LANE_IDLE_EXPIRY_MS.saturating_sub(age_ms).max(0) / 1000) as u64;
             open_lanes.push(json!({
                 "lane": rec.id,
                 "title": title,
                 "preview": preview,
                 "updatedAt": clock::iso(rec.updated_at),
                 "ageSecs": (age_ms / 1000) as u64,
-                "expiresInSecs": expires_in_secs,
                 "unread": false,
                 "failed": false,
                 "route": rec.route.and_then(RoutePreference::as_str),
             }));
         }
 
-        Ok(json!({
+        let mut payload = json!({
             "preview": log.preview,
             "updatedAt": updated_at,
             "messageCount": log.message_count,
@@ -2762,7 +2898,41 @@ impl ConversationHost {
             "runningCount": running_count,
             "activeLanes": active_lanes,
             "question": question,
-        }))
+        });
+        if include_closed {
+            let closed_lanes: Vec<Value> = closed_records
+                .iter()
+                .map(|rec| {
+                    let log_info = log.lanes.get(&rec.id);
+                    let title = if !rec.first_user.is_empty() {
+                        rec.first_user.as_str()
+                    } else if !rec.last_user.is_empty() {
+                        rec.last_user.as_str()
+                    } else {
+                        log_info.filter(|i| !i.title.is_empty()).map_or(rec.id.as_str(), |i| i.title.as_str())
+                    };
+                    let preview = if !rec.last_assistant.is_empty() {
+                        rec.last_assistant.as_str()
+                    } else if let Some(info) = log_info.filter(|i| !i.preview.is_empty()) {
+                        info.preview.as_str()
+                    } else {
+                        rec.last_user.as_str()
+                    };
+                    let age_ms = now_ms.saturating_sub(rec.updated_at).max(0);
+                    json!({
+                        "lane": rec.id,
+                        "title": title,
+                        "preview": preview,
+                        "updatedAt": clock::iso(rec.updated_at),
+                        "ageSecs": (age_ms / 1000) as u64,
+                        "closed": true,
+                        "route": rec.route.and_then(RoutePreference::as_str),
+                    })
+                })
+                .collect();
+            payload["closedLanes"] = Value::Array(closed_lanes);
+        }
+        Ok(payload)
     }
 
     /// Close (or reopen) an open thread so it leaves (or returns to) the bar hover and automatic routing.
@@ -2811,42 +2981,76 @@ impl ConversationHost {
         Ok(true)
     }
 
-    /// Check for one read, non-running idle lane that crossed `LANE_IDLE_EXPIRY_MS` (4h) and
-    /// run the decision-gated handoff check in the background. Called on the 30s heartbeat tick.
-    pub fn sweep_expired_lanes_for_handoff(&self) {
+    fn is_lane_unread(&self, lane: &str) -> bool {
+        let Ok((_, log)) = self.cached_log() else { return false };
+        let read_state = self.cached_read_state();
+        log.lanes
+            .get(lane)
+            .is_some_and(|info| !info.updated_at.is_empty() && read_state.effective_read_at(lane).is_none_or(|r| info.updated_at.as_str() > r))
+    }
+
+    /// After a non-handoff turn finishes cleanly, ask the local decision model in the background whether
+    /// the thread reached an explicit wrap-up/closure (`P(closed) >= 0.90`). Never runs with a cloud
+    /// decision model (avoids unsolicited egress of private turns) and never closes while unread:
+    /// unread threads are flagged `done_on_read` and close automatically once the owner reads them.
+    fn spawn_closure_check(&self, lane: &str) {
         if self.inner.answerer.is_none() {
             return;
         }
-        let Some(deciding) = self.deciding() else { return };
-        let Ok((_, log)) = self.cached_log() else { return };
-        let read_state = self.cached_read_state();
-        let unread_ids: HashSet<String> = log
-            .lanes
-            .iter()
-            .filter(|(lane_id, info)| {
-                !info.updated_at.is_empty() && read_state.effective_read_at(lane_id).is_none_or(|r| info.updated_at.as_str() > r)
-            })
-            .map(|(lane_id, _)| lane_id.clone())
-            .collect();
+        let Some(_deciding) = self.deciding().filter(|d| !d.cloud) else { return };
         let dir = self.dir();
-        let now_ms = clock::now_ms();
-        let expired = {
+        let rec = {
             let mut state = self.inner.state.lock().unwrap();
-            if state.shutting_down || state.reserved || state.active.len() >= crate::lanes::MAX_RUNNING_LANES {
+            if state.shutting_down || state.reserved || state.active.contains_key(lane) {
                 return;
             }
-            let running_ids: HashSet<String> = state.active.keys().cloned().collect();
-            state.lanes.take_expired_for_handoff(&dir, &running_ids, &unread_ids, deciding.cloud, now_ms)
+            if state.lanes.lane_record(&dir, lane).is_none() {
+                return;
+            }
+            match state.lanes.claim_closure_check(&dir, lane) {
+                Some(claimed) => claimed,
+                None => return,
+            }
         };
-        if let Some(rec) = expired {
-            self.spawn_decision_handoff(rec, false);
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_lane_updated_at_for_test(&self, lane: &str, updated_at: i64) {
-        let dir = self.dir();
-        self.inner.state.lock().unwrap().lanes.set_updated_at_for_test(&dir, lane, updated_at);
+        let Some((transcript, written_docs)) = self.cached_log().ok().and_then(|(entries, _)| lane_handoff_evidence(&entries, &rec.id)) else {
+            return;
+        };
+        let host = self.clone();
+        let _ = std::thread::Builder::new().name("ghost-closure-gate".into()).spawn(move || {
+            let abort = host.inner.shutdown_abort.clone();
+            if abort.is_aborted() {
+                return;
+            }
+            let decision =
+                crate::lanes::decide_thread_completion(&transcript, &written_docs, &|req, a| host.decide(req, a).map_err(|e| e.message), &abort);
+            if !decision.close || abort.is_aborted() {
+                return;
+            }
+            let unread = host.is_lane_unread(&rec.id);
+            let dir = host.dir();
+            if unread {
+                let mut state = host.inner.state.lock().unwrap();
+                if !state.shutting_down && !state.reserved && !state.active.contains_key(&rec.id) {
+                    state.lanes.mark_done_on_read(&dir, &rec.id, rec.updated_at, decision.handoff);
+                }
+                return;
+            }
+            let closed_rec = {
+                let mut state = host.inner.state.lock().unwrap();
+                if state.shutting_down || state.reserved || state.active.contains_key(&rec.id) {
+                    return;
+                }
+                state.lanes.close_if_unchanged(&dir, &rec.id, rec.updated_at)
+            };
+            let Some(closed_rec) = closed_rec else { return };
+            host.announce();
+            if decision.handoff
+                && !abort.is_aborted()
+                && let Some(admission) = host.admit_handoff_turn(&closed_rec, true)
+            {
+                admission.run(Arc::new(|_| {}));
+            }
+        });
     }
 
     /// Run `lanes::decide_handoff` on a background thread and, if approved, launch a silent detached
@@ -3163,7 +3367,24 @@ impl ConversationHost {
             cache.stamp = file_stamp(&path).ok().flatten();
             cache.loaded = true;
         }
+        let auto_closed: Vec<(crate::lanes::LaneRecord, bool)> = {
+            let mut state = self.inner.state.lock().unwrap();
+            let running_ids: HashSet<String> = state.active.keys().cloned().collect();
+            state.lanes.take_done_on_read(&dir, lane, &running_ids)
+        };
         self.announce();
+        for (rec, should_handoff) in auto_closed {
+            if should_handoff {
+                let host = self.clone();
+                let _ = std::thread::Builder::new().name("ghost-read-handoff".into()).spawn(move || {
+                    if !host.inner.shutdown_abort.is_aborted()
+                        && let Some(admission) = host.admit_handoff_turn(&rec, true)
+                    {
+                        admission.run(Arc::new(|_| {}));
+                    }
+                });
+            }
+        }
         Ok(read_at)
     }
 
@@ -3222,6 +3443,39 @@ impl ConversationHost {
             "messages": page.messages.iter().map(|message| message.to_json()).collect::<Vec<_>>(),
             "total": page.total,
             "truncated": page.messages.len() < page.total,
+        });
+        if let Some(start) = tail_offset {
+            obj["offset"] = json!(start);
+        }
+        if let Some(id) = session.filter(|s| *s != "current") {
+            obj["session"] = json!(id);
+        }
+        Ok(obj)
+    }
+
+    /// `{ messages, total, truncated }`: one page of the renderable history for one specific `lane`
+    /// (preserving stable global `entryId`s so clients can open older open threads beyond the global tail).
+    pub fn read_transcript_for_lane(
+        &self,
+        session: Option<&str>,
+        lane: &str,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        tail: bool,
+    ) -> Result<Value> {
+        let limit = limit.unwrap_or(DEFAULT_TRANSCRIPT_LIMIT).clamp(1, MAX_TRANSCRIPT_LIMIT);
+        let entries = self.read_session_entries(session)?;
+        let (page, tail_offset) = if tail && offset.is_none() {
+            let (page, start) = crate::conversation_log::transcript_page_tail_for_lane(&entries, lane, limit);
+            (page, Some(start))
+        } else {
+            (crate::conversation_log::transcript_page_for_lane(&entries, lane, offset.unwrap_or(0), limit), None)
+        };
+        let mut obj = json!({
+            "messages": page.messages.iter().map(|message| message.to_json()).collect::<Vec<_>>(),
+            "total": page.total,
+            "truncated": page.messages.len() < page.total,
+            "lane": lane,
         });
         if let Some(start) = tail_offset {
             obj["offset"] = json!(start);
@@ -3548,6 +3802,9 @@ impl TurnAdmission {
             return;
         }
         host.announce();
+        if terminal["type"] == "done" && !abort.is_aborted() {
+            host.spawn_closure_check(&lane);
+        }
         // An alert observes a settled turn; a slow push service never holds the conversation busy.
         std::thread::spawn(move || {
             host.alert(&lane, &terminal, &abort);

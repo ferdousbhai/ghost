@@ -169,6 +169,16 @@ run_script() {
       printf '{"schemaVersion":1,"usageStatusText":"Sign-in expired","limits":[]}\n' > "$XDG_STATE_HOME/omarchy/agents/usage/agy.json"
       stand_in_ghostd
       ;;
+    question-background.jsonl)
+      stand_in_home
+      stand_in_ghostd
+      # Start a turn from another client that opens an `ask_question` and holds waiting on the owner.
+      curl -sS -N --max-time 30 -H "Authorization: Bearer $(cat "$XDG_STATE_HOME/ghost/api-token")" \
+        -H 'Content-Type: application/json' -d '{"prompt":"Which pier?"}' \
+        "http://127.0.0.1:$GHOSTD_PORT/api/messages" 2>/dev/null \
+        | awk '/"type":"question"/{print; fflush(); exit}' > "$root/elsewhere-q.sse" || true
+      grep -q '"type":"question"' "$root/elsewhere-q.sse" || { echo "qa: the background question did not open"; exit 1; }
+      ;;
     queued.jsonl|steer.jsonl)
       stand_in_home
       stand_in_ghostd

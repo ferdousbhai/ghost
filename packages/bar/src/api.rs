@@ -335,6 +335,12 @@ pub async fn call(method: &'static str, path: String, body: Option<Value>) -> Re
     }
 }
 
+/// Fetch the newest renderable transcript messages for one specific open lane (when it aged past the global tail).
+pub async fn fetch_lane_transcript(lane: String, limit: u64) -> Result<Value, String> {
+    let path = format!("/api/conversation/transcript?lane={lane}&view=messages&tail=1&limit={limit}");
+    call("GET", path, None).await
+}
+
 /// Upload an image attachment (PNG/JPEG/GIF/WebP) to the daemon, returning `"attachments/<file>"`.
 pub async fn upload_attachment(content_type: String, bytes: Vec<u8>) -> Result<String, String> {
     let upload = move || {

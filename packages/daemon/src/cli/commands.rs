@@ -375,47 +375,72 @@ pub fn stop_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost lane [list | close <id> [--reopen | --no-handoff]]`: inspect working/open threads,
+/// `ghost lane [list [--all | --closed] | close <id> [--reopen | --no-handoff]]`: inspect working/open/closed threads,
 /// or close/reopen one (closing triggers a background decision-gated handoff unless `--no-handoff`).
 pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
     let action = ctx.parsed.positionals.first().cloned().unwrap_or_else(|| "list".to_string());
     let target = ctx.parsed.positionals.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let extra = ctx.parsed.positionals.len() > 1;
+    let show_all = ctx.parsed.boolean("all");
+    let show_closed = ctx.parsed.boolean("closed");
     match action.as_str() {
         "list" => {
             if extra {
                 return Err(CliError::usage("ghost lane list takes no extra arguments."));
             }
-            let conv = ctx.request("GET", "/api/conversation", None)?;
+            if ctx.parsed.boolean("reopen") || ctx.parsed.boolean("no-handoff") {
+                return Err(CliError::usage("--reopen and --no-handoff are only valid with `ghost lane close`."));
+            }
+            if show_all && show_closed {
+                return Err(CliError::usage("Use either --all or --closed, not both."));
+            }
+            let path = if show_all || show_closed { "/api/conversation?closed=1" } else { "/api/conversation" };
+            let conv = ctx.request("GET", path, None)?;
             let active = conv["activeLanes"].as_array().cloned().unwrap_or_default();
             let open = conv["openLanes"].as_array().cloned().unwrap_or_default();
-            let payload = json!({ "activeLanes": active, "openLanes": open });
+            let closed = conv["closedLanes"].as_array().cloned().unwrap_or_default();
+            let mut payload = json!({ "activeLanes": active, "openLanes": open });
+            if show_all || show_closed {
+                payload["closedLanes"] = Value::Array(closed.clone());
+            }
             ctx.emit(&payload, || {
-                if active.is_empty() && open.is_empty() {
-                    return Rendered::Both { human: "No working or open threads.\n".to_string(), quiet: String::new() };
-                }
                 let mut rows = Vec::new();
                 let mut quiet_lines = Vec::new();
-                for lane in &active {
-                    let id = lane["lane"].as_str().unwrap_or("main");
-                    let asked = lane["asked"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-                    let doing = lane["doing"].as_str().filter(|s| !s.is_empty()).unwrap_or("Working");
-                    rows.push(vec![id.to_string(), "working".to_string(), asked.to_string(), doing.to_string()]);
-                    quiet_lines.push(id.to_string());
+                if !show_closed {
+                    for lane in &active {
+                        let id = lane["lane"].as_str().unwrap_or("main");
+                        let asked = lane["asked"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+                        let doing = lane["doing"].as_str().filter(|s| !s.is_empty()).unwrap_or("Working");
+                        rows.push(vec![id.to_string(), "working".to_string(), asked.to_string(), doing.to_string()]);
+                        quiet_lines.push(id.to_string());
+                    }
+                    for lane in &open {
+                        let id = lane["lane"].as_str().unwrap_or("main");
+                        let state = if lane["failed"] == Value::Bool(true) {
+                            "failed"
+                        } else if lane["unread"] == Value::Bool(true) {
+                            "unread"
+                        } else {
+                            "open"
+                        };
+                        let title = lane["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+                        let preview = lane["preview"].as_str().unwrap_or("");
+                        rows.push(vec![id.to_string(), state.to_string(), title.to_string(), preview.to_string()]);
+                        quiet_lines.push(id.to_string());
+                    }
                 }
-                for lane in &open {
-                    let id = lane["lane"].as_str().unwrap_or("main");
-                    let state = if lane["failed"] == Value::Bool(true) {
-                        "failed"
-                    } else if lane["unread"] == Value::Bool(true) {
-                        "unread"
-                    } else {
-                        "open"
-                    };
-                    let title = lane["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-                    let preview = lane["preview"].as_str().unwrap_or("");
-                    rows.push(vec![id.to_string(), state.to_string(), title.to_string(), preview.to_string()]);
-                    quiet_lines.push(id.to_string());
+                if show_all || show_closed {
+                    for lane in &closed {
+                        let id = lane["lane"].as_str().unwrap_or("main");
+                        let title = lane["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
+                        let preview = lane["preview"].as_str().unwrap_or("");
+                        rows.push(vec![id.to_string(), "closed".to_string(), title.to_string(), preview.to_string()]);
+                        quiet_lines.push(id.to_string());
+                    }
+                }
+                if rows.is_empty() {
+                    let msg = if show_closed { "No closed threads.\n" } else { "No working or open threads.\n" };
+                    return Rendered::Both { human: msg.to_string(), quiet: String::new() };
                 }
                 Rendered::Both {
                     human: format!("{}\n", table(&rows, Some(&["LANE", "STATE", "THREAD", "STATUS"]))),
@@ -425,6 +450,9 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
             Ok(EXIT_SUCCESS)
         }
         "close" => {
+            if show_all || show_closed {
+                return Err(CliError::usage("--all and --closed are only valid with `ghost lane list`."));
+            }
             let Some(lane) = target else {
                 return Err(CliError::usage("ghost lane close requires a lane id (see `ghost lane list`)."));
             };

@@ -1,0 +1,20 @@
+# Background/re-summoned `ask_question` answered by typing: Up while typing must not dismiss the open question,
+# submitting clears the prompt input immediately while Ghost continues working, and the final reply streams in.
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"button","name":"The north pier","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"text-box","name":"Type something","focused":true}
+{"do":"type","text":"The east one"}
+# Up while text is typed under an open question must NOT step history or clear the open question.
+{"do":"key","keys":"Up"}
+{"do":"wait","role":"button","name":"The north pier","visible":true}
+{"do":"wait","role":"text-box","name":"Type something","text":"The east one"}
+{"do":"key","keys":"Return"}
+# Prompt input clears immediately upon sending the typed response while Ghost keeps working.
+{"do":"wait","role":"text-box","name":"Chat with your ghost","text":"","timeout_ms":10000}
+{"do":"wait","role":"button","name":"The north pier","visible":false}
+{"do":"wait","role":"label","name":"The east one","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Bring the tickets.","visible":true,"timeout_ms":30000}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"window","name":"Ghost","visible":false}
+{"do":"quit"}

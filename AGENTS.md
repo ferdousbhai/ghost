@@ -9,7 +9,7 @@ Native Rust daemon (`ghostd`), CLI (`ghost`), GTK4 layer-shell bar (`ghost-bar`)
 | Path | Owns |
 |---|---|
 | `packages/daemon/src/server.rs`, `http.rs`, `token.rs`, `remote.rs` | Authenticated loopback HTTP/SSE server, bearer token, Tailscale Serve identity + CORS |
-| `packages/daemon/src/conversation_host.rs`, `conversation_log.rs`, `lanes.rs`, `sidecars.rs` | Unified append-only log, parallel execution lanes (max 3 concurrent / 6 routable), read marks, Trash reset |
+| `packages/daemon/src/conversation_host.rs`, `conversation_log.rs`, `lanes.rs`, `sidecars.rs` | Unified append-only log, parallel execution lanes (max 3 concurrent / 12 routable), read marks, Trash reset |
 | `packages/daemon/src/answerer.rs`, `quota.rs`, `turn.rs`, `prompt_policy.rs`, `persona.rs` | Quota-aware multi-runtime dispatch (`local -> agy -> claude -> codex`), system prompt + size budget test |
 | `packages/daemon/src/local_turn.rs`, `omarchy_engine.rs`, `agy_turn.rs`, `claude_turn.rs`, `codex_turn.rs` | Pure-Rust 3-tool local agent (`bash`, `edit_file`, `ask_question`; `read_file`/`write_file` dropped to cut ~240 schema tokens/turn and small-model routing friction while keeping atomic unique-match edits) and unchanged stdio adapters for `agy` ACP, Claude `stream-json`, Codex `app-server` |
 | `packages/daemon/src/decision.rs`, `decision_client.rs`, `for_you_client.rs` | Pure-Rust decision engine (`libcurl`) for lane/privacy routing + `ghost decide`, and loopback bridge to standalone `for-youd` (`ferdousbhai/for-you`) |

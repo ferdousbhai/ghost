@@ -557,12 +557,28 @@ impl Shared {
                     }
                     Some(_) => return Err(GhostError::invalid("\"screen\" must be a string.")),
                 };
+                let audit_id = match body.get("auditId") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else if trimmed.len() <= 64 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+                            Some(trimmed.to_string())
+                        } else {
+                            return Err(GhostError::invalid("\"auditId\" must be a valid audit identifier."));
+                        }
+                    }
+                    Some(_) => return Err(GhostError::invalid("\"auditId\" must be a string.")),
+                };
                 let opts = TurnOptions {
                     aside: body.get("aside").and_then(Value::as_bool).unwrap_or(false),
                     lane: optional_lane_field(&body, "lane")?,
                     viewing_lane: optional_lane_field(&body, "viewingLane")?,
                     queue_if_busy: body.get("queueIfBusy").and_then(Value::as_bool).unwrap_or(false),
                     screen,
+                    confirm_ambiguous: body.get("confirmAmbiguous").and_then(Value::as_bool).unwrap_or(false),
+                    audit_id,
                 };
                 let abort = caller_gone(responder);
                 match host.admit_turn_with_options(prompt, opts, &abort)? {
@@ -570,6 +586,16 @@ impl Shared {
                     AdmitOutcome::Queued { lane, follow_up } => Ok(Reply::Stream(Box::new(move |responder| {
                         if let Ok(mut stream) = responder.event_stream() {
                             let _ = stream.write(&encode_sse(&json!({ "type": "queued", "lane": lane, "followUp": follow_up })));
+                        }
+                    }))),
+                    AdmitOutcome::ChooseLane { audit_id, recommended, options } => Ok(Reply::Stream(Box::new(move |responder| {
+                        if let Ok(mut stream) = responder.event_stream() {
+                            let _ = stream.write(&encode_sse(&json!({
+                                "type": "choose_lane",
+                                "auditId": audit_id,
+                                "recommended": recommended,
+                                "options": options,
+                            })));
                         }
                     }))),
                 }
@@ -596,7 +622,10 @@ impl Shared {
                 let shared = self.clone();
                 Ok(Reply::Stream(Box::new(move |responder| shared.conversation_events(responder))))
             }
-            Route::Conversation => ok(host.conversation()?),
+            Route::Conversation => {
+                let include_closed = matches!(context.request.query("closed").map(str::trim), Some("1" | "true"));
+                ok(host.conversation_with_closed(include_closed)?)
+            }
             Route::ConversationDelete => {
                 host.delete_conversation()?;
                 ok(json!({ "ok": true }))
@@ -680,8 +709,22 @@ impl Shared {
                 };
                 let since = date_param("since")?;
                 let until = date_param("until")?;
+                let view_messages = matches!(context.request.query("view").map(str::trim), Some("messages"));
                 if index {
                     return ok(host.index_transcript_scoped(lane, since, until, session, all, offset, limit)?);
+                }
+                if view_messages
+                    && q.is_none()
+                    && role.is_none()
+                    && since.is_none()
+                    && until.is_none()
+                    && !all
+                    && let Some(lane_id) = lane
+                {
+                    let read_through = crate::clock::now_iso();
+                    let mut transcript = host.read_transcript_for_lane(session, lane_id, limit, offset, tail)?;
+                    transcript["readThrough"] = json!(read_through);
+                    return ok(transcript);
                 }
                 if q.is_some() || lane.is_some() || role.is_some() || since.is_some() || until.is_some() || all {
                     return ok(host.search_transcript_scoped(q.unwrap_or(""), lane, role, since, until, session, all, offset, limit)?);

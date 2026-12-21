@@ -52,6 +52,7 @@ struct LaunchArgs {
     version: bool,
     prefill: Option<String>,
     lane: Option<String>,
+    new_chat: bool,
 }
 
 fn parse_launch_args<I, S>(args: I) -> LaunchArgs
@@ -65,6 +66,8 @@ where
         let arg = raw.as_ref();
         if arg == "--version" {
             out.version = true;
+        } else if arg == "--new" {
+            out.new_chat = true;
         } else if let Some(val) = arg.strip_prefix("--prefill=") {
             out.prefill = Some(val.to_string());
         } else if arg == "--prefill" {
@@ -102,8 +105,11 @@ fn main() -> glib::ExitCode {
     }
     app.set_flags(flags);
     app.add_action(&gio::SimpleAction::new_stateful("version", None, &stamp.to_variant()));
-    bar::set_launch(launch.prefill.clone(), launch.lane.clone());
-    if (launch.prefill.is_some() || launch.lane.is_some()) && app.register(gio::Cancellable::NONE).is_ok() && app.is_remote() {
+    bar::set_launch(launch.prefill.clone(), launch.lane.clone(), launch.new_chat);
+    if (launch.prefill.is_some() || launch.lane.is_some() || launch.new_chat) && app.register(gio::Cancellable::NONE).is_ok() && app.is_remote() {
+        if launch.new_chat {
+            app.activate_action("new-chat", None);
+        }
         if let Some(lane) = &launch.lane {
             app.activate_action("open-lane", Some(&lane.to_variant()));
         }
@@ -125,16 +131,17 @@ mod tests {
 
     #[test]
     fn parses_version_prefill_and_lane_launch_flags() {
-        assert_eq!(parse_launch_args(["--version"]), LaunchArgs { version: true, prefill: None, lane: None });
+        assert_eq!(parse_launch_args(["--version"]), LaunchArgs { version: true, prefill: None, lane: None, new_chat: false });
+        assert_eq!(parse_launch_args(["--new"]), LaunchArgs { version: false, prefill: None, lane: None, new_chat: true });
         assert_eq!(
             parse_launch_args(["--prefill", "Regarding For you item 1: "]),
-            LaunchArgs { version: false, prefill: Some("Regarding For you item 1: ".into()), lane: None }
+            LaunchArgs { version: false, prefill: Some("Regarding For you item 1: ".into()), lane: None, new_chat: false }
         );
         assert_eq!(
             parse_launch_args(["--prefill=Hello", "--lane=l2"]),
-            LaunchArgs { version: false, prefill: Some("Hello".into()), lane: Some("l2".into()) }
+            LaunchArgs { version: false, prefill: Some("Hello".into()), lane: Some("l2".into()), new_chat: false }
         );
-        assert_eq!(parse_launch_args(["--lane", "main"]), LaunchArgs { version: false, prefill: None, lane: Some("main".into()) });
+        assert_eq!(parse_launch_args(["--lane", "main"]), LaunchArgs { version: false, prefill: None, lane: Some("main".into()), new_chat: false });
         assert_eq!(parse_launch_args(["--lane", ""]), LaunchArgs::default());
     }
 

@@ -1,0 +1,52 @@
+# Multi-thread navigation: Up/Down traverse turns strictly within the current thread, Alt+Down / Ctrl+Tab
+# rotate across open conversations, selecting a thread continues it directly, and Ctrl+N starts fresh.
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
+# Turn 1 on main.
+{"do":"type","text":"When does the boat leave?"}
+{"do":"key","keys":"Return"}
+{"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
+# Press Up to select main, then send Turn 2 directly into main.
+{"do":"key","keys":"Up"}
+{"do":"wait","role":"label","name":"1 / 1","visible":true}
+{"do":"type","text":"Note the trip."}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"Note the trip.","visible":true,"timeout_ms":30000}
+{"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
+# Start a second open thread via explicit aside prefix.
+{"do":"type","text":"? Check the afternoon ferry timetable"}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"Check the afternoon ferry timetable","visible":true,"timeout_ms":30000}
+{"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
+# Thread tab bar appears with the `+` New conversation button.
+{"do":"wait","role":"button","name":"New conversation","visible":true}
+# Up on the 1-turn thread shows 1 / 1 and stays clamped within that thread (never jumps to main).
+{"do":"key","keys":"Up"}
+{"do":"wait","role":"label","name":"1 / 1","visible":true}
+{"do":"key","keys":"Up"}
+{"do":"wait","role":"label","name":"1 / 1","visible":true}
+{"do":"wait","role":"label","name":"Check the afternoon ferry timetable","visible":true}
+# Alt+Down rotates to main (which has 2 turns), landing on its latest turn (2 / 2).
+{"do":"key","keys":"<Alt>Down"}
+{"do":"wait","role":"label","name":"2 / 2","visible":true}
+{"do":"wait","role":"label","name":"Note the trip.","visible":true}
+# Up/Down traverse turns strictly within main (1 / 2 -> clamped -> 2 / 2).
+{"do":"key","keys":"Up"}
+{"do":"wait","role":"label","name":"1 / 2","visible":true}
+{"do":"wait","role":"label","name":"When does the boat leave?","visible":true}
+{"do":"key","keys":"Up"}
+{"do":"wait","role":"label","name":"1 / 2","visible":true}
+{"do":"key","keys":"Down"}
+{"do":"wait","role":"label","name":"2 / 2","visible":true}
+{"do":"wait","role":"label","name":"Note the trip.","visible":true}
+# Ctrl+Tab rotates back to the second thread.
+{"do":"key","keys":"<Control>Tab"}
+{"do":"wait","role":"label","name":"1 / 1","visible":true}
+{"do":"wait","role":"label","name":"Check the afternoon ferry timetable","visible":true}
+# Ctrl+N clears back to a fresh composer.
+{"do":"key","keys":"<Control>n"}
+{"do":"wait","role":"label","name":"Check the afternoon ferry timetable","visible":false}
+{"do":"key","keys":"Escape"}
+{"do":"wait","role":"window","name":"Ghost","visible":false}
+{"do":"quit"}

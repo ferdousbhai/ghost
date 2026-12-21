@@ -9,7 +9,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     path::{Component, Path},
     rc::Rc,
@@ -28,17 +28,17 @@ use ghostd::{
     xdg,
 };
 
-static LAUNCH: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+static LAUNCH: Mutex<(Option<String>, Option<String>, bool)> = Mutex::new((None, None, false));
 
-/// Record `--prefill` / `--lane` passed on cold startup before `Bar::build` runs.
-pub fn set_launch(prefill: Option<String>, lane: Option<String>) {
+/// Record `--prefill` / `--lane` / `--new` passed on cold startup before `Bar::build` runs.
+pub fn set_launch(prefill: Option<String>, lane: Option<String>, new_chat: bool) {
     if let Ok(mut guard) = LAUNCH.lock() {
-        *guard = (prefill, lane);
+        *guard = (prefill, lane, new_chat);
     }
 }
 
-fn take_launch() -> (Option<String>, Option<String>) {
-    LAUNCH.lock().map(|mut g| (g.0.take(), g.1.take())).unwrap_or((None, None))
+fn take_launch() -> (Option<String>, Option<String>, bool) {
+    LAUNCH.lock().map(|mut g| (g.0.take(), g.1.take(), std::mem::replace(&mut g.2, false))).unwrap_or((None, None, false))
 }
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use omui::gtk::{self, accessible::Property, gdk, gio, glib, prelude::*};
@@ -490,7 +490,7 @@ fn last_answered_ask_segment(segments: &[AnswerSegment]) -> Option<usize> {
 ///   so earlier decided items stay out of view while the next step runs.
 /// - Normal non-question running lanes keep their full chronological work + output segments.
 fn segments_for_running(running: &Running) -> (Vec<AnswerSegment>, String) {
-    if running.question_id.is_some()
+    if running.question.is_some()
         && let Some(q_said) = running.question_said.as_deref()
     {
         let trimmed = q_said.trim();
@@ -776,9 +776,10 @@ struct TranscriptStamp {
     last_entry_id: Option<String>,
     active: Vec<Running>,
     unread: Vec<UnreadLane>,
+    open: Vec<OpenLane>,
 }
 
-/// A lane running now, as the conversation lists it: what it is doing, and the prompts queued on it.
+/// A lane running now, as the conversation lists it: what it is doing, its live question (if any), and queued prompts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Running {
     lane: String,
@@ -788,9 +789,15 @@ struct Running {
     question_said: Option<String>,
     parts: Vec<Value>,
     drafts: Vec<DraftCard>,
-    question_id: Option<String>,
+    question: Option<OwnerQuestion>,
     queued: Vec<String>,
     steering: Vec<String>,
+}
+
+impl Running {
+    fn question_id(&self) -> Option<&str> {
+        self.question.as_ref().map(|q| q.id.as_str())
+    }
 }
 
 /// One lane with unread activity (`GET /api/conversation`'s `unreadLanes`, newest completion first).
@@ -800,6 +807,119 @@ struct UnreadLane {
     title: String,
     updated_at: String,
     failed: bool,
+}
+
+/// One open conversation thread (`GET /api/conversation`'s `openLanes`, urgent/unread first then newest).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenLane {
+    lane: String,
+    title: String,
+    preview: String,
+    updated_at: String,
+    unread: bool,
+    failed: bool,
+    age_secs: u64,
+}
+
+/// One candidate choice returned in an ambiguous-routing `choose_lane` SSE frame.
+#[derive(Clone, Debug, PartialEq)]
+struct DisambigOption {
+    lane: String,
+    title: String,
+    preview: String,
+    running: bool,
+    unread: bool,
+    failed: bool,
+    age_secs: u64,
+}
+
+/// State held while the inline `"Which conversation?"` disambiguation picker is open.
+#[derive(Clone, Debug)]
+struct PendingDisambiguation {
+    prompt: String,
+    audit_id: String,
+    options: Vec<DisambigOption>,
+    restore_lane: Option<String>,
+}
+
+fn format_age_secs(secs: u64) -> String {
+    if secs < 60 {
+        "now".to_string()
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else if secs < 7 * 86_400 {
+        format!("{}d", secs / 86_400)
+    } else {
+        format!("{}w", secs / (7 * 86_400))
+    }
+}
+
+fn open_lanes_of(conversation: Option<&Value>) -> Vec<OpenLane> {
+    conversation
+        .and_then(|c| c["openLanes"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
+            Some(OpenLane {
+                lane,
+                title: entry["title"].as_str().unwrap_or_default().to_string(),
+                preview: entry["preview"].as_str().unwrap_or_default().to_string(),
+                updated_at: entry["updatedAt"].as_str().unwrap_or_default().to_string(),
+                unread: entry["unread"] == true,
+                failed: entry["failed"] == true,
+                age_secs: entry["ageSecs"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+fn disambig_options_of(event: &Value) -> Vec<DisambigOption> {
+    event["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let lane = entry["lane"].as_str().filter(|s| !s.is_empty())?.to_string();
+            let title = entry["title"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if lane == "new" { "New conversation" } else { lane.as_str() })
+                .to_string();
+            Some(DisambigOption {
+                lane,
+                title,
+                preview: entry["preview"].as_str().unwrap_or_default().trim().to_string(),
+                running: entry["running"] == true,
+                unread: entry["unread"] == true,
+                failed: entry["failed"] == true,
+                age_secs: entry["ageSecs"].as_u64().unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+fn disambig_subtitle(opt: &DisambigOption) -> Option<String> {
+    if opt.lane == "new" {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if opt.running {
+        parts.push("Working".to_string());
+    } else if opt.failed {
+        parts.push("Failed".to_string());
+    } else if opt.unread {
+        parts.push("Unread".to_string());
+    }
+    if !opt.running && opt.age_secs > 0 {
+        parts.push(format_age_secs(opt.age_secs));
+    }
+    if !opt.preview.is_empty() {
+        parts.push(opt.preview.clone());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn string_array(value: &Value, key: &str) -> Vec<String> {
@@ -840,22 +960,22 @@ fn unread_lanes_of(conversation: Option<&Value>) -> Vec<UnreadLane> {
         .collect()
 }
 
-/// Build the parallel-lane tab pills when 2+ lanes are active, unread, asking, or kept open in this session.
-fn attention_tabs(
+/// Ordered list of all active, unread, open, or session-tracked thread lane ids (for tab pills and Ctrl+Tab rotation).
+fn rotatable_lanes(
     session_lanes: &[String],
     active_lanes: &[Running],
     unread_lanes: &[UnreadLane],
-    exchanges: &[Exchange],
+    open_lanes: &[OpenLane],
     current_lane: Option<&str>,
     live_lane: Option<&str>,
-) -> Vec<LaneTab> {
+) -> Vec<String> {
     let mut order: Vec<String> = Vec::new();
     let mut push = |id: &str| {
         if !id.is_empty() && !order.iter().any(|existing| existing == id) {
             order.push(id.to_string());
         }
     };
-    for running in active_lanes.iter().filter(|r| r.question_id.is_some()) {
+    for running in active_lanes.iter().filter(|r| r.question.is_some()) {
         push(&running.lane);
     }
     for unread in unread_lanes {
@@ -867,12 +987,29 @@ fn attention_tabs(
     for running in active_lanes {
         push(&running.lane);
     }
+    for open in open_lanes {
+        push(&open.lane);
+    }
     for id in session_lanes {
         push(id);
     }
     if let Some(current) = current_lane {
         push(current);
     }
+    order
+}
+
+/// Build the parallel-lane tab pills when 2+ threads are active, unread, open, asking, or kept open in this session.
+fn attention_tabs(
+    session_lanes: &[String],
+    active_lanes: &[Running],
+    unread_lanes: &[UnreadLane],
+    open_lanes: &[OpenLane],
+    exchanges: &[Exchange],
+    current_lane: Option<&str>,
+    live_lane: Option<&str>,
+) -> Vec<LaneTab> {
+    let order = rotatable_lanes(session_lanes, active_lanes, unread_lanes, open_lanes, current_lane, live_lane);
     if order.len() < 2 {
         return Vec::new();
     }
@@ -881,13 +1018,15 @@ fn attention_tabs(
         .map(|lane| {
             let running = active_lanes.iter().find(|r| r.lane == lane);
             let unread = unread_lanes.iter().find(|u| u.lane == lane);
+            let open = open_lanes.iter().find(|o| o.lane == lane);
             let is_live = live_lane == Some(lane.as_str());
             let is_running = is_live || running.is_some();
-            let asking = running.is_some_and(|r| r.question_id.is_some());
-            let settled_unread = !is_running && unread.is_some();
-            let failed = !is_running && unread.is_some_and(|u| u.failed);
+            let asking = running.is_some_and(|r| r.question.is_some());
+            let settled_unread = !is_running && (unread.is_some() || open.is_some_and(|o| o.unread));
+            let failed = !is_running && (unread.is_some_and(|u| u.failed) || open.is_some_and(|o| o.failed));
             let title = running
                 .and_then(|r| (!r.asked.is_empty()).then_some(r.asked.as_str()))
+                .or_else(|| open.and_then(|o| (!o.title.is_empty()).then_some(o.title.as_str())))
                 .or_else(|| unread.and_then(|u| (!u.title.is_empty()).then_some(u.title.as_str())))
                 .or_else(|| exchanges.iter().rev().find(|ex| ex.lane == lane && !ex.asked.is_empty()).map(|ex| ex.asked.as_str()))
                 .unwrap_or(lane.as_str());
@@ -982,29 +1121,34 @@ pub struct Bar {
     choice: Cell<usize>,
     /// Active live `ask_question` elicitation waiting on the owner's reply.
     active_question: RefCell<Option<LiveQuestion>>,
+    /// Inline `"Which conversation?"` disambiguation state when routing was ambiguous.
+    pending_disambig: RefCell<Option<PendingDisambiguation>>,
     /// What each row does while the rows are ways in (`RowAction`); empty while they are a question's answers.
     actions: RefCell<Vec<RowAction>>,
     /// The machine the configured ghost lives on (`None` for this machine), cached off the GTK main thread.
     machine: RefCell<Option<String>>,
     /// The conversation so far, as the log has it.
     exchanges: RefCell<Vec<Exchange>>,
-    /// Per-lane unread state and running lanes from the latest `GET /api/conversation`.
+    /// Fallback per-lane exchanges fetched via `GET /api/conversation/transcript?lane=<id>` for older open threads.
+    lane_exchanges: RefCell<HashMap<String, Vec<Exchange>>>,
+    /// Per-lane unread state, running lanes, and all open threads from the latest `GET /api/conversation`.
     unread_lanes: RefCell<Vec<UnreadLane>>,
     active_lanes: RefCell<Vec<Running>>,
+    open_lanes: RefCell<Vec<OpenLane>>,
     /// Lanes seen with attention while this bar session stays open, so tabs remain clickable after marking one read.
     session_lanes: RefCell<Vec<String>>,
     /// Lane currently displayed on screen (when auto-shown or selected via tab / `--lane`).
     shown_lane: RefCell<Option<String>>,
-    /// Lane explicitly picked by the owner via Up/Down stepping, clicking a lane tab, or `--lane`.
-    /// Sent as `lane` on the next prompt (unless explicit aside) so `ghostd` skips lane routing.
-    pinned_lane: RefCell<Option<String>>,
+    /// Thread explicitly selected by the owner (via hover menu `--lane`, lane tab, Ctrl+Tab / Alt+Up/Down,
+    /// Up/Down history stepping, or disambiguation pick). Persists across turns until explicitly cleared.
+    selected_lane: RefCell<Option<String>>,
     /// Lane whose live stream just ended in this bar so `settle()` marks only that lane read.
     last_live_lane: RefCell<Option<String>>,
     /// Lane explicitly requested via `--lane` / `open-lane` action.
     pending_lane: RefCell<Option<String>>,
-    /// Skip auto-expanding unread output once after `--prefill` (e.g. "Ask Ghost" on a For you item).
+    /// Skip auto-expanding unread output once after `--prefill` or `--new` (`Ctrl+N`).
     suppress_auto_show: Cell<bool>,
-    /// The exchange on screen while the owner is looking back; none at the conversation's end.
+    /// Index of the exchange on screen within the current lane's exchanges; none at the conversation's end.
     at: Cell<Option<usize>>,
     /// Live chronological work steps and prose segments for the turn streaming on screen.
     live_segments: RefCell<Vec<AnswerSegment>>,
@@ -1083,16 +1227,21 @@ fn within_typing_grace(last_typed: Option<Instant>, now: Instant) -> bool {
 }
 
 /// The one contextual key cue in the prompt footer: only what is non-obvious and applies right now.
+#[allow(clippy::too_many_arguments)]
 fn prompt_hint(
     live: bool,
     viewing_running: bool,
     options_visible: bool,
     multi_select: bool,
+    disambig: bool,
     turns: usize,
     at: Option<usize>,
     running_count: usize,
+    open_count: usize,
 ) -> String {
-    if multi_select {
+    if disambig {
+        "Enter pick · N new · Esc cancel".to_string()
+    } else if multi_select {
         "Space toggle · Enter confirm".to_string()
     } else if options_visible {
         String::new()
@@ -1107,7 +1256,9 @@ fn prompt_hint(
     } else if running_count > 0 {
         format!("{running_count} running in background")
     } else if at.is_none() && turns > 0 {
-        "↑ earlier".to_string()
+        if open_count >= 2 { "↑ earlier · Ctrl+Tab threads".to_string() } else { "↑ earlier".to_string() }
+    } else if at.is_some() && open_count >= 2 {
+        "Ctrl+Tab threads".to_string()
     } else {
         String::new()
     }
@@ -1146,7 +1297,7 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
             let said = question_said.as_deref().filter(|s| !s.is_empty()).or_else(|| entry["said"].as_str()).unwrap_or_default().to_string();
             let parts = entry["parts"].as_array().cloned().unwrap_or_default();
             let drafts = DraftCard::list_from_json(entry);
-            let question_id = entry["question"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            let question = OwnerQuestion::from_json(&entry["question"]);
             Some(Running {
                 lane,
                 asked,
@@ -1155,7 +1306,7 @@ fn active_lanes_of(conversation: Option<&Value>) -> Vec<Running> {
                 question_said,
                 parts,
                 drafts,
-                question_id,
+                question,
                 queued: string_array(entry, "followUp"),
                 steering: string_array(entry, "steering"),
             })
@@ -1754,14 +1905,17 @@ impl Bar {
             offered: RefCell::new(Vec::new()),
             choice: Cell::new(0),
             active_question: RefCell::new(None),
+            pending_disambig: RefCell::new(None),
             actions: RefCell::new(Vec::new()),
             machine: RefCell::new(initial_machine),
             exchanges: RefCell::new(Vec::new()),
+            lane_exchanges: RefCell::new(HashMap::new()),
             unread_lanes: RefCell::new(Vec::new()),
             active_lanes: RefCell::new(Vec::new()),
+            open_lanes: RefCell::new(Vec::new()),
             session_lanes: RefCell::new(Vec::new()),
             shown_lane: RefCell::new(None),
-            pinned_lane: RefCell::new(None),
+            selected_lane: RefCell::new(None),
             last_live_lane: RefCell::new(None),
             pending_lane: RefCell::new(None),
             suppress_auto_show: Cell::new(false),
@@ -1868,6 +2022,28 @@ impl Bar {
                 }
                 return glib::Propagation::Proceed;
             }
+            // Inline `"Which conversation?"` disambiguation picker: 1–9 / Enter pick, N picks New conversation,
+            // Esc / Ctrl+C cancels and restores the owner's prompt text without dismissing the bar.
+            if this.has_disambig() {
+                let numbered = key.to_unicode().and_then(|k| k.to_digit(10)).and_then(|d| (d as usize).checked_sub(1));
+                let count = this.offered.borrow().len();
+                if let Some(index) = numbered.filter(|i| !control && !other && this.entry.text().is_empty() && *i < count.min(NUMBERED)) {
+                    this.pick_disambig(index);
+                    return glib::Propagation::Stop;
+                }
+                match key {
+                    gdk::Key::Escape => this.cancel_disambig(),
+                    gdk::Key::c | gdk::Key::C if control && !shift && !other => this.cancel_disambig(),
+                    gdk::Key::n | gdk::Key::N if !control && !other && this.entry.text().is_empty() => this.pick_disambig_new(),
+                    gdk::Key::Up | gdk::Key::Left if !control && !other => this.choose_disambig(-1),
+                    gdk::Key::Down | gdk::Key::Right if !control && !other => this.choose_disambig(1),
+                    gdk::Key::Return | gdk::Key::KP_Enter if !control && !other => this.pick_disambig(this.choice.get()),
+                    gdk::Key::Page_Up | gdk::Key::Page_Down if !control && !other => {}
+                    gdk::Key::q | gdk::Key::Q if control && !other => this.window.application().iter().for_each(|app| app.quit()),
+                    _ => return glib::Propagation::Proceed,
+                }
+                return glib::Propagation::Stop;
+            }
             // A question's answers are numbered: while an option row is active and nothing is typed, its number picks (or toggles) it.
             // Once moved onto the prompt row (Down past the last option, or clicking the prompt), digits type normally.
             let numbered = key.to_unicode().and_then(|key| key.to_digit(10)).and_then(|digit| (digit as usize).checked_sub(1));
@@ -1914,6 +2090,13 @@ impl Bar {
                 gdk::Key::s | gdk::Key::S if alt && !control && !shift && !super_mod && this.entry.get_visible() && this.capture_button.is_some() => {
                     this.capture_screen_attachment()
                 }
+                // Ctrl+Tab / Ctrl+Shift+Tab and Alt+Up / Alt+Down rotate across open/active conversation threads.
+                gdk::Key::Tab if control && !other && !this.has_question() => this.rotate_lane(if shift { -1 } else { 1 }),
+                gdk::Key::ISO_Left_Tab if control && !other && !this.has_question() => this.rotate_lane(-1),
+                gdk::Key::Up if alt && !control && !shift && !super_mod && !this.has_question() => this.rotate_lane(-1),
+                gdk::Key::Down if alt && !control && !shift && !super_mod && !this.has_question() => this.rotate_lane(1),
+                // Ctrl+N starts a fresh unpinned conversation composer.
+                gdk::Key::n | gdk::Key::N if control && !shift && !other && !this.has_question() => this.new_chat(),
                 // Backspace on an empty prompt pops the last attached image chip (matching agy).
                 gdk::Key::BackSpace
                     if !control
@@ -1927,9 +2110,10 @@ impl Bar {
                 }
                 gdk::Key::q | gdk::Key::Q if control && !other => this.window.application().iter().for_each(|app| app.quit()),
                 // The ghost's question is open and nothing is typed: the arrows are on its answers, and Enter gives
-                // the one they are on. Page Up and Page Down still go through the conversation.
+                // the one they are on. Never let Up/Down fall through to `step()` and wipe an open question while typing.
                 gdk::Key::Up | gdk::Key::Left if !control && !other && this.choosing() => this.choose(-1),
                 gdk::Key::Down | gdk::Key::Right if !control && !other && this.choosing() => this.choose(1),
+                gdk::Key::Up | gdk::Key::Down | gdk::Key::Page_Up | gdk::Key::Page_Down if !control && !other && this.has_question() => {}
                 gdk::Key::Return | gdk::Key::KP_Enter if shift && !control && !other && !this.has_question() && !this.choosing() => this.ask_aside(),
                 gdk::Key::Return | gdk::Key::KP_Enter if !control && !other && this.choosing() => this.ask(),
                 gdk::Key::Up | gdk::Key::Page_Up if !control && !other => this.step(-1),
@@ -1991,13 +2175,19 @@ impl Bar {
             }
         });
         app.add_action(&open_lane_action);
+        let new_chat_action = gtk::gio::SimpleAction::new("new-chat", None);
+        let this = bar.clone();
+        new_chat_action.connect_activate(move |_, _| this.new_chat());
+        app.add_action(&new_chat_action);
 
         // Its screen is known once it is on one.
         let this = bar.clone();
         bar.window.connect_map(move |window| this.fit(window));
         bar.fit(&bar.window);
-        let (initial_prefill, initial_lane) = take_launch();
-        if let Some(lane) = initial_lane {
+        let (initial_prefill, initial_lane, initial_new_chat) = take_launch();
+        if initial_new_chat {
+            bar.new_chat();
+        } else if let Some(lane) = initial_lane {
             bar.open_lane(&lane);
         } else if let Some(text) = initial_prefill {
             bar.prefill(&text);
@@ -2322,7 +2512,23 @@ impl Bar {
         self.entry.set_position(-1);
     }
 
-    /// Summon the bar directly onto a specific parallel lane (e.g. clicking an unread reply in the bar popover).
+    /// Start a fresh unpinned conversation composer (`--new`, `Ctrl+N`, or `+` button).
+    fn new_chat(self: &Rc<Self>) {
+        if self.live.borrow().is_some() {
+            self.detach_live();
+        }
+        self.clear();
+        self.suppress_auto_show.set(true);
+        if self.hidden.get() || self.away.get() {
+            self.summon();
+        } else {
+            self.entry.set_visible(true);
+            self.entry.grab_focus_without_selecting();
+            self.shape();
+        }
+    }
+
+    /// Summon the bar directly onto a specific parallel lane (e.g. clicking a thread in the bar popover).
     fn open_lane(self: &Rc<Self>, lane: &str) {
         let trimmed = lane.trim();
         if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
@@ -2332,7 +2538,9 @@ impl Bar {
         if self.live.borrow().is_some() && self.live_lane.borrow().as_deref() != Some(trimmed) {
             self.detach_live();
         }
+        self.clear_disambig();
         *self.pending_lane.borrow_mut() = Some(trimmed.to_string());
+        *self.selected_lane.borrow_mut() = Some(trimmed.to_string());
         self.at.set(None);
         self.summon();
     }
@@ -2448,6 +2656,27 @@ impl Bar {
 
     fn has_question(&self) -> bool {
         self.active_question.borrow().is_some()
+    }
+
+    fn has_disambig(&self) -> bool {
+        self.pending_disambig.borrow().is_some()
+    }
+
+    fn clear_disambig(&self) {
+        if self.pending_disambig.borrow_mut().take().is_none() {
+            return;
+        }
+        if !self.has_question() {
+            self.question_header.set_visible(false);
+            self.set_label(&self.question_step, "");
+            self.set_label(&self.question_label, "");
+            if self.actions.borrow().is_empty() {
+                omui::clear(&self.options);
+                self.options.set_visible(false);
+                self.offered.borrow_mut().clear();
+            }
+            self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+        }
     }
 
     fn is_multi_select(&self) -> bool {
@@ -2687,7 +2916,7 @@ impl Bar {
     fn clear(self: &Rc<Self>) {
         self.at.set(None);
         *self.shown_lane.borrow_mut() = None;
-        *self.pinned_lane.borrow_mut() = None;
+        *self.selected_lane.borrow_mut() = None;
         self.failed.set(false);
         self.set_queue("", &[], &[]);
         self.set_cards(&[], &[]);
@@ -2697,23 +2926,64 @@ impl Bar {
         self.set_segments(&[], false);
         self.set_note("", false);
         self.actions.borrow_mut().clear();
+        self.clear_disambig();
         self.clear_question();
         self.render_lane_tabs();
         self.shape();
     }
 
-    /// Render the compact parallel-lane tab pills at the top of the panel when 2+ lanes have attention or live work.
+    fn lane_exchanges_for(&self, lane: &str) -> Vec<Exchange> {
+        let from_main: Vec<Exchange> = self.exchanges.borrow().iter().filter(|ex| ex.lane == lane).cloned().collect();
+        if !from_main.is_empty() {
+            return from_main;
+        }
+        self.lane_exchanges.borrow().get(lane).cloned().unwrap_or_default()
+    }
+
+    fn current_step_lane(&self) -> Option<String> {
+        self.live_lane
+            .borrow()
+            .clone()
+            .or_else(|| self.selected_lane.borrow().clone())
+            .or_else(|| self.shown_lane.borrow().clone())
+            .or_else(|| self.exchanges.borrow().last().map(|ex| ex.lane.clone()))
+    }
+
+    fn current_exchange(&self) -> Option<Exchange> {
+        let at = self.at.get()?;
+        let lane = self.current_step_lane()?;
+        self.lane_exchanges_for(&lane).get(at).cloned()
+    }
+
+    /// Render the compact thread tab pills + `+` button at the top of the panel when 2+ threads are open
+    /// and a thread (or multi-lane attention) is on screen.
     fn render_lane_tabs(self: &Rc<Self>) {
         let current = self.viewing_lane();
         let live_lane = self.live_lane.borrow().clone();
-        let tabs = attention_tabs(
-            &self.session_lanes.borrow(),
-            &self.active_lanes.borrow(),
-            &self.unread_lanes.borrow(),
-            &self.exchanges.borrow(),
-            current.as_deref(),
-            live_lane.as_deref(),
-        );
+        let active_lanes = self.active_lanes.borrow();
+        let unread_lanes = self.unread_lanes.borrow();
+        let open_lanes = self.open_lanes.borrow();
+        let panel_active = !self.has_disambig()
+            && (self.at.get().is_some()
+                || live_lane.is_some()
+                || self.shown_lane.borrow().is_some()
+                || self.selected_lane.borrow().is_some()
+                || self.has_question()
+                || active_lanes.len() + unread_lanes.len() >= 2);
+        let tabs = if panel_active {
+            attention_tabs(
+                &self.session_lanes.borrow(),
+                &active_lanes,
+                &unread_lanes,
+                &open_lanes,
+                &self.exchanges.borrow(),
+                current.as_deref(),
+                live_lane.as_deref(),
+            )
+        } else {
+            Vec::new()
+        };
+        drop((active_lanes, unread_lanes, open_lanes));
         if *self.lane_tabs_shown.borrow() == tabs {
             return;
         }
@@ -2744,11 +3014,101 @@ impl Bar {
             });
             self.lane_tabs.append(&button);
         }
+        if !tabs.is_empty() {
+            let new_btn = gtk::Button::builder()
+                .label("+")
+                .css_classes(["bar-lane-tab", "bar-lane-new"])
+                .tooltip_text("New conversation (Ctrl+N)")
+                .focus_on_click(false)
+                .build();
+            new_btn.update_property(&[Property::Label("New conversation")]);
+            let this = Rc::downgrade(self);
+            new_btn.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.new_chat();
+                }
+            });
+            self.lane_tabs.append(&new_btn);
+        }
         self.lane_tabs.set_visible(!tabs.is_empty());
         *self.lane_tabs_shown.borrow_mut() = tabs;
     }
 
-    /// Switch the panel to a parallel lane, marking only that lane read if it has a settled unread reply/error.
+    /// Rotate through open/active conversation threads via `Ctrl+Tab`/`Ctrl+Shift+Tab` or `Alt+Up`/`Alt+Down`.
+    fn rotate_lane(self: &Rc<Self>, delta: isize) {
+        let current = self.viewing_lane();
+        let live_lane = self.live_lane.borrow().clone();
+        let order = rotatable_lanes(
+            &self.session_lanes.borrow(),
+            &self.active_lanes.borrow(),
+            &self.unread_lanes.borrow(),
+            &self.open_lanes.borrow(),
+            current.as_deref(),
+            live_lane.as_deref(),
+        );
+        if order.is_empty() {
+            return;
+        }
+        let target = match current.as_deref().and_then(|cur| order.iter().position(|id| id == cur)) {
+            Some(idx) if order.len() >= 2 => {
+                let len = order.len() as isize;
+                let next = (idx as isize + delta).rem_euclid(len) as usize;
+                order[next].clone()
+            }
+            Some(_) => return,
+            None => {
+                if delta < 0 {
+                    order.last().cloned().unwrap()
+                } else {
+                    order[0].clone()
+                }
+            }
+        };
+        self.select_lane(&target);
+    }
+
+    /// Fetch an older open lane's history on demand when it is absent from the global recent transcript cache.
+    fn fetch_and_show_older_lane(self: &Rc<Self>, lane: String) {
+        let this = self.clone();
+        let machine = self.machine.borrow().clone();
+        glib::spawn_future_local(async move {
+            match api::fetch_lane_transcript(lane.clone(), PAGE).await {
+                Ok(page) => {
+                    if *this.machine.borrow() != machine {
+                        return;
+                    }
+                    let active_for_lane: Vec<Running> = this.active_lanes.borrow().iter().filter(|r| r.lane == lane).cloned().collect();
+                    let exs = exchanges_of(&page, &active_for_lane);
+                    if exs.is_empty() {
+                        if this.selected_lane.borrow().as_deref() == Some(lane.as_str()) {
+                            this.set_note("No messages in this thread yet.", false);
+                            this.shape();
+                        }
+                        return;
+                    }
+                    let last_idx = exs.len() - 1;
+                    let last_ex = exs[last_idx].clone();
+                    this.lane_exchanges.borrow_mut().insert(lane.clone(), exs);
+                    if this.selected_lane.borrow().as_deref() == Some(lane.as_str()) && this.live.borrow().is_none() {
+                        this.at.set(Some(last_idx));
+                        *this.shown_lane.borrow_mut() = Some(lane.clone());
+                        this.seen.set(true);
+                        this.present(&last_ex);
+                        this.render_lane_tabs();
+                        this.shape();
+                    }
+                }
+                Err(err) => {
+                    if this.selected_lane.borrow().as_deref() == Some(lane.as_str()) {
+                        this.note(&err, true);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Switch the panel to a conversation thread, keeping it selected across subsequent turns and marking only
+    /// that thread read if it has a settled unread reply/error.
     fn select_lane(self: &Rc<Self>, lane: &str) {
         if self.live.borrow().is_some() {
             if self.live_lane.borrow().as_deref() == Some(lane) {
@@ -2756,24 +3116,35 @@ impl Bar {
             }
             self.detach_live();
         }
-        let target = {
-            let exchanges = self.exchanges.borrow();
-            exchanges.iter().rposition(|ex| ex.lane == lane).map(|idx| (idx, exchanges[idx].clone()))
-        };
-        let Some((idx, exchange)) = target else {
-            *self.pending_lane.borrow_mut() = Some(lane.to_string());
-            let this = self.clone();
-            glib::spawn_future_local(async move { this.settle().await });
+        self.clear_disambig();
+        let lane_exs = self.lane_exchanges_for(lane);
+        let Some((idx, exchange)) = lane_exs.last().cloned().map(|ex| (lane_exs.len() - 1, ex)) else {
+            *self.selected_lane.borrow_mut() = Some(lane.to_string());
+            *self.shown_lane.borrow_mut() = Some(lane.to_string());
+            self.at.set(None);
+            self.seen.set(true);
+            let title = self.open_lanes.borrow().iter().find(|o| o.lane == lane).map(|o| o.title.clone()).unwrap_or_else(|| lane.to_string());
+            self.set_label(&self.asked, &format_asked_display(&title));
+            self.set_segments(&[], false);
+            self.set_note("Loading thread…", false);
+            self.render_lane_tabs();
+            self.shape();
+            self.fetch_and_show_older_lane(lane.to_string());
             return;
         };
         self.at.set(Some(idx));
         *self.shown_lane.borrow_mut() = Some(lane.to_string());
-        *self.pinned_lane.borrow_mut() = Some(lane.to_string());
+        *self.selected_lane.borrow_mut() = Some(lane.to_string());
         self.seen.set(true);
-        self.options.set_visible(false);
-        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
         self.set_note("", false);
         self.present(&exchange);
+        let lane_q = self.active_lanes.borrow().iter().find(|r| r.lane == lane).and_then(|r| r.question.clone().map(|q| (q, r.drafts.clone())));
+        if let Some((question, drafts)) = lane_q {
+            self.show_question(question);
+            self.set_drafts(drafts);
+        } else {
+            self.clear_question();
+        }
         let mark_body = if !exchange.running {
             self.unread_lanes.borrow().iter().find(|u| u.lane == lane).map(|u| json!({ "lane": lane, "readThrough": u.updated_at }))
         } else {
@@ -2792,10 +3163,9 @@ impl Bar {
         }
     }
 
-    /// The lane id of the currently stepped-to exchange if it is still running in the background.
+    /// The lane id of the currently viewed exchange if it is still running in the background.
     fn viewed_running_lane(&self) -> Option<String> {
-        let at = self.at.get()?;
-        self.exchanges.borrow().get(at).filter(|ex| ex.running).map(|ex| ex.lane.clone())
+        self.current_exchange().filter(|ex| ex.running).map(|ex| ex.lane)
     }
 
     /// An exchange of the conversation on screen: what was asked and either its live status (while running)
@@ -2985,29 +3355,39 @@ impl Bar {
     fn shape(&self) {
         let live = self.live.borrow().is_some();
         let asking = self.has_question();
+        let disambig = self.has_disambig();
         let options_visible = self.options.get_visible();
         let multi_select = self.is_multi_select();
-        let turns = self.exchanges.borrow().len();
+        let lane_turns = self.current_step_lane().map_or(0, |lane| self.lane_exchanges_for(&lane).len());
         let at = self.at.get();
+        let open_count = rotatable_lanes(
+            &self.session_lanes.borrow(),
+            &self.active_lanes.borrow(),
+            &self.unread_lanes.borrow(),
+            &self.open_lanes.borrow(),
+            self.viewing_lane().as_deref(),
+            self.live_lane.borrow().as_deref(),
+        )
+        .len();
 
         // Prompt footer: active model on the left, one non-obvious cue + dictation mic on the right.
         let viewing_running = self.viewed_running_lane().is_some();
-        let hint = prompt_hint(live, viewing_running, options_visible, multi_select, turns, at, self.running_count.get());
+        let hint = prompt_hint(live, viewing_running, options_visible, multi_select, disambig, lane_turns, at, self.running_count.get(), open_count);
         self.set_label(&self.hints, &hint);
         self.model.set_visible(!self.model.text().is_empty());
         self.prompt_meta
             .set_visible(self.model.get_visible() || self.hints.get_visible() || self.microphone.is_some() || self.capture_button.is_some());
 
-        // Answer panel footer: turn counter on the left while stepping, Copy button on the right on settled answers.
-        let counter = turn_counter(at, turns);
+        // Answer panel footer: per-thread turn counter on the left while stepping, Copy button on the right on settled answers.
+        let counter = turn_counter(at, lane_turns);
         self.set_label(&self.turn_counter, &counter);
-        let can_copy = !live && !viewing_running && !asking && !options_visible && !self.copyable.borrow().trim().is_empty();
+        let can_copy = !live && !viewing_running && !asking && !disambig && !options_visible && !self.copyable.borrow().trim().is_empty();
         self.copy_button.set_visible(can_copy);
         self.panel_footer.set_visible(self.turn_counter.get_visible() || can_copy);
 
         // The ghost is the widget's colours: urgent red while asking, yellow and breathing while working.
-        omui::set_class(&self.ghost, "asking", asking);
-        omui::set_class(&self.ghost, "working", (live || self.running_count.get() > 0) && !asking);
+        omui::set_class(&self.ghost, "asking", asking || disambig);
+        omui::set_class(&self.ghost, "working", (live || self.running_count.get() > 0) && !asking && !disambig);
         // A failure looks like one: what went wrong, on screen now or as the turn left it.
         omui::set_class(&self.panel, "failed", self.is_failed());
         let any = [
@@ -3294,20 +3674,28 @@ impl Bar {
         self.tell();
     }
 
-    /// Display exchange `to`, pin its lane for a follow-up reply, and keep `/api/events` SSE subscribed.
-    fn show_step(self: &Rc<Self>, to: usize, trigger_settle: bool) {
-        let Some(exchange) = self.exchanges.borrow().get(to).cloned() else { return };
+    /// Display turn `to` within `lane`, keep `lane` selected for subsequent turns, and keep `/api/events` SSE subscribed.
+    fn show_step(self: &Rc<Self>, lane: &str, to: usize, trigger_settle: bool) {
+        let lane_exs = self.lane_exchanges_for(lane);
+        let Some(exchange) = lane_exs.get(to).cloned() else { return };
         let is_running = exchange.running;
         self.at.set(Some(to));
-        *self.shown_lane.borrow_mut() = Some(exchange.lane.clone());
-        *self.pinned_lane.borrow_mut() = Some(exchange.lane.clone());
+        *self.shown_lane.borrow_mut() = Some(lane.to_string());
+        *self.selected_lane.borrow_mut() = Some(lane.to_string());
         self.seen.set(true);
         self.set_steps(&[]);
-        self.clear_question();
-        self.options.set_visible(false);
-        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+        self.clear_disambig();
         self.set_note("", false);
         self.present(&exchange);
+        let lane_q = is_running
+            .then(|| self.active_lanes.borrow().iter().find(|r| r.lane == lane).and_then(|r| r.question.clone().map(|q| (q, r.drafts.clone()))))
+            .flatten();
+        if let Some((question, drafts)) = lane_q {
+            self.show_question(question);
+            self.set_drafts(drafts);
+        } else {
+            self.clear_question();
+        }
         self.render_lane_tabs();
         self.shape();
         if trigger_settle || is_running {
@@ -3317,21 +3705,25 @@ impl Bar {
         }
     }
 
-    /// Back (`-1`) or on (`1`) one exchange. Past the last is the conversation's end again: nothing but the prompt.
-    /// Stepping back while a turn streams live detaches the foreground stream (leaving the turn running on `ghostd`)
-    /// so the owner can browse earlier turns and step Down back into the running turn anytime.
+    /// Back (`-1`) or on (`1`) one turn strictly within the current conversation (never jumping across threads).
+    /// Past the last turn clears back to a fresh unpinned composer. Stepping back while a turn streams live
+    /// detaches the foreground stream (leaving the turn running on `ghostd`) so the owner can browse earlier
+    /// turns of this thread and step Down back to the running turn anytime.
     fn step(self: &Rc<Self>, by: isize) {
-        let detached_live = if self.live.borrow().is_some() {
+        let (detached_live, detached_lane) = if self.live.borrow().is_some() {
             if by >= 0 {
                 return;
             }
-            if self.exchanges.borrow().is_empty() {
+            let lane = self.live_lane.borrow().clone().or_else(|| self.shown_lane.borrow().clone()).unwrap_or_else(|| "main".to_string());
+            if self.lane_exchanges_for(&lane).is_empty() {
                 if self.last_transcript.borrow().is_some() {
                     return;
                 }
                 self.detach_live();
                 self.set_steps(&[]);
                 self.clear_question();
+                *self.shown_lane.borrow_mut() = Some(lane.clone());
+                *self.selected_lane.borrow_mut() = Some(lane.clone());
                 if self.running_count.get() == 0 {
                     self.running_count.set(1);
                 }
@@ -3339,14 +3731,15 @@ impl Bar {
                 glib::spawn_future_local(async move {
                     this.settle().await;
                     if this.live.borrow().is_none() && this.at.get().is_none() {
-                        let count = this.exchanges.borrow().len();
-                        let target = match this.exchanges.borrow().last() {
+                        let lane_exs = this.lane_exchanges_for(&lane);
+                        let count = lane_exs.len();
+                        let target = match lane_exs.last() {
                             Some(last) if last.running && count >= 2 => Some(count - 2),
                             Some(_) => count.checked_sub(1),
                             None => None,
                         };
                         if let Some(idx) = target {
-                            this.show_step(idx, false);
+                            this.show_step(&lane, idx, false);
                         }
                     }
                 });
@@ -3358,27 +3751,31 @@ impl Bar {
             if self.running_count.get() == 0 {
                 self.running_count.set(1);
             }
-            true
+            (true, Some(lane))
         } else {
-            false
+            (false, None)
         };
-        let count = self.exchanges.borrow().len();
-        // From the conversation's end, back is its last exchange — unless the last exchange is a running/asking turn
-        // already displayed on screen and an earlier exchange exists, in which case one keypress steps right before it.
+        let Some(lane) = detached_lane.or_else(|| self.current_step_lane()) else { return };
+        let lane_exs = self.lane_exchanges_for(&lane);
+        let count = lane_exs.len();
+        // From the end of a thread, Up opens its latest turn — unless that latest turn is ALREADY visible on screen
+        // and an earlier turn exists in this same thread, in which case one Up steps straight to the prior turn.
         let to = match self.at.get() {
             Some(at) => at.checked_add_signed(by),
             None if by < 0 => {
-                let showing_last_running = !detached_live
+                let showing_last = !detached_live
                     && count >= 2
-                    && self.exchanges.borrow().last().is_some_and(|last| {
-                        last.running && self.shown_lane.borrow().as_deref() == Some(last.lane.as_str()) && self.asked.text().as_str() == last.asked
+                    && lane_exs.last().is_some_and(|last| {
+                        self.shown_lane.borrow().as_deref() == Some(last.lane.as_str())
+                            && !self.asked.text().is_empty()
+                            && self.asked.text().as_str() == format_asked_display(&last.asked)
                     });
-                if showing_last_running { Some(count - 2) } else { count.checked_sub(1) }
+                if showing_last { Some(count - 2) } else { count.checked_sub(1) }
             }
             None => None,
         };
         match to.filter(|to| *to < count) {
-            Some(to) => self.show_step(to, detached_live),
+            Some(to) => self.show_step(&lane, to, detached_live),
             None if by > 0 && self.at.get().is_some() => self.clear(),
             None => {}
         }
@@ -3417,6 +3814,7 @@ impl Bar {
             api::SettleResult::Wanting => {
                 self.stop_events();
                 *self.transcript_cache.borrow_mut() = None;
+                self.lane_exchanges.borrow_mut().clear();
                 if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
                     return;
                 }
@@ -3432,6 +3830,9 @@ impl Bar {
         };
         if self.settle_gen.get() != ticket || self.live.borrow().is_some() {
             return;
+        }
+        if *self.machine.borrow() != settled.machine {
+            self.lane_exchanges.borrow_mut().clear();
         }
         *self.machine.borrow_mut() = settled.machine.clone();
         // A ghost here whose models are all signed out or missing: the ways in, while nothing else is on screen.
@@ -3475,8 +3876,10 @@ impl Bar {
         };
         let active_lanes = active_lanes_of(settled.conversation.as_ref());
         let unread_lanes = unread_lanes_of(settled.conversation.as_ref());
+        let open_lanes = open_lanes_of(settled.conversation.as_ref());
         *self.active_lanes.borrow_mut() = active_lanes.clone();
         *self.unread_lanes.borrow_mut() = unread_lanes.clone();
+        *self.open_lanes.borrow_mut() = open_lanes.clone();
         if self.window.is_visible() && !self.away.get() {
             let mut session = self.session_lanes.borrow_mut();
             for running in &active_lanes {
@@ -3500,26 +3903,36 @@ impl Bar {
             last_entry_id,
             active: active_lanes.clone(),
             unread: unread_lanes.clone(),
+            open: open_lanes.clone(),
         };
         let mut updated_exchanges = false;
         if self.last_transcript.borrow().as_ref() != Some(&transcript_key) {
-            let prev_anchor =
-                self.at.get().and_then(|at| self.exchanges.borrow().get(at).map(|ex| (ex.id.clone(), ex.lane.clone(), ex.asked.clone())));
+            let prev_anchor = self.current_exchange().map(|ex| (ex.id, ex.lane, ex.asked));
             let next = exchanges_of(&transcript, &active_lanes);
-            if let Some((prev_id, prev_lane, prev_asked)) = prev_anchor {
-                self.at.set(relocate_exchange(&next, &prev_id, &prev_lane, &prev_asked));
-            }
             *self.exchanges.borrow_mut() = next;
+            // Drop cached older-lane entries if the global recent page now holds fresh messages for them.
+            {
+                let present_lanes: HashSet<String> = self.exchanges.borrow().iter().map(|ex| ex.lane.clone()).collect();
+                self.lane_exchanges.borrow_mut().retain(|lane, _| !present_lanes.contains(lane));
+            }
+            if let Some((prev_id, prev_lane, prev_asked)) = prev_anchor {
+                let lane_exs = self.lane_exchanges_for(&prev_lane);
+                self.at.set(relocate_exchange(&lane_exs, &prev_id, &prev_lane, &prev_asked));
+            }
             *self.last_transcript.borrow_mut() = Some(transcript_key);
             updated_exchanges = true;
         }
         let live_question = settled.conversation.as_ref().and_then(|c| OwnerQuestion::from_json(&c["question"]));
         let bg_running = settled.conversation.as_ref().and_then(|c| c["runningCount"].as_u64()).unwrap_or(0) as usize;
         self.running_count.set(bg_running);
-        // Keep a stepped-to exchange live (e.g. a still-running background turn updating its doing line or finishing).
-        if updated_exchanges && let Some(at) = self.at.get() {
-            let current = self.exchanges.borrow().get(at).cloned();
-            if let Some(exchange) = current {
+        if self.has_disambig() {
+            self.shape();
+            self.ensure_events();
+            return;
+        }
+        // Keep a viewed exchange live (e.g. a still-running background turn updating its doing line or finishing).
+        if updated_exchanges && self.at.get().is_some() {
+            if let Some(exchange) = self.current_exchange() {
                 self.present(&exchange);
             } else {
                 self.clear();
@@ -3533,21 +3946,14 @@ impl Bar {
         let shown_latest = !self.live_segments.borrow().is_empty() || self.status.has_css_class("error");
         let mut mark_read_body: Option<(Option<String>, Option<String>)> = None;
 
-        let q_lane = live_question
-            .as_ref()
-            .and_then(|question| active_lanes.iter().find(|r| r.question_id.as_deref() == Some(question.id.as_str())).map(|r| r.lane.as_str()));
-        let browsing_other_exchange =
-            self.at.get().is_some_and(|idx| self.exchanges.borrow().get(idx).is_some_and(|ex| !ex.running || q_lane.is_some_and(|ql| ex.lane != ql)));
-
+        // 1. Resolve explicit `--lane` / hover-menu click BEFORE deciding which lane's question to show,
+        //    so another lane's open question never flashes over the thread the owner clicked.
         if let Some(target_lane) = pending_lane {
-            let found = {
-                let exchanges = self.exchanges.borrow();
-                exchanges.iter().rposition(|ex| ex.lane == target_lane).map(|idx| (idx, exchanges[idx].clone()))
-            };
-            if let Some((idx, exchange)) = found {
-                self.at.set(Some(idx));
-                *self.shown_lane.borrow_mut() = Some(target_lane.clone());
-                *self.pinned_lane.borrow_mut() = Some(target_lane.clone());
+            *self.selected_lane.borrow_mut() = Some(target_lane.clone());
+            *self.shown_lane.borrow_mut() = Some(target_lane.clone());
+            let lane_exs = self.lane_exchanges_for(&target_lane);
+            if let Some(exchange) = lane_exs.last().cloned() {
+                self.at.set(Some(lane_exs.len() - 1));
                 self.seen.set(true);
                 self.present(&exchange);
                 if visible_now
@@ -3556,26 +3962,19 @@ impl Bar {
                 {
                     mark_read_body = Some((Some(target_lane), Some(u.updated_at.clone())));
                 }
-            }
-        } else if !browsing_other_exchange && live_question.is_some() {
-            // Show the asking lane's prompt and any partial reply/work above the question so the owner always has context.
-            let exchange = {
-                let exchanges = self.exchanges.borrow();
-                q_lane.and_then(|l| exchanges.iter().rfind(|ex| ex.lane == l)).or_else(|| exchanges.last()).cloned()
-            };
-            let needs_context = self.asked.text().is_empty() || (q_lane.is_some() && self.shown_lane.borrow().as_deref() != q_lane);
-            if let Some(ex) = exchange {
-                if needs_context {
-                    *self.shown_lane.borrow_mut() = Some(ex.lane.clone());
-                    self.set_label(&self.asked, &ex.asked);
-                    self.seen.set(true);
-                }
-                self.set_segments(&ex.segments, true);
+            } else {
+                self.at.set(None);
+                self.seen.set(true);
+                let title = open_lanes.iter().find(|o| o.lane == target_lane).map(|o| o.title.as_str()).unwrap_or(&target_lane);
+                self.set_label(&self.asked, &format_asked_display(title));
+                self.set_segments(&[], false);
+                self.set_note("Loading thread…", false);
+                self.fetch_and_show_older_lane(target_lane);
             }
         } else if let Some(live_lane) = finished_live_lane {
             *self.shown_lane.borrow_mut() = Some(live_lane.clone());
             // Sync finalized segments & sources from the settled transcript without collapsing expanded work rows.
-            if let Some(ex) = self.exchanges.borrow().iter().rfind(|ex| ex.lane == live_lane && !ex.running).cloned()
+            if let Some(ex) = self.lane_exchanges_for(&live_lane).into_iter().rev().find(|ex| !ex.running)
                 && !ex.segments.is_empty()
             {
                 self.set_segments(&ex.segments, true);
@@ -3588,11 +3987,33 @@ impl Bar {
                     mark_read_body = Some((Some(live_lane), read_through.clone()));
                 }
             }
-        } else if !suppress && unread && self.at.get().is_none() && !shown_latest {
+        } else if !suppress && self.at.get().is_none() && self.selected_lane.borrow().is_none() && live_question.is_some() {
+            // Fresh summon while a background turn is asking: show the asking lane's context and pin `at`
+            // onto its running exchange so Ctrl+C stops it and answering keeps tracking it.
+            let q_lane = live_question
+                .as_ref()
+                .and_then(|question| active_lanes.iter().find(|r| r.question_id() == Some(question.id.as_str())).map(|r| r.lane.as_str()));
+            let target_lane = q_lane.map(str::to_string).or_else(|| self.exchanges.borrow().last().map(|ex| ex.lane.clone()));
+            if let Some(lane) = target_lane {
+                let lane_exs = self.lane_exchanges_for(&lane);
+                if let Some(ex) = lane_exs.last().cloned() {
+                    let needs_context = self.asked.text().is_empty() || self.shown_lane.borrow().as_deref() != Some(lane.as_str());
+                    if needs_context {
+                        *self.shown_lane.borrow_mut() = Some(lane);
+                        self.set_label(&self.asked, &format_asked_display(&ex.asked));
+                        self.seen.set(true);
+                    }
+                    if ex.running {
+                        self.at.set(Some(lane_exs.len() - 1));
+                    }
+                    self.set_segments(&ex.segments, true);
+                }
+            }
+        } else if !suppress && unread && self.at.get().is_none() && self.selected_lane.borrow().is_none() && !shown_latest {
             // Summoned to an unread reply or failure (ordered by completion time, preferring settled lanes over running-only).
             let pick_unread = unread_lanes.iter().find(|u| !active_lanes.iter().any(|r| r.lane == u.lane)).or_else(|| unread_lanes.first());
             let chosen = pick_unread
-                .and_then(|u| self.exchanges.borrow().iter().rfind(|ex| ex.lane == u.lane).cloned().map(|ex| (ex, Some(u.clone()))))
+                .and_then(|u| self.lane_exchanges_for(&u.lane).into_iter().last().map(|ex| (ex, Some(u.clone()))))
                 .or_else(|| self.exchanges.borrow().last().cloned().map(|ex| (ex, None)));
             if let Some((exchange, unread_info)) = chosen {
                 self.present(&exchange);
@@ -3603,8 +4024,8 @@ impl Bar {
                     mark_read_body = Some((Some(exchange.lane), rt));
                 }
             }
-        } else if visible_now && let Some(at) = self.at.get() {
-            if let Some(ex) = self.exchanges.borrow().get(at).cloned()
+        } else if visible_now && self.at.get().is_some() {
+            if let Some(ex) = self.current_exchange()
                 && !ex.running
                 && let Some(u) = unread_lanes.iter().find(|u| u.lane == ex.lane)
             {
@@ -3618,19 +4039,34 @@ impl Bar {
             mark_read_body = Some((Some(lane), Some(u.updated_at.clone())));
         }
 
-        // A live mid-turn `ask_question` waiting from another client: present it right in the bar unless the owner
-        // explicitly stepped onto a different exchange to read earlier history.
-        if !browsing_other_exchange && let Some(question) = live_question {
-            let q_drafts = q_lane
-                .and_then(|ql| active_lanes.iter().find(|r| r.lane == ql))
-                .or_else(|| active_lanes.first())
-                .map(|r| r.drafts.clone())
-                .unwrap_or_default();
+        // 2. Per-lane question lookup: when viewing a specific lane, ONLY show that lane's own question
+        //    (so a 2nd asking lane works when selected, and another lane's question never flashes over an idle thread).
+        let explicit_view = self.at.get().is_some() || self.selected_lane.borrow().is_some();
+        let view_lane = self.viewing_lane();
+        let lane_question = if explicit_view {
+            view_lane
+                .as_deref()
+                .and_then(|lane| active_lanes.iter().find(|r| r.lane == lane).and_then(|r| r.question.clone().map(|q| (q, r.drafts.clone()))))
+        } else if !suppress {
+            live_question.map(|q| {
+                let drafts = active_lanes
+                    .iter()
+                    .find(|r| r.question_id() == Some(q.id.as_str()))
+                    .or_else(|| active_lanes.first())
+                    .map(|r| r.drafts.clone())
+                    .unwrap_or_default();
+                (q, drafts)
+            })
+        } else {
+            None
+        };
+
+        if let Some((question, drafts)) = lane_question {
             self.show_question(question);
-            self.set_drafts(q_drafts);
+            self.set_drafts(drafts);
         } else {
             self.clear_question();
-            let quiet = self.live.borrow().is_none() && self.at.get().is_none() && !self.is_failed();
+            let quiet = self.live.borrow().is_none() && self.at.get().is_none() && self.selected_lane.borrow().is_none() && !self.is_failed();
             if !ways.is_empty() && quiet {
                 self.offer_ways(NONE_ANSWERS, ways);
             } else if ways.is_empty() && self.status.text() == NONE_ANSWERS {
@@ -3803,8 +4239,12 @@ impl Bar {
         self.options.set_visible(!labels.is_empty() || multi_select);
         *self.offered.borrow_mut() = labels;
         self.choice.set(0);
-        self.choose(0);
-        self.entry.set_text("");
+        // Never wipe text the owner is already typing when a background `settle()` reveals an open question.
+        if self.entry.text().is_empty() {
+            self.choose(0);
+        } else {
+            self.choose(isize::MAX);
+        }
         self.entry.set_placeholder_text(Some(ANSWER));
         if !self.away.get() {
             self.entry.set_visible(true);
@@ -3873,8 +4313,26 @@ impl Bar {
         self.record_step_answer(values, other);
     }
 
+    /// Resolve which lane owns the currently active `ask_question` elicitation.
+    fn active_question_lane(&self) -> Option<String> {
+        let qid = self.active_question.borrow().as_ref().map(|lq| lq.question.id.clone())?;
+        self.active_lanes
+            .borrow()
+            .iter()
+            .find(|r| r.question_id() == Some(qid.as_str()))
+            .map(|r| r.lane.clone())
+            .or_else(|| self.live_lane.borrow().clone())
+            .or_else(|| self.shown_lane.borrow().clone())
+    }
+
     /// Record the answer for the current question step and either advance to the next question or submit all answers.
     fn record_step_answer(self: &Rc<Self>, selected: Vec<String>, other: Option<String>) {
+        let answering_lane = self.active_question_lane();
+        // Capture and immediately clear the prompt text so a typed response never lingers while Ghost works.
+        let typed_draft = (!self.entry.text().is_empty()).then(|| self.entry.text().to_string());
+        if typed_draft.is_some() {
+            self.entry.set_text("");
+        }
         let submission = {
             let mut active = self.active_question.borrow_mut();
             let Some(lq) = active.as_mut() else { return };
@@ -3896,12 +4354,12 @@ impl Bar {
             }
         };
         match submission {
-            Some(payload) => self.submit_answer(payload),
+            Some(payload) => self.submit_answer(payload, typed_draft, answering_lane),
             None => self.render_question_step(),
         }
     }
 
-    fn submit_answer(self: &Rc<Self>, payload: Value) {
+    fn submit_answer(self: &Rc<Self>, payload: Value, typed_draft: Option<String>, answering_lane: Option<String>) {
         if self.busy_answer.replace(true) {
             return;
         }
@@ -3918,18 +4376,26 @@ impl Bar {
                     let still_waiting = this.active_question.borrow().as_ref().is_some_and(|lq| lq.question.id == answered_id);
                     if still_waiting {
                         let summary = body["summary"].as_str().unwrap_or_default().to_string();
-                        this.finish_answered(&summary);
+                        this.finish_answered(&summary, answering_lane.as_deref());
                         if !owned_turn && this.live.borrow().is_none() {
                             this.settle().await;
                         }
                     }
                 }
-                Err(error) => this.note(&error, true),
+                Err(error) => {
+                    if let Some(draft) = typed_draft
+                        && this.entry.text().is_empty()
+                    {
+                        this.entry.set_text(&draft);
+                        this.entry.set_position(-1);
+                    }
+                    this.note(&error, true);
+                }
             }
         });
     }
 
-    fn finish_answered(self: &Rc<Self>, summary: &str) {
+    fn finish_answered(self: &Rc<Self>, summary: &str, answering_lane: Option<&str>) {
         self.clear_question();
         let streaming = self.live.borrow().is_some();
         if !summary.is_empty() {
@@ -3967,8 +4433,17 @@ impl Bar {
                 };
                 self.set_segments(&snapshot, true);
             } else {
-                // Background turn answered from this bar: show the answered step without polluting `live_segments`
-                // so `settle()` still displays the completed reply when the turn finishes.
+                // Background turn answered from this bar: show the answered step without polluting `live_segments`,
+                // keep the answering lane selected and `at` pinned onto its running exchange so Ctrl+C stops it
+                // and `lane-progress` / `conversation-updated` SSE events stream live until it finishes.
+                if let Some(lane) = answering_lane.map(str::to_string).or_else(|| self.shown_lane.borrow().clone()) {
+                    *self.shown_lane.borrow_mut() = Some(lane.clone());
+                    *self.selected_lane.borrow_mut() = Some(lane.clone());
+                    let lane_exs = self.lane_exchanges_for(&lane);
+                    if let Some(idx) = lane_exs.iter().rposition(|ex| ex.running).or_else(|| lane_exs.len().checked_sub(1)) {
+                        self.at.set(Some(idx));
+                    }
+                }
                 let step = WorkStep {
                     id: String::new(),
                     kind: WorkKind::Ask,
@@ -3980,14 +4455,158 @@ impl Bar {
                 self.set_segments(&[AnswerSegment::Work(vec![step])], true);
             }
         }
-        if streaming {
-            self.set_note("Thinking…", false);
-            self.sent();
-        } else {
-            self.set_note("", false);
+        self.set_note("Thinking…", false);
+        if !self.away.get() {
+            self.entry.set_visible(true);
+            self.entry.grab_focus_without_selecting();
         }
+        if !streaming {
+            self.ensure_events();
+        }
+        self.render_lane_tabs();
         self.shape();
         self.tell();
+    }
+
+    /// Show the inline `"Which conversation?"` disambiguation chips when `ghostd` could not route with high confidence.
+    fn show_disambiguation(
+        self: &Rc<Self>,
+        prompt: String,
+        display_prompt: String,
+        audit_id: String,
+        options: Vec<DisambigOption>,
+        restore_lane: Option<String>,
+    ) {
+        self.actions.borrow_mut().clear();
+        self.clear_question();
+        if self.live.borrow().is_none() {
+            self.set_cards(&[], &[]);
+            self.set_steps(&[]);
+            self.set_queue("", &[], &[]);
+            self.set_segments(&[], false);
+            self.set_label(&self.asked, &format_asked_display(&display_prompt));
+        }
+        self.set_note("", false);
+        self.set_label(&self.question_step, "");
+        self.set_label(&self.question_label, "Which conversation?");
+        self.question_header.set_visible(true);
+
+        omui::clear(&self.options);
+        let mut labels = Vec::with_capacity(options.len());
+        for (index, opt) in options.iter().enumerate() {
+            labels.push(opt.title.clone());
+            let make_line = |text: &str| gtk::Label::builder().label(text).xalign(0.0).wrap(true).wrap_mode(gtk::pango::WrapMode::WordChar).build();
+            let words = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            words.append(&make_line(&opt.title));
+            if let Some(sub) = disambig_subtitle(opt) {
+                let meaning = make_line(&sub);
+                meaning.add_css_class("bar-option-meaning");
+                words.append(&meaning);
+            }
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+            row.set_valign(gtk::Align::Center);
+            let badge = if opt.lane == "new" && index >= NUMBERED {
+                Some("N".to_string())
+            } else if index < NUMBERED {
+                Some((index + 1).to_string())
+            } else {
+                None
+            };
+            if let Some(key_text) = badge {
+                let number = gtk::Label::builder().label(&key_text).valign(gtk::Align::Start).css_classes(["bar-option-key"]).build();
+                number.set_accessible_role(gtk::AccessibleRole::Presentation);
+                row.append(&number);
+            }
+            row.append(&words);
+            let button = gtk::Button::builder().child(&row).css_classes(["chip"]).focus_on_click(false).build();
+            button.update_property(&[Property::Label(&opt.title)]);
+            let this = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.pick_disambig(index);
+                }
+            });
+            self.options.append(&button);
+        }
+        self.options.set_visible(!labels.is_empty());
+        *self.offered.borrow_mut() = labels;
+        *self.pending_disambig.borrow_mut() = Some(PendingDisambiguation { prompt, audit_id, options, restore_lane });
+        self.choice.set(0);
+        self.choose_disambig(0);
+        self.entry.set_text("");
+        self.entry.set_placeholder_text(Some("Pick a conversation (1–9, N for new, Esc to edit)"));
+        if !self.away.get() {
+            self.entry.set_visible(true);
+            self.entry.grab_focus_without_selecting();
+        }
+        self.render_lane_tabs();
+        self.shape();
+        self.tell();
+    }
+
+    fn choose_disambig(&self, by: isize) {
+        let count = self.offered.borrow().len();
+        if count == 0 {
+            return;
+        }
+        let on = self.choice.get().saturating_add_signed(by).min(count - 1);
+        self.highlight_option(on);
+    }
+
+    fn pick_disambig_new(self: &Rc<Self>) {
+        let idx = self.pending_disambig.borrow().as_ref().and_then(|p| p.options.iter().position(|o| o.lane == "new"));
+        if let Some(index) = idx {
+            self.pick_disambig(index);
+        }
+    }
+
+    fn pick_disambig(self: &Rc<Self>, index: usize) {
+        let Some(pending) = self.pending_disambig.borrow_mut().take() else { return };
+        let Some(chosen) = pending.options.get(index).cloned() else {
+            *self.pending_disambig.borrow_mut() = Some(pending);
+            return;
+        };
+        self.question_header.set_visible(false);
+        self.set_label(&self.question_step, "");
+        self.set_label(&self.question_label, "");
+        omui::clear(&self.options);
+        self.options.set_visible(false);
+        self.offered.borrow_mut().clear();
+        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+        let audit = (!pending.audit_id.is_empty()).then_some(pending.audit_id);
+        if chosen.lane == "new" {
+            *self.selected_lane.borrow_mut() = None;
+            self.send(pending.prompt, true, None, audit);
+        } else {
+            *self.selected_lane.borrow_mut() = Some(chosen.lane.clone());
+            self.send(pending.prompt, false, Some(chosen.lane), audit);
+        }
+    }
+
+    fn cancel_disambig(self: &Rc<Self>) {
+        let Some(pending) = self.pending_disambig.borrow_mut().take() else { return };
+        self.question_header.set_visible(false);
+        self.set_label(&self.question_step, "");
+        self.set_label(&self.question_label, "");
+        omui::clear(&self.options);
+        self.options.set_visible(false);
+        self.offered.borrow_mut().clear();
+        self.entry.set_placeholder_text(Some(&asking(self.machine.borrow().as_deref())));
+        if self.live.borrow().is_none() {
+            self.set_label(&self.asked, "");
+            self.set_note("", false);
+            if let Some(lane) = pending.restore_lane {
+                self.select_lane(&lane);
+            }
+        }
+        self.entry.set_text(&pending.prompt);
+        if !self.away.get() {
+            self.entry.set_visible(true);
+            self.entry.grab_focus_without_selecting();
+        }
+        self.entry.set_position(-1);
+        self.render_lane_tabs();
+        self.shape();
     }
 
     /// The rows under what is on screen, each a button: the ways in, each doing its `RowAction`.
@@ -4143,6 +4762,10 @@ impl Bar {
     fn choose(&self, by: isize) {
         let prompt = self.offered.borrow().len();
         let on = self.choice.get().saturating_add_signed(by).min(prompt);
+        self.highlight_option(on);
+    }
+
+    fn highlight_option(&self, on: usize) {
         self.choice.set(on);
         let mut button = self.options.first_child();
         let mut index = 0;
@@ -4173,11 +4796,14 @@ impl Bar {
         if let Some(lane) = self.live_lane.borrow().clone() {
             return Some(lane);
         }
+        if let Some(lane) = self.selected_lane.borrow().clone() {
+            return Some(lane);
+        }
         if let Some(lane) = self.shown_lane.borrow().clone() {
             return Some(lane);
         }
-        if let Some(idx) = self.at.get() {
-            return self.exchanges.borrow().get(idx).map(|ex| ex.lane.clone());
+        if let Some(ex) = self.current_exchange() {
+            return Some(ex.lane);
         }
         if self.seen.get() {
             return self.exchanges.borrow().last().map(|ex| ex.lane.clone());
@@ -4194,6 +4820,10 @@ impl Bar {
     }
 
     fn ask(self: &Rc<Self>) {
+        if self.has_disambig() {
+            self.pick_disambig(self.choice.get());
+            return;
+        }
         let prompt = self.entry.text().trim().to_string();
         let has_attachments = !self.attachments.borrow().is_empty();
         if self.has_question() {
@@ -4228,7 +4858,7 @@ impl Bar {
 
     fn submit_prompt(self: &Rc<Self>, prompt: String, aside: bool) {
         if self.attachments.borrow().is_empty() {
-            self.send(prompt, aside);
+            self.send(prompt, aside, None, None);
             return;
         }
         if self.busy_upload.replace(true) {
@@ -4253,7 +4883,7 @@ impl Bar {
                 }
             }
             this.busy_upload.set(false);
-            this.send(compose_prompt_with_attachments(&prompt, &uploaded), aside);
+            this.send(compose_prompt_with_attachments(&prompt, &uploaded), aside, None, None);
         });
     }
 
@@ -4267,6 +4897,7 @@ impl Bar {
         self.live_question_from.set(0);
         self.set_segments(&[], true);
         self.actions.borrow_mut().clear();
+        self.clear_disambig();
         self.clear_question();
         self.seen.set(false);
         self.set_label(&self.asked, &format_asked_display(display_prompt));
@@ -4275,16 +4906,27 @@ impl Bar {
         self.scroll.update_property(&[Property::Label("Answering")]);
     }
 
-    fn send(self: &Rc<Self>, prompt: String, aside: bool) {
+    fn send(self: &Rc<Self>, prompt: String, aside: bool, explicit_lane: Option<String>, audit_id: Option<String>) {
         let explicit_aside = aside || prompt.trim().starts_with("? ");
         let display_prompt = prompt.trim().strip_prefix("? ").map(str::trim_start).filter(|s| !s.is_empty()).unwrap_or(&prompt).to_string();
-        let pinned = self.pinned_lane.borrow_mut().take();
+        if explicit_aside {
+            *self.selected_lane.borrow_mut() = None;
+        }
+        // Keep `selected_lane` persistent across turns when continuing a conversation directly (never `.take()` it).
+        let pinned = if explicit_aside { None } else { explicit_lane.or_else(|| self.selected_lane.borrow().clone()) };
+        let saved_restore_lane = self.shown_lane.borrow().clone().filter(|_| self.at.get().is_some());
         let mut body = json!({ "prompt": prompt });
         if aside {
             body["aside"] = json!(true);
         }
-        if !explicit_aside && let Some(lane) = pinned {
+        if let Some(ref lane) = pinned {
             body["lane"] = json!(lane);
+        }
+        if let Some(ref aid) = audit_id {
+            body["auditId"] = json!(aid);
+        }
+        if !explicit_aside && pinned.is_none() && audit_id.is_none() {
+            body["confirmAmbiguous"] = json!(true);
         }
         if let Some(viewing) = self.viewing_lane() {
             body["viewingLane"] = json!(viewing);
@@ -4330,6 +4972,19 @@ impl Bar {
             loop {
                 match events.try_recv() {
                     Ok(Ok(event)) => {
+                        if event["type"] == "choose_lane" {
+                            let options = disambig_options_of(&event);
+                            if !options.is_empty() {
+                                let aid = event["auditId"].as_str().unwrap_or_default().to_string();
+                                if active_gen.is_some() {
+                                    *this.live.borrow_mut() = None;
+                                } else {
+                                    this.busy_follow_up.set(false);
+                                }
+                                this.show_disambiguation(prompt.clone(), display_prompt.clone(), aid, options, saved_restore_lane.clone());
+                                return glib::ControlFlow::Break;
+                            }
+                        }
                         if event["type"] == "queued" {
                             match active_gen {
                                 None => {
@@ -4476,7 +5131,7 @@ impl Bar {
             "owner_message" => {
                 self.set_cards(&[], &[]);
                 self.set_steps(&[]);
-                self.set_label(&self.asked, event["text"].as_str().unwrap_or_default());
+                self.set_label(&self.asked, &format_asked_display(event["text"].as_str().unwrap_or_default()));
                 self.live_segments.borrow_mut().clear();
                 self.live_question_from.set(0);
                 *self.live_question_said.borrow_mut() = None;
@@ -4609,7 +5264,8 @@ impl Bar {
             "question_answered" => {
                 if self.has_question() {
                     let summary = event["summary"].as_str().unwrap_or_default();
-                    self.finish_answered(summary);
+                    let lane = self.live_lane.borrow().clone();
+                    self.finish_answered(summary, lane.as_deref());
                 }
             }
             // Each prose block starts after any intervening work; back-to-back text blocks separate by a blank line.
@@ -4807,7 +5463,7 @@ mod tests {
             question_said: None,
             parts: Vec::new(),
             drafts: Vec::new(),
-            question_id: None,
+            question: None,
             queued: vec!["And the docs".into()],
             steering: Vec::new(),
         }];
@@ -4893,23 +5549,27 @@ mod tests {
     #[test]
     fn prompt_and_panel_footers_surface_only_contextual_cues() {
         // Fresh empty prompt: no inline key noise.
-        assert_eq!(prompt_hint(false, false, false, false, 0, None, 0), "");
-        // Idle prompt with prior turns: only the non-obvious history cue.
-        assert_eq!(prompt_hint(false, false, false, false, 3, None, 0), "↑ earlier");
-        // While stepping through turns, the panel owns the counter so the prompt stays quiet.
-        assert_eq!(prompt_hint(false, false, false, false, 3, Some(1), 0), "");
+        assert_eq!(prompt_hint(false, false, false, false, false, 0, None, 0, 0), "");
+        // Idle prompt with prior turns: only the non-obvious history cue (and threads shortcut when 2+ open).
+        assert_eq!(prompt_hint(false, false, false, false, false, 3, None, 0, 1), "↑ earlier");
+        assert_eq!(prompt_hint(false, false, false, false, false, 3, None, 0, 2), "↑ earlier · Ctrl+Tab threads");
+        // While stepping through turns, the panel owns the counter; only show thread rotation cue if 2+ open.
+        assert_eq!(prompt_hint(false, false, false, false, false, 3, Some(1), 0, 1), "");
+        assert_eq!(prompt_hint(false, false, false, false, false, 3, Some(1), 0, 2), "Ctrl+Tab threads");
         // Stepping onto a still-running background turn surfaces Ctrl+C stop.
-        assert_eq!(prompt_hint(false, true, false, false, 3, Some(0), 1), "Ctrl+C stop");
-        assert_eq!(prompt_hint(false, true, false, false, 3, Some(0), 2), "1 other running · Ctrl+C stop");
+        assert_eq!(prompt_hint(false, true, false, false, false, 3, Some(0), 1, 1), "Ctrl+C stop");
+        assert_eq!(prompt_hint(false, true, false, false, false, 3, Some(0), 2, 2), "1 other running · Ctrl+C stop");
         // Single-select question / machine picker: option chips carry their own keycaps, even mid-turn.
-        assert_eq!(prompt_hint(false, false, true, false, 3, None, 0), "");
-        assert_eq!(prompt_hint(true, false, true, false, 3, None, 1), "");
+        assert_eq!(prompt_hint(false, false, true, false, false, 3, None, 0, 1), "");
+        assert_eq!(prompt_hint(true, false, true, false, false, 3, None, 1, 1), "");
         // Multi-select question: surface the Space toggle + Enter confirm cue.
-        assert_eq!(prompt_hint(true, false, true, true, 3, None, 1), "Space toggle · Enter confirm");
+        assert_eq!(prompt_hint(true, false, true, true, false, 3, None, 1, 1), "Space toggle · Enter confirm");
+        // Ambiguous routing disambiguation picker surfaces its concise shortcuts.
+        assert_eq!(prompt_hint(false, false, true, false, true, 3, None, 0, 2), "Enter pick · N new · Esc cancel");
         // Mid-turn prompt (follow-up): only Ctrl+C stop, or quiet count when parallel lanes run.
-        assert_eq!(prompt_hint(true, false, false, false, 3, None, 1), "Ctrl+C stop");
-        assert_eq!(prompt_hint(true, false, false, false, 3, None, 2), "1 other running · Ctrl+C stop");
-        assert_eq!(prompt_hint(false, false, false, false, 3, None, 1), "1 running in background");
+        assert_eq!(prompt_hint(true, false, false, false, false, 3, None, 1, 1), "Ctrl+C stop");
+        assert_eq!(prompt_hint(true, false, false, false, false, 3, None, 2, 2), "1 other running · Ctrl+C stop");
+        assert_eq!(prompt_hint(false, false, false, false, false, 3, None, 1, 1), "1 running in background");
 
         // Panel turn counter appears only while stepping through history.
         assert_eq!(turn_counter(None, 3), "");
@@ -4975,7 +5635,7 @@ mod tests {
     }
 
     #[test]
-    fn attention_tabs_only_appear_for_two_or_more_parallel_lanes_and_mark_urgent_vs_working() {
+    fn attention_tabs_include_open_lanes_and_parse_disambiguation_options() {
         let conv = json!({
             "activeLanes": [
                 { "lane": "l3", "asked": "Deploy build", "doing": "Running tests", "question": null, "followUp": [], "steering": [] }
@@ -4983,29 +5643,54 @@ mod tests {
             "unreadLanes": [
                 { "lane": "l2", "title": "Flight check", "preview": "NH848 at 09:10", "updatedAt": "2026-06-01T10:05:00.000Z", "failed": false },
                 { "lane": "main", "title": "Refactor auth", "preview": "Build failed", "updatedAt": "2026-06-01T10:02:00.000Z", "failed": true }
+            ],
+            "openLanes": [
+                { "lane": "l2", "title": "Flight check", "preview": "NH848 at 09:10", "updatedAt": "2026-06-01T10:05:00.000Z", "unread": true, "failed": false, "ageSecs": 120 },
+                { "lane": "l4", "title": "Weekend hike", "preview": "Pack rain jacket", "updatedAt": "2026-05-30T09:00:00.000Z", "unread": false, "failed": false, "ageSecs": 172800 }
             ]
         });
         let active = active_lanes_of(Some(&conv));
         let unread = unread_lanes_of(Some(&conv));
+        let open = open_lanes_of(Some(&conv));
         assert_eq!(unread.len(), 2);
         assert_eq!(unread[0].lane, "l2");
         assert!(unread[1].failed);
+        assert_eq!(open.len(), 2);
+        assert_eq!(format_age_secs(open[1].age_secs), "2d");
+        assert_eq!(format_age_secs(14 * 86_400), "2w");
 
         // Single lane never renders a tab bar.
-        assert!(attention_tabs(&[], &[], &unread[..1], &[], Some("l2"), None).is_empty());
+        assert!(attention_tabs(&[], &[], &unread[..1], &[], &[], Some("l2"), None).is_empty());
 
-        // Multiple parallel lanes render pills with urgent/working dots and active highlight.
-        let tabs = attention_tabs(&["l2".into(), "main".into()], &active, &unread, &[], Some("l2"), None);
-        assert_eq!(tabs.len(), 3);
+        // Multiple parallel/open lanes render pills with urgent/working dots, open idle lanes, and active highlight.
+        let tabs = attention_tabs(&["l2".into(), "main".into()], &active, &unread, &open, &[], Some("l2"), None);
+        assert_eq!(tabs.len(), 4);
         assert_eq!((tabs[0].lane.as_str(), tabs[0].urgent, tabs[0].working, tabs[0].active), ("l2", true, false, true));
         assert_eq!((tabs[1].lane.as_str(), tabs[1].urgent, tabs[1].working, tabs[1].active), ("main", true, false, false));
         assert_eq!((tabs[2].lane.as_str(), tabs[2].urgent, tabs[2].working, tabs[2].active), ("l3", false, true, false));
+        assert_eq!((tabs[3].lane.as_str(), tabs[3].urgent, tabs[3].working, tabs[3].label.as_str()), ("l4", false, false, "Weekend hike"));
 
         // After marking `l2` read, keeping it in `session_lanes` preserves both pills so the owner can flip back.
-        let after_read = attention_tabs(&["l2".into(), "main".into()], &[], &unread[1..], &[], Some("l2"), None);
+        let after_read = attention_tabs(&["l2".into(), "main".into()], &[], &unread[1..], &[], &[], Some("l2"), None);
         assert_eq!(after_read.len(), 2);
         assert_eq!((after_read[0].lane.as_str(), after_read[0].urgent, after_read[0].active), ("main", true, false));
         assert_eq!((after_read[1].lane.as_str(), after_read[1].urgent, after_read[1].active), ("l2", false, true));
+
+        // Ambiguous routing `choose_lane` SSE payload parses options and builds clean subtitles.
+        let choose_ev = json!({
+            "type": "choose_lane",
+            "auditId": "aud-1",
+            "options": [
+                { "lane": "l2", "title": "Flight check", "preview": "NH848 at 09:10", "unread": true, "ageSecs": 120 },
+                { "lane": "l3", "title": "Deploy build", "preview": "Running tests", "running": true, "ageSecs": 5 },
+                { "lane": "new", "title": "New conversation" }
+            ]
+        });
+        let opts = disambig_options_of(&choose_ev);
+        assert_eq!(opts.len(), 3);
+        assert_eq!(disambig_subtitle(&opts[0]).as_deref(), Some("Unread · 2m · NH848 at 09:10"));
+        assert_eq!(disambig_subtitle(&opts[1]).as_deref(), Some("Working · Running tests"));
+        assert_eq!(disambig_subtitle(&opts[2]), None);
     }
 
     #[test]

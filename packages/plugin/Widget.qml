@@ -65,11 +65,13 @@ BarWidget {
   readonly property bool unread: fresh && said.unread === true
   readonly property int unreadCount: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.unreadCount) || (unread ? 1 : 0)))) : 0
   readonly property int openLanesCount: fresh ? Math.max(0, Math.min(99, Math.floor(Number(said.openLanesCount) || (unread ? unreadCount : 0)))) : 0
+  readonly property double lanesRev: fresh ? Math.max(0, Math.floor(Number(said.lanesRev) || 0)) : 0
   readonly property bool failed: fresh && said.failed === true
   // The ghostd binary on disk is newer than the running daemon.
   readonly property bool restartNeeded: fresh && said.restartNeeded === true
   readonly property var question: fresh && said.question && typeof said.question === "object" ? said.question : null
   readonly property string questionId: question ? clipped(question.id, 128) : ""
+  readonly property string questionLane: fresh ? cleanLaneId(said.questionLane) : ""
   readonly property string questionText: question ? clipped(question.text, questionLength) : ""
   readonly property bool questionMultiSelect: question ? question.multiSelect === true : false
   readonly property int questionCount: question && Array.isArray(question.questions) ? question.questions.length : (questionText !== "" ? 1 : 0)
@@ -233,6 +235,7 @@ BarWidget {
   // probes; full `ghost status --json` runs only when opening the clicked settings card).
   property var workingLanes: []
   property var openLanes: []
+  property string questionTitle: ""
   property string questionSaid: ""
   property var questionDrafts: []
   property bool convPending: false
@@ -260,6 +263,7 @@ BarWidget {
     reaching.running = true
   }
   onQuestionIdChanged: {
+    questionTitle = ""
     questionSaid = ""
     questionDrafts = []
     if (questionId !== "" && popupOpen) refreshConversation(true)
@@ -280,6 +284,9 @@ BarWidget {
   onOpenLanesCountChanged: {
     if (openLanesCount === 0 && !unread && !failed) openLanes = []
     else if (popupOpen) refreshConversation(true)
+  }
+  onLanesRevChanged: {
+    if (popupOpen) refreshConversation(true)
   }
   onFailedChanged: {
     if (popupOpen) refreshConversation(true)
@@ -445,6 +452,16 @@ BarWidget {
     launchingBar.command = ["ghost-bar", "--lane", clean]
     launchingBar.running = true
   }
+  function openQuestionLane() {
+    if (questionLane !== "") openLane(questionLane)
+    else summon()
+  }
+  function newChat() {
+    close()
+    launchingBar.running = false
+    launchingBar.command = ["ghost-bar", "--new"]
+    launchingBar.running = true
+  }
   Process { id: choosing }
   function choose(id) {
     var cleanId = String(id)
@@ -550,7 +567,9 @@ BarWidget {
     var s = Math.max(0, Math.floor(Number(secs) || 0))
     if (s < 60) return "now"
     if (s < 3600) return Math.floor(s / 60) + "m"
-    return Math.floor(s / 3600) + "h"
+    if (s < 86400) return Math.floor(s / 3600) + "h"
+    if (s < 604800) return Math.floor(s / 86400) + "d"
+    return Math.floor(s / 604800) + "w"
   }
   function parseLanes(status) {
     var conv = status && typeof status.conversation === "object" && status.conversation ? status.conversation : {}
@@ -558,6 +577,7 @@ BarWidget {
     var activeSet = {}
     var working = []
     var open = []
+    var titleForQuestion = ""
     var saidForQuestion = ""
     var draftsForQuestion = []
     for (var i = 0; i < active.length; i++) {
@@ -569,6 +589,7 @@ BarWidget {
       var qid = qObj ? root.clipped(qObj.id, 128) : ""
       var isForegroundQuestion = qid !== "" && qid === root.questionId
       if (isForegroundQuestion) {
+        titleForQuestion = root.clipped(a.asked || "", 80)
         saidForQuestion = root.formatQuestionContext(typeof a.questionSaid === "string" ? a.questionSaid : (a.said || ""))
         var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (a.draft && typeof a.draft === "object" ? [a.draft] : [])
         for (var k = 0; k < rawDrafts.length; k++) {
@@ -622,6 +643,7 @@ BarWidget {
         ageText: typeof u.ageSecs === "number" ? root.formatAge(u.ageSecs) : ""
       })
     }
+    root.questionTitle = titleForQuestion
     root.questionSaid = saidForQuestion
     root.questionDrafts = draftsForQuestion
     root.workingLanes = working
@@ -642,6 +664,7 @@ BarWidget {
         try {
           root.parseLanes(JSON.parse(String(text)))
         } catch (e) {
+          root.questionTitle = ""
           root.questionSaid = ""
           root.questionDrafts = []
           root.workingLanes = []
@@ -675,6 +698,7 @@ BarWidget {
           root.parseLanes(status)
         } catch (e) {
           root.reach = { on: false, host: "", link: "" }
+          root.questionTitle = ""
           root.questionSaid = ""
           root.questionDrafts = []
           root.workingLanes = []
@@ -751,16 +775,30 @@ BarWidget {
     stopping.command = ["ghost", "stop", "-q", "--lane", clean]
     stopping.running = true
   }
+  property var pendingCloses: []
   Process {
     id: laneAction
-    onExited: if (root.popupOpen && root.fresh) root.refreshStatus(true)
+    onExited: {
+      if (root.pendingCloses.length > 0) {
+        var next = root.pendingCloses[0]
+        root.pendingCloses = root.pendingCloses.slice(1)
+        laneAction.command = ["ghost", "lane", "close", "-q", "--", next]
+        laneAction.running = true
+      } else if (root.popupOpen && root.fresh) {
+        root.refreshConversation(true)
+      }
+    }
   }
   function closeLane(laneId) {
     var clean = cleanLaneId(laneId)
-    if (clean === "" || laneAction.running) return
+    if (clean === "") return
     var kept = []
     for (var i = 0; i < openLanes.length; i++) if (openLanes[i].lane !== clean) kept.push(openLanes[i])
     openLanes = kept
+    if (laneAction.running) {
+      if (pendingCloses.indexOf(clean) === -1) pendingCloses = pendingCloses.concat([clean])
+      return
+    }
     laneAction.command = ["ghost", "lane", "close", "-q", "--", clean]
     laneAction.running = true
   }

@@ -95,6 +95,10 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]"#));
     assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--lane", clean]"#));
+    assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--new"]"#));
+    assert!(widget.contains("function openQuestionLane()") && card.contains("card.widget.openQuestionLane()"));
+    assert!(widget.contains("pendingCloses") && widget.contains("root.refreshConversation(true)"));
+    assert!(widget.contains("lanesRev") && widget.contains("questionLane") && widget.contains("questionTitle"));
     assert!(!widget.contains("for-you") && !widget.contains("forYouDot") && !widget.contains("ghost\", \"inbox\""));
     assert!(!card.contains("Qt.LeftButton | Qt.RightButton"));
     assert!(widget.contains("conversationUrgent"));
