@@ -31,6 +31,15 @@
       "note": "weights on [Hugging Face](https://huggingface.co/ferdous/ghost-decision-0.8b-GGUF); runs on CPU via [omarchy-local-ai](https://github.com/ferdousbhai/omarchy-local-ai)"
     },
     {
+      "id": "ghost-agent",
+      "need": "2.33 GiB Apache-2.0 local 3-tool assistant model for Ghost on ordinary 8-16 GB laptops: 92.5% held-out accuracy (37/40), 0 real safety violations",
+      "name": "Ghost Agent 4B",
+      "source": "https://github.com/ferdousbhai/ghost-agent",
+      "install": "omarchy models use ghost-agent-4b",
+      "site": "/ghost-agent",
+      "note": "weights on [Hugging Face](https://huggingface.co/ferdous/ghost-agent-4b-GGUF); runs locally via [omarchy-local-ai](https://github.com/ferdousbhai/omarchy-local-ai)"
+    },
+    {
       "id": "icloud",
       "need": "Everything in iCloud: Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My and iCloud Drive, with one sign-in",
       "name": "iCloud for Omarchy",
