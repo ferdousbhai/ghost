@@ -651,10 +651,13 @@ pub fn printed(command: &str, output: &str) -> Vec<Source> {
     found
 }
 
-/// The files of the owner's documents named by explicit paths (e.g. `read_file`) or shell words, each read.
-/// Not one the pass changed (`changed`), which the answer shows as a change already, and no hidden one.
+/// Safe regular files inside the owner's home (or XDG documents) named by explicit paths or shell words, each read.
+/// Skips files already shown in `changed`, any dot-prefixed/hidden path (such as `~/.ssh`, `~/.config`, `.env`, `.git`),
+/// `.desktop` launchers, and symlinks resolving outside the allowed root.
 pub fn files<'a>(paths: impl IntoIterator<Item = &'a str>, documents: &Path, home: &Path, changed: &[&str]) -> Vec<Source> {
     let canon_documents = std::fs::canonicalize(documents).ok();
+    let canon_home = std::fs::canonicalize(home).ok();
+    let has_hidden = |rel: &Path| rel.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
     let mut found: Vec<Source> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for word in paths {
@@ -662,16 +665,26 @@ pub fn files<'a>(paths: impl IntoIterator<Item = &'a str>, documents: &Path, hom
             Some(under) => home.join(under),
             None => PathBuf::from(word),
         };
-        let Ok(under) = path.strip_prefix(documents) else { continue };
-        let hidden = under.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
+        let (under, root_is_docs) = if let Ok(rel) = path.strip_prefix(documents) {
+            (rel, true)
+        } else if let Ok(rel) = path.strip_prefix(home) {
+            (rel, false)
+        } else {
+            continue;
+        };
         let id = path.to_string_lossy().into_owned();
-        if hidden || changed.contains(&id.as_str()) || seen.contains(&id) {
+        if has_hidden(under)
+            || path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("desktop"))
+            || changed.contains(&id.as_str())
+            || seen.contains(&id)
+        {
             continue;
         }
         let Ok(canon) = std::fs::canonicalize(&path) else { continue };
-        if let Some(root) = &canon_documents
-            && !canon.starts_with(root)
-        {
+        let allowed_root = if root_is_docs { canon_documents.as_ref().or(canon_home.as_ref()) } else { canon_home.as_ref() };
+        let Some(root) = allowed_root else { continue };
+        let Ok(canon_rel) = canon.strip_prefix(root) else { continue };
+        if has_hidden(canon_rel) {
             continue;
         }
         let Ok(meta) = std::fs::metadata(&canon) else { continue };
@@ -696,8 +709,8 @@ pub fn files<'a>(paths: impl IntoIterator<Item = &'a str>, documents: &Path, hom
     found
 }
 
-/// The files of the owner's documents that the commands name, each read: the ghost named it itself. Not one it
-/// changed (`changed`), which the answer shows as a change already, and no hidden one.
+/// Safe non-hidden owner files that the commands name, each read: the ghost named it itself. Not one it
+/// changed (`changed`), which the answer shows as a change already, and no hidden/dotfile path.
 pub fn named(commands: &[&str], documents: &Path, home: &Path, changed: &[&str]) -> Vec<Source> {
     let split: Vec<String> = commands.iter().flat_map(|command| words(command)).collect();
     files(split.iter().map(String::as_str), documents, home, changed)
@@ -832,6 +845,33 @@ mod tests {
             ("Ferry trip", Some("Notes/Travel plans"), Some("The ferry"))
         );
         assert!(source.at.is_some());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn safe_home_files_outside_documents_are_cited_while_dotfiles_and_escapes_are_blocked() {
+        let home = std::env::temp_dir().join(format!("ghost-sources-home-{}", crate::random::uuid()));
+        let documents = home.join("Documents");
+        std::fs::create_dir_all(&documents).unwrap();
+        std::fs::create_dir_all(home.join("Work")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".config/ghost")).unwrap();
+        let brief = home.join("Work/Roadmap.md");
+        std::fs::write(&brief, "# Roadmap\n\nShip multi-context Ghost.\n").unwrap();
+        std::fs::write(home.join(".ssh/id_ed25519"), "SECRET").unwrap();
+        std::fs::write(home.join(".config/ghost/config.json"), "{}").unwrap();
+        std::fs::write(home.join("Work/app.desktop"), "[Desktop Entry]\n").unwrap();
+        let escape = home.join("Work/escape.txt");
+        let _ = std::os::unix::fs::symlink("/etc/hostname", &escape);
+
+        let cmd =
+            format!("cat ~/Work/Roadmap.md ~/.ssh/id_ed25519 ~/.config/ghost/config.json ~/Work/app.desktop '{}' /etc/hostname", escape.display());
+        let found = named(&[cmd.as_str()], &documents, &home, &[]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].id, brief.to_string_lossy());
+        assert_eq!(found[0].title, "Roadmap");
+        assert_eq!(found[0].from.as_deref(), Some("Work"));
+        assert_eq!(found[0].text.as_deref(), Some("Ship multi-context Ghost."));
         std::fs::remove_dir_all(&home).unwrap();
     }
 

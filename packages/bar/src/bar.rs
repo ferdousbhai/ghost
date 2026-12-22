@@ -678,8 +678,8 @@ fn cards_of(sources: &Value) -> (Vec<Card>, Vec<Card>) {
 /// What a click on a card opens.
 #[derive(Debug, PartialEq)]
 enum Open {
-    /// A file, in the owner's program for it (`require_documents` pins `files` cards inside Documents/).
-    File(String, bool),
+    /// A non-hidden regular file inside the owner's home, in the owner's program for it.
+    File(String),
     /// An app's item, by `<app> open <id>`.
     Item(String, String),
 }
@@ -707,7 +707,7 @@ fn here(card: &Card) -> Option<Open> {
     }
     match card.app.as_str() {
         "files" | "recall" if card.id.starts_with('/') && !Path::new(&card.id).components().any(|c| matches!(c, Component::ParentDir)) => {
-            Some(Open::File(gtk::gio::File::for_path(&card.id).uri().to_string(), card.app == "files"))
+            Some(Open::File(gtk::gio::File::for_path(&card.id).uri().to_string()))
         }
         // An id is the command's one argument, never empty, whitespace-prefixed, or a flag of it.
         app if OPENS.contains(&app) && !card.id.starts_with(char::is_whitespace) && !card.id.trim_start().starts_with('-') => {
@@ -737,7 +737,8 @@ fn safe_local_file_uri(uri: &str, require_documents: bool, require_md: bool) -> 
     let home = env::home(&env);
     let root = if require_documents { xdg::documents_dir(&env, &home) } else { home };
     let root_canonical = std::fs::canonicalize(&root).ok()?;
-    if !canonical.starts_with(&root_canonical) {
+    let rel = canonical.strip_prefix(&root_canonical).ok()?;
+    if rel.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.')) {
         return None;
     }
     Some(gtk::gio::File::for_path(&canonical).uri().to_string())
@@ -3256,8 +3257,8 @@ impl Bar {
                     let button = gtk::Button::builder().child(&row).css_classes(["bar-source-pill"]).tooltip_text(&tip).focus_on_click(false).build();
                     button.update_property(&[Property::Label(&card.title)]);
                     button.connect_clicked(move |_| match &open {
-                        Open::File(uri, require_docs) => {
-                            if let Some(safe) = safe_local_file_uri(uri, *require_docs, false) {
+                        Open::File(uri) => {
+                            if let Some(safe) = safe_local_file_uri(uri, false, false) {
                                 let _ = gtk::gio::AppInfo::launch_default_for_uri(&safe, gtk::gio::AppLaunchContext::NONE);
                             }
                         }
@@ -5540,11 +5541,8 @@ mod tests {
         );
         // A file opens in its program, Recall's item being one; an item opens by its app's command, where the
         // app has one, and its id is never read as a flag or traversal path.
-        assert_eq!(
-            here(&card("files", "/home/owner/Ferry trip.md", "", "", "")),
-            Some(Open::File("file:///home/owner/Ferry%20trip.md".into(), true))
-        );
-        assert!(matches!(here(&card("recall", "/home/owner/scan.pdf", "", "", "")), Some(Open::File(_, false))));
+        assert_eq!(here(&card("files", "/home/owner/Ferry trip.md", "", "", "")), Some(Open::File("file:///home/owner/Ferry%20trip.md".into())));
+        assert!(matches!(here(&card("recall", "/home/owner/scan.pdf", "", "", "")), Some(Open::File(_))));
         assert_eq!(here(&card("files", "/home/owner/../etc/passwd", "", "", "")), None);
         assert_eq!(here(&card("files", "/home/owner/bad\nid", "", "", "")), None);
         assert_eq!(here(&card("lastbook", "read:burns:3", "", "", "")), Some(Open::Item("lastbook".into(), "read:burns:3".into())));

@@ -1,12 +1,12 @@
 # Ghost
 
-Always-on local AI daemon (`ghostd`, native Rust, zero Node.js) over your own local-first data: mail, chats, calendar, reminders, notes, and GitHub. Built for [Omarchy](https://omarchy.org).
+Always-on local AI daemon (`ghostd`, native Rust, zero Node.js) over your whole computer or remote [Omacloud](https://omacloud.computer): mail, chats, calendar, reminders, files, repos, notes, and GitHub. Built for [Omarchy](https://omarchy.org).
 
 What sets Ghost apart:
 - **Pure-Rust decision engine + standalone For you integration**: shares a <1 GB local `ghost-decision-0.8b` CPU model (managed by `omarchy-local-ai` via `omarchy models use ghost-decision-0.8b`, or any `llama-server` via `LLAMA_DECISION_BASE_URL`) or cloud `google/gemini-decision-2` for lane/privacy routing and `ghost decide`, while optionally consuming cross-app **For you** triage from `for-youd` over loopback.
 - **Quota-aware multi-runtime turns**: runs a pure-Rust three-tool local agent (`bash`, `edit_file`, `ask_question` via `omarchy-local-ai` / `llama.cpp`) and Omarchy's installed CLIs (`agy` ACP, Claude Code `stream-json`, Codex `app-server`) in configurable `modelOrder` (`local -> agy -> claude -> codex`), skipping exhausted Omarchy quotas and failing over live.
 - **One continuous conversation, parallel execution lanes**: reached from the bottom-of-screen GTK4 bar (`ghost-bar`), terminal (`ghost`), or phone ([summonghost.com](https://summonghost.com) over Tailscale Serve); up to 3 lanes run concurrently without manual thread switching.
-- **Plain Markdown memory**: `Notes/` and `Reminders/` live in XDG Documents, owned by you (`Notes/` is never scanned or auto-injected; due `Reminders/` tasks surface in For you).
+- **Multi-context, zero hidden memory**: works across whichever context sources are connected (mail, messages, calendar, reminders, files, code repos, `for-you`, or local/remote `omacloud` MCP). Optional plain-Markdown `Notes/` and `Reminders/` live in XDG Documents (`Notes/` is never scanned or auto-injected).
 
 ```sh
 ghost say "What should I focus on today?"
