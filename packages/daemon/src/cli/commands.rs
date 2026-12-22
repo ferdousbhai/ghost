@@ -655,6 +655,114 @@ pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
 }
 
+/// Pass-through execution for `ghost world run <name> [args...]`, forwarding all skill flags unchanged.
+pub fn world_run_passthrough(name: &str, args: &[String], runtime: &mut super::CliRuntime) -> Result<i32, CliError> {
+    let world_dir = crate::world::resolve_world_dir(runtime.env, runtime.home);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| runtime.home.to_path_buf());
+    crate::world::run_skill(&world_dir, name, args, runtime.env, &cwd, runtime.stdout, runtime.stderr)
+        .map_err(|msg| if msg.starts_with("Invalid skill name") { CliError::usage(msg) } else { CliError::failure(msg) })
+}
+
+/// `ghost world [show | map [set <file>] | skills | run <name> [args...] | verify | prune <name>]`.
+pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
+    let world_dir = crate::world::resolve_world_dir(ctx.runtime.env, ctx.runtime.home);
+    let action = ctx.parsed.positionals.first().map(String::as_str).unwrap_or("show");
+    match action {
+        "show" => {
+            if ctx.parsed.positionals.len() > 1 {
+                return Err(CliError::usage("ghost world show takes no extra arguments."));
+            }
+            let map = crate::world::read_map(&world_dir).map_err(CliError::failure)?;
+            let skills = crate::world::list_skills(&world_dir).map_err(CliError::failure)?;
+            let payload = json!({
+                "dir": world_dir.display().to_string(),
+                "mapPath": crate::world::map_path(&world_dir).display().to_string(),
+                "map": map,
+                "skills": skills.iter().map(crate::world::SkillInfo::to_json).collect::<Vec<_>>(),
+            });
+            let human = crate::world::render_overview(&world_dir, map.as_ref(), &skills);
+            let quiet = skills.iter().map(|s| format!("{}\n", s.name)).collect::<String>();
+            ctx.emit(&payload, || Rendered::Both { human, quiet });
+            Ok(EXIT_SUCCESS)
+        }
+        "map" => match ctx.parsed.positionals.get(1).map(String::as_str) {
+            None => {
+                let map = crate::world::read_map(&world_dir).map_err(CliError::failure)?.unwrap_or_else(|| json!({}));
+                let pretty = format!("{}\n", serde_json::to_string_pretty(&map).expect("json"));
+                ctx.emit(&map, || primary(pretty));
+                Ok(EXIT_SUCCESS)
+            }
+            Some("set") => {
+                if ctx.parsed.positionals.len() != 3 {
+                    return Err(CliError::usage("Usage: ghost world map set <file>"));
+                }
+                let file = ctx.parsed.positionals[2].clone();
+                let raw = if file == "-" {
+                    let mut buf = String::new();
+                    ctx.runtime.stdin.reader.read_to_string(&mut buf).map_err(|e| CliError::failure(e.to_string()))?;
+                    buf
+                } else {
+                    read_argument_file(&file)?
+                };
+                let saved = crate::world::write_map(&world_dir, &raw).map_err(CliError::failure)?;
+                let body = json!({ "path": crate::world::map_path(&world_dir).display().to_string(), "map": saved });
+                ctx.emit(&body, || Rendered::Secondary("World map updated.\n".to_string()));
+                Ok(EXIT_SUCCESS)
+            }
+            Some(other) => Err(CliError::usage(format!("Unknown `ghost world map` action \"{other}\"; expected `set <file>`."))),
+        },
+        "skills" => {
+            if ctx.parsed.positionals.len() > 1 {
+                return Err(CliError::usage("ghost world skills takes no extra arguments."));
+            }
+            let skills = crate::world::list_skills(&world_dir).map_err(CliError::failure)?;
+            let payload = json!({ "skills": skills.iter().map(crate::world::SkillInfo::to_json).collect::<Vec<_>>() });
+            let quiet = skills.iter().map(|s| format!("{}\n", s.name)).collect::<String>();
+            let human = if skills.is_empty() {
+                "No compiled skills yet.\n".to_string()
+            } else {
+                let rows: Vec<Vec<String>> = skills
+                    .iter()
+                    .map(|s| vec![s.name.clone(), s.safety.clone(), if s.when.is_empty() { "-".to_string() } else { s.when.clone() }])
+                    .collect();
+                table(&rows, Some(&["SKILL", "SAFETY", "WHEN"]))
+            };
+            ctx.emit(&payload, || Rendered::Both { human, quiet });
+            Ok(EXIT_SUCCESS)
+        }
+        "run" => {
+            let Some(name) = ctx.parsed.positionals.get(1).cloned() else {
+                return Err(CliError::usage("Usage: ghost world run <name> [args...]"));
+            };
+            let args = &ctx.parsed.positionals[2..];
+            world_run_passthrough(&name, args, ctx.runtime)
+        }
+        "verify" => {
+            if ctx.parsed.positionals.len() > 1 {
+                return Err(CliError::usage("ghost world verify takes no extra arguments."));
+            }
+            let report = crate::world::verify_world(&world_dir, ctx.runtime.env, ctx.runtime.home);
+            let payload = report.to_json();
+            let human = report.render_human();
+            let quiet = if report.ok { "ok\n".to_string() } else { "failed\n".to_string() };
+            ctx.emit(&payload, || Rendered::Both { human, quiet });
+            Ok(if report.ok { EXIT_SUCCESS } else { super::EXIT_FAILURE })
+        }
+        "prune" => {
+            if ctx.parsed.positionals.len() != 2 {
+                return Err(CliError::usage("Usage: ghost world prune <name>"));
+            }
+            let name = ctx.parsed.positionals[1].clone();
+            let trashed = crate::world::prune_skill(&world_dir, &name, ctx.runtime.env)
+                .map_err(|msg| if msg.starts_with("Invalid skill name") { CliError::usage(msg) } else { CliError::failure(msg) })?;
+            let body = json!({ "pruned": name, "path": trashed.display().to_string() });
+            ctx.emit(&body, || Rendered::Secondary(format!("Moved skill `{name}` to Trash.\n")));
+            Ok(EXIT_SUCCESS)
+        }
+        other => Err(CliError::usage(format!("Unknown `ghost world` action \"{other}\"; expected show, map, skills, run, verify, or prune."))),
+    }
+}
+
 fn conversation_summary_line(conversation: &Value, now: i64) -> String {
     let mut said = match conversation.get("messageCount").and_then(Value::as_u64).unwrap_or(0) {
         0 => vec!["empty".to_string()],

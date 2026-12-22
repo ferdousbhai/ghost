@@ -13,7 +13,7 @@
 use crate::clock;
 use crate::conversation_log::{AssistantPart, LOG_FILENAME, LogEntry, Origin, archive_session_path, list_archived_session_ids, parse_entry};
 use crate::env::Env;
-use crate::home::{DECISIONS_FILENAME, LANES_AUDIT_FILENAME};
+use crate::home::{DECISIONS_FILENAME, LANES_AUDIT_FILENAME, WORLD_DIRNAME};
 use crate::private_file::{ensure_private_dir, read_state_text, read_text, write_json_atomic, write_text_atomic};
 use crate::text;
 use crate::xdg::{Base, base_dir};
@@ -41,6 +41,12 @@ const MAX_USER_TEXT_CHARS: usize = 600;
 const MAX_ASSISTANT_CHARS: usize = 280;
 const MAX_DECISION_TEXT_CHARS: usize = 160;
 const REPEAT_DECISION_MIN: usize = 3;
+const HEAVY_TURN_MIN_CALLS: usize = 15;
+const STALE_SKILL_AGE_MS: i64 = 30 * 86_400_000;
+const TRIVIAL_BINS: &[&str] = &[
+    "echo", "cd", "cat", "ls", "head", "tail", "true", "false", "test", "printf", "pwd", "mkdir", "sleep", "for", "if", "while", "bash", "sh",
+    "grep", "rg", "sed", "awk", "jq", "find", "xargs",
+];
 
 const CONTROL_SLASH_CMDS: &[&str] = &[
     "/clear",
@@ -631,6 +637,69 @@ impl ReadinessSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillCandidate {
+    pub tools: Vec<String>,
+    pub turns: usize,
+    pub max_calls: usize,
+}
+
+impl SkillCandidate {
+    fn to_json(&self) -> Value {
+        json!({ "tools": self.tools, "turns": self.turns, "maxCalls": self.max_calls })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapFix {
+    pub binary: String,
+    pub count: usize,
+    pub failed_cmd: String,
+    pub recovered_cmd: String,
+}
+
+impl MapFix {
+    fn to_json(&self) -> Value {
+        json!({ "binary": self.binary, "count": self.count, "failedCmd": self.failed_cmd, "recoveredCmd": self.recovered_cmd })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailingSkill {
+    pub name: String,
+    pub runs: usize,
+    pub failures: usize,
+}
+
+impl FailingSkill {
+    fn to_json(&self) -> Value {
+        json!({ "name": self.name, "runs": self.runs, "failures": self.failures })
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WorldSignals {
+    pub skill_candidates: Vec<SkillCandidate>,
+    pub map_fixes: Vec<MapFix>,
+    pub failing_skills: Vec<FailingSkill>,
+    pub stale_skills: Vec<String>,
+}
+
+impl WorldSignals {
+    pub fn is_empty(&self) -> bool {
+        self.skill_candidates.is_empty() && self.map_fixes.is_empty() && self.failing_skills.is_empty() && self.stale_skills.is_empty()
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "skillCandidates": self.skill_candidates.iter().map(SkillCandidate::to_json).collect::<Vec<_>>(),
+            "mapFixes": self.map_fixes.iter().map(MapFix::to_json).collect::<Vec<_>>(),
+            "failingSkills": self.failing_skills.iter().map(FailingSkill::to_json).collect::<Vec<_>>(),
+            "staleSkills": self.stale_skills,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LearnReport {
     pub since: String,
     pub cursor_written: bool,
@@ -641,6 +710,7 @@ pub struct LearnReport {
     pub repeated_decisions: Vec<RepeatedDecision>,
     pub audit: AuditSummary,
     pub rejected_rules: Vec<RejectedRule>,
+    pub world_signals: WorldSignals,
 }
 
 impl LearnReport {
@@ -655,6 +725,7 @@ impl LearnReport {
             "repeatedDecisions": self.repeated_decisions.iter().map(RepeatedDecision::to_json).collect::<Vec<_>>(),
             "audit": self.audit.to_json(),
             "rejectedRules": self.rejected_rules.iter().map(RejectedRule::to_json).collect::<Vec<_>>(),
+            "worldSignals": self.world_signals.to_json(),
         })
     }
 
@@ -693,6 +764,27 @@ impl LearnReport {
             out.push_str("\nRepeated decisions (3+):\n");
             for item in &self.repeated_decisions {
                 out.push_str(&format!("  {}x  {} -> {}\n", item.count, item.question, item.choice_display()));
+            }
+        }
+        if !self.world_signals.is_empty() {
+            out.push_str("\nWorld signals:\n");
+            for cand in &self.world_signals.skill_candidates {
+                out.push_str(&format!(
+                    "  skill candidate: [{}] ({} heavy turn{}, max {} calls)\n",
+                    cand.tools.join(", "),
+                    cand.turns,
+                    if cand.turns == 1 { "" } else { "s" },
+                    cand.max_calls,
+                ));
+            }
+            for fix in &self.world_signals.map_fixes {
+                out.push_str(&format!("  map fix ({}x {}): `{}` -> `{}`\n", fix.count, fix.binary, fix.failed_cmd, fix.recovered_cmd));
+            }
+            for bad in &self.world_signals.failing_skills {
+                out.push_str(&format!("  failing skill: {} ({}/{} runs failed)\n", bad.name, bad.failures, bad.runs));
+            }
+            if !self.world_signals.stale_skills.is_empty() {
+                out.push_str(&format!("  stale skills (unused >30d): {}\n", self.world_signals.stale_skills.join(", ")));
             }
         }
         if self.signals.is_empty() {
@@ -1152,6 +1244,158 @@ fn ghost_assistant_text(parts: &[AssistantPart]) -> String {
 
 // ── Source 1: Ghost's own conversation logs & archives ──────────────────
 
+#[derive(Default)]
+struct WorldMiner {
+    clusters: HashMap<Vec<String>, (usize, usize)>,
+    recoveries: HashMap<String, (usize, String, String)>,
+    skill_runs: HashMap<String, (usize, usize)>,
+}
+
+fn command_from_args(args: &Value) -> Option<&str> {
+    args.get("command")
+        .or_else(|| args.get("CommandLine"))
+        .or_else(|| args.get("cmd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn first_command_binary(cmd: &str) -> Option<String> {
+    for line in cmd.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for tok in trimmed.split_whitespace() {
+            if tok.contains('=') && !tok.starts_with('-') && !tok.starts_with('/') {
+                continue;
+            }
+            let base = Path::new(tok.trim_matches(|c| matches!(c, '"' | '\'' | '(' | '{'))).file_name()?.to_str()?;
+            let clean: String = base.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).collect();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn invoked_world_skill(cmd: &str) -> Option<String> {
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    for win in tokens.windows(4) {
+        if Path::new(win[0]).file_name().and_then(|s| s.to_str()) == Some("ghost") && win[1] == "world" && win[2] == "run" {
+            let name = win[3].trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'));
+            if crate::world::is_valid_skill_name(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    for tok in tokens {
+        if let Some((_, rest)) = tok.split_once("world/skills/") {
+            let name = rest.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'));
+            if crate::world::is_valid_skill_name(name) {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
+impl WorldMiner {
+    fn observe_assistant_turn(&mut self, content: &[AssistantPart]) {
+        let mut total_calls = 0usize;
+        let mut bin_counts: HashMap<String, usize> = HashMap::new();
+        let mut last_failed: HashMap<String, String> = HashMap::new();
+
+        for part in content {
+            let AssistantPart::ToolCall { arguments, failed, .. } = part else { continue };
+            total_calls += 1;
+            let Some(cmd) = command_from_args(arguments) else { continue };
+            if let Some(skill) = invoked_world_skill(cmd) {
+                let entry = self.skill_runs.entry(skill).or_default();
+                entry.0 += 1;
+                if *failed {
+                    entry.1 += 1;
+                }
+            }
+            let Some(bin) = first_command_binary(cmd) else { continue };
+            if !TRIVIAL_BINS.contains(&bin.as_str()) {
+                *bin_counts.entry(bin.clone()).or_default() += 1;
+            }
+            if *failed {
+                last_failed.insert(bin, text::clean_line(cmd, 110));
+            } else if let Some(failed_cmd) = last_failed.remove(&bin)
+                && !TRIVIAL_BINS.contains(&bin.as_str())
+            {
+                let recovered = text::clean_line(cmd, 110);
+                self.recoveries
+                    .entry(bin)
+                    .and_modify(|(c, f, r)| {
+                        *c += 1;
+                        *f = failed_cmd.clone();
+                        *r = recovered.clone();
+                    })
+                    .or_insert((1, failed_cmd, recovered));
+            }
+        }
+
+        if total_calls >= HEAVY_TURN_MIN_CALLS && !bin_counts.is_empty() {
+            let mut ranked: Vec<(String, usize)> = bin_counts.into_iter().collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut sig: Vec<String> = ranked.into_iter().take(4).map(|(b, _)| b).collect();
+            sig.sort();
+            self.clusters
+                .entry(sig)
+                .and_modify(|(turns, max_calls)| {
+                    *turns += 1;
+                    *max_calls = (*max_calls).max(total_calls);
+                })
+                .or_insert((1, total_calls));
+        }
+    }
+
+    fn finish(self, world_dir: &Path, now_ms: i64, turns_examined: usize) -> WorldSignals {
+        let mut skill_candidates: Vec<SkillCandidate> = self
+            .clusters
+            .into_iter()
+            .filter_map(|(tools, (turns, max_calls))| (turns >= 2 || max_calls >= 25).then_some(SkillCandidate { tools, turns, max_calls }))
+            .collect();
+        skill_candidates.sort_by(|a, b| b.turns.cmp(&a.turns).then_with(|| b.max_calls.cmp(&a.max_calls)).then_with(|| a.tools.cmp(&b.tools)));
+        skill_candidates.truncate(5);
+
+        let mut map_fixes: Vec<MapFix> = self
+            .recoveries
+            .into_iter()
+            .map(|(binary, (count, failed_cmd, recovered_cmd))| MapFix { binary, count, failed_cmd, recovered_cmd })
+            .collect();
+        map_fixes.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.binary.cmp(&b.binary)));
+        map_fixes.truncate(8);
+
+        let mut failing_skills = Vec::new();
+        let mut stale_skills = Vec::new();
+        if let Ok(skills) = crate::world::list_skills(world_dir) {
+            for skill in skills {
+                if let Some(&(runs, failures)) = self.skill_runs.get(&skill.name) {
+                    if failures > 0 {
+                        failing_skills.push(FailingSkill { name: skill.name, runs, failures });
+                    }
+                } else if turns_examined >= 10
+                    && let Ok(meta) = std::fs::metadata(&skill.path)
+                    && now_ms.saturating_sub(file_mtime_ns_and_ms(&meta).1) >= STALE_SKILL_AGE_MS
+                {
+                    stale_skills.push(skill.name);
+                }
+            }
+        }
+        failing_skills.sort_by(|a, b| b.failures.cmp(&a.failures).then_with(|| a.name.cmp(&b.name)));
+        stale_skills.sort();
+
+        WorldSignals { skill_candidates, map_fixes, failing_skills, stale_skills }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_ghost_log_file(
     path: &Path,
     session_id: &str,
@@ -1160,6 +1404,7 @@ fn scan_ghost_log_file(
     use_cursor_offset: bool,
     signals: &mut Vec<Signal>,
     stats: &mut GhostSourceStats,
+    world: &mut WorldMiner,
 ) -> Option<FileCursor> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -1202,11 +1447,18 @@ fn scan_ghost_log_file(
             continue;
         };
         match entry {
-            LogEntry::Assistant { content, lane, .. } => {
+            LogEntry::Assistant { at, content, lane, .. } => {
                 let lane_key = lane.unwrap_or_else(|| crate::lanes::PRIMARY_LANE.to_string());
                 let rendered = ghost_assistant_text(&content);
                 if !rendered.is_empty() {
                     lane_assistant.insert(lane_key, rendered);
+                }
+                let in_window = match min_offset {
+                    Some(floor_off) => line_start >= floor_off,
+                    None => clock::parse_rfc3339(&at).is_none_or(|ts| ts >= since_ms),
+                };
+                if in_window {
+                    world.observe_assistant_turn(&content);
                 }
             }
             LogEntry::User { at, text: raw_text, origin, lane } => {
@@ -1255,6 +1507,7 @@ fn scan_ghost_log_file(
     Some(FileCursor { mtime_ns, size, offset, is_human: true, last_assistant })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_ghost_conversations(
     ghost_data_dir: &Path,
     since_ms: i64,
@@ -1263,10 +1516,11 @@ fn scan_ghost_conversations(
     use_cursor_offset: bool,
     signals: &mut Vec<Signal>,
     stats: &mut GhostSourceStats,
+    world: &mut WorldMiner,
 ) {
     let live_path = ghost_data_dir.join("conversation").join(LOG_FILENAME);
     let live_key = live_path.display().to_string();
-    if let Some(state) = scan_ghost_log_file(&live_path, "current", since_ms, cursor_files.get(&live_key), use_cursor_offset, signals, stats) {
+    if let Some(state) = scan_ghost_log_file(&live_path, "current", since_ms, cursor_files.get(&live_key), use_cursor_offset, signals, stats, world) {
         new_cursor_files.insert(live_key, state);
     }
 
@@ -1275,7 +1529,7 @@ fn scan_ghost_conversations(
         for id in ids {
             let path = archive_session_path(&archive_dir, &id);
             let key = path.display().to_string();
-            if let Some(state) = scan_ghost_log_file(&path, &id, since_ms, cursor_files.get(&key), use_cursor_offset, signals, stats) {
+            if let Some(state) = scan_ghost_log_file(&path, &id, since_ms, cursor_files.get(&key), use_cursor_offset, signals, stats, world) {
                 new_cursor_files.insert(key, state);
             }
         }
@@ -2181,6 +2435,7 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
     let mut new_cursor_files = cursor_files.clone();
     let mut signals = Vec::new();
     let mut sources = SourcesSummary::default();
+    let mut world_miner = WorldMiner::default();
 
     // 1. Ghost's own conversation logs & archives
     scan_ghost_conversations(
@@ -2191,6 +2446,7 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
         use_cursor_offset,
         &mut signals,
         &mut sources.ghost,
+        &mut world_miner,
     );
 
     // 2. Ghost decisions.jsonl (3+ identical resolutions since cursor)
@@ -2254,6 +2510,7 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
     };
 
     let rejected_rules = load_rejected_rules(&paths.rejected_rules_file());
+    let world_signals = world_miner.finish(&paths.ghost_data_dir.join(WORLD_DIRNAME), options.now_ms, sources.ghost.turns_examined);
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
     Ok(LearnReport {
@@ -2266,6 +2523,7 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
         repeated_decisions,
         audit,
         rejected_rules,
+        world_signals,
     })
 }
 
@@ -2697,5 +2955,44 @@ mod tests {
         assert!(high.readiness.ready);
         assert_eq!(high.readiness.urgency, "high");
         assert_eq!(high.readiness.reason, "high_volume");
+    }
+
+    #[test]
+    fn mines_world_skill_candidates_cli_recoveries_and_failing_skills() {
+        let s = Scratch::new();
+        let skill_dir = s.paths.ghost_data_dir.join("world/skills");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let broken = skill_dir.join("gh-checkup");
+        std::fs::write(&broken, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let live_log = s.paths.ghost_data_dir.join("conversation").join(LOG_FILENAME);
+        let mut heavy_parts: Vec<Value> = (0..15)
+            .map(|i| {
+                let cmd = if i % 2 == 0 { "gh api notifications" } else { "hey box view imbox" };
+                json!({ "type": "toolCall", "id": format!("t{i}"), "name": "bash", "arguments": { "command": cmd } })
+            })
+            .collect();
+        heavy_parts.push(json!({ "type": "toolCall", "id": "f1", "name": "bash", "arguments": { "command": "hey archive 42" }, "failed": true }));
+        heavy_parts.push(json!({ "type": "toolCall", "id": "r1", "name": "bash", "arguments": { "command": "hey move --to feed 42" } }));
+        heavy_parts.push(
+            json!({ "type": "toolCall", "id": "s1", "name": "bash", "arguments": { "command": "ghost world run gh-checkup" }, "failed": true }),
+        );
+
+        let turn = json!({ "type": "assistant", "at": "2026-12-18T09:00:00.000Z", "content": heavy_parts });
+        let turn2 = json!({ "type": "assistant", "at": "2026-12-18T10:00:00.000Z", "content": heavy_parts });
+        s.write(&live_log, &format!("{turn}\n{turn2}\n"));
+
+        let report = run_learn(&s.paths, &opts(base_now())).unwrap();
+        assert_eq!(report.world_signals.skill_candidates.len(), 1);
+        assert_eq!(report.world_signals.skill_candidates[0].turns, 2);
+        assert!(report.world_signals.skill_candidates[0].tools.contains(&"gh".to_string()));
+        assert_eq!(report.world_signals.map_fixes.len(), 1);
+        assert_eq!(report.world_signals.map_fixes[0].binary, "hey");
+        assert_eq!(report.world_signals.map_fixes[0].failed_cmd, "hey archive 42");
+        assert_eq!(report.world_signals.map_fixes[0].recovered_cmd, "hey move --to feed 42");
+        assert_eq!(report.world_signals.failing_skills.len(), 1);
+        assert_eq!(report.world_signals.failing_skills[0].name, "gh-checkup");
+        assert_eq!(report.world_signals.failing_skills[0].failures, 2);
     }
 }

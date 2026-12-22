@@ -14,7 +14,7 @@ Native Rust daemon (`ghostd`), CLI (`ghost`), GTK4 layer-shell bar (`ghost-bar`)
 | `packages/daemon/src/local_turn.rs`, `omarchy_engine.rs`, `agy_turn.rs`, `claude_turn.rs`, `codex_turn.rs` | Pure-Rust 3-tool local agent (`bash`, `edit_file`, `ask_question`; `read_file`/`write_file` dropped to cut ~240 schema tokens/turn and small-model routing friction while keeping atomic unique-match edits) and unchanged stdio adapters for `agy` ACP, Claude `stream-json`, Codex `app-server` |
 | `packages/daemon/src/decision.rs`, `decision_client.rs`, `for_you_client.rs` | Pure-Rust decision engine (`libcurl`) for lane/privacy routing + `ghost decide`, and loopback bridge to standalone `for-youd` (`ferdousbhai/for-you`) |
 | `packages/daemon/src/sources.rs`, `changes.rs`, `push.rs`, `ghosts.rs` | `GHOST_SOURCES` cards, Markdown change diffs, RFC 8291/8292 Web Push, tailnet discovery |
-| `packages/daemon/src/cli/`, `help_topics.rs` | `ghost` CLI and prompt-visible `ghost help <topic>` recipes |
+| `packages/daemon/src/cli/`, `help_topics.rs`, `world.rs`, `learn.rs` | `ghost` CLI, prompt-visible `ghost help <topic>` recipes, local SWM (`ghost world`), and feedback miner (`ghost instructions learn`) |
 | `packages/bar/src/` | `ghost-bar` GTK4/omui client + `packages/bar/dev/qa.sh` headless Broadway QA |
 | `packages/plugin/` | `Widget.qml`, `Card.qml`, `Glow.qml` (driven solely by `$XDG_RUNTIME_DIR/ghost/state.json` + `ghost` CLI) |
 | `packages/web/` | `summonghost.com` client + optional Google-auth Cloudflare Worker (`check.sh` in headless Chromium + Node Worker tests; `publish.sh` via `cf` alone) |

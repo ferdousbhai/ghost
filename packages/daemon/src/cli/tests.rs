@@ -702,7 +702,10 @@ fn prints_the_usage_screen_with_no_verb() {
     assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
-    assert_eq!(verbs, ["say", "stop", "lane", "show", "archive", "new", "answer", "instructions", "status", "use", "model", "decide", "help"]);
+    assert_eq!(
+        verbs,
+        ["say", "stop", "lane", "show", "archive", "new", "answer", "instructions", "status", "use", "model", "decide", "world", "help"]
+    );
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.ends_with(
         "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
@@ -2271,4 +2274,45 @@ fn say_lane_disambiguation_and_lane_list_closed_filters() {
     assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "check this", "lane": "l2" }))));
     assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "what about tomorrow?", "confirmAmbiguous": true }))));
     assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "what about tomorrow?", "lane": "main", "auditId": "aud-1" }))));
+}
+
+#[test]
+fn world_cli_manages_map_skills_run_passthrough_and_verify_offline() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch();
+    let nobody = refusing();
+    let mut env = scratch_env(&dir, nobody.port);
+    env.insert("PATH".to_string(), std::env::var("PATH").unwrap_or_default());
+    let map_src = dir.join("map-in.json");
+    std::fs::write(&map_src, r#"{"apps":["sh"],"quirks":{"hey":"move --to feed"}}"#).unwrap();
+
+    let set = run_with(&["world", "map", "set", &map_src.display().to_string()], &env, &dir, terminal());
+    assert_eq!(set.code, 0, "{}", set.stderr);
+    let shown_map = run_with(&["world", "map"], &env, &dir, terminal());
+    assert_eq!(shown_map.code, 0, "{}", shown_map.stderr);
+    assert!(shown_map.stdout.contains("move --to feed"), "{}", shown_map.stdout);
+
+    let skill_path = dir.join(".local/share/ghost/world/skills/demo");
+    std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill_path,
+        "#!/bin/sh\n# when: Demo check\n# safety: read-only\nif [ \"$1\" = \"--check\" ]; then echo 'ok'; exit 0; fi\nprintf 'args=%s\\n' \"$*\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&skill_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Flags pass through directly to the skill without needing `--`.
+    let ran = run_with(&["world", "run", "demo", "--apply", "foo"], &env, &dir, terminal());
+    assert_eq!(ran.code, 0, "{}", ran.stderr);
+    assert_eq!(ran.stdout, "args=--apply foo\n");
+
+    let skills = run_with(&["world", "skills", "--json"], &env, &dir, terminal());
+    assert_eq!(skills.code, 0, "{}", skills.stderr);
+    assert!(skills.stdout.contains("\"demo\""), "{}", skills.stdout);
+
+    let verified = run_with(&["world", "verify", "--json"], &env, &dir, terminal());
+    assert_eq!(verified.code, 0, "{}", verified.stderr);
+    assert!(verified.stdout.contains("\"ok\":true") || verified.stdout.contains("\"ok\": true"), "{}", verified.stdout);
+
+    std::fs::remove_dir_all(dir).unwrap();
 }

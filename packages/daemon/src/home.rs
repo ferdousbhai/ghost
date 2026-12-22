@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const INSTRUCTIONS_FILENAME: &str = "instructions.md";
 pub(crate) const LANES_AUDIT_FILENAME: &str = "lanes_audit.jsonl";
 pub(crate) const DECISIONS_FILENAME: &str = "decisions.jsonl";
+pub(crate) const WORLD_DIRNAME: &str = "world";
 pub(crate) const MAX_INSTRUCTIONS_BODY_LENGTH: usize = 20_000;
 /// The instructions a new ghost home starts with.
 const SEEDED_INSTRUCTIONS: &str = "# Instructions

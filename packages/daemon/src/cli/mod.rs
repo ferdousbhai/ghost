@@ -314,6 +314,16 @@ fn commands() -> Vec<Command> {
             decide::decide_command,
         ),
         command(
+            "world",
+            "world [show | map [set <file>] | skills | run <name> [args...] | verify | prune <name>] [--json] [-q]",
+            "Inspect, run, verify, or prune Ghost's local symbolic world model (map.json and compiled skills).",
+            "ghost world run review-prep",
+            (0, usize::MAX),
+            none,
+            none,
+            commands::world_command,
+        ),
+        command(
             "help",
             &format!("help [command|exit-codes|{}]", HELP_TOPICS.join("|")),
             "Show command help, the exit-code table, or one recipe the ghost's prompt points at.",
@@ -353,6 +363,18 @@ fn help_command(ctx: &mut Context) -> Result<i32, CliError> {
 
 fn dispatch(argv: &[String], runtime: &mut CliRuntime, timeout: Duration) -> Result<i32, CliError> {
     let commands = commands();
+    // Forward arbitrary skill flags directly for `ghost world run <name> [args...]` without needing `--`.
+    if argv.first().map(String::as_str) == Some("world")
+        && argv.get(1).map(String::as_str) == Some("run")
+        && let Some(name) = argv.get(2).map(String::as_str)
+        && !matches!(name, "-h" | "--help")
+    {
+        let mut rest = &argv[3..];
+        if rest.first().map(String::as_str) == Some("--") {
+            rest = &rest[1..];
+        }
+        return commands::world_run_passthrough(name, rest, runtime);
+    }
     // Every verb's flags are known while the verb is found; the verb is then
     // held to its own, so another verb's flag is the unknown option it is.
     let every =
