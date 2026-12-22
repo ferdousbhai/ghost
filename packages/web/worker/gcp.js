@@ -66,6 +66,7 @@ export function buildStartupScript({
   if (!recipe) throw new Error(`Unknown model recipe: ${targetModel}`);
   const q = (quantization || recipe.defaultQuant).replace(/[^A-Za-z0-9_,-]/g, "");
   const repoUrl = recipe.repoUrl;
+  const repoSubdir = String(recipe.repoSubdir || "").replace(/[^A-Za-z0-9._/-]/g, "");
   const safeBase = String(baseModel || recipe.baseModel).replace(/[^A-Za-z0-9._/-]/g, "");
   const safeEpochs = Math.max(1, Math.min(5, Math.round(Number(epochs) || 3)));
   const isDecision = targetModel === "ghost-decision-0.8b";
@@ -86,7 +87,9 @@ EPOCHS=${safeEpochs}
 HAS_SHARD=${hasShard ? "1" : "0"}
 HAS_PARENT=${hasParentCheckpoint ? "1" : "0"}
 REPO_URL=${JSON.stringify(repoUrl)}
+REPO_SUBDIR=${JSON.stringify(repoSubdir)}
 WORK="/opt/summonghost-run"
+RECIPE_DIR="$WORK/repo\${REPO_SUBDIR:+/$REPO_SUBDIR}"
 mkdir -p "$WORK/out" "$WORK/data"
 DONE=0
 ACTUAL_TOKENS=0
@@ -190,9 +193,9 @@ PY
 
 if [[ "${isDecision ? "1" : "0"}" -eq 1 ]]; then
   report "training" 38 "Fine-tuning Ghost Decision 0.8B ($ACTUAL_TOKENS train tokens)"
-  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$WORK/repo/train.py" \
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$RECIPE_DIR/train.py" \
     --base-repo "$EFFECTIVE_BASE" \
-    --work-dir "$WORK/repo" \
+    --work-dir "$RECIPE_DIR" \
     --data-dir "$WORK/data" \
     --out-dir "$WORK/out" \
     --epochs "$EPOCHS"
@@ -201,7 +204,7 @@ if [[ "${isDecision ? "1" : "0"}" -eq 1 ]]; then
   REPORT_JSON="$(find "$WORK/out" -maxdepth 2 -name '*report*.json' | head -n 1 || true)"
 else
   report "training" 38 "Fine-tuning Ghost Agent 4B LoRA ($ACTUAL_TOKENS train tokens)"
-  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$WORK/repo/train.py" \
+  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$RECIPE_DIR/train.py" \
     --base-model "$EFFECTIVE_BASE" \
     --slug "ghost-agent-4b" \
     --work-dir "$WORK/work" \

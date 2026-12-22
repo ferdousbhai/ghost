@@ -166,7 +166,9 @@ mod tests {
         // CLI-less catalog entries like Ghost Decision 0.8B render cleanly without empty `()`.
         let gd_row = text.lines().find(|line| line.contains("[Ghost Decision 0.8B]")).expect("the Ghost Decision row");
         assert!(
-            gd_row.contains("| [Ghost Decision 0.8B](https://github.com/ferdousbhai/ghost-decision) | `omarchy models use ghost-decision-0.8b`;"),
+            gd_row.contains(
+                "| [Ghost Decision 0.8B](https://github.com/ferdousbhai/ghost-models/tree/main/decision) | `omarchy models use ghost-decision-0.8b`;"
+            ),
             "{gd_row}"
         );
         assert!(!gd_row.contains("()"), "{gd_row}");
