@@ -37,12 +37,12 @@ Item {
   property real phase: 0
   readonly property bool lit: strength > 0.01 || flare > 0.01
 
-  // Ghost's warm orange palette flowing round the ring: amber, flame orange,
-  // deep ember orange, and urgent coral-red.
+  // Ghost's warm honey-amber palette flowing round the ring: soft gold,
+  // warm honey, deep amber, and urgent coral-red.
   readonly property var palette: [
+    Qt.color("#e0af68"),
     Commons.Color.warning,
-    Qt.color("#f97316"),
-    Qt.color("#ea580c"),
+    Qt.color("#c88a3b"),
     Commons.Color.urgent
   ]
 

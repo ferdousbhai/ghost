@@ -1607,9 +1607,9 @@ fn fixed_width_frame(child: &impl IsA<gtk::Widget>, layout: &fixed_width::FixedW
     frame
 }
 
-/// Ghost's signature orange accent, installed just above `omui`'s theme tokens so every accent border, glow,
-/// cursor, selection, link, chip, and ghost glyph renders orange across both dark and light desktop themes.
-const GHOST_ACCENT_CSS: &str = "@define-color om_accent #f97316;\n@define-color om_accent_fg #16161e;\n";
+/// Ghost's warm honey-amber accent (`#e0af68`), installed just above `omui`'s theme tokens so every accent border,
+/// glow, cursor, selection, link, chip, and ghost glyph renders calm warm gold across both dark and light themes.
+const GHOST_ACCENT_CSS: &str = "@define-color om_accent #e0af68;\n@define-color om_accent_fg #16161e;\n";
 
 /// The surface: nothing of a window, above everything else. On a layer shell it is the whole screen, clear but for
 /// the bar near its bottom edge, so a click anywhere off the bar reaches it and puts the bar away; and it has the

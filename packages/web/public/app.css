@@ -1,13 +1,13 @@
 /*
- * Tokyo Night under Ghost's signature orange, in a messaging app's shape. Light is
- * Tokyo Night Day with a deeper burnt orange.
+ * Tokyo Night under Ghost's warm honey-amber (`#e0af68`), in a messaging app's
+ * shape. Light is Tokyo Night Day with a deeper gold-amber.
  */
 :root {
   color-scheme: light dark;
   --bg: #1a1b26; --deep: #16161e; --surface: #24283b; --line: #292e42;
   --fg: #c0caf5; --dim: #a9b1d6; --faint: #565f89; --strong: #fff;
-  --amber: #fb923c; --amber-fill: #f97316; --on-amber: #16161e;
-  --amber-soft: #f9731626; --amber-line: #f973165e; --amber-glow: #f973166e; --rose: #fb7185; --green: #9ece6a;
+  --amber: #e0af68; --amber-fill: #e0af68; --on-amber: #16161e;
+  --amber-soft: #e0af6826; --amber-line: #e0af685e; --amber-glow: #e0af686e; --rose: #fb7185; --green: #9ece6a;
   --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   font: 16px/1.5 var(--sans);
@@ -17,8 +17,8 @@
   :root {
     --bg: #e9e9ef; --deep: #e1e2e7; --surface: #f8f8fb; --line: #c8cbdb;
     --fg: #343b58; --dim: #4c5373; --faint: #7c82a3; --strong: #1a1b26;
-    --amber: #c2410c; --amber-fill: #f97316; --on-amber: #1a1b26;
-    --amber-soft: #f973162b; --amber-line: #c2410c80; --amber-glow: #f9731655; --rose: #c4335a; --green: #4f7a1e;
+    --amber: #9c6a1f; --amber-fill: #d49a4a; --on-amber: #1a1b26;
+    --amber-soft: #d49a4a2b; --amber-line: #9c6a1f80; --amber-glow: #d49a4a55; --rose: #c4335a; --green: #4f7a1e;
   }
 }
 * { box-sizing: border-box; }
