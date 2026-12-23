@@ -828,6 +828,13 @@ impl DecisionClient {
         Some(Answering { cloud, runtime: None, name: Some(picked.name), context: picked.context, tier: None, chosen: None })
     }
 
+    /// Run a decision request ONLY against a loopback native local decision model (`!cloud`).
+    /// Never falls back to Google Cloud or non-loopback endpoints; returns `None` when none is ready.
+    pub fn decide_loopback_only(&self, request: &DecisionRequest, abort: &Abort) -> Option<DecisionResponse> {
+        let picked = self.probe_llama_cached().into_iter().find(|m| ParsedUrl::parse(&m.root).is_ok_and(|u| u.is_loopback()))?;
+        self.run_llama(&picked, request, abort).ok().filter(|resp| !resp.cloud)
+    }
+
     pub fn decide(&self, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         let chosen = self.named.lock().unwrap().clone();
         if let Some(spec) = chosen {

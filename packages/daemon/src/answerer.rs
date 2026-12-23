@@ -22,8 +22,8 @@ use crate::turn::{
 };
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 const HANDOFF_MAX_CHARS: usize = 16_000;
 
@@ -180,7 +180,7 @@ pub struct GhostAnswerer {
     agy: AgyBackend,
     claude: ClaudeBackend,
     codex: CodexBackend,
-    decisions: DecisionClient,
+    decisions: Arc<DecisionClient>,
     quota: QuotaTracker,
     active_local_turns: AtomicUsize,
 }
@@ -202,11 +202,11 @@ impl Drop for ActiveGuard<'_> {
 
 impl GhostAnswerer {
     pub fn new(env: Env, owner_home: PathBuf, model: Option<String>, model_order: Option<Vec<RuntimeKind>>, decision_model: Option<String>) -> Self {
-        let local = LocalBackend::new(env.clone(), owner_home.clone());
+        let decisions = Arc::new(DecisionClient::new(env.clone(), owner_home.clone(), decision_model));
+        let local = LocalBackend::new(env.clone(), owner_home.clone()).with_decisions(Arc::clone(&decisions));
         let agy = AgyBackend::new(env.clone(), owner_home.clone());
         let claude = ClaudeBackend::new(env.clone(), owner_home.clone());
         let codex = CodexBackend::new(env.clone());
-        let decisions = DecisionClient::new(env.clone(), owner_home.clone(), decision_model);
         let quota = QuotaTracker::new(env.clone(), owner_home);
         let order = model_order.filter(|o| !o.is_empty()).unwrap_or_else(|| DEFAULT_ORDER.to_vec());
         Self {
