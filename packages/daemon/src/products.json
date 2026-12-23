@@ -75,7 +75,7 @@
     },
     {
       "id": "omacloud",
-      "need": "End-to-end encrypted backup, sync and 24/7 phone AI for Omarchy (works on one machine or many). 1 GB hosted free + 20 free hosted phone AI preview calls, free forever on your own Drive, Dropbox, S3 or NAS + local omacloud mcp, or 100 GB + unlimited hosted remote MCP ($3.99/mo or $39/yr, 14-day free trial)",
+      "need": "End-to-end encrypted backup, sync and 24/7 remote MCP access to your files on Omarchy (one machine or many). Free 1 GB + 20 preview calls, free forever on your own Drive/Dropbox/S3/NAS + local omacloud mcp, or 100 GB + unlimited hosted remote MCP ($3.99/mo, 14-day free trial)",
       "name": "Omacloud",
       "source": "https://github.com/ferdousbhai/omacloud",
       "cli": "omacloud",
