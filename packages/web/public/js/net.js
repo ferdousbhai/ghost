@@ -495,7 +495,7 @@ export function createErrorCollector({
   };
 
   const capture = (kind, value, fallbackFrame = "") => {
-    const cleanKind = cutText(String(kind || "error"), 40);
+    const cleanKind = cutText(String(kind || "error").trim() || "error", 40);
     const message = cutText(errorMessageOf(value).trim(), ERROR_MESSAGE_MAX);
     if (!message) return;
     const frames = parseStackFrames(errorStackOf(value), ERROR_FRAMES_MAX);

@@ -831,7 +831,7 @@ pub(crate) fn format_client_errors(client_errors: &Value) -> Option<String> {
             .enumerate()
             .max_by_key(|(idx, item)| {
                 let ts = item.get("lastSeen").and_then(Value::as_str).and_then(crate::clock::parse_rfc3339).unwrap_or(i64::MIN);
-                (ts, *idx)
+                (ts, std::cmp::Reverse(*idx))
             })
             .map(|(_, item)| item)
     });
@@ -1411,6 +1411,20 @@ mod tests {
             format_client_errors(&payload).as_deref(),
             Some("3 recent; newest: error: TypeError: x is null extra line (at draw (app.js:990:12))")
         );
+
+        // Contract check with `ClientErrorStore`: a single batch stamps identical `lastSeen` and
+        // returns `recent` newest-first, so equal timestamps must keep `recent[0]` as newest.
+        let store = crate::client_errors::ClientErrorStore::new();
+        let batch_body = json!({
+            "errors": [
+                { "kind": "error", "message": "First in batch", "frame": "app.js:1:1", "count": 1 },
+                { "kind": "unhandledrejection", "message": "Second in batch", "frame": "net.js:2:2", "stack": "net.js:2:2", "count": 2 }
+            ]
+        });
+        let batch = crate::client_errors::parse_batch(batch_body.as_object().unwrap()).unwrap();
+        assert_eq!(store.record(batch, &crate::log::Logger::silent()), 2);
+        let snap = store.snapshot_json();
+        assert_eq!(format_client_errors(&snap).as_deref(), Some("2 recent; newest: unhandledrejection: Second in batch (net.js:2:2)"));
     }
 
     #[test]

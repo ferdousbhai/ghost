@@ -97,7 +97,7 @@ EOF
   chmod 755 "$root/bin/tailscale"
   serve_port=$("$stand_in_tool" port)
   [[ $serve_port != 7717 ]] || { echo "stand-in: refusing port 7717" >&2; exit 1; }
-  "$stand_in_tool" serve "$serve_port" "$GHOSTD_PORT" "$stand_in_owner" > "$root/serve.log" 2>&1 &
+  "$stand_in_tool" serve "$serve_port" "$GHOSTD_PORT" "$stand_in_owner" "ghostbox.example.ts.net" > "$root/serve.log" 2>&1 &
   serve_pid=$!
   local ready=0
   for _ in {1..500}; do

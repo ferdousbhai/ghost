@@ -2517,4 +2517,22 @@ fn shutdown_logs_active_lanes_distinguishes_abort_reasons_drains_log_flush_and_p
     let l2_err = logged.iter().find(|m| m["role"] == "assistant" && m["lane"] == "l2").and_then(|m| m["errorMessage"].as_str());
     assert_eq!(main_err, Some("Turn aborted (ghostd stopped)."));
     assert_eq!(l2_err, Some("Turn aborted while waiting for your answer (ghostd stopped)."));
+
+    // Cross-module contract: `conversation_log::is_aborted_error` recognizes both shutdown abort
+    // messages so neither lane is marked `failed: true` on disk or in `GET /api/conversation`.
+    let entries = crate::conversation_log::read_log(&home.ghost().conversation_dir()).unwrap().expect("conversation log");
+    let mut log_state = crate::conversation_log::LogState::default();
+    for entry in &entries {
+        log_state.observe(entry);
+    }
+    assert!(!log_state.lanes["main"].failed, "shutdown abort on main must not mark lane failed");
+    assert!(!log_state.lanes["l2"].failed, "shutdown abort while waiting for question must not mark lane failed");
+    let reopened = ConversationHost::new(home.options(Some(Fake::new(Vec::new()))));
+    let conv = reopened.conversation().unwrap();
+    let open_lanes = conv["openLanes"].as_array().expect("openLanes");
+    for lane_id in ["main", "l2"] {
+        let lane = open_lanes.iter().find(|l| l["lane"] == lane_id).unwrap_or_else(|| panic!("missing {lane_id} in {open_lanes:?}"));
+        assert_eq!(lane["failed"], json!(false), "shutdown abort on {lane_id} must leave failed == false: {lane}");
+    }
+    reopened.shut_down();
 }

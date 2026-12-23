@@ -7,8 +7,10 @@
 //!                                        multi-question + multi-select ACP `elicitation/create` prompt; told
 //!                                        "Wait for the ferry.", it holds its answer 12 s, as a long turn does
 //!   stand_in port                        a loopback port that is free now
-//!   stand_in serve <port> <to> <login>   what Tailscale Serve is to a daemon on loopback port <to>, but for the TLS:
-//!                                        every request to <port> is passed on, stamped as that tailnet login's
+//!   stand_in serve <port> <to> <login> [host]
+//!                                        what Tailscale Serve is to a daemon on loopback port <to>, but for the TLS:
+//!                                        every request to <port> is passed on stamped with that tailnet login and
+//!                                        the node's `.ts.net` Host header (default `ghostbox.example.ts.net`)
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -628,10 +630,11 @@ fn agy(args: &[String]) {
     std::process::exit(2);
 }
 
-/// One request, passed on with `Tailscale-User-Login` after its request line, and its answer passed back as it
-/// comes; either side closing closes the other, so a reader that leaves a stream is gone for the daemon too.
-/// Forces `connection: close` upstream so each request through this minimal stand-in gets a fresh `Tailscale-User-Login` header.
-fn pass_on(mut client: TcpStream, to: u16, login: &str) -> std::io::Result<()> {
+/// One request, passed on with `Host: <host>` and `Tailscale-User-Login` after its request line (matching real
+/// Tailscale Serve, which preserves the node's `.ts.net` `Host` when proxying to loopback), and its answer passed back
+/// as it comes; either side closing closes the other, so a reader that leaves a stream is gone for the daemon too.
+/// Forces `connection: close` upstream so each request through this minimal stand-in gets fresh Serve headers.
+fn pass_on(mut client: TcpStream, to: u16, login: &str, host: &str) -> std::io::Result<()> {
     let mut daemon = TcpStream::connect(("127.0.0.1", to))?;
     let mut reader = BufReader::new(client.try_clone()?);
     let mut first = String::new();
@@ -639,7 +642,7 @@ fn pass_on(mut client: TcpStream, to: u16, login: &str) -> std::io::Result<()> {
         return Ok(());
     }
     daemon.write_all(first.as_bytes())?;
-    daemon.write_all(format!("tailscale-user-login: {login}\r\n").as_bytes())?;
+    daemon.write_all(format!("host: {host}\r\ntailscale-user-login: {login}\r\n").as_bytes())?;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -649,7 +652,8 @@ fn pass_on(mut client: TcpStream, to: u16, login: &str) -> std::io::Result<()> {
             daemon.write_all(b"connection: close\r\n\r\n")?;
             break;
         }
-        if !line.to_ascii_lowercase().starts_with("connection:") {
+        let lower = line.to_ascii_lowercase();
+        if !lower.starts_with("connection:") && !lower.starts_with("host:") {
             daemon.write_all(line.as_bytes())?;
         }
     }
@@ -663,12 +667,16 @@ fn pass_on(mut client: TcpStream, to: u16, login: &str) -> std::io::Result<()> {
 }
 
 fn serve(args: &[String]) {
-    let [port, to, login] = args else { panic!("serve <port> <to> <login>") };
+    let (port, to, login, host) = match args {
+        [port, to, login] => (port, to, login, "ghostbox.example.ts.net"),
+        [port, to, login, host] => (port, to, login, host.as_str()),
+        _ => panic!("serve <port> <to> <login> [host]"),
+    };
     let (port, to): (u16, u16) = (port.parse().expect("a port"), to.parse().expect("a port"));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("the port is free");
     for client in listener.incoming().flatten() {
-        let login = login.clone();
-        std::thread::spawn(move || pass_on(client, to, &login));
+        let (login, host) = (login.clone(), host.to_string());
+        std::thread::spawn(move || pass_on(client, to, &login, &host));
     }
 }
 
@@ -681,7 +689,7 @@ fn main() {
             println!("{}", std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|listener| listener.local_addr()).expect("a free port").port())
         }
         _ => {
-            eprintln!("usage: stand_in agy [args...] | port | serve <port> <to> <login>");
+            eprintln!("usage: stand_in agy [args...] | port | serve <port> <to> <login> [host]");
             std::process::exit(2);
         }
     }

@@ -655,8 +655,8 @@ pub type Elicit = std::sync::Arc<dyn Fn(OwnerQuestion) -> ElicitationReply + Sen
 
 /// Where a queued message the owner asks to steer goes while a pass runs: into the harness's running turn, the way
 /// that harness's own client sends one. A pass whose harness takes messages mid-turn sets where they go
-/// ([`Steer::accept`]) and reports each one the harness takes ([`PassEvent::Taken`]); under one that sets nothing, as
-/// the local model, a message cannot be steered and stays queued for the passes after it.
+/// ([`Steer::accept`]) and reports each one the harness takes ([`PassEvent::Taken`]); under one that sets nothing, a
+/// message cannot be steered and stays queued for the passes after it.
 #[derive(Clone, Default)]
 pub struct Steer(std::sync::Arc<std::sync::Mutex<Option<Deliver>>>);
 
