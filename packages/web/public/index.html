@@ -102,6 +102,7 @@
     <a id="chat-back" class="round small back" href="#/" aria-label="Machines"><svg class="icon"><use href="#i-back"/></svg></a>
     <span class="avatar small"><svg class="glyph"><use href="#i-ghost"/></svg></span>
     <div class="titles"><div id="chat-title" class="chat-title"></div><div id="chat-sub" class="sub"></div></div>
+    <output id="conn-status" class="conn-pill" aria-live="polite"></output>
     <details id="chat-tools" class="tools" hidden><summary aria-label="Conversation menu">⋯</summary><div>
       <button id="chat-restart" type="button">Start over…</button>
     </div></details>
@@ -110,11 +111,14 @@
     <summary><span id="for-you-title">For you</span><span class="for-you-actions"><button id="for-you-handle-all" type="button" class="for-you-btn" hidden>Handle all</button><button id="for-you-refresh" type="button" class="for-you-btn">Refresh</button></span></summary>
     <div id="for-you-list"></div>
   </details>
-  <main id="log" aria-label="Messages">
-    <button id="earlier" class="earlier" type="button" hidden>Earlier messages</button>
-    <div id="live-steps" class="live-steps" hidden></div>
-    <div id="typing" class="typing" hidden><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span id="typing-what" role="status"></span><span id="typing-for" aria-hidden="true"></span></div>
-  </main>
+  <div class="log-wrap">
+    <main id="log" aria-label="Messages" tabindex="-1">
+      <button id="earlier" class="earlier" type="button" hidden>Earlier messages</button>
+      <div id="live-steps" class="live-steps" hidden></div>
+      <div id="typing" class="typing" hidden><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span><span id="typing-what" role="status"></span><span id="typing-for" aria-hidden="true"></span></div>
+    </main>
+    <button id="jump-bottom" class="jump-bottom" type="button" aria-label="Jump to bottom" title="Jump to bottom" hidden>↓</button>
+  </div>
   <div id="question" class="question" hidden><p id="question-text"></p><div id="question-options"></div></div>
   <div id="queue" class="queue" hidden></div>
   <div id="status" role="status"></div>

@@ -6,7 +6,10 @@
  */
 import { initAccount, isTrainHash, pushCloudMachines, renderTrainView } from "./account.js";
 import { renderMarkdown } from "./markdown.js";
-import { api, base, label, normalizeHost, request, seg, shortName, tailnetOf } from "./net.js";
+import {
+  api, base, collectWithdrawn, createErrorCollector, createSseWatcher,
+  label, makeRequestId, normalizeHost, prependWithdrawn, request, seg, shortName, tailnetOf,
+} from "./net.js";
 import * as push from "./push.js";
 import { load, mergeMachines, save } from "./store.js";
 import { activeBubbles, asking, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, worked } from "./thread.js";
@@ -28,6 +31,150 @@ const svg = (name, cls = "icon") => {
   node.append(use);
   return node;
 };
+
+/** In-memory per-host unsent composer drafts; never persisted to localStorage. */
+export function createDraftStore() {
+  const map = new Map();
+  return {
+    save(host, value) {
+      if (!host) return;
+      const text = String(value ?? "");
+      if (text) map.set(host, text);
+      else map.delete(host);
+    },
+    get(host) {
+      return host ? (map.get(host) || "") : "";
+    },
+    delete(host) {
+      if (host) map.delete(host);
+    },
+    switchHost(fromHost, toHost, currentValue) {
+      if (fromHost) this.save(fromHost, currentValue);
+      return this.get(toHost);
+    },
+    get size() { return map.size; },
+  };
+}
+
+/**
+ * Tracks active touch drags and post-lift momentum flings (`settleMs` after
+ * the last touch end or fling scroll) so auto-scroll never writes `scrollTop`
+ * mid-drag or mid-fling.
+ */
+export function createScrollGesture(
+  element,
+  { settleMs = 150, onSettled = () => {}, setTimer = setTimeout, clearTimer = clearTimeout } = {},
+) {
+  let touchDown = false;
+  let tailTimer = 0;
+  let touched = null;
+
+  const clearTail = () => {
+    if (!tailTimer) return;
+    clearTimer(tailTimer);
+    tailTimer = 0;
+  };
+  const openTail = () => {
+    clearTail();
+    tailTimer = setTimer(() => {
+      tailTimer = 0;
+      if (!touchDown) onSettled();
+    }, settleMs);
+  };
+  const untouch = () => {
+    if (touched && touched !== element && typeof touched.removeEventListener === "function") {
+      touched.removeEventListener("touchend", onTouchEnd);
+      touched.removeEventListener("touchcancel", onTouchEnd);
+    }
+    touched = null;
+  };
+  function onTouchEnd(event) {
+    if (!touchDown) return;
+    if (event?.touches?.length > 0) return;
+    untouch();
+    touchDown = false;
+    openTail();
+  }
+  function onTouchStart(event) {
+    touchDown = true;
+    clearTail();
+    untouch();
+    touched = event?.target || null;
+    if (touched && touched !== element && typeof touched.addEventListener === "function") {
+      touched.addEventListener("touchend", onTouchEnd, { passive: true });
+      touched.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    }
+  }
+  function onScroll() {
+    if (tailTimer) openTail();
+  }
+
+  element.addEventListener("touchstart", onTouchStart, { passive: true });
+  element.addEventListener("touchend", onTouchEnd, { passive: true });
+  element.addEventListener("touchcancel", onTouchEnd, { passive: true });
+  element.addEventListener("scroll", onScroll, { passive: true });
+
+  return {
+    get active() { return touchDown || tailTimer !== 0; },
+    get touchDown() { return touchDown; },
+    cancel() {
+      untouch();
+      touchDown = false;
+      clearTail();
+    },
+    dispose() {
+      untouch();
+      touchDown = false;
+      clearTail();
+      element.removeEventListener("touchstart", onTouchStart);
+      element.removeEventListener("touchend", onTouchEnd);
+      element.removeEventListener("touchcancel", onTouchEnd);
+      element.removeEventListener("scroll", onScroll);
+    },
+  };
+}
+
+/** Wires the floating jump-to-bottom button so tapping it does not dismiss a phone keyboard. */
+export function wireJumpButton(button, onJump) {
+  const onPointerDown = (event) => { event.preventDefault(); };
+  const onClick = () => onJump();
+  button.addEventListener("pointerdown", onPointerDown);
+  button.addEventListener("click", onClick);
+  return () => {
+    button.removeEventListener("pointerdown", onPointerDown);
+    button.removeEventListener("click", onClick);
+  };
+}
+
+/** Wires a quiet per-bubble Copy button that copies raw Markdown and shows brief `Copied` feedback. */
+export function wireCopyButton(
+  button,
+  getText,
+  { clipboard = typeof navigator !== "undefined" ? navigator.clipboard : null, setTimer = setTimeout, clearTimer = clearTimeout, resetMs = 1800 } = {},
+) {
+  let timer = 0;
+  const onClick = () => {
+    const raw = String(getText() || "");
+    if (!raw || typeof clipboard?.writeText !== "function") return;
+    Promise.resolve(clipboard.writeText(raw)).then(() => {
+      button.textContent = "Copied";
+      button.dataset.copied = "";
+      if (timer) clearTimer(timer);
+      timer = setTimer(() => {
+        button.textContent = "Copy";
+        delete button.dataset.copied;
+        timer = 0;
+      }, resetMs);
+    }, () => {});
+  };
+  button.addEventListener("click", onClick);
+  return () => {
+    if (timer) { clearTimer(timer); timer = 0; }
+    button.removeEventListener("click", onClick);
+  };
+}
+
+const hasAppDom = Boolean($("home") && $("chat") && $("log"));
 
 // ── Machines ────────────────────────────────────────────────────────────────
 
@@ -103,6 +250,11 @@ function addMachine(host, fields = {}) {
 }
 
 function forgetMachine(host) {
+  drafts.delete(host);
+  if (chatHost === host) {
+    chatHost = null;
+    if (prompt) prompt.value = "";
+  }
   const at = machines.findIndex((m) => m.host === host);
   if (at >= 0) machines.splice(at, 1);
   forgotten.add(host);
@@ -333,48 +485,50 @@ async function renderAlerts(note) {
     || (state === "blocked" ? "This browser is blocking alerts from summonghost.com. Allow notifications in its site settings."
       : state === "unsupported" ? "For alerts on an iPhone, add SummonGhost to the Home Screen and open it from there." : "");
 }
-$("alerts-toggle").onclick = async () => {
-  const button = $("alerts-toggle");
-  button.disabled = true;
-  try {
-    if (button.dataset.state === "on") {
-      await push.disable(ownedHosts());
-      await renderAlerts("Alerts are off for this device.");
-    } else {
-      const { taken, test } = await push.enable(ownedHosts());
-      await renderAlerts(!taken.length ? "No machine took it. Update Ghost on your machines, then try again."
-        : test?.delivered ? `On. ${shortName(taken[0])} just sent a test alert.`
-        : `On, but the test alert from ${shortName(taken[0])} was not delivered${test?.reason ? ": " + test.reason : "."}`);
+if (hasAppDom) {
+  $("alerts-toggle").onclick = async () => {
+    const button = $("alerts-toggle");
+    button.disabled = true;
+    try {
+      if (button.dataset.state === "on") {
+        await push.disable(ownedHosts());
+        await renderAlerts("Alerts are off for this device.");
+      } else {
+        const { taken, test } = await push.enable(ownedHosts());
+        await renderAlerts(!taken.length ? "No machine took it. Update Ghost on your machines, then try again."
+          : test?.delivered ? `On. ${shortName(taken[0])} just sent a test alert.`
+          : `On, but the test alert from ${shortName(taken[0])} was not delivered${test?.reason ? ": " + test.reason : "."}`);
+      }
+    } catch (error) {
+      await renderAlerts(error.message);
+    } finally {
+      button.disabled = false;
     }
-  } catch (error) {
-    await renderAlerts(error.message);
-  } finally {
-    button.disabled = false;
-  }
-};
+  };
 
-$("add-toggle").onclick = () => {
-  const form = $("add-form");
-  form.hidden = !form.hidden && machines.length > 0;
-  if (!form.hidden) $("add-host").focus();
-};
-$("add-form").onsubmit = (event) => {
-  event.preventDefault();
-  const typed = $("add-host").value;
-  const host = normalizeHost(typed, machines[0] ? tailnetOf(machines[0].host) : "");
-  if (!host) {
-    $("add-error").textContent = typed.includes(".")
-      ? "That isn't a Tailscale name. It ends in .ts.net, like laptop.tail1234.ts.net."
-      : "Type the full name, like laptop.tail1234.ts.net. ghost status prints it.";
-    return;
-  }
-  $("add-error").textContent = "";
-  $("add-host").value = "";
-  if (machines.length) $("add-form").hidden = true;
-  const added = addMachine(host);
-  refreshMachine(added);
-  applyRoute();
-};
+  $("add-toggle").onclick = () => {
+    const form = $("add-form");
+    form.hidden = !form.hidden && machines.length > 0;
+    if (!form.hidden) $("add-host").focus();
+  };
+  $("add-form").onsubmit = (event) => {
+    event.preventDefault();
+    const typed = $("add-host").value;
+    const host = normalizeHost(typed, machines[0] ? tailnetOf(machines[0].host) : "");
+    if (!host) {
+      $("add-error").textContent = typed.includes(".")
+        ? "That isn't a Tailscale name. It ends in .ts.net, like laptop.tail1234.ts.net."
+        : "Type the full name, like laptop.tail1234.ts.net. ghost status prints it.";
+      return;
+    }
+    $("add-error").textContent = "";
+    $("add-host").value = "";
+    if (machines.length) $("add-form").hidden = true;
+    const added = addMachine(host);
+    refreshMachine(added);
+    applyRoute();
+  };
+}
 
 // ── Route ───────────────────────────────────────────────────────────────────
 
@@ -420,15 +574,19 @@ function applyRoute() {
   // Back at the list: each chat's last word may have changed since it was drawn.
   if (!route) refreshAll();
 }
-window.addEventListener("hashchange", () => {
-  const added = takeAddLink();
-  applyRoute();
-  if (added) refreshAll();
-});
+if (hasAppDom) {
+  window.addEventListener("hashchange", () => {
+    const added = takeAddLink();
+    applyRoute();
+    if (added) refreshAll();
+  });
+}
 
 // ── A machine's chat ────────────────────────────────────────────────────────
 
-const log = $("log"), prompt = $("prompt"), earlier = $("earlier"), liveSteps = $("live-steps"), typing = $("typing");
+const log = $("log"), prompt = $("prompt"), earlier = $("earlier"), liveSteps = $("live-steps"), typing = $("typing"), jumpBottom = $("jump-bottom");
+const drafts = createDraftStore();
+let chatHost = null;
 let events = null;
 /** The transcript read so far: the messages from `offset` (counted from the oldest) to the newest. */
 let page = { loaded: false, offset: 0, messages: [], updatedAt: null };
@@ -444,6 +602,21 @@ let readThrough = null, marking = false;
  */
 let turn = null, liveTurnSeq = 0;
 let pending = [];
+
+const errorCollector = createErrorCollector({
+  canSend: () => Boolean(route && machineOf(route)?.role === "owner"),
+  send: (payload) => {
+    const host = route;
+    if (!host) return;
+    return fetch(base(host) + "/api/client-errors", {
+      method: "POST",
+      cache: "no-store",
+      credentials: "omit",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  },
+});
 
 const owner = () => machineOf(route)?.role === "owner";
 const conv = () => machineOf(route)?.conv;
@@ -462,25 +635,75 @@ let questionDraft = { id: null, selections: new Map(), others: new Map(), submit
 let pendingChoose = null;
 /** The reader is at the newest message, so the thread follows what arrives; scrolled up, it stays put. */
 let following = true;
-const atBottom = () => log.scrollHeight - log.scrollTop - log.clientHeight < 80;
-const toBottom = () => { log.scrollTop = log.scrollHeight; };
-// A fold opened at the bottom pushes the newest message down: the reader is where they chose to look.
-log.addEventListener("toggle", () => { following = atBottom(); }, true);
-// The ghost's question, the queue, a growing composer and a phone's keyboard take height from the thread;
-// a scrollbar appearing only narrows it, and moves no one.
-let height = log.clientHeight;
-new ResizeObserver(() => {
-  if (following && log.clientHeight !== height) toBottom();
-  height = log.clientHeight;
-}).observe(log);
+let pendingBottom = false;
+const atBottom = () => !log || log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+function updateJumpButton() {
+  if (!jumpBottom) return;
+  const visible = Boolean(route) && !following && !atBottom();
+  jumpBottom.hidden = !visible;
+  if (!visible && document.activeElement === jumpBottom) log?.focus({ preventScroll: true });
+}
+const scrollGesture = log
+  ? createScrollGesture(log, {
+    onSettled: () => {
+      if (pendingBottom && following) {
+        pendingBottom = false;
+        log.scrollTop = log.scrollHeight;
+      }
+      updateJumpButton();
+    },
+  })
+  : null;
+const toBottom = ({ force = false } = {}) => {
+  if (!log) return;
+  if (force) {
+    scrollGesture?.cancel();
+    pendingBottom = false;
+    following = true;
+    log.scrollTop = log.scrollHeight;
+    updateJumpButton();
+    return;
+  }
+  if (scrollGesture?.active) {
+    pendingBottom = true;
+    return;
+  }
+  pendingBottom = false;
+  log.scrollTop = log.scrollHeight;
+};
+if (hasAppDom) {
+  if (jumpBottom) wireJumpButton(jumpBottom, () => toBottom({ force: true }));
+  // A fold opened at the bottom pushes the newest message down: the reader is where they chose to look.
+  log.addEventListener("toggle", () => { following = atBottom(); updateJumpButton(); }, true);
+  // The ghost's question, the queue, a growing composer and a phone's keyboard take height from the thread;
+  // a scrollbar appearing only narrows it, and moves no one.
+  let height = log.clientHeight;
+  new ResizeObserver(() => {
+    if (following && log.clientHeight !== height) toBottom();
+    height = log.clientHeight;
+    updateJumpButton();
+  }).observe(log);
+}
 
 function show(error) {
   $("status").textContent = error?.message || String(error || "");
 }
 
+function setConnStatus(state) {
+  const pill = $("conn-status");
+  if (!pill) return;
+  const text = state === "offline" ? "Offline" : state === "reconnecting" ? "Reconnecting…" : "";
+  if (pill.textContent !== text) pill.textContent = text;
+  if (state) pill.dataset.state = state;
+  else delete pill.dataset.state;
+}
+
 let routeGen = 0, readAbort = null;
 
 function openChat() {
+  const nextDraft = drafts.switchHost(chatHost, route, prompt ? prompt.value : "");
+  chatHost = route;
+  if (prompt) prompt.value = nextDraft;
   routeGen++;
   readAbort?.abort();
   readAbort = null;
@@ -489,6 +712,9 @@ function openChat() {
   cancelScheduledDraw();
   events?.close();
   events = null;
+  setConnStatus("");
+  scrollGesture?.cancel();
+  pendingBottom = false;
   // A turn left behind runs on; back here, the transcript shows it.
   if (turn) turn.shown = false;
   page = { loaded: false, offset: 0, messages: [], updatedAt: null };
@@ -496,6 +722,7 @@ function openChat() {
   lastForYouAt = 0;
   readThrough = null;
   unreadable = false;
+  for (const node of nodes.values()) node.disposeCopy?.();
   nodes.clear();
   following = true;
   log.replaceChildren(earlier, liveSteps, typing);
@@ -517,27 +744,33 @@ function openChat() {
   $("queue").hidden = true;
   $("queue").dataset.sig = "";
   drawTyping();
+  updateJumpButton();
   if (!route) {
+    if (prompt) { prompt.style.height = "auto"; refresh(); }
     document.title = "SummonGhost";
     return;
   }
   applyRole();
   drawMeta();
+  grow();
   watch();
+  errorCollector.poke();
   // A machine still being asked who we are reads its conversation when it answers.
   if (machineOf(route)?.status !== "checking") loadConversation().catch(show);
 }
 
-/** Invalidations from the open machine: its one conversation changed, so it is read again. */
+/** Invalidations from the open machine: rev-deduplicated with keepalive watchdog and reconnect status. */
 function watch() {
-  const source = new EventSource(base(route) + "/api/events");
-  let connected = false;
-  source.onopen = () => {
-    if (connected) loadConversation().catch(show);
-    connected = true;
-  };
-  source.onmessage = () => loadConversation().catch(show);
-  events = source;
+  events?.close();
+  events = createSseWatcher({
+    url: base(route) + "/api/events",
+    isLoaded: () => page.loaded,
+    onReload: () => loadConversation().catch((error) => {
+      show(error);
+      throw error;
+    }),
+    onStatus: setConnStatus,
+  });
 }
 
 /** What the caller may do here, once the machine has said who they are. */
@@ -547,6 +780,10 @@ function applyRole() {
   $("composer").hidden = m.role !== "owner";
   $("readonly").hidden = m.role === "owner";
   $("readonly").textContent = m.role ? "" : "Checking who you are…";
+  if (m.role === "owner") {
+    grow();
+    errorCollector.poke();
+  }
 }
 
 let reading = null, readAgain = false, unreadable = false;
@@ -802,11 +1039,14 @@ async function loadOlder() {
     readingOlder = false;
   }
 }
-earlier.onclick = loadOlder;
-log.addEventListener("scroll", () => {
-  following = atBottom();
-  if (log.scrollTop < 200 && !earlier.hidden) loadOlder();
-}, { passive: true });
+if (hasAppDom) {
+  earlier.onclick = loadOlder;
+  log.addEventListener("scroll", () => {
+    following = atBottom();
+    updateJumpButton();
+    if (log.scrollTop < 200 && !earlier.hidden) loadOlder();
+  }, { passive: true });
+}
 
 // ── The thread: bubbles, with a turn's working folded into them ─────────────
 
@@ -904,7 +1144,7 @@ function fillSources(node, sources) {
 }
 
 /** A ghost bubble: the working that led to its words, folded over them; nothing of a turn is left out. */
-function fillGhost(node, item) {
+export function fillGhost(node, item, isLive = false) {
   if (!node.firstChild) {
     node.reply = el("div", "reply-to");
     node.work = el("details", "work");
@@ -913,7 +1153,13 @@ function fillGhost(node, item) {
     node.said = el("div", "said");
     node.failed = el("div", "failed");
     node.sources = el("div", "sources");
-    node.append(who("Ghost"), node.reply, node.work, node.said, node.sources, node.failed);
+    node.foot = el("div", "msg-foot");
+    node.copyBtn = el("button", "copy-btn", "Copy");
+    node.copyBtn.type = "button";
+    node.copyBtn.setAttribute("aria-label", "Copy answer");
+    node.disposeCopy = wireCopyButton(node.copyBtn, () => node.text || "");
+    node.foot.append(node.copyBtn);
+    node.append(who("Ghost"), node.reply, node.work, node.said, node.sources, node.failed, node.foot);
   }
   node.reply.textContent = item.replyTo ? "↩ " + item.replyTo : "";
   node.reply.hidden = !item.replyTo;
@@ -932,6 +1178,7 @@ function fillGhost(node, item) {
   node.said.hidden = !item.text;
   fillSources(node.sources, item.sources);
   node.failed.textContent = item.error ? "Failed: " + item.error : "";
+  node.foot.hidden = Boolean(isLive || !item.text);
 }
 
 /** What arrived while the owner was away, or curated For you context, folded as data. */
@@ -988,26 +1235,30 @@ function draw() {
   cancelScheduledDraw();
   // Where the reader is now, not only where the last scroll event left them.
   const stick = following && atBottom();
+  const settled = asking(pageThread(), openQuestion());
   const live = liveHere() ? thread((turn.prior || []).concat(turn.messages)) : activeBubbles(conv()?.activeLanes);
-  const items = asking(pageThread(), openQuestion()).concat(live);
+  const items = settled.concat(live);
   // A turn that just ended comes back from the transcript under its own keys: what was open in it stays open.
   const ended = live.length ? [] : [...nodes].filter(([key]) => key.startsWith("live")).map(([, node]) => !!node.work?.open);
   let at = earlier;
   const kept = new Set();
-  for (const item of items) {
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    const isLive = index >= settled.length;
     let node = nodes.get(item.key);
     if (!node) {
       node = el("div", "msg " + item.kind);
       node.tabIndex = -1;
       nodes.set(item.key, node);
     }
-    if (node.item !== item) {
-      const drawn = JSON.stringify(item);
+    if (node.item !== item || node.isLive !== isLive) {
+      const drawn = JSON.stringify(item) + (isLive ? "\0live" : "");
       if (node.drawn !== drawn) {
-        fill[item.kind](node, item);
+        fill[item.kind](node, item, isLive);
         node.drawn = drawn;
       }
       node.item = item;
+      node.isLive = isLive;
     }
     if (at.nextSibling !== node) at.after(node);
     at = node;
@@ -1015,6 +1266,7 @@ function draw() {
   }
   for (const [key, node] of nodes) {
     if (kept.has(key)) continue;
+    node.disposeCopy?.();
     node.remove();
     nodes.delete(key);
   }
@@ -1036,6 +1288,7 @@ function draw() {
   }
   drawTyping();
   if (stick) toBottom();
+  updateJumpButton();
 }
 
 /** The ghost at work, as a messaging app shows someone typing: the live checklist, active tool, and elapsed time. */
@@ -1099,6 +1352,7 @@ async function sendAnswer(host, payload) {
     await api(host, "/conversation/answer", { method: "POST", body: payload });
     if (route === host) {
       prompt.value = "";
+      drafts.delete(host);
       grow();
       if (turnHere()) turn.question = null;
       if (conv()) conv().question = null;
@@ -1360,44 +1614,58 @@ function onReturn() {
   const now = Date.now();
   if (now - lastReturn < 200) return;
   lastReturn = now;
-  if (route) loadConversation().catch(show);
-  else refreshAll();
+  if (route) {
+    events?.onVisible();
+    loadConversation().catch(show);
+  } else refreshAll();
 }
-window.addEventListener("focus", onReturn);
-document.addEventListener("visibilitychange", onReturn);
+if (hasAppDom) {
+  window.addEventListener("focus", onReturn);
+  document.addEventListener("visibilitychange", onReturn);
+  window.addEventListener("offline", () => { events?.onOffline(); });
+  window.addEventListener("online", () => {
+    if (route) {
+      events?.onOnline();
+      loadConversation().catch(show);
+    } else refreshAll();
+  });
 
-// A menu closes when the owner goes elsewhere.
-document.addEventListener("click", (event) => {
-  for (const menu of document.querySelectorAll("details.tools[open]")) if (!menu.contains(event.target)) menu.open = false;
-});
-document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape") return;
-  for (const menu of document.querySelectorAll("details.tools[open]")) {
-    menu.open = false;
-    menu.querySelector("summary").focus();
-  }
-});
+  // A menu closes when the owner goes elsewhere.
+  document.addEventListener("click", (event) => {
+    for (const menu of document.querySelectorAll("details.tools[open]")) if (!menu.contains(event.target)) menu.open = false;
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    for (const menu of document.querySelectorAll("details.tools[open]")) {
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    }
+  });
+}
 
 // ── Starting over ───────────────────────────────────────────────────────────
 
 const restart = $("restart");
-$("chat-restart").onclick = () => {
-  $("chat-tools").open = false;
-  $("restart-title").textContent = "Start over with your ghost?";
-  $("restart-text").textContent = `This conversation moves to the Trash on ${label(route)}, where it can be restored. Your next message starts a new one.`;
-  restart.showModal();
-};
-$("restart-cancel").onclick = () => restart.close();
-$("restart-confirm").onclick = async () => {
-  restart.close();
-  const host = route;
-  try {
-    await api(host, "/conversation", { method: "DELETE" });
-    if (route !== host) return;
-    page = { loaded: false, offset: 0, messages: [], updatedAt: null };
-    await loadConversation();
-  } catch (error) { show(error); }
-};
+if (hasAppDom) {
+  $("chat-restart").onclick = () => {
+    $("chat-tools").open = false;
+    $("restart-title").textContent = "Start over with your ghost?";
+    $("restart-text").textContent = `This conversation moves to the Trash on ${label(route)}, where it can be restored. Your next message starts a new one.`;
+    restart.showModal();
+  };
+  $("restart-cancel").onclick = () => restart.close();
+  $("restart-confirm").onclick = async () => {
+    restart.close();
+    const host = route;
+    try {
+      await api(host, "/conversation", { method: "DELETE" });
+      if (route !== host) return;
+      events?.resetRev();
+      page = { loaded: false, offset: 0, messages: [], updatedAt: null };
+      await loadConversation();
+    } catch (error) { show(error); }
+  };
+}
 
 // ── Photos: shrunk here, stored in the conversation when sent, named in the message ──
 
@@ -1457,7 +1725,7 @@ function refresh() {
 }
 function grow() {
   prompt.style.height = "auto";
-  prompt.style.height = prompt.scrollHeight + "px";
+  if (prompt.scrollHeight > 0) prompt.style.height = prompt.scrollHeight + "px";
   refresh();
 }
 
@@ -1511,8 +1779,9 @@ async function submit() {
     const explicitAside = /^\?\s+\S/.test(message);
     const queueIfBusy = runningHere() && !explicitAside;
     const viewingLane = (turnHere() && turn.lane) || page.messages.at(-1)?.lane || "main";
+    const requestId = makeRequestId();
     try {
-      await send(host, message, unlock, { queueIfBusy, viewingLane, confirmAmbiguous: !explicitAside });
+      await send(host, message, unlock, { queueIfBusy, viewingLane, confirmAmbiguous: !explicitAside, requestId });
     } catch (error) {
       // A turn another device started, or all parallel slots are full: fall back to queueing.
       if (error.code !== "conversation_busy" || !(await queue(host, message))) throw error;
@@ -1523,14 +1792,16 @@ async function submit() {
 }
 
 /** Adds the composer to the running turn as its next pass; false when the turn has already ended. */
-async function queue(host, message) {
+async function queue(host, message, requestId = makeRequestId()) {
   const lane = turnHere() && turn.lane ? turn.lane : undefined;
   try {
-    await api(host, "/conversation/queue", { method: "POST", body: lane ? { text: message, lane } : { text: message } });
+    const body = lane ? { text: message, lane, requestId } : { text: message, requestId };
+    await api(host, "/conversation/queue", { method: "POST", body });
   } catch (error) {
     if (error.code === "conversation_not_streaming") return false;
     throw error;
   }
+  drafts.delete(host);
   if (route === host) {
     prompt.value = "";
     grow();
@@ -1590,18 +1861,21 @@ async function stop() {
   const host = route;
   const lane = turnHere() && turn.lane ? turn.lane : null;
   try {
-    const left = await readQueue(lane).catch(() => []);
+    let data = null;
     try {
-      await api(host, "/conversation/stop", { method: "POST", body: lane ? { lane } : {} });
+      data = await api(host, "/conversation/stop", { method: "POST", body: lane ? { lane } : {} });
     } catch (error) {
       if (error.code !== "conversation_not_streaming") throw error;
     }
+    const withdrawn = collectWithdrawn(data);
     if (route === host) {
-      if (left.length && !prompt.value.trim()) {
-        prompt.value = left.join("\n\n");
+      if (withdrawn.length) {
+        prompt.value = prependWithdrawn(withdrawn, prompt.value);
         grow();
       }
       showQueue([]);
+    } else if (withdrawn.length) {
+      drafts.save(host, prependWithdrawn(withdrawn, drafts.get(host)));
     }
   } finally {
     stopping = false;
@@ -1617,12 +1891,11 @@ async function send(host, message, unlock, opts = {}) {
   if (!previous) {
     turn = mine;
     if (mine.shown) {
-      following = true;
-      toBottom();
+      toBottom({ force: true });
       draw();
     }
   }
-  const body = { prompt: message };
+  const body = { prompt: message, requestId: opts.requestId || makeRequestId() };
   if (opts.aside) body.aside = true;
   if (opts.lane) body.lane = opts.lane;
   if (opts.auditId) body.auditId = opts.auditId;
@@ -1674,10 +1947,13 @@ async function send(host, message, unlock, opts = {}) {
     else scheduleDraw();
   };
   const clearComposer = () => {
-    if (!opts.keepComposer && route === host) {
-      prompt.value = "";
-      grow();
-      clearTray();
+    if (!opts.keepComposer) {
+      drafts.delete(host);
+      if (route === host) {
+        prompt.value = "";
+        grow();
+        clearTray();
+      }
     }
   };
   const iter = turnEvents(response);
@@ -1722,8 +1998,7 @@ async function send(host, message, unlock, opts = {}) {
       unlock();
       clearComposer();
       if (mine.shown) {
-        following = true;
-        toBottom();
+        toBottom({ force: true });
         drawMeta();
       }
       applyEvent(first.value);
@@ -1765,61 +2040,65 @@ async function send(host, message, unlock, opts = {}) {
   }
 }
 
-prompt.oninput = grow;
-prompt.onkeydown = (event) => {
-  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !matchMedia("(pointer: coarse)").matches) {
-    event.preventDefault();
-    submit().catch(show);
-  }
-};
-$("composer").onsubmit = (event) => { event.preventDefault(); submit().catch(show); };
-$("for-you-handle-all").onclick = (event) => {
-  event.preventDefault();
-  event.stopPropagation();
-  if (sending || !route || !owner()) return;
-  const host = route;
-  $("for-you").open = false;
-  sending = true;
-  let unlocked = false;
-  const unlock = () => {
-    if (unlocked) return;
-    unlocked = true;
-    sending = false;
-    refresh();
+if (hasAppDom) {
+  prompt.oninput = grow;
+  prompt.onkeydown = (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !matchMedia("(pointer: coarse)").matches) {
+      event.preventDefault();
+      submit().catch(show);
+    }
   };
-  show("");
-  refresh();
-  send(host, "Handle all For you items: follow `ghost help review`.", unlock, { aside: true, keepComposer: true })
-    .catch(show)
-    .finally(unlock);
-};
-$("for-you-refresh").onclick = (event) => {
-  event.preventDefault();
-  event.stopPropagation();
-  if (route && owner()) loadForYou(route, null, true);
-};
-$("camera").onclick = () => $("file").click();
-$("file").onchange = () => { for (const f of $("file").files) attach(f); $("file").value = ""; };
+  $("composer").onsubmit = (event) => { event.preventDefault(); submit().catch(show); };
+  $("for-you-handle-all").onclick = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (sending || !route || !owner()) return;
+    const host = route;
+    $("for-you").open = false;
+    sending = true;
+    let unlocked = false;
+    const unlock = () => {
+      if (unlocked) return;
+      unlocked = true;
+      sending = false;
+      refresh();
+    };
+    show("");
+    refresh();
+    send(host, "Handle all For you items: follow `ghost help review`.", unlock, { aside: true, keepComposer: true })
+      .catch(show)
+      .finally(unlock);
+  };
+  $("for-you-refresh").onclick = (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (route && owner()) loadForYou(route, null, true);
+  };
+  $("camera").onclick = () => $("file").click();
+  $("file").onchange = () => { for (const f of $("file").files) attach(f); $("file").value = ""; };
+}
 
 // ── Start ───────────────────────────────────────────────────────────────────
 
 /** `#add=<host>`, the link `ghost status` prints: confirm explicitly before adding or syncing alerts to an untrusted host. */
 let pendingAddHost = null;
 const confirmAdd = $("confirm-add");
-$("confirm-add-cancel").onclick = () => {
-  pendingAddHost = null;
-  confirmAdd.close();
-};
-$("confirm-add-ok").onclick = () => {
-  const host = pendingAddHost;
-  pendingAddHost = null;
-  confirmAdd.close();
-  if (!host) return;
-  const added = addMachine(host);
-  history.replaceState(null, "", "/" + link(host));
-  applyRoute();
-  refreshMachine(added);
-};
+if (hasAppDom) {
+  $("confirm-add-cancel").onclick = () => {
+    pendingAddHost = null;
+    confirmAdd.close();
+  };
+  $("confirm-add-ok").onclick = () => {
+    const host = pendingAddHost;
+    pendingAddHost = null;
+    confirmAdd.close();
+    if (!host) return;
+    const added = addMachine(host);
+    history.replaceState(null, "", "/" + link(host));
+    applyRoute();
+    refreshMachine(added);
+  };
+}
 
 function takeAddLink() {
   const match = /^#add=(.+)$/.exec(location.hash);
@@ -1849,9 +2128,13 @@ function takeAddLink() {
   return false;
 }
 
-takeAddLink();
-initAccount({ onRemoteMachines: applyRemoteMachines });
-refreshAll();
-applyRoute();
+if (hasAppDom) {
+  window.addEventListener("error", (event) => errorCollector.onErrorEvent(event));
+  window.addEventListener("unhandledrejection", (event) => errorCollector.onRejectionEvent(event));
+  takeAddLink();
+  initAccount({ onRemoteMachines: applyRemoteMachines });
+  refreshAll();
+  applyRoute();
 
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+  if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+}

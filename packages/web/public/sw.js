@@ -1,13 +1,50 @@
 /**
  * Keeps the app shell, and nothing else, so SummonGhost opens without a
- * connection. Network first: an online visit always gets the deployed files
- * and refreshes the copy. Requests to machines are never touched.
+ * connection. Network first with a 3 s race to the cached shell: an online
+ * visit gets the deployed files and refreshes the copy, while a hung mobile
+ * link opens from cache while the network still updates it in the background.
+ * Requests to machines are never touched.
  */
 const CACHE = "summonghost-shell";
+const SHELL_WAIT = 3000;
 const SHELL = [
   "/", "/app.css", "/js/app.js", "/js/account.js", "/js/net.js", "/js/store.js", "/js/push.js", "/js/markdown.js", "/js/thread.js", "/js/tool-call.js",
   "/manifest.webmanifest", "/icons/ghost.svg", "/icons/icon-192.png", "/icons/icon-512.png",
 ];
+
+async function fetchShell(request, key, waitUntil, waitMs = SHELL_WAIT) {
+  let cacheWrite = Promise.resolve();
+  const network = fetch(request).then((response) => {
+    if (response.ok) {
+      const copy = response.clone();
+      cacheWrite = caches.open(CACHE).then((cache) => cache.put(key, copy)).catch(() => {});
+    }
+    return response;
+  });
+  // Register synchronously during the fetch event so slow network responses still refresh the cache.
+  waitUntil(network.then(() => cacheWrite, () => {}));
+  const cached = () => caches.open(CACHE).then((cache) => cache.match(key)).catch(() => undefined);
+  let timer = 0;
+  const waited = new Promise((resolve) => {
+    timer = setTimeout(() => resolve("waited"), waitMs);
+  });
+  try {
+    const first = await Promise.race([network, waited]);
+    clearTimeout(timer);
+    if (first !== "waited") return first;
+    // Slow network: serve the cached shell if present; if uncached, keep awaiting the network.
+    const hit = await cached();
+    if (hit) return hit;
+    try {
+      return await network;
+    } catch {
+      return Response.error();
+    }
+  } catch {
+    clearTimeout(timer);
+    return (await cached()) || Response.error();
+  }
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
@@ -19,17 +56,7 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET" || url.origin !== self.location.origin) return;
   const key = url.pathname;
   if (!SHELL.includes(key)) return;
-  event.respondWith(
-    fetch(event.request)
-      .then((response) => {
-        if (response.ok) {
-          const copy = response.clone();
-          event.waitUntil(caches.open(CACHE).then((cache) => cache.put(key, copy)).catch(() => {}));
-        }
-        return response;
-      })
-      .catch(() => caches.match(key).then((hit) => hit || Response.error())),
-  );
+  event.respondWith(fetchShell(event.request, key, (p) => event.waitUntil(p)));
 });
 
 const TAILNET_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.ts\.net(?::\d{1,5})?$/;

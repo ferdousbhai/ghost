@@ -44,13 +44,47 @@ for (const name of scripts) document.write(`<script type="module" src="public/js
 </script>
 <script type="module">
 import { authNoticeFromHash, billingNoticeFromHash, formatUsd, isTrainHash, previewQuote } from "./public/js/account.js";
+import { createDraftStore, createScrollGesture, fillGhost, wireCopyButton, wireJumpButton } from "./public/js/app.js";
 import { renderMarkdown } from "./public/js/markdown.js";
-import { normalizeHost, shortName, tailnetOf } from "./public/js/net.js";
+import {
+  collectWithdrawn, createErrorCollector, createSseWatcher, makeRequestId,
+  normalizeHost, parseStackFrames, prependWithdrawn, shortName, shouldSkipSseRev, tailnetOf,
+} from "./public/js/net.js";
 import { load, mergeMachines, save } from "./public/js/store.js";
 import { activeBubbles, asking, attachmentOf, card, fold, link, newestOffset, olderPage, routeHost, thread, turnEvents, when, withoutAnswers, worked } from "./public/js/thread.js";
 import { stepsOf, toolCall } from "./public/js/tool-call.js";
 
 const same = (got, want, what) => equal(JSON.stringify(got), JSON.stringify(want), what);
+
+// Deterministic fake timer clock shared by SW race, SSE watchdog, scroll gesture, copy feedback, and error batching checks.
+function fakeClock(start = 100_000) {
+  let t = start;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => t,
+    setTimer(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { at: t + Math.max(0, Number(ms) || 0), fn });
+      return id;
+    },
+    clearTimer(id) { timers.delete(id); },
+    advance(ms) {
+      const target = t + ms;
+      while (true) {
+        let pick = null;
+        for (const [id, entry] of timers) {
+          if (entry.at <= target && (!pick || entry.at < pick.entry.at)) pick = { id, entry };
+        }
+        if (!pick) break;
+        timers.delete(pick.id);
+        t = pick.entry.at;
+        pick.entry.fn();
+      }
+      t = target;
+    },
+  };
+}
 
 try {
   const worker = read("public/sw.js");
@@ -102,6 +136,119 @@ try {
   check(!appSrc.includes("item.error.slice(0, 600)"), "fillGhost must not silently slice error messages at 600");
   check(appSrc.includes("confirmAmbiguous"), "app.js must request confirmAmbiguous on unpinned prompts");
   check(appSrc.includes(`ev.type === "choose_lane"`) && appSrc.includes("renderChooseLane"), "app.js must handle choose_lane disambiguation");
+  check(appSrc.includes("requestId: opts.requestId || makeRequestId()"), "send() must include requestId in POST /messages");
+  check(appSrc.includes("{ text: message, lane, requestId }") && appSrc.includes("{ text: message, requestId }"), "queue() must include requestId in POST /conversation/queue");
+  check(appSrc.includes("collectWithdrawn(data)") && appSrc.includes("prependWithdrawn("), "stop() must restore withdrawn follow-ups from POST /conversation/stop");
+  check(appSrc.includes("/api/client-errors"), "app.js must post client errors to /api/client-errors");
+
+  // Service worker 3 s network race: fast network wins, slow network serves cache while still updating it, uncached waits for network.
+  const fakeResp = (body, ok = true) => ({
+    ok,
+    status: ok ? 200 : 500,
+    type: "basic",
+    body,
+    clone() { return fakeResp(body, ok); },
+    async text() { return body; },
+  });
+  const makeFakeSwEnv = (fetchImpl, initialCache = new Map()) => {
+    const swClk = fakeClock();
+    const store = new Map(initialCache);
+    const waitPromises = [];
+    let syncDispatch = false;
+    const waitUntil = (p) => {
+      if (!syncDispatch) throw new DOMException("waitUntil called after synchronous fetch dispatch", "InvalidStateError");
+      waitPromises.push(p);
+    };
+    const cachesMock = {
+      async open() {
+        return {
+          async match(key) { return store.get(key); },
+          async put(key, val) { store.set(key, val); },
+        };
+      },
+    };
+    const exported = new Function("self", "fetch", "caches", "setTimeout", "clearTimeout", `${worker}\nreturn { fetchShell, SHELL_WAIT };`)(
+      { addEventListener() {}, location: { origin } },
+      fetchImpl,
+      cachesMock,
+      swClk.setTimer,
+      swClk.clearTimer,
+    );
+    const runFetchShell = (req, key, waitMs) => {
+      syncDispatch = true;
+      try {
+        return exported.fetchShell(req, key, waitUntil, waitMs);
+      } finally {
+        syncDispatch = false;
+      }
+    };
+    return { SHELL_WAIT: exported.SHELL_WAIT, fetchShell: runFetchShell, swClk, store, waitPromises };
+  };
+  {
+    // 1. Fast network wins and refreshes cache (and never calls waitUntil asynchronously).
+    const env = makeFakeSwEnv(async () => fakeResp("fresh-v2"), new Map([["/", fakeResp("old-v1")]]));
+    equal(env.SHELL_WAIT, 3000, "SW race timeout is 3000 ms");
+    const res = await env.fetchShell(new Request(origin + "/"), "/");
+    equal(await res.text(), "fresh-v2", "SW fast network returns fresh response");
+    await Promise.all(env.waitPromises);
+    equal(await env.store.get("/").text(), "fresh-v2", "SW fast network updates cache");
+  }
+  {
+    // 2. Slow network (> 3000 ms) with cached hit returns cached copy immediately, while waitUntil updates cache when network finishes.
+    let finishNet;
+    const netPromise = new Promise((resolve) => { finishNet = resolve; });
+    const env = makeFakeSwEnv(() => netPromise, new Map([["/", fakeResp("cached-v1")]]));
+    let settled = false;
+    const pendingRes = env.fetchShell(new Request(origin + "/"), "/").then((r) => { settled = true; return r; });
+    env.swClk.advance(2999);
+    await Promise.resolve();
+    equal(settled, false, "SW waits full 3000 ms before falling back to cache");
+    env.swClk.advance(1);
+    const res = await pendingRes;
+    equal(await res.text(), "cached-v1", "SW slow network falls back to cached copy at 3000 ms");
+    finishNet(fakeResp("fresh-v3"));
+    await Promise.all(env.waitPromises);
+    equal(await env.store.get("/").text(), "fresh-v3", "SW waitUntil still updates cache after cached fallback");
+  }
+  {
+    // 3. Slow network (> 3000 ms) with NO cached hit still awaits the network rather than failing early.
+    let finishNet;
+    const netPromise = new Promise((resolve) => { finishNet = resolve; });
+    const env = makeFakeSwEnv(() => netPromise, new Map());
+    let settled = false;
+    const pendingRes = env.fetchShell(new Request(origin + "/"), "/").then((r) => { settled = true; return r; });
+    env.swClk.advance(3000);
+    await Promise.resolve();
+    await Promise.resolve();
+    equal(settled, false, "SW uncached request does not fail at 3000 ms timeout");
+    finishNet(fakeResp("late-v4"));
+    const res = await pendingRes;
+    equal(await res.text(), "late-v4", "SW uncached request awaits slow network past timeout");
+    await Promise.all(env.waitPromises);
+    equal(await env.store.get("/").text(), "late-v4", "SW uncached request populates cache");
+  }
+  {
+    // 4. Network error falls back to cache, or Response.error() if uncached.
+    const envCached = makeFakeSwEnv(async () => { throw new TypeError("offline"); }, new Map([["/", fakeResp("offline-v1")]]));
+    const resCached = await envCached.fetchShell(new Request(origin + "/"), "/");
+    equal(await resCached.text(), "offline-v1", "SW network error serves cached copy");
+    await Promise.all(envCached.waitPromises);
+
+    const envUncached = makeFakeSwEnv(async () => { throw new TypeError("offline"); }, new Map());
+    const resErr = await envUncached.fetchShell(new Request(origin + "/"), "/");
+    equal(resErr.type, "error", "SW network error with no cache returns Response.error()");
+    await Promise.all(envUncached.waitPromises);
+  }
+
+  // HTML + CSS checks: always-mounted aria-live connection pill, floating ↓ button, WebKit-guarded content-visibility.
+  const htmlSrc = read("public/index.html");
+  const cssSrc = read("public/app.css");
+  check(htmlSrc !== null && cssSrc !== null, "public/index.html and public/app.css exist");
+  check(/<output[^>]*id="conn-status"[^>]*aria-live="polite"/.test(htmlSrc), "index.html mounts <output id=conn-status aria-live=polite>");
+  check(!/<output[^>]*id="conn-status"[^>]*\bhidden\b/.test(htmlSrc), "conn-status output stays mounted (not hidden attr)");
+  check(/<button[^>]*id="jump-bottom"/.test(htmlSrc), "index.html includes #jump-bottom button");
+  check(/@supports\s*\(overflow-anchor:\s*auto\)\s*and\s*\(overflow-clip-margin:\s*1px\)[\s\S]*\.msg[\s\S]*content-visibility:\s*auto[\s\S]*contain-intrinsic-size:\s*auto\s+96px/.test(cssSrc),
+    "app.css guards content-visibility: auto with @supports (overflow-anchor: auto) and (overflow-clip-margin: 1px)");
 
   // store.js drops invalid hostnames on load.
   localStorage.setItem("summonghost.machines.v1", JSON.stringify({
@@ -474,6 +621,355 @@ try {
   equal(thread(nonStringDelta).length, 0, "non-string text_delta is ignored");
 } catch (error) {
   failures.push(`thread.js: ${error.message}`);
+}
+
+try {
+  // SSE rev dedup + ping watchdog + debounced reconnect indicator + online/offline transitions.
+  same(shouldSkipSseRev('{"rev":5,"messageCount":2}', 5, true), { rev: 5, skip: true }, "shouldSkipSseRev skips equal rev when loaded");
+  same(shouldSkipSseRev('{"rev":4}', 5, true), { rev: 4, skip: true }, "shouldSkipSseRev skips older rev when loaded");
+  same(shouldSkipSseRev('{"rev":5}', 5, false), { rev: 5, skip: false }, "shouldSkipSseRev reloads when page not loaded");
+  same(shouldSkipSseRev('{"rev":6}', 5, true), { rev: 6, skip: false }, "shouldSkipSseRev reloads on newer rev");
+  same(shouldSkipSseRev("not-json", 5, true), { rev: null, skip: false }, "shouldSkipSseRev never skips malformed payload");
+  same(shouldSkipSseRev('{"messageCount":2}', 5, true), { rev: null, skip: false }, "shouldSkipSseRev never skips legacy payload without rev");
+
+  const clk = fakeClock();
+  const sources = [];
+  const createSource = (url) => {
+    const listeners = new Map();
+    const s = {
+      url,
+      readyState: 0,
+      closed: false,
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      addEventListener(type, fn) { listeners.set(type, fn); },
+      emit(type, ev) { listeners.get(type)?.(ev); },
+      open() { this.readyState = 1; this.onopen?.(); },
+      message(data) { this.onmessage?.({ data }); },
+      error() { this.onerror?.(); },
+      close() { this.closed = true; this.readyState = 2; },
+    };
+    sources.push(s);
+    return s;
+  };
+  let loaded = true, visible = true, online = true, reloads = 0;
+  const statuses = [];
+  const watcher = createSseWatcher({
+    url: "https://desk.tail1.ts.net/api/events",
+    createSource,
+    isLoaded: () => loaded,
+    isVisible: () => visible,
+    isOnline: () => online,
+    onReload: () => { reloads++; },
+    onStatus: (s) => { statuses.push(s); },
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+  });
+  equal(sources.length, 1, "SSE opens initial EventSource");
+  sources[0].open();
+  equal(reloads, 0, "initial onopen does not double-reload");
+
+  sources[0].message('{"rev":10,"messageCount":1}');
+  equal(reloads, 1, "first rev triggers reload");
+  sources[0].message('{"rev":10,"messageCount":1}');
+  sources[0].message('{"rev":9,"messageCount":1}');
+  equal(reloads, 1, "duplicate/stale rev skipped when page.loaded");
+  loaded = false;
+  sources[0].message('{"rev":10,"messageCount":1}');
+  equal(reloads, 2, "same rev reloads when !page.loaded");
+  loaded = true;
+  sources[0].message('{"rev":11,"messageCount":2}');
+  equal(reloads, 3, "newer rev reloads");
+
+  // Ping resets 35 s silence watchdog without triggering reload.
+  clk.advance(20_000);
+  sources[0].emit("ping", { data: '{"type":"ping"}' });
+  clk.advance(20_000);
+  equal(sources.length, 1, "ping resets 35 s silence timer");
+  equal(reloads, 3, "ping does not trigger loadConversation");
+
+  // 35 s silence while visible & online closes stale EventSource and opens a new one.
+  clk.advance(15_000);
+  equal(sources[0].closed, true, "35 s silence closes stale EventSource");
+  equal(sources.length, 2, "35 s silence reopens EventSource");
+  sources[1].open();
+  equal(reloads, 4, "reopened EventSource reloads on open");
+  // Daemon restart resetting rev to 1 must NOT be skipped after reconnect!
+  sources[1].message('{"rev":1,"messageCount":1}');
+  equal(reloads, 5, "rev resets on reconnect so restarted daemon rev=1 reloads");
+
+  // Debounced onerror: brief blip (< 1.5 s) does not flash Reconnecting…; sustained error (>= 1.5 s) does, cleared on open.
+  sources[1].error();
+  clk.advance(1_000);
+  same(statuses, [], "brief SSE error under 1.5 s does not show Reconnecting…");
+  sources[1].open();
+  clk.advance(1_000);
+  same(statuses, [], "onopen cancels debounced Reconnecting…");
+  sources[1].error();
+  clk.advance(1_500);
+  same(statuses, ["reconnecting"], "sustained SSE error shows reconnecting after 1.5 s");
+  sources[1].open();
+  same(statuses, ["reconnecting", ""], "onopen clears reconnecting status immediately");
+
+  // Offline / online transitions and hidden-tab silence deferring reopen until visible.
+  online = false;
+  watcher.onOffline();
+  same(statuses.at(-1), "offline", "offline event sets offline status immediately");
+  clk.advance(35_000);
+  equal(sources.length, 2, "watchdog does not spin-reopen while offline");
+  online = true;
+  watcher.onOnline();
+  equal(sources.length, 3, "returning online reopens stale SSE stream");
+  same(statuses.at(-1), "reconnecting", "returning online shows reconnecting until open");
+  sources[2].open();
+  same(statuses.at(-1), "", "reopened online stream clears status");
+
+  visible = false;
+  clk.advance(35_000);
+  equal(sources.length, 3, "watchdog does not spin-reopen while tab is hidden");
+  visible = true;
+  watcher.onVisible();
+  equal(sources.length, 4, "returning visible reopens stale SSE stream");
+  watcher.close();
+  equal(sources[3].closed, true, "close() closes active EventSource");
+
+  // Failed loadConversation resets lastRev so the next event with the same rev still reloads.
+  let failReload = true;
+  const revErrWatcher = createSseWatcher({
+    url: "https://desk.tail1.ts.net/api/events",
+    createSource,
+    isLoaded: () => true,
+    isVisible: () => true,
+    isOnline: () => true,
+    onReload: () => (failReload ? Promise.reject(new Error("blip")) : Promise.resolve()),
+    onStatus: () => {},
+    setTimer: clk.setTimer,
+    clearTimer: clk.clearTimer,
+  });
+  const sErr = sources.at(-1);
+  sErr.open();
+  sErr.message('{"rev":7}');
+  await Promise.resolve();
+  await Promise.resolve();
+  equal(revErrWatcher.lastRev, null, "failed reload resets lastRev so same rev is not skipped");
+  failReload = false;
+  sErr.message('{"rev":7}');
+  equal(revErrWatcher.lastRev, 7, "subsequent successful reload records lastRev");
+  revErrWatcher.close();
+
+  // Gesture-safe scroll + floating ↓ button pointerdown preventDefault.
+  const gClk = fakeClock();
+  const scrollBox = document.createElement("div");
+  const childRow = document.createElement("div");
+  scrollBox.append(childRow);
+  document.body.append(scrollBox);
+  let settledCount = 0;
+  const gesture = createScrollGesture(scrollBox, {
+    settleMs: 150,
+    onSettled: () => { settledCount++; },
+    setTimer: gClk.setTimer,
+    clearTimer: gClk.clearTimer,
+  });
+  equal(gesture.active, false, "scroll gesture starts inactive");
+  childRow.dispatchEvent(new Event("touchstart", { bubbles: true }));
+  equal(gesture.active, true, "touchstart marks gesture active (blocks auto-scroll)");
+  // Multi-touch: lifting one finger while another remains down must NOT end the active touch gesture.
+  const partialLift = new Event("touchend", { bubbles: true });
+  Object.defineProperty(partialLift, "touches", { value: [{ identifier: 1 }] });
+  childRow.dispatchEvent(partialLift);
+  equal(gesture.touchDown, true, "touchend with remaining fingers keeps touchDown true");
+  equal(gesture.active, true, "touchend with remaining fingers keeps gesture active");
+  // Simulate row removed mid-drag: touchend fired directly on detached child still settles cleanly!
+  childRow.remove();
+  childRow.dispatchEvent(new Event("touchend"));
+  equal(gesture.touchDown, false, "touchend on detached target clears touchDown");
+  equal(gesture.active, true, "150 ms settle window keeps gesture active after touchend");
+  gClk.advance(100);
+  scrollBox.dispatchEvent(new Event("scroll"));
+  gClk.advance(100);
+  equal(gesture.active, true, "fling scroll event extends 150 ms settle window");
+  equal(settledCount, 0, "onSettled waits until 150 ms after last fling scroll");
+  gClk.advance(50);
+  equal(gesture.active, false, "gesture becomes inactive after 150 ms quiet");
+  equal(settledCount, 1, "onSettled fires once after settle");
+  scrollBox.dispatchEvent(new Event("touchstart"));
+  scrollBox.dispatchEvent(new Event("touchcancel"));
+  equal(gesture.active, true, "touchcancel enters 150 ms settle window");
+  gesture.cancel();
+  equal(gesture.active, false, "cancel() immediately clears gesture state");
+  gesture.dispose();
+  scrollBox.remove();
+
+  // Floating ↓ button preserves focus on textarea via pointerdown preventDefault().
+  const ta = document.createElement("textarea");
+  const jumpBtn = document.createElement("button");
+  jumpBtn.type = "button";
+  jumpBtn.textContent = "↓";
+  document.body.append(ta, jumpBtn);
+  let jumped = 0;
+  const unwireJump = wireJumpButton(jumpBtn, () => { jumped++; });
+  ta.focus();
+  const pd = new PointerEvent("pointerdown", { cancelable: true, bubbles: true });
+  jumpBtn.dispatchEvent(pd);
+  equal(pd.defaultPrevented, true, "jump button calls preventDefault() on pointerdown to keep phone keyboard open");
+  equal(document.activeElement, ta, "textarea keeps focus across jump button pointerdown");
+  jumpBtn.click();
+  equal(jumped, 1, "clicking jump button triggers jump-to-bottom");
+  unwireJump();
+  ta.remove();
+  jumpBtn.remove();
+
+  // Per-host unsent draft isolation (in-memory Map, zero localStorage writes).
+  const beforeKeys = Object.keys(localStorage).sort();
+  const draftStore = createDraftStore();
+  equal(draftStore.switchHost(null, "a.tail1.ts.net", ""), "", "fresh host starts with empty draft");
+  equal(draftStore.switchHost("a.tail1.ts.net", "b.tail1.ts.net", "Draft for A"), "", "switching A -> B gives B empty draft");
+  equal(draftStore.switchHost("b.tail1.ts.net", "a.tail1.ts.net", "Draft for B"), "Draft for A", "switching B -> A restores A's draft");
+  equal(draftStore.switchHost("a.tail1.ts.net", null, "Draft for A edited"), "", "leaving to home clears visible composer");
+  equal(draftStore.switchHost(null, "b.tail1.ts.net", ""), "Draft for B", "re-entering B restores B's draft");
+  equal(draftStore.switchHost("b.tail1.ts.net", "a.tail1.ts.net", ""), "Draft for A edited", "clearing B removes B draft while keeping A's");
+  equal(draftStore.get("b.tail1.ts.net"), "", "empty draft is deleted from map");
+  draftStore.delete("a.tail1.ts.net");
+  equal(draftStore.size, 0, "delete() clears host draft");
+  same(Object.keys(localStorage).sort(), beforeKeys, "draft store never writes to localStorage");
+  check(!Object.values(localStorage).some((v) => String(v).includes("Draft for")), "draft text never enters localStorage");
+
+  // Stop withdrawn follow-up collection and draft prepending.
+  same(
+    collectWithdrawn({ stopped: true, withdrawn: [{ lane: "main", texts: ["First", "  ", "Second"] }, { lane: "l2", texts: ["Third"] }] }),
+    ["First", "Second", "Third"],
+    "collectWithdrawn gathers non-empty texts across lanes",
+  );
+  same(collectWithdrawn({ stopped: true, withdrawn: [] }), [], "collectWithdrawn handles empty withdrawn");
+  same(collectWithdrawn({ stopped: true }), [], "collectWithdrawn tolerates missing withdrawn");
+  equal(prependWithdrawn(["First", "Second"], ""), "First\n\nSecond", "prependWithdrawn fills empty composer");
+  equal(prependWithdrawn(["First"], "Typing now"), "First\n\nTyping now", "prependWithdrawn prepends ahead of existing draft");
+  equal(prependWithdrawn([], "Typing now"), "Typing now", "prependWithdrawn preserves existing draft when nothing withdrawn");
+
+  // Per-bubble Copy button on completed assistant bubbles (hidden while streaming or empty).
+  const rawMd = "## Answer\n\n- **Bold** item with `code`";
+  const settledNode = document.createElement("div");
+  fillGhost(settledNode, { kind: "ghost", key: "e1.0", steps: [], text: rawMd }, false);
+  equal(settledNode.foot.hidden, false, "completed ghost bubble shows Copy footer");
+  equal(settledNode.copyBtn.textContent, "Copy", "Copy button initial label");
+  const liveNode = document.createElement("div");
+  fillGhost(liveNode, { kind: "ghost", key: "live1.0", steps: [], text: "streaming…" }, true);
+  equal(liveNode.foot.hidden, true, "in-flight live ghost bubble hides Copy footer");
+  const bareNode = document.createElement("div");
+  fillGhost(bareNode, { kind: "ghost", key: "e2.0", steps: [{ type: "thinking", text: "hmm" }], text: "" }, false);
+  equal(bareNode.foot.hidden, true, "textless ghost bubble hides Copy footer");
+  settledNode.disposeCopy?.();
+  liveNode.disposeCopy?.();
+  bareNode.disposeCopy?.();
+
+  const copyClk = fakeClock();
+  const copiedValues = [];
+  const copyBtn = document.createElement("button");
+  copyBtn.textContent = "Copy";
+  const disposeCopy = wireCopyButton(copyBtn, () => rawMd, {
+    clipboard: { writeText: async (txt) => { copiedValues.push(txt); } },
+    setTimer: copyClk.setTimer,
+    clearTimer: copyClk.clearTimer,
+    resetMs: 1800,
+  });
+  copyBtn.click();
+  await Promise.resolve();
+  await Promise.resolve();
+  same(copiedValues, [rawMd], "Copy button copies raw Markdown text");
+  equal(copyBtn.textContent, "Copied", "Copy button shows Copied feedback");
+  check("copied" in copyBtn.dataset, "Copy button marks data-copied during feedback");
+  copyClk.advance(1800);
+  equal(copyBtn.textContent, "Copy", "Copy button resets label after feedback window");
+  check(!("copied" in copyBtn.dataset), "Copy button clears data-copied after feedback window");
+  disposeCopy();
+
+  // Idempotent requestId generation (<= 64 printable ASCII chars, unique).
+  const reqIds = new Set(Array.from({ length: 16 }, () => makeRequestId()));
+  equal(reqIds.size, 16, "makeRequestId generates unique IDs");
+  for (const id of reqIds) {
+    check(/^[\x21-\x7e]{1,64}$/.test(id), `requestId is <=64 printable ASCII chars: ${id}`);
+  }
+
+  // Bounded client-error capture, dedup, caps, batching, and failure swallowing.
+  const v8Stack = "TypeError: boom\n" + Array.from({ length: 25 }, (_, i) => `    at fn${i} (https://summonghost.com/js/app.js:${i + 1}:5)`).join("\n");
+  const parsedFrames = parseStackFrames(v8Stack, 20);
+  equal(parsedFrames.length, 20, "parseStackFrames caps at 20 frames");
+  equal(parsedFrames[0], "fn0 (https://summonghost.com/js/app.js:1:5)", "parseStackFrames formats V8 frame");
+  same(parseStackFrames("run@https://summonghost.com/js/app.js:42:9"), ["run (https://summonghost.com/js/app.js:42:9)"], "parseStackFrames formats Safari/Firefox frame");
+
+  const errClk = fakeClock();
+  const sentPayloads = [];
+  let canSendErrors = false;
+  let shouldFailSend = false;
+  const collector = createErrorCollector({
+    canSend: () => canSendErrors,
+    send: async (payload) => {
+      sentPayloads.push(payload);
+      if (shouldFailSend) throw new TypeError("network down");
+    },
+    now: errClk.now,
+    setTimer: errClk.setTimer,
+    clearTimer: errClk.clearTimer,
+  });
+
+  // Captures and truncates message <= 2000 chars, stacks <= 20 frames; buffers until a host is open.
+  const bigErr = new Error("x".repeat(2500));
+  bigErr.stack = v8Stack;
+  collector.onErrorEvent({ error: bigErr });
+  collector.onErrorEvent({ error: bigErr }); // duplicate within pending batch -> count: 2
+  errClk.advance(2_000);
+  equal(sentPayloads.length, 0, "error collector buffers while no host is open");
+
+  canSendErrors = true;
+  collector.poke();
+  errClk.advance(999);
+  equal(sentPayloads.length, 0, "new errors batch at 1 s");
+  errClk.advance(1);
+  equal(sentPayloads.length, 1, "new errors flush at 1 s");
+  equal(sentPayloads[0].errors.length, 1, "duplicate pending error collapsed to 1 entry");
+  equal(sentPayloads[0].errors[0].kind, "error", "error event kind");
+  equal(sentPayloads[0].errors[0].count, 2, "duplicate pending error increments count");
+  equal(sentPayloads[0].errors[0].message.length, 2000, "message truncated to 2000 chars");
+  equal(sentPayloads[0].errors[0].stack.split("\n").length, 20, "stack capped at 20 frames");
+
+  // Repeat of known error batches at 10 s (not 1 s!).
+  collector.onErrorEvent({ error: bigErr });
+  collector.onErrorEvent({ error: bigErr });
+  errClk.advance(2_000);
+  equal(sentPayloads.length, 1, "known error repeats do not flush at 1 s");
+  errClk.advance(8_000);
+  equal(sentPayloads.length, 2, "known error repeats flush at 10 s");
+  equal(sentPayloads[1].errors[0].count, 2, "known error repeat sends accumulated count");
+  equal(sentPayloads[1].errors[0].stack, undefined, "repeat count update omits full stack");
+
+  // Unhandled rejection + 20 new errors/min rate cap.
+  errClk.advance(60_000); // fresh minute window
+  for (let i = 0; i < 25; i++) collector.onRejectionEvent({ reason: `rej-${i}` });
+  errClk.advance(1_000);
+  equal(sentPayloads.length, 3, "rate-capped new errors flush in one batch");
+  equal(sentPayloads[2].errors.length, 20, "new errors capped at 20 per minute");
+  equal(sentPayloads[2].errors[0].kind, "unhandledrejection", "rejection event kind");
+
+  // Known keys capped at 100 across minutes; oldest evicted.
+  for (let m = 0; m < 5; m++) {
+    errClk.advance(60_000);
+    for (let i = 0; i < 20; i++) collector.capture("error", `m${m}-e${i}`);
+    errClk.advance(1_000);
+  }
+  equal(collector.knownSize, 100, "known error keys capped at 100");
+  // bigErr was key #1 (evicted after 120 later keys), so capturing it in a new minute treats it as new again (1 s flush).
+  errClk.advance(60_000);
+  const beforeEvict = sentPayloads.length;
+  shouldFailSend = true; // also verify send failure is swallowed cleanly without throwing/looping!
+  collector.onErrorEvent({ message: "fallback script error", filename: "https://summonghost.com/js/app.js", lineno: 9, colno: 2 });
+  errClk.advance(1_000);
+  equal(sentPayloads.length, beforeEvict + 1, "fallback ErrorEvent without error object captured and sent");
+  equal(sentPayloads.at(-1).errors[0].frame, "https://summonghost.com/js/app.js:9:2", "fallback ErrorEvent builds frame from filename:lineno:colno");
+  await Promise.resolve();
+  collector.dispose();
+} catch (error) {
+  failures.push(`web-ux: ${error.message}`);
 }
 ran = true;
 </script>
