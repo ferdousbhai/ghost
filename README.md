@@ -1,17 +1,31 @@
 # Ghost
 
-Always-on local AI daemon (`ghostd`, native Rust, zero Node.js) over your whole computer or remote [Omacloud](https://omacloud.computer): mail, chats, calendar, reminders, files, repos, notes, and GitHub. Built for [Omarchy](https://omarchy.org).
+Personal desktop AI assistant for [Omarchy](https://omarchy.org) and Linux that works across your local mail, chats, calendar, reminders, notes, photos, files, code repos, and GitHub (or remote [Omacloud](https://omacloud.computer)). Built as a native Rust daemon (`ghostd`) with a GTK4 prompt bar (`ghost-bar`), terminal CLI (`ghost`), bar widget, and phone client.
 
-What sets Ghost apart:
-- **Pure-Rust decision engine + standalone For you integration**: shares a <1 GB local `ghost-decision-0.8b` CPU model (managed by `omarchy-local-ai` via `omarchy models use ghost-decision-0.8b`, or any `llama-server` via `LLAMA_DECISION_BASE_URL`) or cloud `google/gemini-decision-2` for lane/privacy routing and `ghost decide`, while optionally consuming cross-app **For you** triage from `for-youd` over loopback.
-- **Quota-aware multi-runtime turns**: runs a pure-Rust three-tool local agent (`bash`, `edit_file`, `ask_question` via `omarchy-local-ai` / `llama.cpp`) and Omarchy's installed CLIs (`agy` ACP, Claude Code `stream-json`, Codex `app-server`) in configurable `modelOrder` (`local -> agy -> claude -> codex`), skipping exhausted Omarchy quotas and failing over live.
-- **One continuous conversation, parallel execution lanes**: reached from the bottom-of-screen GTK4 bar (`ghost-bar`), terminal (`ghost`), or phone ([summonghost.com](https://summonghost.com) over Tailscale Serve); up to 3 lanes run concurrently without manual thread switching.
-- **Multi-context, zero hidden memory**: works across whichever context sources are connected (mail, messages, calendar, reminders, files, code repos, `for-you`, or local/remote `omacloud` MCP). Optional plain-Markdown `Notes/` and `Reminders/` live in XDG Documents (`Notes/` is never scanned or auto-injected).
+![Ghost bar answering across local files, calendar, and WhatsApp with clickable source cards](docs/preview.webp)
+
+- **One key away from any window**: summon `ghost-bar` over whatever you are working on, run `ghost` in a terminal, or message your computer from your phone at [summonghost.com](https://summonghost.com) over Tailscale. One continuous conversation with up to 3 parallel lanes keeps quick side questions from interrupting active tasks.
+- **Local-first models with automatic failover**: run locally on your own machine (for example [Ghost Agent 4B](https://ferdousbhai.com/ghost-agent) or Inkling 2 Mini) or fall back across your installed CLIs (`agy`, Claude Code, Codex), skipping exhausted quotas automatically.
+- **Works across your real apps with clickable sources**: connects to whichever mail, messaging, calendar, code, [For you](https://github.com/ferdousbhai/for-you) triage, or [Omacloud](https://github.com/ferdousbhai/omacloud) tools you use, showing clickable source cards for every item read.
+- **Plain files and clear safety rails**: optional `Notes/` and `Reminders/` live as plain Markdown in `~/Documents` (never auto-scanned or silently uploaded), and Ghost asks before sending messages, spending money, or deleting permanently.
+
+## Install
+
+On Omarchy:
+
+```sh
+omarchy pkg add ghost
+systemctl --user enable --now ghostd.service
+```
+
+Then ask from `ghost-bar` or your terminal:
 
 ```sh
 ghost say "What should I focus on today?"
 ghost say --aside "Quick unrelated check"
 ```
+
+See [docs/getting-started.md](docs/getting-started.md) for the verified latest-release installer, local decision models (`omarchy models use ghost-decision-0.8b`), [For you](https://github.com/ferdousbhai/for-you) setup, and Tailscale phone access.
 
 ## Index
 
@@ -38,6 +52,17 @@ Before each pass, `ghostd` sets `GHOST_SOURCES` to a private (`0600`) file path.
 
 Fields: `app` (`"files"` is reserved for Ghost), `id`, `how` (`"read"` or `"listed"`), `title`, and optional `from`, `at` (unix ms), `text`. Local clients open `cloudmail`, `icloud` (`<subapp>:<id>`), `lastbook`, `sigcli`, `tgcli`, and `wacli` via `<app> open <id>`.
 
-Install on Omarchy with `omarchy pkg add ghost`, then follow [docs/getting-started.md](docs/getting-started.md).
+## License
 
-License: Apache-2.0.
+Apache-2.0.
+
+## More Linux & Omarchy apps
+
+All native Linux and Omarchy apps live at [ferdousbhai.com](https://ferdousbhai.com):
+
+- [For you](https://github.com/ferdousbhai/for-you): cross-app attention and decision hub across mail, chats, calendar, GitHub, and reminders.
+- [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy): native Linux apps and CLIs for iCloud Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My, and iCloud Drive.
+- [Omacloud](https://github.com/ferdousbhai/omacloud): encrypted backup, sync, and machine migration for Linux files, dotfiles, settings, and packages.
+- [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, and Signal in one GTK4 app with a Screener, local plaintext folders, and CLIs.
+- [Recall](https://github.com/ferdousbhai/recall-for-omarchy): offline Spotlight and semantic search for photos, screenshots, PDFs, audio, video, and code.
+- [Cloudmail](https://github.com/ferdousbhai/cloudmail): private custom-domain email with a Screener, native desktop app, web PWA, and CLI on Cloudflare.
