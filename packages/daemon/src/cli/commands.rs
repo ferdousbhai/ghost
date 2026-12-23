@@ -183,13 +183,10 @@ pub fn archive_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
 }
 
-/// `ghost show`: the conversation as Markdown, session listing (`--sessions`), timeline/lane index (`--index`),
+/// `ghost show`: the conversation as Markdown, timeline/lane index (`--index`),
 /// or ranked search/filter hits (`--search`, `--lane`, `--role`, `--since`, `--until`, `--all`).
 /// Without --offset or --around, prints the newest page; `--around <n>` reads a verbatim window centered on message `n`.
 pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
-    if ctx.parsed.boolean("sessions") {
-        return emit_sessions(ctx);
-    }
     let (limit, offset, around) = (ctx.parsed.number("limit")?, ctx.parsed.number("offset")?, ctx.parsed.number("around")?);
     let index = ctx.parsed.boolean("index");
     let search = ctx.parsed.string("search").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);

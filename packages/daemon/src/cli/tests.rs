@@ -489,9 +489,10 @@ fn show_search_encodes_query_and_renders_offsets_for_context_jumps() {
             { "id": "2026-12-10T08-00-00Z", "current": false, "updatedAt": "2026-12-10T09:00:00Z", "messageCount": 8, "preview": "earlier", "bytes": 512 }
         ]
     }));
-    let listed = sessions.run(&["show", "--sessions"]);
+    let listed = sessions.run(&["archive"]);
     assert_eq!(listed.code, 0);
     assert!(listed.stdout.contains("current (live)") && listed.stdout.contains("2026-12-10T08-00-00Z"));
+    assert_eq!(sessions.run(&["show", "--sessions"]).code, 2);
     let wiped = answering(json!({ "ok": true, "deleted": 1, "id": "2026-12-10T08-00-00Z" }));
 
     // `--role` filter, `--index` timeline buckets, and verbatim non-bash tool outputs.
