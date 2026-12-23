@@ -54,7 +54,7 @@
     },
     {
       "id": "messages",
-      "need": "WhatsApp, Telegram and Signal in one window, every chat saved as a plain folder on your computer, with a Screener for people you don't know",
+      "need": "WhatsApp, Telegram and Signal in one window; every chat saved as a plain folder on your computer, with a Screener for people you don't know",
       "name": "Messages",
       "source": "https://github.com/ferdousbhai/messages-for-omarchy",
       "cli": "wacli",
@@ -65,7 +65,7 @@
     },
     {
       "id": "cloudmail",
-      "need": "Email on your own domains, through Cloudflare",
+      "need": "Self-hosted email on your own domains in your own Cloudflare account: native app, web client, Screener, CLI and remote MCP",
       "name": "Cloudmail",
       "source": "https://github.com/ferdousbhai/cloudmail",
       "cli": "cloudmail",
@@ -85,7 +85,7 @@
     },
     {
       "id": "recall",
-      "need": "Search your documents, screenshots, photos, recordings and code by meaning, locally",
+      "need": "Offline semantic and OCR search for your local documents, PDFs, screenshots, photos, recordings and code, with a bar panel and JSON CLI",
       "name": "Recall",
       "source": "https://github.com/ferdousbhai/recall-for-omarchy",
       "cli": "recall",
