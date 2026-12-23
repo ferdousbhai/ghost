@@ -80,9 +80,9 @@ pub struct CommandDocumentation {
 }
 
 pub fn render_usage(commands: &[&CommandDocumentation]) -> String {
-    let widest = commands.iter().map(|command| width(&command.usage)).max().unwrap_or(0);
+    let widest = commands.iter().map(|command| width(command.verb)).max().unwrap_or(0);
     let rows: Vec<String> =
-        commands.iter().map(|command| format!("  {}{}  {}", command.usage, " ".repeat(widest - width(&command.usage)), command.summary)).collect();
+        commands.iter().map(|command| format!("  {}{}  {}", command.verb, " ".repeat(widest - width(command.verb)), command.summary)).collect();
     format!(
         "ghost — talk to your ghost through ghostd
 
@@ -99,6 +99,7 @@ Common flags:
   -h, --help               Show command help
   -v, --version            Show the ghost package version
 
+Run `ghost help <verb>` for flags and examples.
 ghostd holds the conversation and answers each turn on a model on its machine;
 ghost talks to it: this machine's, or another machine's once `ghost use <machine>`
 says so ($GHOST_AT=<address> does for one command; `local` is this machine).

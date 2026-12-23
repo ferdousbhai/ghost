@@ -13,7 +13,7 @@
 use crate::clock;
 use crate::conversation_log::{AssistantPart, LOG_FILENAME, LogEntry, Origin, archive_session_path, list_archived_session_ids, parse_entry};
 use crate::env::Env;
-use crate::home::{DECISIONS_FILENAME, LANES_AUDIT_FILENAME, WORLD_DIRNAME};
+use crate::home::{DECISIONS_FILENAME, LANES_AUDIT_FILENAME, WORLD_DIRNAME, resolve_home_dir};
 use crate::private_file::{ensure_private_dir, read_state_text, read_text, write_json_atomic, write_text_atomic};
 use crate::text;
 use crate::xdg::{Base, base_dir};
@@ -366,9 +366,7 @@ impl LearnPaths {
     pub fn discover(env: &Env, home: &Path) -> Self {
         let xdg_data = base_dir(env, Base::Data, home);
         let xdg_state = base_dir(env, Base::State, home);
-        let ghost_data_dir = crate::config::load_config(&crate::config::Overrides::default(), env, home)
-            .map(|cfg| cfg.home)
-            .unwrap_or_else(|_| xdg_data.join("ghost"));
+        let ghost_data_dir = resolve_home_dir(env, home);
         Self {
             ghost_data_dir,
             ghost_state_dir: xdg_state.join("ghost"),

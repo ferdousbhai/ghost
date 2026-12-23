@@ -1,7 +1,7 @@
 //! `ghost decide`: choose or inspect the decision model (`ghost decide model ...`),
 //! and classify one JSON item or a batch against typed `choice`, `bool`, and
 //! `score` questions (`POST /api/decide`).
-use super::commands::{format_context, latest_versions};
+use super::commands::format_context;
 use super::common::{read_argument_json, stdin_text};
 use super::output::{Rendered, table};
 use super::{CliError, Context, EXIT_SUCCESS};
@@ -70,7 +70,6 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
         return Err(CliError::usage(format!("The decision models are on {machine}: run this there.")));
     }
     let listed = crate::decision_client::list_decision_models(ctx.runtime.env, ctx.runtime.home, search);
-    let pairs: Vec<(String, String)> = listed.iter().map(|entry| (entry.provider.clone(), entry.model.clone())).collect();
     let models: Vec<Value> = listed
         .iter()
         .map(|entry| {
@@ -83,8 +82,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
             })
         })
         .collect();
-    let latest: Vec<Value> = latest_versions(&pairs).into_iter().map(|(provider, model)| json!({ "provider": provider, "model": model })).collect();
-    ctx.emit(&json!({ "models": models, "latest": latest }), || {
+    ctx.emit(&json!({ "models": models }), || {
         if listed.is_empty() {
             return Rendered::Both {
                 human: "No decision models found. Run `omarchy models use ghost-decision-0.8b` (`for-you setup --decision local`), set `LLAMA_DECISION_BASE_URL`, or configure `GEMINI_API_KEY` / `~/.config/ghost/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),

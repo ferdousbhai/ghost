@@ -6,11 +6,11 @@
 //! conversation resets) with zero background daemons and zero prompt bloat.
 use crate::abort::Abort;
 use crate::env::{Env, which};
-use crate::home::WORLD_DIRNAME;
+use crate::home::{WORLD_DIRNAME, resolve_home_dir};
 use crate::private_file::{ensure_private_dir, read_text, write_json_atomic};
 use crate::process::{ProcessOptions, run_command, run_process};
 use crate::trash::trash_path;
-use crate::xdg::{Base, base_dir, expand_home};
+use crate::xdg::expand_home;
 use serde_json::{Value, json};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -26,10 +26,7 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Resolve `<ghost_home>/world` from config/XDG without requiring a running daemon.
 pub fn resolve_world_dir(env: &Env, home: &Path) -> PathBuf {
-    let ghost_home = crate::config::load_config(&crate::config::Overrides::default(), env, home)
-        .map(|cfg| cfg.home)
-        .unwrap_or_else(|_| base_dir(env, Base::Data, home).join("ghost"));
-    ghost_home.join(WORLD_DIRNAME)
+    resolve_home_dir(env, home).join(WORLD_DIRNAME)
 }
 
 pub fn map_path(world_dir: &Path) -> PathBuf {

@@ -315,7 +315,7 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "world",
-            "world [show | map [set <file>] | skills | run <name> [args...] | verify | prune <name>] [--json] [-q]",
+            "world [map [set <file>] | run <name> [args...] | verify | prune <name>] [--json] [-q]",
             "Inspect, run, verify, or prune Ghost's local symbolic world model (map.json and compiled skills).",
             "ghost world run review-prep",
             (0, usize::MAX),

@@ -1,9 +1,11 @@
 //! The ghost home: the one directory that is the machine's ghost. Where it
 //! keeps things, its name, and its instructions file, read whole and replaced by
 //! one rename.
+use crate::env::Env;
 use crate::error::{GhostError, Result};
 use crate::private_file::write_text_atomic;
 use crate::text;
+use crate::xdg::{Base, base_dir};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -31,6 +33,13 @@ pub(crate) fn is_seeded_instructions(instructions: Option<&str>) -> bool {
 
 fn too_long(rest: &str) -> GhostError {
     GhostError::new("limit_exceeded", format!("{INSTRUCTIONS_FILENAME} may be at most {MAX_INSTRUCTIONS_BODY_LENGTH} characters; {rest}"), 400)
+}
+
+/// Resolve the active ghost home directory from config/XDG without requiring a running daemon.
+pub(crate) fn resolve_home_dir(env: &Env, home: &Path) -> PathBuf {
+    crate::config::load_config(&crate::config::Overrides::default(), env, home)
+        .map(|cfg| cfg.home)
+        .unwrap_or_else(|_| base_dir(env, Base::Data, home).join("ghost"))
 }
 
 /// The ghost home, `$XDG_DATA_HOME/ghost` by default: an absolute directory.

@@ -685,21 +685,18 @@ fn prints_the_usage_screen_with_no_verb() {
     assert_eq!(bare.code, 0);
     assert_eq!(bare.stdout, offline(&["help"], &[]).stdout);
     assert!(bare.stdout.starts_with("ghost — talk to your ghost through ghostd\n\nUsage:\n  ghost <verb> [args] [flags]\n"));
-    // Every summary starts in one column, two spaces past the longest usage.
-    let widest = commands().iter().map(|command| command.doc.usage.chars().count()).max().unwrap();
+    // Progressive disclosure: top-level usage lists compact verbs aligned to the longest verb name, not full flag strings.
+    let widest = commands().iter().map(|command| command.doc.verb.chars().count()).max().unwrap();
     assert!(
-        bare.stdout.contains(&format!(
-            "\n  {:<widest$}  Stop the running turn, one specific lane, or all running turns with --all.\n",
-            "stop [--lane <id>] [--all] [--json] [-q]"
-        )),
+        bare.stdout.contains(&format!("\n  {:<widest$}  Stop the running turn, one specific lane, or all running turns with --all.\n", "stop")),
         "{}",
         bare.stdout
     );
     assert!(bare.stdout.contains(&format!(
         "\n  {:<widest$}  Send a turn, target a thread with --lane, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n",
-        "say [text] [--lane <id>] [--follow-up] [--steer] [--aside] [--json] [-q]"
+        "say"
     )));
-    assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new --yes [--json] [-q]")));
+    assert!(bare.stdout.contains(&format!("\n  {:<widest$}  Start over: move the conversation to recoverable Trash.\n", "new")));
     let listed = bare.stdout.split_once("\nCommands:\n").unwrap().1.split_once("\n\n").unwrap().0;
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
     assert_eq!(
@@ -707,8 +704,9 @@ fn prints_the_usage_screen_with_no_verb() {
         ["say", "stop", "lane", "show", "archive", "new", "answer", "instructions", "status", "use", "model", "decide", "world", "help"]
     );
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
+    assert!(bare.stdout.contains("\nRun `ghost help <verb>` for flags and examples.\n"));
     assert!(bare.stdout.ends_with(
-        "\n\nghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
+        "ghostd holds the conversation and answers each turn on a model on its machine;\nghost talks to it: this machine's, or another machine's once `ghost use <machine>`\nsays so ($GHOST_AT=<address> does for one command; `local` is this machine).\n"
     ));
 }
 
@@ -1490,61 +1488,6 @@ fn run_at_a_terminal(daemon: &Fake, args: &[&str], typed: &str) -> Output {
 
 // ── ghost model ─────────────────────────────────────────────────────────
 
-// A short list offers the latest version of each model and not every version there has been.
-#[test]
-fn of_each_models_versions_only_the_latest_is_offered() {
-    let listed = |provider: &str, names: &[&str]| names.iter().map(|name| (provider.to_string(), name.to_string())).collect::<Vec<_>>();
-    let names = |kept: Vec<(String, String)>| kept.into_iter().map(|(_, name)| name).collect::<Vec<_>>();
-    assert_eq!(
-        names(commands::latest_versions(&listed(
-            "anthropic",
-            &[
-                "claude-fable-5",
-                "claude-fable-5-1",
-                "claude-fable-5-2",
-                "claude-haiku-4-5",
-                "claude-haiku-4-5-20251001",
-                "claude-haiku-5-5",
-                "claude-opus-4-5",
-                "claude-opus-4-5-20251101",
-                "claude-opus-4-8",
-                "claude-opus-5",
-                "claude-opus-5-5",
-                "claude-sonnet-4-5-20250929",
-                "claude-sonnet-5-5",
-            ]
-        ))),
-        ["claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
-    );
-    assert_eq!(
-        names(commands::latest_versions(&listed(
-            "openai",
-            &[
-                "chat-latest",
-                "gpt-4.1",
-                "gpt-4.1-mini",
-                "gpt-4o",
-                "gpt-4o-2024-08-06",
-                "gpt-4o-mini",
-                "gpt-5",
-                "gpt-5-mini",
-                "gpt-5.5",
-                "gpt-6-sol",
-                "gpt-6.1-sol",
-                "gpt-6.2-sol",
-                "gpt-6.2-sol-healthcare",
-                "o3",
-                "o3-pro",
-            ]
-        ))),
-        // A dated copy is its plain model; a variant (`-mini`, `-healthcare`, `-pro`) is a line of its own.
-        ["chat-latest", "gpt-4o", "gpt-4o-mini", "gpt-5-mini", "gpt-5.5", "gpt-6.2-sol", "gpt-6.2-sol-healthcare", "o3", "o3-pro"]
-    );
-    // One provider's line is not another's.
-    let two = [("a".to_string(), "m-1".to_string()), ("b".to_string(), "m-2".to_string())];
-    assert_eq!(commands::latest_versions(&two), two);
-}
-
 // `ghost model list` queries `agy models` directly (and `ghost decide model list` runs in pure Rust).
 #[test]
 fn model_list_queries_agy_and_decide_list_runs_without_node() {
@@ -1589,11 +1532,12 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
     assert_eq!(refused.code, 2);
     assert!(refused.stderr.contains("on alarm"), "{}", refused.stderr);
 
-    // Pure-Rust `ghost decide model list` surfaces `google/gemini-decision-1` whenever `GEMINI_API_KEY` is set.
+    // Pure-Rust `ghost decide model list` surfaces `google/gemini-decision-2` whenever `GEMINI_API_KEY` is set.
     let dec = daemon.run_env(&["decide", "model", "list", "--json"], &[("GEMINI_API_KEY", "test-key"), ("LLAMA_BASE_URL", "http://127.0.0.1:1")]);
     assert_eq!(dec.code, 0, "{}", dec.stderr);
     let dec_json: Value = serde_json::from_str(&dec.stdout).unwrap();
-    assert_eq!(dec_json["latest"], json!([{ "provider": "google", "model": "gemini-decision-2" }]));
+    assert_eq!(dec_json["models"][0]["provider"], "google");
+    assert_eq!(dec_json["models"][0]["model"], "gemini-decision-2");
 
     // Without local models or `agy` installed, `ghost model list` reports an empty list cleanly.
     daemon.env.remove("GHOST_AGENT");
@@ -2306,9 +2250,10 @@ fn world_cli_manages_map_skills_run_passthrough_and_verify_offline() {
     assert_eq!(ran.code, 0, "{}", ran.stderr);
     assert_eq!(ran.stdout, "args=--apply foo\n");
 
-    let skills = run_with(&["world", "skills", "--json"], &env, &dir, terminal());
-    assert_eq!(skills.code, 0, "{}", skills.stderr);
-    assert!(skills.stdout.contains("\"demo\""), "{}", skills.stdout);
+    let overview = run_with(&["world", "--json"], &env, &dir, terminal());
+    assert_eq!(overview.code, 0, "{}", overview.stderr);
+    assert!(overview.stdout.contains("\"demo\""), "{}", overview.stdout);
+    assert_eq!(run_with(&["world", "-q"], &env, &dir, terminal()).stdout, "demo\n");
 
     let verified = run_with(&["world", "verify", "--json"], &env, &dir, terminal());
     assert_eq!(verified.code, 0, "{}", verified.stderr);

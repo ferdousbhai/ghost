@@ -1,6 +1,6 @@
 //! Every verb but `say`: each asks the daemon one thing and prints the answer
 //! as a table, a transcript, or one acknowledging sentence.
-use super::common::{read_argument_file, typed_line};
+use super::common::{read_argument_file_or_stdin, typed_line};
 use super::output::{Rendered, primary, relative_time, table};
 use super::{CliError, Context, EXIT_SUCCESS};
 use crate::ghosts::{self, GhostAddress};
@@ -95,6 +95,16 @@ fn transcript_markdown(body: &Value) -> String {
         format!("**{heading}:**\n\n{}", lines.join("\n"))
     };
     items(body, "messages").iter().map(message).collect::<Vec<_>>().join("\n\n")
+}
+
+fn pagination_summary(start: u64, count: u64, total: u64, singular: &str, plural: &str) -> String {
+    if start > 0 {
+        format!("showing {}-{} of {total} {plural}", start + 1, start + count)
+    } else if total > count {
+        format!("showing {count} of {total} {plural}")
+    } else {
+        format!("{total} {}", if total == 1 { singular } else { plural })
+    }
 }
 
 fn percent_encode_query(value: &str) -> String {
@@ -251,13 +261,7 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
                 })
                 .collect();
             let quiet = format!("{}\n", lines.join("\n"));
-            let shown = if start > 0 {
-                format!("showing {}-{} of {total_buckets} buckets", start + 1, start + buckets.len() as u64)
-            } else if total_buckets > buckets.len() as u64 {
-                format!("showing {} of {total_buckets} buckets", buckets.len())
-            } else {
-                format!("{total_buckets} bucket{}", if total_buckets == 1 { "" } else { "s" })
-            };
+            let shown = pagination_summary(start, buckets.len() as u64, total_buckets, "bucket", "buckets");
             let hint =
                 if all || session.is_some() { "ghost show [--session <id>] --offset <n> --limit <k>" } else { "ghost show --offset <n> --limit <k>" };
             let human = format!("{quiet}\n({shown} across {total} messages; inspect with `{hint}`)\n");
@@ -297,13 +301,7 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
                 })
                 .collect();
             let quiet = format!("{}\n", lines.join("\n"));
-            let shown = if start > 0 {
-                format!("showing {}-{} of {total_matches} matches", start + 1, start + matches.len() as u64)
-            } else if total_matches > matches.len() as u64 {
-                format!("showing {} of {total_matches} matches", matches.len())
-            } else {
-                format!("{total_matches} match{}", if total_matches == 1 { "" } else { "es" })
-            };
+            let shown = pagination_summary(start, matches.len() as u64, total_matches, "match", "matches");
             let hint = if all || session.is_some() { "ghost show [--session <id>] --around <n>" } else { "ghost show --around <n>" };
             let human = format!("{quiet}\n({shown} across {total} messages; read context with `{hint}`)\n");
             Rendered::Both { human, quiet }
@@ -646,7 +644,7 @@ pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
             Ok(EXIT_SUCCESS)
         }
         (action, Some(file)) if action == "set" => {
-            let text = read_argument_file(&file)?;
+            let text = read_argument_file_or_stdin(&file, &mut ctx.runtime.stdin)?;
             let body = ctx.request("PUT", "/api/instructions", Some(&json!({ "body": text })))?;
             ctx.emit(&body, || Rendered::Secondary("Instructions replaced.\n".to_string()));
             Ok(EXIT_SUCCESS)
@@ -663,14 +661,14 @@ pub fn world_run_passthrough(name: &str, args: &[String], runtime: &mut super::C
         .map_err(|msg| if msg.starts_with("Invalid skill name") { CliError::usage(msg) } else { CliError::failure(msg) })
 }
 
-/// `ghost world [show | map [set <file>] | skills | run <name> [args...] | verify | prune <name>]`.
+/// `ghost world [map [set <file>] | run <name> [args...] | verify | prune <name>]`.
 pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
     let world_dir = crate::world::resolve_world_dir(ctx.runtime.env, ctx.runtime.home);
     let action = ctx.parsed.positionals.first().map(String::as_str).unwrap_or("show");
     match action {
         "show" => {
             if ctx.parsed.positionals.len() > 1 {
-                return Err(CliError::usage("ghost world show takes no extra arguments."));
+                return Err(CliError::usage("ghost world takes no extra arguments."));
             }
             let map = crate::world::read_map(&world_dir).map_err(CliError::failure)?;
             let skills = crate::world::list_skills(&world_dir).map_err(CliError::failure)?;
@@ -697,13 +695,7 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
                     return Err(CliError::usage("Usage: ghost world map set <file>"));
                 }
                 let file = ctx.parsed.positionals[2].clone();
-                let raw = if file == "-" {
-                    let mut buf = String::new();
-                    ctx.runtime.stdin.reader.read_to_string(&mut buf).map_err(|e| CliError::failure(e.to_string()))?;
-                    buf
-                } else {
-                    read_argument_file(&file)?
-                };
+                let raw = read_argument_file_or_stdin(&file, &mut ctx.runtime.stdin)?;
                 let saved = crate::world::write_map(&world_dir, &raw).map_err(CliError::failure)?;
                 let body = json!({ "path": crate::world::map_path(&world_dir).display().to_string(), "map": saved });
                 ctx.emit(&body, || Rendered::Secondary("World map updated.\n".to_string()));
@@ -711,25 +703,6 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
             }
             Some(other) => Err(CliError::usage(format!("Unknown `ghost world map` action \"{other}\"; expected `set <file>`."))),
         },
-        "skills" => {
-            if ctx.parsed.positionals.len() > 1 {
-                return Err(CliError::usage("ghost world skills takes no extra arguments."));
-            }
-            let skills = crate::world::list_skills(&world_dir).map_err(CliError::failure)?;
-            let payload = json!({ "skills": skills.iter().map(crate::world::SkillInfo::to_json).collect::<Vec<_>>() });
-            let quiet = skills.iter().map(|s| format!("{}\n", s.name)).collect::<String>();
-            let human = if skills.is_empty() {
-                "No compiled skills yet.\n".to_string()
-            } else {
-                let rows: Vec<Vec<String>> = skills
-                    .iter()
-                    .map(|s| vec![s.name.clone(), s.safety.clone(), if s.when.is_empty() { "-".to_string() } else { s.when.clone() }])
-                    .collect();
-                table(&rows, Some(&["SKILL", "SAFETY", "WHEN"]))
-            };
-            ctx.emit(&payload, || Rendered::Both { human, quiet });
-            Ok(EXIT_SUCCESS)
-        }
         "run" => {
             let Some(name) = ctx.parsed.positionals.get(1).cloned() else {
                 return Err(CliError::usage("Usage: ghost world run <name> [args...]"));
@@ -759,7 +732,7 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
             ctx.emit(&body, || Rendered::Secondary(format!("Moved skill `{name}` to Trash.\n")));
             Ok(EXIT_SUCCESS)
         }
-        other => Err(CliError::usage(format!("Unknown `ghost world` action \"{other}\"; expected show, map, skills, run, verify, or prune."))),
+        other => Err(CliError::usage(format!("Unknown `ghost world` action \"{other}\"; expected map, run, verify, or prune."))),
     }
 }
 
@@ -1195,46 +1168,6 @@ fn model_order_command(ctx: &mut Context) -> Result<i32, CliError> {
     let sentence = format!("Model order set to {}{there}.\n", shown.join(" → "));
     ctx.emit(&response, || Rendered::Secondary(sentence));
     Ok(EXIT_SUCCESS)
-}
-
-/// A model's name as the line it belongs to and its version in that line: `claude-fable-5-2` is `claude-fable` at
-/// 5.2, `gpt-6.2-sol` is `gpt-sol` at 6.2, and a date at a name's end (`-20251001`, `-2024-08-06`) is the same
-/// version of the same line, dated.
-fn line_and_version(name: &str) -> (String, Vec<u64>) {
-    let mut words: Vec<&str> = name.split('-').collect();
-    let digits = |word: &str, count: usize| word.len() == count && word.bytes().all(|b| b.is_ascii_digit());
-    if words.len() > 1 && words.last().is_some_and(|last| digits(last, 8)) {
-        words.pop();
-    } else if words.len() > 3 && digits(words[words.len() - 3], 4) && digits(words[words.len() - 2], 2) && digits(words[words.len() - 1], 2) {
-        words.truncate(words.len() - 3);
-    }
-    let numeric = |word: &str| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    let version = words.iter().filter(|word| numeric(word)).flat_map(|word| word.split('.')).filter_map(|part| part.parse().ok()).collect();
-    (words.iter().filter(|word| !numeric(word)).copied().collect::<Vec<_>>().join("-"), version)
-}
-
-/// Of each provider's models, the latest version of each line, in the order they were listed: the higher version,
-/// and of one version the shorter name, which is the plain one and not a dated copy of it.
-pub(crate) fn latest_versions(models: &[(String, String)]) -> Vec<(String, String)> {
-    let mut best: std::collections::HashMap<(String, String), (Vec<u64>, usize)> = std::collections::HashMap::with_capacity(models.len());
-    for (at, (provider, model)) in models.iter().enumerate() {
-        let (line, version) = line_and_version(model);
-        match best.entry((provider.clone(), line)) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let (holds, kept) = entry.get_mut();
-                if version > *holds || (version == *holds && model.len() < models[*kept].1.len()) {
-                    *holds = version;
-                    *kept = at;
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((version, at));
-            }
-        }
-    }
-    let mut kept: Vec<usize> = best.into_values().map(|(_, at)| at).collect();
-    kept.sort_unstable();
-    kept.into_iter().map(|at| models[at].clone()).collect()
 }
 
 pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
