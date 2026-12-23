@@ -1276,11 +1276,14 @@ fn subscribers_hear_small_invalidations_for_turns_and_read_changes_until_they_le
     // Its prompt was logged, and it ended: each a change to read again.
     let turned = heard.all();
     assert_eq!(turned.len(), 2);
-    for event in &turned {
+    for (idx, event) in turned.iter().enumerate() {
         assert_eq!(event["type"], "conversation-updated");
         assert!(clock::parse_iso(event["updatedAt"].as_str().unwrap()).is_some(), "{event}");
-        assert_eq!(event.as_object().unwrap().len(), 2);
+        assert_eq!(event["messageCount"], (idx + 1) as u64, "{event}");
+        assert!(event["rev"].as_u64().is_some_and(|r| r >= 1), "{event}");
+        assert_eq!(event.as_object().unwrap().len(), 4);
     }
+    assert!(turned[1]["rev"].as_u64().unwrap() > turned[0]["rev"].as_u64().unwrap());
     assert_eq!(left.all(), turned);
 
     host.unsubscribe(leaving);
@@ -2344,4 +2347,174 @@ fn answer_question_logs_compact_metadata_to_decisions_jsonl_rotates_and_wipes_on
     // `ghost new --yes` (`delete_conversation`) wipes `decisions.jsonl`.
     host.delete_conversation().unwrap();
     assert!(!decisions_path.exists());
+}
+
+#[test]
+fn coalescing_event_subscription_collapses_bursts_for_slow_viewers_without_dropping() {
+    let home = Scratch::new();
+    let host = home.host(&Fake::new(replies(&["hello"])));
+    turn(&host, "seed");
+
+    let sub = host.subscribe_coalesced();
+    // Burst 300 rapid invalidations (well past the old 256-slot drop-on-full limit) while the viewer is paused.
+    for _ in 0..300 {
+        host.announce();
+    }
+    // The slow viewer receives ONE coalesced event carrying the latest rev and messageCount, and stays subscribed.
+    let latest = sub.recv_timeout(Duration::from_secs(1)).unwrap().expect("coalesced invalidation");
+    assert_eq!(latest["type"], "conversation-updated");
+    let rev_after_burst = latest["rev"].as_u64().unwrap();
+    assert!(rev_after_burst >= 300, "{latest}");
+    assert_eq!(latest["messageCount"], 2);
+    // Nothing stale left queued behind it.
+    assert_eq!(sub.recv_timeout(Duration::from_millis(20)), Ok(None));
+
+    // Subscription stays alive and receives subsequent events cleanly, then ends on shut_down().
+    host.announce();
+    let next = sub.recv_timeout(Duration::from_secs(1)).unwrap().expect("next invalidation");
+    assert_eq!(next["rev"].as_u64().unwrap(), rev_after_burst + 1);
+
+    host.shut_down();
+    assert_eq!(sub.recv_timeout(Duration::from_secs(1)), Err(()));
+}
+
+#[test]
+fn request_id_dedup_ring_enforces_64_entry_cap_and_5_minute_ttl() {
+    let home = Scratch::new();
+    let gate = Gate::default();
+    let fake = Fake::new(vec![FakeTurn { gate: Some(gate.clone()), ..says("held") }]);
+    let host = home.host(&fake);
+
+    let (_events, running) = start(&host, "work");
+    fake.wait_for_calls(1);
+
+    // Fill 65 distinct requestIds -> entry 0 is evicted from the 64-entry ring while entry 64 stays cached.
+    for i in 0..65 {
+        let id = format!("req-{i}");
+        let res = host.queue_message_on_with_request_id(&format!("msg {i}"), None, Some(&id)).unwrap();
+        assert_eq!(res["followUp"].as_array().unwrap().len(), i + 1);
+    }
+    // Replaying req-64 hits the cache and does NOT add a 66th message.
+    let cached = host.queue_message_on_with_request_id("msg 64", None, Some("req-64")).unwrap();
+    assert_eq!(cached["followUp"].as_array().unwrap().len(), 65);
+    assert_eq!(host.queued_messages()["followUp"].as_array().unwrap().len(), 65);
+
+    // Replaying evicted req-0 misses the cache and queues again (66 items).
+    let evicted = host.queue_message_on_with_request_id("msg 0 again", None, Some("req-0")).unwrap();
+    assert_eq!(evicted["followUp"].as_array().unwrap().len(), 66);
+
+    // Aging past the 5-minute TTL expires req-64 so replaying it queues a 67th item.
+    host.age_request_dedup(Duration::from_secs(5 * 60 + 1));
+    let expired = host.queue_message_on_with_request_id("msg 64 after ttl", None, Some("req-64")).unwrap();
+    assert_eq!(expired["followUp"].as_array().unwrap().len(), 67);
+
+    // Stop drains all 67 queued follow-ups cleanly.
+    let withdrawn = host.stop_turn().unwrap();
+    assert_eq!(withdrawn.len(), 1);
+    assert_eq!(withdrawn[0].lane, "main");
+    assert_eq!(withdrawn[0].texts.len(), 67);
+    gate.release();
+    running.join().unwrap();
+}
+
+#[test]
+fn shutdown_logs_active_lanes_distinguishes_abort_reasons_drains_log_flush_and_pushes_on_question() {
+    let home = Scratch::new();
+    let (logger, records) = Logger::recording();
+    let pushed: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let pushed_sink = pushed.clone();
+    let push_path = home.root.join("push.json");
+    let push = crate::push::Push::with_sender(
+        push_path,
+        Logger::silent(),
+        Box::new(move |sub, payload| {
+            pushed_sink.lock().unwrap().push((sub.endpoint.clone(), payload.clone()));
+            crate::push::Sent::Delivered
+        }),
+    );
+    push.subscribe(
+        crate::push::Subscription::parse(&json!({
+            "endpoint": "https://fcm.googleapis.com/fcm/send/phone",
+            "p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+            "auth": "BTBZMqHH6r4Tts7J_aSIgg",
+            "vapidKey": "yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let gate = Gate::default();
+    let question = OwnerQuestion::single(
+        "q-shutdown",
+        "Approve deploying release 1.2?",
+        vec![
+            QuestionOption { value: "1".into(), label: "Approve".into(), description: None },
+            QuestionOption { value: "2".into(), label: "Cancel".into(), description: None },
+        ],
+        "2026-12-23T08:00:00.000Z",
+    );
+    let fake = Fake::new(vec![FakeTurn { gate: Some(gate.clone()), ..says("main work") }, FakeTurn { elicit: Some(question), ..says("deployed") }]);
+    let mut opts = home.options(Some(fake.clone()));
+    opts.logger = logger;
+    opts.push = push;
+    opts.app_url = Some(Box::new(|| Some("https://summonghost.com/#/testbox.ts.net".into())));
+    let host = ConversationHost::new(opts);
+
+    let (ev_main, t_main) = start(&host, "long task");
+    fake.wait_for_calls(1);
+
+    let l2_admission = match host.admit_turn_with_options("deploy it", TurnOptions { aside: true, ..TurnOptions::default() }, &Abort::new()).unwrap()
+    {
+        AdmitOutcome::Turn(a) => a,
+        _ => panic!("expected turn admission"),
+    };
+    let ev_l2 = Seen::new();
+    let emit_l2 = emitter(&ev_l2);
+    let t_l2 = std::thread::spawn(move || l2_admission.run(emit_l2));
+    fake.wait_for_calls(2);
+
+    // Wait until `l2` advertises the open question AND fires the non-blocking Web Push alert.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while host.conversation().unwrap()["question"]["id"] != "q-shutdown" || pushed.lock().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "timed out waiting for ask_question push alert");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    {
+        let sent = pushed.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "https://fcm.googleapis.com/fcm/send/phone");
+        assert_eq!(sent[0].1["title"], "Ghost on testbox");
+        assert_eq!(sent[0].1["body"], "Needs your answer: Approve deploying release 1.2?");
+        assert_eq!(sent[0].1["url"], "https://summonghost.com/#/testbox.ts.net");
+    }
+
+    // `shut_down()` logs active lanes, aborts both, and drains `state.active` before returning!
+    host.shut_down();
+    assert_eq!(host.conversation().unwrap()["runningCount"], 0, "shut_down() must drain state.active before returning");
+
+    // Verify logged shutdown record carries both lanes with exact `waitingForQuestion` flags.
+    let shutdown_log =
+        records.lock().unwrap().iter().find(|r| r.message == "aborting active turns on shutdown").cloned().expect("shutdown abort log record");
+    assert_eq!(
+        shutdown_log.fields["lanes"],
+        json!([
+            { "lane": "main", "waitingForQuestion": false },
+            { "lane": "l2", "waitingForQuestion": true },
+        ])
+    );
+
+    t_main.join().unwrap();
+    t_l2.join().unwrap();
+
+    // Terminal stream events and `.conversation.jsonl` entries carry distinct shutdown abort reasons.
+    assert_eq!(ev_main.all().last().unwrap(), &json!({ "type": "error", "reason": "aborted", "errorMessage": "Turn aborted (ghostd stopped)." }));
+    assert_eq!(
+        ev_l2.all().last().unwrap(),
+        &json!({ "type": "error", "reason": "aborted", "errorMessage": "Turn aborted while waiting for your answer (ghostd stopped)." })
+    );
+    let logged = messages(&host);
+    let main_err = logged.iter().find(|m| m["role"] == "assistant" && m.get("lane").is_none()).and_then(|m| m["errorMessage"].as_str());
+    let l2_err = logged.iter().find(|m| m["role"] == "assistant" && m["lane"] == "l2").and_then(|m| m["errorMessage"].as_str());
+    assert_eq!(main_err, Some("Turn aborted (ghostd stopped)."));
+    assert_eq!(l2_err, Some("Turn aborted while waiting for your answer (ghostd stopped)."));
 }

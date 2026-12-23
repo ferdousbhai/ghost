@@ -386,3 +386,33 @@ fn remote_serve_status_caches_within_ttl_and_coalesces_concurrent_singleflight_p
     assert_eq!(serve.status().state, "on");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn tailnet_host_matches_node_dns_name_with_optional_443_and_shares_status_probe() {
+    let fake = FakeTailscale::new().https();
+    let access = RemoteAccess::new(7717, &remote(None, &[]), fake.runner());
+    assert_eq!(access.tailnet_host().as_deref(), Some(FAKE_HOSTNAME));
+    assert!(access.matches_tailnet_host("ghostbox.example.ts.net"));
+    assert!(access.matches_tailnet_host("GHOSTBOX.EXAMPLE.TS.NET"));
+    assert!(access.matches_tailnet_host("ghostbox.example.ts.net:443"));
+    assert!(!access.matches_tailnet_host("ghostbox.example.ts.net:7717"));
+    assert!(!access.matches_tailnet_host("ghostbox.example.ts.net:80"));
+    assert!(!access.matches_tailnet_host("evil.example:7717"));
+    assert!(!access.matches_tailnet_host("evil.ghostbox.example.ts.net"));
+    assert!(!access.matches_tailnet_host("127.0.0.1:7717"));
+    assert!(!access.matches_tailnet_host("localhost:7717"));
+
+    // Calling `identify` after `tailnet_host` reuses the cached `status --json` probe.
+    assert!(admitted(&access, "owner@example.com"));
+    assert_eq!(fake.0.lock().unwrap().calls, vec![vec!["status", "--json"], vec!["serve", "status", "--json"]]);
+
+    // When Tailscale is absent or host probe returns None / non-.ts.net, nothing matches.
+    let missing = RemoteAccess::new(7717, &remote(None, &[]), missing_binary());
+    assert_eq!(missing.tailnet_host(), None);
+    assert!(!missing.matches_tailnet_host(FAKE_HOSTNAME));
+
+    let bad_host = RemoteAccess::with_self_login(&remote(None, &[]), Box::new(|| Some("owner@example.com".into())))
+        .with_self_host(Box::new(|| Some("evil.example".into())));
+    assert_eq!(bad_host.tailnet_host(), None);
+    assert!(!bad_host.matches_tailnet_host("evil.example"));
+}

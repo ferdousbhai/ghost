@@ -9,6 +9,7 @@ mod changes;
 mod claude_turn;
 pub mod cli;
 pub mod client;
+mod client_errors;
 mod clock;
 mod codex_turn;
 mod config;

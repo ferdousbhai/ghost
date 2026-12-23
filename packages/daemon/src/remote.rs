@@ -105,7 +105,16 @@ pub(crate) fn read_tailscale_node(run: &TailscaleRunner) -> Result<TailscaleNode
 }
 
 type SelfLogin = Box<dyn Fn() -> Option<String> + Send + Sync>;
+type SelfHost = Box<dyn Fn() -> Option<String> + Send + Sync>;
 type ServeActive = Box<dyn Fn() -> bool + Send + Sync>;
+
+fn normalise_tailnet_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || !trimmed.ends_with(".ts.net") || trimmed.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b':' | b',')) {
+        return None;
+    }
+    Some(trimmed)
+}
 
 const OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
 const SERVE_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -167,22 +176,50 @@ impl<T: Clone> Singleflight<T> {
 
 pub struct RemoteAccess {
     self_login: SelfLogin,
+    self_host: SelfHost,
     serve_active: ServeActive,
     configured_owner: Option<String>,
     /// Singleflight TTL-cached owner login so logout/account changes take effect without restarting ghostd.
     owner: Singleflight<Option<String>>,
+    /// Singleflight TTL-cached MagicDNS `.ts.net` hostname for this node (lowercased, no trailing dot).
+    host_cache: Singleflight<Option<String>>,
     /// Singleflight TTL-cached Serve-active flag so `Tailscale-User-Login` is refused while Serve is off.
     serve_cache: Singleflight<bool>,
 }
 
+#[derive(Clone)]
+struct NodeIdentity {
+    login: Option<String>,
+    hostname: Option<String>,
+}
+
 impl RemoteAccess {
     pub fn new(port: u16, config: &RemoteConfig, run: TailscaleRunner) -> Self {
+        let node_cache: Arc<Singleflight<Option<NodeIdentity>>> = Arc::new(Singleflight::new());
+        let login_cache = node_cache.clone();
         let login_run = run.clone();
+        let host_run = run.clone();
         let serve_run = run;
         let target = format!("http://127.0.0.1:{port}");
-        Self::with_probes(
+        let node_ttl = |cached: &Option<NodeIdentity>| {
+            if cached.as_ref().is_some_and(|n| n.login.is_some() && n.hostname.is_some()) { OWNER_CACHE_TTL } else { NEGATIVE_CACHE_TTL }
+        };
+        Self::with_all_probes(
             config,
-            Box::new(move || read_tailscale_node(&login_run).ok()?.login),
+            Box::new(move || {
+                login_cache
+                    .get_or_probe(node_ttl, || {
+                        read_tailscale_node(&login_run).ok().map(|node| NodeIdentity { login: node.login, hostname: node.hostname })
+                    })?
+                    .login
+            }),
+            Box::new(move || {
+                node_cache
+                    .get_or_probe(node_ttl, || {
+                        read_tailscale_node(&host_run).ok().map(|node| NodeIdentity { login: node.login, hostname: node.hostname })
+                    })?
+                    .hostname
+            }),
             Box::new(move || {
                 let Ok(result) = serve_run(&["serve", "status", "--json"]) else { return false };
                 if result.code != 0 {
@@ -194,15 +231,51 @@ impl RemoteAccess {
         )
     }
 
-    /// Test seam over `tailscale status` (with Serve treated as active).
+    /// Test seam over `tailscale status` (with Serve treated as active and a default test `.ts.net` host).
     #[cfg(test)]
     pub fn with_self_login(config: &RemoteConfig, self_login: SelfLogin) -> Self {
-        Self::with_probes(config, self_login, Box::new(|| true))
+        Self::with_all_probes(config, self_login, Box::new(|| Some("ghostbox.example.ts.net".to_string())), Box::new(|| true))
     }
 
     /// Test seam over both `tailscale status` and `tailscale serve status`.
+    #[cfg(test)]
     pub fn with_probes(config: &RemoteConfig, self_login: SelfLogin, serve_active: ServeActive) -> Self {
-        Self { self_login, serve_active, configured_owner: config.owner.clone(), owner: Singleflight::new(), serve_cache: Singleflight::new() }
+        Self::with_all_probes(config, self_login, Box::new(|| None), serve_active)
+    }
+
+    /// Override the node `.ts.net` hostname probe (for tests).
+    #[cfg(test)]
+    pub fn with_self_host(mut self, self_host: SelfHost) -> Self {
+        self.self_host = self_host;
+        self.host_cache.clear();
+        self
+    }
+
+    fn with_all_probes(config: &RemoteConfig, self_login: SelfLogin, self_host: SelfHost, serve_active: ServeActive) -> Self {
+        Self {
+            self_login,
+            self_host,
+            serve_active,
+            configured_owner: config.owner.clone(),
+            owner: Singleflight::new(),
+            host_cache: Singleflight::new(),
+            serve_cache: Singleflight::new(),
+        }
+    }
+
+    /// This node's cached MagicDNS `.ts.net` hostname (lowercased, without trailing dot), if known.
+    pub fn tailnet_host(&self) -> Option<String> {
+        self.host_cache.get_or_probe(
+            |cached| if cached.is_some() { OWNER_CACHE_TTL } else { NEGATIVE_CACHE_TTL },
+            || (self.self_host)().as_deref().and_then(normalise_tailnet_host),
+        )
+    }
+
+    /// Whether an incoming HTTP `Host` header matches this node's `.ts.net` hostname (bare or `:443`).
+    pub fn matches_tailnet_host(&self, host_header: &str) -> bool {
+        let Some(expected) = self.tailnet_host() else { return false };
+        let candidate = host_header.trim().to_ascii_lowercase();
+        candidate == expected || candidate.strip_suffix(":443") == Some(expected.as_str())
     }
 
     /// Whether a request is the owner's, calling through Tailscale Serve: it

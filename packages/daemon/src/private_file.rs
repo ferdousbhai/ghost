@@ -13,13 +13,25 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
-/// The control file's text, or None when it does not exist; past 1 MiB or invalid UTF-8 is an error naming the file.
-pub fn read_text(path: &Path) -> Result<Option<String>, String> {
-    let file = match std::fs::File::open(path) {
+/// Open `path` without following symlinks or blocking on FIFOs, verifying it is a regular file.
+fn open_regular_nofollow(path: &Path) -> Result<Option<std::fs::File>, String> {
+    let opened = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path);
+    let file = match opened {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file.", path.display()));
+    }
+    Ok(Some(file))
+}
+
+/// The control file's text, or None when it does not exist; symlinks, non-regular files,
+/// files past 1 MiB, or invalid UTF-8 are errors naming the file.
+pub fn read_text(path: &Path) -> Result<Option<String>, String> {
+    let Some(file) = open_regular_nofollow(path)? else { return Ok(None) };
     let mut bytes = Vec::new();
     file.take(MAX_PRIVATE_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_PRIVATE_FILE_BYTES {
@@ -29,12 +41,12 @@ pub fn read_text(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// Read a daemon-owned state/audit file without the 1 MiB control-file cap, returning `Ok(None)` when absent.
+/// Refuses symlinks and non-regular files without blocking.
 pub fn read_state_text(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(Some(text)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
+    let Some(mut file) = open_regular_nofollow(path)? else { return Ok(None) };
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(|error| error.to_string())?;
+    Ok(Some(text))
 }
 
 /// `value` as the files hold it: two-space indented JSON and a final newline.
@@ -86,6 +98,39 @@ mod tests {
 
         write_text_atomic(&control, &"x".repeat(1_250_000)).unwrap();
         assert!(read_text(&control).is_err(), "control-file reader enforces 1 MiB cap");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_symlinks_directories_and_fifos_without_blocking() {
+        let dir = std::env::temp_dir().join(format!("ghost-private-nofollow-{}", crate::random::uuid()));
+        ensure_private_dir(&dir).unwrap();
+
+        let real = dir.join("real.json");
+        write_text_atomic(&real, "{\"ok\":true}\n").unwrap();
+        assert_eq!(read_text(&real).unwrap().as_deref(), Some("{\"ok\":true}\n"));
+        assert_eq!(read_state_text(&real).unwrap().as_deref(), Some("{\"ok\":true}\n"));
+
+        // Symlink is refused by O_NOFOLLOW.
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_text(&link).is_err(), "read_text must refuse symlinks");
+        assert!(read_state_text(&link).is_err(), "read_state_text must refuse symlinks");
+
+        // Directory is refused as non-regular file.
+        let subdir = dir.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(read_text(&subdir).unwrap_err().contains("not a regular file"));
+        assert!(read_state_text(&subdir).unwrap_err().contains("not a regular file"));
+
+        // FIFO opens non-blocking and is refused immediately as non-regular file.
+        let fifo = dir.join("pipe");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path passed to POSIX `mkfifo`.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(read_text(&fifo).unwrap_err().contains("not a regular file"));
+        assert!(read_state_text(&fifo).unwrap_err().contains("not a regular file"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

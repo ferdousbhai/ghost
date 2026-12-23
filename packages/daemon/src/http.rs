@@ -542,6 +542,11 @@ impl Request {
         self.headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
     }
 
+    /// How many times a header appears on this request, by lowercase name.
+    pub(crate) fn header_count(&self, name: &str) -> usize {
+        self.headers.iter().filter(|(key, _)| key == name).count()
+    }
+
     /// A query parameter's decoded value; the first when repeated.
     pub fn query(&self, name: &str) -> Option<&str> {
         self.query.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
@@ -661,7 +666,17 @@ impl Responder {
     }
 
     pub fn json(self, status: u16, body: &Value) {
-        self.bytes(status, &[("content-type", "application/json; charset=utf-8"), ("cache-control", "no-store")], body.to_string().as_bytes());
+        self.bytes(
+            status,
+            &[
+                ("content-type", "application/json; charset=utf-8"),
+                ("cache-control", "no-store"),
+                ("x-content-type-options", "nosniff"),
+                ("referrer-policy", "no-referrer"),
+                ("x-frame-options", "DENY"),
+            ],
+            body.to_string().as_bytes(),
+        );
     }
 
     /// The `{ error: { message, code } }` envelope every client parses.
@@ -683,6 +698,9 @@ impl Responder {
             &[
                 ("content-type", "text/event-stream; charset=utf-8"),
                 ("cache-control", "no-store"),
+                ("x-content-type-options", "nosniff"),
+                ("referrer-policy", "no-referrer"),
+                ("x-frame-options", "DENY"),
                 // Local only, but a proxy in front of the daemon must not buffer the turn.
                 ("x-accel-buffering", "no"),
             ],
@@ -977,8 +995,10 @@ fn serve_connection<F: Fn(Request, Responder) + Send + Sync + 'static>(
 }
 
 /// Bind an owner-only (`0600`) Unix socket inside a `0700` parent directory (safe to unlink stale file
-/// because the caller already exclusively bound the matching loopback TCP port).
-fn bind_unix_socket(path: &Path) -> io::Result<UnixListener> {
+/// because the caller already exclusively bound the matching loopback TCP port), returning its `(dev, ino)`
+/// identity so shutdown only unlinks its own socket file.
+fn bind_unix_socket(path: &Path) -> io::Result<(UnixListener, (u64, u64))> {
+    use std::os::unix::fs::MetadataExt;
     if let Some(parent) = path.parent() {
         crate::private_file::ensure_private_dir(parent)?;
     }
@@ -992,13 +1012,21 @@ fn bind_unix_socket(path: &Path) -> io::Result<UnixListener> {
         let _ = std::fs::remove_file(path);
         return Err(err);
     }
-    Ok(listener)
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => {
+            let _ = std::fs::remove_file(path);
+            return Err(err);
+        }
+    };
+    Ok((listener, (meta.dev(), meta.ino())))
 }
 
 /// A listening server; dropping the handle does not stop it, `close` does.
 pub struct Server {
     pub(crate) address: SocketAddr,
     pub(crate) unix_path: Option<PathBuf>,
+    unix_identity: Option<(u64, u64)>,
     stop: Abort,
     stop_wake: Arc<WakeFd>,
 }
@@ -1026,9 +1054,9 @@ impl Server {
         let handle = Arc::new(handle);
         let active = Arc::new(AtomicUsize::new(0));
 
-        let unix_path = match unix_for_port(address.port()) {
+        let (unix_path, unix_identity) = match unix_for_port(address.port()) {
             Some(path) => match bind_unix_socket(&path) {
-                Ok(unix_listener) => {
+                Ok((unix_listener, identity)) => {
                     let handle_u = handle.clone();
                     let active_u = active.clone();
                     let stopped_u = stop.clone();
@@ -1054,11 +1082,11 @@ impl Server {
                             });
                         }
                     });
-                    Some(path)
+                    (Some(path), Some(identity))
                 }
-                Err(_) => None,
+                Err(_) => (None, None),
             },
-            None => None,
+            None => (None, None),
         };
 
         std::thread::spawn(move || {
@@ -1083,7 +1111,7 @@ impl Server {
                 });
             }
         });
-        Ok(Server { address, unix_path, stop, stop_wake })
+        Ok(Server { address, unix_path, unix_identity, stop, stop_wake })
     }
 
     /// The bound loopback TCP port.
@@ -1098,8 +1126,16 @@ impl Server {
         // Wake the accept loops so they see the flag.
         let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
         if let Some(path) = &self.unix_path {
-            let _ = UnixStream::connect(path);
-            let _ = std::fs::remove_file(path);
+            use std::os::unix::fs::MetadataExt;
+            let same_inode = || {
+                self.unix_identity.is_some_and(|(dev, ino)| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.dev() == dev && meta.ino() == ino))
+            };
+            if same_inode() {
+                let _ = UnixStream::connect(path);
+                if same_inode() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
     }
 }
@@ -1222,7 +1258,12 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
         }
         None => None,
     };
-    let mut head = format!("{} {} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n", request.method, request.target);
+    let has_explicit_host = request.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("host"));
+    let mut head = if has_explicit_host {
+        format!("{} {} HTTP/1.1\r\nconnection: close\r\n", request.method, request.target)
+    } else {
+        format!("{} {} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n", request.method, request.target)
+    };
     for (name, value) in request.headers {
         let _ = write!(head, "{name}: {value}\r\n");
     }
@@ -2242,6 +2283,64 @@ mod tests {
         server.close();
         assert!(!sock.exists(), "socket file should be removed on Server::close()");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unix_socket_close_does_not_unlink_a_replaced_inode() {
+        let dir = std::env::temp_dir().join(format!("ghost-unix-ino-{}", crate::random::uuid()));
+        let sock = dir.join("ghostd.sock");
+        let sock_for_srv = sock.clone();
+        let server = Server::start_with_unix(local(), move |_| Some(sock_for_srv), |_, responder| responder.empty(204)).unwrap();
+        assert!(sock.exists());
+
+        // Simulate a replacement daemon atomically swapping a new file/inode at the same path.
+        let replacement = dir.join("ghostd.sock.new");
+        std::fs::write(&replacement, b"replacement").unwrap();
+        std::fs::rename(&replacement, &sock).unwrap();
+
+        server.close();
+        assert!(sock.exists(), "Server::close() must not unlink a path whose (dev, ino) changed");
+        assert_eq!(std::fs::read(&sock).unwrap(), b"replacement");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_and_event_stream_responses_carry_security_headers_and_count_duplicate_hosts() {
+        let server = Server::start(local(), |request, responder| {
+            if request.path == "/events" {
+                let mut stream = responder.event_stream().unwrap();
+                let _ = stream.write("data: {}\n\n");
+                return;
+            }
+            responder.json(200, &json!({ "hostCount": request.header_count("host"), "host": request.header("host") }));
+        })
+        .unwrap();
+
+        let mut single = get(server.address, "/check");
+        assert_eq!(single.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(single.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(single.header("x-frame-options"), Some("DENY"));
+        let single_json: Value = serde_json::from_str(&single.text(4096).unwrap()).unwrap();
+        assert_eq!(single_json["hostCount"], 1);
+
+        let mut dup = send(ClientRequest {
+            address: server.address.into(),
+            method: "GET",
+            target: "/check",
+            headers: &[("host", "127.0.0.1:1"), ("host", "127.0.0.1:2")],
+            body: None,
+            timeout: Some(Duration::from_secs(5)),
+            abort: None,
+        })
+        .unwrap();
+        let dup_json: Value = serde_json::from_str(&dup.text(4096).unwrap()).unwrap();
+        assert_eq!(dup_json["hostCount"], 2);
+
+        let sse = get(server.address, "/events");
+        assert_eq!(sse.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(sse.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(sse.header("x-frame-options"), Some("DENY"));
+        server.close();
     }
 
     #[test]

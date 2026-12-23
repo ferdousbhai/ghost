@@ -748,7 +748,7 @@ fn a_stopped_turn_ends_its_stream_aborted() {
     let response = daemon.open_turn(&turn_body("hold"));
     daemon.fake.wait_for_calls(1);
     let stopped = daemon.post("/api/conversation/stop", &json!({}));
-    assert_eq!((stopped.status, stopped.json()), (200, json!({ "stopped": true })));
+    assert_eq!((stopped.status, stopped.json()), (200, json!({ "stopped": true, "withdrawn": [] })));
     let events = finish(response).events();
     assert_eq!(terminals(&events), [&json!({ "type": "error", "reason": "aborted", "errorMessage": "Turn aborted." })]);
     assert_eq!(events.last().unwrap()["reason"], "aborted");
@@ -763,21 +763,27 @@ fn conversation_events_announce_each_change() {
     assert_eq!(response.status, 200);
     assert_eq!(response.header("content-type"), Some("text/event-stream; charset=utf-8"));
     assert_eq!(response.header("cache-control"), Some("no-store"));
-    // The opening comment is written once the subscription is listening.
+    // The opening retry directive is written once the subscription is listening.
     let mut body = BufReader::new(response.body);
     let mut opening = String::new();
     body.read_line(&mut opening).unwrap();
-    assert_eq!(opening, ": keepalive\n");
+    assert_eq!(opening, "retry: 2000\n");
 
     daemon.post_turn(&first_turn());
     let mut events = EventReader::new(body);
     let event: Value = serde_json::from_str(&events.next_event().unwrap().expect("an invalidation")).unwrap();
     assert_eq!(event["type"], "conversation-updated");
     assert!(crate::clock::parse_iso(event["updatedAt"].as_str().unwrap()).is_some(), "{event}");
-    assert_eq!(event.as_object().map(Map::len), Some(2), "{event}");
-    // The turn's end is another.
-    let event: Value = serde_json::from_str(&events.next_event().unwrap().expect("a second invalidation")).unwrap();
-    assert_eq!(event["type"], "conversation-updated");
+    let rev1 = event["rev"].as_u64().expect("monotonic rev");
+    assert!(rev1 >= 1, "{event}");
+    assert_eq!(event["messageCount"], 1, "{event}");
+    assert_eq!(event.as_object().map(Map::len), Some(4), "{event}");
+    // The turn's end is another, with strictly higher rev and updated messageCount.
+    let event2: Value = serde_json::from_str(&events.next_event().unwrap().expect("a second invalidation")).unwrap();
+    assert_eq!(event2["type"], "conversation-updated");
+    let rev2 = event2["rev"].as_u64().expect("monotonic rev");
+    assert!(rev2 > rev1, "{event2}");
+    assert_eq!(event2["messageCount"], 2, "{event2}");
 }
 
 #[test]
@@ -787,6 +793,7 @@ fn conversation_events_end_when_the_host_shuts_down() {
     let mut body = BufReader::new(response.body);
     let mut opening = String::new();
     body.read_line(&mut opening).unwrap();
+    assert_eq!(opening, "retry: 2000\n");
     daemon.host.shut_down();
     let mut rest = String::new();
     body.read_to_string(&mut rest).unwrap();
@@ -1096,6 +1103,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/remote/machines", &["GET"]),
     ("/api/remote", &["GET"]),
     ("/api/status", &["GET"]),
+    ("/api/client-errors", &["POST"]),
     ("/api/push/subscription", &["PUT", "DELETE"]),
     ("/api/push/test", &["POST"]),
     ("/api/ghost", &["GET"]),
@@ -1275,7 +1283,15 @@ fn reports_the_running_source() {
     let mut body = status.json();
     let started = body.as_object_mut().unwrap().remove("startedAt").expect("a startedAt");
     assert!(crate::clock::parse_iso(started.as_str().unwrap()).is_some());
-    assert_eq!(body, json!({ "version": "0.0.0-test", "source": { "commit": null, "root": null }, "restartNeeded": false }));
+    assert_eq!(
+        body,
+        json!({
+            "version": "0.0.0-test",
+            "source": { "commit": null, "root": null },
+            "restartNeeded": false,
+            "clientErrors": { "count": 0, "recent": [] },
+        })
+    );
 }
 
 #[test]
@@ -1553,6 +1569,7 @@ fn leaves_get_and_delete_alone_since_a_bodyless_request_has_nothing_to_smuggle()
 /// Someone else on the owner's tailnet.
 const OTHER: (&str, &str) = ("tailscale-user-login", "other@example.com");
 const OWNER: (&str, &str) = ("tailscale-user-login", "owner@example.com");
+const TAILNET_HOST: (&str, &str) = ("host", FAKE_HOSTNAME);
 
 /// A token-guarded daemon that admits the owner calling over the tailnet.
 fn remote(configure: impl FnOnce(&mut ServerOptions)) -> Daemon {
@@ -1570,21 +1587,21 @@ fn admits_the_owner_and_no_one_else_on_the_tailnet() {
 
     // Anyone else on the tailnet is not admitted at all.
     for (method, path) in [("GET", "/api/remote/whoami"), ("GET", "/api/ghost"), ("GET", "/api/conversation"), ("DELETE", "/api/conversation")] {
-        assert_eq!(daemon.call(method, path, &[OTHER], None).status, 401, "{method} {path}");
+        assert_eq!(daemon.call(method, path, &[TAILNET_HOST, OTHER], None).status, 401, "{method} {path}");
     }
-    let write = daemon.call("PUT", "/api/instructions", &[OTHER, JSON], Some(json!({ "body": "# Intruder\n" }).to_string().as_bytes()));
+    let write = daemon.call("PUT", "/api/instructions", &[TAILNET_HOST, OTHER, JSON], Some(json!({ "body": "# Intruder\n" }).to_string().as_bytes()));
     assert_eq!(write.status, 401);
 
-    assert_eq!(daemon.get_as("/api/remote/whoami", &[OWNER]).json(), json!({ "role": "owner" }));
+    assert_eq!(daemon.get_as("/api/remote/whoami", &[TAILNET_HOST, OWNER]).json(), json!({ "role": "owner" }));
     let owner_write = daemon.call(
         "PUT",
         "/api/instructions",
-        &[("tailscale-user-login", "OWNER@example.com"), JSON],
+        &[TAILNET_HOST, ("tailscale-user-login", "OWNER@example.com"), JSON],
         Some(json!({ "body": "# Casper\n" }).to_string().as_bytes()),
     );
     assert_eq!(owner_write.status, 200);
     assert_eq!(std::fs::read_to_string(daemon.ghost_dir.join("instructions.md")).unwrap(), "# Casper\n");
-    assert_eq!(daemon.get_as("/api/ghost", &[OWNER, ("origin", "https://evil.example")]).status, 403);
+    assert_eq!(daemon.get_as("/api/ghost", &[TAILNET_HOST, OWNER, ("origin", "https://evil.example")]).status, 403);
 
     assert_eq!(daemon.get_as("/api/remote/whoami", &[("authorization", &bearer(&token()))]).json(), json!({ "role": "owner" }));
 }
@@ -1612,6 +1629,7 @@ fn shows_the_owner_what_runs_the_daemon() {
             "source": { "commit": commit, "root": "/home/owner/src/ghost" },
             "startedAt": crate::clock::iso(started_at),
             "restartNeeded": false,
+            "clientErrors": { "count": 0, "recent": [] },
         })
     );
 }
@@ -1619,9 +1637,9 @@ fn shows_the_owner_what_runs_the_daemon() {
 #[test]
 fn honours_a_configured_owner_login() {
     let daemon = remote(|options| options.remote = tailnet(Some("other@example.com")));
-    let refused = daemon.get_as("/api/ghost", &[OWNER]);
+    let refused = daemon.get_as("/api/ghost", &[TAILNET_HOST, OWNER]);
     assert_eq!((refused.status, refused.header("www-authenticate")), (401, Some("Bearer")));
-    assert_eq!(daemon.get_as("/api/remote/whoami", &[OTHER]).json(), json!({ "role": "owner" }));
+    assert_eq!(daemon.get_as("/api/remote/whoami", &[TAILNET_HOST, OTHER]).json(), json!({ "role": "owner" }));
 }
 
 #[test]
@@ -1634,7 +1652,7 @@ fn admits_no_identity_when_the_server_has_no_remote_access() {
 fn serves_no_page_since_everything_outside_the_api_is_a_404() {
     let daemon = remote(|_| {});
     for path in ["/", "/manifest.webmanifest", "/remote"] {
-        for headers in [&[OWNER][..], &[]] {
+        for headers in [&[TAILNET_HOST, OWNER][..], &[]] {
             let response = daemon.get_as(path, headers);
             assert_eq!((response.status, response.code().as_str()), (404, "not_found"), "{path}");
         }
@@ -1644,7 +1662,7 @@ fn serves_no_page_since_everything_outside_the_api_is_a_404() {
 #[test]
 fn refuses_a_page_on_the_tailnet_host_itself_since_only_remote_apps_are_origins() {
     let daemon = remote(|_| {});
-    let response = daemon.get_as("/api/ghost", &[OWNER, ("origin", "https://ghostbox.example.ts.net")]);
+    let response = daemon.get_as("/api/ghost", &[TAILNET_HOST, OWNER, ("origin", "https://ghostbox.example.ts.net")]);
     assert_eq!((response.status, response.code().as_str()), (403, "forbidden_origin"));
 }
 
@@ -1666,7 +1684,7 @@ fn reports_remote_status_and_has_no_route_that_changes_it() {
     let authorization = bearer(&token());
     let headers = [("authorization", authorization.as_str()), JSON];
     assert_eq!(daemon.get_as("/api/remote", &headers[..1]).json(), off);
-    assert_eq!(daemon.get_as("/api/remote", &[OWNER]).json(), off);
+    assert_eq!(daemon.get_as("/api/remote", &[TAILNET_HOST, OWNER]).json(), off);
     let posted = daemon.call("POST", "/api/remote", &headers, Some(json!({ "enabled": true }).to_string().as_bytes()));
     assert_eq!(posted.status, 405);
     let calls = calls.lock().unwrap();
@@ -1684,14 +1702,14 @@ fn with_app() -> Daemon {
 #[test]
 fn an_app_is_admitted_by_tailnet_identity_with_cors_for_its_origin() {
     let daemon = with_app();
-    let owner = daemon.get_as("/api/ghost", &[FROM_APP, OWNER]);
+    let owner = daemon.get_as("/api/ghost", &[TAILNET_HOST, FROM_APP, OWNER]);
     assert_eq!(owner.status, 200);
     assert_eq!(owner.header("access-control-allow-origin"), Some(APP));
     assert_eq!(owner.header("vary"), Some("origin"));
     assert_eq!(owner.header("access-control-allow-credentials"), None);
     assert_eq!(owner.header("access-control-allow-private-network"), None);
 
-    let anonymous = daemon.get_as("/api/ghost", &[FROM_APP]);
+    let anonymous = daemon.get_as("/api/ghost", &[TAILNET_HOST, FROM_APP]);
     assert_eq!(anonymous.status, 401);
     assert_eq!(anonymous.header("access-control-allow-origin"), Some(APP));
     assert_eq!(anonymous.header("www-authenticate"), Some("Bearer"));
@@ -1701,7 +1719,9 @@ fn an_app_is_admitted_by_tailnet_identity_with_cors_for_its_origin() {
 fn refuses_the_bearer_token_from_an_app_origin_even_the_right_one() {
     let daemon = with_app();
     let authorization = bearer(&token());
-    for headers in [&[FROM_APP, ("authorization", &authorization)][..], &[FROM_APP, OWNER, ("authorization", &authorization)]] {
+    for headers in
+        [&[TAILNET_HOST, FROM_APP, ("authorization", &authorization)][..], &[TAILNET_HOST, FROM_APP, OWNER, ("authorization", &authorization)]]
+    {
         let response = daemon.get_as("/api/ghost", headers);
         assert_eq!((response.status, response.code().as_str()), (403, "app_token_refused"));
         assert_eq!(response.header("access-control-allow-origin"), Some(APP));
@@ -1734,7 +1754,7 @@ fn answers_the_preflight_with_the_apps_methods_and_headers_and_private_network_w
 fn an_app_is_an_ordinary_foreign_origin_when_not_listed_or_when_remote_apps_is_empty() {
     for apps in [vec!["https://lab.summonghost.com".to_string()], Vec::new()] {
         let daemon = remote(|options| options.remote_apps = apps.clone());
-        let response = daemon.get_as("/api/ghost", &[FROM_APP, OWNER]);
+        let response = daemon.get_as("/api/ghost", &[TAILNET_HOST, FROM_APP, OWNER]);
         assert_eq!((response.status, response.code().as_str()), (403, "forbidden_origin"), "{apps:?}");
         assert_eq!(response.header("access-control-allow-origin"), None, "{apps:?}");
     }
@@ -1748,8 +1768,8 @@ fn answers_each_route_the_app_calls_admitted_by_tailnet_identity_alone() {
         options.remote = Some(Arc::new(RemoteAccess::with_self_login(&config, Box::new(|| Some("owner@example.com".to_string())))));
         options.remote_apps = vec![APP.to_string()];
     });
-    let owner = [FROM_APP, OWNER];
-    let json_headers = [FROM_APP, OWNER, JSON];
+    let owner = [TAILNET_HOST, FROM_APP, OWNER];
+    let json_headers = [TAILNET_HOST, FROM_APP, OWNER, JSON];
     let get = |path: &str| daemon.get_as(&format!("/api{path}"), &owner);
     let send = |method: &str, path: &str, body: Value| daemon.call(method, &format!("/api{path}"), &json_headers, Some(body.to_string().as_bytes()));
 
@@ -1771,7 +1791,7 @@ fn answers_each_route_the_app_calls_admitted_by_tailnet_identity_alone() {
     let transcript = get("/conversation/transcript").json();
     assert_eq!(get("/conversation/transcript?offset=0").status, 200);
     assert_eq!(send("PUT", "/conversation/read", json!({ "readThrough": transcript["readThrough"] })).status, 200);
-    let attached = daemon.call("POST", "/api/conversation/attachments", &[FROM_APP, OWNER, ("content-type", "image/png")], Some(PNG));
+    let attached = daemon.call("POST", "/api/conversation/attachments", &[TAILNET_HOST, FROM_APP, OWNER, ("content-type", "image/png")], Some(PNG));
     assert_eq!(attached.status, 201);
     let path = attached.json()["path"].as_str().unwrap().to_string();
     assert_eq!(get(&format!("/conversation/{path}")).status, 200);
@@ -1792,14 +1812,14 @@ fn answers_each_route_the_app_calls_admitted_by_tailnet_identity_alone() {
 #[test]
 fn lists_the_owners_other_machines_to_the_owner() {
     let daemon = with_app();
-    let response = daemon.get_as("/api/remote/machines", &[FROM_APP, OWNER]);
+    let response = daemon.get_as("/api/remote/machines", &[TAILNET_HOST, FROM_APP, OWNER]);
     assert_eq!(response.status, 200);
     assert_eq!(
         response.json(),
         json!({ "machines": [{ "hostname": "laptop.example.ts.net", "online": true }, { "hostname": "phone.example.ts.net", "online": false }] })
     );
     assert_eq!(daemon.get_as("/api/remote/machines", &[("authorization", &bearer(&token()))]).status, 200);
-    assert_eq!(daemon.get_as("/api/remote/machines", &[OTHER]).status, 401);
+    assert_eq!(daemon.get_as("/api/remote/machines", &[TAILNET_HOST, OTHER]).status, 401);
 }
 
 #[test]
@@ -2050,7 +2070,7 @@ fn caps_parallel_lanes_at_max_running_and_routes_concurrent_questions_by_id() {
     assert_eq!(daemon.conversation()["runningCount"], 3);
 
     let stop_all = daemon.post("/api/conversation/stop", &json!({ "all": true }));
-    assert_eq!((stop_all.status, stop_all.json()), (200, json!({ "stopped": true })));
+    assert_eq!((stop_all.status, stop_all.json()), (200, json!({ "stopped": true, "withdrawn": [] })));
     for resp in [r3, r4, r5] {
         let evs = finish(resp).events();
         assert_eq!(evs.last().unwrap()["reason"], "aborted");
@@ -2539,4 +2559,360 @@ fn decide_audit_http_routes_return_lane_routing_entries_and_clear() {
     assert_eq!(cleared.status, 200);
     assert_eq!(cleared.json(), json!({ "ok": true, "cleared": 1 }));
     assert_eq!(daemon.get("/api/decide/audit").json()["total"], 0);
+}
+
+#[test]
+fn strict_host_allowlist_blocks_dns_rebinding_duplicate_missing_and_loopback_tailnet_spoof() {
+    let daemon = remote(|_| {});
+    let port = daemon.listening.address.port();
+    let auth = bearer(&token());
+
+    // DNS-rebinding attack: evil.example:7717 + forged Tailscale-User-Login + Sec-Fetch-Site: same-origin.
+    for path in ["/api/conversation", "/api/ghost", "/api/remote/whoami", "/api/events"] {
+        let rebind = daemon.get_as(path, &[("host", "evil.example:7717"), OWNER, ("sec-fetch-site", "same-origin")]);
+        assert_eq!((rebind.status, rebind.code().as_str()), (403, "invalid_host"), "{path}");
+    }
+
+    // Even with active Tailscale Serve, Tailscale-User-Login MUST NOT authenticate when Host is loopback.
+    let spoof_loopback = daemon.get_as("/api/ghost", &[("host", &format!("127.0.0.1:{port}")), OWNER]);
+    assert_eq!((spoof_loopback.status, spoof_loopback.code().as_str()), (401, "unauthorized"));
+    let spoof_localhost = daemon.get_as("/api/ghost", &[("host", &format!("localhost:{port}")), OWNER]);
+    assert_eq!((spoof_localhost.status, spoof_localhost.code().as_str()), (401, "unauthorized"));
+
+    // Tailnet Host with :443 succeeds; wrong port on .ts.net is rejected.
+    let ok_443 = daemon.get_as("/api/remote/whoami", &[("host", &format!("{FAKE_HOSTNAME}:443")), OWNER]);
+    assert_eq!((ok_443.status, ok_443.json()), (200, json!({ "role": "owner" })));
+    let bad_ts_port = daemon.get_as("/api/remote/whoami", &[("host", &format!("{FAKE_HOSTNAME}:{port}")), OWNER]);
+    assert_eq!((bad_ts_port.status, bad_ts_port.code().as_str()), (403, "invalid_host"));
+
+    // Valid loopback host spellings work with bearer token.
+    for host in [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")] {
+        let ok = daemon.get_as("/api/ghost", &[("host", &host), ("authorization", &auth)]);
+        assert_eq!(ok.status, 200, "{host}");
+    }
+    // Wrong port on loopback is refused.
+    let wrong_port = daemon.get_as("/api/ghost", &[("host", "127.0.0.1:1"), ("authorization", &auth)]);
+    assert_eq!((wrong_port.status, wrong_port.code().as_str()), (403, "invalid_host"));
+
+    // Duplicate Host headers (even identical valid ones) are refused with 403 invalid_host.
+    let valid_host = format!("127.0.0.1:{port}");
+    let dup = daemon.get_as("/api/ghost", &[("host", &valid_host), ("host", &valid_host), ("authorization", &auth)]);
+    assert_eq!((dup.status, dup.code().as_str()), (403, "invalid_host"));
+
+    // Missing Host header on raw TCP is refused with 403 invalid_host.
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let raw = format!("GET /api/ghost HTTP/1.1\r\nauthorization: {auth}\r\nconnection: close\r\n\r\n");
+    std::io::Write::write_all(&mut stream, raw.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{answer}");
+    let body: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_host");
+}
+
+#[test]
+fn fetch_metadata_blocks_same_site_and_embedded_frames_and_responses_carry_security_headers() {
+    let daemon = with_app();
+    let auth = bearer(&token());
+
+    // When !app, Sec-Fetch-Site outside same-origin/none (including same-site and cross-site) is blocked.
+    for site in ["cross-site", "same-site", "unknown"] {
+        let res = daemon.get_as("/api/ghost", &[("authorization", &auth), ("sec-fetch-site", site)]);
+        assert_eq!((res.status, res.code().as_str()), (403, "forbidden_origin"), "{site}");
+        assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(res.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(res.header("x-frame-options"), Some("DENY"));
+    }
+    for site in ["same-origin", "none"] {
+        let res = daemon.get_as("/api/ghost", &[("authorization", &auth), ("sec-fetch-site", site)]);
+        assert_eq!(res.status, 200, "{site}");
+        assert_eq!(res.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(res.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(res.header("x-frame-options"), Some("DENY"));
+    }
+
+    // Embedded frame destinations are rejected unless Sec-Fetch-Site is "none".
+    for dest in ["iframe", "frame", "object", "embed"] {
+        let blocked = daemon.get_as("/api/ghost", &[("authorization", &auth), ("sec-fetch-site", "same-origin"), ("sec-fetch-dest", dest)]);
+        assert_eq!((blocked.status, blocked.code().as_str()), (403, "forbidden_origin"), "{dest}");
+        let no_site = daemon.get_as("/api/ghost", &[("authorization", &auth), ("sec-fetch-dest", dest)]);
+        assert_eq!((no_site.status, no_site.code().as_str()), (403, "forbidden_origin"), "{dest}");
+        let direct = daemon.get_as("/api/ghost", &[("authorization", &auth), ("sec-fetch-site", "none"), ("sec-fetch-dest", dest)]);
+        assert_eq!(direct.status, 200, "{dest}");
+    }
+
+    // Listed remote app calling cross-site via fetch (`Sec-Fetch-Dest: empty`) over Tailscale Serve still succeeds.
+    let app_ok = daemon.get_as("/api/ghost", &[TAILNET_HOST, FROM_APP, OWNER, ("sec-fetch-site", "cross-site"), ("sec-fetch-dest", "empty")]);
+    assert_eq!(app_ok.status, 200);
+
+    // Image attachments also carry all three security headers.
+    let saved = daemon.call("POST", "/api/conversation/attachments", &[("authorization", &auth), ("content-type", "image/png")], Some(PNG));
+    assert_eq!(saved.status, 201);
+    let path = saved.json()["path"].as_str().unwrap().to_string();
+    let img = daemon.get_as(&format!("/api/conversation/{path}"), &[("authorization", &auth)]);
+    assert_eq!(img.status, 200);
+    assert_eq!(img.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(img.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(img.header("x-frame-options"), Some("DENY"));
+}
+
+#[test]
+fn conversation_events_emits_retry_named_ping_and_id_rev_wire_frames() {
+    let dir = std::env::temp_dir().join(format!("ghost-sse-ping-{}", crate::random::uuid()));
+    let ghost_dir = dir.join("casper");
+    let owner_home = dir.join(".owner");
+    std::fs::create_dir_all(&ghost_dir).unwrap();
+    std::fs::create_dir_all(&owner_home).unwrap();
+    std::fs::write(ghost_dir.join("instructions.md"), "# casper\n").unwrap();
+    let env = Env::from([("HOME".into(), owner_home.display().to_string()), ("USER".into(), "dous".into()), ("HOSTNAME".into(), "testbox".into())]);
+    let ghost = Home { dir: ghost_dir };
+    let fake = Fake::new(replies(&["hello"]));
+    let host = ConversationHost::new(ConversationHostOptions {
+        ghost: ghost.clone(),
+        owner_home: owner_home.clone(),
+        logger: Logger::silent(),
+        app_url: None,
+        answerer: Some(fake),
+        env: env.clone(),
+        push: crate::push::Push::new(dir.join("push.json"), Logger::silent()),
+        notifier: None,
+        running_source: None,
+    });
+    let server = start_daemon_server_with_ping(
+        ServerOptions {
+            ghost,
+            host: host.clone(),
+            running_source: RunningSource { version: "0.0.0-test".into(), commit: None, root: None, entry: dir.join("ghostd"), started_at: 0 },
+            logger: Logger::silent(),
+            api_token: ApiToken::Off,
+            remote: None,
+            remote_apps: Vec::new(),
+            remote_serve: serve_over(fake_tailscale().1),
+            port: 0,
+            env,
+            home: owner_home,
+        },
+        Duration::from_millis(40),
+    )
+    .unwrap();
+
+    let response = send(ClientRequest {
+        address: server.address.into(),
+        method: "GET",
+        target: "/api/events",
+        headers: &[],
+        body: None,
+        timeout: Some(WAIT),
+        abort: None,
+    })
+    .unwrap();
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(response.header("referrer-policy"), Some("no-referrer"));
+    assert_eq!(response.header("x-frame-options"), Some("DENY"));
+
+    let mut reader = BufReader::new(response.body);
+    let read_frame = |reader: &mut BufReader<crate::http::Body>| -> String {
+        let mut frame = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap();
+            assert!(n > 0, "unexpected EOF while reading SSE frame: {frame:?}");
+            frame.push_str(&line);
+            if line == "\n" || line == "\r\n" {
+                return frame;
+            }
+        }
+    };
+
+    // 1. Stream opens with `retry: 2000\n\n`.
+    assert_eq!(read_frame(&mut reader), "retry: 2000\n\n");
+    // 2. Idle interval emits named `event: ping` keepalive.
+    assert_eq!(read_frame(&mut reader), "event: ping\ndata: {\"type\":\"ping\"}\n\n");
+
+    // 3. Running a turn emits `id: <rev>\ndata: <json>\n\n` frames carrying monotonic rev + messageCount.
+    host.admit_turn("hi").unwrap().run(Arc::new(|_| {}));
+    let inv_frame = loop {
+        let frame = read_frame(&mut reader);
+        if frame.starts_with("id: ") {
+            break frame;
+        }
+        assert_eq!(frame, "event: ping\ndata: {\"type\":\"ping\"}\n\n");
+    };
+    let mut lines = inv_frame.lines();
+    let id_line = lines.next().unwrap();
+    let data_line = lines.next().unwrap();
+    let id_rev: u64 = id_line.strip_prefix("id: ").unwrap().parse().unwrap();
+    let payload: Value = serde_json::from_str(data_line.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(payload["type"], "conversation-updated");
+    assert_eq!(payload["rev"], id_rev);
+    assert!(payload["messageCount"].as_u64().unwrap() >= 1, "{payload}");
+
+    host.shut_down();
+    server.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stop_returns_withdrawn_follow_ups_per_lane_and_clears_them() {
+    let gate_main = Gate::default();
+    let gate_l2 = Gate::default();
+    let gate_l3 = Gate::default();
+    let daemon = Daemon::answering(vec![
+        FakeTurn { gate: Some(gate_main.clone()), ..says("Main held.") },
+        FakeTurn { gate: Some(gate_l2.clone()), ..says("L2 held.") },
+        FakeTurn { gate: Some(gate_l3.clone()), ..says("L3 held.") },
+    ]);
+
+    let r_main = daemon.open_turn(&turn_body("Start main"));
+    daemon.fake.wait_for_calls(1);
+    let r_l2 = daemon.open_turn(&json!({ "prompt": "Start l2", "aside": true }));
+    daemon.fake.wait_for_calls(2);
+    let r_l3 = daemon.open_turn(&json!({ "prompt": "Start l3", "aside": true }));
+    daemon.fake.wait_for_calls(3);
+
+    assert_eq!(daemon.post("/api/conversation/queue", &json!({ "lane": "main", "text": "main f1" })).status, 200);
+    assert_eq!(daemon.post("/api/conversation/queue", &json!({ "lane": "main", "text": "main f2" })).status, 200);
+    assert_eq!(daemon.post("/api/conversation/queue", &json!({ "lane": "l2", "text": "l2 f1" })).status, 200);
+
+    // Stopping only `l2` withdraws ONLY `l2`'s follow-ups and leaves `main`'s untouched.
+    let stop_l2 = daemon.post("/api/conversation/stop", &json!({ "lane": "l2" }));
+    assert_eq!(stop_l2.status, 200);
+    assert_eq!(stop_l2.json(), json!({ "stopped": true, "withdrawn": [{ "lane": "l2", "texts": ["l2 f1"] }] }));
+    assert_eq!(finish(r_l2).events().last().unwrap()["reason"], "aborted");
+    assert_eq!(daemon.get("/api/conversation/queue?lane=main").json()["followUp"], json!(["main f1", "main f2"]));
+
+    // Stopping `all: true` withdraws `main`'s follow-ups and omits `l3` (which had none).
+    let stop_all = daemon.post("/api/conversation/stop", &json!({ "all": true }));
+    assert_eq!(stop_all.status, 200);
+    assert_eq!(stop_all.json(), json!({ "stopped": true, "withdrawn": [{ "lane": "main", "texts": ["main f1", "main f2"] }] }));
+    assert_eq!(finish(r_main).events().last().unwrap()["reason"], "aborted");
+    assert_eq!(finish(r_l3).events().last().unwrap()["reason"], "aborted");
+    daemon.wait_settled();
+    // None of the withdrawn follow-ups were executed.
+    assert_eq!(daemon.fake.calls().len(), 3);
+}
+
+#[test]
+fn request_id_deduplicates_messages_and_queue_posts_and_rejects_invalid_values() {
+    let gate = Gate::default();
+    let daemon = Daemon::answering(vec![FakeTurn { gate: Some(gate.clone()), ..says("First reply.") }, says("Follow-up reply.")]);
+
+    // Invalid requestId values are rejected with 400 on both endpoints.
+    for bad in [json!(""), json!("has space"), json!("line\nbreak"), json!("café"), json!("x".repeat(65)), json!(42)] {
+        let bad_msg = daemon.post("/api/messages", &json!({ "prompt": "hi", "requestId": bad }));
+        assert_eq!((bad_msg.status, bad_msg.code().as_str()), (400, "invalid_request"), "messages {bad}");
+        let bad_q = daemon.post("/api/conversation/queue", &json!({ "text": "more", "requestId": bad }));
+        assert_eq!((bad_q.status, bad_q.code().as_str()), (400, "invalid_request"), "queue {bad}");
+    }
+
+    // 1. Start a held turn with requestId.
+    let first = daemon.open_turn(&json!({ "prompt": "Start once", "requestId": "req-turn-1" }));
+    daemon.fake.wait_for_calls(1);
+
+    // Retry with same requestId as SSE caller: returns idempotent start+done without admitting/forking a 2nd turn!
+    let dup_sse = daemon.post_turn(&json!({ "prompt": "Start once", "aside": true, "requestId": "req-turn-1" }));
+    assert_eq!(dup_sse.status, 200);
+    assert_eq!(
+        dup_sse.events(),
+        vec![json!({ "type": "start", "lane": "main", "deduplicated": true, "running": true }), json!({ "type": "done", "deduplicated": true })]
+    );
+    assert_eq!(daemon.conversation()["runningCount"], 1);
+    assert_eq!(daemon.fake.calls().len(), 1);
+
+    // Retry with same requestId as JSON-only caller (`Accept: application/json`): returns 200 JSON.
+    let dup_json = daemon.call(
+        "POST",
+        "/api/messages",
+        &[JSON, ("accept", "application/json")],
+        Some(json!({ "prompt": "Start once", "requestId": "req-turn-1" }).to_string().as_bytes()),
+    );
+    assert_eq!(dup_json.status, 200);
+    assert_eq!(dup_json.json(), json!({ "deduplicated": true, "lane": "main", "running": true }));
+
+    // 2. Queue a follow-up via POST /api/conversation/queue with requestId; duplicate returns cached JSON without re-queuing.
+    let q1 = daemon.post("/api/conversation/queue", &json!({ "text": "Only once", "requestId": "req-queue-1" }));
+    assert_eq!((q1.status, q1.json()), (200, json!({ "streaming": true, "followUp": ["Only once"], "lane": "main" })));
+    let q2 = daemon.post("/api/conversation/queue", &json!({ "text": "Only once", "requestId": "req-queue-1" }));
+    assert_eq!((q2.status, q2.json()), (200, json!({ "streaming": true, "followUp": ["Only once"], "lane": "main" })));
+    assert_eq!(daemon.get("/api/conversation/queue").json()["followUp"], json!(["Only once"]));
+
+    // 3. Queue via POST /api/messages with queueIfBusy + requestId; retry returns deduplicated queued event without double-queuing.
+    let qm1 = daemon.post_turn(&json!({ "prompt": "Second queued", "queueIfBusy": true, "requestId": "req-qmsg-1" }));
+    assert_eq!(qm1.events(), vec![json!({ "type": "queued", "lane": "main", "followUp": ["Only once", "Second queued"] })]);
+    let qm2 = daemon.post_turn(&json!({ "prompt": "Second queued", "queueIfBusy": true, "requestId": "req-qmsg-1" }));
+    assert_eq!(qm2.events(), vec![json!({ "type": "queued", "lane": "main", "followUp": ["Only once", "Second queued"], "deduplicated": true })]);
+    assert_eq!(daemon.get("/api/conversation/queue").json()["followUp"], json!(["Only once", "Second queued"]));
+
+    // Release and finish turn; retrying the old queue requestId still returns cached 200 instead of 409!
+    gate.release();
+    let _ = finish(first).events();
+    daemon.wait_settled();
+    let q_after = daemon.post("/api/conversation/queue", &json!({ "text": "Only once", "requestId": "req-queue-1" }));
+    assert_eq!((q_after.status, q_after.json()), (200, json!({ "streaming": true, "followUp": ["Only once"], "lane": "main" })));
+    // And retrying req-turn-1 after finish reports running: false without re-running the turn.
+    let dup_after = daemon.call(
+        "POST",
+        "/api/messages",
+        &[JSON, ("accept", "application/json")],
+        Some(json!({ "prompt": "Start once", "requestId": "req-turn-1" }).to_string().as_bytes()),
+    );
+    assert_eq!((dup_after.status, dup_after.json()), (200, json!({ "deduplicated": true, "lane": "main", "running": false })));
+    assert_eq!(daemon.fake.calls().len(), 3); // 1 initial + 2 queued follow-ups (none duplicated)
+}
+
+#[test]
+fn client_errors_endpoint_requires_auth_dedups_logs_once_and_surfaces_in_status() {
+    let (logger, records) = Logger::recording();
+    let daemon = Daemon::with(replies(&["hello"]), |options| {
+        options.api_token = ApiToken::Fixed(token());
+        options.remote = tailnet(None);
+        options.remote_apps = vec![APP.to_string()];
+        options.logger = logger;
+    });
+    let auth = bearer(&token());
+
+    // Unauthenticated POST is rejected with 401.
+    let unauth = daemon.post("/api/client-errors", &json!({ "errors": [{ "kind": "error", "message": "oops" }] }));
+    assert_eq!(unauth.status, 401);
+
+    // Valid report from the phone app over Tailscale Serve is accepted, redacted, and logged once.
+    let payload = json!({
+        "errors": [
+            { "kind": "error", "message": "TypeError: Bearer super-secret-xyz failed", "frame": "app.js:42", "stack": "at foo (app.js:42)", "count": 2 },
+            { "kind": "unhandledrejection", "message": "NetworkError", "frame": null }
+        ]
+    });
+    let posted = daemon.call("POST", "/api/client-errors", &[TAILNET_HOST, FROM_APP, OWNER, JSON], Some(payload.to_string().as_bytes()));
+    assert_eq!((posted.status, posted.json()), (200, json!({ "accepted": 2 })));
+
+    // Repeat of the first error increments count without emitting a duplicate log line.
+    let repeat = json!({
+        "errors": [
+            { "kind": "error", "message": "TypeError: Bearer super-secret-xyz failed", "frame": "app.js:42", "count": 3 }
+        ]
+    });
+    let posted2 = daemon.call("POST", "/api/client-errors", &[TAILNET_HOST, FROM_APP, OWNER, JSON], Some(repeat.to_string().as_bytes()));
+    assert_eq!((posted2.status, posted2.json()), (200, json!({ "accepted": 1 })));
+
+    let status = daemon.get_as("/api/status", &[("authorization", &auth)]).json();
+    assert_eq!(status["clientErrors"]["count"], 2);
+    let recent = status["clientErrors"]["recent"].as_array().unwrap();
+    assert_eq!(recent.len(), 2);
+    // Most recently updated entry is first, with incremented count and redacted secret.
+    assert_eq!(recent[0]["kind"], "error");
+    assert_eq!(recent[0]["message"], "TypeError: Bearer [REDACTED] failed");
+    assert_eq!(recent[0]["frame"], "app.js:42");
+    assert_eq!(recent[0]["count"], 5);
+    assert!(crate::clock::parse_iso(recent[0]["lastSeen"].as_str().unwrap()).is_some());
+    assert_eq!(recent[1]["kind"], "unhandledrejection");
+    assert_eq!(recent[1]["frame"], "");
+    assert_eq!(recent[1]["count"], 1);
+
+    let logged: Vec<_> = records.lock().unwrap().iter().filter(|r| r.message == "web client error").cloned().collect();
+    assert_eq!(logged.len(), 2, "each unique client error key must be logged once: {logged:?}");
+    assert!(!logged[0].fields["message"].as_str().unwrap().contains("super-secret-xyz"));
+
+    // Invalid payload is refused with 400.
+    let bad = daemon.call("POST", "/api/client-errors", &[("authorization", &auth), JSON], Some(br#"{"errors":"bad"}"#));
+    assert_eq!((bad.status, bad.code().as_str()), (400, "invalid_request"));
 }

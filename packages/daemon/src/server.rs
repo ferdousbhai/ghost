@@ -2,7 +2,8 @@
 //! `/api` request passes, the routes, and the two event streams. A turn runs
 //! on its own thread and never waits on the response that started it.
 use crate::attachments::MAX_ATTACHMENT_BYTES;
-use crate::conversation_host::{AdmitOutcome, ConversationHost, Emit, TurnAdmission, TurnOptions};
+use crate::client_errors::{ClientErrorStore, parse_batch as parse_client_errors};
+use crate::conversation_host::{AdmitOutcome, ConversationHost, DuplicateMessage, Emit, TurnAdmission, TurnOptions};
 use crate::env::Env;
 use crate::error::{GhostError, Result};
 use crate::home::{Home, MAX_INSTRUCTIONS_BODY_LENGTH};
@@ -13,7 +14,7 @@ use crate::running_source::{RunningSource, replaced_since_start};
 use crate::token::{api_token_path, ensure_api_token, token_matches};
 use serde_json::{Map, Value, json};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -23,6 +24,8 @@ const MAX_BODY_BYTES: usize = 1_048_576;
 const MAX_TURN_BACKLOG_BYTES: usize = 8 * 1_048_576;
 const SSE_KEEPALIVE_COMMENT: &str = ": keepalive\n\n";
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const SSE_EVENTS_OPEN: &str = "retry: 2000\n\n";
+const SSE_EVENTS_PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
 
 /// The bearer token every private `/api` route requires.
 pub enum ApiToken {
@@ -62,9 +65,52 @@ fn encode_sse(event: &Value) -> String {
     format!("data: {event}\n\n")
 }
 
+fn encode_invalidation_sse(event: &Value) -> String {
+    match event["rev"].as_u64() {
+        Some(rev) => format!("id: {rev}\ndata: {event}\n\n"),
+        None => format!("data: {event}\n\n"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostKind {
+    Loopback,
+    Tailnet,
+}
+
+fn is_loopback_host(host: &str, bound_port: u16) -> bool {
+    let lower = host.to_ascii_lowercase();
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if lower == format!("{name}:{bound_port}") {
+            return true;
+        }
+        if bound_port == 80 && lower == name {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_unix_loopback_host(host: &str, bound_port: u16) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    let lower = host.to_ascii_lowercase();
+    matches!(lower.as_str(), "localhost" | "127.0.0.1" | "[::1]") || is_loopback_host(&lower, bound_port)
+}
+
+fn accepts_json_only(request: &Request) -> bool {
+    let Some(accept) = request.header("accept") else { return false };
+    let lower = accept.to_ascii_lowercase();
+    lower.contains("application/json") && !lower.contains("text/event-stream") && !lower.contains("*/*")
+}
+
 struct Shared {
     options: ServerOptions,
     api_token: Option<String>,
+    bound_port: Arc<AtomicU16>,
+    client_errors: ClientErrorStore,
+    events_ping_interval: Duration,
 }
 
 enum Reply {
@@ -104,6 +150,7 @@ enum Route {
     Machines,
     RemoteGet,
     Status,
+    ClientErrors,
     Ghost,
     ModelPut,
     ModelOrderPut,
@@ -175,6 +222,7 @@ routes! {
     ["api", "remote", "machines"] => { "GET" => Matched::Found(Route::Machines) },
     ["api", "remote"] => { "GET" => Matched::Found(Route::RemoteGet) },
     ["api", "status"] => { "GET" => Matched::Found(Route::Status) },
+    ["api", "client-errors"] => { "POST" => Matched::Found(Route::ClientErrors) },
     ["api", "push", "subscription"] => { "PUT" => Matched::Found(Route::PushPut), "DELETE" => Matched::Found(Route::PushDelete) },
     ["api", "push", "test"] => { "POST" => Matched::Found(Route::PushTest) },
     ["api", "ghost"] => { "GET" => Matched::Found(Route::Ghost) },
@@ -265,6 +313,20 @@ fn optional_lane_field(body: &Map<String, Value>, key: &str) -> Result<Option<St
     }
 }
 
+fn optional_request_id_field(body: &Map<String, Value>) -> Result<Option<String>> {
+    match body.get("requestId") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            if !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                Ok(Some(s.clone()))
+            } else {
+                Err(GhostError::invalid("\"requestId\" must be 1 to 64 printable ASCII characters."))
+            }
+        }
+        Some(_) => Err(GhostError::invalid("\"requestId\" must be a string.")),
+    }
+}
+
 struct Context {
     request: Request,
 }
@@ -305,24 +367,79 @@ impl Shared {
         &self.options.host
     }
 
-    /// The gate every `/api` request passes before it is routed: the owner,
-    /// by the bearer token or their own tailnet login, or a refusal. Paths
+    fn bound_port(&self) -> u16 {
+        self.bound_port.load(Ordering::Acquire)
+    }
+
+    /// Strict `Host` allowlist (DNS-rebinding defense):
+    /// - Rejects duplicate `Host` headers everywhere.
+    /// - On TCP (`peer.is_some()`): requires exactly one `Host` matching loopback (`127.0.0.1:<port>`,
+    ///   `localhost:<port>`, `[::1]:<port>`, or bare when port == 80) OR this node's `.ts.net[:443]` hostname.
+    /// - On Unix socket (`peer.is_none()`): permits empty/loopback host only (never tailnet).
+    fn classify_host(&self, request: &Request) -> Result<HostKind> {
+        let count = request.header_count("host");
+        if count > 1 {
+            return Err(GhostError::new("invalid_host", "Duplicate Host header is not allowed.", 403));
+        }
+        let port = self.bound_port();
+        if request.peer.is_none() {
+            let raw = request.header("host").unwrap_or("");
+            if raw.contains(',') || raw.bytes().any(|b| b.is_ascii_whitespace()) || !is_unix_loopback_host(raw, port) {
+                return Err(GhostError::new("invalid_host", "Request Host header is not allowed.", 403));
+            }
+            return Ok(HostKind::Loopback);
+        }
+        if count == 0 {
+            return Err(GhostError::new("invalid_host", "Request Host header is required.", 403));
+        }
+        let raw = request.header("host").unwrap_or("");
+        if raw.is_empty() || raw.contains(',') || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err(GhostError::new("invalid_host", "Request Host header is invalid.", 403));
+        }
+        if is_loopback_host(raw, port) {
+            return Ok(HostKind::Loopback);
+        }
+        if self.options.remote.as_ref().is_some_and(|remote| remote.matches_tailnet_host(raw)) {
+            return Ok(HostKind::Tailnet);
+        }
+        Err(GhostError::new("invalid_host", "Request Host header is not allowed.", 403))
+    }
+
+    /// The gate every `/api` request passes before it is routed: strict `Host` validation,
+    /// Fetch-Metadata & Origin checks, and the owner by bearer token or their own tailnet
+    /// login (admitted ONLY when `Host` matches this node's `.ts.net` hostname). Paths
     /// outside `/api` pass, to be 404s.
     fn authenticate(&self, request: &Request, responder: &mut Responder) -> Result<()> {
         let Some(api_token) = &self.api_token else { return Ok(()) };
+        let host_kind = self.classify_host(request)?;
         if request.segments().first() != Some(&"api") {
             return Ok(());
         }
         // A local UI sends no Origin; an app in `remote.apps` is admitted by
-        // tailnet identity alone; anything else (including cross-site GET/navigation
-        // carrying `Sec-Fetch-Site: cross-site` without Origin) is refused.
+        // tailnet identity alone; anything else (including cross-site and same-site
+        // Fetch-Metadata requests or frame embeddings) is refused.
         let origin = request.header("origin");
         let app = origin.is_some_and(|origin| self.options.remote_apps.iter().any(|allowed| allowed == origin));
         if origin.is_some() && !app {
             return Err(GhostError::new("forbidden_origin", "That origin may not call this daemon.", 403));
         }
-        if !app && request.header("sec-fetch-site").is_some_and(|site| site.eq_ignore_ascii_case("cross-site")) {
+        let fetch_site = request.header("sec-fetch-site");
+        if !app
+            && let Some(site) = fetch_site
+            && !site.eq_ignore_ascii_case("same-origin")
+            && !site.eq_ignore_ascii_case("none")
+        {
             return Err(GhostError::new("forbidden_origin", "Cross-site requests may not call this daemon.", 403));
+        }
+        let is_frame_dest = request.header("sec-fetch-dest").is_some_and(|dest| {
+            dest.eq_ignore_ascii_case("iframe")
+                || dest.eq_ignore_ascii_case("frame")
+                || dest.eq_ignore_ascii_case("object")
+                || dest.eq_ignore_ascii_case("embed")
+                || dest.eq_ignore_ascii_case("fencedframe")
+        });
+        if is_frame_dest && !fetch_site.is_some_and(|site| site.eq_ignore_ascii_case("none")) {
+            return Err(GhostError::new("forbidden_origin", "Embedded frame requests may not call this daemon.", 403));
         }
         if app && request.header("authorization").is_some() {
             return Err(GhostError::new("app_token_refused", "A web app is admitted by its Tailscale identity, never the bearer token.", 403));
@@ -330,9 +447,10 @@ impl Shared {
         let presented = bearer_token(request.header("authorization"));
         let token_ok = !presented.is_empty() && token_matches(api_token, presented);
         let owner_by_tailnet = || {
-            request.peer.is_some_and(|peer| {
-                self.options.remote.as_ref().is_some_and(|remote| remote.identify(request.header("tailscale-user-login"), peer.ip()))
-            })
+            host_kind == HostKind::Tailnet
+                && request.peer.is_some_and(|peer| {
+                    self.options.remote.as_ref().is_some_and(|remote| remote.identify(request.header("tailscale-user-login"), peer.ip()))
+                })
         };
         if !token_ok && !owner_by_tailnet() {
             responder.set_header("www-authenticate", "Bearer");
@@ -409,33 +527,26 @@ impl Shared {
         }
     }
 
-    /// Passive invalidations of the conversation. This subscription never opens a
-    /// turn; it ends when the client goes away or stops reading, or the host shuts down.
+    /// Passive coalesced invalidations of the conversation. This subscription never opens a
+    /// turn; slow viewers always receive the latest invalidation rather than dropping events,
+    /// and a named `event: ping` keepalive every 15 s lets browser `EventSource` watchdogs
+    /// verify liveness without triggering `onmessage`.
     fn conversation_events(&self, responder: Responder) {
         let Ok(mut stream) = responder.event_stream() else { return };
-        let (events, receiver) = mpsc::sync_channel::<Option<String>>(256);
-        let dropped = Arc::new(AtomicBool::new(false));
-        let slow = dropped.clone();
-        let closed = events.clone();
-        let subscription = self.host().subscribe(
-            move |event| {
-                if events.try_send(Some(encode_sse(event))).is_err() {
-                    slow.store(true, Ordering::Relaxed);
-                }
-            },
-            move || {
-                let _ = closed.try_send(None);
-            },
-        );
-        let mut frame = SSE_KEEPALIVE_COMMENT.to_string();
-        while !dropped.load(Ordering::Relaxed) && stream.write(&frame).is_ok() {
-            frame = match receiver.recv_timeout(SSE_KEEPALIVE_INTERVAL) {
-                Ok(Some(event)) => event,
-                Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => SSE_KEEPALIVE_COMMENT.to_string(),
-            };
+        let subscription = self.host().subscribe_coalesced();
+        if stream.write(SSE_EVENTS_OPEN).is_err() {
+            return;
         }
-        self.host().unsubscribe(subscription);
+        loop {
+            let frame = match subscription.recv_timeout(self.events_ping_interval) {
+                Ok(Some(event)) => encode_invalidation_sse(&event),
+                Ok(None) => SSE_EVENTS_PING.to_string(),
+                Err(()) => break,
+            };
+            if stream.write(&frame).is_err() {
+                break;
+            }
+        }
     }
 
     fn handle(self: &Arc<Self>, route: Route, mut context: Context, responder: &Responder) -> Result<Reply> {
@@ -455,7 +566,14 @@ impl Shared {
                     "source": { "commit": running.commit, "root": running.root.as_ref().map(|root| root.to_string_lossy()) },
                     "startedAt": crate::clock::iso(running.started_at),
                     "restartNeeded": replaced_since_start(running),
+                    "clientErrors": self.client_errors.snapshot_json(),
                 }))
+            }
+            Route::ClientErrors => {
+                let body = context.body()?;
+                let batch = parse_client_errors(&body)?;
+                let accepted = self.client_errors.record(batch, &options.logger);
+                ok(json!({ "accepted": accepted }))
             }
             Route::Ghost => {
                 // The ghost's notes are the owner's to read, edit and delete: where they are.
@@ -571,6 +689,8 @@ impl Shared {
                     }
                     Some(_) => return Err(GhostError::invalid("\"auditId\" must be a string.")),
                 };
+                let request_id = optional_request_id_field(&body)?;
+                let wants_json = accepts_json_only(&context.request);
                 let opts = TurnOptions {
                     aside: body.get("aside").and_then(Value::as_bool).unwrap_or(false),
                     lane: optional_lane_field(&body, "lane")?,
@@ -579,6 +699,7 @@ impl Shared {
                     screen,
                     confirm_ambiguous: body.get("confirmAmbiguous").and_then(Value::as_bool).unwrap_or(false),
                     audit_id,
+                    request_id,
                 };
                 let abort = caller_gone(responder);
                 match host.admit_turn_with_options(prompt, opts, &abort)? {
@@ -598,6 +719,64 @@ impl Shared {
                             })));
                         }
                     }))),
+                    AdmitOutcome::Duplicate(dup) => match dup {
+                        DuplicateMessage::Turn { lane, running } => {
+                            if wants_json {
+                                ok(json!({ "deduplicated": true, "lane": lane, "running": running }))
+                            } else {
+                                Ok(Reply::Stream(Box::new(move |responder| {
+                                    if let Ok(mut stream) = responder.event_stream() {
+                                        let _ = stream.write(&encode_sse(&json!({
+                                            "type": "start",
+                                            "lane": lane,
+                                            "deduplicated": true,
+                                            "running": running,
+                                        })));
+                                        let _ = stream.write(&encode_sse(&json!({ "type": "done", "deduplicated": true })));
+                                    }
+                                })))
+                            }
+                        }
+                        DuplicateMessage::Queued { lane, follow_up } => {
+                            if wants_json {
+                                ok(json!({ "deduplicated": true, "queued": true, "lane": lane, "followUp": follow_up }))
+                            } else {
+                                Ok(Reply::Stream(Box::new(move |responder| {
+                                    if let Ok(mut stream) = responder.event_stream() {
+                                        let _ = stream.write(&encode_sse(&json!({
+                                            "type": "queued",
+                                            "lane": lane,
+                                            "followUp": follow_up,
+                                            "deduplicated": true,
+                                        })));
+                                    }
+                                })))
+                            }
+                        }
+                        DuplicateMessage::ChooseLane { audit_id, recommended, options } => {
+                            if wants_json {
+                                ok(json!({
+                                    "deduplicated": true,
+                                    "chooseLane": true,
+                                    "auditId": audit_id,
+                                    "recommended": recommended,
+                                    "options": options,
+                                }))
+                            } else {
+                                Ok(Reply::Stream(Box::new(move |responder| {
+                                    if let Ok(mut stream) = responder.event_stream() {
+                                        let _ = stream.write(&encode_sse(&json!({
+                                            "type": "choose_lane",
+                                            "auditId": audit_id,
+                                            "recommended": recommended,
+                                            "options": options,
+                                            "deduplicated": true,
+                                        })));
+                                    }
+                                })))
+                            }
+                        }
+                    },
                 }
             }
             // Pass through `/api/for-you*` and `/api/inbox` to standalone `for-youd` so remote clients
@@ -741,8 +920,8 @@ impl Shared {
                 let body = context.optional_body()?;
                 let lane = optional_lane_field(&body, "lane")?;
                 let all = body.get("all").and_then(Value::as_bool).unwrap_or(false);
-                host.stop_turn_targeted(lane.as_deref(), all)?;
-                ok(json!({ "stopped": true }))
+                let withdrawn: Vec<Value> = host.stop_turn_targeted(lane.as_deref(), all)?.into_iter().map(|w| w.to_json()).collect();
+                ok(json!({ "stopped": true, "withdrawn": withdrawn }))
             }
             Route::LaneClose => {
                 let body = context.body()?;
@@ -769,7 +948,8 @@ impl Shared {
                 let text = body.get("text").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
                 let text = text.ok_or_else(|| GhostError::invalid("\"text\" must be a non-empty string."))?;
                 let lane = optional_lane_field(&body, "lane")?;
-                ok(host.queue_message_on(text, lane.as_deref())?)
+                let request_id = optional_request_id_field(&body)?;
+                ok(host.queue_message_on_with_request_id(text, lane.as_deref(), request_id.as_deref())?)
             }
             Route::SteerPost => {
                 let body = context.body()?;
@@ -818,6 +998,8 @@ impl Shared {
                     ("content-type", content_type.as_str()),
                     ("cache-control", "private, max-age=31536000, immutable"),
                     ("x-content-type-options", "nosniff"),
+                    ("referrer-policy", "no-referrer"),
+                    ("x-frame-options", "DENY"),
                 ];
                 responder.bytes(200, &headers, &body);
             }
@@ -864,13 +1046,22 @@ pub fn daemon_socket_path(env: &Env, port: u16) -> Option<std::path::PathBuf> {
 /// Bind `127.0.0.1:<port>` (mandatory for Tailscale Serve) and an optional owner-only (`0600`)
 /// Unix socket (`$XDG_RUNTIME_DIR/ghost/ghostd.sock`) for same-host clients.
 pub fn start_daemon_server(options: ServerOptions) -> std::result::Result<Server, String> {
+    start_daemon_server_with_ping(options, SSE_KEEPALIVE_INTERVAL)
+}
+
+fn start_daemon_server_with_ping(options: ServerOptions, events_ping_interval: Duration) -> std::result::Result<Server, String> {
     let api_token = resolve_api_token(&options)?;
     let address = SocketAddr::from(([127, 0, 0, 1], options.port));
     let env_for_sock = options.env.clone();
-    let shared = Arc::new(Shared { api_token, options });
+    let bound_port = Arc::new(AtomicU16::new(options.port));
+    let bound_port_init = bound_port.clone();
+    let shared = Arc::new(Shared { api_token, options, bound_port, client_errors: ClientErrorStore::new(), events_ping_interval });
     Server::start_with_unix(
         address,
-        move |bound_port| daemon_socket_path(&env_for_sock, bound_port),
+        move |port| {
+            bound_port_init.store(port, Ordering::Release);
+            daemon_socket_path(&env_for_sock, port)
+        },
         move |request, responder| shared.serve(request, responder),
     )
     .map_err(|error| error.to_string())

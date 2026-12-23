@@ -21,7 +21,7 @@ use crate::sidecars::{ReadState, read_path, read_read_state, write_read_state};
 use crate::text;
 use crate::turn::{Answerer, Answering, ElicitationReply, NO_MODEL, OwnerQuestion, PassEvent, PassInput, RoutePreference, RuntimeSnapshot};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -91,6 +91,8 @@ struct ActiveLane {
     emit: Option<Emit>,
     /// Active mid-turn `ask_question` elicitation waiting on `POST /api/conversation/answer`.
     question: Option<PendingQuestion>,
+    /// True when `shut_down()` aborted this lane while it was paused waiting on `ask_question`.
+    shutdown_waiting_question: bool,
     /// What this lane is doing right now, for the desktop widget.
     doing: Option<String>,
     /// Assistant prose streamed so far in the current running pass (so reconnecting clients see context before `ask_question`).
@@ -241,6 +243,102 @@ fn queue_event(active: &ActiveLane) -> Value {
     event
 }
 
+/// Bounded in-memory `requestId` deduplication window for `POST /api/messages` and `POST /api/conversation/queue`.
+const REQUEST_DEDUP_CAP: usize = 64;
+const REQUEST_DEDUP_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestDedupKind {
+    Messages,
+    Queue,
+}
+
+#[derive(Clone, Debug)]
+enum RequestDedupValue {
+    Queue(Value),
+    MessageTurn { lane: String },
+    MessageQueued { lane: String, follow_up: Vec<String> },
+    MessageChooseLane { audit_id: String, recommended: String, options: Vec<Value> },
+}
+
+struct RequestDedupRecord {
+    kind: RequestDedupKind,
+    id: String,
+    recorded_at: Instant,
+    value: RequestDedupValue,
+}
+
+/// Queued follow-up messages withdrawn from one lane when it was stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithdrawnFollowUps {
+    pub lane: String,
+    pub texts: Vec<String>,
+}
+
+impl WithdrawnFollowUps {
+    pub fn to_json(&self) -> Value {
+        json!({ "lane": self.lane, "texts": self.texts })
+    }
+}
+
+/// Outcome returned when `POST /api/messages` matches a recent `requestId` in the dedup ring.
+#[derive(Clone, Debug)]
+pub enum DuplicateMessage {
+    Turn { lane: String, running: bool },
+    Queued { lane: String, follow_up: Vec<String> },
+    ChooseLane { audit_id: String, recommended: String, options: Vec<Value> },
+}
+
+struct CoalescedSlot {
+    pending: Option<Value>,
+    closed: bool,
+}
+
+/// A 1-slot coalescing `/api/events` subscription: slow viewers always receive the latest
+/// invalidation rather than dropping events or disconnecting on a full channel.
+pub struct EventSubscription {
+    host: ConversationHost,
+    id: u64,
+    slot: Arc<(Mutex<CoalescedSlot>, Condvar)>,
+}
+
+impl EventSubscription {
+    /// Wait up to `timeout` for the next coalesced invalidation.
+    /// Returns `Ok(Some(event))` on invalidation, `Ok(None)` on timeout, or `Err(())` on host shutdown.
+    pub fn recv_timeout(&self, timeout: Duration) -> std::result::Result<Option<Value>, ()> {
+        let (lock, cv) = &*self.slot;
+        let mut guard = lock.lock().unwrap();
+        if guard.closed {
+            return Err(());
+        }
+        if let Some(event) = guard.pending.take() {
+            return Ok(Some(event));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            let (next, _) = cv.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+            if guard.closed {
+                return Err(());
+            }
+            if let Some(event) = guard.pending.take() {
+                return Ok(Some(event));
+            }
+        }
+    }
+}
+
+impl Drop for EventSubscription {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            self.host.unsubscribe(self.id);
+        }
+    }
+}
+
 struct Listener {
     id: u64,
     listen: Arc<dyn Fn(&Value) + Send + Sync>,
@@ -265,13 +363,51 @@ struct State {
     spent: (u64, crate::turn::Usage),
     /// Number of passes currently executing inside `run_pass` (gates `watch.settle()` without startup race).
     running_passes: usize,
-    /// Monotonic revision bumped whenever conversation/thread metadata changes (exposed in `state.json`).
+    /// Monotonic revision bumped whenever conversation/thread metadata or events change (exposed in `state.json` and `/api/events`).
     lanes_rev: u64,
     /// Last timestamp a debounced `lane-progress` SSE event was sent to connected listeners.
     last_progress_emit: Option<Instant>,
+    /// Bounded 64-entry / 5-minute TTL deduplication ring for `requestId` retries.
+    request_dedup: VecDeque<RequestDedupRecord>,
 }
 
 impl State {
+    fn prune_request_dedup(&mut self, now: Instant) {
+        while self.request_dedup.front().is_some_and(|rec| now.saturating_duration_since(rec.recorded_at) >= REQUEST_DEDUP_TTL) {
+            self.request_dedup.pop_front();
+        }
+        while self.request_dedup.len() > REQUEST_DEDUP_CAP {
+            self.request_dedup.pop_front();
+        }
+    }
+
+    fn lookup_request_dedup(&mut self, kind: RequestDedupKind, id: &str, now: Instant) -> Option<RequestDedupValue> {
+        self.prune_request_dedup(now);
+        self.request_dedup.iter().find(|rec| rec.kind == kind && rec.id == id).map(|rec| rec.value.clone())
+    }
+
+    fn record_request_dedup(&mut self, kind: RequestDedupKind, id: String, value: RequestDedupValue, now: Instant) {
+        self.prune_request_dedup(now);
+        self.request_dedup.retain(|rec| !(rec.kind == kind && rec.id == id));
+        self.request_dedup.push_back(RequestDedupRecord { kind, id, recorded_at: now, value });
+        while self.request_dedup.len() > REQUEST_DEDUP_CAP {
+            self.request_dedup.pop_front();
+        }
+    }
+
+    fn duplicate_message_outcome(&mut self, id: &str, now: Instant) -> Option<DuplicateMessage> {
+        match self.lookup_request_dedup(RequestDedupKind::Messages, id, now)? {
+            RequestDedupValue::MessageTurn { lane } => {
+                let running = self.active.contains_key(&lane);
+                Some(DuplicateMessage::Turn { lane, running })
+            }
+            RequestDedupValue::MessageQueued { lane, follow_up } => Some(DuplicateMessage::Queued { lane, follow_up }),
+            RequestDedupValue::MessageChooseLane { audit_id, recommended, options } => {
+                Some(DuplicateMessage::ChooseLane { audit_id, recommended, options })
+            }
+            RequestDedupValue::Queue(_) => None,
+        }
+    }
     fn newest_active_id(&self) -> Option<String> {
         self.active.values().max_by_key(|a| a.started_seq).map(|a| a.id.clone())
     }
@@ -392,6 +528,9 @@ impl Publisher {
     }
 }
 
+/// Maximum time `shut_down()` waits for aborted turns to flush their log entries and exit cleanly.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 struct Inner {
     ghost: Home,
     owner_home: PathBuf,
@@ -403,6 +542,8 @@ struct Inner {
     env: Env,
     push: Arc<crate::push::Push>,
     state: Mutex<State>,
+    /// Notified whenever an active lane is removed from `state.active` (used by `shut_down()` drain).
+    active_changed: Condvar,
     /// Held across reads/writes of `.read.json`, caching the parsed read marks in memory.
     read_mark: Mutex<ReadMarkCache>,
     /// Serializes writes and shutdown removal of the widget's `state.json`.
@@ -460,14 +601,18 @@ pub struct TurnOptions {
     pub confirm_ambiguous: bool,
     /// Audit ID from a prior `ChooseLane` response, so the owner's explicit pick resolves that audit record.
     pub audit_id: Option<String>,
+    /// Optional idempotency key (`<= 64` printable ASCII chars) preventing retries from double-sending or forking lanes.
+    pub request_id: Option<String>,
 }
 
 /// Result of admitting a prompt: a new turn stream, an atomic follow-up queue on a running lane,
-/// or an interactive thread disambiguation request when automatic routing is ambiguous.
+/// an interactive thread disambiguation request when automatic routing is ambiguous, or an
+/// idempotent duplicate hit from the bounded `requestId` ring.
 pub enum AdmitOutcome {
     Turn(TurnAdmission),
     Queued { lane: String, follow_up: Vec<String> },
     ChooseLane { audit_id: String, recommended: String, options: Vec<Value> },
+    Duplicate(DuplicateMessage),
 }
 
 /// An admitted turn on one lane: that lane stays active until `run` returns (or this is dropped).
@@ -504,6 +649,7 @@ impl Drop for TurnAdmission {
             if state.foreground.as_deref() == Some(self.lane.as_str()) {
                 state.foreground = state.newest_active_id();
             }
+            self.host.inner.active_changed.notify_all();
         }
     }
 }
@@ -618,6 +764,7 @@ impl ConversationHost {
                 env,
                 push: options.push,
                 state: Mutex::new(State::default()),
+                active_changed: Condvar::new(),
                 read_mark: Mutex::new(ReadMarkCache::default()),
                 state_file: Mutex::new(()),
                 log_cache: Mutex::new(LogCache::default()),
@@ -789,12 +936,55 @@ impl ConversationHost {
     // ── Conversation events ────────────────────────────────────────────
 
     /// Hear every change to the conversation until `unsubscribe`; `close` is called at shutdown.
+    #[cfg(test)]
     pub fn subscribe(&self, listen: impl Fn(&Value) + Send + Sync + 'static, close: impl Fn() + Send + Sync + 'static) -> u64 {
         let mut state = self.inner.state.lock().unwrap();
         state.next_listener += 1;
         let id = state.next_listener;
         state.listeners.push(Listener { id, listen: Arc::new(listen), close: Arc::new(close) });
         id
+    }
+
+    /// Subscribe with a 1-slot coalescing buffer (`Mutex<Option<Value>> + Condvar`) so slow SSE
+    /// viewers always receive the newest invalidation without dropping events or disconnecting.
+    pub fn subscribe_coalesced(&self) -> EventSubscription {
+        let slot = Arc::new((Mutex::new(CoalescedSlot { pending: None, closed: false }), Condvar::new()));
+        let push_slot = slot.clone();
+        let close_slot = slot.clone();
+        let id = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.shutting_down {
+                slot.0.lock().unwrap().closed = true;
+                0
+            } else {
+                state.next_listener += 1;
+                let id = state.next_listener;
+                state.listeners.push(Listener {
+                    id,
+                    listen: Arc::new(move |event| {
+                        let (lock, cv) = &*push_slot;
+                        let mut guard = lock.lock().unwrap();
+                        if guard.closed {
+                            return;
+                        }
+                        let incoming_rev = event["rev"].as_u64().unwrap_or(0);
+                        let current_rev = guard.pending.as_ref().and_then(|e| e["rev"].as_u64()).unwrap_or(0);
+                        if guard.pending.is_none() || incoming_rev >= current_rev {
+                            guard.pending = Some(event.clone());
+                            cv.notify_one();
+                        }
+                    }),
+                    close: Arc::new(move || {
+                        let (lock, cv) = &*close_slot;
+                        let mut guard = lock.lock().unwrap();
+                        guard.closed = true;
+                        cv.notify_all();
+                    }),
+                });
+                id
+            }
+        };
+        EventSubscription { host: self.clone(), id, slot }
     }
 
     pub fn unsubscribe(&self, id: u64) {
@@ -974,16 +1164,22 @@ impl ConversationHost {
     }
 
     fn announce(&self) {
-        let listeners: Vec<_> = {
+        let (rev, listeners): (u64, Vec<_>) = {
             let mut state = self.inner.state.lock().unwrap();
             state.lanes_rev = state.lanes_rev.saturating_add(1);
             // Reset the progress throttle so fast turns that emit `conversation-updated`
             // on start/end don't also emit an immediate redundant `lane-progress` frame.
             state.last_progress_emit = Some(Instant::now());
-            state.listeners.iter().map(|listener| listener.listen.clone()).collect()
+            (state.lanes_rev, state.listeners.iter().map(|listener| listener.listen.clone()).collect())
         };
         self.schedule_publish(true);
-        let event = json!({ "type": "conversation-updated", "updatedAt": clock::now_iso() });
+        let message_count = self.cached_log().map(|(_, log)| log.message_count).unwrap_or(0);
+        let event = json!({
+            "type": "conversation-updated",
+            "updatedAt": clock::now_iso(),
+            "rev": rev,
+            "messageCount": message_count,
+        });
         for listen in listeners {
             listen(&event);
         }
@@ -992,7 +1188,7 @@ impl ConversationHost {
     /// Emit a lightweight debounced `lane-progress` SSE invalidation while background viewers are connected
     /// so `ghost-bar` and `summonghost.com` show live tool progress on detached/background lanes with zero polling.
     fn announce_progress(&self, lane: &str) {
-        let listeners: Vec<_> = {
+        let (rev, listeners): (u64, Vec<_>) = {
             let mut state = self.inner.state.lock().unwrap();
             if state.listeners.is_empty() {
                 return;
@@ -1000,10 +1196,18 @@ impl ConversationHost {
             if state.last_progress_emit.is_some_and(|at| at.elapsed() < Duration::from_millis(900)) {
                 return;
             }
+            state.lanes_rev = state.lanes_rev.saturating_add(1);
             state.last_progress_emit = Some(Instant::now());
-            state.listeners.iter().map(|listener| listener.listen.clone()).collect()
+            (state.lanes_rev, state.listeners.iter().map(|listener| listener.listen.clone()).collect())
         };
-        let event = json!({ "type": "lane-progress", "lane": lane, "updatedAt": clock::now_iso() });
+        let message_count = self.cached_log().map(|(_, log)| log.message_count).unwrap_or(0);
+        let event = json!({
+            "type": "lane-progress",
+            "lane": lane,
+            "updatedAt": clock::now_iso(),
+            "rev": rev,
+            "messageCount": message_count,
+        });
         for listen in listeners {
             listen(&event);
         }
@@ -1349,6 +1553,7 @@ impl ConversationHost {
             AdmitOutcome::Turn(admission) => Ok(admission),
             AdmitOutcome::Queued { .. } => unreachable!("queue_if_busy is false"),
             AdmitOutcome::ChooseLane { .. } => unreachable!("confirm_ambiguous is false"),
+            AdmitOutcome::Duplicate(_) => unreachable!("request_id is None"),
         }
     }
 
@@ -1362,6 +1567,11 @@ impl ConversationHost {
             let abort = Abort::new();
             let lane = crate::lanes::PRIMARY_LANE.to_string();
             let mut state = self.inner.state.lock().unwrap();
+            if let Some(ref req_id) = opts.request_id
+                && let Some(dup) = state.duplicate_message_outcome(req_id, Instant::now())
+            {
+                return Ok(AdmitOutcome::Duplicate(dup));
+            }
             if state.shutting_down {
                 return Err(GhostError::new("shutting_down", "ghostd is shutting down.", 503));
             }
@@ -1384,6 +1594,7 @@ impl ConversationHost {
                     steering: Vec::new(),
                     emit: None,
                     question: None,
+                    shutdown_waiting_question: false,
                     doing: None,
                     said: String::new(),
                     question_said: String::new(),
@@ -1393,6 +1604,9 @@ impl ConversationHost {
                 },
             );
             state.foreground = Some(lane.clone());
+            if let Some(req_id) = opts.request_id {
+                state.record_request_dedup(RequestDedupKind::Messages, req_id, RequestDedupValue::MessageTurn { lane: lane.clone() }, Instant::now());
+            }
             return Ok(AdmitOutcome::Turn(TurnAdmission {
                 host: self.clone(),
                 lane,
@@ -1417,6 +1631,11 @@ impl ConversationHost {
         let pinned_lane = (!force_new).then(|| opts.lane.clone()).flatten();
         let (candidates, viewing_hint, pinned_lane_route) = {
             let mut state = self.inner.state.lock().unwrap();
+            if let Some(ref req_id) = opts.request_id
+                && let Some(dup) = state.duplicate_message_outcome(req_id, Instant::now())
+            {
+                return Ok(AdmitOutcome::Duplicate(dup));
+            }
             if state.shutting_down {
                 return Err(GhostError::new("shutting_down", "ghostd is shutting down.", 503));
             }
@@ -1464,6 +1683,11 @@ impl ConversationHost {
         );
 
         if let crate::lanes::RouteOutcome::Ambiguous { recommended, options } = decision.lane {
+            if let Some(ref req_id) = opts.request_id
+                && let Some(dup) = self.inner.state.lock().unwrap().duplicate_message_outcome(req_id, Instant::now())
+            {
+                return Ok(AdmitOutcome::Duplicate(dup));
+            }
             let audit_lane = if recommended != "new" && crate::lanes::is_valid_lane_id(&recommended) {
                 recommended.clone()
             } else {
@@ -1522,12 +1746,29 @@ impl ConversationHost {
                     })
                 })
                 .collect();
+            if let Some(req_id) = opts.request_id {
+                let mut state = self.inner.state.lock().unwrap();
+                if let Some(dup) = state.duplicate_message_outcome(&req_id, Instant::now()) {
+                    return Ok(AdmitOutcome::Duplicate(dup));
+                }
+                state.record_request_dedup(
+                    RequestDedupKind::Messages,
+                    req_id,
+                    RequestDedupValue::MessageChooseLane { audit_id: audit_id.clone(), recommended: recommended.clone(), options: enriched.clone() },
+                    Instant::now(),
+                );
+            }
             return Ok(AdmitOutcome::ChooseLane { audit_id, recommended, options: enriched });
         }
 
         let abort = Abort::new();
         let (admitted_lane, queued_emit) = {
             let mut state = self.inner.state.lock().unwrap();
+            if let Some(ref req_id) = opts.request_id
+                && let Some(dup) = state.duplicate_message_outcome(req_id, Instant::now())
+            {
+                return Ok(AdmitOutcome::Duplicate(dup));
+            }
             if state.shutting_down {
                 return Err(GhostError::new("shutting_down", "ghostd is shutting down.", 503));
             }
@@ -1562,6 +1803,14 @@ impl ConversationHost {
                     let emit = active.emit.clone();
                     let event = queue_event(active);
                     state.foreground = Some(lane_id.clone());
+                    if let Some(req_id) = opts.request_id {
+                        state.record_request_dedup(
+                            RequestDedupKind::Messages,
+                            req_id,
+                            RequestDedupValue::MessageQueued { lane: lane_id.clone(), follow_up: waiting.clone() },
+                            Instant::now(),
+                        );
+                    }
                     (lane_id.clone(), Some((lane_id, emit, waiting, event)))
                 } else {
                     return Err(GhostError::new("conversation_busy", "The ghost is already answering.", 409));
@@ -1589,6 +1838,7 @@ impl ConversationHost {
                         steering: Vec::new(),
                         emit: None,
                         question: None,
+                        shutdown_waiting_question: false,
                         doing: None,
                         said: String::new(),
                         question_said: String::new(),
@@ -1598,6 +1848,14 @@ impl ConversationHost {
                     },
                 );
                 state.foreground = Some(lane_id.clone());
+                if let Some(req_id) = opts.request_id {
+                    state.record_request_dedup(
+                        RequestDedupKind::Messages,
+                        req_id,
+                        RequestDedupValue::MessageTurn { lane: lane_id.clone() },
+                        Instant::now(),
+                    );
+                }
                 (lane_id, None)
             }
         };
@@ -1802,9 +2060,18 @@ impl ConversationHost {
             }
         }
         if abort.is_aborted() && terminal["type"] == "done" {
-            terminal = error_event("aborted", "Turn aborted.");
+            terminal = error_event("aborted", self.abort_message(lane));
         }
         Ok(terminal)
+    }
+
+    /// Distinguish daemon shutdown aborts from manual Stop while keeping exact `"Turn aborted."` for manual Stop.
+    fn abort_message(&self, lane: &str) -> &'static str {
+        if !self.inner.shutdown_abort.is_aborted() {
+            return "Turn aborted.";
+        }
+        let waiting_question = self.inner.state.lock().unwrap().active.get(lane).is_some_and(|a| a.shutdown_waiting_question || a.question.is_some());
+        if waiting_question { "Turn aborted while waiting for your answer (ghostd stopped)." } else { "Turn aborted (ghostd stopped)." }
     }
 
     /// What the pass looked at, as the answer's last part and an event of its own: the items its commands showed
@@ -2389,7 +2656,7 @@ impl ConversationHost {
         }
         close_block(&mut open, &mut content, emit);
         if abort.is_aborted() {
-            return Ok(PassResult { content, error: Some("Turn aborted.".to_string()), aborted: true, taken });
+            return Ok(PassResult { content, error: Some(self.abort_message(lane).to_string()), aborted: true, taken });
         }
         Ok(PassResult { content, error, aborted: false, taken })
     }
@@ -2397,6 +2664,22 @@ impl ConversationHost {
     /// The owner's devices that get an alert when a turn ends.
     pub fn push(&self) -> &Arc<crate::push::Push> {
         &self.inner.push
+    }
+
+    /// Alert the owner's subscribed devices that a turn is waiting on an `ask_question` elicitation
+    /// so background turns do not sit silently until shutdown.
+    fn alert_question(&self, question_text: &str) {
+        if self.inner.shutdown_abort.is_aborted() {
+            return;
+        }
+        self.inner.push.notify_with(|| {
+            let url = self.inner.app_url.as_ref().and_then(|link| link());
+            let excerpt = question_text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let prefix = "Needs your answer: ";
+            let body =
+                if excerpt.is_empty() { "Needs your answer.".to_string() } else { format!("{prefix}{}", text::prefix(&excerpt, 280 - prefix.len())) };
+            json!({ "title": self.alert_title(), "body": body, "url": url })
+        });
     }
 
     /// Alert the owner's devices that a turn ended. A cancelled turn alerts no one.
@@ -2610,32 +2893,53 @@ impl ConversationHost {
         out
     }
 
-    /// Abort the foreground running turn or owner command (its stream ends `aborted`).
+    /// Abort the foreground running turn or owner command (its stream ends `aborted`),
+    /// returning any queued follow-ups withdrawn before stopping.
     #[cfg(test)]
-    pub fn stop_turn(&self) -> Result<()> {
+    pub fn stop_turn(&self) -> Result<Vec<WithdrawnFollowUps>> {
         self.stop_turn_targeted(None, false)
     }
 
     /// Abort a specific running lane, all running lanes (`all: true`), or the foreground active lane.
-    pub fn stop_turn_targeted(&self, lane: Option<&str>, all: bool) -> Result<()> {
-        let targets: Vec<(String, Abort)> = {
-            let state = self.inner.state.lock().unwrap();
+    /// Atomically drains remaining queued follow-ups per stopped lane before aborting and returns them.
+    pub fn stop_turn_targeted(&self, lane: Option<&str>, all: bool) -> Result<Vec<WithdrawnFollowUps>> {
+        let (targets, withdrawn, queue_events) = {
+            let mut state = self.inner.state.lock().unwrap();
             if state.active.is_empty() {
                 return Err(GhostError::new("conversation_not_streaming", "No turn is running.", 409));
             }
-            if all {
-                state.active.values().map(|a| (a.id.clone(), a.abort.clone())).collect()
+            let target_ids: Vec<String> = if all {
+                let mut pairs: Vec<(u64, String)> = state.active.values().map(|a| (a.started_seq, a.id.clone())).collect();
+                pairs.sort_by_key(|(seq, _)| *seq);
+                pairs.into_iter().map(|(_, id)| id).collect()
             } else if let Some(id) = lane {
-                let Some(active) = state.active.get(id) else {
+                if !state.active.contains_key(id) {
                     return Err(GhostError::new("conversation_not_streaming", "That turn is no longer running.", 409));
-                };
-                vec![(active.id.clone(), active.abort.clone())]
+                }
+                vec![id.to_string()]
             } else {
                 let Some(id) = state.foreground_active_id() else {
                     return Err(GhostError::new("conversation_not_streaming", "No turn is running.", 409));
                 };
-                vec![(id.clone(), state.active[&id].abort.clone())]
+                vec![id]
+            };
+            let mut targets = Vec::with_capacity(target_ids.len());
+            let mut withdrawn = Vec::new();
+            let mut queue_events = Vec::new();
+            for id in target_ids {
+                if let Some(active) = state.active.get_mut(&id) {
+                    let texts = std::mem::take(&mut active.follow_ups);
+                    active.steering.clear();
+                    if !texts.is_empty() {
+                        if let Some(emit) = active.emit.clone() {
+                            queue_events.push((emit, queue_event(active)));
+                        }
+                        withdrawn.push(WithdrawnFollowUps { lane: active.id.clone(), texts });
+                    }
+                    targets.push((active.id.clone(), active.abort.clone()));
+                }
             }
+            (targets, withdrawn, queue_events)
         };
         let now = clock::now_ms();
         {
@@ -2644,22 +2948,31 @@ impl ConversationHost {
                 audit.observe_stop(id, now);
             }
         }
+        for (emit, event) in queue_events {
+            emit(event);
+        }
         for (_, abort) in targets {
             abort.abort();
         }
-        Ok(())
+        Ok(withdrawn)
     }
 
     /// Queue text for after the current pass on the foreground running lane.
     #[cfg(test)]
     pub fn queue_message(&self, text: &str) -> Result<Value> {
-        self.queue_message_on(text, None)
+        self.queue_message_on_with_request_id(text, None, None)
     }
 
-    /// Queue text for after the current pass on `lane` (or the foreground active lane).
-    pub fn queue_message_on(&self, text: &str, lane: Option<&str>) -> Result<Value> {
-        let (target_id, emit, queue) = {
+    /// Queue text for after the current pass on `lane` (or the foreground active lane),
+    /// deduplicating retries that carry a recently accepted `request_id`.
+    pub fn queue_message_on_with_request_id(&self, text: &str, lane: Option<&str>, request_id: Option<&str>) -> Result<Value> {
+        let (response, emit, queue) = {
             let mut state = self.inner.state.lock().unwrap();
+            if let Some(req_id) = request_id
+                && let Some(RequestDedupValue::Queue(cached)) = state.lookup_request_dedup(RequestDedupKind::Queue, req_id, Instant::now())
+            {
+                return Ok(cached);
+            }
             let target_id = match lane {
                 Some(id) if state.active.contains_key(id) => id.to_string(),
                 Some(_) => {
@@ -2677,12 +2990,35 @@ impl ConversationHost {
                 return Err(GhostError::new("conversation_busy", "An owner command is running; send this when it ends.", 409));
             }
             active.follow_ups.push(text.to_string());
-            (target_id, active.emit.clone(), queue_event(active))
+            let mut out = json!({
+                "streaming": true,
+                "followUp": active.follow_ups.clone(),
+                "lane": active.id,
+            });
+            if !active.steering.is_empty() {
+                out["steering"] = json!(active.steering);
+            }
+            let emit = active.emit.clone();
+            let queue = queue_event(active);
+            if let Some(req_id) = request_id {
+                state.record_request_dedup(RequestDedupKind::Queue, req_id.to_string(), RequestDedupValue::Queue(out.clone()), Instant::now());
+            }
+            (out, emit, queue)
         };
         if let Some(emit) = emit {
             emit(queue);
         }
-        Ok(self.queued_messages_for(Some(&target_id)))
+        Ok(response)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_request_dedup(&self, delta: Duration) {
+        let mut state = self.inner.state.lock().unwrap();
+        for rec in &mut state.request_dedup {
+            if let Some(earlier) = rec.recorded_at.checked_sub(delta) {
+                rec.recorded_at = earlier;
+            }
+        }
     }
 
     /// Steer a queued message of `lane` (or the foreground active lane) into its running pass, the way the harness
@@ -3117,6 +3453,7 @@ impl ConversationHost {
                     steering: Vec::new(),
                     emit: None,
                     question: None,
+                    shutdown_waiting_question: false,
                     doing: Some("Handing off".to_string()),
                     said: String::new(),
                     question_said: String::new(),
@@ -3170,6 +3507,11 @@ impl ConversationHost {
             q_event["drafts"] = Value::Array(drafts.iter().map(crate::sources::DraftCard::to_json).collect());
         }
         emit(q_event);
+        let push_host = self.clone();
+        let push_text = question.text.clone();
+        std::thread::spawn(move || {
+            push_host.alert_question(&push_text);
+        });
 
         let cancel_reply = reply.clone();
         let _abort_guard = abort.on_abort(move || {
@@ -3192,9 +3534,13 @@ impl ConversationHost {
             slot.take().unwrap_or(ElicitationReply::Cancel)
         };
 
-        let cleared_drafts = {
+        let (cleared_drafts, shutting_down) = {
             let mut state = self.inner.state.lock().unwrap();
+            let shutting_down = state.shutting_down;
             if let Some(active) = state.active.get_mut(lane) {
+                if self.inner.shutdown_abort.is_aborted() {
+                    active.shutdown_waiting_question = true;
+                }
                 if active.question.as_ref().is_some_and(|p| p.question.id == question.id) {
                     active.question = None;
                 }
@@ -3204,12 +3550,14 @@ impl ConversationHost {
                 active.question_said.clear();
                 let had_drafts = !active.drafts.is_empty();
                 active.drafts.clear();
-                had_drafts
+                (had_drafts, shutting_down)
             } else {
-                false
+                (false, shutting_down)
             }
         };
-        self.announce();
+        if !shutting_down {
+            self.announce();
+        }
         match &answer {
             ElicitationReply::Accept { summary, .. } => emit(json!({ "type": "question_answered", "id": question.id, "summary": summary })),
             ElicitationReply::Cancel => emit(json!({ "type": "question_answered", "id": question.id, "cancelled": true })),
@@ -3715,6 +4063,7 @@ impl ConversationHost {
             let mut state = self.inner.state.lock().unwrap();
             state.lanes.clear();
             state.foreground = None;
+            state.request_dedup.clear();
         }
         let _ = self.inner.lane_audit.lock().unwrap().clear(&self.inner.ghost.lanes_audit_file());
         {
@@ -3730,16 +4079,30 @@ impl ConversationHost {
 
     // ── Shutdown ──────────────────────────────────────────────────────
 
-    /// Refuse new turns, abort every running lane, and end the event streams.
+    /// Refuse new turns, abort every running lane, end event streams, and drain active turns cleanly.
     pub fn shut_down(&self) {
         self.inner.shutdown_abort.abort();
-        let (aborts, closers) = {
+        let (aborts, closers, active_lanes_log) = {
             let mut state = self.inner.state.lock().unwrap();
             state.shutting_down = true;
+            let mut active_info: Vec<(u64, Value)> = Vec::with_capacity(state.active.len());
+            let mut aborts = Vec::with_capacity(state.active.len());
+            for active in state.active.values_mut() {
+                let waiting_for_question = active.question.is_some();
+                if waiting_for_question {
+                    active.shutdown_waiting_question = true;
+                }
+                active_info.push((active.started_seq, json!({ "lane": active.id, "waitingForQuestion": waiting_for_question })));
+                aborts.push(active.abort.clone());
+            }
+            active_info.sort_by_key(|(seq, _)| *seq);
+            let active_lanes_log: Vec<Value> = active_info.into_iter().map(|(_, v)| v).collect();
             let closers: Vec<_> = state.listeners.drain(..).map(|listener| listener.close).collect();
-            let aborts: Vec<_> = state.active.values().map(|a| a.abort.clone()).collect();
-            (aborts, closers)
+            (aborts, closers, active_lanes_log)
         };
+        if !active_lanes_log.is_empty() {
+            self.inner.logger.info("aborting active turns on shutdown", json!({ "lanes": active_lanes_log }));
+        }
         {
             let mut runtime = self.inner.runtime_cache.state.lock().unwrap();
             runtime.stopped = true;
@@ -3766,6 +4129,15 @@ impl ConversationHost {
         for close in closers {
             close();
         }
+        let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+        let mut state = self.inner.state.lock().unwrap();
+        while !state.active.is_empty() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, _) = self.inner.active_changed.wait_timeout(state, remaining).unwrap();
+            state = next;
+        }
     }
 }
 
@@ -3789,6 +4161,7 @@ impl TurnAdmission {
                 state.foreground = state.newest_active_id();
             }
             self.active = false;
+            self.host.inner.active_changed.notify_all();
         }
         let host = self.host.clone();
         let abort = self.abort.clone();
