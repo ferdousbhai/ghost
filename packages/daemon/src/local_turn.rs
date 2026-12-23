@@ -25,16 +25,16 @@ use crate::omarchy_engine::{Engine, EngineModel, Hold};
 use crate::process::{ProcessOptions, run_process};
 use crate::tool_guard::{GuardDecision, PlanLedger, compute_target_fingerprint, evaluate_tool_call};
 use crate::turn::{
-    Answering, ElicitationReply, NO_FIT, OwnerQuestion, PassEvent, PassInput, QuestionOption, Usage, characters, materialize_user_attachments,
-    newest, tool_model_content,
+    Answering, ElicitationReply, NO_FIT, OwnerQuestion, PassEvent, PassInput, QuestionOption, Steer, SteerGuard, Usage, characters,
+    materialize_user_attachments, newest, openai_user_message, tool_model_content,
 };
 use crate::xdg::expand_home;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const LLAMA_PROBE_TTL: Duration = Duration::from_secs(5);
@@ -286,6 +286,12 @@ pub(crate) fn local_tools() -> Value {
     ])
 }
 
+/// Minimum and maximum `chars / prompt_tokens` ratio accepted during measured budget calibration.
+const MIN_CALIBRATED_CHARS_PER_TOKEN: f64 = 0.5;
+const MAX_CALIBRATED_CHARS_PER_TOKEN: f64 = 4.0;
+/// Floor on calibrated history character budget so bogus tiny/huge server usage never collapses context to zero.
+const MIN_CALIBRATED_BUDGET_CHARS: usize = 512;
+
 /// Compute a conservative character budget for conversation history given the model's context window.
 fn history_char_budget(context_tokens: u64, persona: &str) -> usize {
     let ctx = if context_tokens == 0 { DEFAULT_CONTEXT_WINDOW } else { context_tokens } as usize;
@@ -293,6 +299,42 @@ fn history_char_budget(context_tokens: u64, persona: &str) -> usize {
     let reply_reserve = (ctx / 5).clamp(1_024, 8_192);
     let available_tokens = ctx.saturating_sub(system_tokens + reply_reserve).max(1_024);
     available_tokens.saturating_mul(3)
+}
+
+/// Tighten the history character `budget` from a server-reported `prompt_tokens` count once measured
+/// usage reaches 80% of `context_tokens`, using the observed `chars / prompt_tokens` ratio so dense
+/// inputs trim proactively before hitting HTTP 400/413 context overflow.
+fn calibrate_budget_from_usage(
+    current_budget: usize,
+    context_tokens: u64,
+    sent_message_chars: usize,
+    fixed_prompt_chars: usize,
+    prompt_tokens: u64,
+) -> usize {
+    let ctx = if context_tokens == 0 { DEFAULT_CONTEXT_WINDOW } else { context_tokens };
+    if prompt_tokens == 0 || sent_message_chars == 0 || prompt_tokens.saturating_mul(5) < ctx.saturating_mul(4) {
+        return current_budget;
+    }
+    let total_sent_chars = sent_message_chars.saturating_add(fixed_prompt_chars);
+    let observed_cpt = (total_sent_chars as f64 / prompt_tokens as f64).clamp(MIN_CALIBRATED_CHARS_PER_TOKEN, MAX_CALIBRATED_CHARS_PER_TOKEN);
+    let reply_reserve = (ctx / 5).clamp(1_024, 8_192);
+    // Target ~70% of context (and never above `ctx - reply_reserve`) to leave headroom for the next round.
+    let target_total_tokens = (ctx.saturating_mul(70) / 100).min(ctx.saturating_sub(reply_reserve)).max(512);
+    let target_total_chars = (target_total_tokens as f64 * observed_cpt).round() as usize;
+    let calibrated = target_total_chars.saturating_sub(fixed_prompt_chars).max(MIN_CALIBRATED_BUDGET_CHARS);
+    current_budget.min(calibrated)
+}
+
+fn register_steer(steer: &Steer, queue: &Arc<Mutex<VecDeque<String>>>, abort: &Abort) -> SteerGuard {
+    let queue = queue.clone();
+    let abort = abort.clone();
+    steer.accept(move |text| {
+        if abort.is_aborted() {
+            return false;
+        }
+        queue.lock().unwrap().push_back(text.to_string());
+        true
+    })
 }
 
 /// Default calibrated reasoning effort for local models whose templates accept `reasoning_effort`.
@@ -380,13 +422,41 @@ pub(crate) fn run_local_loop_with_decisions(
     }
 
     let tools = local_tools();
+    let fixed_prompt_chars = local_persona.len().saturating_add(tools.to_string().len());
     let mut include_stream_options = true;
     let mut reasoning_effort = default_reasoning_effort(endpoint);
     let mut round = 0usize;
     let mut last_fail_sig: Option<Vec<(String, String, String)>> = None;
     let mut repeated_fail_rounds = 0usize;
     let mut prior_tool_outputs: Vec<String> = Vec::new();
+    let mut owner_prompt = input.prompt.clone();
     let mut plan_ledger = PlanLedger::default();
+    let steered: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let mut steer_guard = Some(register_steer(&input.steer, &steered, &input.abort));
+    let drain_steered =
+        |messages: &mut Vec<Value>, owner_prompt: &mut String, assistant_text: Option<&str>, on_event: &mut dyn FnMut(PassEvent)| -> bool {
+            let queued: Vec<String> = {
+                let mut q = steered.lock().unwrap();
+                q.drain(..).collect()
+            };
+            if queued.is_empty() {
+                return false;
+            }
+            if let Some(text) = assistant_text
+                && !text.is_empty()
+            {
+                messages.push(json!({ "role": "assistant", "content": text }));
+            }
+            for text in queued {
+                on_event(PassEvent::Taken(text.clone()));
+                if !owner_prompt.is_empty() {
+                    owner_prompt.push('\n');
+                }
+                owner_prompt.push_str(&text);
+                messages.push(openai_user_message(&input.cwd, &text));
+            }
+            true
+        };
     struct SpillCleanup(Vec<PathBuf>);
     impl Drop for SpillCleanup {
         fn drop(&mut self) {
@@ -417,13 +487,18 @@ pub(crate) fn run_local_loop_with_decisions(
         if input.abort.is_aborted() {
             return Ok(());
         }
+        if drain_steered(&mut messages, &mut owner_prompt, None, on_event) {
+            last_fail_sig = None;
+            repeated_fail_rounds = 0;
+        }
         round += 1;
         if characters(&messages) > budget {
             messages = fit_history_window(messages, budget, endpoint.context);
         }
 
         let mut overflow_retries = 0usize;
-        let reply = loop {
+        let (reply, sent_message_chars) = loop {
+            let sent_chars = characters(&messages);
             match stream_round_with_retry(
                 pooled.conn.as_mut().expect("pooled connection lives until drop"),
                 &parsed_endpoint,
@@ -437,7 +512,7 @@ pub(crate) fn run_local_loop_with_decisions(
                 &input.abort,
                 on_event,
             ) {
-                Ok(reply) => break reply,
+                Ok(reply) => break (reply, sent_chars),
                 Err(StreamError::UnsupportedStreamOptions) if include_stream_options => {
                     include_stream_options = false;
                 }
@@ -479,10 +554,27 @@ pub(crate) fn run_local_loop_with_decisions(
             }
         };
 
+        if let Some(prompt_tokens) = reply.usage.map(|u| u.input.saturating_add(u.cache_read)).filter(|&n| n > 0) {
+            budget = calibrate_budget_from_usage(budget, endpoint.context, sent_message_chars, fixed_prompt_chars, prompt_tokens);
+        }
+
         if input.abort.is_aborted() {
             return Ok(());
         }
         if reply.tool_calls.is_empty() {
+            if drain_steered(&mut messages, &mut owner_prompt, Some(&reply.text), on_event) {
+                last_fail_sig = None;
+                repeated_fail_rounds = 0;
+                continue;
+            }
+            // Stop accepting new steers before the final drain so nothing accepted races with exit.
+            steer_guard.take();
+            if drain_steered(&mut messages, &mut owner_prompt, Some(&reply.text), on_event) {
+                steer_guard = Some(register_steer(&input.steer, &steered, &input.abort));
+                last_fail_sig = None;
+                repeated_fail_rounds = 0;
+                continue;
+            }
             return Ok(());
         }
 
@@ -519,7 +611,7 @@ pub(crate) fn run_local_loop_with_decisions(
             let (is_error, display_output) = if let Some(err) = parse_err {
                 (true, err)
             } else {
-                match evaluate_tool_call(&input.prompt, &call.name, &args, &prior_tool_outputs, decisions, &input.cwd, owner_home, &input.abort) {
+                match evaluate_tool_call(&owner_prompt, &call.name, &args, &prior_tool_outputs, decisions, &input.cwd, owner_home, &input.abort) {
                     GuardDecision::Allow => execute_local_tool(&call.id, &call.name, &args, owner_home, input, &mut spills.0, on_event),
                     GuardDecision::Block { code, reason, .. } => (true, GuardDecision::block_tool_message(code, &reason)),
                     GuardDecision::Confirm { code, plan_hash, fingerprint, summary, .. } => {
@@ -573,7 +665,14 @@ pub(crate) fn run_local_loop_with_decisions(
                 "content": model_output,
             }));
         }
-        if all_failed {
+        if input.abort.is_aborted() {
+            return Ok(());
+        }
+        let took_steer = drain_steered(&mut messages, &mut owner_prompt, None, on_event);
+        if took_steer {
+            last_fail_sig = None;
+            repeated_fail_rounds = 0;
+        } else if all_failed {
             if last_fail_sig.as_ref() == Some(&fail_sig) {
                 repeated_fail_rounds += 1;
                 if repeated_fail_rounds >= MAX_IDENTICAL_FAIL_ROUNDS {
@@ -615,6 +714,7 @@ struct PendingToolCall {
 struct RoundReply {
     text: String,
     tool_calls: Vec<PendingToolCall>,
+    usage: Option<Usage>,
 }
 
 enum StreamError {
@@ -878,13 +978,13 @@ fn stream_round_once(
     }
 
     let tool_calls: Vec<PendingToolCall> = calls.into_values().filter(|c| !c.name.is_empty()).collect();
-    Ok(RoundReply { text: full_text, tool_calls })
+    Ok(RoundReply { text: full_text, tool_calls, usage: usage_reported })
 }
 
 fn parse_openai_usage(value: &Value) -> Option<Usage> {
     let obj = value.as_object()?;
     let prompt = obj.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let cache_read = obj.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")).and_then(Value::as_u64).unwrap_or(0);
+    let cache_read = obj.get("prompt_tokens_details").and_then(|d| d.get("cached_tokens")).and_then(Value::as_u64).unwrap_or(0).min(prompt);
     let output = obj.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
     let input = prompt.saturating_sub(cache_read);
     if input == 0 && cache_read == 0 && output == 0 {
@@ -995,13 +1095,161 @@ fn execute_local_tool(
     }
 }
 
+fn is_unicode_space(c: char) -> bool {
+    matches!(c, '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}')
+}
+
+fn expand_tool_path(spelling: &str, cwd: &Path, owner_home: &Path) -> PathBuf {
+    let expanded = expand_home(spelling, owner_home);
+    if expanded.is_absolute() { expanded } else { cwd.join(expanded) }
+}
+
+/// Replace ASCII space immediately before a standalone `AM`/`PM` token (case-insensitive,
+/// followed by end-of-string or a non-alphanumeric separator) with macOS's `U+202F` narrow NBSP.
+fn replace_space_before_ampm(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b' ' && i + 2 < bytes.len() {
+            let a = bytes[i + 1].to_ascii_uppercase();
+            let b = bytes[i + 2].to_ascii_uppercase();
+            let boundary = bytes.get(i + 3).is_none_or(|&next| !next.is_ascii_alphanumeric());
+            if (a == b'A' || a == b'P') && b == b'M' && boundary {
+                out.push('\u{202F}');
+                i += 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn replace_unicode_spaces_with_ascii(s: &str) -> String {
+    s.chars().map(|c| if is_unicode_space(c) { ' ' } else { c }).collect()
+}
+
+fn replace_filename_spaces_with_nbsp(s: &str) -> String {
+    match s.rfind('/') {
+        Some(idx) => format!("{}{}", &s[..=idx], s[idx + 1..].replace(' ', "\u{00A0}")),
+        None => s.replace(' ', "\u{00A0}"),
+    }
+}
+
+/// Alternate macOS/Unicode path spellings tried only when the exact requested path is missing:
+/// `U+202F` narrow no-break space before AM/PM, curly apostrophe `U+2019` ↔ `'`, and Unicode spaces ↔ ASCII space.
+fn path_spelling_fallbacks(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |cand: String| {
+        if cand != raw && !out.contains(&cand) {
+            out.push(cand);
+        }
+    };
+    let ascii_spaces = replace_unicode_spaces_with_ascii(raw);
+    let bases = if ascii_spaces == raw { vec![raw.to_string()] } else { vec![raw.to_string(), ascii_spaces] };
+    for base in bases {
+        push(base.clone());
+        push(replace_space_before_ampm(&base));
+        let curly = base.replace('\'', "\u{2019}");
+        push(curly.clone());
+        push(replace_space_before_ampm(&curly));
+        let straight = base.replace('\u{2019}', "'");
+        push(straight.clone());
+        push(replace_space_before_ampm(&straight));
+        push(replace_filename_spaces_with_nbsp(&base));
+        push(base.replace(' ', "\u{00A0}"));
+    }
+    out
+}
+
+fn has_hidden_component(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        Component::Normal(name) => name.to_string_lossy().starts_with('.'),
+        _ => false,
+    })
+}
+
+/// Validate that a resolved existing edit target does not escape `owner_home`/`cwd` via `..` or symlinks
+/// and does not silently escalate a non-hidden path into a hidden dotfile target.
+fn validate_edit_target(raw: &str, resolved: &Path, is_fallback: bool, cwd: &Path, owner_home: &Path) -> Result<PathBuf, String> {
+    let canon = std::fs::canonicalize(resolved).map_err(|err| format!("read failed: {err}"))?;
+    let canon_home = std::fs::canonicalize(owner_home).ok();
+    let canon_cwd = std::fs::canonicalize(cwd).ok();
+    let expanded_raw = expand_home(raw, owner_home);
+    let requested_lexical = crate::xdg::resolve(cwd, &expanded_raw);
+    let home_prefixed = raw == "~" || raw == "$HOME" || raw.starts_with("~/") || raw.starts_with("$HOME/");
+    let relative = !Path::new(raw).is_absolute();
+    let starts_in = |p: &Path| {
+        p.starts_with(owner_home)
+            || p.starts_with(cwd)
+            || canon_home.as_ref().is_some_and(|h| p.starts_with(h))
+            || canon_cwd.as_ref().is_some_and(|c| p.starts_with(c))
+    };
+    let anchored = home_prefixed || relative || starts_in(&expanded_raw) || starts_in(&requested_lexical);
+
+    if anchored {
+        let in_home = canon_home.as_ref().is_some_and(|h| canon.starts_with(h));
+        let in_cwd = canon_cwd.as_ref().is_some_and(|c| canon.starts_with(c));
+        if !in_home && !in_cwd {
+            return Err("refused: path escapes allowed directory".to_string());
+        }
+        let rel_has_hidden = |p: &Path| -> bool {
+            [Some(cwd), canon_cwd.as_deref(), Some(owner_home), canon_home.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter_map(|root| p.strip_prefix(root).ok().map(|rel| (root.components().count(), rel)))
+                .max_by_key(|(depth, _)| *depth)
+                .is_some_and(|(_, rel)| has_hidden_component(rel))
+        };
+        let requested_has_hidden = rel_has_hidden(&requested_lexical);
+        let target_has_hidden = rel_has_hidden(&canon);
+        if !requested_has_hidden && target_has_hidden {
+            return Err("refused: symlink resolves to a hidden path".to_string());
+        }
+    } else {
+        if is_fallback
+            && let Some(parent) = resolved.parent()
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+            && !canon.starts_with(&canon_parent)
+        {
+            return Err("refused: path escapes allowed directory".to_string());
+        }
+        let requested_has_hidden = has_hidden_component(&requested_lexical);
+        let target_has_hidden = has_hidden_component(&canon);
+        if !requested_has_hidden && target_has_hidden {
+            return Err("refused: symlink resolves to a hidden path".to_string());
+        }
+    }
+    Ok(canon)
+}
+
 fn resolve_tool_path(raw: &str, cwd: &Path, owner_home: &Path) -> Result<PathBuf, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("path is empty".to_string());
     }
-    let expanded = expand_home(trimmed, owner_home);
-    if expanded.is_absolute() { Ok(expanded) } else { Ok(cwd.join(expanded)) }
+    if trimmed.contains('\0') {
+        return Err("path contains NUL byte".to_string());
+    }
+    let exact = expand_tool_path(trimmed, cwd, owner_home);
+    if exact.symlink_metadata().is_ok() {
+        return validate_edit_target(trimmed, &exact, false, cwd, owner_home);
+    }
+    let mut tried = HashSet::new();
+    tried.insert(exact.clone());
+    for candidate_raw in path_spelling_fallbacks(trimmed) {
+        let candidate = expand_tool_path(&candidate_raw, cwd, owner_home);
+        if !tried.insert(candidate.clone()) {
+            continue;
+        }
+        if candidate.symlink_metadata().is_ok() {
+            return validate_edit_target(trimmed, &candidate, true, cwd, owner_home);
+        }
+    }
+    Ok(exact)
 }
 
 /// Strip ANSI escape sequences (CSI/OSC/ESC), resolve `\r` progress overwrites, trim trailing
@@ -1423,22 +1671,170 @@ fn write_file_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Process-wide per-file mutation mutexes keyed by canonical write target so concurrent `edit_file`
+/// calls across parallel lanes serialize cleanly without clobbering each other.
+static FILE_EDIT_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn canonical_lock_key(path: &Path) -> PathBuf {
+    let target = resolve_write_target(path);
+    if let Ok(canon) = std::fs::canonicalize(&target) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (target.parent(), target.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    crate::xdg::resolve(Path::new("/"), &target)
+}
+
+fn with_file_edit_lock<T>(path: &Path, f: impl FnOnce() -> T) -> T {
+    let key = canonical_lock_key(path);
+    let map = FILE_EDIT_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let file_lock = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    };
+    struct MapPrune<'a> {
+        map: &'a Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+        key: PathBuf,
+        file_lock: Arc<Mutex<()>>,
+    }
+    impl Drop for MapPrune<'_> {
+        fn drop(&mut self) {
+            let mut guard = self.map.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&self.key)
+                && Arc::ptr_eq(existing, &self.file_lock)
+                && Arc::strong_count(existing) == 2
+            {
+                guard.remove(&self.key);
+            }
+        }
+    }
+    // `prune` is declared before `_file_guard` so `_file_guard` releases the per-file mutex first,
+    // then `prune` removes the map entry when idle (and stays leak-free even on panic).
+    let prune = MapPrune { map, key, file_lock };
+    let _file_guard = prune.file_lock.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
+fn detect_line_ending(content: &str) -> &'static str {
+    let crlf = content.find("\r\n");
+    let lf = content.find('\n');
+    match (crlf, lf) {
+        (Some(c), Some(l)) if c < l => "\r\n",
+        _ => "\n",
+    }
+}
+
+fn normalize_to_lf(text: &str) -> String {
+    if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.to_string() }
+}
+
+fn is_horizontal_space(c: char) -> bool {
+    c == ' ' || c == '\t' || is_unicode_space(c)
+}
+
+fn normalize_fuzzy_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}' | '\u{2212}' => '-',
+        c if is_unicode_space(c) => ' ',
+        other => other,
+    }
+}
+
+/// Normalize `src` for fuzzy edit matching (stripping trailing horizontal whitespace per line and
+/// folding smart quotes, Unicode dashes/minus, and Unicode spaces to ASCII) while tracking the exact
+/// `(orig_start, orig_end)` byte span in `src` for every byte of the normalized view.
+fn normalize_for_fuzzy_with_map(src: &str) -> (String, Vec<(usize, usize)>) {
+    let mut norm = String::with_capacity(src.len());
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(src.len());
+    let mut line_start = 0usize;
+    while line_start <= src.len() {
+        let rest = &src[line_start..];
+        let (line_end, has_nl) = match rest.find('\n') {
+            Some(rel) => (line_start + rel, true),
+            None => (src.len(), false),
+        };
+        let line = &src[line_start..line_end];
+        let trimmed_line = line.trim_end_matches(is_horizontal_space);
+        for (rel, ch) in trimmed_line.char_indices() {
+            let mapped = normalize_fuzzy_char(ch);
+            let orig_start = line_start + rel;
+            let orig_end = orig_start + ch.len_utf8();
+            let norm_len = mapped.len_utf8();
+            norm.push(mapped);
+            for _ in 0..norm_len {
+                spans.push((orig_start, orig_end));
+            }
+        }
+        if has_nl {
+            norm.push('\n');
+            spans.push((line_end, line_end + 1));
+            line_start = line_end + 1;
+        } else {
+            break;
+        }
+    }
+    debug_assert_eq!(norm.len(), spans.len());
+    (norm, spans)
+}
+
+fn apply_single_edit(text: &str, old: &str, new: &str) -> Result<String, String> {
+    if old.is_empty() {
+        return Err("old_text is empty".to_string());
+    }
+    let exact_matches: Vec<_> = text.match_indices(old).collect();
+    match exact_matches.as_slice() {
+        [(at, _)] => {
+            let mut next = String::with_capacity(text.len() - old.len() + new.len());
+            next.push_str(&text[..*at]);
+            next.push_str(new);
+            next.push_str(&text[*at + old.len()..]);
+            return Ok(next);
+        }
+        many if many.len() >= 2 => return Err(format!("{} matches for old_text; add context", many.len())),
+        _ => {}
+    }
+
+    let (norm_old, _) = normalize_for_fuzzy_with_map(old);
+    if norm_old.is_empty() {
+        return Err("old_text not found".to_string());
+    }
+    let (norm_text, spans) = normalize_for_fuzzy_with_map(text);
+    let fuzzy_matches: Vec<_> = norm_text.match_indices(&norm_old).collect();
+    match fuzzy_matches.as_slice() {
+        [] => Err("old_text not found".to_string()),
+        [(norm_start, matched)] => {
+            let norm_end = *norm_start + matched.len();
+            let orig_start = spans[*norm_start].0;
+            let mut orig_end = spans[norm_end - 1].1;
+            // If the fuzzy match ended on a line's last non-space character, consume any stripped
+            // trailing horizontal whitespace belonging to that same line.
+            if norm_text.as_bytes()[norm_end - 1] != b'\n' {
+                if norm_end == norm_text.len() {
+                    orig_end = text.len();
+                } else if norm_text.as_bytes()[norm_end] == b'\n' {
+                    orig_end = spans[norm_end].0;
+                }
+            }
+            let mut next = String::with_capacity(text.len() - (orig_end - orig_start) + new.len());
+            next.push_str(&text[..orig_start]);
+            next.push_str(new);
+            next.push_str(&text[orig_end..]);
+            Ok(next)
+        }
+        many => Err(format!("{} matches for old_text; add context", many.len())),
+    }
+}
+
 fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) {
     let raw_path = args.get("path").or_else(|| args.get("Path")).and_then(Value::as_str).unwrap_or("");
     let path = match resolve_tool_path(raw_path, cwd, owner_home) {
         Ok(p) => p,
         Err(e) => return (true, e),
-    };
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(err) => return (true, format!("read failed: {err}")),
-    };
-    if !meta.is_file() {
-        return (true, "not a regular file".to_string());
-    }
-    let mut text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(err) => return (true, format!("read failed: {err}")),
     };
 
     // Primary `{ old_text, new_text }`, plus forgiving support for `Target`/`Replacement` or `Edits` array.
@@ -1466,28 +1862,47 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
         return (true, "no edits".to_string());
     }
 
-    for (old, new) in edits {
-        if old.is_empty() {
-            return (true, "old_text is empty".to_string());
+    with_file_edit_lock(&path, || {
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(err) => return (true, format!("read failed: {err}")),
+        };
+        if !meta.is_file() {
+            return (true, "not a regular file".to_string());
         }
-        let matches: Vec<_> = text.match_indices(old).collect();
-        match matches.as_slice() {
-            [] => return (true, "old_text not found".to_string()),
-            [(at, _)] => {
-                let mut next = String::with_capacity(text.len() - old.len() + new.len());
-                next.push_str(&text[..*at]);
-                next.push_str(new);
-                next.push_str(&text[*at + old.len()..]);
-                text = next;
-            }
-            many => return (true, format!("{} matches for old_text; add context", many.len())),
-        }
-    }
+        let raw_text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(err) => return (true, format!("read failed: {err}")),
+        };
 
-    match write_file_atomic(&path, text.as_bytes()) {
-        Ok(()) => (false, "ok".to_string()),
-        Err(err) => (true, format!("write failed: {err}")),
-    }
+        let (bom, body) = match raw_text.strip_prefix('\u{FEFF}') {
+            Some(rest) => ("\u{FEFF}", rest),
+            None => ("", raw_text.as_str()),
+        };
+        let line_ending = detect_line_ending(body);
+        let mut text = normalize_to_lf(body);
+
+        for (raw_old, raw_new) in &edits {
+            let (old_clean, new_clean) = if !bom.is_empty() && raw_old.starts_with('\u{FEFF}') {
+                (raw_old.strip_prefix('\u{FEFF}').unwrap_or(raw_old), raw_new.strip_prefix('\u{FEFF}').unwrap_or(raw_new))
+            } else {
+                (*raw_old, *raw_new)
+            };
+            let old_lf = normalize_to_lf(old_clean);
+            let new_lf = normalize_to_lf(new_clean);
+            match apply_single_edit(&text, &old_lf, &new_lf) {
+                Ok(next) => text = next,
+                Err(err) => return (true, err),
+            }
+        }
+
+        let restored = if line_ending == "\r\n" { text.replace('\n', "\r\n") } else { text };
+        let final_text = if bom.is_empty() { restored } else { format!("{bom}{restored}") };
+        match write_file_atomic(&path, final_text.as_bytes()) {
+            Ok(()) => (false, "ok".to_string()),
+            Err(err) => (true, format!("write failed: {err}")),
+        }
+    })
 }
 
 fn run_ask_question(call_id: &str, args: &Value, input: &PassInput) -> (bool, String) {
@@ -2366,5 +2781,429 @@ mod tests {
         assert!(!tool_outputs[1].0, "second approved: {tool_outputs:?}");
         // Notice: after execution removed `doom`, its fingerprint changed (`1 -> 0`), OR if target unchanged, plan_hash is consumed -> either requires fresh confirm or STALE_PLAN.
         assert_eq!(elicit_calls.load(Ordering::SeqCst), 3, "deleted file produces a new fingerprint requiring fresh confirmation on 3rd attempt");
+    }
+
+    #[test]
+    fn mid_turn_steering_accepts_emits_taken_and_injects_before_next_round() {
+        let scratch = Scratch::new();
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let round = Arc::new(AtomicUsize::new(0));
+        let seen_srv = seen_bodies.clone();
+        let round_srv = round.clone();
+
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+            let raw = req.read_body(1024 * 1024).unwrap();
+            let body: Value = serde_json::from_slice(&raw).unwrap();
+            seen_srv.lock().unwrap().push(body);
+            let n = round_srv.fetch_add(1, Ordering::SeqCst);
+            let mut stream = responder.event_stream().unwrap();
+            let frames = match n {
+                0 => sse(&[json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call-s1",
+                                "function": { "name": "bash", "arguments": "{\"command\":\"printf 'north'\"}" }
+                            }]
+                        }
+                    }]
+                })]),
+                1 => sse(&[json!({ "choices": [{ "delta": { "content": "Switched to South pier." } }] })]),
+                _ => sse(&[json!({ "choices": [{ "delta": { "content": "Added ferry times too." } }] })]),
+            };
+            stream.write(&frames).unwrap();
+        })
+        .unwrap();
+
+        let endpoint = LocalEndpoint {
+            url: format!("http://{}/v1", server.address),
+            api_key: None,
+            model_id: "local-steer".into(),
+            name: "Local Steer".into(),
+            context: 32_768,
+        };
+        let input = PassInput {
+            prompt: "Check the pier.".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            log: None,
+            persona: "Be concise.".into(),
+            cwd: scratch.0.clone(),
+            env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+
+        let steer_post_tools = input.steer.clone();
+        let steer_final = input.steer.clone();
+        let mut offered_post_tools = false;
+        let mut offered_final = false;
+        let mut events: Vec<PassEvent> = Vec::new();
+        run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| {
+            match &ev {
+                PassEvent::ToolStart { id, .. } if id == "call-s1" && !offered_post_tools => {
+                    offered_post_tools = true;
+                    assert!(steer_post_tools.offer("Actually use South pier"), "mid-tool steer must be accepted");
+                }
+                PassEvent::Text { delta, .. } if delta.contains("Switched to South pier") && !offered_final => {
+                    offered_final = true;
+                    assert!(steer_final.offer("Also include ferry times"), "mid-stream steer must be accepted");
+                }
+                _ => {}
+            }
+            events.push(ev);
+        })
+        .unwrap();
+        server.close();
+
+        // Guard dropped on exit: further offers are refused.
+        assert!(!input.steer.offer("too late"));
+
+        // Verify event ordering: ToolEnd -> Taken(post-tools) -> Text(round 2) -> Taken(mid-stream) -> Text(round 3).
+        let tool_end_pos = events.iter().position(|e| matches!(e, PassEvent::ToolEnd { id, .. } if id == "call-s1")).unwrap();
+        let taken1_pos = events.iter().position(|e| matches!(e, PassEvent::Taken(t) if t == "Actually use South pier")).unwrap();
+        let text1_pos = events.iter().position(|e| matches!(e, PassEvent::Text { delta, .. } if delta.contains("Switched to South pier"))).unwrap();
+        let taken2_pos = events.iter().position(|e| matches!(e, PassEvent::Taken(t) if t == "Also include ferry times")).unwrap();
+        let text2_pos = events.iter().position(|e| matches!(e, PassEvent::Text { delta, .. } if delta.contains("Added ferry times"))).unwrap();
+        assert!(tool_end_pos < taken1_pos && taken1_pos < text1_pos && text1_pos < taken2_pos && taken2_pos < text2_pos, "{events:?}");
+
+        // Verify wire messages injected steered user messages at both boundaries.
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        let round2_msgs = bodies[1]["messages"].as_array().unwrap();
+        assert_eq!(round2_msgs[round2_msgs.len() - 2]["role"], "tool");
+        assert_eq!(round2_msgs.last().unwrap(), &json!({ "role": "user", "content": "Actually use South pier" }));
+        let round3_msgs = bodies[2]["messages"].as_array().unwrap();
+        assert_eq!(round3_msgs[round3_msgs.len() - 2], json!({ "role": "assistant", "content": "Switched to South pier." }));
+        assert_eq!(round3_msgs.last().unwrap(), &json!({ "role": "user", "content": "Also include ferry times" }));
+    }
+
+    #[test]
+    fn edit_file_serializes_concurrent_writes_across_direct_and_symlink_paths() {
+        use std::sync::Barrier;
+
+        let scratch = Scratch::new();
+        let real = scratch.0.join("shared.md");
+        let link = scratch.0.join("shared-link.md");
+        let n = 24usize;
+        let initial: String = (0..n).map(|i| format!("item-{i:02}: old\n")).collect();
+        std::fs::write(&real, &initial).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = barrier.clone();
+            let dir = scratch.0.clone();
+            handles.push(std::thread::spawn(move || {
+                let target_name = if i % 2 == 0 { "shared.md" } else { "shared-link.md" };
+                b.wait();
+                run_edit_file(
+                    &json!({
+                        "path": target_name,
+                        "old_text": format!("item-{i:02}: old"),
+                        "new_text": format!("item-{i:02}: new"),
+                    }),
+                    &dir,
+                    &dir,
+                )
+            }));
+        }
+        for h in handles {
+            let (err, msg) = h.join().unwrap();
+            assert!(!err, "concurrent edit failed: {msg}");
+        }
+
+        let final_content = std::fs::read_to_string(&real).unwrap();
+        let expected: String = (0..n).map(|i| format!("item-{i:02}: new\n")).collect();
+        assert_eq!(final_content, expected, "every concurrent edit must survive without clobbering");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "symlink must stay intact");
+
+        // Per-file lock entry is pruned once idle so long-lived daemons do not leak entries.
+        let canon = std::fs::canonicalize(&real).unwrap();
+        let map = FILE_EDIT_LOCKS.get().unwrap().lock().unwrap();
+        assert!(!map.contains_key(&canon), "idle per-file lock entry should be pruned");
+    }
+
+    #[test]
+    fn edit_file_preserves_bom_and_crlf_and_supports_unique_fuzzy_fallback() {
+        let scratch = Scratch::new();
+
+        // 1. UTF-8 BOM + CRLF preserved when model sends plain LF without BOM.
+        let win = scratch.0.join("windows.txt");
+        std::fs::write(&win, "\u{FEFF}first line\r\nsecond line\r\nthird line\r\n").unwrap();
+        let (err, msg) = run_edit_file(
+            &json!({ "path": "windows.txt", "old_text": "first line\nsecond line", "new_text": "alpha\nbeta" }),
+            &scratch.0,
+            &scratch.0,
+        );
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&win).unwrap(), "\u{FEFF}alpha\r\nbeta\r\nthird line\r\n");
+
+        // 2. Fuzzy fallback: smart quotes, em/en/minus dashes, NBSP, and trailing whitespace,
+        // rewriting ONLY the matched slice while preserving untouched smart quotes elsewhere.
+        let note = scratch.0.join("apple-note.md");
+        std::fs::write(&note, "Header “keep me”\nPrefix “stay” and Don’t forget \u{2014} buy\u{00A0}milk   \t\nFooter “also keep”\n").unwrap();
+        let (err, msg) = run_edit_file(
+            &json!({
+                "path": "apple-note.md",
+                "old_text": "Don't forget - buy milk",
+                "new_text": "Remember - buy oat milk",
+            }),
+            &scratch.0,
+            &scratch.0,
+        );
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "Header “keep me”\nPrefix “stay” and Remember - buy oat milk\nFooter “also keep”\n");
+
+        // 3. Exact match takes precedence over fuzzy match when exact is unique.
+        let mixed = scratch.0.join("mixed.md");
+        std::fs::write(&mixed, "Don\u{2019}t touch\nDon't change\n").unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "mixed.md", "old_text": "Don't", "new_text": "Do not" }), &scratch.0, &scratch.0);
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&mixed).unwrap(), "Don\u{2019}t touch\nDo not change\n");
+
+        // 4. Fuzzy fallback strictly refuses >= 2 normalized matches (never loosens uniqueness).
+        let ambig = scratch.0.join("ambig.md");
+        let ambig_orig = "Don\u{2019}t panic\nDon\u{2018}t panic\n";
+        std::fs::write(&ambig, ambig_orig).unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "ambig.md", "old_text": "Don't panic", "new_text": "Stay calm" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("2 matches"), "expected fuzzy ambiguity error, got: {msg}");
+        assert_eq!(std::fs::read_to_string(&ambig).unwrap(), ambig_orig);
+
+        // 5. Whitespace-only old_text cannot match empty normalized text.
+        let (err, msg) = run_edit_file(&json!({ "path": "ambig.md", "old_text": "   ", "new_text": "x" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("not found"), "{msg}");
+    }
+
+    #[test]
+    fn edit_file_macos_unicode_path_fallback_and_safety_boundaries() {
+        let scratch = Scratch::new();
+        let outside = Scratch::new();
+
+        // 1. macOS U+202F before AM/PM (both ASCII -> U+202F and U+202F -> ASCII).
+        let mac_am = scratch.0.join("Screenshot 2026-04-10 at 9.15.22\u{202F}AM.md");
+        std::fs::write(&mac_am, "status: draft\n").unwrap();
+        let (err, msg) = run_edit_file(
+            &json!({ "path": "Screenshot 2026-04-10 at 9.15.22 AM.md", "old_text": "draft", "new_text": "done" }),
+            &scratch.0,
+            &scratch.0,
+        );
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&mac_am).unwrap(), "status: done\n");
+
+        let ascii_pm = scratch.0.join("Report 3 PM.md");
+        std::fs::write(&ascii_pm, "v1\n").unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "Report 3\u{202F}PM.md", "old_text": "v1", "new_text": "v2" }), &scratch.0, &scratch.0);
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&ascii_pm).unwrap(), "v2\n");
+
+        // 2. Curly apostrophe U+2019 <-> ASCII ' (both directions).
+        let curly = scratch.0.join("Capture d\u{2019}ecran.md");
+        std::fs::write(&curly, "old\n").unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "Capture d'ecran.md", "old_text": "old", "new_text": "new" }), &scratch.0, &scratch.0);
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&curly).unwrap(), "new\n");
+
+        let straight = scratch.0.join("Bob's notes.md");
+        std::fs::write(&straight, "old\n").unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "Bob\u{2019}s notes.md", "old_text": "old", "new_text": "new" }), &scratch.0, &scratch.0);
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&straight).unwrap(), "new\n");
+
+        // 3. Unicode spaces <-> ASCII space (including filename-only NBSP under a plain-space parent dir).
+        let sub = scratch.0.join("My Notes");
+        std::fs::create_dir_all(&sub).unwrap();
+        let nbsp_file = sub.join("Plan\u{00A0}A.md");
+        std::fs::write(&nbsp_file, "a\n").unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "My Notes/Plan A.md", "old_text": "a", "new_text": "b" }), &scratch.0, &scratch.0);
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&nbsp_file).unwrap(), "b\n");
+
+        // 4. Exact path always wins when both exact and fallback spellings exist.
+        let exact_file = scratch.0.join("Meeting 10 AM.md");
+        let nnbsp_file = scratch.0.join("Meeting 10\u{202F}AM.md");
+        std::fs::write(&exact_file, "exact\n").unwrap();
+        std::fs::write(&nnbsp_file, "fallback\n").unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "Meeting 10 AM.md", "old_text": "exact", "new_text": "edited" }), &scratch.0, &scratch.0);
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&exact_file).unwrap(), "edited\n");
+        assert_eq!(std::fs::read_to_string(&nnbsp_file).unwrap(), "fallback\n");
+
+        // 5. Safety boundaries: traversal, symlink escape, fallback symlink escape, and hidden escalation must fail.
+        let secret = outside.0.join("secret.txt");
+        std::fs::write(&secret, "top-secret\n").unwrap();
+        let rel_escape = format!("../{}/secret.txt", outside.0.file_name().unwrap().to_string_lossy());
+        let (err, msg) = run_edit_file(&json!({ "path": rel_escape, "old_text": "top-secret", "new_text": "pwn" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("escapes"), "relative traversal must fail: {msg}");
+
+        let home_escape = format!("~/../{}/secret.txt", outside.0.file_name().unwrap().to_string_lossy());
+        let (err, msg) = run_edit_file(&json!({ "path": home_escape, "old_text": "top-secret", "new_text": "pwn" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("escapes"), "home traversal must fail: {msg}");
+
+        let sym_escape = scratch.0.join("escape.md");
+        std::os::unix::fs::symlink(&secret, &sym_escape).unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "escape.md", "old_text": "top-secret", "new_text": "pwn" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("escapes"), "symlink escape must fail: {msg}");
+
+        let fb_escape = scratch.0.join("Snap 8\u{202F}AM.md");
+        std::os::unix::fs::symlink(&secret, &fb_escape).unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "Snap 8 AM.md", "old_text": "top-secret", "new_text": "pwn" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("escapes"), "fallback symlink escape must fail: {msg}");
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "top-secret\n");
+
+        let hidden = scratch.0.join(".secret.md");
+        std::fs::write(&hidden, "private\n").unwrap();
+        let hidden_link = scratch.0.join("innocent.md");
+        std::os::unix::fs::symlink(&hidden, &hidden_link).unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "innocent.md", "old_text": "private", "new_text": "pwn" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("hidden"), "symlink to hidden file must fail: {msg}");
+        assert_eq!(std::fs::read_to_string(&hidden).unwrap(), "private\n");
+
+        // External absolute symlink (leaf OR intermediate directory) resolving into a hidden subdirectory (e.g. .ssh/id_test) must fail.
+        let hidden_dir = scratch.0.join(".ssh");
+        std::fs::create_dir_all(&hidden_dir).unwrap();
+        let hidden_key = hidden_dir.join("id_test");
+        std::fs::write(&hidden_key, "key\n").unwrap();
+        let ext_sym = outside.0.join("ext_link.txt");
+        std::os::unix::fs::symlink(&hidden_key, &ext_sym).unwrap();
+        let (err, msg) =
+            run_edit_file(&json!({ "path": ext_sym.display().to_string(), "old_text": "key", "new_text": "pwn" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("hidden"), "external leaf symlink to hidden dir must fail: {msg}");
+
+        let ext_dir_link = outside.0.join("dir-link");
+        std::os::unix::fs::symlink(&hidden_dir, &ext_dir_link).unwrap();
+        let via_dir_link = ext_dir_link.join("id_test");
+        let (err, msg) =
+            run_edit_file(&json!({ "path": via_dir_link.display().to_string(), "old_text": "key", "new_text": "pwn" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("hidden"), "external intermediate directory symlink to hidden dir must fail: {msg}");
+        assert_eq!(std::fs::read_to_string(&hidden_key).unwrap(), "key\n");
+
+        // Explicit dotfile symlink inside owner_home remains editable (preserving dotfile workflow).
+        std::fs::create_dir_all(scratch.0.join(".config")).unwrap();
+        std::fs::create_dir_all(scratch.0.join("dotfiles")).unwrap();
+        let dot_real = scratch.0.join("dotfiles/app.conf");
+        let dot_link = scratch.0.join(".config/app.conf");
+        std::fs::write(&dot_real, "theme = dark\n").unwrap();
+        std::os::unix::fs::symlink(&dot_real, &dot_link).unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "~/.config/app.conf", "old_text": "dark", "new_text": "light" }), &scratch.0, &scratch.0);
+        assert!(!err, "{msg}");
+        assert_eq!(std::fs::read_to_string(&dot_real).unwrap(), "theme = light\n");
+    }
+
+    #[test]
+    fn prompt_tokens_calibration_proactively_trims_before_overflow() {
+        // Unit checks on clamping and threshold behavior.
+        assert_eq!(calibrate_budget_from_usage(18_000, 8_192, 10_000, 800, 6_000), 18_000, "below 80% must not shrink");
+        assert_eq!(calibrate_budget_from_usage(18_000, 8_192, 10_000, 800, 0), 18_000, "zero prompt_tokens must be ignored");
+        let bogus = calibrate_budget_from_usage(18_000, 8_192, 500, 800, 500_000);
+        assert!((MIN_CALIBRATED_BUDGET_CHARS..=18_000).contains(&bogus), "bogus huge prompt_tokens must clamp safely: {bogus}");
+        let calibrated = calibrate_budget_from_usage(18_000, 8_192, 10_000, 800, 7_000);
+        assert!(calibrated < 9_000 && calibrated > 7_000, "expected ~8,047 calibrated budget, got {calibrated}");
+
+        // End-to-end: Round 1 reports prompt_tokens >= 80% of 4,096 context -> Round 2 proactively trims
+        // BEFORE sending instead of hitting HTTP 400 overflow.
+        let scratch = Scratch::new();
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let round = Arc::new(AtomicUsize::new(0));
+        let seen_srv = seen_bodies.clone();
+        let round_srv = round.clone();
+
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+            let raw = req.read_body(1024 * 1024).unwrap();
+            let body: Value = serde_json::from_slice(&raw).unwrap();
+            let msg_count = body["messages"].as_array().unwrap().len();
+            seen_srv.lock().unwrap().push(body);
+            let n = round_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 1 && msg_count >= 10 {
+                responder.json(400, &json!({ "error": { "message": "Prompt exceeds context window n_ctx" } }));
+                return;
+            }
+            let mut stream = responder.event_stream().unwrap();
+            let frames = match n {
+                0 => sse(&[
+                    json!({
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "call-cal-1",
+                                    "function": { "name": "bash", "arguments": "{\"command\":\"printf 'ok'\"}" }
+                                }]
+                            }
+                        }]
+                    }),
+                    json!({
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": 3_600,
+                            "prompt_tokens_details": { "cached_tokens": 600 },
+                            "completion_tokens": 30
+                        }
+                    }),
+                ]),
+                _ => sse(&[json!({ "choices": [{ "delta": { "content": "Proactively trimmed cleanly." } }] })]),
+            };
+            stream.write(&frames).unwrap();
+        })
+        .unwrap();
+
+        let endpoint = LocalEndpoint {
+            url: format!("http://{}/v1", server.address),
+            api_key: None,
+            model_id: "dense-4k".into(),
+            name: "Dense 4K".into(),
+            context: 4_096,
+        };
+        let chunk = "0123456789".repeat(120); // 1,200 chars per turn -> 4,800 chars across 4 turns (< initial ~8,200 budget)
+        let input = PassInput {
+            prompt: "Run a quick check.".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: vec![
+                json!({ "role": "user", "content": format!("turn-1 {chunk}") }),
+                json!({ "role": "assistant", "content": "reply-1" }),
+                json!({ "role": "user", "content": format!("turn-2 {chunk}") }),
+                json!({ "role": "assistant", "content": "reply-2" }),
+                json!({ "role": "user", "content": format!("turn-3 {chunk}") }),
+                json!({ "role": "assistant", "content": "reply-3" }),
+                json!({ "role": "user", "content": format!("turn-4 {chunk}") }),
+                json!({ "role": "assistant", "content": "reply-4" }),
+            ],
+            log: None,
+            persona: "Short.".into(),
+            cwd: scratch.0.clone(),
+            env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+
+        let mut said = String::new();
+        let mut overflow_notices = 0usize;
+        run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| match ev {
+            PassEvent::Text { delta, .. } => said.push_str(&delta),
+            PassEvent::Notice { text, .. } if text.contains("Trimmed earlier context") => overflow_notices += 1,
+            _ => {}
+        })
+        .unwrap();
+        server.close();
+
+        assert_eq!(said, "Proactively trimmed cleanly.");
+        assert_eq!(overflow_notices, 0, "proactive calibration should avoid reactive HTTP 400 overflow retries");
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2, "must succeed in 2 rounds without overflow retry");
+        let r1_msgs = bodies[0]["messages"].as_array().unwrap();
+        let r2_msgs = bodies[1]["messages"].as_array().unwrap();
+        assert_eq!(r1_msgs.len(), 10, "round 1 sends system + 8 history + current prompt");
+        assert!(r2_msgs.len() < r1_msgs.len(), "round 2 must proactively drop older turns: r1={} r2={}", r1_msgs.len(), r2_msgs.len());
+        let first_user = r2_msgs.iter().find(|m| m["role"] == "user").unwrap();
+        assert!(
+            first_user["content"].as_str().is_some_and(|s| s.starts_with("[Earlier conversation turns were omitted")),
+            "proactively trimmed round 2 must carry omission marker: {first_user}"
+        );
     }
 }
