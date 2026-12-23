@@ -416,6 +416,78 @@ fn run(args: &[String], mut runtime: CliRuntime, timeout: Duration) -> i32 {
     }
 }
 
+/// Validate a parsed `ghost <argv...>` command line against the real CLI parser,
+/// flag catalog, positional bounds, help topics, and sub-actions without running it.
+#[cfg(test)]
+pub(crate) fn validate_cli_invocation(argv: &[String]) -> Result<(), String> {
+    let commands = commands();
+    if argv.is_empty() {
+        return Ok(());
+    }
+    if argv.first().map(String::as_str) == Some("world")
+        && argv.get(1).map(String::as_str) == Some("run")
+        && argv.get(2).is_some_and(|name| !name.is_empty())
+    {
+        return Ok(());
+    }
+    let every =
+        |flags: fn(&Command) -> &'static [&'static str]| commands.iter().flat_map(|command| flags(command).iter().copied()).collect::<Vec<_>>();
+    let all_bool = every(|command| command.boolean);
+    let all_value = every(|command| command.value);
+    let mut parsed = match parse_args(argv, &all_bool, &all_value) {
+        Ok(parsed) => parsed,
+        // Prose snippets sometimes cite a value flag by name without its argument (e.g. `ghost show --search`).
+        // Retry once with a placeholder value ONLY when the trailing flag itself lacks a value so real unknown flags still fail.
+        Err(err) if err.message.ends_with(" needs a value.") && argv.last().is_some_and(|last| last.starts_with("--") && !last.contains('=')) => {
+            let mut with_placeholder = argv.to_vec();
+            with_placeholder.push("<value>".to_string());
+            parse_args(&with_placeholder, &all_bool, &all_value).map_err(|e| e.message)?
+        }
+        Err(err) => return Err(err.message),
+    };
+    if parsed.boolean("version") || parsed.positionals.is_empty() {
+        return Ok(());
+    }
+    let verb = parsed.positionals.remove(0);
+    let command = commands.iter().find(|candidate| candidate.doc.verb == verb).ok_or_else(|| format!("Unknown command: {verb}"))?;
+    let takes = |flag: &str| COMMON.contains(&flag) || command.boolean.contains(&flag) || command.value.contains(&flag);
+    if let Some((flag, _)) = parsed.flags.iter().find(|(flag, _)| !takes(flag)) {
+        return Err(format!("Unknown option '--{flag}'."));
+    }
+    let (minimum, maximum) = command.positionals;
+    if parsed.positionals.len() < minimum || parsed.positionals.len() > maximum {
+        return Err(format!("Usage: ghost {}", command.doc.usage));
+    }
+    if verb == "help"
+        && let Some(target) = parsed.positionals.first().map(String::as_str)
+        && target != "exit-codes"
+        && !target.starts_with('<')
+        && render_help_topic(target).is_none()
+        && !commands.iter().any(|candidate| candidate.doc.verb == target)
+    {
+        return Err(format!("Unknown help topic: {target}"));
+    }
+    match (verb.as_str(), parsed.positionals.first().map(String::as_str)) {
+        ("archive", Some(sub)) if !matches!(sub, "list" | "delete") => {
+            return Err(format!("Unknown archive action: {sub}"));
+        }
+        ("lane", Some(sub)) if !matches!(sub, "list" | "close") => {
+            return Err(format!("Unknown lane action: {sub}"));
+        }
+        ("instructions", Some(sub)) if !matches!(sub, "show" | "set" | "learn") => {
+            return Err(format!("Unknown instructions action: {sub}"));
+        }
+        ("world", Some(sub)) if !matches!(sub, "show" | "map" | "run" | "verify" | "prune") => {
+            return Err(format!("Unknown world action: {sub}"));
+        }
+        ("decide", Some(sub)) if !matches!(sub, "model" | "audit") => {
+            return Err(format!("Unknown decide action: {sub}"));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// The whole `ghost` command: run `args` (without the program name) and
 /// return the exit code. A failure is one `ghost: <why>` line on stderr.
 pub fn ghost_cli(args: &[String], runtime: CliRuntime) -> i32 {

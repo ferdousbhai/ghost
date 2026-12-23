@@ -30,14 +30,15 @@ pub fn render_help_topic(topic: &str) -> Option<String> {
 const SELF_LINES: &[&str] = &[
     r"# Self-maintenance",
     r#"Check `ghost status`: packaged builds are read-only, so clone first (`git clone https://github.com/ferdousbhai/ghost ~/src/ghost`), build (`cargo build --release --locked`; if cargo is missing, run `omarchy-launch-floating-terminal-with-presentation 'omarchy-pkg-add rust'` alone), then follow `/usr/share/doc/ghost/docs/self-maintenance.md` (tell the owner before switching)."#,
-    r"Follow the checkout's `AGENTS.md` and `CONTRIBUTING.md`. Sequence: edit, test affected package, clippy, commit with reason, build, restart. Preserve others' edits; never stash or discard them.",
+    r"Follow the checkout's `AGENTS.md` and `CONTRIBUTING.md`. Sequence: edit, test affected package, clippy, commit with reason, build, verify binary/config, restart. Preserve others' edits; never stash or discard them.",
+    r"Before scheduling a restart, verify the target `ExecStart` binary (`test -x <bin> && <bin> --version`, resolved from `systemctl --user show ghostd.service -p ExecStart --value`) and config (`ghost status`, plus `jq empty` on `config.json` if edited) so a broken binary or config never bricks the daemon.",
     r"A restart aborts the running turn. Finish work, tell the owner, then run:",
     r"```sh",
     r#"systemd-run --user --on-active=5 --unit="ghost-restart-$(date +%s)" \"#,
     r#"  --description="<reason>" \"#,
     r"  systemctl --user restart ghostd.service",
     r"```",
-    r"After restarting, verify with `ghost status` (no `restart needed`) and `journalctl --user -t ghostd`. Update a checkout only when asked.",
+    r"After restarting, verify with `ghost status` (no `restart needed`, no systemd restart/failure warning) and `journalctl --user -t ghostd`. Update a checkout only when asked.",
     r"Inspect `git log`, `journalctl --user -t ghostd`, and your transcript before retrying failures. Undo: `git revert` + restart, Trash for ghost home, `omarchy-snapshot`/snapper for system. Never `rm -rf` a checkout.",
 ];
 
@@ -270,5 +271,189 @@ fi
         assert_eq!(run("missing").code, 7);
         assert_eq!(actions().trim().split('\n').count(), 10);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn self_recipe_requires_pre_restart_binary_and_post_restart_status_checks() {
+        let self_doc = topic("self");
+        assert!(self_doc.contains("ExecStart"), "{self_doc}");
+        assert!(self_doc.contains("test -x <bin> && <bin> --version"), "{self_doc}");
+        assert!(self_doc.contains("systemd restart/failure warning"), "{self_doc}");
+    }
+
+    /// Split a shell-like snippet into tokens, respecting single/double quotes and keeping
+    /// balanced `[...]` / `<...>` groups intact while splitting outside quotes.
+    fn shell_split(input: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut quote: Option<char> = None;
+        for ch in input.chars() {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => current.push(ch),
+                None if ch == '\'' || ch == '"' => quote = Some(ch),
+                None if ch.is_whitespace() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                None => current.push(ch),
+            }
+        }
+        if !current.is_empty() {
+            tokens.push(current);
+        }
+        tokens
+    }
+
+    /// Expand doc-style bracketed alternatives (`[list | delete <id|--all> --yes]`),
+    /// optional bracketed groups (`[--overrides-only]`, `[args...]`), and angle alternatives (`<id|--all>`)
+    /// into concrete command strings to validate against the real CLI parser.
+    fn expand_doc_command(raw: &str) -> Vec<String> {
+        // First expand balanced `[...]` groups from left to right.
+        if let Some(open) = raw.find('[') {
+            let mut depth = 0usize;
+            let mut close = None;
+            for (idx, ch) in raw[open..].char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(open + idx);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = close {
+                let before = &raw[..open];
+                let inner = &raw[open + 1..end];
+                let after = &raw[end + 1..];
+                // Split top-level `|` inside `[...]` (ignoring `|` inside `<...>`).
+                let mut alts = Vec::new();
+                let mut angle = 0usize;
+                let mut start = 0usize;
+                for (idx, ch) in inner.char_indices() {
+                    match ch {
+                        '<' => angle += 1,
+                        '>' => angle = angle.saturating_sub(1),
+                        '|' if angle == 0 => {
+                            alts.push(inner[start..idx].trim());
+                            start = idx + 1;
+                        }
+                        _ => {}
+                    }
+                }
+                alts.push(inner[start..].trim());
+                let mut out = Vec::new();
+                for alt in alts {
+                    let combined = format!("{before}{alt}{after}");
+                    out.extend(expand_doc_command(&combined));
+                }
+                return out;
+            }
+        }
+        // Next expand any angle-bracket alternatives like `<id|--all>` into each branch.
+        let mut cursor = 0usize;
+        while let Some(rel_open) = raw[cursor..].find('<') {
+            let open = cursor + rel_open;
+            let Some(rel_end) = raw[open..].find('>') else { break };
+            let end = open + rel_end;
+            let inner = &raw[open + 1..end];
+            if inner.contains('|') {
+                let before = &raw[..open];
+                let after = &raw[end + 1..];
+                return inner.split('|').flat_map(|alt| expand_doc_command(&format!("{before}{}{after}", alt.trim()))).collect();
+            }
+            cursor = end + 1;
+        }
+        vec![raw.to_string()]
+    }
+
+    /// Extract every backticked `` `ghost ...` `` command and every `ghost ...` command inside ` ```sh ` blocks.
+    fn extract_ghost_commands(markdown: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut in_fence = false;
+        let mut fence_buf = String::new();
+        for line in markdown.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                if in_fence {
+                    // Join shell line continuations (`\`) and split commands on `|`, `&&`, `;`.
+                    let joined = fence_buf.replace("\\\n", " ");
+                    for stmt in joined.lines() {
+                        for seg in stmt.split(['|', ';']) {
+                            for sub in seg.split("&&") {
+                                let cand = sub.trim();
+                                if cand == "ghost" || cand.starts_with("ghost ") {
+                                    found.push(cand.to_string());
+                                }
+                            }
+                        }
+                    }
+                    fence_buf.clear();
+                    in_fence = false;
+                } else {
+                    in_fence = true;
+                    fence_buf.clear();
+                }
+                continue;
+            }
+            if in_fence {
+                fence_buf.push_str(line);
+                fence_buf.push('\n');
+                continue;
+            }
+            let mut rest = line;
+            while let Some(start) = rest.find('`') {
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('`') else { break };
+                let snippet = after[..end].trim();
+                if snippet == "ghost" || snippet.starts_with("ghost ") {
+                    found.push(snippet.to_string());
+                }
+                rest = &after[end + 1..];
+            }
+        }
+        found
+    }
+
+    /// Every `ghost ...` command cited across all help topics and guides must parse cleanly
+    /// against Ghost's real CLI parser so recipes cannot silently drift from real verbs/flags.
+    #[test]
+    fn all_ghost_commands_in_help_topics_parse_against_real_cli() {
+        let mut checked = 0usize;
+        for name in HELP_TOPICS {
+            let text = topic(name);
+            for raw in extract_ghost_commands(&text) {
+                for expanded in expand_doc_command(&raw) {
+                    let tokens = shell_split(&expanded);
+                    assert_eq!(tokens.first().map(String::as_str), Some("ghost"), "topic={name} raw={raw:?}");
+                    let argv = &tokens[1..];
+                    if let Err(err) = crate::cli::validate_cli_invocation(argv) {
+                        panic!("CLI drift in `ghost help {name}`: `{raw}` (expanded `{expanded}`) failed to parse: {err}");
+                    }
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 30, "expected >= 30 validated `ghost ...` help invocations, got {checked}");
+
+        // Negative self-checks: ensure dropped/unknown commands, flags, sub-actions, and topics fail.
+        for bad in [
+            vec!["config"],
+            vec!["show", "--sessions"],
+            vec!["stop", "--yes"],
+            vec!["help", "no-such-topic"],
+            vec!["lane", "handoff", "main"],
+            vec!["archive", "purge", "--yes"],
+            vec!["instructions", "edit"],
+            vec!["decide", "bogus"],
+        ] {
+            let argv: Vec<String> = bad.into_iter().map(str::to_string).collect();
+            assert!(crate::cli::validate_cli_invocation(&argv).is_err(), "expected CLI drift check to reject `ghost {}`", argv.join(" "));
+        }
     }
 }

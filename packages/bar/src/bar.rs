@@ -110,6 +110,32 @@ fn compose_prompt_with_attachments(prompt: &str, paths: &[String]) -> String {
     parts.join("\n\n")
 }
 
+/// Extract withdrawn follow-up texts returned by `POST /api/conversation/stop`
+/// (`{ "stopped": true, "withdrawn": [{ "lane": "...", "texts": ["..."] }] }`) and place them
+/// ahead of any existing composer draft, separated by `\n\n` when both are non-empty.
+fn merge_withdrawn_follow_ups(response: &Value, existing_draft: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(entries) = response["withdrawn"].as_array() {
+        for entry in entries {
+            if let Some(texts) = entry["texts"].as_array() {
+                for text in texts {
+                    if let Some(trimmed) = text.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        parts.push(trimmed);
+                    }
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let draft = existing_draft.trim();
+    if !draft.is_empty() {
+        parts.push(draft);
+    }
+    Some(parts.join("\n\n"))
+}
+
 fn clipboard_has_image(formats: &gdk::ContentFormats) -> bool {
     formats.contains_type(gdk::Texture::static_type())
         || ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/tiff"].iter().any(|mime| formats.contain_mime_type(mime))
@@ -5327,6 +5353,18 @@ impl Bar {
         }
     }
 
+    fn restore_withdrawn(&self, response: &Value) {
+        let existing = self.entry.text();
+        if let Some(restored) = merge_withdrawn_follow_ups(response, existing.as_str()) {
+            self.entry.set_text(&restored);
+            if !self.away.get() {
+                self.entry.set_visible(true);
+                self.entry.grab_focus_without_selecting();
+            }
+            self.entry.set_position(-1);
+        }
+    }
+
     fn stop(self: &Rc<Self>) {
         if let Some(target) = self.live.borrow().clone() {
             let body = match self.live_lane.borrow().clone() {
@@ -5335,10 +5373,13 @@ impl Bar {
             };
             let this = self.clone();
             glib::spawn_future_local(async move {
-                if let Err(error) = api::call("POST", "/api/conversation/stop".to_string(), Some(body)).await {
-                    // Only abort the turn we tried to stop, never a newer one.
-                    target.abort();
-                    this.note(&error, true);
+                match api::call("POST", "/api/conversation/stop".to_string(), Some(body)).await {
+                    Ok(response) => this.restore_withdrawn(&response),
+                    Err(error) => {
+                        // Only abort the turn we tried to stop, never a newer one.
+                        target.abort();
+                        this.note(&error, true);
+                    }
                 }
             });
             return;
@@ -5347,7 +5388,10 @@ impl Bar {
         let this = self.clone();
         glib::spawn_future_local(async move {
             match api::call("POST", "/api/conversation/stop".to_string(), Some(json!({ "lane": lane }))).await {
-                Ok(_) => this.settle().await,
+                Ok(response) => {
+                    this.restore_withdrawn(&response);
+                    this.settle().await;
+                }
                 Err(error) => this.note(&error, true),
             }
         });
@@ -5955,5 +5999,34 @@ mod tests {
         assert_eq!(between_ex[0].segments.len(), 1);
         let AnswerSegment::Work(ref after_steps) = between_ex[0].segments[0] else { panic!("work after answer") };
         assert_eq!(work_summary_parts(after_steps), ("Ran 1 command, asked you →".into(), Some("Approved 1".into())));
+    }
+
+    #[test]
+    fn stop_withdrawn_follow_ups_merge_ahead_of_existing_composer_draft() {
+        // Absent or empty `withdrawn` leaves the composer untouched.
+        assert_eq!(merge_withdrawn_follow_ups(&json!({ "stopped": true }), "draft"), None);
+        assert_eq!(merge_withdrawn_follow_ups(&json!({ "stopped": true, "withdrawn": [] }), "draft"), None);
+        assert_eq!(merge_withdrawn_follow_ups(&json!({ "stopped": true, "withdrawn": [{ "lane": "main", "texts": ["", "   "] }] }), "draft"), None);
+
+        // Single and multiple withdrawn follow-ups restore cleanly when composer is empty or whitespace.
+        let one = json!({ "stopped": true, "withdrawn": [{ "lane": "main", "texts": ["Check the ferry"] }] });
+        assert_eq!(merge_withdrawn_follow_ups(&one, "").as_deref(), Some("Check the ferry"));
+        assert_eq!(merge_withdrawn_follow_ups(&one, "   ").as_deref(), Some("Check the ferry"));
+
+        // Non-empty existing draft stays after withdrawn texts, separated by `\n\n`.
+        assert_eq!(merge_withdrawn_follow_ups(&one, "And pack rain gear").as_deref(), Some("Check the ferry\n\nAnd pack rain gear"));
+
+        // Multiple follow-ups across lanes preserve order ahead of the existing draft.
+        let multi = json!({
+            "stopped": true,
+            "withdrawn": [
+                { "lane": "main", "texts": [" First follow-up ", "Second follow-up"] },
+                { "lane": "l2", "texts": ["Third from l2"] }
+            ]
+        });
+        assert_eq!(
+            merge_withdrawn_follow_ups(&multi, "Current draft").as_deref(),
+            Some("First follow-up\n\nSecond follow-up\n\nThird from l2\n\nCurrent draft")
+        );
     }
 }

@@ -250,6 +250,12 @@ impl Drop for EventsSubscription {
     }
 }
 
+/// Classify one SSE JSON frame from `GET /api/events`: ignore keepalive pings so `ghost-bar`
+/// does not trigger redundant transcript reloads every 15 s.
+fn event_signal(event: &Value) -> Option<EventsSignal> {
+    if event.get("type").and_then(Value::as_str) == Some("ping") { None } else { Some(EventsSignal::Updated) }
+}
+
 /// Subscribe to `ghostd`'s `GET /api/events` SSE stream on a background thread with exponential reconnect
 /// backoff (`250ms`..`5s`), dispatching signals directly onto the GTK main context with zero polling timers.
 pub fn subscribe_events(on_signal: impl Fn(EventsSignal) + 'static) -> EventsSubscription {
@@ -287,8 +293,10 @@ pub fn subscribe_events(on_signal: impl Fn(EventsSignal) + 'static) -> EventsSub
                         }
                         had_connection = true;
                     },
-                    &mut |_event| {
-                        dispatch(EventsSignal::Updated);
+                    &mut |event| {
+                        if let Some(signal) = event_signal(event) {
+                            dispatch(signal);
+                        }
                     },
                 );
                 if opened_once {
@@ -410,6 +418,49 @@ mod tests {
 
         // Mismatched total (e.g. concurrent reset) is rejected cleanly so caller falls back to full fetch.
         assert!(!cache.apply_delta(&json!({ "messages": [{ "entryId": "e1" }], "total": 1 }), 3));
+    }
+
+    #[test]
+    fn keepalive_ping_events_are_ignored_on_events_sse_stream() {
+        assert_eq!(event_signal(&json!({ "type": "ping" })), None);
+        assert_eq!(event_signal(&json!({ "type": "changed", "rev": 3 })), Some(EventsSignal::Updated));
+        assert_eq!(event_signal(&json!({ "type": "conversation" })), Some(EventsSignal::Updated));
+        assert_eq!(event_signal(&json!({})), Some(EventsSignal::Updated));
+
+        // End-to-end wire test against `event: ping\ndata: {"type":"ping"}\n\n` + real invalidation event.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ghost-bar-ping-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let token_path = dir.join("api-token");
+        let config_path = dir.join("config.json");
+        std::fs::write(&token_path, format!("{}\n", "b".repeat(64))).unwrap();
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let server = ghostd::http::Server::start("127.0.0.1:0".parse().unwrap(), |_req, res| {
+            let mut stream = res.event_stream().unwrap();
+            stream.write("event: ping\ndata: {\"type\":\"ping\"}\n\n").unwrap();
+            stream.write("id: 7\ndata: {\"type\":\"changed\",\"rev\":7}\n\n").unwrap();
+            stream.write("event: ping\ndata: {\"type\":\"ping\"}\n\n").unwrap();
+        })
+        .unwrap();
+        let port = server.local_port();
+        std::fs::write(&config_path, json!({ "port": port }).to_string()).unwrap();
+        let env = env::Env::from([
+            ("GHOSTD_CONFIG".into(), config_path.display().to_string()),
+            ("GHOSTD_API_TOKEN_FILE".into(), token_path.display().to_string()),
+        ]);
+        let mut client = Client::discover(&env, &dir).unwrap();
+        let mut delivered = Vec::new();
+        client
+            .stream_with_open("/api/events", None, None, &mut || {}, &mut |event| {
+                if let Some(signal) = event_signal(event) {
+                    delivered.push(signal);
+                }
+            })
+            .unwrap();
+        assert_eq!(delivered, vec![EventsSignal::Updated]);
+        server.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

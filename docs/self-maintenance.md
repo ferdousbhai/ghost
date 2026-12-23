@@ -38,6 +38,15 @@ Gotchas:
 
 ## Restarting yourself
 
+Before scheduling a restart, verify that systemd's target `ExecStart` binary is executable and runs cleanly, and that `config.json` (if present) is valid JSON so a broken build or config never bricks `ghostd`:
+
+```sh
+bin=$(systemctl --user show ghostd.service -p ExecStart --value | sed -n 's/.*path=\([^ ;]*\).*/\1/p')
+test -x "$bin" && "$bin" --version
+cfg=${GHOSTD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ghost/config.json}
+[ ! -f "$cfg" ] || jq empty "$cfg"
+```
+
 A plain `systemctl --user restart ghostd` kills the ghost's own parent turn. Schedule the restart via a transient `systemd-run --user` unit (exact command in `ghost help self`) whose description records the reason. Finish the turn and tell the owner first (restarting aborts any running turn). Use a dedicated clone so shared-tree peer edits are not deployed accidentally.
 
 ## Verify
@@ -48,7 +57,7 @@ systemctl --user status ghostd
 ghost status
 ```
 
-`ghost status` reports commit, checkout root (or packaged), start time, and `restart needed` whenever the binary on disk has a newer ctime than `startedAt` (dev builds share a version string, so `restart needed` is the real signal).
+`ghost status` reports commit, checkout root (or packaged), start time, `restart needed` whenever the binary on disk has a newer ctime than `startedAt` (dev builds share a version string, so `restart needed` is the real signal), any non-zero `systemd` restart/failure counters (`NRestarts`, `Result`, `ExecMainStatus`), and any recent web `client errors`. Check that none of those warnings appear after a restart.
 
 ## Canary before adopting
 

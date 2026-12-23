@@ -733,6 +733,127 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
 }
 
+/// Parsed crash/restart counters from `systemctl --user show ghostd.service -p NRestarts,Result,ExecMainStatus`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SystemdServiceState {
+    pub restarts: u64,
+    pub result: String,
+    pub exec_main_status: i32,
+}
+
+impl SystemdServiceState {
+    pub fn has_warning(&self) -> bool {
+        self.restarts > 0 || self.result != "success" || self.exec_main_status != 0
+    }
+
+    pub fn warning_summary(&self) -> Option<String> {
+        if !self.has_warning() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if self.restarts > 0 {
+            parts.push(format!("{} {}", self.restarts, if self.restarts == 1 { "restart" } else { "restarts" }));
+        }
+        if self.result != "success" {
+            parts.push(format!("result {}", self.result));
+        }
+        if self.exec_main_status != 0 {
+            parts.push(format!("last exit {}", self.exec_main_status));
+        }
+        Some(format!("ghostd.service warning ({}); inspect `journalctl --user -t ghostd`", parts.join(", ")))
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("unit".to_string(), json!("ghostd.service"));
+        obj.insert("restarts".to_string(), json!(self.restarts));
+        obj.insert("result".to_string(), json!(self.result));
+        obj.insert("execMainStatus".to_string(), json!(self.exec_main_status));
+        obj.insert("warning".to_string(), json!(self.has_warning()));
+        if let Some(message) = self.warning_summary() {
+            obj.insert("message".to_string(), json!(message));
+        }
+        Value::Object(obj)
+    }
+}
+
+/// Pure parser for `systemctl --user show ghostd.service -p LoadState,NRestarts,Result,ExecMainStatus` (`key=value` lines).
+pub(crate) fn parse_systemd_show(output: &str) -> Option<SystemdServiceState> {
+    let mut restarts = None;
+    let mut result = None;
+    let mut exec_main_status = None;
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = line.split_once('=')?;
+        match key {
+            "LoadState" if value == "not-found" => return None,
+            "NRestarts" => restarts = Some(value.parse::<u64>().ok()?),
+            "Result" if !value.is_empty() => result = Some(value.to_string()),
+            "ExecMainStatus" => exec_main_status = Some(value.parse::<i32>().ok()?),
+            _ => {}
+        }
+    }
+    Some(SystemdServiceState { restarts: restarts?, result: result?, exec_main_status: exec_main_status? })
+}
+
+/// Best-effort local probe of `ghostd.service` crash/restart counters. Degrades silently to `None`
+/// whenever `systemctl`, the unit, or a user systemd bus is unavailable (e.g. scratch/CI environments).
+fn probe_systemd_service(env: &crate::env::Env) -> Option<SystemdServiceState> {
+    let res = crate::process::run_command(
+        "systemctl",
+        &["--user", "show", "ghostd.service", "-p", "LoadState,NRestarts,Result,ExecMainStatus"],
+        env,
+        std::time::Duration::from_secs(2),
+    )
+    .ok()?;
+    if res.code != 0 {
+        return None;
+    }
+    parse_systemd_show(&res.stdout)
+}
+
+fn single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Concise summary line for `GET /api/status`'s `clientErrors` field when `count > 0`.
+pub(crate) fn format_client_errors(client_errors: &Value) -> Option<String> {
+    let count = client_errors.get("count").and_then(Value::as_u64).unwrap_or(0);
+    if count == 0 {
+        return None;
+    }
+    let label = if count == 1 { "1 recent".to_string() } else { format!("{count} recent") };
+    let newest = client_errors.get("recent").and_then(Value::as_array).and_then(|arr| {
+        arr.iter()
+            .enumerate()
+            .max_by_key(|(idx, item)| {
+                let ts = item.get("lastSeen").and_then(Value::as_str).and_then(crate::clock::parse_rfc3339).unwrap_or(i64::MIN);
+                (ts, *idx)
+            })
+            .map(|(_, item)| item)
+    });
+    let Some(err) = newest else {
+        return Some(label);
+    };
+    let kind = err.get("kind").and_then(Value::as_str).map(single_line).filter(|s| !s.is_empty()).unwrap_or_else(|| "error".to_string());
+    let message = err.get("message").and_then(Value::as_str).map(single_line).filter(|s| !s.is_empty());
+    let frame = err.get("frame").and_then(Value::as_str).map(single_line).filter(|s| !s.is_empty());
+    let mut detail = kind;
+    if let Some(msg) = message {
+        detail.push_str(": ");
+        detail.push_str(&msg);
+    }
+    if let Some(frame) = frame {
+        detail.push_str(" (");
+        detail.push_str(&frame);
+        detail.push(')');
+    }
+    Some(format!("{label}; newest: {detail}"))
+}
+
 fn conversation_summary_line(conversation: &Value, now: i64) -> String {
     let mut said = match conversation.get("messageCount").and_then(Value::as_u64).unwrap_or(0) {
         0 => vec!["empty".to_string()],
@@ -787,6 +908,8 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
     let client = ctx.client()?;
     let (base_url, token_file) = (client.base_url(), client.token_path().map(|path| path.display().to_string()));
     let machine = client.machine().map(str::to_string);
+    let systemd = if machine.is_none() { probe_systemd_service(ctx.runtime.env) } else { None };
+    let client_errors = daemon.get("clientErrors").cloned();
     let version = crate::VERSION;
     let mut result = Map::new();
     let fields = [
@@ -805,6 +928,8 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         ("source", daemon.get("source").cloned()),
         ("daemonStartedAt", daemon.get("startedAt").cloned()),
         ("restartNeeded", daemon.get("restartNeeded").cloned()),
+        ("systemd", systemd.as_ref().map(SystemdServiceState::to_json)),
+        ("clientErrors", client_errors.clone()),
         ("remote", Some(remote.clone())),
         ("conversation", Some(conversation.clone())),
     ];
@@ -850,6 +975,12 @@ pub fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         // The code changed under a running daemon: what is on disk is not what answers.
         if daemon["restartNeeded"] == true {
             lines.push(format!("restart needed code on disk is newer than this daemon (ghost help self){there}"));
+        }
+        if let Some(warning) = systemd.as_ref().and_then(SystemdServiceState::warning_summary) {
+            lines.push(format!("systemd        {warning}"));
+        }
+        if let Some(summary) = client_errors.as_ref().and_then(format_client_errors) {
+            lines.push(format!("client errors  {summary}{there}"));
         }
         // Remote access is Tailscale Serve, the owner's to turn on: off names the command, on the app's link to this machine.
         let state = text(&remote["state"]);
@@ -1196,4 +1327,213 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
         None => Rendered::Both { human: sentence, quiet: format!("{}\n", body["model"]["where"].as_str().unwrap_or("none")) },
     });
     Ok(EXIT_SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{CliRuntime, Stdin, ghost_cli};
+    use crate::env::Env;
+    use crate::http::{Request, Responder, Server};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn parses_systemd_show_output_and_detects_restart_or_crash_warnings() {
+        let clean = parse_systemd_show("NRestarts=0\nResult=success\nExecMainStatus=0\n").unwrap();
+        assert_eq!(clean, SystemdServiceState { restarts: 0, result: "success".into(), exec_main_status: 0 });
+        assert!(!clean.has_warning());
+        assert_eq!(clean.warning_summary(), None);
+        assert_eq!(clean.to_json()["warning"], json!(false));
+        assert!(clean.to_json().get("message").is_none());
+
+        let restarted = parse_systemd_show("NRestarts=1\nResult=success\nExecMainStatus=0\n").unwrap();
+        assert!(restarted.has_warning());
+        assert_eq!(restarted.warning_summary().as_deref(), Some("ghostd.service warning (1 restart); inspect `journalctl --user -t ghostd`"));
+
+        let crashed = parse_systemd_show("ExecMainStatus=139\nResult=core-dump\nNRestarts=3\n").unwrap();
+        assert!(crashed.has_warning());
+        let msg = crashed.warning_summary().unwrap();
+        assert!(msg.contains("3 restarts") && msg.contains("result core-dump") && msg.contains("last exit 139"), "{msg}");
+        assert_eq!(crashed.to_json()["warning"], json!(true));
+        assert_eq!(crashed.to_json()["message"], json!(msg));
+
+        let non_zero_exit = parse_systemd_show("NRestarts=0\nResult=exit-code\nExecMainStatus=2\n").unwrap();
+        assert!(non_zero_exit.has_warning());
+        let exit_msg = non_zero_exit.warning_summary().unwrap();
+        assert!(exit_msg.contains("result exit-code") && exit_msg.contains("last exit 2"), "{exit_msg}");
+
+        // Incomplete, unloaded, or malformed outputs degrade cleanly to `None`.
+        for bad in [
+            "",
+            "LoadState=not-found\nNRestarts=0\nResult=success\nExecMainStatus=0\n",
+            "NRestarts=0\nResult=success\n",
+            "NRestarts=abc\nResult=success\nExecMainStatus=0\n",
+            "Result=\nNRestarts=0\nExecMainStatus=0\n",
+            "not kv",
+        ] {
+            assert_eq!(parse_systemd_show(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn formats_client_errors_picking_newest_by_last_seen_and_hiding_zero_count() {
+        assert_eq!(format_client_errors(&json!({ "count": 0, "recent": [] })), None);
+        assert_eq!(format_client_errors(&json!({})), None);
+        assert_eq!(format_client_errors(&json!({ "count": 1, "recent": [] })).as_deref(), Some("1 recent"));
+
+        let payload = json!({
+            "count": 3,
+            "recent": [
+                {
+                    "kind": "unhandledrejection",
+                    "message": "Network timeout",
+                    "frame": "at fetch (net.js:42:5)",
+                    "count": 1,
+                    "lastSeen": "2026-12-23T10:00:00Z"
+                },
+                {
+                    "kind": "error",
+                    "message": "TypeError: x is null\nextra line",
+                    "frame": "at draw (app.js:990:12)",
+                    "count": 2,
+                    "lastSeen": "2026-12-23T10:05:00Z"
+                },
+                {
+                    "kind": "error",
+                    "message": "Older error",
+                    "frame": "at boot (app.js:12:1)",
+                    "count": 1,
+                    "lastSeen": "2026-12-23T09:55:00Z"
+                }
+            ]
+        });
+        assert_eq!(
+            format_client_errors(&payload).as_deref(),
+            Some("3 recent; newest: error: TypeError: x is null extra line (at draw (app.js:990:12))")
+        );
+    }
+
+    #[test]
+    fn status_surfaces_client_errors_and_systemd_warning_and_degrades_when_systemctl_unavailable() {
+        let status_body = json!({
+            "version": "0.24.0",
+            "source": { "commit": "abc123", "root": null },
+            "startedAt": "2026-12-23T10:00:00.000Z",
+            "restartNeeded": false,
+            "clientErrors": {
+                "count": 2,
+                "recent": [{
+                    "kind": "error",
+                    "message": "TypeError: boom",
+                    "frame": "at render (app.js:10:2)",
+                    "count": 2,
+                    "lastSeen": "2026-12-23T10:05:00.000Z"
+                }]
+            }
+        });
+        let status_srv = status_body.clone();
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), move |req: Request, res: Responder| match req.path.as_str() {
+            "/api/ghost" => res.json(200, &json!({ "owner": "dous", "machine": "casper", "model": { "where": "local", "name": "qwen" } })),
+            "/api/remote" => res.json(200, &json!({ "state": "off", "app": { "origin": "https://summonghost.com", "url": null } })),
+            "/api/status" => res.json(200, &status_srv),
+            "/api/conversation" => res.json(200, &json!({ "messageCount": 0, "unread": false, "running": false, "question": null })),
+            _ => res.json(404, &json!({ "error": { "code": "not_found", "message": "not found" } })),
+        })
+        .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("ghost-status-health-{}", crate::random::uuid()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let token_file = dir.join("api-token");
+        std::fs::write(&token_file, format!("{}\n", "a".repeat(64))).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let run_status = |args: &[&str], env: &Env| -> (i32, String, String) {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let runtime = CliRuntime {
+                env,
+                home: &dir,
+                stdout: &mut out,
+                stderr: &mut err,
+                stdin: Stdin { reader: Box::new(std::io::empty()), is_tty: true },
+                stdout_is_tty: false,
+            };
+            let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let code = ghost_cli(&argv, runtime);
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+
+        let mut base_env = Env::new();
+        base_env.insert("GHOSTD_PORT".into(), server.address.port().to_string());
+        base_env.insert("GHOSTD_CONFIG".into(), dir.join("config.json").display().to_string());
+        base_env.insert("GHOSTD_API_TOKEN_FILE".into(), token_file.display().to_string());
+        base_env.insert("HOME".into(), dir.display().to_string());
+
+        // 1. Missing `systemctl` (no PATH): succeeds, shows client errors, omits `systemd`.
+        let (code, human, stderr) = run_status(&["status"], &base_env);
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert!(human.contains("client errors  2 recent; newest: error: TypeError: boom (at render (app.js:10:2))\n"), "{human}");
+        assert!(!human.contains("systemd        "), "{human}");
+        let (jcode, jout, _) = run_status(&["status", "--json"], &base_env);
+        assert_eq!(jcode, 0);
+        let parsed: Value = serde_json::from_str(&jout).unwrap();
+        assert_eq!(parsed["clientErrors"], status_body["clientErrors"]);
+        assert!(parsed.get("systemd").is_none());
+
+        // 2. Fake `systemctl` reporting restarts + crash surfaces warning in human & `--json`.
+        let systemctl = bin.join("systemctl");
+        std::fs::write(&systemctl, "#!/bin/sh\nprintf 'NRestarts=2\\nResult=exit-code\\nExecMainStatus=1\\n'\n").unwrap();
+        std::fs::set_permissions(&systemctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut with_bin = base_env.clone();
+        with_bin.insert("PATH".into(), bin.display().to_string());
+
+        let (code, human, stderr) = run_status(&["status"], &with_bin);
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert!(
+            human.contains(
+                "systemd        ghostd.service warning (2 restarts, result exit-code, last exit 1); inspect `journalctl --user -t ghostd`\n"
+            ),
+            "{human}"
+        );
+        let (_, jout, _) = run_status(&["status", "--json"], &with_bin);
+        let parsed: Value = serde_json::from_str(&jout).unwrap();
+        assert_eq!(parsed["systemd"]["restarts"], json!(2));
+        assert_eq!(parsed["systemd"]["result"], json!("exit-code"));
+        assert_eq!(parsed["systemd"]["execMainStatus"], json!(1));
+        assert_eq!(parsed["systemd"]["warning"], json!(true));
+        assert!(parsed["systemd"]["message"].as_str().unwrap().contains("2 restarts"));
+
+        // 3. Fake `systemctl` failing (e.g. no user systemd bus in CI) degrades silently to `None`.
+        std::fs::write(&systemctl, "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n").unwrap();
+        let (code, human, stderr) = run_status(&["status"], &with_bin);
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert!(!human.contains("systemd        "), "{human}");
+        let (_, jout, _) = run_status(&["status", "--json"], &with_bin);
+        let parsed: Value = serde_json::from_str(&jout).unwrap();
+        assert!(parsed.get("systemd").is_none());
+
+        // 4. Healthy `systemctl` emits no human warning line, but keeps structured `warning: false` in `--json`.
+        std::fs::write(&systemctl, "#!/bin/sh\nprintf 'LoadState=loaded\\nNRestarts=0\\nResult=success\\nExecMainStatus=0\\n'\n").unwrap();
+        let (code, human, stderr) = run_status(&["status"], &with_bin);
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert!(!human.contains("systemd        "), "{human}");
+        let (_, jout, _) = run_status(&["status", "--json"], &with_bin);
+        let parsed: Value = serde_json::from_str(&jout).unwrap();
+        assert_eq!(parsed["systemd"]["warning"], json!(false));
+
+        // 5. Remote ghost (`GHOST_AT`) skips local `systemctl` probe and qualifies `client errors` with machine name.
+        std::fs::write(&systemctl, "#!/bin/sh\nprintf 'NRestarts=9\\nResult=exit-code\\nExecMainStatus=1\\n'\n").unwrap();
+        let mut remote_env = with_bin.clone();
+        remote_env.insert("GHOST_AT".into(), format!("http://127.0.0.1:{}", server.address.port()));
+        let (code, human, stderr) = run_status(&["status"], &remote_env);
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        assert!(human.contains("client errors  2 recent; newest: error: TypeError: boom (at render (app.js:10:2)) (on 127.0.0.1)\n"), "{human}");
+        assert!(!human.contains("systemd        "), "{human}");
+        let (_, jout, _) = run_status(&["status", "--json"], &remote_env);
+        let parsed: Value = serde_json::from_str(&jout).unwrap();
+        assert!(parsed.get("systemd").is_none());
+
+        server.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
