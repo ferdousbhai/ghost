@@ -1,7 +1,7 @@
 name: Native packages
 on:
   push:
-    branches: [master]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read

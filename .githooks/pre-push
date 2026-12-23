@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# A master push runs the whole gate unless this exact tree already passed it
+# A main push runs the whole gate unless this exact tree already passed it
 # (`.githooks/verify`). Branches push freely.
 set -euo pipefail
 hooks="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 while read -r _local_ref local_sha remote_ref _remote_sha; do
-  [[ "$remote_ref" == refs/heads/master ]] || continue
+  [[ "$remote_ref" == refs/heads/main ]] || continue
   if "$hooks/verify" --check "$local_sha"; then
     printf 'pre-push: this tree already passed the gate\n' >&2
     continue
@@ -14,6 +14,6 @@ while read -r _local_ref local_sha remote_ref _remote_sha; do
     printf 'pre-push: %s is not checked out; check it out and run `.githooks/verify` first\n' "$local_sha" >&2
     exit 1
   fi
-  printf 'pre-push: running the gate before master takes this push\n' >&2
+  printf 'pre-push: running the gate before main takes this push\n' >&2
   "$hooks/verify"
 done

@@ -175,7 +175,7 @@ run "0.8.1-1" "0.8.1-1" "" tamper-recipe
 # release's install.sh by its version, with the SHA-256 it must have. No page
 # pipes a download into a shell. Each pinned version's SHA-256 must match that
 # released tag's install.sh (or this tree's when the tag has not been cut yet),
-# so edits to install.sh on master do not break the live install command ahead
+# so edits to install.sh on main do not break the live install command ahead
 # of a release. publish.sh refuses a release whose docs do not pin its install.sh.
 pkg_version="$(bash packaging/release/verify-release-version.sh .)"
 has_git=0

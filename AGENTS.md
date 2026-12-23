@@ -23,7 +23,7 @@ Native Rust daemon (`ghostd`), CLI (`ghost`), GTK4 layer-shell bar (`ghost-bar`)
 
 1. **Never touch the live install**: never test against `~/.local/share/ghost`, port `7717`, or the owner's desktop. Use scratch homes and `packages/bar/dev/qa.sh` (private Broadway display). Live deploy/canary steps live in [docs/self-maintenance.md](docs/self-maintenance.md).
 2. **Never kill by pattern**: never run `pkill -f` or `pgrep | kill`. Multiple agent sessions share this checkout; kill only exact PIDs captured at spawn.
-3. **Never run `git stash`**: shared checkout. Commit directly to `master` (no task PRs unless asked). Clean up any worktrees after use.
+3. **Never run `git stash`**: shared checkout. Commit directly to `main` (no task PRs unless asked). Clean up any worktrees after use.
 4. **Hit every surface**: check daemon API, `ghost` CLI, `ghost-bar`, `packages/plugin`, `packages/web`, and model tools. Update `help_topics.rs` / `prompt_policy.rs` in the same commit. Every byte of `prompt_policy.rs` is paid on every turn; justify any budget-test increase in the commit message.
 5. **Security & remote boundary**: `ghostd` binds `127.0.0.1` only and serves no HTML. Every `/api/*` route requires either the `0600` bearer token (refused whenever a web `Origin` is present) or verified Tailscale Serve identity (`remote.apps` allowlist; `[]` blocks web origins). Never scrape credentials or log secrets/private payloads.
 6. **Privacy & Documents**: never scan, index, or auto-inject `Notes/`; uninstalling Ghost or running `ghost new --yes` never touches Documents (`ghost new --yes` archives `.conversation.jsonl` to `archive/` before trashing `conversation/`). Privacy-split local/cloud routing requires a **local** decision model (`!cloud`); `local`-routed lane summaries and `<for-you>`/`<inbox>` never enter privacy-split `cloud` turns, and `local` lanes never escalate to cloud.
@@ -42,4 +42,4 @@ bash packages/bar/dev/qa.sh
 bash packages/web/check.sh
 ```
 
-Enable the repo hook once per clone: `git config core.hooksPath .githooks`. Pushing to `master` requires `.githooks/verify` to have passed on that exact clean commit tree (format, clippy, release build, tests, bar QA, web check, packaging checks). Run `.githooks/verify` right after committing so `git push` is instant; never bypass with `--no-verify`. Record any flaky test from `.git/ghost-verify-last.log` before re-running.
+Enable the repo hook once per clone: `git config core.hooksPath .githooks`. Pushing to `main` requires `.githooks/verify` to have passed on that exact clean commit tree (format, clippy, release build, tests, bar QA, web check, packaging checks). Run `.githooks/verify` right after committing so `git push` is instant; never bypass with `--no-verify`. Record any flaky test from `.git/ghost-verify-last.log` before re-running.

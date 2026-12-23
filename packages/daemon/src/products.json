@@ -9,7 +9,7 @@
       "cli": "ghost",
       "install": "omarchy pkg add ghost",
       "host": true,
-      "note": "then follow [getting started](https://github.com/ferdousbhai/ghost/blob/master/docs/getting-started.md) to enable it"
+      "note": "then follow [getting started](https://github.com/ferdousbhai/ghost/blob/main/docs/getting-started.md) to enable it"
     },
     {
       "id": "for-you",

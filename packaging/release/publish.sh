@@ -32,8 +32,8 @@ out="$script_root/out"
 tag="v$version"
 
 cd -- "$source_root"
-[[ "$(git rev-parse --abbrev-ref HEAD)" == master ]] || {
-  printf 'release from master, not %s\n' "$(git rev-parse --abbrev-ref HEAD)" >&2
+[[ "$(git rev-parse --abbrev-ref HEAD)" == main ]] || {
+  printf 'release from main, not %s\n' "$(git rev-parse --abbrev-ref HEAD)" >&2
   exit 1
 }
 [[ -z "$(git status --porcelain)" ]] || {
@@ -74,13 +74,13 @@ if [[ "$current" != "$version" ]]; then
   printf 'bumped %s -> %s\n' "$current" "$version"
 fi
 if (( ! dry_run )); then
-  git fetch -q origin master
-  if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/master)" ]]; then
-    git merge-base --is-ancestor origin/master HEAD || {
-      printf 'HEAD has diverged from origin/master; pull first\n' >&2
+  git fetch -q origin main
+  if [[ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]]; then
+    git merge-base --is-ancestor origin/main HEAD || {
+      printf 'HEAD has diverged from origin/main; pull first\n' >&2
       exit 1
     }
-    git push origin master # the pre-push hook runs the gate
+    git push origin main # the pre-push hook runs the gate
   fi
 fi
 commit="$(git rev-parse 'HEAD^{commit}')"
