@@ -139,7 +139,15 @@ fn get(port: u16, target: &str, token: Option<&str>) -> (u16, Value) {
 #[test]
 fn starts_serves_the_ghost_and_stops_cleanly_on_sigterm() {
     let scratch = Scratch::new();
-    let mut daemon = Daemon::spawn(scratch.ghostd(&["--port", "0"]));
+    let notify_path = scratch.0.join("notify.sock");
+    let notify_rx = std::os::unix::net::UnixDatagram::bind(&notify_path).unwrap();
+    notify_rx.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut cmd = scratch.ghostd(&["--port", "0"]);
+    cmd.env("NOTIFY_SOCKET", &notify_path);
+    let mut daemon = Daemon::spawn(cmd);
+    let mut buf = [0u8; 64];
+    let n = notify_rx.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"READY=1");
     let listening = daemon.wait_for("listening");
     let url = listening["url"].as_str().unwrap();
     let port: u16 = url.strip_prefix("http://127.0.0.1:").unwrap().parse().unwrap();
@@ -165,6 +173,8 @@ fn starts_serves_the_ghost_and_stops_cleanly_on_sigterm() {
     assert_eq!(get(port, "/api/ghost", Some(&"0".repeat(64))).0, 401);
 
     daemon.signal(libc::SIGTERM);
+    let n = notify_rx.recv(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"STOPPING=1");
     assert_eq!(daemon.exit_code(), Some(0), "{}", daemon.seen.join("\n"));
     let said = |message: &str| daemon.seen.iter().position(|line| line.contains(&format!(" ghostd: {message}")));
     let (down, stopped) = (said("shutting down {\"signal\":\"SIGTERM\"}").expect("shutting down"), said("stopped").expect("stopped"));

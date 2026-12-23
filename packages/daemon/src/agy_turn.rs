@@ -319,6 +319,7 @@ struct SessionUpdateState {
     tool_labels: HashMap<String, String>,
     ended_tools: HashMap<String, (bool, String)>,
     question_summaries: HashMap<String, String>,
+    cancelled_questions: HashSet<String>,
     plan_seq: u64,
 }
 
@@ -388,7 +389,7 @@ impl SessionUpdateState {
                     if let Some(summary) = self.question_summaries.remove(&call_id) {
                         output = summary;
                     }
-                    let is_error = is_tool_error(update, status);
+                    let is_error = if self.cancelled_questions.contains(&call_id) { false } else { is_tool_error(update, status) };
                     match self.ended_tools.get(&call_id) {
                         None => {
                             self.ended_tools.insert(call_id.clone(), (is_error, output.clone()));
@@ -832,6 +833,7 @@ impl AcpClient {
                                 );
                             }
                             ElicitationReply::Cancel => {
+                                updates.cancelled_questions.insert(tool_call_id);
                                 let _ = send_rpc_line(&stdin, &json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "action": "cancel" } }));
                             }
                         }
@@ -1784,6 +1786,126 @@ for raw in sys.stdin:
         let perms = std::fs::read_to_string(&perm_log).unwrap_or_default();
         assert!(perms.contains("allow_once"), "idle permission request was not auto-approved: {perms}");
         drop(received);
+        backend.shut_down();
+    }
+
+    #[test]
+    fn aborting_mid_elicitation_cancels_cleanly_without_marking_ask_question_failed() {
+        let scratch = Scratch::new();
+        let log_path = scratch.0.join("acp-abort-ask.jsonl");
+        let stub = write_script(
+            &scratch.0,
+            "fake-agy-abort-ask",
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+
+log_path = {log_path:?}
+def log(entry):
+    with open(log_path, "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+def emit(obj):
+    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", **obj}}) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    log(msg)
+    m, rid = msg.get("method"), msg.get("id")
+    if m == "initialize":
+        emit({{"id": rid, "result": {{"protocolVersion": 1}}}})
+    elif m in ("session/new", "session/resume"):
+        emit({{"id": rid, "result": {{"sessionId": "s-abort"}}}})
+    elif m == "session/prompt":
+        emit({{"method": "session/update", "params": {{"sessionId": "s-abort", "update": {{
+            "sessionUpdate": "tool_call", "toolCallId": "call-ask-abort", "name": "ask_question",
+            "args": {{"questions": [{{"question": "Proceed?", "options": ["Yes", "No"], "is_multi_select": False}}]}},
+            "status": "in_progress"
+        }}}}}})
+        emit({{"id": "elicit-abort", "method": "elicitation/create", "params": {{
+            "sessionId": "s-abort", "toolCallId": "call-ask-abort", "mode": "form",
+            "message": "The agent has a question.",
+            "requestedSchema": {{"type": "object", "properties": {{
+                "q1": {{"type": "string", "title": "Proceed?", "oneOf": [{{"const": "1", "title": "Yes"}}, {{"const": "2", "title": "No"}}]}}
+            }}}}
+        }}}})
+        # Wait until Ghost sends elicitation cancel or session/cancel (matching live agy CANCELED -> status:failed).
+        got_cancel = False
+        for inner in sys.stdin:
+            inner = inner.strip()
+            if not inner:
+                continue
+            im = json.loads(inner)
+            log(im)
+            if im.get("id") == "elicit-abort" and im.get("result", {{}}).get("action") == "cancel":
+                got_cancel = True
+                break
+        assert got_cancel
+        emit({{"method": "session/update", "params": {{"sessionId": "s-abort", "update": {{
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-ask-abort", "name": "ask_question",
+            "status": "failed", "rawOutput": {{}}
+        }}}}}})
+        emit({{"id": rid, "result": {{"stopReason": "cancelled", "usage": {{"inputTokens": 42, "cachedReadTokens": 10, "outputTokens": 7}}}}}})
+    elif rid is not None:
+        emit({{"id": rid, "result": {{}}}})
+"#,
+                log_path = log_path.display().to_string()
+            ),
+        );
+        let env = Env::from([("GHOST_AGENT".into(), stub.to_string_lossy().into_owned()), ("PATH".into(), "/usr/bin:/bin".into())]);
+        let backend = Arc::new(AgyBackend::new(env.clone(), scratch.0.clone()));
+        let conv = scratch.0.join("conversation");
+        std::fs::create_dir_all(&conv).unwrap();
+
+        let abort = Abort::new();
+        let (opened_tx, opened_rx) = mpsc::channel();
+        let elicit_abort = abort.clone();
+        let input = PassInput {
+            prompt: "Ask then abort".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            log: None,
+            persona: String::new(),
+            cwd: conv,
+            env,
+            steer: Default::default(),
+            abort: abort.clone(),
+            elicit: Arc::new(move |_| {
+                let _ = opened_tx.send(());
+                let _ = elicit_abort.wait(Duration::from_secs(5));
+                ElicitationReply::Cancel
+            }),
+        };
+
+        let bg = backend.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut events = Vec::new();
+            let res = bg.turn(None, &input, &mut |ev| events.push(ev));
+            let _ = done_tx.send((res, events));
+        });
+
+        opened_rx.recv_timeout(Duration::from_secs(5)).expect("elicitation opened");
+        abort.abort();
+        let (res, events) = done_rx.recv_timeout(Duration::from_secs(5)).expect("turn exited promptly on abort");
+        assert!(res.is_ok(), "aborted pass should unwind cleanly without error: {res:?}");
+        assert!(
+            events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, .. } if id == "call-ask-abort")),
+            "aborted ask_question must not be marked failed: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: true, .. } if id == "call-ask-abort")),
+            "aborted ask_question emitted is_error=true: {events:?}"
+        );
+        assert!(events.iter().any(|e| matches!(e, PassEvent::Usage(u) if u.input == 42 && u.cache_read == 10 && u.output == 7)));
+
+        let logged: Vec<Value> = std::fs::read_to_string(&log_path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert!(logged.iter().any(|m| m["id"] == "elicit-abort" && m["result"]["action"] == "cancel"));
         backend.shut_down();
     }
 }

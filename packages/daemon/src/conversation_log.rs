@@ -1167,6 +1167,12 @@ fn prompt_title(text: &str) -> Option<String> {
     Some(if text::len(&raw) > 60 { format!("{}…", text::prefix(&raw, 59).trim_end()) } else { raw })
 }
 
+/// Whether an assistant error string represents an aborted turn or command
+/// (manual Stop or daemon shutdown) rather than an unexpected model/runtime failure.
+pub(crate) fn is_aborted_error(error: &str) -> bool {
+    error.starts_with("Turn aborted") || error.starts_with("Command aborted")
+}
+
 impl LogState {
     pub fn observe(&mut self, entry: &LogEntry) {
         self.message_count += message_count(entry);
@@ -1197,7 +1203,7 @@ impl LogState {
                     lane.updated_at = at.clone();
                     lane.last_assistant_at = Some(at.clone());
                 }
-                lane.failed = error.as_deref().is_some_and(|e| e != "Turn aborted." && e != "Command aborted.");
+                lane.failed = error.as_deref().is_some_and(|e| !is_aborted_error(e));
                 let reply_line = error
                     .as_deref()
                     .and_then(|e| first_line(e.split('\n')))

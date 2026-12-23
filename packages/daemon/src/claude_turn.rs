@@ -459,6 +459,7 @@ struct ClaudeStreamState {
     ended_tools: HashSet<String>,
     last_ask_id: Option<String>,
     question_summaries: HashMap<String, String>,
+    cancelled_questions: HashSet<String>,
     task_labels: HashMap<String, String>,
     streamed_text_in_msg: bool,
 }
@@ -652,7 +653,7 @@ impl ClaudeStreamState {
                         if id.is_empty() || !self.started_tools.contains(&id) || !self.ended_tools.insert(id.clone()) {
                             continue;
                         }
-                        let is_error = item["is_error"].as_bool().unwrap_or(false);
+                        let is_error = if self.cancelled_questions.remove(&id) { false } else { item["is_error"].as_bool().unwrap_or(false) };
                         let mut output = extract_tool_result_text(&item["content"]);
                         if let Some(summary) = self.question_summaries.remove(&id) {
                             output = summary;
@@ -1058,6 +1059,7 @@ impl ClaudeClient {
                                         );
                                     }
                                     ElicitationReply::Cancel => {
+                                        stream.cancelled_questions.insert(call_id);
                                         let _ = write_ndjson_line(
                                             &stdin,
                                             "claude",
@@ -1118,6 +1120,7 @@ impl ClaudeClient {
                                     );
                                 }
                                 ElicitationReply::Cancel => {
+                                    stream.cancelled_questions.insert(call_id);
                                     let _ = write_ndjson_line(
                                         &stdin,
                                         "claude",
@@ -1931,5 +1934,34 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(second_text, "Second turn clean.");
         backend.shut_down();
+    }
+
+    #[test]
+    fn cancelled_ask_question_tool_result_is_not_marked_failed() {
+        let mut state = ClaudeStreamState::for_turn(1);
+        let mut events = Vec::new();
+        state.handle_message(
+            &json!({
+                "type": "assistant",
+                "message": { "content": [
+                    { "type": "tool_use", "id": "tu-ask", "name": "AskUserQuestion", "input": { "questions": [{ "question": "Proceed?" }] } },
+                    { "type": "tool_use", "id": "tu-bash", "name": "Bash", "input": { "command": "false" } }
+                ] }
+            }),
+            &mut |ev| events.push(ev),
+        );
+        state.cancelled_questions.insert("tu-ask".to_string());
+        state.handle_message(
+            &json!({
+                "type": "user",
+                "message": { "content": [
+                    { "type": "tool_result", "tool_use_id": "tu-ask", "is_error": true, "content": "Owner cancelled the question." },
+                    { "type": "tool_result", "tool_use_id": "tu-bash", "is_error": true, "content": "exit 1" }
+                ] }
+            }),
+            &mut |ev| events.push(ev),
+        );
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: false, .. } if id == "tu-ask")));
+        assert!(events.iter().any(|e| matches!(e, PassEvent::ToolEnd { id, is_error: true, .. } if id == "tu-bash")));
     }
 }

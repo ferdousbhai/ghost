@@ -563,3 +563,20 @@ fn direct_deserializer_handles_all_variants_and_lenient_edge_cases() {
     assert_eq!(also[0].id, "n1");
     assert!(matches!(arcs[4].as_ref(), LogEntry::Assistant { content, .. } if content.is_empty()));
 }
+
+#[test]
+fn aborted_turn_variants_do_not_mark_lane_failed() {
+    let mut state = LogState::default();
+    for msg in ["Turn aborted.", "Command aborted.", "Turn aborted (ghostd stopped).", "Turn aborted while waiting for your answer (ghostd stopped)."]
+    {
+        state.observe(&LogEntry::Assistant { at: AT.to_string(), content: Vec::new(), error: Some(msg.to_string()), lane: None });
+        assert!(!state.lanes["main"].failed, "{msg} should not mark lane failed");
+    }
+    state.observe(&LogEntry::Assistant {
+        at: AT.to_string(),
+        content: Vec::new(),
+        error: Some("API Error: upstream timeout".to_string()),
+        lane: None,
+    });
+    assert!(state.lanes["main"].failed);
+}

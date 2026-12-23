@@ -82,12 +82,45 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 /// a `--port`, `--config`, or `--home` flag is otherwise invisible to them,
 /// and they would address the default daemon.
 fn daemon_env(config: &DaemonConfig, mut env: Env) -> Env {
+    // Strip systemd's notify socket so spawned agent/shell children never inherit it.
+    env.remove("NOTIFY_SOCKET");
     env.insert("GHOSTD_PORT".into(), config.port.to_string());
     env.insert("GHOSTD_CONFIG".into(), config.config_path.to_string_lossy().into_owned());
     env.insert("GHOST_HOME".into(), config.home.to_string_lossy().into_owned());
     // This machine's ghost, even where the owner's `ghost` command and bar are set to one on another machine.
     env.insert("GHOST_AT".into(), "local".into());
     env
+}
+
+/// Send a systemd `sd_notify(3)` readiness/stopping datagram over `NOTIFY_SOCKET`
+/// using pure stdlib Unix datagrams (zero third-party dependencies). No-op when unset.
+fn notify_systemd(socket: Option<&str>, state: &str) -> bool {
+    let Some(raw) = socket.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(sock) = std::os::unix::net::UnixDatagram::unbound() else {
+        return false;
+    };
+    let _ = sock.set_nonblocking(true);
+    if let Some(abstract_name) = raw.strip_prefix('@') {
+        if abstract_name.is_empty() {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            if let Ok(addr) = std::os::unix::net::SocketAddr::from_abstract_name(abstract_name.as_bytes()) {
+                return sock.send_to_addr(state.as_bytes(), &addr).is_ok();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = abstract_name;
+        return false;
+    }
+    if raw.starts_with('/') {
+        return sock.send_to(state.as_bytes(), raw).is_ok();
+    }
+    false
 }
 
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
@@ -182,6 +215,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
             }
         }
     }
+    let notify_socket = process_env.get("NOTIFY_SOCKET").cloned();
     let env = daemon_env(&config, process_env);
     // What is running: the source checkout behind this process, if it has one.
     let running_source = resolve_running_source(crate::VERSION, &running_executable(), &env);
@@ -250,10 +284,12 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         }
     };
     logger.info("listening", summary);
+    notify_systemd(notify_socket.as_deref(), "READY=1");
     // Stop accepting work, abort the running turn, and close
     // everything. A second signal ends the process outright; systemd's
     // `TimeoutStopSec` (contrib/ghostd.service) is longer than the whole stop can take.
     let signal = shutdown.wait();
+    notify_systemd(notify_socket.as_deref(), "STOPPING=1");
     logger.info("shutting down", json!({ "signal": signal }));
     listening.close();
     host.shut_down();
@@ -342,6 +378,39 @@ mod tests {
         // Its `ghost` asks this daemon even where the owner's config names a ghost on another machine.
         std::fs::write(&config_file, "{\"ghost\":\"beelink.tailnet.ts.net\"}").unwrap();
         assert_eq!(crate::client::Client::discover(&env, &scratch).unwrap().base_url(), "http://127.0.0.1:7788");
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+
+    #[test]
+    fn sd_notify_delivers_readiness_datagrams_and_strips_notify_socket_from_child_env() {
+        let scratch = std::env::temp_dir().join(format!("ghostd-notify-{}", crate::random::uuid()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let sock_path = scratch.join("notify.sock");
+        let receiver = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+        receiver.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+
+        assert!(!notify_systemd(None, "READY=1"));
+        assert!(!notify_systemd(Some(""), "READY=1"));
+        assert!(!notify_systemd(Some("@"), "READY=1"));
+        assert!(!notify_systemd(Some("relative.sock"), "READY=1"));
+
+        let sock_str = sock_path.to_string_lossy().into_owned();
+        assert!(notify_systemd(Some(&sock_str), "READY=1"));
+        let mut buf = [0u8; 64];
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"READY=1");
+
+        assert!(notify_systemd(Some(&sock_str), "STOPPING=1"));
+        let n = receiver.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"STOPPING=1");
+
+        // `daemon_env` strips `NOTIFY_SOCKET` so spawned children never talk to systemd's notify socket.
+        let parsed = parse_args(&args(&["--port", "7788", "--home", &scratch.display().to_string()])).unwrap();
+        let config = load_config(&parsed.overrides, &Env::new(), &scratch).unwrap();
+        let inherited = Env::from([("NOTIFY_SOCKET".to_string(), sock_str), ("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let child_env = daemon_env(&config, inherited);
+        assert!(!child_env.contains_key("NOTIFY_SOCKET"));
+
         std::fs::remove_dir_all(scratch).unwrap();
     }
 }

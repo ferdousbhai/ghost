@@ -9,7 +9,9 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
-Type=simple
+# Signal readiness (`READY=1`) only after `:7717` and `ghostd.sock` are bound so
+# `After=ghostd.service` units (like `ghost-review.service`) never race startup.
+Type=notify
 WorkingDirectory=%h
 ExecStart=/usr/bin/ghostd
 # The daemon writes `<N>`-prefixed lines to stderr; this names them for `journalctl -t ghostd`.
