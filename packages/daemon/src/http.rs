@@ -1934,7 +1934,8 @@ mod tests {
     /// one test and trusted nowhere else: `/events` streams one event and stays open until `release` is aborted,
     /// anything else answers JSON saying what `host` it was asked as. Returns its address and that certificate.
     ///
-    /// Tests alone link system `libssl` (guaranteed alongside `libcurl`); shipped binaries never link it.
+    /// Tests alone link system `libssl` (guaranteed alongside `libcurl` on Linux); shipped binaries never link it.
+    #[cfg(target_os = "linux")]
     fn tls_server(release: Abort) -> (SocketAddr, String) {
         use std::ffi::{CString, c_char, c_int, c_uchar, c_uint, c_void};
         use std::os::unix::io::AsRawFd;
@@ -2144,6 +2145,7 @@ mod tests {
 
     // The path to a ghost on another machine, with a certificate only this test trusts: verified against the
     // trust store and the name, a JSON round-trip, and a stream that an abort ends mid-read.
+    #[cfg(target_os = "linux")]
     #[test]
     fn tls_verifies_the_certificate_and_its_name_and_carries_json_and_an_aborted_stream() {
         let release = Abort::new();
