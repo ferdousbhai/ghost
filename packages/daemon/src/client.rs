@@ -426,8 +426,18 @@ pub(crate) mod tests {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         // SAFETY: a new socket, owned from here on; the address is plain data of the size passed.
         unsafe {
-            let socket = OwnedFd::from_raw_fd(libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0));
+            let raw = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(raw >= 0);
+            let fd_flags = libc::fcntl(raw, libc::F_GETFD);
+            if fd_flags >= 0 {
+                let _ = libc::fcntl(raw, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+            }
+            let socket = OwnedFd::from_raw_fd(raw);
             let mut address: libc::sockaddr_in = std::mem::zeroed();
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                address.sin_len = size_of::<libc::sockaddr_in>() as u8;
+            }
             address.sin_family = libc::AF_INET as libc::sa_family_t;
             address.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
             let mut size = size_of::<libc::sockaddr_in>() as libc::socklen_t;

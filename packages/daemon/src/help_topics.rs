@@ -218,6 +218,7 @@ mod tests {
     /// The browser recipe's shell functions, run for real against a stand-in
     /// `agent-browser`: two tasks sharing the owner session select their tab
     /// and act under one lock, and a missing tab fails closed.
+    #[cfg(target_os = "linux")]
     #[test]
     fn browser_shared_owner_session_selects_and_acts_atomically_and_missing_tabs_fail_closed() {
         use crate::process::run_command;

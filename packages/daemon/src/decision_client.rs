@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 const DEFAULT_GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_LLAMA_BASE_URL: &str = "http://127.0.0.1:9931";
 const DEFAULT_LLAMA_DECISION_BASE_URL: &str = "http://127.0.0.1:9932";
+const DEFAULT_LITERT_LM_BASE_URL: &str = "http://127.0.0.1:9379";
 const GOOGLE_MODEL_ID: &str = "gemini-decision-2";
 const GOOGLE_MODEL_NAME: &str = "Gemini Decision 2";
 const GOOGLE_CONTEXT_WINDOW: u64 = 262_144;
@@ -194,6 +195,14 @@ fn valid_api_key(raw: &str) -> Option<String> {
 
 pub(crate) fn llama_api_key(env: &Env) -> Option<String> {
     var(env, "LLAMA_API_KEY").and_then(valid_api_key)
+}
+
+pub(crate) fn litert_lm_root(env: &Env) -> String {
+    normalize_llama_root(var(env, "LITERT_LM_BASE_URL").unwrap_or(DEFAULT_LITERT_LM_BASE_URL))
+}
+
+pub(crate) fn litert_lm_api_key(env: &Env) -> Option<String> {
+    var(env, "LITERT_LM_API_KEY").and_then(valid_api_key)
 }
 
 fn read_omarchy_local_key(home: &Path) -> Option<String> {
@@ -438,6 +447,17 @@ fn discover_llama_decision_models(env: &Env, home: &Path) -> Vec<LlamaModel> {
 /// Reachable local `llama.cpp` chat-capable models (excluding decision-only models like `qev-0.8b` or `Julia-1`).
 pub(crate) fn discover_llama_chat_models(env: &Env) -> Vec<LlamaModel> {
     let target = LlamaTarget { root: llama_root(env), api_key: llama_api_key(env), recipe: None, display_name: None, ctx_hint: None };
+    discover_llama_models_at(&target).into_iter().filter(|m| m.chat_capable).collect()
+}
+
+/// Reachable local LiteRT-LM OpenAI server models (`litert-lm serve --host 127.0.0.1 --port 9379`,
+/// e.g. Gemma 4 E2B offloaded to Apple Neural Engine via Core AI on macOS 27+).
+pub(crate) fn discover_litert_lm_models(env: &Env) -> Vec<LlamaModel> {
+    if matches!(var(env, "LITERT_LM_BASE_URL").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("none" | "off")) {
+        return Vec::new();
+    }
+    let root = litert_lm_root(env);
+    let target = LlamaTarget { root, api_key: litert_lm_api_key(env), recipe: None, display_name: None, ctx_hint: None };
     discover_llama_models_at(&target).into_iter().filter(|m| m.chat_capable).collect()
 }
 

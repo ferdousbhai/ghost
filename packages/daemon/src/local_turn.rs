@@ -18,7 +18,10 @@
 //! - `read_file` and `write_file` were removed to save ~240 schema tokens per turn and
 //!   eliminate bash-vs-file-tool routing ambiguity for small local models.
 use crate::abort::Abort;
-use crate::decision_client::{DecisionClient, LlamaModel, ParsedUrl, discover_llama_chat_models, llama_api_key, llama_root};
+use crate::decision_client::{
+    DecisionClient, LlamaModel, ParsedUrl, discover_litert_lm_models, discover_llama_chat_models, litert_lm_api_key, litert_lm_root, llama_api_key,
+    llama_root,
+};
 use crate::env::Env;
 use crate::http::{EventReader, KeepAlive, parse_retry_after, retry_delay, shared_pool};
 use crate::omarchy_engine::{Engine, EngineModel, Hold};
@@ -55,10 +58,12 @@ const BASH_MAX_BYTES: usize = 12 * 1024;
 /// Which local model source a turn targets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalChoice<'a> {
-    /// Automatic local resolution: `omarchy-local-ai` first, then standalone `llama.cpp` chat model.
+    /// Automatic local resolution (`litert-lm` Core AI ANE first on macOS; `omarchy-local-ai` first on Linux).
     Auto,
     /// Explicit Omarchy recipe (`local/<recipe>`, including paired `<host>/<recipe>`).
     Omarchy(&'a str),
+    /// Explicit LiteRT-LM OpenAI server model (`litert-lm/<id>`, e.g. Gemma 4 E2B on Apple Core AI ANE).
+    LiteRt(&'a str),
     /// Explicit standalone `llama.cpp` chat model (`llama.cpp/<id>`).
     Llama(&'a str),
 }
@@ -81,19 +86,20 @@ pub struct LocalEndpoint {
     pub context: u64,
 }
 
-/// Pure-Rust local conversational backend over Omarchy's engine + standalone `llama.cpp`.
+/// Pure-Rust local conversational backend over Omarchy's engine, LiteRT-LM (Core AI ANE), and standalone `llama.cpp`.
 pub struct LocalBackend {
     engine: Engine,
     env: Env,
     owner_home: PathBuf,
     decisions: Option<Arc<DecisionClient>>,
+    litert_cache: Mutex<(Option<Instant>, Vec<LlamaModel>)>,
     llama_cache: Mutex<(Option<Instant>, Vec<LlamaModel>)>,
 }
 
 impl LocalBackend {
     pub fn new(env: Env, owner_home: PathBuf) -> Self {
         let engine = Engine::new(&owner_home, env.clone());
-        Self { engine, env, owner_home, decisions: None, llama_cache: Mutex::new((None, Vec::new())) }
+        Self { engine, env, owner_home, decisions: None, litert_cache: Mutex::new((None, Vec::new())), llama_cache: Mutex::new((None, Vec::new())) }
     }
 
     /// Attach the shared decision client for loopback-only `ghost-decision-0.8b` injection veto gating.
@@ -106,6 +112,28 @@ impl LocalBackend {
     pub fn with_engine(mut self, engine: Engine) -> Self {
         self.engine = engine;
         self
+    }
+
+    fn cached_litert(&self) -> Vec<LlamaModel> {
+        {
+            let guard = self.litert_cache.lock().unwrap();
+            if let Some(at) = guard.0
+                && at.elapsed() < LLAMA_PROBE_TTL
+            {
+                return guard.1.clone();
+            }
+        }
+        let found = discover_litert_lm_models(&self.env);
+        let mut guard = self.litert_cache.lock().unwrap();
+        *guard = (Some(Instant::now()), found.clone());
+        found
+    }
+
+    fn fresh_litert(&self) -> Vec<LlamaModel> {
+        let found = discover_litert_lm_models(&self.env);
+        let mut guard = self.litert_cache.lock().unwrap();
+        *guard = (Some(Instant::now()), found.clone());
+        found
     }
 
     fn cached_llama_chat(&self) -> Vec<LlamaModel> {
@@ -130,16 +158,36 @@ impl LocalBackend {
         found
     }
 
-    /// List all local models available on this machine (Omarchy local/paired models + standalone `llama.cpp` chat models).
+    /// List all local models available on this machine (Omarchy local/paired models, LiteRT-LM, and standalone `llama.cpp`).
     pub fn list_models(&self) -> Vec<ListedLocalModel> {
-        let mut out: Vec<ListedLocalModel> = self
+        let omarchy: Vec<ListedLocalModel> = self
             .engine
             .models()
             .into_iter()
             .map(|m| ListedLocalModel { id: format!("local/{}", m.recipe), name: m.name, context: Some(m.context) })
             .collect();
-        for m in self.fresh_llama_chat() {
-            out.push(ListedLocalModel { id: format!("llama.cpp/{}", m.id), name: m.name, context: m.context });
+        let litert: Vec<ListedLocalModel> = self
+            .fresh_litert()
+            .into_iter()
+            .map(|m| ListedLocalModel { id: format!("litert-lm/{}", m.id), name: m.name, context: m.context })
+            .collect();
+        let llama: Vec<ListedLocalModel> = self
+            .fresh_llama_chat()
+            .into_iter()
+            .map(|m| ListedLocalModel { id: format!("llama.cpp/{}", m.id), name: m.name, context: m.context })
+            .collect();
+        let mut out = Vec::with_capacity(omarchy.len() + litert.len() + llama.len());
+        #[cfg(target_os = "macos")]
+        {
+            out.extend(litert);
+            out.extend(omarchy);
+            out.extend(llama);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            out.extend(omarchy);
+            out.extend(litert);
+            out.extend(llama);
         }
         out
     }
@@ -156,8 +204,23 @@ impl LocalBackend {
         };
         match choice {
             LocalChoice::Auto => {
-                if let Some(model) = self.engine.model() {
-                    return Some(local_ans(model.name, Some(model.context), chosen));
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(first) = self.cached_litert().into_iter().next() {
+                        return Some(local_ans(first.name, first.context, chosen));
+                    }
+                    if let Some(model) = self.engine.model() {
+                        return Some(local_ans(model.name, Some(model.context), chosen));
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if let Some(model) = self.engine.model() {
+                        return Some(local_ans(model.name, Some(model.context), chosen));
+                    }
+                    if let Some(first) = self.cached_litert().into_iter().next() {
+                        return Some(local_ans(first.name, first.context, chosen));
+                    }
                 }
                 let llama = self.cached_llama_chat();
                 let first = llama.first()?;
@@ -166,6 +229,11 @@ impl LocalBackend {
             LocalChoice::Omarchy(recipe) => {
                 let model = self.engine.model_by_recipe(recipe)?;
                 Some(local_ans(model.name, Some(model.context), chosen))
+            }
+            LocalChoice::LiteRt(model_id) => {
+                let litert = self.cached_litert();
+                let matched = litert.iter().find(|m| m.id == model_id)?;
+                Some(local_ans(matched.name.clone(), matched.context, chosen))
             }
             LocalChoice::Llama(model_id) => {
                 let llama = self.cached_llama_chat();
@@ -182,9 +250,9 @@ impl LocalBackend {
             let api_key = (!ep.api_key.is_empty() && ep.api_key != "none").then_some(ep.api_key);
             Ok((LocalEndpoint { url: ep.url, api_key, model_id: ep.model_id, name: ep.name, context: ep.context }, hold))
         };
-        let llama_endpoint = |m: &LlamaModel| LocalEndpoint {
+        let openai_endpoint = |m: &LlamaModel, api_key: Option<String>| LocalEndpoint {
             url: format!("{}/v1", m.root.trim_end_matches('/')),
-            api_key: llama_api_key(&self.env),
+            api_key,
             model_id: m.id.clone(),
             name: m.name.clone(),
             context: m.context.unwrap_or(DEFAULT_CONTEXT_WINDOW),
@@ -192,14 +260,29 @@ impl LocalBackend {
 
         match choice {
             LocalChoice::Auto => {
-                if let Some(model) = self.engine.model() {
-                    return acquire_engine(model);
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(first) = self.fresh_litert().first() {
+                        return Ok((openai_endpoint(first, litert_lm_api_key(&self.env)), Hold::none()));
+                    }
+                    if let Some(model) = self.engine.model() {
+                        return acquire_engine(model);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if let Some(model) = self.engine.model() {
+                        return acquire_engine(model);
+                    }
+                    if let Some(first) = self.fresh_litert().first() {
+                        return Ok((openai_endpoint(first, litert_lm_api_key(&self.env)), Hold::none()));
+                    }
                 }
                 let llama = self.fresh_llama_chat();
                 if let Some(first) = llama.first() {
-                    return Ok((llama_endpoint(first), Hold::none()));
+                    return Ok((openai_endpoint(first, llama_api_key(&self.env)), Hold::none()));
                 }
-                Err("No local model is ready: set one up with `omarchy models use best text`, start a local `llama.cpp` server, or switch with `ghost model default` / `ghost model agy`.".to_string())
+                Err("No local model is ready: set one up with `omarchy models use best text`, start `litert-lm serve --host 127.0.0.1` or a local `llama.cpp` server, or switch with `ghost model default` / `ghost model agy`.".to_string())
             }
             LocalChoice::Omarchy(recipe) => {
                 let Some(model) = self.engine.model_by_recipe(recipe) else {
@@ -207,10 +290,18 @@ impl LocalBackend {
                 };
                 acquire_engine(model)
             }
+            LocalChoice::LiteRt(model_id) => {
+                let litert = self.fresh_litert();
+                if let Some(matched) = litert.iter().find(|m| m.id == model_id) {
+                    return Ok((openai_endpoint(matched, litert_lm_api_key(&self.env)), Hold::none()));
+                }
+                let root = litert_lm_root(&self.env);
+                Err(format!("Local LiteRT-LM model \"{model_id}\" was not found at {root} (`ghost model list` shows available models)."))
+            }
             LocalChoice::Llama(model_id) => {
                 let llama = self.fresh_llama_chat();
                 if let Some(matched) = llama.iter().find(|m| m.id == model_id) {
-                    return Ok((llama_endpoint(matched), Hold::none()));
+                    return Ok((openai_endpoint(matched, llama_api_key(&self.env)), Hold::none()));
                 }
                 let root = llama_root(&self.env);
                 Err(format!("Local llama.cpp chat model \"{model_id}\" was not found at {root} (`ghost model list` shows available models)."))
@@ -2161,7 +2252,7 @@ mod tests {
             );
         })
         .unwrap();
-        let env = Env::from([("LLAMA_BASE_URL".into(), format!("http://{}", server.address))]);
+        let env = Env::from([("LLAMA_BASE_URL".into(), format!("http://{}", server.address)), ("LITERT_LM_BASE_URL".into(), "none".into())]);
         let backend = LocalBackend::new(env, scratch.0.clone());
         // Auto picks qwen3-8b (skipping decision-only julia-1).
         let ans = backend.answering(LocalChoice::Auto, None).unwrap();
@@ -2173,6 +2264,100 @@ mod tests {
         assert_eq!(listed[0].id, "llama.cpp/qwen3-8b");
         // Explicitly asking for decision-only model is not found as a chat model.
         assert_eq!(backend.answering(LocalChoice::Llama("julia-1"), Some("llama.cpp/julia-1".into())), None);
+        server.close();
+    }
+
+    #[test]
+    fn local_backend_discovers_and_runs_litert_lm_openai_server() {
+        let scratch = Scratch::new();
+        let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let step_ref = Arc::clone(&step);
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+            if req.path == "/v1/models" {
+                responder.json(200, &json!({ "data": [{ "id": "gemma-4-e2b", "name": "Gemma 4 E2B (ANE)" }] }));
+                return;
+            }
+            assert_eq!(req.path, "/v1/chat/completions");
+            let body: Value = serde_json::from_slice(&req.read_body(1 << 20).unwrap()).unwrap();
+            assert_eq!(body["model"], "gemma-4-e2b");
+            let mut stream = responder.event_stream().unwrap();
+            let pass = step_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if pass == 0 {
+                let tc = json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_npu_1",
+                                "type": "function",
+                                "function": { "name": "bash", "arguments": "{\"command\":\"printf ane-ok\"}" }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                });
+                let done = json!({ "choices": [{ "delta": {}, "finish_reason": "tool_calls" }] });
+                let _ = stream.write(&format!("data: {tc}\n\ndata: {done}\n\ndata: [DONE]\n\n"));
+            } else {
+                assert!(
+                    body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|s| s.contains("ane-ok")))
+                );
+                let txt = json!({ "choices": [{ "delta": { "content": "Verified on LiteRT-LM ANE." }, "finish_reason": null }] });
+                let done = json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] });
+                let _ = stream.write(&format!("data: {txt}\n\ndata: {done}\n\ndata: [DONE]\n\n"));
+            }
+        })
+        .unwrap();
+
+        let env = Env::from([
+            ("LITERT_LM_BASE_URL".into(), format!("http://{}", server.address)),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+        ]);
+        let backend = LocalBackend::new(env.clone(), scratch.0.clone());
+        let listed = backend.list_models();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "litert-lm/gemma-4-e2b");
+        assert_eq!(listed[0].name, "Gemma 4 E2B (ANE)");
+
+        let ans = backend.answering(LocalChoice::Auto, None).unwrap();
+        assert!(!ans.cloud);
+        assert_eq!(ans.runtime.as_deref(), Some("local"));
+        assert_eq!(ans.name.as_deref(), Some("Gemma 4 E2B (ANE)"));
+
+        let input = PassInput {
+            prompt: "Run a quick check".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Local,
+            history: Vec::new(),
+            log: None,
+            persona: "Brief.".into(),
+            cwd: scratch.0.clone(),
+            env,
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut said = String::new();
+        backend
+            .turn(LocalChoice::LiteRt("gemma-4-e2b"), &input, &mut |ev| {
+                if let PassEvent::Text { delta, .. } = ev {
+                    said.push_str(&delta);
+                }
+            })
+            .unwrap();
+        assert_eq!(said, "Verified on LiteRT-LM ANE.");
+
+        // `LITERT_LM_BASE_URL=none` cleanly disables probing.
+        let disabled = LocalBackend::new(
+            Env::from([("LITERT_LM_BASE_URL".into(), "none".into()), ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into())]),
+            scratch.0.clone(),
+        );
+        assert!(disabled.list_models().is_empty());
         server.close();
     }
 

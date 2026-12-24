@@ -1507,6 +1507,7 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
     daemon.env.insert("GHOST_CLAUDE".to_string(), bin.join("missing-claude").display().to_string());
     daemon.env.insert("GHOST_CODEX".to_string(), bin.join("missing-codex").display().to_string());
     daemon.env.insert("LLAMA_BASE_URL".to_string(), "http://127.0.0.1:1".to_string());
+    daemon.env.insert("LITERT_LM_BASE_URL".to_string(), "none".to_string());
 
     let listed = daemon.run(&["model", "list"]);
     assert_eq!(

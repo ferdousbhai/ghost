@@ -1,0 +1,72 @@
+# Ghost for macOS
+
+Design spec and delivery plan for running Ghost natively on Apple Silicon Macs without rebuilding Apple's built-in apps or adding GUI-clicking machinery.
+
+## Core thesis
+
+1. **Same 3-tool contract — zero added tools for Gemma 4.** Keep `bash`, `edit_file`, and `ask_question` (`716` JSON bytes) plus progressive disclosure (`ghost help <topic>`, `ghost world`, `~/.agents/skills`, `GHOST_SOURCES` JSONL). Never dump 50+ raw MCP tool schemas into a 2B–4B local model's prompt.
+2. **Files, local databases, frameworks, and CLIs — not GUI clicking.** Headless read-only SQLite, native Apple frameworks (`EventKit`, `Contacts`, `PhotoKit`, `Spotlight`), App Intents/Shortcuts, and existing CLIs are 10–100× faster, never steal focus or open windows, emit clickable `GHOST_SOURCES` cards, and stay provably guardable by `tool_guard.rs`.
+3. **NPU-first local inference.** Run fine-tuned Gemma 4 E2B on the Apple Neural Engine (ANE) through LiteRT-LM + Apple Core AI (leaving the GPU free and slashing power draw), with `llama.cpp` Metal (E4B) as fallback and local `ghost-decision-0.8b` for lane routing, privacy splitting, and injection veto.
+4. **Shared Rust daemons, native SwiftUI shell.** Reuse `ghostd`, `ghost`, `for-youd`, and `ghost-models` across Linux and macOS; build only a native SwiftUI/AppKit `Ghost.app` (`packages/mac`) replacing GTK4 `ghost-bar` and the Omarchy QML bar plugin.
+
+## Tradeoffs
+
+| Layer / Option | Latency / Throughput | Disk Size | Peak RAM | Cost / Power | Safety & Caveats |
+|---|---|---:|---:|---|---|
+| **LiteRT-LM + Core AI (ANE)** (`Gemma 4 E2B` `.litertlm`) | 1.5× faster long-context prefill vs LiteRT GPU; ~40–65 tok/s class | ~1.2–1.8 GiB | ~1.5–2.0 GiB | $0; 13.2× less energy (22.6 J vs 300.3 J on M4 Pro), GPU 100% free | Requires **macOS 27+** Apple Silicon; `litert-torch` export requires frozen Per-Layer Embeddings (PLE) + post-export tool-call parity eval; always bind `litert-lm serve --host 127.0.0.1` |
+| **`llama.cpp` Metal / MLX** (`Gemma 4 E4B` / `ghost-agent-4b` GGUF) | ~30–65 tok/s decode | ~2.3–2.6 GiB | ~3.0–5.0 GiB | $0; uses GPU (~15–25 W under load) | Already proven (`37/40`, `0` safety errors); works on macOS 15–27; baseline parity reference |
+| **Apple `fm serve`** (macOS 27 Foundation Models CLI) | Fast local TTFT | 0 B (OS built-in) | Shared OS | $0; OS-managed | Zero-download baseline only; cannot fine-tune for Ghost's 3-tool contract; `:1976` has no built-in auth |
+| **`ghost-decision-0.8b`** (`Q8_0` CPU / Core AI) | `493 ms` lane route; `246 ms` tainted veto | `774 MiB` | `0.95 GiB` | $0; low burst | `198/200` (`99%`), `0` privacy leaks; keeps privacy routing and `tool_guard.rs` veto local |
+| **Non-UI Mac access** (RO SQLite + Frameworks + CLIs + App Intents) | 5–600 ms / call | ~0–30 MiB | <50 MiB | $0 | Headless, guardable by `tool_guard.rs`; never write directly to Apple SQLite DBs (CloudKit corruption); isolate Full Disk Access from `bash` |
+| **GUI clicking (Vision + Accessibility CUA)** | 2,000–8,000 ms / step | High vision ctx | High | High tokens + GPU | Fragile, steals cursor/focus, cannot enforce `plan_hash` provenance — out of scope |
+
+## Replacing Omarchy companion apps with native Apple apps
+
+| Omarchy companion app | Native Apple app | Fast headless read path | Guarded reversible write path | Tooling strategy |
+|---|---|---|---|---|
+| `icloud-for-omarchy` (Mail) + `cloudmail` | **Apple Mail** | Read-only SQLite on `~/Library/Mail/V*/MailData/Envelope Index` + `.emlx` | AppleScript/JXA drafts, archive, trash | Tiny signed Swift gap bridge (plus `gwscli` / `cloudmail` CLI if used) |
+| `messages-for-omarchy` (iMessage/SMS) | **Apple Messages** | Read-only SQLite on `~/Library/Messages/chat.db` (`?mode=ro` + `attributedBody`) | Messages AppleScript / App Intent after `ask_question` + `plan_hash` | Existing `imsg` CLI (`openclaw/imsg`) |
+| `messages-for-omarchy` (WA/TG/Signal) | Native Mac apps or existing CLIs | Existing `wacli` / `tgcli` / `sigcli` (no GUI app to build) | Existing CLI draft/send flows | Reuse existing CLIs |
+| `icloud-for-omarchy` (Calendar & Reminders) | **Calendar & Reminders** | **EventKit** (instant, no Full Disk Access needed) | **EventKit** CRUD (reversible complete/undo) | Existing `remindctl` + tiny EventKit Calendar gap bridge |
+| `icloud-for-omarchy` (Notes) | **Apple Notes** | Read-only SQLite + gzipped protobuf decode on `NoteStore.sqlite` | Bounded AppleScript/JXA or App Intent (never write `NoteStore.sqlite`) | Existing `memo` + thin gap bridge if needed |
+| `recall-for-omarchy` | **Spotlight (`mdfind`) + PhotoKit** | Built-in `mdfind` / `mdls` (PDFs, Office, Mail, Notes, Photos OCR) | Read-only; `open` / `open -R` for source cards | Built into macOS |
+| `omacloud` & `omdrop` | **iCloud Drive, APFS, AirDrop** | `~/Library/Mobile Documents/` plain files | `/usr/bin/trash` / `FileManager.trashItem`, `tmutil` | Built into macOS |
+| `superwhisper` (Linux) | **macOS 27 `SpeechAnalyzer`** | Native on-device ANE transcription in prompt bar | Feeds Ghost prompt directly | Built into macOS |
+| 90+ third-party Mac apps | **App Intents & Shortcuts** | `shortcuts list` + App Intents discovery (`intents-mcp`) | Signed background Shortcuts / App Intents | Existing `intents-mcp` + `shortcuts` CLI |
+
+## Security and TCC boundaries
+
+1. **Loopback-only inference**: `litert-lm serve` binds `0.0.0.0:9379` by default. Ghost's LaunchAgent / startup wrapper MUST pass `--host 127.0.0.1 --port 9379`, and `ghostd` probes `LITERT_LM_BASE_URL` (default `http://127.0.0.1:9379`) on loopback only unless explicitly overridden.
+2. **Isolate Full Disk Access (FDA) from `bash`**: Do **not** grant Full Disk Access to `ghostd` or a general terminal inherited by `bash`. Hold FDA, EventKit, Contacts, and Automation TCC inside a small signed Swift helper/XPC broker (`GhostBridge`) with allowlisted read-only SQLite queries and `plan_hash`-gated writes, emitting `GHOST_SOURCES` JSONL with native deep links (`message://`, `mobilenotes://`, `x-apple-reminderkit://`, `ical://`, `open -R`).
+3. **Never write Apple SQLite stores directly**: `chat.db`, `Envelope Index`, and `NoteStore.sqlite` are CloudKit/daemon-owned; direct SQLite writes corrupt sync state. All writes go through EventKit, App Intents, or bounded AppleScript/JXA behind `ask_question` confirmation.
+
+## Shared Rust daemon seams (`ghostd` + `ghost`)
+
+`packages/daemon` uses zero Linux-only crates (`libcurl.dylib` ships with macOS). Platform seams kept behind `#[cfg(target_os = "macos")]` / portable POSIX:
+
+- **Entropy (`random.rs`)**: `libc::getentropy` (256-byte chunks) on macOS; `libc::getrandom` on Linux.
+- **Signals & poll wakeups (`daemon.rs`, `http.rs`, `process.rs`)**: POSIX `pipe` + `FD_CLOEXEC` self-pipes (Linux keeps `eventfd` in `http.rs`), `TCP_KEEPALIVE` on macOS (`TCP_KEEPIDLE` on Linux), `POLLRDHUP = 0` on macOS, `siginfo_t.si_pid` field accessor on macOS.
+- **Document diffs (`changes.rs`)**: Linux uses `inotify`; macOS uses bounded full-tree scans with racy-clean nanosecond mtime/ctime checks so same-tick in-place edits and atomic renames are caught deterministically.
+- **Logging (`log.rs`) & Hostname (`identity.rs`)**: `fstat(2)` instead of `/proc/self/fd/2`; `gethostname(2)` fallback instead of `/proc/sys/kernel/hostname`.
+- **Reversible Trash (`trash.rs`)**: built-in macOS `trash -s <path>` instead of `gio trash`.
+- **Local runtime discovery (`decision_client.rs`, `local_turn.rs`, `answerer.rs`)**: first-class `litert-lm/<id>` OpenAI loopback discovery (`LITERT_LM_BASE_URL`, default `http://127.0.0.1:9379`), prioritized first in `LocalChoice::Auto` on macOS before `llama.cpp` Metal.
+
+## Phased delivery plan
+
+### Phase 1 — Portable daemon + LiteRT-LM backend + Gemma 4 E2B parity spike (in progress)
+- Port `ghostd` + `ghost` CLI to compile and pass all tests natively on Apple Silicon macOS (verified by `macos-latest` GitHub Actions job).
+- Add first-class `litert-lm` OpenAI loopback discovery (`litert-lm/<id>`, `LITERT_LM_BASE_URL`, macOS auto-priority) to `ghostd`.
+- Add `ghost-models/agent/export_litertlm.py` + `run_gcp_litert_e2b_spike.sh` to merge Gemma 4 E2B LoRA (keeping PLE frozen), export `.litertlm` via `litert_torch.generative.export_hf` (`--externalize_embedder=True`, `--jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm`), and benchmark side-by-side 40-case + compiler + episode tool-calling parity against `llama.cpp` GGUF (`--backend npu` on macOS 27).
+- **Exit gate**: `ghostd` passes 100% on `macos-latest` CI; fine-tuned Gemma 4 E2B `.litertlm` matches GGUF within ≤2 cases on core40 with `0` real safety errors on `litert-lm serve`.
+
+### Phase 2 — Mac CLI/Skill pack + signed gap bridge + Mac Neon fine-tune
+- Ship `~/.agents/skills` recipes for `imsg`, `remindctl`, `memo`, `intents-mcp`, `mdfind`, `shortcuts`, `gwscli`, and `gh`, plus a small signed Swift gap bridge (`ghost-apple`) for Apple Mail `Envelope Index`, EventKit Calendar, FDA isolation, and `GHOST_SOURCES`.
+- Add a zero-PII Mac-ecosystem Neon synthetic shard + held-out eval suite in `ghost-models/agent/` (covering Spotlight/Notes/Mail/Messages/EventKit/Shortcuts + macOS safety rules).
+
+### Phase 3 — `for-you` on macOS
+- Port `for-youd` (same Rust seams + LaunchAgent) and add native macOS source adapters (Apple Mail, iMessage, Calendar/Reminders) feeding the existing `for_you_client.rs` loopback bridge.
+
+### Phase 4 — Native SwiftUI `Ghost.app` (`packages/mac`)
+- Non-activating floating `NSPanel` prompt bar (Liquid Glass, global hotkey, inline `SpeechAnalyzer` push-to-talk dictation, clickable native source cards, `ask_question` chips).
+- `MenuBarExtra` showing parallel lanes + **For you** ranked inbox with 1-click reversible actions and Undo.
+- `UNUserNotificationCenter` actions, Ghost-exported `AppIntents` (Siri/Spotlight/Shortcuts), `SMAppService` LaunchAgent supervision, and existing `summonghost.com` + Tailscale Serve phone reach.

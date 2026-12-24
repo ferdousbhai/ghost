@@ -35,6 +35,7 @@ See [docs/getting-started.md](docs/getting-started.md) for the verified latest-r
 | [docs/getting-started.md](docs/getting-started.md) | Install, setup, watchers, remote machines, and troubleshooting |
 | [docs/status.md](docs/status.md) | Current direction, proven vs unproven areas, compatibility notes |
 | [docs/mobile.md](docs/mobile.md) | Phone access and Web Push over Tailscale Serve |
+| [docs/macos.md](docs/macos.md) | macOS architecture spec, Apple app mapping, LiteRT Core AI ANE backend, and delivery plan |
 | [docs/self-maintenance.md](docs/self-maintenance.md) | Running from a checkout, canary testing, transient-unit restarts, rollback |
 | `packages/daemon/` | `ghostd` daemon + `ghost` CLI (HTTP/SSE, lanes, local/agy/claude/codex runtimes, decision engine, `for-youd` bridge) |
 | [packages/bar/README.md](packages/bar/README.md) | `ghost-bar` GTK4 layer-shell prompt/capsule (omui) and QA harness |

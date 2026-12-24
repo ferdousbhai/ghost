@@ -46,6 +46,8 @@ enum ModelTarget<'a> {
     LocalAuto,
     /// Strictly one Omarchy local/paired recipe (`"local/<recipe>"`).
     LocalOmarchy(&'a str),
+    /// Strictly one LiteRT-LM OpenAI model (`"litert-lm/<id>"`).
+    LocalLiteRt(&'a str),
     /// Strictly one standalone `llama.cpp` chat model (`"llama.cpp/<id>"`).
     LocalLlama(&'a str),
     /// `agy`'s default model (`"agy"`).
@@ -72,6 +74,8 @@ fn classify(chosen: Option<&str>) -> ModelTarget<'_> {
         Some(raw) => {
             if let Some(recipe) = raw.strip_prefix("local/") {
                 ModelTarget::LocalOmarchy(recipe)
+            } else if let Some(id) = raw.strip_prefix("litert-lm/") {
+                ModelTarget::LocalLiteRt(id)
             } else if let Some(id) = raw.strip_prefix("llama.cpp/") {
                 ModelTarget::LocalLlama(id)
             } else if let Some(id) = raw.strip_prefix("agy/") {
@@ -438,6 +442,7 @@ impl Answerer for GhostAnswerer {
             }
             ModelTarget::LocalAuto => self.run_local_with_history(LocalChoice::Auto, input, on_event),
             ModelTarget::LocalOmarchy(recipe) => self.run_local_with_history(LocalChoice::Omarchy(recipe), input, on_event),
+            ModelTarget::LocalLiteRt(id) => self.run_local_with_history(LocalChoice::LiteRt(id), input, on_event),
             ModelTarget::LocalLlama(id) => self.run_local_with_history(LocalChoice::Llama(id), input, on_event),
             ModelTarget::AgyDefault => {
                 if find_agent(&self.env).is_none() {
@@ -536,6 +541,7 @@ impl Answerer for GhostAnswerer {
             }
             ModelTarget::LocalAuto => self.local.answering(LocalChoice::Auto, chosen),
             ModelTarget::LocalOmarchy(recipe) => self.local.answering(LocalChoice::Omarchy(recipe), chosen.clone()),
+            ModelTarget::LocalLiteRt(id) => self.local.answering(LocalChoice::LiteRt(id), chosen.clone()),
             ModelTarget::LocalLlama(id) => self.local.answering(LocalChoice::Llama(id), chosen.clone()),
             ModelTarget::AgyDefault => self.answering_for_runtime(RuntimeKind::Agy, None, chosen),
             ModelTarget::AgyModel(id) => self.answering_for_runtime(RuntimeKind::Agy, Some(id), chosen.clone()),
@@ -550,7 +556,7 @@ impl Answerer for GhostAnswerer {
         let chosen = self.named.lock().unwrap().clone();
         match classify(chosen.as_deref()) {
             ModelTarget::Default => self.default_candidates().first() == Some(&RuntimeKind::Local),
-            ModelTarget::LocalAuto | ModelTarget::LocalOmarchy(_) | ModelTarget::LocalLlama(_) => true,
+            ModelTarget::LocalAuto | ModelTarget::LocalOmarchy(_) | ModelTarget::LocalLiteRt(_) | ModelTarget::LocalLlama(_) => true,
             ModelTarget::AgyDefault
             | ModelTarget::AgyModel(_)
             | ModelTarget::ClaudeDefault
@@ -596,6 +602,7 @@ impl Answerer for GhostAnswerer {
             ModelTarget::Default => summaries.iter().find(|s| s.ready()).or_else(|| summaries.iter().find(|s| s.available)).map(|s| s.id),
             ModelTarget::LocalAuto => summaries.iter().find(|s| s.id == RuntimeKind::Local && s.available).map(|s| s.id),
             ModelTarget::LocalOmarchy(recipe) => self.local.answering(LocalChoice::Omarchy(recipe), None).map(|_| RuntimeKind::Local),
+            ModelTarget::LocalLiteRt(id) => self.local.answering(LocalChoice::LiteRt(id), None).map(|_| RuntimeKind::Local),
             ModelTarget::LocalLlama(id) => self.local.answering(LocalChoice::Llama(id), None).map(|_| RuntimeKind::Local),
             ModelTarget::AgyDefault | ModelTarget::AgyModel(_) => summaries.iter().find(|s| s.id == RuntimeKind::Agy && s.available).map(|s| s.id),
             ModelTarget::ClaudeDefault | ModelTarget::ClaudeModel(_) => {
@@ -705,6 +712,10 @@ impl Answerer for GhostAnswerer {
                 let ans = self.local.answering(LocalChoice::Omarchy(recipe), chosen.clone());
                 (ans.is_some().then_some(RuntimeKind::Local), ans)
             }
+            ModelTarget::LocalLiteRt(id) => {
+                let ans = self.local.answering(LocalChoice::LiteRt(id), chosen.clone());
+                (ans.is_some().then_some(RuntimeKind::Local), ans)
+            }
             ModelTarget::LocalLlama(id) => {
                 let ans = self.local.answering(LocalChoice::Llama(id), chosen.clone());
                 (ans.is_some().then_some(RuntimeKind::Local), ans)
@@ -785,6 +796,7 @@ mod tests {
             ("GHOST_CLAUDE".into(), scratch.0.join("missing-claude").to_string_lossy().into_owned()),
             ("GHOST_CODEX".into(), scratch.0.join("missing-codex").to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LITERT_LM_BASE_URL".into(), "none".into()),
             ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
             ("PATH".into(), "/usr/bin:/bin".into()),
         ]);
@@ -931,6 +943,7 @@ for line in sys.stdin:
             ("GHOST_CLAUDE".into(), fake_claude.to_string_lossy().into_owned()),
             ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LITERT_LM_BASE_URL".into(), "none".into()),
             ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
         ]);
@@ -1068,6 +1081,7 @@ for line in sys.stdin:
             ("GHOST_CLAUDE".into(), fake_claude.to_string_lossy().into_owned()),
             ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LITERT_LM_BASE_URL".into(), "none".into()),
             ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
         ]);
@@ -1153,6 +1167,7 @@ for line in sys.stdin:
             ("GHOST_CLAUDE".into(), fake_claude.to_string_lossy().into_owned()),
             ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LITERT_LM_BASE_URL".into(), "none".into()),
             ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
         ]);
@@ -1232,6 +1247,7 @@ for line in sys.stdin:
             ("GHOST_CLAUDE".into(), fake_claude.to_string_lossy().into_owned()),
             ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), format!("http://{}", llama.address)),
+            ("LITERT_LM_BASE_URL".into(), "none".into()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
         ]);
         let all = list_all_models(&env, &scratch.0, &[]).unwrap();
@@ -1290,6 +1306,7 @@ for line in sys.stdin:
             ("GHOST_CLAUDE".into(), "/nonexistent/claude".into()),
             ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), format!("http://{}", llama.address)),
+            ("LITERT_LM_BASE_URL".into(), "none".into()),
             ("XDG_STATE_HOME".into(), scratch.0.join("state").to_string_lossy().into_owned()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
         ]);

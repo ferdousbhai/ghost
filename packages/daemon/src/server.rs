@@ -1039,8 +1039,8 @@ pub fn daemon_socket_path(env: &Env, port: u16) -> Option<std::path::PathBuf> {
     let runtime = env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
     let name = if port == crate::config::DEFAULT_PORT { "ghostd.sock".to_string() } else { format!("ghostd-{port}.sock") };
     let path = std::path::Path::new(runtime).join("ghost").join(name);
-    // Stay comfortably within Linux `sockaddr_un.sun_path` (108 bytes including NUL).
-    (path.as_os_str().len() <= 104).then_some(path)
+    // Stay comfortably within macOS (104 B) and Linux (108 B) `sockaddr_un.sun_path` limits.
+    (path.as_os_str().len() <= 100).then_some(path)
 }
 
 /// Bind `127.0.0.1:<port>` (mandatory for Tailscale Serve) and an optional owner-only (`0600`)

@@ -147,8 +147,14 @@ impl ShutdownSignal {
         let mut ends = [0 as libc::c_int; 2];
         // SAFETY: plain syscalls on descriptors this function makes; the handler only writes to the pipe.
         unsafe {
-            if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            if libc::pipe(ends.as_mut_ptr()) != 0 {
                 return Self { pipe: None };
+            }
+            for fd in ends {
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
             }
             let flags = libc::fcntl(ends[1], libc::F_GETFL);
             if flags >= 0 {
@@ -383,7 +389,8 @@ mod tests {
 
     #[test]
     fn sd_notify_delivers_readiness_datagrams_and_strips_notify_socket_from_child_env() {
-        let scratch = std::env::temp_dir().join(format!("ghostd-notify-{}", crate::random::uuid()));
+        let base = if std::env::temp_dir().as_os_str().len() > 40 { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let scratch = base.join(format!("gn-{}", crate::random::hex(&crate::random::bytes::<6>())));
         std::fs::create_dir_all(&scratch).unwrap();
         let sock_path = scratch.join("notify.sock");
         let receiver = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();

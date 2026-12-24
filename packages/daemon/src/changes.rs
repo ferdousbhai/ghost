@@ -5,13 +5,16 @@
 //! so nothing says which files a command touched: the directories are looked
 //! at before a pass and after each of its commands.
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
 use std::ffi::{CStr, CString};
 use std::io::Read;
+#[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// A file past this is watched for having changed, but its lines are not kept to compare.
 const MAX_FILE: u64 = 512 * 1024;
@@ -47,6 +50,7 @@ pub struct Change {
     pub text: String,
 }
 
+#[cfg(target_os = "linux")]
 const WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
     | libc::IN_MODIFY
     | libc::IN_ATTRIB
@@ -57,18 +61,26 @@ const WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
     | libc::IN_DELETE_SELF
     | libc::IN_MOVE_SELF;
 
+/// Without kernel watch notifications (macOS or Linux ENOSPC fallback), re-read files modified within
+/// this window so rapid back-to-back same-length in-place writes are never missed as racy-clean.
+const RACY_CLEAN_WINDOW: Duration = Duration::from_secs(2);
+
 /// The directories watched, each under the name its files are shown by.
 pub struct Watch {
     roots: Vec<(PathBuf, String)>,
     seen: HashMap<PathBuf, Seen>,
     cached_bytes: usize,
+    #[cfg(target_os = "linux")]
     inotify_fd: Option<RawFd>,
+    #[cfg(target_os = "linux")]
     wd_to_dir: HashMap<i32, (PathBuf, usize, usize)>,
+    #[cfg(target_os = "linux")]
     dir_to_wd: HashMap<PathBuf, i32>,
     watching: bool,
     missing_roots: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Watch {
     fn drop(&mut self) {
         if let Some(fd) = self.inotify_fd.take() {
@@ -214,8 +226,11 @@ impl Watch {
             roots,
             seen: HashMap::new(),
             cached_bytes: 0,
+            #[cfg(target_os = "linux")]
             inotify_fd: None,
+            #[cfg(target_os = "linux")]
             wd_to_dir: HashMap::new(),
+            #[cfg(target_os = "linux")]
             dir_to_wd: HashMap::new(),
             watching: false,
             missing_roots: false,
@@ -225,6 +240,7 @@ impl Watch {
         watch
     }
 
+    #[cfg(target_os = "linux")]
     fn reset_inotify(&mut self) {
         if let Some(fd) = self.inotify_fd.take() {
             // SAFETY: owned inotify fd.
@@ -242,6 +258,12 @@ impl Watch {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn reset_inotify(&mut self) {
+        self.watching = false;
+    }
+
+    #[cfg(target_os = "linux")]
     fn watch_dir(&mut self, dir: &Path, root_idx: usize, depth: usize) {
         if !self.watching || self.dir_to_wd.contains_key(dir) {
             return;
@@ -265,7 +287,11 @@ impl Watch {
         self.wd_to_dir.insert(wd, (dir.to_path_buf(), root_idx, depth));
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn watch_dir(&mut self, _dir: &Path, _root_idx: usize, _depth: usize) {}
+
     /// Drain queued inotify events into a set of dirty `.md` paths, or `None` when a full scan is required.
+    #[cfg(target_os = "linux")]
     fn drain_inotify(&mut self) -> Option<HashSet<PathBuf>> {
         if !self.watching {
             return None;
@@ -339,6 +365,11 @@ impl Watch {
         Some(dirty)
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn drain_inotify(&mut self) -> Option<HashSet<PathBuf>> {
+        None
+    }
+
     /// What changed since this was last asked, oldest name first; the files are then as they stand now.
     pub fn changed(&mut self) -> Vec<Change> {
         self.refresh(true)
@@ -367,7 +398,10 @@ impl Watch {
         if !meta.file_type().is_file() {
             return false;
         }
+        let racy_recent =
+            !self.watching && meta.modified().ok().is_none_or(|m| SystemTime::now().duration_since(m).map_or(true, |age| age <= RACY_CLEAN_WINDOW));
         let unchanged = trust_meta
+            && !racy_recent
             && self.seen.get(path).is_some_and(|seen| {
                 seen.ino == meta.ino()
                     && seen.length == meta.len()

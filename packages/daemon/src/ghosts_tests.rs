@@ -348,6 +348,7 @@ fn only_a_machine_with_no_model_and_no_ghost_set_is_wanting_and_is_offered_the_g
 
     // No config, no local model, and no agent installed: nothing here could answer, whether or not a daemon runs.
     scratch.env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+    scratch.env.insert("LITERT_LM_BASE_URL".into(), "none".into());
     assert!(wants(&scratch.env));
     scratch.write_config(json!({ "port": 7000, "remote": { "owner": "me@example.com" } }));
     assert!(wants(&scratch.env));

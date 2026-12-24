@@ -1214,10 +1214,18 @@ impl ConversationHost {
     }
 
     /// Where the ghost says how it stands, for the widget in the desktop's bar:
-    /// `ghost/state.json` in the session's runtime directory. None where the daemon was given no such directory.
+    /// `ghost/state.json` in `$XDG_RUNTIME_DIR`, falling back to `$XDG_STATE_HOME/ghost/state.json`
+    /// on macOS (where `XDG_RUNTIME_DIR` is not set by the OS).
     fn state_path(&self) -> Option<PathBuf> {
-        let runtime = self.inner.env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
-        Some(Path::new(runtime).join("ghost").join("state.json"))
+        if let Some(runtime) = self.inner.env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+            return Some(Path::new(runtime).join("ghost").join("state.json"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            return Some(crate::xdg::base_dir(&self.inner.env, crate::xdg::Base::State, &self.inner.owner_home).join("ghost").join("state.json"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
     }
 
     /// Lightweight summary of conversation status for `state.json` without cloning active lane `said`/`parts`/`drafts`.

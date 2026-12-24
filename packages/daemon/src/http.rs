@@ -33,9 +33,17 @@ const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// A peer that stops mid-request, or stops reading a response, is dropped after this.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Non-blocking Linux `eventfd` used to wake blocking `poll()` loops immediately without polling timers.
+#[cfg(target_os = "linux")]
+const POLL_RDHUP: libc::c_short = libc::POLLRDHUP;
+#[cfg(not(target_os = "linux"))]
+const POLL_RDHUP: libc::c_short = 0;
+
+/// Non-blocking wakeup descriptor (`eventfd` on Linux, self-pipe elsewhere) used to wake blocking
+/// `poll()` loops immediately without polling timers.
+#[cfg(target_os = "linux")]
 struct WakeFd(OwnedFd);
 
+#[cfg(target_os = "linux")]
 impl WakeFd {
     fn new() -> io::Result<Self> {
         // SAFETY: `eventfd` returns a fresh file descriptor or -1 on error.
@@ -58,9 +66,54 @@ impl WakeFd {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+struct WakeFd {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl WakeFd {
+    fn new() -> io::Result<Self> {
+        let mut ends = [0 as libc::c_int; 2];
+        // SAFETY: creating a fresh OS pipe and wrapping both descriptors in `OwnedFd`.
+        unsafe {
+            if libc::pipe(ends.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in ends {
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+            Ok(Self { read: OwnedFd::from_raw_fd(ends[0]), write: OwnedFd::from_raw_fd(ends[1]) })
+        }
+    }
+
+    fn wake(&self) {
+        let one: u8 = 1;
+        // SAFETY: `self.write` is an open non-blocking pipe write end.
+        let _ = unsafe { libc::write(self.write.as_raw_fd(), (&raw const one).cast(), 1) };
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.read.as_raw_fd()
+    }
+}
+
 /// Enable OS TCP keepalive probes so long-running streams detect dead/sleeping peers
 /// even when application read timeouts are disabled.
 pub(crate) fn enable_tcp_keepalive(socket: &TcpStream) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const TCP_KEEPIDLE_OPT: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    const TCP_KEEPIDLE_OPT: libc::c_int = libc::TCP_KEEPIDLE;
+
     let fd = socket.as_raw_fd();
     let one: libc::c_int = 1;
     let idle: libc::c_int = 30;
@@ -70,7 +123,7 @@ pub(crate) fn enable_tcp_keepalive(socket: &TcpStream) {
     // SAFETY: `fd` is a valid open socket owned by `socket` and each optval points to a `c_int`.
     unsafe {
         let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&raw const one).cast(), len);
-        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, (&raw const idle).cast(), len);
+        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, TCP_KEEPIDLE_OPT, (&raw const idle).cast(), len);
         let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, (&raw const interval).cast(), len);
         let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, (&raw const count).cast(), len);
     }
@@ -738,7 +791,7 @@ impl Responder {
         let done = self.done.clone();
         std::thread::Builder::new().spawn(move || {
             let mut pfds = [
-                libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0 },
+                libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN | POLL_RDHUP, revents: 0 },
                 libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
             while !done.load(Ordering::Acquire) {
@@ -756,7 +809,7 @@ impl Responder {
                 if pfds[1].revents != 0 || done.load(Ordering::Acquire) {
                     break;
                 }
-                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
+                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | POLL_RDHUP) != 0 {
                     signal.abort();
                     break;
                 }
@@ -847,7 +900,7 @@ fn wait_next_request(reader: &BufReader<Connection>, stop_wake: &WakeFd, stopped
     let fd = reader.get_ref().as_raw_fd();
     let deadline = Instant::now() + idle_timeout;
     let mut pfds = [
-        libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 },
+        libc::pollfd { fd, events: libc::POLLIN | POLL_RDHUP, revents: 0 },
         libc::pollfd { fd: stop_wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
     ];
     loop {
@@ -874,7 +927,7 @@ fn wait_next_request(reader: &BufReader<Connection>, stop_wake: &WakeFd, stopped
         if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             return false;
         }
-        if pfds[0].revents & (libc::POLLIN | libc::POLLRDHUP) != 0 {
+        if pfds[0].revents & (libc::POLLIN | POLL_RDHUP) != 0 {
             let mut byte = [0u8; 1];
             // SAFETY: peeking one byte without consuming it to distinguish a new request from clean EOF.
             let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
@@ -1312,13 +1365,13 @@ fn pooled_conn_alive(reader: &BufReader<Connection>) -> bool {
         return false;
     }
     let fd = reader.get_ref().as_raw_fd();
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN | POLL_RDHUP, revents: 0 };
     // SAFETY: `fd` is owned by `reader` for the duration of this non-blocking check.
     let ready = unsafe { libc::poll(&raw mut pfd, 1, 0) };
     if ready == 0 {
         return true;
     }
-    if ready < 0 || pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
+    if ready < 0 || pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | POLL_RDHUP) != 0 {
         return false;
     }
     if pfd.revents & libc::POLLIN != 0 {
@@ -2236,7 +2289,8 @@ mod tests {
 
     #[test]
     fn unix_socket_listener_sets_0600_mode_reuses_keep_alive_and_cleans_up_on_close() {
-        let dir = std::env::temp_dir().join(format!("ghost-unix-{}", crate::random::uuid()));
+        let base = if std::env::temp_dir().as_os_str().len() > 40 { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let dir = base.join(format!("gu-{}", crate::random::hex(&crate::random::bytes::<6>())));
         let sock = dir.join("ghostd.sock");
         let sock_for_srv = sock.clone();
         let peers = Arc::new(Mutex::new(Vec::new()));
@@ -2287,7 +2341,8 @@ mod tests {
 
     #[test]
     fn unix_socket_close_does_not_unlink_a_replaced_inode() {
-        let dir = std::env::temp_dir().join(format!("ghost-unix-ino-{}", crate::random::uuid()));
+        let base = if std::env::temp_dir().as_os_str().len() > 40 { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let dir = base.join(format!("gi-{}", crate::random::hex(&crate::random::bytes::<6>())));
         let sock = dir.join("ghostd.sock");
         let sock_for_srv = sock.clone();
         let server = Server::start_with_unix(local(), move |_| Some(sock_for_srv), |_, responder| responder.empty(204)).unwrap();

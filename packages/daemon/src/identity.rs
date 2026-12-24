@@ -11,6 +11,18 @@ pub struct Identity {
     pub machine: String,
 }
 
+fn os_hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `gethostname` writes a NUL-terminated string into `buf` up to `buf.len()`.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
 impl Identity {
     /// From the environment the daemon runs in: the login is `USER`, else `LOGNAME`, else the home directory's
     /// name; the machine is `HOSTNAME`, else the kernel's own word for it, without a domain.
@@ -22,6 +34,7 @@ impl Identity {
             .unwrap_or_else(|| "owner".to_string());
         let machine = said("HOSTNAME")
             .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|name| name.trim().to_string()).filter(|name| !name.is_empty()))
+            .or_else(os_hostname)
             .unwrap_or_else(|| "this machine".to_string());
         let machine = machine.split('.').next().unwrap_or(&machine).to_string();
         Self { owner, machine }

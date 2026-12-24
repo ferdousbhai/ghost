@@ -49,3 +49,26 @@ jobs:
           name: ghost-${{ matrix.arch }}
           path: dist/*.pkg.tar.zst
           if-no-files-found: error
+
+  macos-daemon:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-macos-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-macos-${{ runner.arch }}-
+      - name: Check dependencies, clippy, tests, and release build (ghostd)
+        run: |
+          bash packaging/check-deps.sh
+          cargo fmt --all --check
+          cargo clippy -p ghostd --all-targets --locked -- -D warnings
+          cargo test -p ghostd --locked
+          cargo build -p ghostd --release --locked
