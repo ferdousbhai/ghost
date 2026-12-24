@@ -1,0 +1,199 @@
+import Foundation
+
+public enum LaunchdValidationError: Error, LocalizedError, Equatable, Sendable {
+    case invalidPlist(String)
+    case missingKey(String)
+    case insecureBindAddress(String)
+    case invalidSchedule(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPlist(let msg): return "Invalid launchd plist: \(msg)"
+        case .missingKey(let key): return "LaunchAgent plist missing required key: \(key)"
+        case .insecureBindAddress(let msg): return msg
+        case .invalidSchedule(let msg): return msg
+        }
+    }
+}
+
+public struct LaunchdPlistReport: Equatable, Sendable {
+    public let label: String
+    public let programArguments: [String]
+    public let keepAlive: Bool
+    public let runAtLoad: Bool
+    public let calendarHour: Int?
+    public let calendarMinute: Int?
+}
+
+/// Generates and validates LaunchAgent property lists for Ghost on macOS.
+public enum LaunchdPlists {
+    public static let ghostdLabel = "com.ferdousbhai.ghostd"
+    public static let litertLMLabel = "com.ferdousbhai.litert-lm"
+    public static let ghostReviewLabel = "com.ferdousbhai.ghost-review"
+
+    public static func ghostdPlist(
+        binaryPath: String = "/opt/homebrew/bin/ghostd",
+        logDirectory: String = "/tmp"
+    ) throws -> Data {
+        let dict: [String: Any] = [
+            "Label": ghostdLabel,
+            "ProgramArguments": [binaryPath],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ProcessType": "Background",
+            "EnvironmentVariables": [
+                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                "LITERT_LM_BASE_URL": "http://127.0.0.1:9379",
+            ],
+            "StandardOutPath": "\(logDirectory)/ghostd.out.log",
+            "StandardErrorPath": "\(logDirectory)/ghostd.err.log",
+        ]
+        return try serializeXML(dict)
+    }
+
+    /// Generates `com.ferdousbhai.litert-lm.plist`, strictly binding loopback (`127.0.0.1:9379`) on the Apple Neural Engine (`--backend npu`).
+    public static func litertLMPlist(
+        binaryPath: String = "/opt/homebrew/bin/litert-lm",
+        port: UInt16 = 9379,
+        logDirectory: String = "/tmp"
+    ) throws -> Data {
+        let dict: [String: Any] = [
+            "Label": litertLMLabel,
+            "ProgramArguments": [
+                binaryPath,
+                "serve",
+                "--host", "127.0.0.1",
+                "--port", String(port),
+                "--backend", "npu",
+            ],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+            "ProcessType": "Background",
+            "StandardOutPath": "\(logDirectory)/litert-lm.out.log",
+            "StandardErrorPath": "\(logDirectory)/litert-lm.err.log",
+        ]
+        return try serializeXML(dict)
+    }
+
+    /// Generates `com.ferdousbhai.ghost-review.plist` scheduled daily at 09:00 local time.
+    public static func ghostReviewPlist(
+        ghostBinaryPath: String = "/opt/homebrew/bin/ghost",
+        hour: Int = 9,
+        minute: Int = 0,
+        logDirectory: String = "/tmp"
+    ) throws -> Data {
+        let dict: [String: Any] = [
+            "Label": ghostReviewLabel,
+            "ProgramArguments": [
+                ghostBinaryPath,
+                "say",
+                "--aside",
+                "Run daily review (ghost help review)",
+            ],
+            "StartCalendarInterval": [
+                "Hour": hour,
+                "Minute": minute,
+            ],
+            "RunAtLoad": false,
+            "KeepAlive": false,
+            "ProcessType": "Background",
+            "StandardOutPath": "\(logDirectory)/ghost-review.out.log",
+            "StandardErrorPath": "\(logDirectory)/ghost-review.err.log",
+        ]
+        return try serializeXML(dict)
+    }
+
+    public static func validate(data: Data) throws -> LaunchdPlistReport {
+        let raw: Any
+        do {
+            raw = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        } catch {
+            throw LaunchdValidationError.invalidPlist(error.localizedDescription)
+        }
+        guard let dict = raw as? [String: Any] else {
+            throw LaunchdValidationError.invalidPlist("Top-level plist object must be a dictionary.")
+        }
+        guard let label = dict["Label"] as? String, !label.isEmpty else {
+            throw LaunchdValidationError.missingKey("Label")
+        }
+        guard let args = dict["ProgramArguments"] as? [String], !args.isEmpty else {
+            throw LaunchdValidationError.missingKey("ProgramArguments")
+        }
+
+        let keepAlive = (dict["KeepAlive"] as? Bool) ?? false
+        let runAtLoad = (dict["RunAtLoad"] as? Bool) ?? false
+
+        // Security invariant: litert-lm serve binds 0.0.0.0 by default and MUST explicitly bind loopback.
+        let isLiteRTLM = label.contains("litert-lm")
+            || args.first?.lowercased().hasSuffix("litert-lm") == true
+        if isLiteRTLM {
+            try validateLoopbackHost(in: args)
+        }
+
+        var calHour: Int?
+        var calMinute: Int?
+        if let schedule = dict["StartCalendarInterval"] as? [String: Any] {
+            if let h = schedule["Hour"] as? Int {
+                guard (0...23).contains(h) else {
+                    throw LaunchdValidationError.invalidSchedule("StartCalendarInterval Hour out of range: \(h)")
+                }
+                calHour = h
+            }
+            if let m = schedule["Minute"] as? Int {
+                guard (0...59).contains(m) else {
+                    throw LaunchdValidationError.invalidSchedule("StartCalendarInterval Minute out of range: \(m)")
+                }
+                calMinute = m
+            }
+        }
+
+        if label.contains("ghost-review") {
+            guard calHour != nil, calMinute != nil else {
+                throw LaunchdValidationError.invalidSchedule("ghost-review plist must specify StartCalendarInterval Hour and Minute.")
+            }
+            if keepAlive {
+                throw LaunchdValidationError.invalidSchedule("ghost-review scheduled job must not set KeepAlive = true.")
+            }
+        }
+
+        return LaunchdPlistReport(
+            label: label,
+            programArguments: args,
+            keepAlive: keepAlive,
+            runAtLoad: runAtLoad,
+            calendarHour: calHour,
+            calendarMinute: calMinute
+        )
+    }
+
+    private static func validateLoopbackHost(in args: [String]) throws {
+        var hostValue: String?
+        for (i, arg) in args.enumerated() {
+            if arg == "--host" && i + 1 < args.count {
+                hostValue = args[i + 1]
+                break
+            }
+            if arg.hasPrefix("--host=") {
+                hostValue = String(arg.dropFirst("--host=".count))
+                break
+            }
+        }
+        guard let host = hostValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty
+        else {
+            throw LaunchdValidationError.insecureBindAddress(
+                "litert-lm plist MUST explicitly pass `--host 127.0.0.1` (default binds 0.0.0.0)."
+            )
+        }
+        let allowedLoopback: Set<String> = ["127.0.0.1", "localhost", "::1"]
+        guard allowedLoopback.contains(host) else {
+            throw LaunchdValidationError.insecureBindAddress(
+                "litert-lm plist binds non-loopback host \"\(host)\"; must be 127.0.0.1."
+            )
+        }
+    }
+
+    private static func serializeXML(_ dict: [String: Any]) throws -> Data {
+        try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+    }
+}

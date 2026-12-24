@@ -72,3 +72,9 @@ jobs:
           cargo clippy -p ghostd --all-targets --locked -- -D warnings
           cargo test -p ghostd --locked
           cargo build -p ghostd --release --locked
+      - name: Build and test native macOS Swift package (ghost-apple + GhostApp)
+        working-directory: packages/mac
+        run: |
+          swift --version
+          swift build
+          swift test

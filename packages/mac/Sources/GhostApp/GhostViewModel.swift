@@ -1,0 +1,381 @@
+import AppKit
+import Combine
+import Foundation
+import GhostCore
+
+@MainActor
+public final class GhostViewModel: ObservableObject {
+    @Published public var ghostSummary: GhostSummary?
+    @Published public var conversation: GhostConversation?
+    @Published public var messages: [GhostTranscriptMessage] = []
+    @Published public var forYou: ForYouSnapshot = ForYouSnapshot()
+
+    @Published public var promptText: String = ""
+    @Published public var selectedLane: String = "main"
+    @Published public var isStreaming: Bool = false
+    @Published public var streamingText: String = ""
+    @Published public var activeToolLabel: String?
+    @Published public var activeQuestion: GhostQuestion?
+    @Published public var latestSources: [GhostSourceCard] = []
+    @Published public var errorMessage: String?
+    @Published public var isConnected: Bool = false
+
+    private var client: GhostClient?
+    private var eventsTask: Task<Void, Never>?
+    private var turnTask: Task<Void, Never>?
+
+    public init() {
+        self.client = try? GhostClient()
+        loadCachedState()
+    }
+
+    public var modelBadgeText: String {
+        if let info = ghostSummary?.model.info {
+            return info.badgeLabel
+        }
+        if let state = client?.readCachedStateFile(), let info = state.model?.info {
+            return info.badgeLabel
+        }
+        return isConnected ? "No model" : "Offline"
+    }
+
+    public var isANEModel: Bool {
+        ghostSummary?.model.info?.isANE ?? false
+    }
+
+    public var isLocalModel: Bool {
+        ghostSummary?.model.info?.isLocal ?? false
+    }
+
+    public var menuBarSymbolName: String {
+        if activeQuestion != nil || conversation?.question != nil {
+            return "questionmark.circle.fill"
+        }
+        if isStreaming || conversation?.running == true {
+            return "sparkles"
+        }
+        if !forYou.items.isEmpty || (conversation?.unread == true) {
+            return "bubble.left.and.exclamationmark.bubble.right.fill"
+        }
+        return isConnected ? "sparkle" : "sparkle.magnifyingglass"
+    }
+
+    public var laneChoices: [String] {
+        var lanes: [String] = ["main"]
+        if let conv = conversation {
+            for active in conv.activeLanes where !lanes.contains(active.lane) {
+                lanes.append(active.lane)
+            }
+            for open in conv.openLanes where !lanes.contains(open.lane) {
+                lanes.append(open.lane)
+            }
+        }
+        return lanes
+    }
+
+    public func start() {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        Task { await refreshAll() }
+        startEventSubscription()
+    }
+
+    public func stopSubscriptions() {
+        eventsTask?.cancel()
+        eventsTask = nil
+        turnTask?.cancel()
+        turnTask = nil
+    }
+
+    public func refreshAll() async {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        guard let client else {
+            isConnected = false
+            return
+        }
+
+        async let ghostReq: GhostSummary? = try? client.fetchGhost()
+        async let convReq: GhostConversation? = try? client.fetchConversation()
+        async let txReq: GhostTranscriptPage? = try? client.fetchTranscript(
+            limit: 40,
+            tail: true,
+            lane: selectedLane == "main" ? nil : selectedLane
+        )
+        async let fyReq: ForYouSnapshot? = try? client.fetchForYou()
+
+        let (summary, conv, transcript, fy) = await (ghostReq, convReq, txReq, fyReq)
+        if let summary {
+            self.ghostSummary = summary
+            self.isConnected = true
+        }
+        if let conv {
+            self.conversation = conv
+            self.isConnected = true
+            if let q = conv.question {
+                self.activeQuestion = q
+            } else if !self.isStreaming {
+                self.activeQuestion = nil
+            }
+        }
+        if let transcript {
+            self.messages = transcript.messages
+            if let lastSources = transcript.messages.reversed().first(where: { !$0.sources.isEmpty })?.sources,
+               !isStreaming {
+                self.latestSources = lastSources
+            }
+        }
+        if let fy {
+            self.forYou = fy
+        }
+    }
+
+    public func selectLane(_ lane: String) {
+        selectedLane = lane
+        Task { await refreshAll() }
+    }
+
+    public func sendCurrentPrompt() {
+        let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        promptText = ""
+        sendPrompt(trimmed)
+    }
+
+    public func sendPrompt(_ prompt: String, aside: Bool = false) {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        guard let client else {
+            errorMessage = "Cannot resolve ghostd configuration."
+            return
+        }
+
+        turnTask?.cancel()
+        isStreaming = true
+        streamingText = ""
+        activeToolLabel = nil
+        errorMessage = nil
+        latestSources = []
+
+        let laneArg: String? = (selectedLane == "main") ? nil : selectedLane
+
+        turnTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let stream = client.sendMessage(
+                    prompt: prompt,
+                    lane: laneArg,
+                    viewingLane: self.selectedLane,
+                    aside: aside
+                )
+                for try await event in stream {
+                    self.handleTurnEvent(event)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+            self.isStreaming = false
+            self.activeToolLabel = nil
+            await self.refreshAll()
+        }
+    }
+
+    public func stopActiveTurn() {
+        guard let client else { return }
+        let laneArg: String? = (selectedLane == "main") ? nil : selectedLane
+        Task {
+            try? await client.stopTurn(lane: laneArg, all: false)
+            turnTask?.cancel()
+            isStreaming = false
+            activeToolLabel = nil
+            await refreshAll()
+        }
+    }
+
+    public func answerQuestion(selected: [String]? = nil, text: String? = nil, other: String? = nil, cancel: Bool = false) {
+        guard let client else { return }
+        Task {
+            do {
+                try await client.answerQuestion(text: text, selected: selected, other: other, cancel: cancel)
+                self.activeQuestion = nil
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func openSource(_ card: GhostSourceCard) {
+        if let url = MacDeepLink.url(for: card) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - For You Actions
+
+    public func refreshForYou(force: Bool = true) {
+        guard let client else { return }
+        Task {
+            if let snapshot = try? await client.fetchForYou(refresh: force) {
+                self.forYou = snapshot
+            }
+        }
+    }
+
+    public func markForYouDone(_ item: ForYouItem) {
+        guard let client else { return }
+        Task {
+            do {
+                try await client.markForYouDone(id: item.id)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func snoozeForYou(_ item: ForYouItem, hours: Double = 24) {
+        guard let client else { return }
+        Task {
+            do {
+                try await client.snoozeForYou(id: item.id, hours: hours)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func dismissForYou(_ item: ForYouItem) {
+        guard let client else { return }
+        Task {
+            do {
+                try await client.dismissForYou(id: item.id)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func actOnForYou(_ item: ForYouItem, action: String) {
+        guard let client else { return }
+        Task {
+            do {
+                _ = try await client.actOnForYou(id: item.id, action: action)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func undoForYouAction(_ entry: ForYouActionEntry) {
+        guard let client else { return }
+        Task {
+            do {
+                try await client.undoForYouAction(actionID: entry.id)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func handleNotificationAction(itemID: String, action: String) {
+        guard let client else { return }
+        Task {
+            switch action {
+            case "DONE":
+                try? await client.markForYouDone(id: itemID)
+            case "SNOOZE":
+                try? await client.snoozeForYou(id: itemID, hours: 4)
+            default:
+                break
+            }
+            await refreshAll()
+        }
+    }
+
+    // MARK: - Private
+
+    private func loadCachedState() {
+        guard let state = client?.readCachedStateFile() else { return }
+        if let q = state.question {
+            self.activeQuestion = q
+        }
+    }
+
+    private func handleTurnEvent(_ event: GhostTurnEvent) {
+        switch event {
+        case .start(let lane, _, _):
+            if let lane, !lane.isEmpty {
+                selectedLane = lane
+            }
+        case .textDelta(_, let delta):
+            streamingText += delta
+        case .textEnd(_, let content):
+            if streamingText.isEmpty && !content.isEmpty {
+                streamingText = content
+            }
+        case .toolStart(_, let toolName, let command):
+            if let command, !command.isEmpty {
+                let firstLine = command.split(separator: "\n").first.map(String.init) ?? command
+                activeToolLabel = "\(toolName): \(String(firstLine.prefix(64)))"
+            } else {
+                activeToolLabel = "Running \(toolName)..."
+            }
+        case .toolEnd(_, _, _, _):
+            activeToolLabel = nil
+        case .question(let question):
+            activeQuestion = question
+            NotificationService.shared.postQuestionNotification(question)
+        case .sources(let cited, _):
+            latestSources = cited
+        case .error(_, let message):
+            errorMessage = message
+        case .done:
+            break
+        case .textStart, .queued, .chooseLane, .unknown:
+            break
+        }
+    }
+
+    private func startEventSubscription() {
+        eventsTask?.cancel()
+        eventsTask = Task { [weak self] in
+            var backoffNs: UInt64 = 250_000_000
+            let maxBackoffNs: UInt64 = 5_000_000_000
+
+            while !Task.isCancelled {
+                guard let self else { return }
+                let activeClient = self.client ?? (try? GhostClient())
+                self.client = activeClient
+                if let activeClient {
+                    do {
+                        for try await event in activeClient.subscribeEvents() {
+                            backoffNs = 250_000_000
+                            self.isConnected = true
+                            switch event {
+                            case .ping:
+                                break
+                            case .changed, .other:
+                                await self.refreshAll()
+                            }
+                        }
+                    } catch {
+                        self.isConnected = false
+                    }
+                }
+                if Task.isCancelled { break }
+                try? await Task.sleep(nanoseconds: backoffNs)
+                backoffNs = min(backoffNs * 2, maxBackoffNs)
+            }
+        }
+    }
+}

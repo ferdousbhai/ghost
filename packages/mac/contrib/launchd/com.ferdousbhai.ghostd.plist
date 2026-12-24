@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.ferdousbhai.ghostd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/homebrew/bin/ghostd</string>
+	</array>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LITERT_LM_BASE_URL</key>
+		<string>http://127.0.0.1:9379</string>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+	</dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/tmp/ghostd.err.log</string>
+	<key>StandardOutPath</key>
+	<string>/tmp/ghostd.out.log</string>
+</dict>
+</plist>
