@@ -535,9 +535,11 @@ mod tests {
         let (gate, pid_file, outcome) = (scratch.path("write-late"), scratch.path("descendant.pid"), scratch.path("outcome"));
         // A detached descendant keeps the command's stdout and writes to it once
         // the gate opens, until a write fails: the reader letting go of the pipe.
+        // Use `/bin/echo` (not bash's builtin `echo`) so bash 3.2 on macOS never leaves
+        // unflushed `"late\n"` in its stdio buffer after EPIPE to spill into the redirected outcome file.
         let descendant = format!(
             "trap '' PIPE; while [ ! -e '{gate}' ]; do sleep 0.01; done; deadline=$((SECONDS + 5)); \
-             while echo late 2>/dev/null; do if [ \"$SECONDS\" -ge \"$deadline\" ]; then echo open > '{outcome}.tmp'; mv '{outcome}.tmp' '{outcome}'; exit; fi; sleep 0.02; done; \
+             while /bin/echo late 2>/dev/null; do if [ \"$SECONDS\" -ge \"$deadline\" ]; then echo open > '{outcome}.tmp'; mv '{outcome}.tmp' '{outcome}'; exit; fi; sleep 0.02; done; \
              echo closed > '{outcome}.tmp'; mv '{outcome}.tmp' '{outcome}'"
         );
         #[cfg(target_os = "linux")]

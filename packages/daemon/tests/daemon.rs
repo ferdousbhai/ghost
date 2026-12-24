@@ -17,7 +17,9 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        let dir = std::env::temp_dir().join(format!("ghostd-main-{}", ghostd::random::uuid()));
+        let base = if std::env::temp_dir().as_os_str().len() > 40 { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+        let short_id = ghostd::random::uuid();
+        let dir = base.join(format!("gm-{}", &short_id[..12]));
         // An empty directory to be the whole PATH: the daemon finds no `tailscale`, `git`, or agent to run.
         std::fs::create_dir_all(dir.join("bin")).unwrap();
         Self(dir)
@@ -42,6 +44,7 @@ impl Scratch {
             ("XDG_CACHE_HOME", self.path("cache")),
             ("XDG_DATA_HOME", self.path("data")),
             ("LLAMA_BASE_URL", "http://127.0.0.1:1".to_string()),
+            ("LITERT_LM_BASE_URL", "none".to_string()),
         ] {
             command.env(name, value);
         }

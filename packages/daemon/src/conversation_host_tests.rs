@@ -53,8 +53,27 @@ impl Scratch {
     }
 
     fn env(&self) -> Env {
+        #[cfg(target_os = "macos")]
+        let path = {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = self.root.join(".bin");
+            let trash = bin.join("trash");
+            if !trash.exists() {
+                std::fs::create_dir_all(&bin).unwrap();
+                let files = self.trash_dir().join("files");
+                std::fs::write(
+                    &trash,
+                    format!("#!/bin/sh\nset -e\n[ \"$1\" = -s ] && shift\nmkdir -p '{}'\nmv \"$1\" '{}'/\n", files.display(), files.display()),
+                )
+                .unwrap();
+                std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let path = std::env::var("PATH").unwrap_or_default();
         Env::from([
-            ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
+            ("PATH".to_string(), path),
             ("HOME".to_string(), self.owner_home().display().to_string()),
             // Whose ghost it is and where, said rather than read from the machine the tests run on.
             ("USER".to_string(), "dous".to_string()),
@@ -756,6 +775,7 @@ fn starting_over_leaves_the_notes_and_a_new_conversation_is_handed_only_the_owne
     let host = home.host(&fake);
     turn(&host, "hello");
     assert_eq!(fake.calls()[0].prompt, "hello");
+    #[cfg(not(target_os = "macos"))]
     if crate::env::which("gio", &home.env()).is_none() {
         eprintln!("skipped: gio is not installed");
         return;
@@ -1174,6 +1194,7 @@ fn starting_over_moves_the_whole_conversation_directory_to_trash() {
     let home = Scratch::new();
     let fake = Fake::new(replies(&["hi", "hello again"]));
     let host = home.host(&fake);
+    #[cfg(not(target_os = "macos"))]
     if crate::env::which("gio", &home.env()).is_none() {
         eprintln!("skipped: gio is not installed");
         return;

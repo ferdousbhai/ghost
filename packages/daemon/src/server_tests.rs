@@ -188,8 +188,25 @@ impl Daemon {
         std::fs::create_dir_all(&owner_home).unwrap();
         std::fs::write(ghost_dir.join("instructions.md"), "# casper\n\nYou are casper, a letterpress printer.\n").unwrap();
         let scratch = |name: &str| root.join(name).to_string_lossy().into_owned();
+        #[cfg(target_os = "macos")]
+        let path_env = {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = root.join(".bin");
+            let trash = bin.join("trash");
+            std::fs::create_dir_all(&bin).unwrap();
+            let files = root.join(".data/Trash/files");
+            std::fs::write(
+                &trash,
+                format!("#!/bin/sh\nset -e\n[ \"$1\" = -s ] && shift\nmkdir -p '{}'\nmv \"$1\" '{}'/\n", files.display(), files.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o755)).unwrap();
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+        };
+        #[cfg(not(target_os = "macos"))]
+        let path_env = std::env::var("PATH").unwrap_or_default();
         let env = Env::from([
-            ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
+            ("PATH".to_string(), path_env),
             ("HOME".to_string(), scratch(".owner")),
             ("USER".to_string(), "dous".to_string()),
             ("HOSTNAME".to_string(), "testbox".to_string()),
@@ -262,11 +279,15 @@ impl Daemon {
         Self { root, ghost_dir, conversation_dir, env, fake, host, listening, updates, gates, pushed, app_url }
     }
 
-    /// Whether `DELETE /api/conversation` can work here; it moves the conversation to the scratch Trash with `gio`.
+    /// Whether `DELETE /api/conversation` can work here; moves the conversation to the scratch Trash.
     fn can_trash(&self) -> bool {
-        let installed = crate::env::which("gio", &self.env).is_some();
+        #[cfg(target_os = "macos")]
+        let tool = "trash";
+        #[cfg(not(target_os = "macos"))]
+        let tool = "gio";
+        let installed = crate::env::which(tool, &self.env).is_some();
         if !installed {
-            eprintln!("skipped: gio is not installed");
+            eprintln!("skipped: {tool} is not installed");
         }
         installed
     }
@@ -758,7 +779,8 @@ fn a_stopped_turn_ends_its_stream_aborted() {
 
 #[test]
 fn conversation_events_announce_each_change() {
-    let daemon = Daemon::answering(replies(&["hello"]));
+    let (turns, gate) = held(&["hello"]);
+    let daemon = Daemon::answering(turns);
     let response = daemon.open("GET", "/api/events", &[], None);
     assert_eq!(response.status, 200);
     assert_eq!(response.header("content-type"), Some("text/event-stream; charset=utf-8"));
@@ -769,7 +791,8 @@ fn conversation_events_announce_each_change() {
     body.read_line(&mut opening).unwrap();
     assert_eq!(opening, "retry: 2000\n");
 
-    daemon.post_turn(&first_turn());
+    // Hold the answerer until the turn-start invalidation is observed so coalescing cannot collapse rev 1 + rev 2.
+    let turn = daemon.open_turn(&first_turn());
     let mut events = EventReader::new(body);
     let event: Value = serde_json::from_str(&events.next_event().unwrap().expect("an invalidation")).unwrap();
     assert_eq!(event["type"], "conversation-updated");
@@ -778,7 +801,9 @@ fn conversation_events_announce_each_change() {
     assert!(rev1 >= 1, "{event}");
     assert_eq!(event["messageCount"], 1, "{event}");
     assert_eq!(event.as_object().map(Map::len), Some(4), "{event}");
-    // The turn's end is another, with strictly higher rev and updated messageCount.
+    // Release the turn and verify the completion invalidation advances `rev` and `messageCount`.
+    gate.release();
+    let _ = finish(turn);
     let event2: Value = serde_json::from_str(&events.next_event().unwrap().expect("a second invalidation")).unwrap();
     assert_eq!(event2["type"], "conversation-updated");
     let rev2 = event2["rev"].as_u64().expect("monotonic rev");
@@ -2462,7 +2487,8 @@ fn transcript_tail_returns_the_newest_page_directly_with_its_starting_offset() {
 fn daemon_unix_socket_accepts_bearer_token_and_refuses_tailscale_login_spoof() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("ghost-srv-unix-{}", crate::random::uuid()));
+    let base = if std::env::temp_dir().as_os_str().len() > 40 { PathBuf::from("/tmp") } else { std::env::temp_dir() };
+    let dir = base.join(format!("gs-{}", crate::random::hex(&crate::random::bytes::<6>())));
     let runtime = dir.join("rt");
     std::fs::create_dir_all(&runtime).unwrap();
     let token_path = dir.join("api-token");
