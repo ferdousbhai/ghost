@@ -22,6 +22,15 @@ use std::time::{Duration, Instant};
 
 const REPLY: &str =
     "The boat leaves at **nine**, from the north pier (Documents/Notes/Ferry trip.md).\n\n- Bring the tickets.\n- Sara is meeting you there.";
+const TABLE_FOR: &str = "Compare the ferries.";
+const TABLE_REPLY: &str = concat!(
+    "Four visual elements change between the two ferries:\n",
+    "| Element | Express Cat | Slow Timber Ferry | Cost / Look Impact |\n",
+    "|---|---|---|---:|\n",
+    "| **Roof** | Curved composite canopy | Flat mono-pitch cabin deck | Boxier silhouette unless you add deep eaves |\n",
+    "| **Deck** | Cantilevered stern lounge | Extended open timber bench | Lighter structure; saves ~30% in hull weight |\n",
+    "| **Hull** | Twin aluminum hulls | Deep-draft cedar ribs | Slower crossing on choppy mornings |\n",
+);
 
 /// What the owner says to have it put a question back, and the question it puts.
 const ASK_FOR: &str = "Which pier?";
@@ -575,7 +584,8 @@ fn agy_acp() {
                 }));
 
                 let msg_id = format!("msg-{step}");
-                for word in REPLY.split_inclusive(' ') {
+                let reply_text = if prompt.contains(TABLE_FOR) { TABLE_REPLY } else { REPLY };
+                for word in reply_text.split_inclusive(' ') {
                     if cancelled.load(Ordering::SeqCst) {
                         break;
                     }

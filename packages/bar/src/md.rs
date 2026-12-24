@@ -1,4 +1,4 @@
-//! The assistant's Markdown as GTK labels: paragraphs, headings, lists, emphasis and code.
+//! The assistant's Markdown as GTK labels and tables: paragraphs, headings, lists, tables, emphasis and code.
 
 use std::fmt::Write as _;
 
@@ -9,13 +9,22 @@ const ADDED: &str = "#3fb950";
 const REMOVED: &str = "#f85149";
 const MAX_INLINE_DEPTH: usize = 16;
 
-/// One block of the answer: its Pango markup and how it is shown.
+/// Column alignment in a GitHub-Flavored Markdown table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// One block of the answer: its Pango markup (or structured table) and how it is shown.
 #[derive(Debug, PartialEq)]
 pub enum Block {
     Para(String),
     Heading(String),
     Item { depth: usize, marker: String, markup: String },
     Code(String),
+    Table { headers: Vec<String>, alignments: Vec<TableAlign>, rows: Vec<Vec<String>> },
 }
 
 /// Escape `text` for Pango markup in pure Rust for printable text, falling back to GLib for control bytes.
@@ -158,6 +167,103 @@ fn is_thematic_break(rest: &str) -> bool {
         count += 1;
     }
     count >= 3
+}
+
+/// Split a GFM table row into trimmed cell strings, respecting `\|` escapes and inline `` `...` `` spans.
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim_matches([' ', '\t']);
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    // Strip a single unescaped trailing `|`.
+    let trimmed = if let Some(before) = trimmed.strip_suffix('|') {
+        let backslashes = before.bytes().rev().take_while(|&b| b == b'\\').count();
+        if backslashes % 2 == 0 { before } else { trimmed }
+    } else {
+        trimmed
+    };
+    let bytes = trimmed.as_bytes();
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if bytes.get(i + 1) == Some(&b'|') => {
+                cur.push('|');
+                i += 2;
+            }
+            b'`' => {
+                let end = skip_code_span(bytes, i);
+                cur.push_str(&trimmed[i..end]);
+                i = end;
+            }
+            b'|' => {
+                cells.push(cur.trim_matches([' ', '\t']).to_owned());
+                cur.clear();
+                i += 1;
+            }
+            _ => {
+                let ch = trimmed[i..].chars().next().unwrap();
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    cells.push(cur.trim_matches([' ', '\t']).to_owned());
+    cells
+}
+
+/// Parse a GFM table delimiter row (e.g. `|---|:---:|---:|`) into column alignments.
+fn parse_table_delimiter(line: &str) -> Option<Vec<TableAlign>> {
+    if !line.as_bytes().contains(&b'|') {
+        return None;
+    }
+    let raw = split_table_cells(line);
+    if raw.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(raw.len());
+    for cell in raw {
+        if cell.is_empty() {
+            return None;
+        }
+        let left = cell.starts_with(':');
+        let right = cell.ends_with(':');
+        let inner = cell.strip_prefix(':').unwrap_or(&cell);
+        let inner = inner.strip_suffix(':').unwrap_or(inner);
+        if inner.is_empty() || !inner.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        aligns.push(match (left, right) {
+            (true, true) => TableAlign::Center,
+            (false, true) => TableAlign::Right,
+            _ => TableAlign::Left,
+        });
+    }
+    Some(aligns)
+}
+
+/// Count visible characters in Pango markup (stripping tags and decoding standard entities) for column sizing.
+fn plain_markup_len(markup: &str) -> usize {
+    let mut count = 0usize;
+    let mut chars = markup.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            for c in chars.by_ref() {
+                if c == '>' {
+                    break;
+                }
+            }
+        } else if ch == '&' {
+            count += 1;
+            for c in chars.by_ref() {
+                if c == ';' {
+                    break;
+                }
+            }
+        } else {
+            count += 1;
+        }
+    }
+    count
 }
 
 struct ParsedItem<'a> {
@@ -637,6 +743,7 @@ fn flush_para(
 }
 
 fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> Vec<Block> {
+    let lines: Vec<&str> = md.split('\n').collect();
     let mut out = Vec::new();
     let mut para: Vec<String> = Vec::new();
     let mut lists: Vec<ListLevel> = Vec::new();
@@ -645,8 +752,9 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
     let mut after_blank = false;
     let mut fence: Option<(u8, usize, usize, bool, Vec<String>)> = None;
 
-    for raw in md.split('\n') {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    let mut idx = 0;
+    while idx < lines.len() {
+        let raw = lines[idx].strip_suffix('\r').unwrap_or(lines[idx]);
         if let Some((fch, flen, findent, is_diff, ref mut body)) = fence {
             let (indent, rest) = strip_indent(raw, usize::MAX);
             if indent <= findent + 3 && is_fence_close(rest, fch, flen) {
@@ -655,6 +763,7 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
             } else {
                 body.push(strip_indent(raw, findent).1.to_owned());
             }
+            idx += 1;
             continue;
         }
 
@@ -662,6 +771,7 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
         if line.trim().is_empty() {
             flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
             after_blank = true;
+            idx += 1;
             continue;
         }
 
@@ -682,6 +792,7 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
             if !markup.is_empty() {
                 out.push(Block::Heading(markup));
             }
+            idx += 1;
             continue;
         }
 
@@ -695,6 +806,7 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
             }
             after_blank = false;
             fence = Some((fch, flen, indent, is_diff, Vec::new()));
+            idx += 1;
             continue;
         }
 
@@ -709,6 +821,7 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
             if !markup.is_empty() {
                 out.push(Block::Heading(markup));
             }
+            idx += 1;
             continue;
         }
 
@@ -717,6 +830,50 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
             flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
             pop_lists_to(&mut lists, indent, &mut in_item, &mut item_marker, true);
             after_blank = false;
+            idx += 1;
+            continue;
+        }
+
+        // GitHub-Flavored Markdown table (header row + `|---|` delimiter row + 0+ body rows).
+        if rel_indent <= 3
+            && rest.as_bytes().contains(&b'|')
+            && idx + 1 < lines.len()
+            && let next_raw = lines[idx + 1].strip_suffix('\r').unwrap_or(lines[idx + 1])
+            && let (_, next_rest) = strip_indent(strip_blockquote(next_raw), usize::MAX)
+            && let Some(alignments) = parse_table_delimiter(next_rest)
+            && let raw_headers = split_table_cells(rest)
+            && raw_headers.len() == alignments.len()
+        {
+            flush_para(&mut para, &mut out, in_item, &lists, &mut item_marker, allow_file, on_link);
+            pop_lists_to(&mut lists, indent, &mut in_item, &mut item_marker, true);
+            after_blank = false;
+            let col_count = alignments.len();
+            let headers = raw_headers.iter().map(|c| render_inline(c, allow_file, on_link)).collect();
+            let mut rows = Vec::new();
+            idx += 2;
+            while idx < lines.len() {
+                let b_raw = lines[idx].strip_suffix('\r').unwrap_or(lines[idx]);
+                let b_line = strip_blockquote(b_raw);
+                if b_line.trim().is_empty() {
+                    break;
+                }
+                let (_, b_rest) = strip_indent(b_line, usize::MAX);
+                if !b_rest.as_bytes().contains(&b'|')
+                    || parse_fence_open(b_rest).is_some()
+                    || parse_atx_heading(b_rest).is_some()
+                    || is_thematic_break(b_rest)
+                {
+                    break;
+                }
+                let mut cells = split_table_cells(b_rest);
+                cells.truncate(col_count);
+                while cells.len() < col_count {
+                    cells.push(String::new());
+                }
+                rows.push(cells.iter().map(|c| render_inline(c, allow_file, on_link)).collect());
+                idx += 1;
+            }
+            out.push(Block::Table { headers, alignments, rows });
             continue;
         }
 
@@ -752,6 +909,7 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
                 if !item.content.is_empty() {
                     para.push(item.content.to_owned());
                 }
+                idx += 1;
                 continue;
             }
         }
@@ -762,6 +920,7 @@ fn parse_blocks(md: &str, allow_file: bool, on_link: &mut impl FnMut(&str)) -> V
         }
         after_blank = false;
         para.push(rest.to_owned());
+        idx += 1;
     }
 
     if let Some((_, _, _, is_diff, body)) = fence {
@@ -795,12 +954,96 @@ fn apply_markup(label: &gtk::Label, markup: &str) {
     }
 }
 
+fn table_widget(headers: &[String], alignments: &[TableAlign], rows: &[Vec<String>]) -> gtk::Widget {
+    let col_count = headers.len().max(1);
+    let mut col_max = vec![1usize; col_count];
+    for (c, h) in headers.iter().enumerate() {
+        col_max[c] = col_max[c].max(plain_markup_len(h));
+    }
+    for row in rows {
+        for (c, cell) in row.iter().enumerate().take(col_count) {
+            col_max[c] = col_max[c].max(plain_markup_len(cell));
+        }
+    }
+    let budget_per_col = (52 / col_count).clamp(4, 18);
+
+    let grid = gtk::Grid::new();
+    grid.add_css_class("md-table-grid");
+    grid.set_column_homogeneous(false);
+    grid.set_row_homogeneous(false);
+    grid.set_hexpand(true);
+
+    let attach_cell = |grid_row: i32, col: usize, markup: &str, is_header: bool, is_alt: bool| {
+        let cell_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        cell_box.add_css_class(if is_header { "md-th" } else { "md-td" });
+        if is_alt {
+            cell_box.add_css_class("md-td-alt");
+        }
+        if col > 0 {
+            cell_box.add_css_class("md-col-sep");
+        }
+        if !is_header && grid_row > 1 {
+            cell_box.add_css_class("md-row-sep");
+        }
+        cell_box.set_hexpand(true);
+        cell_box.set_halign(gtk::Align::Fill);
+        cell_box.set_valign(gtk::Align::Fill);
+
+        let align = alignments.get(col).copied().unwrap_or(TableAlign::Left);
+        let min_chars = col_max[col].min(budget_per_col).max(1) as i32;
+        let nat_chars = col_max[col].clamp(min_chars as usize, 36) as i32;
+
+        let label = omui::label("", if is_header { "md-th-text" } else { "md-td-text" });
+        apply_markup(&label, markup);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        label.set_selectable(true);
+        label.set_hexpand(true);
+        label.set_valign(gtk::Align::Start);
+        label.set_width_chars(min_chars);
+        label.set_max_width_chars(nat_chars);
+        label.set_xalign(match align {
+            TableAlign::Left => 0.0,
+            TableAlign::Center => 0.5,
+            TableAlign::Right => 1.0,
+        });
+        label.set_justify(match align {
+            TableAlign::Left => gtk::Justification::Left,
+            TableAlign::Center => gtk::Justification::Center,
+            TableAlign::Right => gtk::Justification::Right,
+        });
+        cell_box.append(&label);
+        grid.attach(&cell_box, col as i32, grid_row, 1, 1);
+    };
+
+    for (c, h) in headers.iter().enumerate() {
+        attach_cell(0, c, h, true, false);
+    }
+    for (r, row) in rows.iter().enumerate() {
+        for c in 0..col_count {
+            let cell = row.get(c).map_or("", String::as_str);
+            attach_cell((r + 1) as i32, c, cell, false, r % 2 == 1);
+        }
+    }
+
+    let frame = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    frame.add_css_class("md-table");
+    frame.set_overflow(gtk::Overflow::Hidden);
+    frame.set_hexpand(true);
+    frame.append(&grid);
+    frame.upcast()
+}
+
 fn widget_for(block: &Block) -> gtk::Widget {
+    if let Block::Table { headers, alignments, rows } = block {
+        return table_widget(headers, alignments, rows);
+    }
     let (markup, class, indent, marker) = match block {
         Block::Para(m) => (m.as_str(), "md-p", 0, None),
         Block::Heading(m) => (m.as_str(), "md-h", 0, None),
         Block::Item { depth, marker, markup } => (markup.as_str(), "md-li", *depth, Some(marker.as_str())),
         Block::Code(m) => (m.as_str(), "md-code", 0, None),
+        Block::Table { .. } => unreachable!(),
     };
     let label = omui::label("", class);
     apply_markup(&label, markup);
@@ -996,5 +1239,29 @@ mod tests {
             None
         );
         assert_eq!(same_shell(&Block::Para("a".into()), &Block::Heading("a".into())), None);
+    }
+
+    #[test]
+    fn gfm_tables_parse_alignments_inline_formatting_and_escaped_pipes() {
+        let md = "Summary:\n| Element | Earlier Renders | Dry-Deck | Cost |\n|---|:---:|---|---:|\n| **Roof** | Wave `a | b` | Flat \\| mono | ~$2k |\n| **Deck** | Pool | Timber [plan](file:///home/o/plan.md) |\n\nAfter.";
+        let b = blocks(md, true);
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert_eq!(b[0], Block::Para("Summary:".into()));
+        assert_eq!(
+            b[1],
+            Block::Table {
+                headers: vec!["Element".into(), "Earlier Renders".into(), "Dry-Deck".into(), "Cost".into()],
+                alignments: vec![TableAlign::Left, TableAlign::Center, TableAlign::Left, TableAlign::Right],
+                rows: vec![
+                    vec!["<b>Roof</b>".into(), "Wave <tt>a | b</tt>".into(), "Flat | mono".into(), "~$2k".into()],
+                    vec!["<b>Deck</b>".into(), "Pool".into(), "Timber <a href=\"file:///home/o/plan.md\">plan</a>".into(), "".into(),],
+                ],
+            }
+        );
+        assert_eq!(b[2], Block::Para("After.".into()));
+        assert_eq!(last_document(md).as_deref(), Some("file:///home/o/plan.md"));
+        assert_eq!(plain_markup_len("<b>Roof</b> &amp; &lt;deck&gt;"), 13);
+        // Header/delimiter column mismatch falls back to plain paragraph instead of corrupting output.
+        assert!(matches!(blocks("| a | b |\n|---|\n| 1 | 2 |", true)[0], Block::Para(_)));
     }
 }

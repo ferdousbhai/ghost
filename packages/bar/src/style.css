@@ -188,6 +188,39 @@ button.bar-lane-new {
   border-radius: 6px;
   padding: 8px 10px;
 }
+.md-table {
+  margin: 4px 0;
+  background: alpha(@om_text, 0.025);
+  border: 1px solid alpha(@om_text, 0.11);
+  border-radius: 10px;
+}
+.md-th {
+  background: alpha(@om_text, 0.06);
+  border-bottom: 1px solid alpha(@om_text, 0.14);
+  padding: 6px 10px;
+}
+.md-th-text {
+  font-weight: 600;
+  font-size: 0.88em;
+  color: alpha(@om_text, 0.92);
+  line-height: 1.32;
+}
+.md-td {
+  padding: 6px 10px;
+}
+.md-td-alt {
+  background: alpha(@om_text, 0.028);
+}
+.md-td-text {
+  font-size: 0.91em;
+  line-height: 1.32;
+}
+.md-col-sep {
+  border-left: 1px solid alpha(@om_text, 0.07);
+}
+.md-row-sep {
+  border-top: 1px solid alpha(@om_text, 0.07);
+}
 
 /* Live checklist rendered from `update_steps` while a turn runs. */
 .bar-steps { margin-top: 2px; padding: 8px 12px; border-radius: 10px; background: alpha(@om_text, 0.04); border: 1px solid alpha(@om_text, 0.08); }

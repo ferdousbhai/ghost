@@ -1,0 +1,15 @@
+# A Markdown table streams and renders as a structured GTK grid with separate header and body cell labels.
+
+{"do":"wait","role":"window","name":"Ghost","visible":true}
+{"do":"wait","role":"text-box","name":"Chat with your ghost","focused":true}
+{"do":"wait","role":"label","name":"󰅣  Stand-in","visible":true,"timeout_ms":15000}
+{"do":"type","text":"Compare the ferries."}
+{"do":"key","keys":"Return"}
+{"do":"wait","role":"label","name":"Four visual elements change between the two ferries:","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Element","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Cost / Look Impact","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Roof","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Extended open timber bench","visible":true,"timeout_ms":30000}
+{"do":"wait","name":"Answer","visible":true,"timeout_ms":30000}
+{"do":"shot","path":"qa-table.png"}
+{"do":"quit"}
