@@ -228,7 +228,7 @@ public enum GhostConfigResolver {
         while totalRead < buffer.count {
             let n = buffer.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return 0 }
-                return Darwin.read(fd, base.advanced(by: totalRead), buffer.count - totalRead)
+                return Darwin.read(fd, base.advanced(by: totalRead), raw.count - totalRead)
             }
             if n < 0 {
                 if errno == EINTR { continue }
