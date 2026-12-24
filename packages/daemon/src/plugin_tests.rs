@@ -105,6 +105,10 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(!widget.contains("Commons.Color.accent"));
     assert!(card.contains("card.widget.workingLanes") && card.contains("card.widget.stopLane"));
     assert!(card.contains("card.widget.openLanes") && card.contains("card.widget.openLane"));
+    // Right-click settings card (`!card.compact`) excludes conversation activity already shown on left-click/hover.
+    assert!(card.contains("visible: card.compact && card.widget.questionText !== \"\""));
+    assert!(card.contains("visible: card.compact && card.showWorkingSection"));
+    assert!(card.contains("visible: card.compact && card.widget.openLanes.length > 0"));
     assert!(card.contains("card.widget.closeLane") && !card.contains("card.widget.handoffLane") && !card.contains("card.handoff"));
     assert!(widget.contains(r#"stopping.command = ["ghost", "stop", "-q", "--lane", clean]"#));
     assert!(widget.contains(r#"laneAction.command = ["ghost", "lane", "close", "-q", "--", clean]"#));

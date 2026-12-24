@@ -1,6 +1,9 @@
-// What drops from the bar on hover or on right click for Ghost settings:
-// open questions, parallel working runs, open/unhanded-off threads, model/fallback
-// order, decision model, and remote reach. Everything it shows comes from Widget.qml.
+// What drops from the bar:
+// - Hover (`compact`): activity preview (open questions, parallel working runs,
+//   open/unhanded-off threads, and pending update notice).
+// - Right click (`!compact`): settings not shown on left click (update/restart,
+//   model & fallback order, decision model, and remote reach).
+// Everything it shows comes from Widget.qml.
 //
 // Every text here is Plain (`Text.PlainText`), which never reads words as markup.
 pragma ComponentBehavior: Bound
@@ -217,13 +220,12 @@ Column {
   readonly property bool showRunningRow: card.widget.running && (card.widget.questionText === "" || card.widget.runningCount > 1)
   readonly property bool showWorkingSection: card.widget.workingLanes.length > 0 || card.showRunningRow
 
-  // Its question, and the answers it offers: a click gives one (or toggles multi-select), or jump straight to Ghost.
+  // Hover-only: active question, and the answers it offers (left click opens Ghost directly to it).
   Column {
-    visible: card.widget.questionText !== ""
+    visible: card.compact && card.widget.questionText !== ""
     width: parent.width
     spacing: Style.space(4)
 
-    PanelSeparator { visible: !card.compact; foreground: card.ink }
     Item {
       width: parent.width
       height: Math.max(questionTitle.implicitHeight, questionBtns.implicitHeight)
@@ -409,13 +411,13 @@ Column {
     }
   }
 
-  // Working right now: lists every active parallel run (1..3) with live `doing` status, click to jump to that lane, and per-lane Stop.
+  // Hover-only: working right now (parallel runs with live `doing` status, click to jump to that lane, per-lane Stop).
   Column {
-    visible: card.showWorkingSection
+    visible: card.compact && card.showWorkingSection
     width: parent.width
     spacing: Style.space(4)
 
-    PanelSeparator { visible: !card.compact || card.widget.questionText !== ""; foreground: card.ink }
+    PanelSeparator { visible: card.widget.questionText !== ""; foreground: card.ink }
     Item {
       width: parent.width
       height: Math.max(workingTitle.implicitHeight, stopAllBtn.visible ? stopAllBtn.implicitHeight : 0)
@@ -549,15 +551,14 @@ Column {
     }
   }
 
-  // Open threads: every open thread (plus any unread/failed/2nd-asking thread).
-  // Click opens and continues that thread directly in ghost-bar; hovering a row reveals 1-click Close.
+  // Hover-only: open threads (click opens that thread in ghost-bar; hover reveals 1-click Close).
   Column {
-    visible: card.widget.openLanes.length > 0
+    visible: card.compact && card.widget.openLanes.length > 0
     width: parent.width
     spacing: Style.space(4)
 
     PanelSeparator {
-      visible: !card.compact || card.widget.questionText !== "" || card.showWorkingSection
+      visible: card.widget.questionText !== "" || card.showWorkingSection
       foreground: card.ink
     }
     Item {

@@ -266,37 +266,37 @@ BarWidget {
     questionTitle = ""
     questionSaid = ""
     questionDrafts = []
-    if (questionId !== "" && popupOpen) refreshConversation(true)
+    if (questionId !== "" && popupOpen && hoverPreview) refreshConversation(true)
   }
   onRunningChanged: {
     if (!running) workingLanes = []
-    if (popupOpen) refreshConversation(true)
+    if (popupOpen && hoverPreview) refreshConversation(true)
   }
   onRunningCountChanged: {
-    if (popupOpen) refreshConversation(true)
+    if (popupOpen && hoverPreview) refreshConversation(true)
   }
   onDoingChanged: {
-    if (popupOpen && running) refreshConversation(false)
+    if (popupOpen && hoverPreview && running) refreshConversation(false)
   }
   onUnreadChanged: {
-    if (popupOpen) refreshConversation(true)
+    if (popupOpen && hoverPreview) refreshConversation(true)
   }
   onOpenLanesCountChanged: {
     if (openLanesCount === 0 && !unread && !failed) openLanes = []
-    else if (popupOpen) refreshConversation(true)
+    else if (popupOpen && hoverPreview) refreshConversation(true)
   }
   onLanesRevChanged: {
-    if (popupOpen) refreshConversation(true)
+    if (popupOpen && hoverPreview) refreshConversation(true)
   }
   onFailedChanged: {
-    if (popupOpen) refreshConversation(true)
+    if (popupOpen && hoverPreview) refreshConversation(true)
   }
-  // While the card is open and turns are actively running, refresh live `doing` text across parallel runs.
+  // While the hover preview is open and turns are actively running, refresh live `doing` text across parallel runs.
   Timer {
     id: liveWorkTimer
     interval: 1500
     repeat: true
-    running: root.popupOpen && root.running && root.fresh
+    running: root.popupOpen && root.hoverPreview && root.running && root.fresh
     onTriggered: root.refreshConversation(true)
   }
   // Whether a phone can reach the ghost is asked of it when the full card
