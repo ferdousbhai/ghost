@@ -1222,7 +1222,7 @@ impl ConversationHost {
         }
         #[cfg(target_os = "macos")]
         {
-            return Some(crate::xdg::base_dir(&self.inner.env, crate::xdg::Base::State, &self.inner.owner_home).join("ghost").join("state.json"));
+            Some(crate::xdg::base_dir(&self.inner.env, crate::xdg::Base::State, &self.inner.owner_home).join("ghost").join("state.json"))
         }
         #[cfg(not(target_os = "macos"))]
         None
