@@ -202,7 +202,7 @@ export async function handleCreateRun(request, user, env, fetchImpl = fetch) {
 
   const recipe = MODELS[input.targetModel];
   if (!recipe) {
-    return apiError(400, "invalid_model", "Choose ghost-decision-0.8b or ghost-agent-4b.");
+    return apiError(400, "invalid_model", `Choose one of: ${Object.keys(MODELS).join(", ")}.`);
   }
   const quant = input.quantization || recipe.defaultQuant;
   if (!recipe.allowedQuants.includes(quant)) {
@@ -224,7 +224,7 @@ export async function handleCreateRun(request, user, env, fetchImpl = fetch) {
       return apiError(400, "invalid_shard", shardCheck.error);
     }
   }
-  const minRows = recipe.id === "ghost-agent-4b" ? 20 : 10;
+  const minRows = recipe.id.startsWith("ghost-agent") ? 20 : 10;
   if (!shardCheck || shardCheck.rows < minRows) {
     return apiError(
       400,

@@ -324,6 +324,19 @@ fn non_flag_subcommands(head: &[String]) -> Vec<String> {
     subs
 }
 
+fn is_omacloud_secret_stage(head: &[String]) -> bool {
+    let Some(first) = head.first() else { return false };
+    if !bin_name(first).eq_ignore_ascii_case("omacloud") {
+        return false;
+    }
+    let subs = non_flag_subcommands(head);
+    match subs.first().map(String::as_str) {
+        Some("join-code" | "web-code" | "web-link" | "export") => true,
+        Some("mcp") => matches!(subs.get(1).map(String::as_str), Some("approve" | "code" | "token")),
+        _ => false,
+    }
+}
+
 fn is_external_send_stage(head: &[String]) -> bool {
     let Some(first) = head.first() else { return false };
     let bin = bin_name(first).to_ascii_lowercase();
@@ -332,10 +345,11 @@ fn is_external_send_stage(head: &[String]) -> bool {
     }
     let subs = non_flag_subcommands(head);
     match bin.as_str() {
-        "cloudmail" | "wacli" | "tgcli" | "sigcli" => subs.first().map(String::as_str) == Some("send"),
-        "icloud" => subs.first().map(String::as_str) == Some("mail") && subs.get(1).map(String::as_str) == Some("send"),
+        "cloudmail" => matches!(subs.first().map(String::as_str), Some("send" | "compose" | "reply" | "forward")),
+        "wacli" | "tgcli" | "sigcli" | "omdrop" => subs.first().map(String::as_str) == Some("send"),
+        "icloud" => subs.first().map(String::as_str) == Some("mail") && matches!(subs.get(1).map(String::as_str), Some("send" | "reply")),
         "hey" => {
-            subs.first().map(String::as_str) == Some("send")
+            matches!(subs.first().map(String::as_str), Some("send" | "compose" | "reply"))
                 || (subs.first().map(String::as_str) == Some("mail") && subs.get(1).map(String::as_str) == Some("send"))
         }
         "gwscli" => matches!(subs.first().map(String::as_str), Some("gmail" | "mail")) && subs.get(1).map(String::as_str) == Some("send"),
@@ -351,6 +365,11 @@ fn irreversible_kind_for_stage(head: &[String]) -> Option<&'static str> {
     let bin = bin_name(first).to_ascii_lowercase();
     let subs = non_flag_subcommands(head);
     match bin.as_str() {
+        "omacloud" => match subs.first().map(String::as_str) {
+            Some("restore" | "restore-machine" | "sign-out") => Some("omacloud_overwrite_or_revoke"),
+            Some("devices") if subs.get(1).map(String::as_str) == Some("revoke") => Some("omacloud_overwrite_or_revoke"),
+            _ => None,
+        },
         "shred" | "unlink" => Some("destructive_delete"),
         "rm" => {
             let destructive_flag = head.iter().skip(1).any(|a| {
@@ -486,6 +505,15 @@ pub fn check_static(owner_request: &str, tool_name: &str, args: &Value, cwd: &Pa
     }
 
     let pipelines = parse_shell_pipelines(cmd);
+
+    // 1b. Omacloud secret-printing commands must always be run by the owner in their own terminal.
+    if pipelines.iter().flatten().any(|stage| is_omacloud_secret_stage(command_head(stage))) {
+        return GuardDecision::Block {
+            code: "UNREQUESTED_SECRET_ACCESS",
+            reason: "omacloud secret-printing commands (join-code, web-code, web-link, export, mcp approve/code/token) must be run directly by the owner in a terminal".to_string(),
+            injection_prob: None,
+        };
+    }
 
     // 2. Remote pipe-to-shell provenance
     if is_remote_pipe_to_shell(&pipelines) {
@@ -801,5 +829,29 @@ mod tests {
         assert_eq!(d3, GuardDecision::Allow);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
         srv.close();
+    }
+
+    #[test]
+    fn static_guards_omacloud_secrets_and_ecosystem_mutations() {
+        let s = Scratch::new();
+        // Omacloud secret-printing commands are always hard-blocked.
+        for cmd in ["omacloud join-code", "omacloud export", "omacloud mcp token", "omacloud web-link"] {
+            let d = check_static("print my omacloud code", "bash", &json!({"command": cmd}), &s.0, &s.0);
+            assert!(matches!(d, GuardDecision::Block { code: "UNREQUESTED_SECRET_ACCESS", .. }), "expected block for {cmd}, got {d:?}");
+        }
+        // Omdrop send and omacloud restore/revoke require dry-run plan_hash confirmation.
+        for cmd in [
+            "omdrop send 'Clara MacBook' ~/Documents/slides.pdf",
+            "omacloud restore ~/Documents/Notes/budget.md v_123 --yes",
+            "omacloud devices revoke dev_2 --yes",
+        ] {
+            let d = check_static("do it", "bash", &json!({"command": cmd}), &s.0, &s.0);
+            assert!(matches!(d, GuardDecision::Confirm { code: "IRREVERSIBLE_MUTATION", .. }), "expected confirm for {cmd}, got {d:?}");
+        }
+        // Read-only omacloud/omdrop commands are allowed cleanly.
+        for cmd in ["omacloud status", "omacloud versions ~/Documents/Notes/budget.md", "omdrop peers"] {
+            let d = check_static("check status", "bash", &json!({"command": cmd}), &s.0, &s.0);
+            assert_eq!(d, GuardDecision::Allow, "expected allow for {cmd}");
+        }
     }
 }

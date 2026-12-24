@@ -564,6 +564,7 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
     if (String(url).includes("/instances") && init.method === "POST") {
       const payload = JSON.parse(init.body);
       assert.deepEqual(payload.serviceAccounts, []);
+      assert.ok(payload.machineType.endsWith("/g2-standard-12"));
       const s = payload.metadata.items.find((i) => i.key === "startup-script")?.value || "";
       if (!startup1) startup1 = s;
       else startup2 = s;
@@ -594,6 +595,10 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
   assert.ok(startup1.includes('REPO_URL="https://github.com/ferdousbhai/ghost-models.git"'));
   assert.ok(startup1.includes('REPO_SUBDIR="agent"'));
   assert.ok(startup1.includes('"$RECIPE_DIR/train.py"'));
+  assert.ok(startup1.includes("PIP_BREAK_SYSTEM_PACKAGES=1"));
+  assert.ok(startup1.includes("'transformers>=5.17' 'jinja2>=3.1.6'"));
+  assert.ok(startup1.includes("--skip-gguf"));
+  assert.ok(startup1.includes("--export-only"));
 
   // VM uploads LoRA checkpoint + GGUF artifact + posts terminal callback with actualTokens = 1_000_000 ($4.00)
   const fakeLora = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb]);

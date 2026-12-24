@@ -127,7 +127,8 @@ trap on_exit EXIT
 
 report "provisioning" 5 "VM booted; verifying L4 GPU and Python environment"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
-python3 -m pip install -q --upgrade 'transformers>=4.52' peft accelerate safetensors sentencepiece gguf huggingface-hub tokenizers
+command -v cmake >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build build-essential libcurl4-openssl-dev)
+PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install -q --upgrade 'transformers>=5.17' 'jinja2>=3.1.6' peft accelerate safetensors sentencepiece gguf huggingface-hub tokenizers
 
 report "provisioning" 12 "Cloning training recipe"
 git clone --depth 1 "$REPO_URL" "$WORK/repo"
@@ -148,16 +149,25 @@ if [[ "$HAS_PARENT" -eq 1 ]]; then
     -o "$WORK/parent_lora.tar.gz"
   tar -xzf "$WORK/parent_lora.tar.gz" -C "$WORK/parent_lora"
   python3 - "$BASE_MODEL" "$WORK/parent_lora" "$WORK/merged_base" <<'PY'
-import pathlib, sys, torch
+import pathlib, sys, torch, transformers
 from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 base_id, lora_root, out_dir = sys.argv[1:4]
 adapters = list(pathlib.Path(lora_root).rglob("adapter_config.json"))
 if not adapters:
     raise RuntimeError("Parent checkpoint archive missing adapter_config.json")
 lora_dir = str(adapters[0].parent)
 tok = AutoTokenizer.from_pretrained(base_id)
-model = AutoModelForCausalLM.from_pretrained(base_id, torch_dtype=torch.bfloat16, device_map="auto")
+cfg = AutoConfig.from_pretrained(base_id)
+archs = list(getattr(cfg, "architectures", None) or [])
+is_mm = any("ConditionalGeneration" in a for a in archs) or hasattr(cfg, "vision_config") or hasattr(cfg, "audio_config")
+loader = AutoModelForCausalLM
+if is_mm:
+    for attr in ("AutoModelForMultimodalLM", "AutoModelForImageTextToText"):
+        if hasattr(transformers, attr):
+            loader = getattr(transformers, attr)
+            break
+model = loader.from_pretrained(base_id, dtype=torch.bfloat16, device_map="cpu", use_kernels=False)
 model = PeftModel.from_pretrained(model, lora_dir).merge_and_unload()
 model.save_pretrained(out_dir, safe_serialization=True)
 tok.save_pretrained(out_dir)
@@ -193,7 +203,7 @@ PY
 
 if [[ "${isDecision ? "1" : "0"}" -eq 1 ]]; then
   report "training" 38 "Fine-tuning Ghost Decision 0.8B ($ACTUAL_TOKENS train tokens)"
-  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$RECIPE_DIR/train.py" \
+  PYTORCH_ALLOC_CONF=expandable_segments:True PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$RECIPE_DIR/train.py" \
     --base-repo "$EFFECTIVE_BASE" \
     --work-dir "$RECIPE_DIR" \
     --data-dir "$WORK/data" \
@@ -203,18 +213,30 @@ if [[ "${isDecision ? "1" : "0"}" -eq 1 ]]; then
   LORA_TGZ="$(find "$WORK/out" -maxdepth 2 -name '*lora*.tar.gz' | head -n 1 || true)"
   REPORT_JSON="$(find "$WORK/out" -maxdepth 2 -name '*report*.json' | head -n 1 || true)"
 else
-  report "training" 38 "Fine-tuning Ghost Agent 4B LoRA ($ACTUAL_TOKENS train tokens)"
-  PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$RECIPE_DIR/train.py" \
+  report "training" 38 "Fine-tuning $TARGET_MODEL LoRA ($ACTUAL_TOKENS train tokens)"
+  PYTORCH_ALLOC_CONF=expandable_segments:True PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$RECIPE_DIR/train.py" \
     --base-model "$EFFECTIVE_BASE" \
-    --slug "ghost-agent-4b" \
+    --slug "$TARGET_MODEL" \
     --work-dir "$WORK/work" \
     --data-dir "$WORK/data" \
     --out-dir "$WORK/out" \
     --epochs "$EPOCHS" \
-    --quants "$QUANT"
-  GGUF="$(find "$WORK/out" -maxdepth 2 -name "ghost-agent-4b-${q}.gguf" | head -n 1)"
+    --quants "$QUANT" \
+    --skip-gguf \
+    --skip-baseline-eval
+  report "training" 74 "Exporting $TARGET_MODEL GGUF ($QUANT) in isolated process"
+  python3 -u "$RECIPE_DIR/train.py" \
+    --base-model "$EFFECTIVE_BASE" \
+    --slug "$TARGET_MODEL" \
+    --work-dir "$WORK/work" \
+    --data-dir "$WORK/data" \
+    --out-dir "$WORK/out" \
+    --quants "$QUANT" \
+    --export-mmproj \
+    --export-only
+  GGUF="$(find "$WORK/out" -maxdepth 2 -name "${targetModel}-${q}.gguf" | head -n 1)"
   if [[ -z "$GGUF" ]]; then
-    GGUF="$(find "$WORK/out" -maxdepth 2 -name '*.gguf' | head -n 1)"
+    GGUF="$(find "$WORK/out" -maxdepth 2 -name '*.gguf' ! -name 'mmproj-*' | head -n 1)"
   fi
   LORA_TGZ="$(find "$WORK/out" -maxdepth 2 -name '*lora*.tar.gz' | head -n 1 || true)"
   REPORT_JSON="$WORK/out/training_report.json"
@@ -268,7 +290,7 @@ export async function launchTrainingVm(env, spec, fetchImpl = fetch) {
 
   const body = {
     name: vmName,
-    machineType: `zones/${zone}/machineTypes/g2-standard-4`,
+    machineType: `zones/${zone}/machineTypes/g2-standard-12`,
     guestAccelerators: [
       {
         acceleratorType: `zones/${zone}/acceleratorTypes/nvidia-l4`,

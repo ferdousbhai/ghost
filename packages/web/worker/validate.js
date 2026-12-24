@@ -66,6 +66,34 @@ export const MODELS = {
     estMinutes: 30,
     installHint: "mkdir -p ~/.local/share/ghost/models && mv <file.gguf> ~/.local/share/ghost/models/",
   },
+  "ghost-agent-e2b": {
+    id: "ghost-agent-e2b",
+    name: "Ghost Agent E2B (Gemma 4)",
+    summary: "Fast multimodal 3-tool local assistant (~3.2 GiB Q4_K_M + frozen Vision/Audio mmproj).",
+    baseModel: "google/gemma-4-E2B-it",
+    repoUrl: "https://github.com/ferdousbhai/ghost-models.git",
+    repoSubdir: "agent",
+    defaultQuant: "Q4_K_M",
+    allowedQuants: ["Q4_K_M", "Q4_0"],
+    rateCentsPerM: 350,
+    minCents: 350,
+    estMinutes: 40,
+    installHint: "mkdir -p ~/.local/share/ghost/models && mv <file.gguf> ~/.local/share/ghost/models/",
+  },
+  "ghost-agent-e4b": {
+    id: "ghost-agent-e4b",
+    name: "Ghost Agent E4B (Gemma 4)",
+    summary: "Strongest multimodal 3-tool local assistant (~5.0 GiB Q4_K_M + frozen Vision/Audio mmproj).",
+    baseModel: "google/gemma-4-E4B-it",
+    repoUrl: "https://github.com/ferdousbhai/ghost-models.git",
+    repoSubdir: "agent",
+    defaultQuant: "Q4_K_M",
+    allowedQuants: ["Q4_K_M", "Q4_0"],
+    rateCentsPerM: 500,
+    minCents: 500,
+    estMinutes: 55,
+    installHint: "mkdir -p ~/.local/share/ghost/models && mv <file.gguf> ~/.local/share/ghost/models/",
+  },
 };
 
 export const GPU_TIERS = {
@@ -205,7 +233,7 @@ export function validateTrainingShard(text, targetModel) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { ok: false, error: `Line ${i + 1}: each JSONL row must be an object.` };
     }
-    if (targetModel === "ghost-agent-4b") {
+    if (String(targetModel || "").startsWith("ghost-agent")) {
       if (!Array.isArray(parsed.messages) || parsed.messages.length < 2) {
         return { ok: false, error: `Line ${i + 1}: ghost-agent rows need a "messages" array with at least 2 turns.` };
       }

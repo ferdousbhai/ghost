@@ -28,7 +28,7 @@ Current architecture (pivoted 2026-12-11) and verification boundary. Working rul
 - **Live desktop compositor**: Broadway QA (11 scenarios) and plugin tests pass; live dictation, focus-loss hide, completion edge glow, and failure notifications are untested on a real desktop.
 - **Sign-in hand-off on a real desktop**: Broadway QA proves the bar runs `omarchy agent account add <agent>` in Omarchy's terminal and steps aside; the card's **Sign in** link and the browser login through Omarchy's terminal are not yet run from Ghost on a live desktop.
 - **Remote `ghost-bar`**: tested on stand-ins only.
-- **Phone page (`packages/web`)**: live worker matches `HEAD` (deployed from `51e6e7a2`, with Google sign-in and Stripe unconfigured/off); none of it is checked on a real phone yet. Remaining items in [packages/web/README.md](../packages/web/README.md#not-yet-verified).
+- **Phone page (`packages/web`)**: Google Sign-In (`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, PKCE S256) and GCP L4 training (`gcp.js` updated for Ubuntu 24.04 PEP-668, `transformers>=5.17`, `jinja2>=3.1.6`, `g2-standard-12`, 2-phase `--export-only` + Gemma 4 `E2B`/`E4B` support) are live on `summonghost.com` (Stripe remains optional/off while owner trains on house billing); real phone UX pass still pending.
 - **Upstream Arch recipe**: `omacom/omarchy-pkgs#5522` brings `pkgbuilds/ghost/PKGBUILD` in line with `packaging/omarchy/pkgbuilds/ghost/PKGBUILD.in` (drops `pi-coding-agent`/`nodejs`/`npm`, updates `pkgdesc`/`optdepends`; awaiting maintainer merge).
 
 ## Compatibility and packaging notes
