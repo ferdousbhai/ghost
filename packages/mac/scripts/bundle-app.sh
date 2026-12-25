@@ -17,6 +17,8 @@ Options:
   --ghost-apple <path>      Path to ghost-apple executable
   --ghostd <path>           Path to ghostd executable
   --ghost <path>            Path to ghost CLI executable
+  --litert-lib <path>       Optional path to liblitert-lm.dylib (staged into Contents/Frameworks)
+  --litert-dispatch <path>  Optional path to libLiteRtDispatch_AppleCoreAI.dylib
   --codesign-identity <id>  Signing identity (default: $CODESIGN_IDENTITY or "-" ad-hoc)
   --skip-codesign           Assemble bundle without invoking codesign (for fixture tests)
   --no-archive              Assemble Ghost.app only (skip tarball and SHA256SUMS)
@@ -103,6 +105,8 @@ ghost_app_bin="${GHOST_APP_BIN:-}"
 ghost_apple_bin="${GHOST_APPLE_BIN:-}"
 ghostd_bin="${GHOSTD_BIN:-}"
 ghost_bin="${GHOST_BIN:-}"
+litert_lib_bin="${GHOST_LITERT_LIB:-}"
+litert_dispatch_bin="${GHOST_LITERT_DISPATCH_LIB:-}"
 codesign_identity="${CODESIGN_IDENTITY:--}"
 skip_codesign=0
 no_archive=0
@@ -137,6 +141,16 @@ while (( $# > 0 )); do
     --ghost)
       (( $# >= 2 )) || die "--ghost requires an argument"
       ghost_bin="$2"
+      shift 2
+      ;;
+    --litert-lib)
+      (( $# >= 2 )) || die "--litert-lib requires an argument"
+      litert_lib_bin="$2"
+      shift 2
+      ;;
+    --litert-dispatch)
+      (( $# >= 2 )) || die "--litert-dispatch requires an argument"
+      litert_dispatch_bin="$2"
       shift 2
       ;;
     --codesign-identity)
@@ -192,11 +206,30 @@ fi
 
 entitlements_src="$mac_root/Resources/GhostApp.entitlements"
 litert_config_src="$mac_root/contrib/launchd/litert-lm.config.json"
+models_lock_src="$mac_root/Resources/models.lock"
+runtime_lock_src="$mac_root/Resources/runtime.lock"
 skill_src="$mac_root/skills/macos/SKILL.md"
 
 [[ -f "$entitlements_src" ]] || die "missing entitlements file: $entitlements_src"
 [[ -f "$litert_config_src" ]] || die "missing LiteRT-LM config: $litert_config_src"
+[[ -f "$models_lock_src" ]] || die "missing models.lock: $models_lock_src"
+[[ -f "$runtime_lock_src" ]] || die "missing runtime.lock: $runtime_lock_src"
 [[ -f "$skill_src" ]] || die "missing macOS skill: $skill_src"
+
+if [[ -z "$litert_lib_bin" && -f "$mac_root/Resources/Frameworks/liblitert-lm.dylib" ]]; then
+  litert_lib_bin="$mac_root/Resources/Frameworks/liblitert-lm.dylib"
+fi
+if [[ -z "$litert_dispatch_bin" && -f "$mac_root/Resources/Frameworks/libLiteRtDispatch_AppleCoreAI.dylib" ]]; then
+  litert_dispatch_bin="$mac_root/Resources/Frameworks/libLiteRtDispatch_AppleCoreAI.dylib"
+fi
+if [[ -n "$litert_lib_bin" ]]; then
+  [[ -f "$litert_lib_bin" ]] || die "litert-lm dylib not found: $litert_lib_bin"
+  litert_lib_bin="$(resolve_file "$litert_lib_bin")"
+fi
+if [[ -n "$litert_dispatch_bin" ]]; then
+  [[ -f "$litert_dispatch_bin" ]] || die "Apple Core AI dispatch dylib not found: $litert_dispatch_bin"
+  litert_dispatch_bin="$(resolve_file "$litert_dispatch_bin")"
+fi
 
 ghost_app_bin="$(resolve_file "$ghost_app_bin")"
 ghost_apple_bin="$(resolve_file "$ghost_apple_bin")"
@@ -228,8 +261,20 @@ install -m 755 -- "$ghostd_bin" "$contents/Helpers/ghostd"
 install -m 755 -- "$ghost_bin" "$contents/Helpers/ghost"
 
 install -m 644 -- "$litert_config_src" "$contents/Resources/litert-lm.config.json"
+install -m 644 -- "$models_lock_src" "$contents/Resources/models.lock"
+install -m 644 -- "$runtime_lock_src" "$contents/Resources/runtime.lock"
 install -m 644 -- "$skill_src" "$contents/Resources/skills/macos/SKILL.md"
 install -m 644 -- "$entitlements_src" "$contents/Resources/GhostApp.entitlements"
+
+if [[ -n "$litert_lib_bin" || -n "$litert_dispatch_bin" ]]; then
+  mkdir -p "$contents/Frameworks"
+  if [[ -n "$litert_lib_bin" ]]; then
+    install -m 755 -- "$litert_lib_bin" "$contents/Frameworks/liblitert-lm.dylib"
+  fi
+  if [[ -n "$litert_dispatch_bin" ]]; then
+    install -m 755 -- "$litert_dispatch_bin" "$contents/Frameworks/libLiteRtDispatch_AppleCoreAI.dylib"
+  fi
+fi
 
 cat > "$contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -420,6 +465,13 @@ if (( skip_codesign == 0 )); then
 
   entitlements_dst="$contents/Resources/GhostApp.entitlements"
   if [[ "$codesign_identity" == "-" ]]; then
+    if [[ -d "$contents/Frameworks" ]]; then
+      for dylib in "$contents/Frameworks"/*.dylib; do
+        if [[ -f "$dylib" ]]; then
+          codesign --force --sign - "$dylib"
+        fi
+      done
+    fi
     codesign --force --sign - "$contents/Helpers/ghostd"
     codesign --force --sign - "$contents/Helpers/ghost"
     codesign --force --sign - --entitlements "$entitlements_dst" "$contents/Helpers/ghost-apple"
@@ -428,6 +480,13 @@ if (( skip_codesign == 0 )); then
     sign_flags=(--force --options runtime --sign "$codesign_identity")
     if [[ "$codesign_identity" == Developer\ ID* || "${CODESIGN_TIMESTAMP:-0}" == "1" ]]; then
       sign_flags+=(--timestamp)
+    fi
+    if [[ -d "$contents/Frameworks" ]]; then
+      for dylib in "$contents/Frameworks"/*.dylib; do
+        if [[ -f "$dylib" ]]; then
+          codesign "${sign_flags[@]}" "$dylib"
+        fi
+      done
     fi
     codesign "${sign_flags[@]}" "$contents/Helpers/ghostd"
     codesign "${sign_flags[@]}" "$contents/Helpers/ghost"

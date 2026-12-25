@@ -1,0 +1,12 @@
+# Ghost macOS in-process LiteRT-LM + Apple Core AI runtime pin.
+#
+# When liblitert-lm.dylib and libLiteRtDispatch_AppleCoreAI.dylib are staged into
+# Ghost.app/Contents/Frameworks/ or ~/.local/share/ghost/runtime/, Ghost verifies any
+# non-empty SHA-256 digests below before calling dlopen() and caches Core AI JIT
+# compilation artifacts in a persistent litert-cache/ directory beside each model.
+# When the dylibs are absent, Ghost falls back cleanly to loopback litert-lm serve HTTP.
+
+LITERT_LM_NIGHTLY_VERSION=0.21.0.dev20261217
+APPLE_COREAI_NIGHTLY_VERSION=2.6.0.dev20261218
+LITERT_LM_DYLIB_SHA256=
+APPLE_COREAI_DISPATCH_SHA256=

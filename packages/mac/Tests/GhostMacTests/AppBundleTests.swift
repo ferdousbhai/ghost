@@ -152,6 +152,9 @@ final class AppBundleTests: XCTestCase {
         XCTAssertTrue(report.info.isUIElement)
         XCTAssertEqual(report.litertBackend, "npu")
         XCTAssertEqual(report.litertMaxNumTokens, 16384)
+        XCTAssertEqual(report.modelsLockCount, 0)
+        XCTAssertEqual(report.runtimeLock.litertLMNightlyVersion, "0.21.0.dev20261217")
+        XCTAssertEqual(report.runtimeLock.appleCoreAINightlyVersion, "2.6.0.dev20261218")
 
         let ghostdAgent = try XCTUnwrap(report.launchAgents["com.ferdousbhai.ghostd.plist"])
         XCTAssertEqual(ghostdAgent.bundleProgram, "Contents/Helpers/ghostd")

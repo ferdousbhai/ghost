@@ -61,6 +61,8 @@ public struct AppBundleReport: Equatable, Sendable {
     public let launchAgents: [String: LaunchdPlistReport]
     public let litertBackend: String
     public let litertMaxNumTokens: Int
+    public let modelsLockCount: Int
+    public let runtimeLock: RuntimeLockConfig
 }
 
 /// Validates assembled `Ghost.app` bundles, `Info.plist`, entitlements, and bundled LaunchAgents.
@@ -240,6 +242,28 @@ public enum AppBundleValidator {
         }
         let (backend, maxTokens) = try validateLiteRTConfig(data: try Data(contentsOf: configURL))
 
+        let modelsLockURL = bundleURL.appendingPathComponent("Contents/Resources/models.lock")
+        guard fileManager.fileExists(atPath: modelsLockURL.path) else {
+            throw AppBundleValidationError.missingFile("Contents/Resources/models.lock")
+        }
+        let parsedModels: [ModelsLockEntry]
+        do {
+            parsedModels = try ModelsLockParser.parse(fileURL: modelsLockURL)
+        } catch {
+            throw AppBundleValidationError.invalidConfig("Contents/Resources/models.lock invalid: \(error.localizedDescription)")
+        }
+
+        let runtimeLockURL = bundleURL.appendingPathComponent("Contents/Resources/runtime.lock")
+        guard fileManager.fileExists(atPath: runtimeLockURL.path) else {
+            throw AppBundleValidationError.missingFile("Contents/Resources/runtime.lock")
+        }
+        let runtimeLock: RuntimeLockConfig
+        do {
+            runtimeLock = try RuntimeLockParser.parse(fileURL: runtimeLockURL)
+        } catch {
+            throw AppBundleValidationError.invalidConfig("Contents/Resources/runtime.lock invalid: \(error.localizedDescription)")
+        }
+
         var agents: [String: LaunchdPlistReport] = [:]
         for fileName in requiredLaunchAgentFiles {
             let rel = "Contents/Library/LaunchAgents/\(fileName)"
@@ -300,7 +324,9 @@ public enum AppBundleValidator {
             entitlements: entitlements,
             launchAgents: agents,
             litertBackend: backend,
-            litertMaxNumTokens: maxTokens
+            litertMaxNumTokens: maxTokens,
+            modelsLockCount: parsedModels.count,
+            runtimeLock: runtimeLock
         )
     }
 

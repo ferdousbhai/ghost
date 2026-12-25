@@ -41,6 +41,11 @@ public struct MenuBarView: View {
 
             forYouSection
 
+            if !viewModel.localModels.isEmpty {
+                Divider()
+                localModelsSection
+            }
+
             if !undoableActions.isEmpty {
                 Divider()
                 undoSection
@@ -274,6 +279,63 @@ public struct MenuBarView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(0.05))
         )
+    }
+
+    // MARK: - Pinned Local Models (models.lock)
+
+    private var localModelsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Local models")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if let mode = viewModel.runtimeProbe?.mode {
+                    Text(mode == "in_process_coreai" ? "Core AI" : (mode == "in_process_cpu" ? "In-process CPU" : "HTTP loopback"))
+                        .font(.caption2)
+                        .foregroundStyle(mode == "in_process_coreai" ? Color.green : Color.secondary)
+                }
+            }
+
+            ForEach(viewModel.localModels) { status in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(status.entry.name)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Text(status.installed ? (status.cacheWarm ? "Installed · Warm cache" : "Installed") : ByteCountFormatter.string(fromByteCount: status.entry.bytes, countStyle: .file))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if viewModel.activeModelDownloadID == status.entry.id {
+                            let pct = Int((viewModel.modelDownloadProgress[status.entry.id] ?? 0) * 100)
+                            Text("\(pct)%")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        } else if status.installed {
+                            Button("Remove") {
+                                viewModel.removeLocalModel(status.entry)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        } else {
+                            Button(status.partialBytes > 0 ? "Resume" : "Download") {
+                                viewModel.downloadLocalModel(status.entry)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                            .disabled(viewModel.activeModelDownloadID != nil)
+                        }
+                    }
+                    if viewModel.activeModelDownloadID == status.entry.id {
+                        ProgressView(value: viewModel.modelDownloadProgress[status.entry.id] ?? 0)
+                            .controlSize(.mini)
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Undo Bar

@@ -1,22 +1,31 @@
 import AVFoundation
 import Foundation
+import GhostCore
 import Speech
 
 /// Inline push-to-talk speech dictation controller.
-/// Uses Apple's on-device ANE `SpeechAnalyzer` + `SpeechTranscriber` on macOS 26+ (Xcode 26+ SDK)
-/// with automatic fallback to `SFSpeechRecognizer` + `AVAudioEngine` on macOS 15.
+/// Allocates a fresh `SpeechAnalyzer` + `SpeechTranscriber` per phrase (never reusing across utterances,
+/// avoiding Apple's word-drop bug on reused analyzers) and biases recognition with cached app-name hints
+/// from `/Applications` and `/System/Applications`.
 @MainActor
 public final class SpeechDictationController: ObservableObject {
     @Published public var isListening: Bool = false
     @Published public var engineLabel: String = "SFSpeechRecognizer"
     @Published public var errorMessage: String?
+    @Published public private(set) var phraseGeneration: UInt64 = 0
+    @Published public private(set) var vocabularyHintCount: Int = 0
+
+    private var lifecycle = DictationPhraseLifecycle()
+    private let vocabularyCache: SpeechVocabularyCache
 
     private var audioEngine: AVAudioEngine?
     private var legacyRequest: SFSpeechAudioBufferRecognitionRequest?
     private var legacyTask: SFSpeechRecognitionTask?
     private var modernStopHandler: (@MainActor () async -> Void)?
 
-    public init() {}
+    public init(vocabularyCache: SpeechVocabularyCache = SpeechVocabularyCache()) {
+        self.vocabularyCache = vocabularyCache
+    }
 
     public func toggle(
         onPartial: @escaping @MainActor (String) -> Void,
@@ -35,7 +44,8 @@ public final class SpeechDictationController: ObservableObject {
         onPartial: @escaping @MainActor (String) -> Void,
         onFinal: @escaping @MainActor (String) -> Void
     ) async {
-        guard !isListening else { return }
+        // Always tear down any prior phrase completely before starting a fresh analyzer/recognizer.
+        await tearDownCurrentPhrase()
         errorMessage = nil
 
         let micGranted = await AVCaptureDevice.requestAccess(for: .audio)
@@ -50,14 +60,30 @@ public final class SpeechDictationController: ObservableObject {
             return
         }
 
+        let phrase = lifecycle.beginPhrase()
+        phraseGeneration = phrase.generation
+
+        let vocabularyHints = vocabularyCache.hints()
+        vocabularyHintCount = vocabularyHints.count
+
         do {
             #if compiler(>=6.2)
             if #available(macOS 26.0, *) {
-                try await startSpeechAnalyzer(onPartial: onPartial, onFinal: onFinal)
+                try await startFreshSpeechAnalyzer(
+                    phraseID: phrase.phraseID,
+                    vocabularyHints: vocabularyHints,
+                    onPartial: onPartial,
+                    onFinal: onFinal
+                )
                 return
             }
             #endif
-            try startLegacyRecognizer(onPartial: onPartial, onFinal: onFinal)
+            try startFreshLegacyRecognizer(
+                phraseID: phrase.phraseID,
+                vocabularyHints: vocabularyHints,
+                onPartial: onPartial,
+                onFinal: onFinal
+            )
         } catch {
             errorMessage = error.localizedDescription
             stop()
@@ -65,6 +91,26 @@ public final class SpeechDictationController: ObservableObject {
     }
 
     public func stop() {
+        let stopModern = detachResourcesAndEndPhrase()
+        if let stopModern {
+            Task { await stopModern() }
+        }
+    }
+
+    public func stopAndWait() async {
+        await tearDownCurrentPhrase()
+    }
+
+    private func tearDownCurrentPhrase() async {
+        let stopModern = detachResourcesAndEndPhrase()
+        if let stopModern {
+            await stopModern()
+        }
+    }
+
+    private func detachResourcesAndEndPhrase() -> (@MainActor () async -> Void)? {
+        lifecycle.endPhrase()
+
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
         audioEngine = nil
@@ -74,11 +120,10 @@ public final class SpeechDictationController: ObservableObject {
         legacyTask?.cancel()
         legacyTask = nil
 
-        if let stopModern = modernStopHandler {
-            modernStopHandler = nil
-            Task { await stopModern() }
-        }
+        let stopModern = modernStopHandler
+        modernStopHandler = nil
         isListening = false
+        return stopModern
     }
 
     private func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
@@ -89,33 +134,52 @@ public final class SpeechDictationController: ObservableObject {
         }
     }
 
-    // MARK: - macOS 26+ On-Device ANE SpeechAnalyzer
+    // MARK: - macOS 26+ Fresh-Per-Phrase On-Device ANE SpeechAnalyzer
 
     #if compiler(>=6.2)
     @available(macOS 26.0, *)
-    private func startSpeechAnalyzer(
+    private func startFreshSpeechAnalyzer(
+        phraseID: UUID,
+        vocabularyHints: [String],
         onPartial: @escaping @MainActor (String) -> Void,
         onFinal: @escaping @MainActor (String) -> Void
     ) async throws {
         guard SpeechTranscriber.isAvailable,
               let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current)
         else {
-            try startLegacyRecognizer(onPartial: onPartial, onFinal: onFinal)
+            try startFreshLegacyRecognizer(
+                phraseID: phraseID,
+                vocabularyHints: vocabularyHints,
+                onPartial: onPartial,
+                onFinal: onFinal
+            )
             return
         }
 
+        // Fresh SpeechTranscriber + fresh SpeechAnalyzer for every phrase (never reused across utterances).
         let transcriber = SpeechTranscriber(locale: locale, preset: .transcription)
         if let installRequest = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
             try await installRequest.downloadAndInstall()
         }
 
         guard let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
-            try startLegacyRecognizer(onPartial: onPartial, onFinal: onFinal)
+            try startFreshLegacyRecognizer(
+                phraseID: phraseID,
+                vocabularyHints: vocabularyHints,
+                onPartial: onPartial,
+                onFinal: onFinal
+            )
             return
         }
 
         let (inputSequence, inputContinuation) = AsyncStream.makeStream(of: AnalyzerInput.self)
         let analyzer = SpeechAnalyzer(modules: [transcriber])
+
+        if !vocabularyHints.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = vocabularyHints
+            try? await analyzer.setContext(context)
+        }
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -159,6 +223,9 @@ public final class SpeechDictationController: ObservableObject {
             var finalized = ""
             do {
                 for try await result in transcriber.results {
+                    let isCurrent = await MainActor.run { self?.lifecycle.isCurrent(phraseID) ?? false }
+                    guard isCurrent else { break }
+
                     let segment = String(result.text.characters)
                     if result.isFinal {
                         if !finalized.isEmpty && !segment.isEmpty {
@@ -174,7 +241,9 @@ public final class SpeechDictationController: ObservableObject {
             } catch {
                 if !Task.isCancelled {
                     await MainActor.run {
-                        self?.errorMessage = error.localizedDescription
+                        if self?.lifecycle.isCurrent(phraseID) == true {
+                            self?.errorMessage = error.localizedDescription
+                        }
                     }
                 }
             }
@@ -192,7 +261,9 @@ public final class SpeechDictationController: ObservableObject {
 
     // MARK: - macOS 15 SFSpeechRecognizer Fallback
 
-    private func startLegacyRecognizer(
+    private func startFreshLegacyRecognizer(
+        phraseID: UUID,
+        vocabularyHints: [String],
         onPartial: @escaping @MainActor (String) -> Void,
         onFinal: @escaping @MainActor (String) -> Void
     ) throws {
@@ -206,6 +277,9 @@ public final class SpeechDictationController: ObservableObject {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
+        if !vocabularyHints.isEmpty {
+            request.contextualStrings = vocabularyHints
+        }
         if recognizer.supportsOnDeviceRecognition {
             request.requiresOnDeviceRecognition = true
         }
@@ -229,6 +303,7 @@ public final class SpeechDictationController: ObservableObject {
             if let result {
                 let text = result.bestTranscription.formattedString
                 Task { @MainActor in
+                    guard self?.lifecycle.isCurrent(phraseID) == true else { return }
                     if result.isFinal {
                         onFinal(text)
                         self?.stop()
@@ -239,7 +314,7 @@ public final class SpeechDictationController: ObservableObject {
             }
             if let error {
                 Task { @MainActor in
-                    if self?.isListening == true {
+                    if self?.lifecycle.isCurrent(phraseID) == true && self?.isListening == true {
                         self?.errorMessage = error.localizedDescription
                         self?.stop()
                     }

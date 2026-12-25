@@ -79,6 +79,52 @@ struct GhostSettingsView: View {
                 LabeledContent("Status", value: viewModel.isConnected ? "Connected to ghostd" : "Disconnected")
             }
 
+            Section("On-Device Runtime & Pinned Models") {
+                if let probe = viewModel.runtimeProbe {
+                    LabeledContent("LiteRT-LM Mode", value: probe.mode)
+                    if let ver = probe.litertNightlyVersion {
+                        LabeledContent("LiteRT-LM Pin", value: ver)
+                    }
+                    if let coreVer = probe.coreAINightlyVersion {
+                        LabeledContent("Apple Core AI Pin", value: coreVer)
+                    }
+                }
+
+                if viewModel.localModels.isEmpty {
+                    Text("No pinned models configured in models.lock yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(viewModel.localModels) { status in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(status.entry.name)
+                                    .font(.body.weight(.medium))
+                                Text("\(status.entry.dest) · \(ByteCountFormatter.string(fromByteCount: status.entry.bytes, countStyle: .file))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if viewModel.activeModelDownloadID == status.entry.id {
+                                ProgressView(value: viewModel.modelDownloadProgress[status.entry.id] ?? 0)
+                                    .frame(width: 80)
+                            } else if status.installed {
+                                Button("Remove") {
+                                    viewModel.removeLocalModel(status.entry)
+                                }
+                                .controlSize(.small)
+                            } else {
+                                Button(status.partialBytes > 0 ? "Resume" : "Download") {
+                                    viewModel.downloadLocalModel(status.entry)
+                                }
+                                .controlSize(.small)
+                                .disabled(viewModel.activeModelDownloadID != nil)
+                            }
+                        }
+                    }
+                }
+            }
+
             Section("Background LaunchAgents (SMAppService)") {
                 ForEach(LaunchAgentService.agents) { agent in
                     HStack {
@@ -112,7 +158,7 @@ struct GhostSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 340)
+        .frame(width: 540, height: 460)
     }
 }
 

@@ -19,10 +19,16 @@ public final class GhostViewModel: ObservableObject {
     @Published public var latestSources: [GhostSourceCard] = []
     @Published public var errorMessage: String?
     @Published public var isConnected: Bool = false
+    @Published public var localModels: [LocalModelStatus] = []
+    @Published public var modelDownloadProgress: [String: Double] = [:]
+    @Published public var activeModelDownloadID: String?
+    @Published public var runtimeProbe: LiteRTRuntimeProbe?
 
     private var client: GhostClient?
+    private let modelManager = ModelDownloadManager()
     private var eventsTask: Task<Void, Never>?
     private var turnTask: Task<Void, Never>?
+    private var modelDownloadTask: Task<Void, Never>?
 
     public init() {
         self.client = try? GhostClient()
@@ -77,6 +83,7 @@ public final class GhostViewModel: ObservableObject {
         if client == nil {
             client = try? GhostClient()
         }
+        refreshLocalModels()
         Task { await refreshAll() }
         startEventSubscription()
     }
@@ -86,6 +93,8 @@ public final class GhostViewModel: ObservableObject {
         eventsTask = nil
         turnTask?.cancel()
         turnTask = nil
+        modelDownloadTask?.cancel()
+        modelDownloadTask = nil
     }
 
     public func refreshAll() async {
@@ -299,6 +308,70 @@ public final class GhostViewModel: ObservableObject {
                 break
             }
             await refreshAll()
+        }
+    }
+
+    // MARK: - Pinned Local Models & Runtime Probe
+
+    public func refreshLocalModels() {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let userModelsLock = home.appendingPathComponent(".config/ghost/models.lock")
+        let modelsLockURL: URL? = FileManager.default.fileExists(atPath: userModelsLock.path)
+            ? userModelsLock
+            : LiteRTRuntimeResolver.defaultResourceFile(named: "models.lock")
+
+        if let modelsLockURL, let entries = try? ModelsLockParser.parse(fileURL: modelsLockURL) {
+            self.localModels = modelManager.statuses(for: entries)
+        } else {
+            self.localModels = []
+        }
+
+        let userRuntimeLock = home.appendingPathComponent(".config/ghost/runtime.lock")
+        let runtimeLockURL: URL? = FileManager.default.fileExists(atPath: userRuntimeLock.path)
+            ? userRuntimeLock
+            : LiteRTRuntimeResolver.defaultResourceFile(named: "runtime.lock")
+        let lockConfig = runtimeLockURL.flatMap { try? RuntimeLockParser.parse(fileURL: $0) }
+        self.runtimeProbe = LiteRTDynamicHandle.probe(lockConfig: lockConfig)
+    }
+
+    public func downloadLocalModel(_ entry: ModelsLockEntry, bearerToken: String? = nil) {
+        guard activeModelDownloadID == nil else { return }
+        activeModelDownloadID = entry.id
+        modelDownloadProgress[entry.id] = 0.0
+        errorMessage = nil
+
+        let manager = modelManager
+        modelDownloadTask?.cancel()
+        modelDownloadTask = Task { [weak self] in
+            guard let viewModel = self else { return }
+            do {
+                _ = try await manager.download(entry, bearerToken: bearerToken) { [weak viewModel] written, total in
+                    let fraction = total > 0 ? min(1.0, max(0.0, Double(written) / Double(total))) : 0.0
+                    Task { @MainActor in
+                        viewModel?.modelDownloadProgress[entry.id] = fraction
+                    }
+                }
+                viewModel.modelDownloadProgress[entry.id] = 1.0
+                viewModel.activeModelDownloadID = nil
+                viewModel.refreshLocalModels()
+            } catch {
+                if !Task.isCancelled {
+                    viewModel.errorMessage = error.localizedDescription
+                }
+                viewModel.modelDownloadProgress.removeValue(forKey: entry.id)
+                viewModel.activeModelDownloadID = nil
+                viewModel.refreshLocalModels()
+            }
+        }
+    }
+
+    public func removeLocalModel(_ entry: ModelsLockEntry) {
+        do {
+            try modelManager.removeModel(entry)
+            modelDownloadProgress.removeValue(forKey: entry.id)
+            refreshLocalModels()
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 

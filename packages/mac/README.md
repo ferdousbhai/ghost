@@ -4,7 +4,7 @@ Self-contained native Swift Package providing the macOS desktop shell (`GhostApp
 
 ## Targets
 
-- **`GhostCore`**: `ghostd` (`127.0.0.1:7717`) and `for-youd` (`127.0.0.1:7719`) async HTTP/SSE client, strict `0600` bearer-token & XDG config resolver, `GHOST_SOURCES` JSONL writer + native macOS deep links, strictly read-only SQLite readers for Apple Mail (`Envelope Index` + `.emlx`), Apple Messages (`chat.db` + `attributedBody` `NSKeyedArchiver`/`typedstream` decoder), and Apple Notes (`NoteStore.sqlite` + RFC 1952 gzip/protobuf decoder), and LaunchAgent plist generator/validator.
+- **`GhostCore`**: `ghostd` (`127.0.0.1:7717`) and `for-youd` (`127.0.0.1:7719`) async HTTP/SSE client, strict `0600` bearer-token & XDG config resolver, `GHOST_SOURCES` JSONL writer + native macOS deep links, strictly read-only SQLite readers for Apple Mail (`Envelope Index` + `.emlx`), Apple Messages (`chat.db` + `attributedBody` `NSKeyedArchiver`/`typedstream` decoder), and Apple Notes (`NoteStore.sqlite` + RFC 1952 gzip/protobuf decoder), commit-pinned `models.lock` resumable SHA-256 downloader, pure-Foundation `dlopen` LiteRT-LM + Core AI loader with persistent `litert-cache/` and `runtime.lock`, app-name dictation vocabulary scanner, and LaunchAgent plist generator/validator.
 - **`ghost-apple`**: Signed CLI bridge isolating Full Disk Access (Mail, Messages, Notes), EventKit (Calendar, Reminders), Contacts, and bounded `osascript` Automation away from Ghost's `bash` tool — zero unofficial third-party Mac CLI wrappers.
 - **`GhostApp`**: Native SwiftUI + AppKit desktop shell with a non-activating floating `NSPanel` (`Option+Space`, Liquid Glass on macOS 26+ with `.ultraThinMaterial` fallback on macOS 15), inline push-to-talk dictation (`SpeechAnalyzer` on macOS 26+ with `SFSpeechRecognizer` fallback), `MenuBarExtra` showing active lanes + ranked **For you** inbox with 1-click reversible actions and Undo, `AppIntents` (`AskGhostIntent`, `OpenGhostBarIntent`, `RunDailyReviewIntent`), `UNUserNotificationCenter` interactive actions, and `SMAppService` LaunchAgent controls.
 
@@ -36,7 +36,7 @@ dist/macos/Ghost.app/Contents/Helpers/ghost-apple doctor --json
 - `Contents/Helpers/{ghost-apple,ghostd,ghost}` — TCC-isolated Apple bridge, loopback daemon, and `ghost` CLI.
 - `Contents/Library/LaunchAgents/{com.ferdousbhai.ghostd,com.ferdousbhai.litert-lm,com.ferdousbhai.ghost-review}.plist` — `SMAppService`-managed agents (`ghostd` and `ghost-review` use `BundleProgram`; `litert-lm` strictly binds `127.0.0.1:9379` with no `--backend` flag).
 - `Contents/Resources/GhostApp.entitlements` — checked-in Hardened Runtime entitlements (`Resources/GhostApp.entitlements`: non-sandboxed, audio input, Calendar, Contacts, AppleEvents; zero JIT/dyld/library-validation relaxations).
-- `Contents/Resources/litert-lm.config.json` and `Contents/Resources/skills/macos/SKILL.md`.
+- `Contents/Resources/litert-lm.config.json`, `Contents/Resources/models.lock`, `Contents/Resources/runtime.lock`, and `Contents/Resources/skills/macos/SKILL.md` (plus optional staged `Contents/Frameworks/liblitert-lm.dylib` and `libLiteRtDispatch_AppleCoreAI.dylib`).
 
 ### Signing & TCC setup
 

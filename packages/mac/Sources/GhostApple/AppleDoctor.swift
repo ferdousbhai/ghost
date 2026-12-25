@@ -21,10 +21,19 @@ enum AppleDoctor {
         let path: String?
     }
 
+    struct ModelsDoctorSummary: Codable {
+        let lockPath: String?
+        let pinnedCount: Int
+        let installedCount: Int
+        let models: [LocalModelStatus]
+    }
+
     struct DoctorReport: Codable {
         let macOSVersion: String
         let tcc: TCCStatus
         let tools: [ToolStatus]
+        let runtime: LiteRTRuntimeProbe
+        let models: ModelsDoctorSummary
     }
 
     static func run(parsed: ParsedArgs) throws {
@@ -49,6 +58,27 @@ enum AppleDoctor {
             return ToolStatus(name: name, found: resolved != nil, path: resolved)
         }
 
+        let userRuntimeLock = home.appendingPathComponent(".config/ghost/runtime.lock")
+        let runtimeLockURL = FileManager.default.fileExists(atPath: userRuntimeLock.path)
+            ? userRuntimeLock
+            : LiteRTRuntimeResolver.defaultResourceFile(named: "runtime.lock")
+        let runtimeConfig = runtimeLockURL.flatMap { try? RuntimeLockParser.parse(fileURL: $0) }
+        let runtimeProbe = LiteRTDynamicHandle.probe(lockConfig: runtimeConfig)
+
+        let userModelsLock = home.appendingPathComponent(".config/ghost/models.lock")
+        let modelsLockURL = FileManager.default.fileExists(atPath: userModelsLock.path)
+            ? userModelsLock
+            : LiteRTRuntimeResolver.defaultResourceFile(named: "models.lock")
+        let modelManager = ModelDownloadManager(modelsDirectory: ModelDownloadManager.defaultModelsDirectory(homeDirectory: home))
+        let parsedModels = modelsLockURL.flatMap { try? ModelsLockParser.parse(fileURL: $0) } ?? []
+        let modelStatuses = modelManager.statuses(for: parsedModels)
+        let modelsSummary = ModelsDoctorSummary(
+            lockPath: modelsLockURL?.path,
+            pinnedCount: parsedModels.count,
+            installedCount: modelStatuses.filter(\.installed).count,
+            models: modelStatuses
+        )
+
         let version = ProcessInfo.processInfo.operatingSystemVersion
         let versionString = "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
 
@@ -63,7 +93,9 @@ enum AppleDoctor {
                 reminders: remStatus,
                 contacts: contactsStatus
             ),
-            tools: tools
+            tools: tools,
+            runtime: runtimeProbe,
+            models: modelsSummary
         )
 
         if parsed.isJSON {
@@ -75,6 +107,13 @@ enum AppleDoctor {
             print("  Calendar:  \(report.tcc.calendar)")
             print("  Reminders: \(report.tcc.reminders)")
             print("  Contacts:  \(report.tcc.contacts)")
+            print("On-Device Runtime:")
+            print("  LiteRT-LM mode: \(report.runtime.mode) (CoreAI=\(report.runtime.coreAIDispatchAvailable), fallback=\(report.runtime.fallbackBaseURL))")
+            if let litertPin = report.runtime.litertNightlyVersion, let corePin = report.runtime.coreAINightlyVersion {
+                print("  Pins: litert-lm=\(litertPin), apple-coreai=\(corePin)")
+            }
+            print("Models (models.lock):")
+            print("  Pinned: \(report.models.pinnedCount), Installed: \(report.models.installedCount)")
             print("CLI Tools:")
             for tool in report.tools {
                 let state = tool.path ?? "missing"
