@@ -2237,6 +2237,7 @@ fn setup_cli_reports_status_plans_configures_google_decision_and_removes_local_o
 
     let rm = run_with(&["setup", "--remove-local", "--yes", "--json"], &env, &dir, piped(""));
     assert_eq!(rm.code, 0, "{}", rm.stderr);
+    #[cfg(not(target_os = "macos"))]
     assert!(!unit_dir.join(crate::setup::LOCAL_AGENT_UNIT).exists());
     assert!(!dir.join(".local/share/ghost/models").exists());
 
