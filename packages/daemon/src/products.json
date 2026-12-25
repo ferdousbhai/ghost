@@ -116,7 +116,7 @@
     },
     {
       "id": "omashop",
-      "need": "Native shopping app in Blood + Vulkan: 100 vetted animal-free picks from upgraded.living, live Shopify Global Catalog search, and Shop checkout and orders",
+      "need": "Native shopping app in Blood (Linux Vulkan & macOS Metal): 100 vetted animal-free picks from upgraded.living, visual clipboard/screenshot Shopify Catalog search, price-drop & delivery alerts, and Shop checkout",
       "name": "Omashop",
       "source": "https://github.com/ferdousbhai/omashop",
       "cli": "omashop",
