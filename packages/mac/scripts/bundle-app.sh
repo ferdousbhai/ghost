@@ -334,7 +334,7 @@ cat > "$contents/Info.plist" <<EOF
 EOF
 
 # Bundled SMAppService LaunchAgents inside Contents/Library/LaunchAgents/.
-# ghostd and ghost-review execute bundled helpers via BundleProgram;
+# ghostd executes its bundled helper via BundleProgram;
 # litert-lm strictly binds loopback 127.0.0.1:9379 and reads ~/.litert-lm/config.json (never --backend).
 cat > "$contents/Library/LaunchAgents/com.ferdousbhai.ghostd.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -408,54 +408,12 @@ cat > "$contents/Library/LaunchAgents/com.ferdousbhai.litert-lm.plist" <<'EOF'
 </plist>
 EOF
 
-cat > "$contents/Library/LaunchAgents/com.ferdousbhai.ghost-review.plist" <<'EOF'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>AssociatedBundleIdentifiers</key>
-	<array>
-		<string>com.ferdousbhai.ghost</string>
-	</array>
-	<key>BundleProgram</key>
-	<string>Contents/Helpers/ghost</string>
-	<key>KeepAlive</key>
-	<false/>
-	<key>Label</key>
-	<string>com.ferdousbhai.ghost-review</string>
-	<key>ProcessType</key>
-	<string>Background</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>ghost</string>
-		<string>say</string>
-		<string>--aside</string>
-		<string>Run daily review (ghost help review)</string>
-	</array>
-	<key>RunAtLoad</key>
-	<false/>
-	<key>StandardErrorPath</key>
-	<string>/tmp/ghost-review.err.log</string>
-	<key>StandardOutPath</key>
-	<string>/tmp/ghost-review.out.log</string>
-	<key>StartCalendarInterval</key>
-	<dict>
-		<key>Hour</key>
-		<integer>9</integer>
-		<key>Minute</key>
-		<integer>0</integer>
-	</dict>
-</dict>
-</plist>
-EOF
-
 if command -v plutil >/dev/null 2>&1; then
   for plist in \
     "$contents/Info.plist" \
     "$contents/Resources/GhostApp.entitlements" \
     "$contents/Library/LaunchAgents/com.ferdousbhai.ghostd.plist" \
-    "$contents/Library/LaunchAgents/com.ferdousbhai.litert-lm.plist" \
-    "$contents/Library/LaunchAgents/com.ferdousbhai.ghost-review.plist"; do
+    "$contents/Library/LaunchAgents/com.ferdousbhai.litert-lm.plist"; do
     plutil -lint "$plist" >/dev/null
   done
 fi

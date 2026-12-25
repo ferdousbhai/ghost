@@ -85,7 +85,6 @@ public enum AppBundleValidator {
     public static let requiredLaunchAgentFiles: [String] = [
         "\(LaunchdPlists.ghostdLabel).plist",
         "\(LaunchdPlists.litertLMLabel).plist",
-        "\(LaunchdPlists.ghostReviewLabel).plist",
     ]
 
     public static let forbiddenEntitlementKeys: [String] = [
@@ -307,15 +306,6 @@ public enum AppBundleValidator {
                 throw AppBundleValidationError.invalidLaunchAgent(
                     file: "\(LaunchdPlists.ghostdLabel).plist",
                     reason: "ghostd LaunchAgent must set KeepAlive=true and RunAtLoad=true."
-                )
-            }
-        }
-
-        if let review = agents["\(LaunchdPlists.ghostReviewLabel).plist"] {
-            guard review.bundleProgram == "Contents/Helpers/ghost" else {
-                throw AppBundleValidationError.invalidLaunchAgent(
-                    file: "\(LaunchdPlists.ghostReviewLabel).plist",
-                    reason: "Expected BundleProgram Contents/Helpers/ghost, got \(review.bundleProgram ?? "nil")"
                 )
             }
         }

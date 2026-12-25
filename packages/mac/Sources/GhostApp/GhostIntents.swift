@@ -54,36 +54,6 @@ public struct OpenGhostBarIntent: AppIntent {
     }
 }
 
-public struct RunDailyReviewIntent: AppIntent {
-    public static let title: LocalizedStringResource = "Run Daily Review"
-    public static let description = IntentDescription("Run Ghost's daily cross-app review in an aside turn.")
-    public static let openAppWhenRun: Bool = false
-
-    public init() {}
-
-    public func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let client = try GhostClient()
-        var summary = ""
-        for try await event in client.sendMessage(prompt: "Run daily review (ghost help review)", aside: true) {
-            switch event {
-            case .textDelta(_, let delta):
-                summary += delta
-            case .textEnd(_, let content):
-                if summary.isEmpty && !content.isEmpty {
-                    summary = content
-                }
-            case .error(_, let message):
-                throw GhostClientError.protocolError(message)
-            default:
-                break
-            }
-        }
-        let cleaned = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        let finalText = cleaned.isEmpty ? "Daily review complete." : cleaned
-        return .result(value: finalText, dialog: IntentDialog("\(finalText)"))
-    }
-}
-
 public struct GhostShortcuts: AppShortcutsProvider {
     public static var appShortcuts: [AppShortcut] {
         AppShortcut(
@@ -103,15 +73,6 @@ public struct GhostShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Open Ghost Bar",
             systemImageName: "command"
-        )
-        AppShortcut(
-            intent: RunDailyReviewIntent(),
-            phrases: [
-                "Run daily review in \(.applicationName)",
-                "Daily review with \(.applicationName)",
-            ],
-            shortTitle: "Run Daily Review",
-            systemImageName: "checklist"
         )
     }
 }

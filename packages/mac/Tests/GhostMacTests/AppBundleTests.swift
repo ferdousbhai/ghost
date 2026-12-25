@@ -169,11 +169,17 @@ final class AppBundleTests: XCTestCase {
         XCTAssertFalse(litertAgent.programArguments.contains(where: { $0 == "--backend" || $0.hasPrefix("--backend=") }))
         XCTAssertFalse(litertAgent.programArguments.contains("0.0.0.0"))
 
-        let reviewAgent = try XCTUnwrap(report.launchAgents["com.ferdousbhai.ghost-review.plist"])
-        XCTAssertEqual(reviewAgent.bundleProgram, "Contents/Helpers/ghost")
-        XCTAssertEqual(reviewAgent.calendarHour, 9)
-        XCTAssertEqual(reviewAgent.calendarMinute, 0)
-        XCTAssertFalse(reviewAgent.keepAlive)
+        let bundledLaunchAgents = try FileManager.default
+            .contentsOfDirectory(atPath: bundleURL.appendingPathComponent("Contents/Library/LaunchAgents").path)
+            .sorted()
+        XCTAssertEqual(bundledLaunchAgents, [
+            "com.ferdousbhai.ghostd.plist",
+            "com.ferdousbhai.litert-lm.plist",
+        ])
+        XCTAssertEqual(Set(report.launchAgents.keys), Set([
+            "com.ferdousbhai.ghostd.plist",
+            "com.ferdousbhai.litert-lm.plist",
+        ]))
 
         // Verify ghost-macos-arm64.tar.gz and SHA256SUMS match byte-for-byte.
         let archiveURL = outDir.appendingPathComponent("ghost-macos-arm64.tar.gz")

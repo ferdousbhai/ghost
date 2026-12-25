@@ -25,13 +25,6 @@ final class LaunchdPlistsTests: XCTestCase {
         XCTAssertEqual(defObj["backend"] as? String, "npu")
         XCTAssertEqual(defObj["max_num_tokens"] as? Int, 16384)
         XCTAssertEqual(defObj["thinking"] as? Bool, true)
-
-        let reviewData = try LaunchdPlists.ghostReviewPlist()
-        let reviewReport = try LaunchdPlists.validate(data: reviewData)
-        XCTAssertEqual(reviewReport.label, LaunchdPlists.ghostReviewLabel)
-        XCTAssertEqual(reviewReport.calendarHour, 9)
-        XCTAssertEqual(reviewReport.calendarMinute, 0)
-        XCTAssertFalse(reviewReport.keepAlive)
     }
 
     func testLiteRTLMValidatorRejectsWildcardOrMissingHost() throws {
@@ -86,21 +79,6 @@ final class LaunchdPlistsTests: XCTestCase {
         }
     }
 
-    func testReviewScheduleValidatorRejectsKeepAliveAndBadHour() throws {
-        let keepAliveReview: [String: Any] = [
-            "Label": LaunchdPlists.ghostReviewLabel,
-            "ProgramArguments": ["/opt/homebrew/bin/ghost", "say", "--aside", "Run daily review"],
-            "KeepAlive": true,
-            "StartCalendarInterval": ["Hour": 9, "Minute": 0],
-        ]
-        let badData = try PropertyListSerialization.data(fromPropertyList: keepAliveReview, format: .xml, options: 0)
-        XCTAssertThrowsError(try LaunchdPlists.validate(data: badData)) { error in
-            guard case LaunchdValidationError.invalidSchedule = error else {
-                return XCTFail("Expected invalidSchedule, got \(error)")
-            }
-        }
-    }
-
     func testCheckedInContribLaunchdPlistsAreValid() throws {
         // Resolve packages/mac/contrib/launchd relative to this test file.
         let testFileURL = URL(fileURLWithPath: #filePath)
@@ -113,7 +91,6 @@ final class LaunchdPlistsTests: XCTestCase {
         let expectedFiles = [
             "com.ferdousbhai.ghostd.plist",
             "com.ferdousbhai.litert-lm.plist",
-            "com.ferdousbhai.ghost-review.plist",
         ]
         for fileName in expectedFiles {
             let url = launchdDir.appendingPathComponent(fileName)
@@ -124,11 +101,12 @@ final class LaunchdPlistsTests: XCTestCase {
                 XCTAssertTrue(report.programArguments.contains("127.0.0.1"))
                 XCTAssertFalse(report.programArguments.contains("--backend"))
             }
-            if fileName.contains("ghost-review") {
-                XCTAssertEqual(report.calendarHour, 9)
-                XCTAssertEqual(report.calendarMinute, 0)
-            }
         }
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: launchdDir.appendingPathComponent("com.ferdousbhai.ghost-review.plist").path
+            )
+        )
 
         let cfgURL = launchdDir.appendingPathComponent("litert-lm.config.json")
         XCTAssertTrue(FileManager.default.fileExists(atPath: cfgURL.path), "Missing \(cfgURL.path)")

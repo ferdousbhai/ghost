@@ -24,7 +24,7 @@ Current architecture (pivoted 2026-12-11) and verification boundary. Working rul
 
 ## Unproven
 
-- **Daily review (`ghost-review.timer`, `ghost help review`)**: not yet run end-to-end on the current `agy` + `for-you` + `ghost decide --batch` stack.
+- **On-demand review (`ghost help review`)**: not yet run end-to-end on the current `agy` + `for-you` + `ghost instructions learn` stack (scheduled daily-review timer/LaunchAgent/Intent removed; `for-you` owns continuous attention).
 - **Live desktop compositor**: Broadway QA (11 scenarios) and plugin tests pass; live dictation, focus-loss hide, completion edge glow, and failure notifications are untested on a real desktop.
 - **Sign-in hand-off on a real desktop**: Broadway QA proves the bar runs `omarchy agent account add <agent>` in Omarchy's terminal and steps aside; the card's **Sign in** link and the browser login through Omarchy's terminal are not yet run from Ghost on a live desktop.
 - **Remote `ghost-bar`**: tested on stand-ins only.

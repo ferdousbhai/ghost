@@ -137,11 +137,6 @@ public enum LaunchAgentService {
             plistName: "\(LaunchdPlists.litertLMLabel).plist",
             summary: "Loopback 127.0.0.1:9379 (~/.litert-lm/config.json)"
         ),
-        AgentDescriptor(
-            title: "Daily Review (09:00)",
-            plistName: "\(LaunchdPlists.ghostReviewLabel).plist",
-            summary: "Scheduled daily aside review at 09:00"
-        ),
     ]
 
     public static func statusDescription(plistName: String) -> String {

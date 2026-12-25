@@ -4,14 +4,12 @@ public enum LaunchdValidationError: Error, LocalizedError, Equatable, Sendable {
     case invalidPlist(String)
     case missingKey(String)
     case insecureBindAddress(String)
-    case invalidSchedule(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidPlist(let msg): return "Invalid launchd plist: \(msg)"
         case .missingKey(let key): return "LaunchAgent plist missing required key: \(key)"
         case .insecureBindAddress(let msg): return msg
-        case .invalidSchedule(let msg): return msg
         }
     }
 }
@@ -22,15 +20,12 @@ public struct LaunchdPlistReport: Equatable, Sendable {
     public let programArguments: [String]
     public let keepAlive: Bool
     public let runAtLoad: Bool
-    public let calendarHour: Int?
-    public let calendarMinute: Int?
 }
 
 /// Generates and validates LaunchAgent property lists for Ghost on macOS.
 public enum LaunchdPlists {
     public static let ghostdLabel = "com.ferdousbhai.ghostd"
     public static let litertLMLabel = "com.ferdousbhai.litert-lm"
-    public static let ghostReviewLabel = "com.ferdousbhai.ghost-review"
 
     public static func ghostdPlist(
         binaryPath: String = "/opt/homebrew/bin/ghostd",
@@ -111,34 +106,6 @@ public enum LaunchdPlists {
         )
     }
 
-    /// Generates `com.ferdousbhai.ghost-review.plist` scheduled daily at 09:00 local time.
-    public static func ghostReviewPlist(
-        ghostBinaryPath: String = "/opt/homebrew/bin/ghost",
-        hour: Int = 9,
-        minute: Int = 0,
-        logDirectory: String = "/tmp"
-    ) throws -> Data {
-        let dict: [String: Any] = [
-            "Label": ghostReviewLabel,
-            "ProgramArguments": [
-                ghostBinaryPath,
-                "say",
-                "--aside",
-                "Run daily review (ghost help review)",
-            ],
-            "StartCalendarInterval": [
-                "Hour": hour,
-                "Minute": minute,
-            ],
-            "RunAtLoad": false,
-            "KeepAlive": false,
-            "ProcessType": "Background",
-            "StandardOutPath": "\(logDirectory)/ghost-review.out.log",
-            "StandardErrorPath": "\(logDirectory)/ghost-review.err.log",
-        ]
-        return try serializeXML(dict)
-    }
-
     public static func validate(data: Data) throws -> LaunchdPlistReport {
         let raw: Any
         do {
@@ -194,40 +161,12 @@ public enum LaunchdPlists {
             }
         }
 
-        var calHour: Int?
-        var calMinute: Int?
-        if let schedule = dict["StartCalendarInterval"] as? [String: Any] {
-            if let h = schedule["Hour"] as? Int {
-                guard (0...23).contains(h) else {
-                    throw LaunchdValidationError.invalidSchedule("StartCalendarInterval Hour out of range: \(h)")
-                }
-                calHour = h
-            }
-            if let m = schedule["Minute"] as? Int {
-                guard (0...59).contains(m) else {
-                    throw LaunchdValidationError.invalidSchedule("StartCalendarInterval Minute out of range: \(m)")
-                }
-                calMinute = m
-            }
-        }
-
-        if label.contains("ghost-review") {
-            guard calHour != nil, calMinute != nil else {
-                throw LaunchdValidationError.invalidSchedule("ghost-review plist must specify StartCalendarInterval Hour and Minute.")
-            }
-            if keepAlive {
-                throw LaunchdValidationError.invalidSchedule("ghost-review scheduled job must not set KeepAlive = true.")
-            }
-        }
-
         return LaunchdPlistReport(
             label: label,
             bundleProgram: bundleProgram,
             programArguments: args,
             keepAlive: keepAlive,
-            runAtLoad: runAtLoad,
-            calendarHour: calHour,
-            calendarMinute: calMinute
+            runAtLoad: runAtLoad
         )
     }
 

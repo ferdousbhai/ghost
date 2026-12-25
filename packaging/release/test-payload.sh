@@ -22,8 +22,8 @@ stage() {
 
 stage "$work/payload"
 [[ -x "$work/payload/usr/bin/ghost-bar" && -f "$work/payload/usr/lib/systemd/user/ghostd.service" && ! -e "$work/payload/usr/share/ghost/provider.mjs" ]]
-# The daily review's units are shipped, and nothing in the package turns the timer on.
-[[ -f "$work/payload/usr/lib/systemd/user/ghost-review.service" && -f "$work/payload/usr/lib/systemd/user/ghost-review.timer" ]]
+# Scheduled daily-review systemd units are no longer shipped (for-you owns continuous attention).
+[[ ! -e "$work/payload/usr/lib/systemd/user/ghost-review.service" && ! -e "$work/payload/usr/lib/systemd/user/ghost-review.timer" ]]
 if grep -rn 'ghost-review' "$source_root/packaging/omarchy/pkgbuilds/ghost/ghost.install" "$source_root/packaging/omarchy/bin/omarchy-install-ai-ghost" | grep -v disable; then
   printf 'package enables or references ghost-review unexpectedly\n' >&2
   exit 1

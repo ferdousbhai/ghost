@@ -17,11 +17,6 @@ install -Dm755 "$binaries/ghost" "$pkgdir/usr/bin/ghost"
 
 install -Dm644 "$source_root/packages/daemon/contrib/ghostd.service" \
   "$pkgdir/usr/lib/systemd/user/ghostd.service"
-# The daily review (`ghost help review`): installed, and off until its owner
-# turns the timer on.
-for unit in ghost-review.service ghost-review.timer; do
-  install -Dm644 "$source_root/packages/daemon/contrib/$unit" "$pkgdir/usr/lib/systemd/user/$unit"
-done
 install -Dm644 "$source_root/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 # The installed README links into docs/. Ship those link targets so the
 # relative references resolve inside the package.
