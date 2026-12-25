@@ -5,8 +5,8 @@ Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`.
 ## 0. Requirements
 
 - **Omarchy** (no generic Arch/Hyprland support promise).
-- At least one conversational backend: a local model (`omarchy models use best text` or `llama.cpp` on `127.0.0.1:9931`) and/or an installed CLI (`agy`, `claude`, or `codex`). Without one, `ghost-bar` offers any ghost running on your other tailnet machines.
-- Optional decision model for lane/privacy routing and `ghost decide`: local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy models use ghost-decision-0.8b`, or any `llama-server` via `LLAMA_DECISION_BASE_URL`; also enables on-device local/cloud privacy routing) or cloud Gemini Decision 2 (`google/gemini-decision-2`, zero download, `GEMINI_API_KEY`, works without `omarchy-local-ai`).
+- At least one conversational backend: a local model (`omarchy models use ghost-agent-4b`, `omarchy models use best text`, or `llama-server` on `127.0.0.1:9931` running e.g. multimodal `ghost-agent-e4b`; see [Ghost Models](https://ferdousbhai.com/ghost-models)) and/or an installed CLI (`agy`, `claude`, or `codex`). Without one, `ghost-bar` offers any ghost running on your other tailnet machines.
+- Optional decision model for lane/privacy routing, runtime prompt-injection tool veto, and `ghost decide`: local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy models use ghost-decision-0.8b`, or any `llama-server` via `LLAMA_DECISION_BASE_URL`; also enables on-device local/cloud privacy routing and `tool_veto` injection checks) or cloud Gemini Decision 2 (`google/gemini-decision-2`, zero download, `GEMINI_API_KEY`, works without `omarchy-local-ai`).
 
 ## 1. Install the package
 

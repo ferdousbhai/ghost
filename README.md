@@ -5,7 +5,7 @@ Personal desktop AI assistant for [Omarchy](https://omarchy.org) and Linux that 
 ![Ghost bar answering across local files, calendar, and WhatsApp with clickable source cards](docs/preview.webp)
 
 - **One key away from any window**: summon `ghost-bar` over whatever you are working on, run `ghost` in a terminal, or message your computer from your phone at [summonghost.com](https://summonghost.com) over Tailscale. One continuous conversation with up to 3 parallel lanes keeps quick side questions from interrupting active tasks.
-- **Local-first models with automatic failover**: run locally on your own machine (for example [Ghost Agent 4B](https://ferdousbhai.com/ghost-agent) or Inkling 2 Mini) or fall back across your installed CLIs (`agy`, Claude Code, Codex), skipping exhausted quotas automatically.
+- **Local-first models with automatic failover**: run locally on your own machine (for example [Ghost Models](https://ferdousbhai.com/ghost-models): `ghost-agent-4b` or multimodal `ghost-agent-e4b`, or Inkling 2 Mini) or fall back across your installed CLIs (`agy`, Claude Code, Codex), skipping exhausted quotas automatically.
 - **Works across your real apps with clickable sources**: connects to whichever mail, messaging, calendar, code, [For you](https://github.com/ferdousbhai/for-you) triage, or [Omacloud](https://github.com/ferdousbhai/omacloud) tools you use, showing clickable source cards for every item read.
 - **Plain files and clear safety rails**: optional `Notes/` and `Reminders/` live as plain Markdown in `~/Documents` (never auto-scanned or silently uploaded), and Ghost asks before sending messages, spending money, or deleting permanently.
 
@@ -25,7 +25,7 @@ ghost say "What should I focus on today?"
 ghost say --aside "Quick unrelated check"
 ```
 
-See [docs/getting-started.md](docs/getting-started.md) for the verified latest-release installer, local decision models (`omarchy models use ghost-decision-0.8b`), [For you](https://github.com/ferdousbhai/for-you) setup, and Tailscale phone access.
+See [docs/getting-started.md](docs/getting-started.md) for the verified latest-release installer, [Ghost Models](https://ferdousbhai.com/ghost-models) (`omarchy models use ghost-decision-0.8b` for CPU triage, routing, and runtime tool-veto), [For you](https://github.com/ferdousbhai/for-you) setup, and Tailscale phone access.
 
 ## Index
 
