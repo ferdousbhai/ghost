@@ -925,7 +925,8 @@ else:
         .unwrap();
         assert!(!repo_res.isolated);
         assert!(repo_res.text.contains("SANDBOX=workspace-write"), "{}", repo_res.text);
-        assert!(repo_res.text.contains(&format!("CWD={}", repo.display())), "{}", repo_res.text);
+        let expected_cwd = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+        assert!(repo_res.text.contains(&format!("CWD={}", expected_cwd.display())), "{}", repo_res.text);
         assert!(!repo.join(".lanes").exists() && !repo.join(".codex-session").exists(), "repo must stay spotless");
     }
 }
