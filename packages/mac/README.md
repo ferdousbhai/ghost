@@ -56,7 +56,16 @@ Isolate Full Disk Access away from `ghostd` and interactive shells:
 
 ## Installing from a GitHub Release or Homebrew Cask
 
-Download `ghost-macos-arm64.tar.gz` and `SHA256SUMS` from GitHub Releases, verify the SHA-256 digest before extracting, then copy `Ghost.app` to `/Applications`:
+On Apple Silicon macOS (15+, no `sudo` needed), download and verify `install.sh`, then run it (pass `--user` to install into `~/Applications/Ghost.app` or `--version <x.y.z>` for a specific release):
+
+```sh
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.30.4/install.sh
+echo "b54547ea77927f532ce267ca886a07ba2fc061128b9667f2c43d0174e0fbbc80  install.sh" | shasum -a 256 -c && bash install.sh
+```
+
+This verifies `ghost-macos-arm64.tar.gz` against `SHA256SUMS`, installs `Ghost.app` atomically into `/Applications/Ghost.app` (or `~/Applications/Ghost.app`), symlinks `ghost`, `ghostd`, and `icloud` into `~/.local/bin`, and copies `~/.agents/skills/macos/SKILL.md`. Then run `open /Applications/Ghost.app && ghost setup`.
+
+Or install manually from `ghost-macos-arm64.tar.gz` + `SHA256SUMS`:
 
 ```sh
 curl -fsSLO https://github.com/ferdousbhai/ghost/releases/latest/download/ghost-macos-arm64.tar.gz

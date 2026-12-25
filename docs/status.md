@@ -35,6 +35,6 @@ Current architecture (pivoted 2026-12-11) and verification boundary. Working rul
 ## Compatibility and packaging notes
 
 - **Pre-1.0**: config keys, log shapes, and home layout may break without migration; fix live installs by hand with `ghostd` stopped. Exception: upstream `pkgbuilds/ghost` keeps `replaces`/`conflicts` on `ghost-runtime` for clean upgrades from `0.11.9`.
-- **Omarchy feed**: `sync-upstream` polls GitHub tags every 6 h, updates only `pkgver` and checksums, and promotes `edge -> rc -> stable`. Ahead of sync, the release `install.sh` (pinned in [getting-started.md](getting-started.md#1-install-the-package)) builds `ghost-recipe.tar.gz`.
+- **Omarchy feed & macOS installer**: `sync-upstream` polls GitHub tags every 6 h, updates only `pkgver` and checksums, and promotes `edge -> rc -> stable`. Ahead of sync, the release `install.sh` (pinned in [getting-started.md](getting-started.md#1-install-the-package)) builds `ghost-recipe.tar.gz` on Omarchy and installs verified `ghost-macos-arm64.tar.gz` (`Ghost.app`, `~/.local/bin/{ghost,ghostd,icloud}` symlinks, and `~/.agents/skills/macos/SKILL.md`) on Apple Silicon macOS 15+.
 - **Open issue**: #54 (Omarchy `Install > AI` entry with reversible lifecycle).
 - **Note**: `products.json` mirrors `ferdousbhai.com/content/products.json`.

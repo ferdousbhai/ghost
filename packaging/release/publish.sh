@@ -133,7 +133,7 @@ git push origin "$tag"
 gh release create "$tag" \
   --repo "$repository" \
   --title "ghost $version" \
-  --notes "Install on Omarchy: \`omarchy pkg add ghost\`, from Omarchy's package repository. Ahead of it, download this release's install.sh, check it (\`echo \"$installer_sha  install.sh\" | sha256sum -c\`) and run \`bash install.sh\`: it builds Omarchy's own recipe for this release. The source archive is what Omarchy builds the package from." \
+  --notes "Install on Omarchy: \`omarchy pkg add ghost\`, from Omarchy's package repository. Ahead of it, download this release's install.sh, check it (\`echo \"$installer_sha  install.sh\" | sha256sum -c\`) and run \`bash install.sh\`: it builds Omarchy's own recipe for this release. On Apple Silicon macOS (15+): verify install.sh with \`shasum -a 256 -c\` and run \`bash install.sh\` to install Ghost.app, CLI symlinks, and the macOS skill. The source archive is what Omarchy builds the package from." \
   -- \
   "$out/ghost-$version.tar.gz" \
   "$out/SHA256SUMS" \

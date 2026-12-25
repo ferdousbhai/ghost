@@ -28,7 +28,7 @@ ghost say "What should I focus on today?"
 ghost say --aside "Quick unrelated check"
 ```
 
-See [docs/getting-started.md](docs/getting-started.md) for the verified latest-release installer, [Ghost Models](https://ferdousbhai.com/ghost-models) (`omarchy models use ghost-decision-0.8b` for CPU triage, routing, and runtime tool-veto), [For you](https://github.com/ferdousbhai/for-you) setup, and Tailscale phone access.
+See [docs/getting-started.md](docs/getting-started.md) for the verified latest-release installer (Omarchy and Apple Silicon macOS), [docs/macos.md](docs/macos.md#install) for macOS details, [Ghost Models](https://ferdousbhai.com/ghost-models) (`omarchy models use ghost-decision-0.8b` for CPU triage, routing, and runtime tool-veto), [For you](https://github.com/ferdousbhai/for-you) setup, and Tailscale phone access.
 
 ## Index
 

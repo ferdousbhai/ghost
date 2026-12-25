@@ -1,14 +1,16 @@
 # Getting started
 
-Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`.
+Install Ghost on Omarchy or Apple Silicon macOS (15+) and start talking from `ghost-bar`, `Ghost.app`, or `ghost`.
 
 ## 0. Requirements
 
-- **Omarchy** (no generic Arch/Hyprland support promise).
+- **Omarchy** (no generic Arch/Hyprland support promise) or **Apple Silicon macOS (15+)** (see [docs/macos.md](macos.md)).
 - At least one conversational backend: run `ghost setup` to sign in with an existing cloud subscription (`agy`, `claude`, `codex`) and/or install the right local model for your machine (GPU `omarchy-local-ai` best, or multimodal Gemma 4 `ghost-agent-e2b` on 7+ GB RAM; see [Ghost Models](https://ferdousbhai.com/ghost-models)). Without one, `ghost-bar` offers your other tailnet ghosts, cloud sign-ins, and 1-click local setup.
 - Optional decision model for lane/privacy routing and runtime prompt-injection tool veto (`ghost decide model` / `ghost decide audit`; bulk item triage lives in `for-you decide`): local `ghost-decision-0.8b` (`774 MiB` CPU via `ghost setup --decision local`, delegating to `omarchy-local-ai` or a SHA-256-verified loopback `llama-server` fallback on `:9932`) or cloud Gemini Decision 2 (`ghost setup --decision google`, zero download, `GEMINI_API_KEY`).
 
 ## 1. Install the package
+
+### Omarchy Linux
 
 ```sh
 omarchy pkg add ghost
@@ -17,11 +19,22 @@ omarchy pkg add ghost
 Omarchy's repo lags GitHub releases by several hours. To install the latest release immediately (as your user):
 
 ```sh
-curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.23.0/install.sh
-echo "8be5d6b8da29e9217aacd4fb19c8a857366a056e2e9b855ea41aadd339e01c17  install.sh" | sha256sum -c && bash install.sh
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.30.4/install.sh
+echo "b54547ea77927f532ce267ca886a07ba2fc061128b9667f2c43d0174e0fbbc80  install.sh" | sha256sum -c && bash install.sh
 ```
 
 Installs from Omarchy's repo if current, else builds Omarchy's recipe locally with `makepkg` (so `omarchy update` takes over afterwards), and enables `ghostd.service`. To run from a source checkout instead, see [docs/self-maintenance.md](self-maintenance.md).
+
+### Apple Silicon macOS (15+)
+
+Download and verify `install.sh`, then run it as your user (no `sudo` needed; pass `--user` for `~/Applications` or `--version <x.y.z>` for a specific release):
+
+```sh
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.30.4/install.sh
+echo "b54547ea77927f532ce267ca886a07ba2fc061128b9667f2c43d0174e0fbbc80  install.sh" | shasum -a 256 -c && bash install.sh
+```
+
+Verifies `ghost-macos-arm64.tar.gz` against release `SHA256SUMS`, installs `Ghost.app` atomically into `/Applications/Ghost.app` (or `~/Applications/Ghost.app`), symlinks `ghost`, `ghostd`, and `icloud` into `~/.local/bin`, and installs `~/.agents/skills/macos/SKILL.md`. Then launch `open /Applications/Ghost.app && ghost setup` (details in [docs/macos.md](macos.md)).
 
 ## 2. Start `ghostd` (and optional standalone `for-you`)
 

@@ -1,6 +1,17 @@
 # Ghost for macOS
 
-Design spec and delivery plan for running Ghost natively on Apple Silicon Macs without rebuilding Apple's built-in apps or adding GUI-clicking machinery.
+Design spec, installer, and delivery plan for running Ghost natively on Apple Silicon Macs (macOS 15+) without rebuilding Apple's built-in apps or adding GUI-clicking machinery.
+
+## Install
+
+On Apple Silicon macOS (15+, no `sudo` needed), download and verify `install.sh`, then run it:
+
+```sh
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/download/v0.30.4/install.sh
+echo "b54547ea77927f532ce267ca886a07ba2fc061128b9667f2c43d0174e0fbbc80  install.sh" | shasum -a 256 -c && bash install.sh
+```
+
+The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUMS`, installs `Ghost.app` atomically into `/Applications/Ghost.app` (pass `--user` or omit `/Applications` write access for `~/Applications/Ghost.app`; `--version <x.y.z>` or `GHOST_VERSION` pins a release), symlinks `ghost`, `ghostd`, and `icloud` into `~/.local/bin`, and copies `~/.agents/skills/macos/SKILL.md`. Then run `open /Applications/Ghost.app && ghost setup`.
 
 ## Core thesis
 
