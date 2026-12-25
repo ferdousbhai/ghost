@@ -398,7 +398,9 @@ pub(crate) fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         Some(req) => req,
         None => {
             if !interactive_tty {
-                return Err(CliError::usage("`ghost setup` needs a terminal for interactive setup, or pass --status, --plan, or --yes."));
+                return Err(CliError::usage(
+                    "Nothing was changed: `ghost setup` needs a terminal for interactive mode. Try: ghost setup --status --json or ghost setup --plan --json",
+                ));
             }
             match run_interactive_wizard(&env, &home, &mut *ctx.runtime.stdout, &mut stdin_reader, &status)? {
                 WizardOutcome::Plan(req) => req,
@@ -427,7 +429,9 @@ pub(crate) fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
 
     if !yes {
         if !interactive_tty {
-            return Err(CliError::usage("Pass --yes to execute non-interactively, or --plan to preview."));
+            return Err(CliError::usage(
+                "Nothing was changed: non-interactive `ghost setup` requires --yes. Try: ghost setup --plan --json (preview) or re-run with --yes",
+            ));
         }
         write_out(&mut *ctx.runtime.stdout, &format!("\n{}", format_plan(&plan)));
         let (prompt, default_yes) = if req.remove_local { ("Remove these? [y/N]: ", false) } else { ("Proceed? [Y/n]: ", true) };

@@ -250,6 +250,9 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
                 .collect();
             out.push_str(&table(&rows, Some(&["LANE", "PICKED", "ROUTE", "OUTCOME", "PROMPT"])));
             out.push('\n');
+            if shown.len() > 20 {
+                out.push_str(&format!("(showing 20 of {} entries; use `--json` for all)\n", shown.len()));
+            }
         } else if overrides_only {
             out.push_str("No implicit lane or route overrides recorded yet.\n");
         }
@@ -266,8 +269,10 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         Some("model") => decision_model_subcommand(ctx),
         Some("audit") => decision_audit_subcommand(ctx),
         Some(other) => Err(CliError::usage(format!(
-            "Unknown `ghost decide` action \"{other}\"; use `ghost decide model ...` or `ghost decide audit ...` (for bulk/item classification use `for-you decide`)."
+            "Unknown `ghost decide` action \"{other}\". Try: ghost decide model or ghost decide audit (for bulk/item classification use `for-you decide`)"
         ))),
-        None => Err(CliError::usage("Use `ghost decide model ...` or `ghost decide audit ...` (for bulk/item classification use `for-you decide`).")),
+        None => Err(CliError::usage(
+            "Missing `ghost decide` action. Try: ghost decide model or ghost decide audit (for bulk/item classification use `for-you decide`)",
+        )),
     }
 }

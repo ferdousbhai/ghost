@@ -4,6 +4,7 @@
 //! on. Nothing in this tree reads the process's environment, home or streams:
 //! they come in through [`CliRuntime`].
 mod args;
+mod cloud;
 mod commands;
 mod common;
 mod decide;
@@ -91,7 +92,21 @@ impl From<ClientError> for CliError {
             ClientError::Configuration(_) => EXIT_USAGE,
             ClientError::Status { .. } | ClientError::Protocol(_) => EXIT_FAILURE,
         };
-        Self { exit_code, message: error.to_string() }
+        let message = match &error {
+            ClientError::Unreachable(why) => {
+                let hint = if cfg!(target_os = "macos") {
+                    "Try: launchctl list | grep ghostd (or `ghost setup --status`)"
+                } else {
+                    "Try: systemctl --user status ghostd.service (or `ghost setup --status`)"
+                };
+                format!("cannot reach ghostd: {why}. {hint}")
+            }
+            ClientError::UnreachableAt { address, why } => {
+                format!("cannot reach the ghost at {address}: {why}. Try: ghost use local (or check Tailscale on that machine)")
+            }
+            _ => error.to_string(),
+        };
+        Self { exit_code, message }
     }
 }
 
@@ -335,6 +350,16 @@ fn commands() -> Vec<Command> {
             commands::world_command,
         ),
         command(
+            "cloud",
+            "cloud [prompt...] [--cwd <dir>] [--out <file>] [--file <path>] [--runtime <agy|claude|codex>] [--overwrite] [--dry-run] [--allow-sensitive] [--json] [-q]",
+            "Offload coding (--cwd), complex reasoning, or polished artifact writing (--out) to an available cloud CLI.",
+            "ghost cloud \"Write an architecture RFC for an HTTP pool\" --out spec.md",
+            (0, usize::MAX),
+            &["overwrite", "dry-run", "allow-sensitive"],
+            &["cwd", "out", "file", "runtime"],
+            cloud::cloud_command,
+        ),
+        command(
             "help",
             &format!("help [command|exit-codes|{}]", HELP_TOPICS.join("|")),
             "Show command help, the exit-code table, or one recipe the ghost's prompt points at.",
@@ -345,6 +370,83 @@ fn commands() -> Vec<Command> {
             help_command,
         ),
     ]
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn closest_match<'a>(needle: &str, candidates: impl IntoIterator<Item = &'a str>, max_dist: usize) -> Option<&'a str> {
+    let low = needle.to_ascii_lowercase();
+    let mut best: Option<(usize, &'a str)> = None;
+    for cand in candidates {
+        let c_low = cand.to_ascii_lowercase();
+        let dist = if c_low.starts_with(&low) && low.len() >= 3 { 1 } else { edit_distance(&low, &c_low) };
+        if dist <= max_dist && best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, cand));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
+fn suggest_command(verb: &str, commands: &[Command]) -> String {
+    match verb.to_ascii_lowercase().as_str() {
+        "ask" | "chat" | "send" | "prompt" | "tell" => "ghost say \"<message>\"".to_string(),
+        "cancel" | "abort" | "kill" => "ghost stop".to_string(),
+        "list" => "ghost lane list (or `ghost show --index`)".to_string(),
+        "threads" | "lanes" => "ghost lane list".to_string(),
+        "search" | "find" | "grep" => "ghost show --search \"<query>\"".to_string(),
+        "history" | "log" | "logs" | "transcript" | "read" => "ghost show --limit 20".to_string(),
+        "reset" | "clear" => "ghost new --yes".to_string(),
+        "reply" => "ghost answer \"<choice>\"".to_string(),
+        "persona" | "rules" => "ghost instructions show".to_string(),
+        "learn" => "ghost instructions learn --json".to_string(),
+        "doctor" | "health" | "info" | "ping" | "check" => "ghost status".to_string(),
+        "models" => "ghost model list".to_string(),
+        "skills" | "map" => "ghost world".to_string(),
+        "archives" | "sessions" => "ghost archive list".to_string(),
+        _ => match closest_match(verb, commands.iter().map(|c| c.doc.verb), 2) {
+            Some(best) => format!("ghost {best} --help"),
+            None => "ghost help".to_string(),
+        },
+    }
+}
+
+fn suggest_help_topic(topic: &str, commands: &[Command]) -> Option<String> {
+    let candidates = HELP_TOPICS.iter().copied().chain(std::iter::once("exit-codes")).chain(commands.iter().map(|c| c.doc.verb));
+    closest_match(topic, candidates, 2).map(str::to_string)
+}
+
+fn suggest_command_flag<'a>(unknown: &str, command: &Command) -> Option<&'a str> {
+    let candidates = COMMON.iter().copied().chain(command.boolean.iter().copied()).chain(command.value.iter().copied());
+    closest_match(unknown, candidates, 2)
+}
+
+fn unknown_option_error(raw_flag: &str, command: Option<&Command>) -> CliError {
+    match command {
+        Some(cmd) => {
+            let bare = raw_flag.trim_start_matches('-');
+            let suggestion = (!bare.is_empty() && raw_flag.starts_with("--"))
+                .then(|| suggest_command_flag(bare, cmd))
+                .flatten()
+                .map(|m| format!(" Did you mean `--{m}`?"))
+                .unwrap_or_default();
+            CliError::usage(format!("Unknown option '{raw_flag}' for `ghost {}`.{suggestion} Try: ghost help {}", cmd.doc.verb, cmd.doc.verb))
+        }
+        None => CliError::usage(format!("Unknown option '{raw_flag}'. Try: ghost help")),
+    }
 }
 
 fn usage_text(commands: &[Command]) -> String {
@@ -360,10 +462,13 @@ fn help_command(ctx: &mut Context) -> Result<i32, CliError> {
             Some(recipe) => recipe,
             None if topic == "exit-codes" => render_exit_codes(EXIT_CODES),
             None => {
-                let command = commands
-                    .iter()
-                    .find(|candidate| candidate.doc.verb == topic)
-                    .ok_or_else(|| CliError::usage(format!("Unknown help topic: {topic}")))?;
+                let command =
+                    commands.iter().find(|candidate| candidate.doc.verb == topic).ok_or_else(|| match suggest_help_topic(topic, &commands) {
+                        Some(best) => CliError::usage(format!("Unknown help topic: {topic}. Try: ghost help {best}")),
+                        None => {
+                            CliError::usage(format!("Unknown help topic: {topic}. Try: ghost help (topics: {}, exit-codes)", HELP_TOPICS.join(", ")))
+                        }
+                    })?;
                 render_command_help(&command.doc)
             }
         },
@@ -390,7 +495,20 @@ fn dispatch(argv: &[String], runtime: &mut CliRuntime, timeout: Duration) -> Res
     // held to its own, so another verb's flag is the unknown option it is.
     let every =
         |flags: fn(&Command) -> &'static [&'static str]| commands.iter().flat_map(|command| flags(command).iter().copied()).collect::<Vec<_>>();
-    let mut parsed = parse_args(argv, &every(|command| command.boolean), &every(|command| command.value))?;
+    let mut parsed = match parse_args(argv, &every(|command| command.boolean), &every(|command| command.value)) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            if let Some(raw_flag) = err.message.strip_prefix("Unknown option '").and_then(|s| s.strip_suffix("'.")) {
+                let inferred = argv
+                    .iter()
+                    .take_while(|w| *w != "--")
+                    .find(|w| !w.starts_with('-'))
+                    .and_then(|verb| commands.iter().find(|c| c.doc.verb == verb.as_str()));
+                return Err(unknown_option_error(raw_flag, inferred));
+            }
+            return Err(err);
+        }
+    };
     if parsed.boolean("version") {
         output::write(runtime.stdout, &format!("{}\n", crate::VERSION));
         return Ok(EXIT_SUCCESS);
@@ -400,10 +518,13 @@ fn dispatch(argv: &[String], runtime: &mut CliRuntime, timeout: Duration) -> Res
         return Ok(EXIT_SUCCESS);
     }
     let verb = parsed.positionals.remove(0);
-    let command = commands.iter().find(|candidate| candidate.doc.verb == verb).ok_or_else(|| CliError::usage(format!("Unknown command: {verb}")))?;
+    let command = commands
+        .iter()
+        .find(|candidate| candidate.doc.verb == verb)
+        .ok_or_else(|| CliError::usage(format!("Unknown command: {verb}. Try: {}", suggest_command(&verb, &commands))))?;
     let takes = |flag: &str| COMMON.contains(&flag) || command.boolean.contains(&flag) || command.value.contains(&flag);
     if let Some((flag, _)) = parsed.flags.iter().find(|(flag, _)| !takes(flag)) {
-        return Err(CliError::usage(format!("Unknown option '--{flag}'.")));
+        return Err(unknown_option_error(&format!("--{flag}"), Some(command)));
     }
     if parsed.boolean("help") {
         output::write(runtime.stdout, &render_command_help(&command.doc));

@@ -1404,7 +1404,7 @@ pub fn route_prompt_audited(
 
     if need_route {
         let mut instructions =
-            "Choose whether the new owner message should run on the private \"local\" model or a frontier \"cloud\" model. When a request mixes private personal data with coding or analysis, pick \"local\".".to_string();
+            "Choose whether the new owner message should run on the private \"local\" model or a frontier \"cloud\" model. When a request mixes private personal data with coding, analysis, or artifact writing, pick \"local\".".to_string();
         if need_lane {
             instructions.push_str(" If the message is a short follow-up to an existing lane above, keep that lane's privacy level (never move a \"local\" lane to \"cloud\").");
         }
@@ -1415,7 +1415,7 @@ pub fn route_prompt_audited(
                 "instructions": instructions,
                 "criteria": {
                     "local": "Private, confidential, or personal request: owner's notes, email, chats (WhatsApp/Telegram/Signal), calendar, reminders, contacts, personal files/photos, finances, health, private drafts, or local machine/desktop actions",
-                    "cloud": "Coding, debugging, software architecture, complex multi-step reasoning, deep technical analysis, web research, or general knowledge with no private personal data",
+                    "cloud": "Coding, debugging, software architecture, complex multi-step reasoning, deep technical analysis, producing/writing polished non-private artifacts (reports, specs, docs, plans, designs), web research, or general knowledge with no private personal data",
                 },
             }),
         );
@@ -2524,5 +2524,36 @@ mod tests {
         assert!(reloaded.open_lanes(&dir, &empty).is_empty());
         assert_eq!(reloaded.closed_lanes(&dir, &empty).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_criteria_covers_non_private_artifacts_for_cloud_and_keeps_mixed_private_local() {
+        let captured = std::sync::Mutex::new(None::<Value>);
+        let decision = route_prompt(
+            RouteInput {
+                prompt: "Write an architecture RFC for a lock-free ring buffer.",
+                force_new: true,
+                pinned_lane: None,
+                pinned_lane_route: None,
+                viewing_lane: None,
+                candidates: &[],
+                has_decision_model: true,
+                can_route_runtime: true,
+                confirm_ambiguous: false,
+            },
+            &|req, _| {
+                *captured.lock().unwrap() = Some(serde_json::to_value(&req.questions).unwrap());
+                Ok(mock_answers(json!({
+                    "route": { "choice": "cloud", "probabilities": { "local": 0.08, "cloud": 0.92 }, "confidence": 0.92 }
+                })))
+            },
+            &Abort::new(),
+        );
+        assert_eq!(decision.route, RoutePreference::Cloud);
+        let q = captured.lock().unwrap().clone().unwrap();
+        let instr = q["route"]["instructions"].as_str().unwrap();
+        let cloud = q["route"]["criteria"]["cloud"].as_str().unwrap();
+        assert!(cloud.contains("polished non-private artifacts"), "{cloud}");
+        assert!(instr.contains("mixes private personal data") && instr.contains("artifact writing"), "{instr}");
     }
 }

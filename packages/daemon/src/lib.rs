@@ -11,6 +11,7 @@ pub mod cli;
 pub mod client;
 mod client_errors;
 mod clock;
+mod cloud;
 mod codex_turn;
 mod config;
 mod conversation_host;

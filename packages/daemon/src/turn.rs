@@ -207,12 +207,13 @@ impl OwnerQuestion {
     pub fn from_tool_args(id: String, args: &Value, asked_at: String) -> Option<Self> {
         let raw_list: Vec<&Value> = match args.get("questions").and_then(Value::as_array) {
             Some(list) if !list.is_empty() => list.iter().collect(),
-            _ if args.get("question").and_then(Value::as_str).is_some() => vec![args],
+            _ if args.get("question").or_else(|| args.get("prompt")).and_then(Value::as_str).is_some() => vec![args],
             _ => return None,
         };
         let mut questions = Vec::new();
         for raw in raw_list {
-            let text = raw.get("question").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
+            let text =
+                raw.get("question").or_else(|| raw.get("prompt")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?.to_string();
             let multi_select = raw
                 .get("multi")
                 .or_else(|| raw.get("is_multi_select"))
@@ -220,7 +221,7 @@ impl OwnerQuestion {
                 .or_else(|| raw.get("multiSelect"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let options = parse_question_options(raw.get("options"));
+            let options = parse_question_options(raw.get("options").or_else(|| raw.get("choices")));
             let qid = format!("q{}", questions.len() + 1);
             let other_key = Some(format!("{qid}_other"));
             questions.push(QuestionItem { id: qid, text, multi_select, options, other_key });
@@ -956,7 +957,7 @@ pub(crate) fn extract_attachment_names(text: &str) -> Vec<String> {
 /// Format a tool result identically for both live local-model rounds and replayed history so KV prompt caches stay warm.
 pub(crate) fn tool_model_content(name: &str, display_output: &str, is_error: bool) -> String {
     match name {
-        "bash" if !is_error && (display_output.is_empty() || display_output == "ok") => "ok".to_string(),
+        "bash" if !is_error && (display_output.is_empty() || display_output == "(no output)") => "(no output)".to_string(),
         "bash" | "read_file" | "ask_question" => printed(display_output),
         _ => display_output.to_string(),
     }

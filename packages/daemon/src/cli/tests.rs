@@ -273,7 +273,10 @@ fn new_starts_over_only_behind_yes() {
         _ => unexpected(responder),
     });
     let unconfirmed = daemon.run(&["new"]);
-    assert_eq!((unconfirmed.code, unconfirmed.stdout.as_str(), unconfirmed.stderr.as_str()), (2, "", "ghost: ghost new requires --yes\n"));
+    assert_eq!(
+        (unconfirmed.code, unconfirmed.stdout.as_str(), unconfirmed.stderr.as_str()),
+        (2, "", "ghost: Nothing was changed: `ghost new` moves the conversation to Trash and requires --yes. Try: ghost new --yes\n")
+    );
     assert_eq!(daemon.run(&["new", "--json", "-q"]).code, 2);
     assert_eq!(daemon.run(&["new", "casper", "--yes"]).stderr, "ghost: Usage: ghost new --yes [--json] [-q]\n");
     assert!(daemon.seen().is_empty());
@@ -702,7 +705,24 @@ fn prints_the_usage_screen_with_no_verb() {
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
     assert_eq!(
         verbs,
-        ["say", "stop", "lane", "show", "archive", "new", "answer", "instructions", "status", "use", "model", "setup", "decide", "world", "help"]
+        [
+            "say",
+            "stop",
+            "lane",
+            "show",
+            "archive",
+            "new",
+            "answer",
+            "instructions",
+            "status",
+            "use",
+            "model",
+            "setup",
+            "decide",
+            "world",
+            "cloud",
+            "help"
+        ]
     );
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.contains("\nRun `ghost help <verb>` for flags and examples.\n"));
@@ -733,8 +753,11 @@ fn refuses_a_malformed_verb_before_asking_the_daemon_anything() {
     }
     assert!(daemon.seen().is_empty());
     assert_eq!(daemon.run(&["stop", "now"]).stderr, "ghost: Usage: ghost stop [--lane <id>] [--all] [--json] [-q]\n");
-    assert_eq!(daemon.run(&["say"]).stderr, "ghost: Message text cannot be empty.\n");
-    assert_eq!(daemon.run(&["instructions", "edit"]).stderr, "ghost: ghost instructions takes `show`, `set <file>`, or `learn`\n");
+    assert_eq!(daemon.run(&["say"]).stderr, "ghost: Message text cannot be empty. Try: ghost say \"<message>\" (or pipe via stdin)\n");
+    assert_eq!(
+        daemon.run(&["instructions", "edit"]).stderr,
+        "ghost: ghost instructions takes `show`, `set <file>`, or `learn`. Try: ghost instructions show\n"
+    );
     assert_eq!(daemon.run(&["show", "--limit", "many"]).stderr, "ghost: --limit must be a whole number.\n");
     assert!(daemon.seen().is_empty());
 }
@@ -742,18 +765,22 @@ fn refuses_a_malformed_verb_before_asking_the_daemon_anything() {
 #[test]
 fn refuses_another_verbs_flag_on_a_verb_whose_usage_does_not_list_it() {
     let daemon = fake(|_, responder| unexpected(responder));
-    let cases: [(&[&str], &str); 5] = [
-        (&["stop", "--yes"], "--yes"),
-        (&["status", "--follow-up"], "--follow-up"),
-        (&["say", "hi", "--limit", "5"], "--limit"),
-        (&["instructions", "--offset=2"], "--offset"),
-        (&["show", "--yes"], "--yes"),
+    let cases: [(&[&str], &str, &str); 5] = [
+        (&["stop", "--yes"], "--yes", "stop"),
+        (&["status", "--follow-up"], "--follow-up", "status"),
+        (&["say", "hi", "--limit", "5"], "--limit", "say"),
+        (&["instructions", "--offset=2"], "--offset", "instructions"),
+        (&["show", "--yes"], "--yes", "show"),
     ];
-    for (args, flag) in cases {
+    for (args, flag, verb) in cases {
         let result = daemon.run(args);
-        assert_eq!((result.code, result.stderr), (2, format!("ghost: Unknown option '{flag}'.\n")), "{args:?}");
+        assert_eq!(
+            (result.code, result.stderr),
+            (2, format!("ghost: Unknown option '{flag}' for `ghost {verb}`. Try: ghost help {verb}\n")),
+            "{args:?}"
+        );
     }
-    assert_eq!(daemon.run(&["say", "hi", "-s", "conv-1"]).stderr, "ghost: Unknown option '-s'.\n");
+    assert_eq!(daemon.run(&["say", "hi", "-s", "conv-1"]).stderr, "ghost: Unknown option '-s' for `ghost say`. Try: ghost help say\n");
     assert!(daemon.seen().is_empty());
 }
 
@@ -788,9 +815,12 @@ fn lists_the_recipes_in_its_usage() {
 #[test]
 fn refuses_a_topic_or_a_verb_it_does_not_know() {
     let topic = offline(&["help", "memor"], &[]);
-    assert_eq!((topic.code, topic.stdout.as_str(), topic.stderr.as_str()), (2, "", "ghost: Unknown help topic: memor\n"));
+    assert_eq!((topic.code, topic.stdout.as_str(), topic.stderr.as_str()), (2, "", "ghost: Unknown help topic: memor. Try: ghost help memory\n"));
     let verb = offline(&["list", "--json"], &[]);
-    assert_eq!((verb.code, verb.stdout.as_str(), verb.stderr.as_str()), (2, "", "ghost: Unknown command: list\n"));
+    assert_eq!(
+        (verb.code, verb.stdout.as_str(), verb.stderr.as_str()),
+        (2, "", "ghost: Unknown command: list. Try: ghost lane list (or `ghost show --index`)\n")
+    );
 }
 
 // ── How the CLI reads the API ───────────────────────────────────────────
@@ -1162,7 +1192,7 @@ fn say_reads_piped_stdin() {
     assert_eq!(run_with(&["say", "-q", "-"], &daemon.env, &daemon.dir, piped("from a dash")).code, 0);
     assert_eq!(daemon.seen().last().unwrap().body.as_ref().unwrap()["prompt"], "from a dash");
     // A terminal is never waited on: no words and nothing piped is no message.
-    assert_eq!(daemon.run(&["say"]).stderr, "ghost: Message text cannot be empty.\n");
+    assert_eq!(daemon.run(&["say"]).stderr, "ghost: Message text cannot be empty. Try: ghost say \"<message>\" (or pipe via stdin)\n");
 }
 
 #[test]
@@ -1868,7 +1898,8 @@ fn a_control_request_times_out_at_its_deadline() {
     let runtime =
         CliRuntime { env: &daemon.env, home: &daemon.dir, stdout: &mut stdout, stderr: &mut stderr, stdin: terminal(), stdout_is_tty: false };
     assert_eq!(super::run(&strings(&["stop"]), runtime, control), 3);
-    assert_eq!(String::from_utf8(stderr).unwrap(), "ghost: cannot reach ghostd: the request timed out\n");
+    let err_out = String::from_utf8(stderr).unwrap();
+    assert!(err_out.starts_with("ghost: cannot reach ghostd: the request timed out. Try: "), "{err_out}");
 }
 
 #[test]
@@ -2257,4 +2288,135 @@ fn setup_cli_reports_status_plans_configures_google_decision_and_removes_local_o
     assert!(wiz.stdout.contains("Cancelled."), "{}", wiz.stdout);
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cli_empathy_gives_self_healing_hints_bounded_audit_footer_and_clean_non_tty_errors() {
+    // Common verb guesses and flag typos yield direct runnable `Try:` hints.
+    let search = offline(&["search", "invoice"], &[]);
+    assert_eq!(search.code, 2);
+    assert!(search.stderr.contains("Try: ghost show --search"), "{}", search.stderr);
+
+    let doctor = offline(&["doctor"], &[]);
+    assert_eq!(doctor.code, 2);
+    assert!(doctor.stderr.contains("Try: ghost status"), "{}", doctor.stderr);
+
+    let typo_flag = offline(&["show", "--seach", "foo"], &[]);
+    assert_eq!(typo_flag.code, 2);
+    assert!(typo_flag.stderr.contains("Did you mean `--search`?") && typo_flag.stderr.contains("Try: ghost help show"), "{}", typo_flag.stderr);
+
+    // Destructive `archive delete` without `--yes` explicitly says nothing was deleted and echoes target.
+    let arch = offline(&["archive", "delete", "2026-12-10"], &[]);
+    assert_eq!(arch.code, 2);
+    assert!(arch.stderr.contains("Nothing was deleted") && arch.stderr.contains("Try: ghost archive delete 2026-12-10 --yes"), "{}", arch.stderr);
+
+    // `ghost decide audit` bounds table output to 20 rows with an explicit `showing 20 of N` footer.
+    let entries: Vec<Value> = (0..25)
+        .map(|i| {
+            json!({
+                "id": format!("a{i}"),
+                "at": 1000 + i,
+                "lane_id": "main",
+                "prompt": format!("Prompt {i}"),
+                "candidates": [],
+                "force_new": false,
+                "can_route_runtime": true,
+                "need_lane": false,
+                "need_route": true,
+                "chosen_lane": "main",
+                "chosen_route": "local",
+            })
+        })
+        .collect();
+    let audit_daemon = fake(move |req, resp| match req.line().as_str() {
+        "GET /api/decide/audit" => resp.json(200, &json!({ "entries": entries })),
+        _ => unexpected(resp),
+    });
+    let audit = audit_daemon.run(&["decide", "audit"]);
+    assert_eq!(audit.code, 0, "{}", audit.stderr);
+    assert!(audit.stdout.contains("(showing 20 of 25 entries; use `--json` for all)"), "{}", audit.stdout);
+    assert!(!audit.stdout.contains("\x1b["), "non-TTY output must contain zero ANSI escapes: {}", audit.stdout);
+}
+
+#[test]
+fn ghost_cloud_cli_handles_dry_run_artifact_out_sensitive_block_and_quota_failover() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("ghost-cli-cloud-{}", crate::random::uuid()));
+    let repo = dir.join("src/demo");
+    let docs = dir.join("Documents");
+    let usage_dir = dir.join("state/omarchy/agents/usage");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    std::fs::create_dir_all(&usage_dir).unwrap();
+
+    // Exhaust `agy` so `ghost cloud` selects `codex`.
+    std::fs::write(
+        usage_dir.join("agy.json"),
+        json!({ "schemaVersion": 1, "limits": [{ "label": "Session", "percent": 1.0, "resetsAt": "2099-01-01T00:00:00Z" }] }).to_string(),
+    )
+    .unwrap();
+    let fake_agy = dir.join("fake-agy");
+    std::fs::write(&fake_agy, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_codex = dir.join("fake-codex");
+    std::fs::write(
+        &fake_codex,
+        r##"#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+assert "--ephemeral" in args and "--no-read-memories" in args, args
+out_file = args[args.index("-o") + 1] if "-o" in args else None
+prompt = sys.stdin.read().strip().splitlines()[-1]
+text = f"# Report\n{prompt}\n"
+if out_file:
+    with open(out_file, "w", encoding="utf-8") as f:
+        f.write(text)
+else:
+    sys.stdout.write(text)
+"##,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env = Env::from([
+        ("GHOST_AGENT".into(), fake_agy.to_string_lossy().into_owned()),
+        ("GHOST_CODEX".into(), fake_codex.to_string_lossy().into_owned()),
+        ("GHOST_CLAUDE".into(), dir.join("missing-claude").to_string_lossy().into_owned()),
+        ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
+        ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
+    ]);
+
+    // 1. Unambiguous private dir `--cwd ~/Documents` blocks cleanly with exit 2 and actionable `Try:`.
+    let blocked = run_with(&["cloud", "--cwd", &docs.display().to_string(), "Summarize"], &env, &dir, piped(""));
+    assert_eq!(blocked.code, 2);
+    assert!(blocked.stderr.contains("Nothing was sent to cloud") && blocked.stderr.contains("--allow-sensitive"), "{}", blocked.stderr);
+
+    // 2. Unambiguous inline API key blocks cleanly with exit 2.
+    let secret = run_with(&["cloud", "Use key AIzaSyD1234567890abcdef"], &env, &dir, piped(""));
+    assert_eq!(secret.code, 2);
+    assert!(secret.stderr.contains("Nothing was sent to cloud") && secret.stderr.contains("api_key_or_token"), "{}", secret.stderr);
+
+    // 3. Dry run succeeds without running cloud CLI and shows selected non-exhausted runtime.
+    let dry = run_with(&["cloud", "--dry-run", "--json", "Draft a spec"], &env, &dir, piped(""));
+    assert_eq!(dry.code, 0, "{}", dry.stderr);
+    let dry_json: Value = serde_json::from_str(&dry.stdout).unwrap();
+    assert_eq!(dry_json["dryRun"], true);
+    assert_eq!(dry_json["runtime"], "codex");
+    assert_eq!(dry_json["isolated"], true);
+
+    // 4. Artifact `--out` writes full artifact and emits a compact bounded summary on stdout.
+    let out_file = dir.join("spec.md");
+    let wrote = run_with(&["cloud", "Draft a clean spec", "--out", &out_file.display().to_string()], &env, &dir, piped(""));
+    assert_eq!(wrote.code, 0, "{}", wrote.stderr);
+    assert!(wrote.stdout.starts_with("Wrote ") && wrote.stdout.contains("via codex."), "{}", wrote.stdout);
+    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), "# Report\nDraft a clean spec\n");
+
+    // 5. Normal repo `--cwd` works frictionlessly (even with numbers & `@scope/pkg`).
+    let coding = run_with(&["cloud", "--cwd", &repo.display().to_string(), "Upgrade @types/node and fix 4096 buffer"], &env, &dir, piped(""));
+    assert_eq!(coding.code, 0, "{}", coding.stderr);
+    assert!(coding.stdout.contains("# Report\nUpgrade @types/node"), "{}", coding.stdout);
+
+    let _ = std::fs::remove_dir_all(dir);
 }

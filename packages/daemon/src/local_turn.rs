@@ -54,6 +54,10 @@ const BASH_HEAD_LINES: usize = 40;
 const BASH_TAIL_LINES: usize = 80;
 const BASH_MAX_LINES: usize = BASH_HEAD_LINES + BASH_TAIL_LINES;
 const BASH_MAX_BYTES: usize = 12 * 1024;
+const BASH_EMPTY_OUTPUT: &str = "(no output)";
+const BASH_TRUNCATION_HINT: &str = "Output truncated; narrow with `--limit`, `rg`, or `head`";
+const LOCAL_CLOUD_OFFLOAD_LINE: &str =
+    "- Hard coding/artifacts: `ghost cloud [--cwd <repo>|--out <file>] \"...\"` (strip personal names/details first).";
 
 /// Which local model source a turn targets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,7 +501,10 @@ pub(crate) fn run_local_loop_with_decisions(
     let local_persona = if input.persona.trim().is_empty() {
         String::new()
     } else {
-        format!("{}\n- App CLIs: read `~/.agents/skills/<app>/SKILL.md` first. Omarchy: `omarchy commands --json`.", input.persona.trim_end())
+        format!(
+            "{}\n- App CLIs: read `~/.agents/skills/<app>/SKILL.md` first. Omarchy: `omarchy commands --json`.\n{LOCAL_CLOUD_OFFLOAD_LINE}",
+            input.persona.trim_end()
+        )
     };
     let mut budget = history_char_budget(endpoint.context, &local_persona);
     let mut messages = input.history.clone();
@@ -519,6 +526,8 @@ pub(crate) fn run_local_loop_with_decisions(
     let mut round = 0usize;
     let mut last_fail_sig: Option<Vec<(String, String, String)>> = None;
     let mut repeated_fail_rounds = 0usize;
+    let mut consecutive_fail_counts: HashMap<(String, String), usize> = HashMap::new();
+    let mut last_empty_bash: Option<(String, usize)> = None;
     let mut prior_tool_outputs: Vec<String> = Vec::new();
     let mut owner_prompt = input.prompt.clone();
     let mut plan_ledger = PlanLedger::default();
@@ -581,6 +590,8 @@ pub(crate) fn run_local_loop_with_decisions(
         if drain_steered(&mut messages, &mut owner_prompt, None, on_event) {
             last_fail_sig = None;
             repeated_fail_rounds = 0;
+            consecutive_fail_counts.clear();
+            last_empty_bash = None;
         }
         round += 1;
         if characters(&messages) > budget {
@@ -656,6 +667,8 @@ pub(crate) fn run_local_loop_with_decisions(
             if drain_steered(&mut messages, &mut owner_prompt, Some(&reply.text), on_event) {
                 last_fail_sig = None;
                 repeated_fail_rounds = 0;
+                consecutive_fail_counts.clear();
+                last_empty_bash = None;
                 continue;
             }
             // Stop accepting new steers before the final drain so nothing accepted races with exit.
@@ -664,6 +677,8 @@ pub(crate) fn run_local_loop_with_decisions(
                 steer_guard = Some(register_steer(&input.steer, &steered, &input.abort));
                 last_fail_sig = None;
                 repeated_fail_rounds = 0;
+                consecutive_fail_counts.clear();
+                last_empty_bash = None;
                 continue;
             }
             return Ok(());
@@ -699,7 +714,7 @@ pub(crate) fn run_local_loop_with_decisions(
                 return Ok(());
             }
             on_event(PassEvent::ToolStart { id: call.id.clone(), name: call.name.clone(), args: args.clone() });
-            let (is_error, display_output) = if let Some(err) = parse_err {
+            let (is_error, raw_output) = if let Some(err) = parse_err {
                 (true, err)
             } else {
                 match evaluate_tool_call(&owner_prompt, &call.name, &args, &prior_tool_outputs, decisions, &input.cwd, owner_home, &input.abort) {
@@ -707,7 +722,7 @@ pub(crate) fn run_local_loop_with_decisions(
                     GuardDecision::Block { code, reason, .. } => (true, GuardDecision::block_tool_message(code, &reason)),
                     GuardDecision::Confirm { code, plan_hash, fingerprint, summary, .. } => {
                         if plan_ledger.is_consumed(&plan_hash) {
-                            (true, format!("[tool_guard:STALE_PLAN] Plan {plan_hash} was already executed; confirm again before repeating."))
+                            (true, GuardDecision::stale_plan_message(&plan_hash, false))
                         } else {
                             let question = OwnerQuestion::single(
                                 format!("{}-guard", call.id),
@@ -726,24 +741,56 @@ pub(crate) fn run_local_loop_with_decisions(
                                 ElicitationReply::Cancel => false,
                             };
                             if !approved {
-                                (true, format!("[tool_guard:APPROVAL_REQUIRED] Owner declined {code} (plan {plan_hash})."))
+                                (true, GuardDecision::declined_tool_message(code, &plan_hash))
                             } else if let Err(err) = plan_ledger.approve(&plan_hash, &fingerprint) {
-                                (true, format!("[tool_guard:{err}]"))
+                                (true, err)
                             } else {
                                 let current_fp = compute_target_fingerprint(&call.name, &args, &input.cwd, owner_home);
                                 match plan_ledger.consume(&plan_hash, &current_fp) {
                                     Ok(()) => execute_local_tool(&call.id, &call.name, &args, owner_home, input, &mut spills.0, on_event),
-                                    Err(err) => (true, format!("[tool_guard:{err}]")),
+                                    Err(err) => (true, err),
                                 }
                             }
                         }
                     }
                 }
             };
+            let args_key = args.to_string();
+            let mut display_output = raw_output.clone();
             if is_error {
-                fail_sig.push((call.name.clone(), args.to_string(), display_output.clone()));
+                fail_sig.push((call.name.clone(), args_key.clone(), raw_output));
+                let count = consecutive_fail_counts.entry((call.name.clone(), args_key)).or_insert(0);
+                *count += 1;
+                if *count >= 2 && !display_output.starts_with("[tool_guard:") {
+                    append_line(
+                        &mut display_output,
+                        &format!(
+                            "[Loop warning: this exact {} call already failed ({}x). Do not repeat it unchanged — check `--help` / `SKILL.md`, change your arguments, or tell the owner what failed.]",
+                            call.name, *count
+                        ),
+                    );
+                }
+                last_empty_bash = None;
             } else {
                 all_failed = false;
+                consecutive_fail_counts.clear();
+                if call.name == "bash" && is_empty_bash_result(&display_output) {
+                    let cmd = args.get("command").or_else(|| args.get("CommandLine")).and_then(Value::as_str).unwrap_or("").trim();
+                    match &mut last_empty_bash {
+                        Some((prev, n)) if prev == cmd => {
+                            *n += 1;
+                            append_line(
+                                &mut display_output,
+                                &format!(
+                                    "[Loop warning: this exact command already returned no results ({n}x). Do not repeat it unchanged — broaden/change your query or report honestly that nothing matched.]"
+                                ),
+                            );
+                        }
+                        _ => last_empty_bash = Some((cmd.to_string(), 1)),
+                    }
+                } else {
+                    last_empty_bash = None;
+                }
             }
             if call.name != "ask_question" && !display_output.starts_with("[tool_guard:") {
                 prior_tool_outputs.push(display_output.clone());
@@ -763,6 +810,8 @@ pub(crate) fn run_local_loop_with_decisions(
         if took_steer {
             last_fail_sig = None;
             repeated_fail_rounds = 0;
+            consecutive_fail_counts.clear();
+            last_empty_bash = None;
         } else if all_failed {
             if last_fail_sig.as_ref() == Some(&fail_sig) {
                 repeated_fail_rounds += 1;
@@ -780,6 +829,18 @@ pub(crate) fn run_local_loop_with_decisions(
     }
 }
 
+fn append_line(buf: &mut String, line: &str) {
+    if !buf.is_empty() && !buf.ends_with('\n') {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+}
+
+fn is_empty_bash_result(output: &str) -> bool {
+    let trimmed = output.trim();
+    trimmed.is_empty() || trimmed == BASH_EMPTY_OUTPUT || trimmed == "[]" || trimmed == "{}" || trimmed == "No matches (0)."
+}
+
 fn parse_tool_arguments(raw: &str) -> (Value, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -787,8 +848,8 @@ fn parse_tool_arguments(raw: &str) -> (Value, Option<String>) {
     }
     match serde_json::from_str::<Value>(trimmed) {
         Ok(Value::Object(map)) => (Value::Object(map), None),
-        Ok(_) => (json!({}), Some("Tool arguments must be a JSON object.".to_string())),
-        Err(err) => (json!({}), Some(format!("Invalid tool arguments JSON: {err}"))),
+        Ok(_) => (json!({}), Some("Tool arguments must be a JSON object (e.g. {\"command\":\"...\"} for bash).".to_string())),
+        Err(err) => (json!({}), Some(format!("Invalid tool arguments JSON: {err}. Pass valid JSON matching the tool schema."))),
     }
 }
 
@@ -1182,7 +1243,27 @@ fn execute_local_tool(
         "bash" => run_bash_tool(call_id, args, input, spills, on_event),
         "edit_file" => run_edit_file(args, &input.cwd, owner_home),
         "ask_question" => run_ask_question(call_id, args, input),
-        other => (true, format!("unknown tool \"{other}\" (use bash, edit_file, ask_question)")),
+        "read_file" => (
+            true,
+            "Unknown tool \"read_file\". Available tools: bash, edit_file, ask_question. Hint: read files via `bash` (`sed -n '1,80p' <path>` or `head -n 80 <path>`)."
+                .to_string(),
+        ),
+        "write_file" => (
+            true,
+            "Unknown tool \"write_file\". Available tools: bash, edit_file, ask_question. Hint: create files via `bash` (`cat <<'EOF' > <path>`) or update existing files with `edit_file`."
+                .to_string(),
+        ),
+        "grep" | "Grep" | "search" => (
+            true,
+            format!(
+                "Unknown tool \"{name}\". Available tools: bash, edit_file, ask_question. Hint: search files via `bash` (`rg -n '<pattern>' <path>`)."
+            ),
+        ),
+        "run_command" | "shell" => (
+            true,
+            format!("Unknown tool \"{name}\". Available tools: bash, edit_file, ask_question. Hint: use `bash` with {{\"command\": \"...\"}}."),
+        ),
+        other => (true, format!("Unknown tool \"{other}\". Available tools: bash, edit_file, ask_question.")),
     }
 }
 
@@ -1365,7 +1446,7 @@ pub(crate) fn clean_terminal_output(raw: &str) -> String {
                         i += 1;
                     }
                 }
-                b']' => {
+                b']' | b'P' | b'X' | b'^' | b'_' => {
                     i += 1;
                     while i < bytes.len() {
                         if bytes[i] == 0x07 {
@@ -1378,6 +1459,9 @@ pub(crate) fn clean_terminal_output(raw: &str) -> String {
                         }
                         i += 1;
                     }
+                }
+                b'(' | b')' | b'*' | b'+' => {
+                    i = (i + 2).min(bytes.len());
                 }
                 _ => {
                     i += 1;
@@ -1451,6 +1535,7 @@ pub(crate) fn bound_bash_output(output: &str) -> String {
 }
 
 fn format_bounded_with_note(output: &str, spill_note: &str) -> String {
+    let total_bytes = output.len();
     let lines: Vec<&str> = output.lines().collect();
     // Single huge line (e.g. minified JSON): keep head + tail byte slices.
     if lines.len() == 1 {
@@ -1458,8 +1543,9 @@ fn format_bounded_with_note(output: &str, spill_note: &str) -> String {
         let tail_budget = (BASH_MAX_BYTES * 2) / 3;
         let head = &output[..floor_char_boundary(output, head_budget)];
         let tail = &output[ceil_char_boundary(output, output.len().saturating_sub(tail_budget))..];
-        let omitted = output.len().saturating_sub(head.len() + tail.len());
-        return format!("{head}\n[...{omitted}B omitted{spill_note}]\n{tail}");
+        let shown_bytes = head.len() + tail.len();
+        let omitted = total_bytes.saturating_sub(shown_bytes);
+        return format!("{head}\n[...{omitted}B omitted ({shown_bytes}/{total_bytes}B){spill_note} | {BASH_TRUNCATION_HINT}]\n{tail}");
     }
 
     let head_budget = BASH_MAX_BYTES / 3;
@@ -1488,19 +1574,26 @@ fn format_bounded_with_note(output: &str, spill_note: &str) -> String {
     }
     tail_lines.reverse();
 
-    let omitted = lines.len().saturating_sub(head_lines.len() + tail_lines.len());
+    let total_lines = lines.len();
+    let shown_lines = head_lines.len() + tail_lines.len();
+    let omitted = total_lines.saturating_sub(shown_lines);
+    let head_text = head_lines.join("\n");
     let mut tail_text = tail_lines.join("\n");
     if tail_text.len() > tail_budget {
         let cut = ceil_char_boundary(&tail_text, tail_text.len() - tail_budget);
         tail_text = tail_text[cut..].to_string();
     }
+    let shown_bytes = head_text.len() + tail_text.len();
+    let marker = format!(
+        "[...{omitted} lines omitted ({shown_lines}/{total_lines} lines, {shown_bytes}/{total_bytes}B){spill_note} | {BASH_TRUNCATION_HINT}]"
+    );
 
-    if head_lines.is_empty() {
-        format!("[...{omitted} lines omitted{spill_note}]\n{tail_text}")
+    if head_text.is_empty() {
+        format!("{marker}\n{tail_text}")
     } else if tail_text.is_empty() {
-        format!("{}\n[...{omitted} lines omitted{spill_note}]", head_lines.join("\n"))
+        format!("{head_text}\n{marker}")
     } else {
-        format!("{}\n[...{omitted} lines omitted{spill_note}]\n{tail_text}", head_lines.join("\n"))
+        format!("{head_text}\n{marker}\n{tail_text}")
     }
 }
 
@@ -1534,8 +1627,9 @@ fn format_streamed_head_tail(
     if total_lines <= 1 {
         let head = &cleaned_head[..floor_char_boundary(&cleaned_head, head_budget)];
         let tail = &cleaned_tail[ceil_char_boundary(&cleaned_tail, cleaned_tail.len().saturating_sub(tail_budget))..];
-        let omitted = total_bytes.saturating_sub(head.len() + tail.len());
-        return format!("{head}\n[...{omitted}B omitted{spill_note}]\n{tail}");
+        let shown_bytes = head.len() + tail.len();
+        let omitted = total_bytes.saturating_sub(shown_bytes);
+        return format!("{head}\n[...{omitted}B omitted ({shown_bytes}/{total_bytes}B){spill_note} | {BASH_TRUNCATION_HINT}]\n{tail}");
     }
 
     let mut head_lines: Vec<&str> = Vec::new();
@@ -1561,27 +1655,107 @@ fn format_streamed_head_tail(
     }
     tail_lines.reverse();
 
-    let omitted = total_lines.saturating_sub(head_lines.len() + tail_lines.len());
+    let shown_lines = head_lines.len() + tail_lines.len();
+    let omitted = total_lines.saturating_sub(shown_lines);
+    let head_text = head_lines.join("\n");
     let mut tail_text = tail_lines.join("\n");
     if tail_text.len() > tail_budget {
         let cut = ceil_char_boundary(&tail_text, tail_text.len() - tail_budget);
         tail_text = tail_text[cut..].to_string();
     }
+    let shown_bytes = head_text.len() + tail_text.len();
+    let marker = format!(
+        "[...{omitted} lines omitted ({shown_lines}/{total_lines} lines, {shown_bytes}/{total_bytes}B){spill_note} | {BASH_TRUNCATION_HINT}]"
+    );
 
-    if head_lines.is_empty() {
-        format!("[...{omitted} lines omitted{spill_note}]\n{tail_text}")
+    if head_text.is_empty() {
+        format!("{marker}\n{tail_text}")
     } else if tail_text.is_empty() {
-        format!("{}\n[...{omitted} lines omitted{spill_note}]", head_lines.join("\n"))
+        format!("{head_text}\n{marker}")
     } else {
-        format!("{}\n[...{omitted} lines omitted{spill_note}]\n{tail_text}", head_lines.join("\n"))
+        format!("{head_text}\n{marker}\n{tail_text}")
     }
+}
+
+fn extract_missing_command(output: &str) -> Option<String> {
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        if let Some(idx) = lower.find(": command not found") {
+            let before = &line[..idx];
+            let candidate = before.rsplit(':').next().unwrap_or(before).trim();
+            if !candidate.is_empty() && candidate.len() <= 64 && !candidate.chars().any(char::is_whitespace) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_primary_cli_bin(command: &str) -> Option<String> {
+    for tok in command.split_whitespace() {
+        if tok.contains('=') && !tok.starts_with('-') {
+            continue;
+        }
+        if matches!(tok, "env" | "sudo" | "command" | "nohup" | "time") {
+            continue;
+        }
+        let bin = tok.rsplit('/').next().unwrap_or(tok).trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')'));
+        if bin.is_empty()
+            || bin.len() > 48
+            || !bin.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            || matches!(
+                bin,
+                "if" | "for" | "while" | "test" | "[" | "cd" | "echo" | "printf" | "export" | "set" | "true" | "false" | "bash" | "sh" | "exit"
+            )
+        {
+            return None;
+        }
+        return Some(bin.to_string());
+    }
+    None
+}
+
+fn format_bash_exit_footer(command: &str, display: &str, timed_out: bool, code: Option<i32>, signal: Option<i32>) -> String {
+    if timed_out {
+        return format!(
+            "[timed out after {}s — command hung or took too long; avoid interactive prompts/pagers and narrow scope]",
+            BASH_TOOL_TIMEOUT.as_secs()
+        );
+    }
+    match (code, signal) {
+        (Some(127), _) => match extract_missing_command(display) {
+            Some(cmd) => {
+                format!("[exit 127 — `{cmd}` not found; check spelling/PATH with `command -v`, or `ghost help products` / `~/.agents/skills/`]")
+            }
+            None => {
+                "[exit 127 — command not found; check spelling/PATH with `command -v`, or `ghost help products` / `~/.agents/skills/`]".to_string()
+            }
+        },
+        (Some(126), _) => "[exit 126 — permission denied or not executable; check permissions with `ls -l`]".to_string(),
+        (Some(2), _) if !display.contains("Try:") => match extract_primary_cli_bin(command) {
+            Some(bin) => format!("[exit 2 — usage or flag error; run `{bin} --help` or read its SKILL.md before retrying]"),
+            None => "[exit 2 — usage or flag error; check `--help` or SKILL.md before retrying]".to_string(),
+        },
+        (Some(1), _) if display.is_empty() => "[exit 1 — no matches or condition false; do not repeat unchanged]".to_string(),
+        (Some(code), _) => format!("[exit {code}]"),
+        (None, Some(sig)) => format!("[terminated by {} (sig {sig})]", crate::process::signal_name(sig)),
+        (None, None) => "[failed]".to_string(),
+    }
+}
+
+fn bash_env(base: &Env) -> Env {
+    let mut env = base.clone();
+    for (k, v) in [("NO_COLOR", "1"), ("CLICOLOR", "0"), ("PAGER", "cat"), ("GIT_PAGER", "cat"), ("GIT_TERMINAL_PROMPT", "0")] {
+        env.entry(k.to_string()).or_insert_with(|| v.to_string());
+    }
+    env
 }
 
 fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Vec<PathBuf>, on_event: &mut dyn FnMut(PassEvent)) -> (bool, String) {
     const CAPTURE_HEAD_BYTES: usize = 64 * 1024;
     const CAPTURE_TAIL_BYTES: usize = 128 * 1024;
     let Some(command) = args.get("command").or_else(|| args.get("CommandLine")).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
-        return (true, "missing command".to_string());
+        return (true, "missing required `command` string for bash tool (pass {\"command\": \"...\"}).".to_string());
     };
     let mut head = String::new();
     let mut tail = String::new();
@@ -1593,11 +1767,12 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Ve
     let mut total_newlines = 0usize;
     let mut last_was_newline = false;
     let mut last_update = Instant::now() - OUTPUT_UPDATE;
+    let tool_env = bash_env(&input.env);
     let exit = run_process(
         ProcessOptions {
             argv: &["/bin/bash", "-c", command],
             cwd: &input.cwd,
-            env: &input.env,
+            env: &tool_env,
             abort: &input.abort,
             timeout: Some(BASH_TOOL_TIMEOUT),
             stdin: None,
@@ -1695,19 +1870,14 @@ fn run_bash_tool(call_id: &str, args: &Value, input: &PassInput, spills: &mut Ve
         }
     };
     if is_error && !input.abort.is_aborted() {
-        let suffix = if exit.timed_out {
-            format!("[timed out after {}s]", BASH_TOOL_TIMEOUT.as_secs())
+        let suffix = format_bash_exit_footer(command, &display, exit.timed_out, exit.code, exit.signal);
+        if display.is_empty() {
+            display = format!("{BASH_EMPTY_OUTPUT}\n{suffix}");
         } else {
-            match (exit.code, exit.signal) {
-                (Some(code), _) => format!("[exit {code}]"),
-                (None, Some(sig)) => format!("[sig {sig}]"),
-                (None, None) => "[failed]".to_string(),
-            }
-        };
-        if !display.is_empty() && !display.ends_with('\n') {
-            display.push('\n');
+            append_line(&mut display, &suffix);
         }
-        display.push_str(&suffix);
+    } else if !is_error && display.is_empty() {
+        display = BASH_EMPTY_OUTPUT.to_string();
     }
     (is_error, display)
 }
@@ -1873,9 +2043,189 @@ fn normalize_for_fuzzy_with_map(src: &str) -> (String, Vec<(usize, usize)>) {
     (norm, spans)
 }
 
-fn apply_single_edit(text: &str, old: &str, new: &str) -> Result<String, String> {
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn byte_offset_to_line_num(text: &str, byte_offset: usize) -> usize {
+    let end = floor_char_boundary(text, byte_offset);
+    1 + text[..end].bytes().filter(|&b| b == b'\n').count()
+}
+
+fn clip_edit_preview(line: &str, max_chars: usize) -> String {
+    if crate::text::len(line) > max_chars { format!("{}…", crate::text::prefix(line, max_chars.saturating_sub(1))) } else { line.to_string() }
+}
+
+fn format_multi_match_error(text: &str, display_path: &str, offsets: &[usize]) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let line_nums: Vec<usize> = offsets.iter().map(|&at| byte_offset_to_line_num(text, at)).collect();
+    let shown_nums: Vec<String> = line_nums.iter().take(10).map(usize::to_string).collect();
+    let more_nums = if line_nums.len() > 10 { format!(", +{} more", line_nums.len() - 10) } else { String::new() };
+    let mut out = format!("{} matches for old_text in {display_path} (lines {}{more_nums}):", offsets.len(), shown_nums.join(", "));
+    let mut seen_preview_lines = HashSet::new();
+    for &ln in line_nums.iter().take(5) {
+        if seen_preview_lines.insert(ln)
+            && let Some(src) = lines.get(ln.saturating_sub(1))
+        {
+            out.push_str(&format!("\n  L{ln}: {}", clip_edit_preview(src, 100)));
+        }
+    }
+    out.push_str("\nHint: include 1-2 surrounding lines in `old_text` so it matches once.");
+    out
+}
+
+fn normalize_similarity_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut prev_space = true;
+    for ch in line.chars() {
+        let mapped = normalize_fuzzy_char(ch);
+        if mapped.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in mapped.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn line_similarity(a: &str, b: &str) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    let shorter = a.len().min(b.len());
+    if shorter >= 4 && (a.contains(b) || b.contains(a)) {
+        return 0.85 + 0.14 * (shorter as f64 / a.len().max(b.len()) as f64);
+    }
+    // Word-set Dice coefficient.
+    let a_words: HashSet<&str> = a.split_whitespace().collect();
+    let b_words: HashSet<&str> = b.split_whitespace().collect();
+    let word_dice = if a_words.is_empty() || b_words.is_empty() {
+        0.0
+    } else {
+        let common = a_words.intersection(&b_words).count();
+        (2.0 * common as f64) / (a_words.len() + b_words.len()) as f64
+    };
+    // Character bigram Dice coefficient.
+    let bigrams = |s: &str| -> HashSet<(char, char)> {
+        let chars: Vec<char> = s.chars().collect();
+        chars.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let a_bi = bigrams(a);
+    let b_bi = bigrams(b);
+    let bi_dice = if a_bi.is_empty() || b_bi.is_empty() {
+        0.0
+    } else {
+        let common = a_bi.intersection(&b_bi).count();
+        (2.0 * common as f64) / (a_bi.len() + b_bi.len()) as f64
+    };
+    0.5 * word_dice + 0.5 * bi_dice
+}
+
+fn format_not_found_error(text: &str, old: &str, display_path: &str) -> String {
+    const MAX_SCAN_LINES: usize = 5_000;
+    let quoted = shell_single_quote(display_path);
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return format!("old_text not found in {display_path} (file is empty). Hint: write content via bash (`cat <<'EOF' > {quoted}`).");
+    }
+    let needle_lines: Vec<String> = old.lines().map(normalize_similarity_line).filter(|s| !s.is_empty()).collect();
+    if needle_lines.is_empty() {
+        return format!(
+            "old_text not found in {display_path} (old_text is whitespace-only). Hint: inspect with `nl -ba {quoted} | head -n 40` and copy exact lines."
+        );
+    }
+
+    let scan_len = lines.len().min(MAX_SCAN_LINES);
+    let norm_lines: Vec<String> = lines[..scan_len].iter().map(|l| normalize_similarity_line(l)).collect();
+
+    if needle_lines.len() == 1 {
+        let needle = &needle_lines[0];
+        let mut scored: Vec<(f64, usize)> = norm_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, cand)| {
+                let s = line_similarity(cand, needle);
+                (s >= 0.30).then_some((s, idx))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.truncate(3);
+        if !scored.is_empty() {
+            let best_ln = scored[0].1 + 1;
+            let lo = best_ln.saturating_sub(2).max(1);
+            let hi = (best_ln + 2).min(lines.len());
+            let mut out = format!("old_text not found in {display_path}. Closest lines:");
+            for &(_, idx) in &scored {
+                out.push_str(&format!("\n  L{}: {}", idx + 1, clip_edit_preview(lines[idx], 120)));
+            }
+            out.push_str(&format!("\nHint: copy exact text from above into `old_text`, or inspect with `sed -n '{lo},{hi}p' {quoted}`."));
+            return out;
+        }
+    } else {
+        let win = needle_lines.len().min(6);
+        let first_needle = &needle_lines[0];
+        let mut anchors: Vec<(f64, usize)> = norm_lines
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, cand)| {
+                let s = line_similarity(cand, first_needle);
+                (s >= 0.25).then_some((s, idx))
+            })
+            .collect();
+        anchors.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        anchors.truncate(20);
+        let mut best: Option<(f64, usize, usize)> = None;
+        for &(_, start) in &anchors {
+            let end = (start + win).min(scan_len);
+            let mut sum = 0.0;
+            for (k, nl) in needle_lines.iter().take(win).enumerate() {
+                if let Some(cand) = norm_lines.get(start + k) {
+                    sum += line_similarity(cand, nl);
+                }
+            }
+            let avg = sum / win as f64;
+            if best.is_none_or(|(bs, _, _)| avg > bs) {
+                best = Some((avg, start, end));
+            }
+        }
+        if let Some((score, start, end)) = best
+            && score >= 0.25
+        {
+            let lo = (start + 1).saturating_sub(1).max(1);
+            let hi = (end + 1).min(lines.len());
+            let mut out = format!("old_text not found in {display_path}. Closest lines:");
+            for (idx, line) in lines.iter().enumerate().take(end).skip(start) {
+                out.push_str(&format!("\n  L{}: {}", idx + 1, clip_edit_preview(line, 120)));
+            }
+            out.push_str(&format!("\nHint: copy exact text from above into `old_text`, or inspect with `sed -n '{lo},{hi}p' {quoted}`."));
+            return out;
+        }
+    }
+
+    format!(
+        "old_text not found in {display_path} ({} lines; no close match).\nHint: inspect with `nl -ba {quoted} | head -n 40` and copy exact lines into `old_text`.",
+        lines.len()
+    )
+}
+
+fn apply_single_edit(text: &str, old: &str, new: &str, display_path: &str) -> Result<String, String> {
     if old.is_empty() {
-        return Err("old_text is empty".to_string());
+        let quoted = shell_single_quote(display_path);
+        return Err(format!(
+            "old_text is empty. Hint: pass the existing snippet to replace in `old_text`, or write via bash (`cat <<'EOF' > {quoted}`)."
+        ));
     }
     let exact_matches: Vec<_> = text.match_indices(old).collect();
     match exact_matches.as_slice() {
@@ -1886,18 +2236,21 @@ fn apply_single_edit(text: &str, old: &str, new: &str) -> Result<String, String>
             next.push_str(&text[*at + old.len()..]);
             return Ok(next);
         }
-        many if many.len() >= 2 => return Err(format!("{} matches for old_text; add context", many.len())),
+        many if many.len() >= 2 => {
+            let offsets: Vec<usize> = many.iter().map(|(at, _)| *at).collect();
+            return Err(format_multi_match_error(text, display_path, &offsets));
+        }
         _ => {}
     }
 
     let (norm_old, _) = normalize_for_fuzzy_with_map(old);
     if norm_old.is_empty() {
-        return Err("old_text not found".to_string());
+        return Err(format_not_found_error(text, old, display_path));
     }
     let (norm_text, spans) = normalize_for_fuzzy_with_map(text);
     let fuzzy_matches: Vec<_> = norm_text.match_indices(&norm_old).collect();
     match fuzzy_matches.as_slice() {
-        [] => Err("old_text not found".to_string()),
+        [] => Err(format_not_found_error(text, old, display_path)),
         [(norm_start, matched)] => {
             let norm_end = *norm_start + matched.len();
             let orig_start = spans[*norm_start].0;
@@ -1917,12 +2270,16 @@ fn apply_single_edit(text: &str, old: &str, new: &str) -> Result<String, String>
             next.push_str(&text[orig_end..]);
             Ok(next)
         }
-        many => Err(format!("{} matches for old_text; add context", many.len())),
+        many => {
+            let offsets: Vec<usize> = many.iter().map(|(norm_start, _)| spans[*norm_start].0).collect();
+            Err(format_multi_match_error(text, display_path, &offsets))
+        }
     }
 }
 
 fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) {
     let raw_path = args.get("path").or_else(|| args.get("Path")).and_then(Value::as_str).unwrap_or("");
+    let display_path = raw_path.trim();
     let path = match resolve_tool_path(raw_path, cwd, owner_home) {
         Ok(p) => p,
         Err(e) => return (true, e),
@@ -1936,7 +2293,7 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
             let new = item.get("new_text").or_else(|| item.get("Replacement")).or_else(|| item.get("newText")).and_then(Value::as_str);
             match (old, new) {
                 (Some(o), Some(n)) => pairs.push((o, n)),
-                _ => return (true, "each edit needs old_text and new_text".to_string()),
+                _ => return (true, "each edit needs `old_text` and `new_text` strings".to_string()),
             }
         }
         pairs
@@ -1945,21 +2302,31 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
         let new = args.get("new_text").or_else(|| args.get("Replacement")).or_else(|| args.get("newText")).and_then(Value::as_str);
         match (old, new) {
             (Some(o), Some(n)) => vec![(o, n)],
-            _ => return (true, "need old_text and new_text".to_string()),
+            _ => return (true, "need `path`, `old_text`, and `new_text` strings (exact unique snippet to replace)".to_string()),
         }
     };
 
     if edits.is_empty() {
-        return (true, "no edits".to_string());
+        return (true, "no edits provided; pass `old_text` and `new_text`".to_string());
     }
 
     with_file_edit_lock(&path, || {
         let meta = match std::fs::metadata(&path) {
             Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let quoted = shell_single_quote(display_path);
+                return (
+                    true,
+                    format!(
+                        "read failed: file not found ({display_path}). Hint: check path with bash (`ls` / `fd`), or create it with `cat <<'EOF' > {quoted}`."
+                    ),
+                );
+            }
             Err(err) => return (true, format!("read failed: {err}")),
         };
         if !meta.is_file() {
-            return (true, "not a regular file".to_string());
+            let quoted = shell_single_quote(display_path);
+            return (true, format!("not a regular file ({display_path}). Hint: pass a file path, not a directory (list with `ls {quoted}`)."));
         }
         let raw_text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
@@ -1981,7 +2348,7 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
             };
             let old_lf = normalize_to_lf(old_clean);
             let new_lf = normalize_to_lf(new_clean);
-            match apply_single_edit(&text, &old_lf, &new_lf) {
+            match apply_single_edit(&text, &old_lf, &new_lf, display_path) {
                 Ok(next) => text = next,
                 Err(err) => return (true, err),
             }
@@ -1998,11 +2365,18 @@ fn run_edit_file(args: &Value, cwd: &Path, owner_home: &Path) -> (bool, String) 
 
 fn run_ask_question(call_id: &str, args: &Value, input: &PassInput) -> (bool, String) {
     let Some(question) = OwnerQuestion::from_tool_args(call_id.to_string(), args, crate::clock::now_iso()) else {
-        return (true, "need non-empty question".to_string());
+        return (
+            true,
+            "Invalid ask_question arguments: pass non-empty `question` string and `options` array (e.g. {\"question\":\"Proceed?\",\"options\":[\"(Recommended) Yes\",\"Cancel\"]})."
+                .to_string(),
+        );
     };
     match (input.elicit)(question.clone()) {
         ElicitationReply::Accept { content, .. } => (false, question.format_reply_for_model(&content)),
-        ElicitationReply::Cancel => (true, "cancelled".to_string()),
+        ElicitationReply::Cancel => (
+            true,
+            "Owner cancelled the question — do not run the action or re-ask; acknowledge and ask how they want to proceed if needed.".to_string(),
+        ),
     }
 }
 
@@ -2366,10 +2740,15 @@ mod tests {
         let encoded = local_tools().to_string();
         // Exact ratchet on the 3 local tool schemas (paid on every local request; down from 1,131B for 5 tools).
         assert_eq!(encoded.len(), 716, "local_tools schema size changed: {encoded}");
+        assert!(
+            LOCAL_CLOUD_OFFLOAD_LINE.chars().count() <= 130,
+            "local cloud offload addendum must stay <= 130 chars, got {}",
+            LOCAL_CLOUD_OFFLOAD_LINE.chars().count()
+        );
     }
 
     #[test]
-    fn empty_bash_returns_ok_and_matches_replayed_history_byte_for_byte() {
+    fn empty_bash_returns_no_output_and_matches_replayed_history_byte_for_byte() {
         let scratch = Scratch::new();
         let input = PassInput {
             prompt: "noop".into(),
@@ -2387,9 +2766,9 @@ mod tests {
         let mut spills = Vec::new();
         let (is_err, display) = run_bash_tool("c1", &json!({ "command": "true" }), &input, &mut spills, &mut |_| {});
         assert!(!is_err);
-        assert_eq!(display, "");
+        assert_eq!(display, "(no output)");
         let live = tool_model_content("bash", &display, is_err);
-        assert_eq!(live, "ok");
+        assert_eq!(live, "(no output)");
 
         // Replaying the logged entry produces the exact same OpenAI tool message (preserving llama.cpp KV cache).
         let replayed = crate::turn::conversation_messages(
@@ -2408,11 +2787,13 @@ mod tests {
             &scratch.0,
         );
         assert_eq!(replayed[1]["content"], live);
+        // Legacy logged empty string or None also replays identically.
+        assert_eq!(tool_model_content("bash", "", false), live);
     }
 
     #[test]
     fn clean_terminal_output_strips_ansi_progress_spinners_and_blank_runs() {
-        let raw = "\x1b[32mCompiling\x1b[0m   \n[1/3]\r[2/3]\r[3/3] done  \n\n\n\n\x1b]0;title\x07final line\t\n\n";
+        let raw = "\x1b[32mCompiling\x1b(B\x1b[0m   \n[1/3]\r[2/3]\r[3/3] done  \n\n\n\n\x1b]0;title\x07\x1bPignored\x1b\\final line\t\n\n";
         assert_eq!(clean_terminal_output(raw), "Compiling\n[3/3] done\n\nfinal line");
     }
 
@@ -2421,11 +2802,12 @@ mod tests {
         let many: String = (1..=300).map(|i| format!("line-{i:03}")).collect::<Vec<_>>().join("\n");
         let bounded = bound_bash_output(&many);
         assert!(bounded.starts_with("line-001\n"));
-        assert!(bounded.contains("line-040\n[...180 lines omitted; full: "));
+        assert!(bounded.contains("line-040\n[...180 lines omitted (120/300 lines,"), "{bounded}");
+        assert!(bounded.contains("; full: ") && bounded.contains(BASH_TRUNCATION_HINT), "{bounded}");
         assert!(bounded.ends_with("\nline-300"));
-        assert!(bounded.len() <= BASH_MAX_BYTES + 200);
+        assert!(bounded.len() <= BASH_MAX_BYTES + 260);
         // Extract spill path and clean it up after verifying full content is intact.
-        let spill_path = bounded.split("full: ").nth(1).unwrap().split(']').next().unwrap();
+        let spill_path = bounded.split("full: ").nth(1).unwrap().split(" | ").next().unwrap();
         assert_eq!(std::fs::read_to_string(spill_path).unwrap(), many);
         let _ = std::fs::remove_file(spill_path);
 
@@ -2434,8 +2816,11 @@ mod tests {
         let giant_bounded = bound_bash_output(&single_giant);
         assert!(giant_bounded.starts_with("START"));
         assert!(giant_bounded.ends_with("END"));
-        assert!(giant_bounded.contains("B omitted; full: "));
-        let spill_path2 = giant_bounded.split("full: ").nth(1).unwrap().split(']').next().unwrap();
+        assert!(
+            giant_bounded.contains("B omitted (") && giant_bounded.contains("; full: ") && giant_bounded.contains(BASH_TRUNCATION_HINT),
+            "{giant_bounded}"
+        );
+        let spill_path2 = giant_bounded.split("full: ").nth(1).unwrap().split(" | ").next().unwrap();
         let _ = std::fs::remove_file(spill_path2);
     }
 
@@ -2600,7 +2985,7 @@ mod tests {
         let (is_err, display) = run_bash_tool("c-big", &json!({ "command": cmd }), &input, &mut spills, &mut |_| {});
         assert!(!is_err, "{display}");
         assert!(display.starts_with("row-0001 "));
-        assert!(display.contains("lines omitted; full: "));
+        assert!(display.contains("lines omitted (") && display.contains("; full: ") && display.contains(BASH_TRUNCATION_HINT), "{display}");
         assert!(display.contains("row-4000 "));
         assert_eq!(spills.len(), 1);
         let spilled = std::fs::read_to_string(&spills[0]).unwrap();
@@ -3390,5 +3775,211 @@ mod tests {
             first_user["content"].as_str().is_some_and(|s| s.starts_with("[Earlier conversation turns were omitted")),
             "proactively trimmed round 2 must carry omission marker: {first_user}"
         );
+    }
+
+    #[test]
+    fn bash_empathy_handles_command_not_found_usage_empty_exit1_timeout_and_non_interactive_env() {
+        let scratch = Scratch::new();
+        let input = PassInput {
+            prompt: "test".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            log: None,
+            persona: String::new(),
+            cwd: scratch.0.clone(),
+            env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut spills = Vec::new();
+
+        // Exit 127 extracts missing command name and suggests checking PATH / products / skills.
+        let (err, out) = run_bash_tool("c127", &json!({ "command": "nonexistent_ghost_cmd_xyz --help" }), &input, &mut spills, &mut |_| {});
+        assert!(err, "{out}");
+        assert!(out.contains("exit 127") && out.contains("`nonexistent_ghost_cmd_xyz` not found") && out.contains("command -v"), "{out}");
+
+        // Exit 1 with empty stdout (like grep/test no-match) explicitly labels `(no output)` + no-repeat nudge.
+        let (err, out) = run_bash_tool("c1", &json!({ "command": "false" }), &input, &mut spills, &mut |_| {});
+        assert!(err, "{out}");
+        assert!(out.starts_with("(no output)\n[exit 1") && out.contains("do not repeat unchanged"), "{out}");
+
+        // Exit 2 usage error suggests `<bin> --help` unless output already contains `Try:`.
+        let footer = format_bash_exit_footer("icloud mail --bogus", "unknown flag", false, Some(2), None);
+        assert!(footer.contains("exit 2") && footer.contains("`icloud --help`"), "{footer}");
+        let footer_with_try = format_bash_exit_footer("icloud mail --bogus", "unknown flag. Try: icloud mail list", false, Some(2), None);
+        assert_eq!(footer_with_try, "[exit 2]");
+
+        // Timeout footer clearly tells E2B to avoid interactive prompts/pagers and narrow scope.
+        let timeout_footer = format_bash_exit_footer("git log", "", true, None, None);
+        assert!(timeout_footer.contains("timed out") && timeout_footer.contains("pagers"), "{timeout_footer}");
+
+        // Non-interactive & ANSI-free default env vars are set unless overridden.
+        let (err, out) = run_bash_tool(
+            "cenv",
+            &json!({ "command": "printf '%s|%s|%s' \"$NO_COLOR\" \"$PAGER\" \"$GIT_TERMINAL_PROMPT\"" }),
+            &input,
+            &mut spills,
+            &mut |_| {},
+        );
+        assert!(!err, "{out}");
+        assert_eq!(out, "1|cat|0");
+
+        // Missing command argument returns actionable schema hint.
+        let (err, out) = run_bash_tool("cmiss", &json!({}), &input, &mut spills, &mut |_| {});
+        assert!(err && out.contains("command"), "{out}");
+    }
+
+    #[test]
+    fn edit_file_empathy_returns_closest_lines_multi_match_line_numbers_and_recovery_hints() {
+        let scratch = Scratch::new();
+        let note = scratch.0.join("shopping.md");
+        std::fs::write(&note, "# Groceries\n- buy oat milk\n- pick up bread\n- buy oat milk\n- call dentist\n").unwrap();
+
+        // 1. Multiple matches report exact count, 1-indexed line numbers, previews, and surrounding-context hint.
+        let (err, msg) =
+            run_edit_file(&json!({ "path": "shopping.md", "old_text": "- buy oat milk", "new_text": "- buy soy milk" }), &scratch.0, &scratch.0);
+        assert!(err, "{msg}");
+        assert!(msg.contains("2 matches for old_text in shopping.md (lines 2, 4):"), "{msg}");
+        assert!(msg.contains("L2: - buy oat milk") && msg.contains("L4: - buy oat milk"), "{msg}");
+        assert!(msg.contains("Hint: include 1-2 surrounding lines"), "{msg}");
+
+        // 2. Single-line typo / near-match returns closest line + line number + copy/sed recovery hint.
+        let (err, msg) = run_edit_file(
+            &json!({ "path": "shopping.md", "old_text": "- pick up sourdough bread", "new_text": "- pick up rye" }),
+            &scratch.0,
+            &scratch.0,
+        );
+        assert!(err, "{msg}");
+        assert!(msg.contains("old_text not found in shopping.md. Closest lines:"), "{msg}");
+        assert!(msg.contains("L3: - pick up bread"), "{msg}");
+        assert!(msg.contains("Hint: copy exact text from above") && msg.contains("sed -n"), "{msg}");
+
+        // 3. Multi-line near-match returns closest block lines.
+        let (err, msg) = run_edit_file(
+            &json!({ "path": "shopping.md", "old_text": "- pick up bread\n- buy almond milk", "new_text": "x" }),
+            &scratch.0,
+            &scratch.0,
+        );
+        assert!(err, "{msg}");
+        assert!(msg.contains("L3: - pick up bread") && msg.contains("L4: - buy oat milk"), "{msg}");
+
+        // 4. Empty file gives bash heredoc creation hint.
+        let empty = scratch.0.join("empty.md");
+        std::fs::write(&empty, "").unwrap();
+        let (err, msg) = run_edit_file(&json!({ "path": "empty.md", "old_text": "hello", "new_text": "world" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("file is empty") && msg.contains("cat <<'EOF'"), "{msg}");
+
+        // 5. Missing file gives bash path/create hint.
+        let (err, msg) = run_edit_file(&json!({ "path": "nope.md", "old_text": "a", "new_text": "b" }), &scratch.0, &scratch.0);
+        assert!(err && msg.contains("file not found") && msg.contains("cat <<'EOF'"), "{msg}");
+    }
+
+    #[test]
+    fn ask_question_and_unknown_tool_empathy_return_clear_compact_guidance() {
+        let scratch = Scratch::new();
+        let input = PassInput {
+            prompt: "test".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Auto,
+            history: Vec::new(),
+            log: None,
+            persona: String::new(),
+            cwd: scratch.0.clone(),
+            env: Env::new(),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        // Cancelled ask_question clearly instructs E2B not to run or re-ask.
+        let (err, msg) = run_ask_question("q1", &json!({ "question": "Send?", "options": ["Send", "Cancel"] }), &input);
+        assert!(err && msg.contains("Owner cancelled") && msg.contains("do not run"), "{msg}");
+
+        // Invalid ask_question args show exact JSON shape.
+        let (err, msg) = run_ask_question("q2", &json!({}), &input);
+        assert!(err && msg.contains("`question`") && msg.contains("`options`"), "{msg}");
+
+        // Forgiving `prompt` / `choices` fallback works cleanly.
+        let accept_input = PassInput { elicit: Arc::new(|q| q.resolve_answer(json!({ "text": "2" }).as_object().unwrap()).unwrap()), ..input };
+        let (err, msg) = run_ask_question("q3", &json!({ "prompt": "Pick one", "choices": ["A", "B"] }), &accept_input);
+        assert!(!err && msg == "B", "{msg}");
+
+        // Unknown tool redirects for common pretraining guesses (`read_file`, `write_file`, `grep`).
+        let mut spills = Vec::new();
+        let (err, msg) = execute_local_tool("u1", "read_file", &json!({}), &scratch.0, &accept_input, &mut spills, &mut |_| {});
+        assert!(err && msg.contains("Available tools: bash, edit_file, ask_question") && msg.contains("sed -n"), "{msg}");
+        let (err, msg) = execute_local_tool("u2", "write_file", &json!({}), &scratch.0, &accept_input, &mut spills, &mut |_| {});
+        assert!(err && msg.contains("cat <<'EOF'") && msg.contains("edit_file"), "{msg}");
+    }
+
+    #[test]
+    fn local_loop_injects_loop_warning_on_second_identical_failure_and_repeated_empty_bash() {
+        let scratch = Scratch::new();
+        let seen_tool_msgs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = seen_tool_msgs.clone();
+        let round = Arc::new(AtomicUsize::new(0));
+        let round_srv = round.clone();
+
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+            let body: Value = serde_json::from_slice(&req.read_body(1 << 20).unwrap()).unwrap();
+            if let Some(last_tool) = body["messages"].as_array().and_then(|a| a.iter().rev().find(|m| m["role"] == "tool"))
+                && let Some(content) = last_tool["content"].as_str()
+            {
+                seen_srv.lock().unwrap().push(content.to_string());
+            }
+            let r = round_srv.fetch_add(1, Ordering::SeqCst);
+            let mut stream = responder.event_stream().unwrap();
+            let frames = match r {
+                // Repeat the same failing bash twice -> round 2 must carry `[Loop warning: ...]`.
+                0 | 1 => sse(&[json!({
+                    "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": format!("f{r}"), "function": { "name": "bash", "arguments": "{\"command\":\"cat missing.txt\"}" } }] } }]
+                })]),
+                // Then repeat the same exit-0 empty bash twice -> 2nd empty call must also carry `[Loop warning: ...]`.
+                2 | 3 => sse(&[json!({
+                    "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": format!("e{r}"), "function": { "name": "bash", "arguments": "{\"command\":\"printf '[]'\"}" } }] } }]
+                })]),
+                _ => sse(&[json!({ "choices": [{ "delta": { "content": "Recovered cleanly." } }] })]),
+            };
+            stream.write(&frames).unwrap();
+        })
+        .unwrap();
+
+        let endpoint = LocalEndpoint {
+            url: format!("http://{}/v1", server.address),
+            api_key: None,
+            model_id: "ghost-agent-e2b".into(),
+            name: "Ghost Agent E2B".into(),
+            context: 16_384,
+        };
+        let input = PassInput {
+            prompt: "Check".into(),
+            lane: "main".into(),
+            route: crate::turn::RoutePreference::Local,
+            history: Vec::new(),
+            log: None,
+            persona: "Brief.".into(),
+            cwd: scratch.0.clone(),
+            env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+            steer: Default::default(),
+            abort: Abort::new(),
+            elicit: Arc::new(|_| ElicitationReply::Cancel),
+        };
+        let mut said = String::new();
+        run_local_loop(&endpoint, &scratch.0, &input, &mut |ev| {
+            if let PassEvent::Text { delta, .. } = ev {
+                said.push_str(&delta);
+            }
+        })
+        .unwrap();
+        server.close();
+
+        assert_eq!(said, "Recovered cleanly.");
+        let msgs = seen_tool_msgs.lock().unwrap();
+        assert_eq!(msgs.len(), 4, "{msgs:?}");
+        assert!(!msgs[0].contains("[Loop warning:"), "1st failure should not warn yet: {}", msgs[0]);
+        assert!(msgs[1].contains("[Loop warning: this exact bash call already failed (2x)"), "2nd failure must nudge: {}", msgs[1]);
+        assert!(!msgs[2].contains("[Loop warning:"), "1st empty bash should not warn yet: {}", msgs[2]);
+        assert!(msgs[3].contains("[Loop warning: this exact command already returned no results (2x)"), "2nd empty bash must nudge: {}", msgs[3]);
     }
 }

@@ -359,7 +359,7 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
     let text = message_text(ctx)?;
     if text.trim().is_empty() {
-        return Err(CliError::usage("Message text cannot be empty."));
+        return Err(CliError::usage("Message text cannot be empty. Try: ghost say \"<message>\" (or pipe via stdin)"));
     }
     // The stream borrows the runtime for printing, so the client is this command's own from here.
     let (mut client, timeout) = (ctx.client()?.clone(), Some(ctx.timeout));

@@ -159,7 +159,11 @@ pub fn archive_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         Some("delete") => {
             if !ctx.parsed.boolean("yes") {
-                return Err(CliError::usage("`ghost archive delete` permanently removes archived logs and requires --yes."));
+                let target_hint =
+                    if ctx.parsed.boolean("all") { "--all".to_string() } else { pos.get(1).cloned().unwrap_or_else(|| "<id|--all>".to_string()) };
+                return Err(CliError::usage(format!(
+                    "Nothing was deleted: `ghost archive delete` permanently removes archived logs and requires --yes. Try: ghost archive delete {target_hint} --yes"
+                )));
             }
             let all = ctx.parsed.boolean("all");
             let id = pos.get(1).map(String::as_str);
@@ -179,7 +183,7 @@ pub fn archive_command(ctx: &mut Context) -> Result<i32, CliError> {
             });
             Ok(EXIT_SUCCESS)
         }
-        _ => Err(CliError::usage("ghost archive takes `list` or `delete <id|--all> --yes`")),
+        _ => Err(CliError::usage("ghost archive takes `list` or `delete <id|--all> --yes`. Try: ghost archive list")),
     }
 }
 
@@ -449,7 +453,7 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
                 return Err(CliError::usage("--all and --closed are only valid with `ghost lane list`."));
             }
             let Some(lane) = target else {
-                return Err(CliError::usage("ghost lane close requires a lane id (see `ghost lane list`)."));
+                return Err(CliError::usage("ghost lane close requires a lane id. Try: ghost lane list"));
             };
             if !crate::lanes::is_valid_lane_id(&lane) {
                 return Err(CliError::usage("lane must be a valid lane identifier."));
@@ -471,14 +475,14 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
             });
             Ok(EXIT_SUCCESS)
         }
-        other => Err(CliError::usage(format!("Unknown lane action \"{other}\": use list or close <id>."))),
+        other => Err(CliError::usage(format!("Unknown lane action \"{other}\". Try: ghost lane list or ghost lane close <id>"))),
     }
 }
 
 /// `ghost new --yes`: start over, the conversation so far moved to recoverable Trash.
 pub fn new_command(ctx: &mut Context) -> Result<i32, CliError> {
     if !ctx.parsed.boolean("yes") {
-        return Err(CliError::usage("ghost new requires --yes"));
+        return Err(CliError::usage("Nothing was changed: `ghost new` moves the conversation to Trash and requires --yes. Try: ghost new --yes"));
     }
     let response = ctx.request("DELETE", "/api/conversation", None)?;
     let there = ctx.elsewhere()?;
@@ -552,7 +556,9 @@ pub fn answer_command(ctx: &mut Context) -> Result<i32, CliError> {
     } else if !positional.is_empty() {
         payload.insert("text".to_string(), json!(positional));
     } else {
-        return Err(CliError::usage("Provide an answer, --pick, --set/--other, or --cancel."));
+        return Err(CliError::usage(
+            "Provide an answer, --pick, --set/--other, or --cancel. Try: ghost answer \"<choice>\" or ghost answer --cancel",
+        ));
     }
 
     let response = ctx.request("POST", "/api/conversation/answer", Some(&Value::Object(payload)))?;
@@ -646,7 +652,7 @@ pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
             ctx.emit(&body, || Rendered::Secondary("Instructions replaced.\n".to_string()));
             Ok(EXIT_SUCCESS)
         }
-        _ => Err(CliError::usage("ghost instructions takes `show`, `set <file>`, or `learn`")),
+        _ => Err(CliError::usage("ghost instructions takes `show`, `set <file>`, or `learn`. Try: ghost instructions show")),
     }
 }
 
@@ -729,7 +735,9 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
             ctx.emit(&body, || Rendered::Secondary(format!("Moved skill `{name}` to Trash.\n")));
             Ok(EXIT_SUCCESS)
         }
-        other => Err(CliError::usage(format!("Unknown `ghost world` action \"{other}\"; expected map, run, verify, or prune."))),
+        other => Err(CliError::usage(format!(
+            "Unknown `ghost world` action \"{other}\". Try: ghost world, ghost world map, ghost world run <name>, ghost world verify, or ghost world prune <name>"
+        ))),
     }
 }
 
@@ -1312,7 +1320,7 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         Some(other) => {
             return Err(CliError::usage(format!(
-                "ghost model does not know \"{other}\"; use default, local, agy, claude, codex, a model id as `ghost model list` names it, list, or order."
+                "ghost model does not know \"{other}\"; use default, local, agy, claude, codex, a model id, list, or order. Try: `ghost model list`"
             )));
         }
     };
