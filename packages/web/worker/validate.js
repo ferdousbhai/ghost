@@ -41,7 +41,7 @@ export const MODELS = {
   "ghost-decision-0.8b": {
     id: "ghost-decision-0.8b",
     name: "Ghost Decision 0.8B",
-    summary: "Fast CPU triage, lane routing, and privacy split (~774 MiB Q8_0).",
+    summary: "CPU triage, lane routing, privacy split, and tool veto (~774 MiB Q8_0).",
     baseModel: "labqoat/qev-0.8b",
     repoUrl: "https://github.com/ferdousbhai/ghost-models.git",
     repoSubdir: "decision",
@@ -55,7 +55,7 @@ export const MODELS = {
   "ghost-agent-4b": {
     id: "ghost-agent-4b",
     name: "Ghost Agent 4B",
-    summary: "Local 3-tool personal assistant (~2.4 GiB Q4_K_M or ~4.0 GiB Q8_0).",
+    summary: "Text 3-tool task and tool-calling model (~2.4 GiB Q4_K_M or ~4.0 GiB Q8_0).",
     baseModel: "Qwen/Qwen3-4B-Instruct-2507",
     repoUrl: "https://github.com/ferdousbhai/ghost-models.git",
     repoSubdir: "agent",
@@ -69,7 +69,7 @@ export const MODELS = {
   "ghost-agent-e2b": {
     id: "ghost-agent-e2b",
     name: "Ghost Agent E2B (Gemma 4)",
-    summary: "Fast multimodal 3-tool local assistant (~3.2 GiB Q4_K_M + frozen Vision/Audio mmproj).",
+    summary: "Compact multimodal 3-tool model (~3.2 GiB Q4_K_M; pairs with frozen base mmproj).",
     baseModel: "google/gemma-4-E2B-it",
     repoUrl: "https://github.com/ferdousbhai/ghost-models.git",
     repoSubdir: "agent",
@@ -83,7 +83,7 @@ export const MODELS = {
   "ghost-agent-e4b": {
     id: "ghost-agent-e4b",
     name: "Ghost Agent E4B (Gemma 4)",
-    summary: "Strongest multimodal 3-tool local assistant (~5.0 GiB Q4_K_M + frozen Vision/Audio mmproj).",
+    summary: "Strongest multimodal 3-tool model (~5.0 GiB Q4_K_M; pairs with frozen base mmproj).",
     baseModel: "google/gemma-4-E4B-it",
     repoUrl: "https://github.com/ferdousbhai/ghost-models.git",
     repoSubdir: "agent",

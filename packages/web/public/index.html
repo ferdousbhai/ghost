@@ -6,23 +6,23 @@
 <meta name="theme-color" content="#e1e2e7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#16161e" media="(prefers-color-scheme: dark)">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Talk to the ghosts on your own computers over Tailscale.">
+<meta name="description" content="Talk to Ghost on your own computers over Tailscale, and fine-tune local routing and tool-calling GGUF models on Google Cloud.">
 <link rel="canonical" href="https://summonghost.com/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SummonGhost">
 <meta property="og:title" content="SummonGhost">
-<meta property="og:description" content="Talk to the ghosts on your own computers over Tailscale.">
+<meta property="og:description" content="Talk to Ghost on your own computers over Tailscale, and fine-tune local routing and tool-calling GGUF models on Google Cloud.">
 <meta property="og:url" content="https://summonghost.com/">
 <meta property="og:image" content="https://summonghost.com/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="SummonGhost: talk to your ghosts over Tailscale.">
+<meta property="og:image:alt" content="SummonGhost: talk to Ghost over Tailscale and fine-tune local GGUF models on Google Cloud.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="SummonGhost">
-<meta name="twitter:description" content="Talk to the ghosts on your own computers over Tailscale.">
+<meta name="twitter:description" content="Talk to Ghost on your own computers over Tailscale, and fine-tune local routing and tool-calling GGUF models on Google Cloud.">
 <meta name="twitter:image" content="https://summonghost.com/og-card.png">
-<meta name="twitter:image:alt" content="SummonGhost: talk to your ghosts over Tailscale.">
+<meta name="twitter:image:alt" content="SummonGhost: talk to Ghost over Tailscale and fine-tune local GGUF models on Google Cloud.">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="SummonGhost">
@@ -66,7 +66,7 @@
     <div id="first-run" hidden>
       <svg class="glyph hero"><use href="#i-ghost"/></svg>
       <h2>Your ghost on each machine, from anywhere on your tailnet</h2>
-      <p>SummonGhost talks straight to Ghost on your own computers over Tailscale. No account is needed for chat; sign in with Google to sync machines across devices.</p>
+      <p>SummonGhost talks straight to Ghost on your own computers over Tailscale. No account is needed for chat; sign in with Google to sync machines or fine-tune local Ghost models.</p>
       <ol>
         <li>On a computer with Ghost, run <code>tailscale serve --bg --https=443 http://127.0.0.1:7717</code>.</li>
         <li>Open the link that <code>ghost status</code> then prints, or type the machine's name below.</li>
@@ -88,7 +88,7 @@
         <span class="avatar"><svg class="glyph"><use href="#i-train"/></svg></span>
         <span class="row-text">
           <span class="row-top"><span class="row-name">Custom training</span></span>
-          <span class="row-bottom"><span id="train-entry-sub" class="row-last">Coming soon</span></span>
+          <span class="row-bottom"><span id="train-entry-sub" class="row-last">Google Cloud L4</span></span>
         </span>
       </a>
     </div>
@@ -140,21 +140,127 @@
   <header>
     <a id="train-back" class="round small back" href="#/" aria-label="Machines"><svg class="icon"><use href="#i-back"/></svg></a>
     <span class="avatar small"><svg class="glyph"><use href="#i-train"/></svg></span>
-    <div class="titles"><div class="chat-title">Custom training</div></div>
+    <div class="titles"><div class="chat-title">Custom training</div><div id="train-sub" class="sub">Google Cloud L4</div></div>
+    <button id="train-refresh" class="for-you-btn" type="button" hidden>Refresh</button>
   </header>
   <div class="scroll train-scroll">
-    <div id="train-coming-soon" class="train-card train-soon">
-      <div class="soon-head">
-        <span class="avatar" aria-hidden="true"><svg class="glyph"><use href="#i-train"/></svg></span>
-        <span class="soon-badge">Coming soon</span>
+    <div id="train-signed-out" class="train-card">
+      <h2>Fine-tune local Ghost models</h2>
+      <p>Train LoRA adapters and export GGUF weights on isolated NVIDIA L4 GPUs for structured triage, routing, and 3-tool calling. Built for labeled routing and tool-call datasets rather than general chat style.</p>
+      <div class="table-wrap">
+        <table class="tradeoff-table">
+          <thead>
+            <tr><th>Model</th><th>Artifacts (30d)</th><th>Rate / 1M tok (Spot / Ded.)</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><strong>Ghost Decision 0.8B</strong><div class="sub">Triage, routing, tool veto</div></td><td>Q8_0 GGUF + LoRA</td><td>$1.50 / $2.25</td></tr>
+            <tr><td><strong>Ghost Agent E2B</strong><div class="sub">Multimodal 3-tool (Gemma 4)</div></td><td>Q4_K_M or Q4_0 + LoRA</td><td>$3.50 / $5.25</td></tr>
+            <tr><td><strong>Ghost Agent 4B</strong><div class="sub">Text 3-tool (Qwen3)</div></td><td>Q4_K_M or Q8_0 + LoRA</td><td>$4.00 / $6.00</td></tr>
+            <tr><td><strong>Ghost Agent E4B</strong><div class="sub">Multimodal 3-tool (Gemma 4)</div></td><td>Q4_K_M or Q4_0 + LoRA</td><td>$5.00 / $7.50</td></tr>
+          </tbody>
+        </table>
       </div>
-      <h2>Custom Ghost training</h2>
-      <p>Hosted training for custom Ghost models is not open yet. Until it opens, you can train models yourself using the open-source scripts.</p>
+      <p id="train-billing-foot" class="faint">Prepaid credits ($10, $25, $100) via Stripe. 1M token minimum per run; unused reserve is refunded on settle.</p>
       <div class="train-cta">
-        <a class="pill" href="https://github.com/ferdousbhai/ghost-models" target="_blank" rel="noopener noreferrer">ghost-models on GitHub</a>
-        <a class="pill quiet" href="#/">Back to machines</a>
+        <a id="train-signin" class="pill" href="/auth/google?next=%2F%23%2Ftrain">Sign in with Google</a>
+        <a class="pill quiet" href="https://github.com/ferdousbhai/ghost-models" target="_blank" rel="noopener noreferrer">Open-source recipes</a>
       </div>
       <p id="train-auth-note" class="error" role="status"></p>
+    </div>
+
+    <div id="train-signed-in" hidden>
+      <div id="billing-card" class="train-card">
+        <div class="run-head">
+          <div>
+            <h2>Prepaid credits</h2>
+            <div id="billing-balance" class="balance-amount">$0.00</div>
+          </div>
+          <div id="billing-packs" class="topup-packs"></div>
+        </div>
+        <p id="billing-note" class="faint" role="status"></p>
+        <p id="billing-error" class="error" role="status"></p>
+        <details id="billing-ledger-wrap" class="work">
+          <summary>Credit ledger</summary>
+          <div id="billing-ledger" class="run-events"></div>
+        </details>
+      </div>
+
+      <form id="train-form" class="train-card">
+        <h2>New LoRA training run</h2>
+        <div class="field-grid">
+          <label class="field">
+            <span>Model</span>
+            <select id="train-model" name="targetModel"></select>
+          </label>
+          <label class="field">
+            <span>Quantization</span>
+            <select id="train-quant" name="quantization"></select>
+          </label>
+          <label class="field">
+            <span>GPU</span>
+            <select id="train-tier" name="gpuTier"></select>
+          </label>
+          <label class="field">
+            <span>Epochs</span>
+            <select id="train-epochs" name="epochs">
+              <option value="1">1</option>
+              <option value="2">2</option>
+              <option value="3" selected>3</option>
+              <option value="4">4</option>
+              <option value="5">5</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>GCP Zone</span>
+            <select id="train-zone" name="gcpZone"></select>
+          </label>
+          <label class="field">
+            <span>Resume LoRA checkpoint</span>
+            <select id="train-parent" name="parentRunId">
+              <option value="">Base model (fresh LoRA)</option>
+            </select>
+          </label>
+        </div>
+        <p id="train-model-hint" class="faint"></p>
+        <label class="field">
+          <span>Label</span>
+          <input id="train-label" name="label" maxlength="80" placeholder="triage-v1">
+        </label>
+        <label class="field">
+          <span>Scrubbed .jsonl shard</span>
+          <input id="train-shard" name="shard" type="file" accept=".jsonl,.ndjson,application/jsonl,text/plain" required>
+        </label>
+        <p id="train-shard-meta" class="sub"></p>
+        <p id="train-quote" class="quote-line" hidden></p>
+        <div class="train-cta">
+          <button id="train-submit" class="pill" type="submit">Launch on Google Cloud L4</button>
+        </div>
+        <p id="train-error" class="error" role="status"></p>
+      </form>
+
+      <details id="keys-card" class="train-card keys-details">
+        <summary>API keys (<code>SG_API_KEY</code>)</summary>
+        <form id="key-form" class="add-row">
+          <input id="key-name" maxlength="60" placeholder="laptop-cli" aria-label="API key name">
+          <button id="key-create" class="pill" type="submit">Create key</button>
+        </form>
+        <div id="key-secret-box" hidden>
+          <p class="faint">Copy this key now; it is not shown again.</p>
+          <div class="run-head">
+            <pre class="cmd-box"><code id="key-secret-val"></code></pre>
+            <button id="key-secret-copy" class="for-you-btn" type="button">Copy</button>
+          </div>
+        </div>
+        <p id="key-error" class="error" role="status"></p>
+        <div id="key-list" class="run-events"></div>
+        <pre class="cmd-box"><code>export SG_API_KEY="sg_live_..."
+curl -H "Authorization: Bearer $SG_API_KEY" https://summonghost.com/api/training/runs</code></pre>
+      </details>
+
+      <div class="runs-wrap">
+        <h2 class="section-heading">Runs &amp; checkpoints</h2>
+        <div id="train-runs"></div>
+      </div>
     </div>
   </div>
 </section>

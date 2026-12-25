@@ -169,7 +169,7 @@ export async function handleCreateCheckout(request, user, env, fetchImpl = fetch
   const csrf = assertSameOriginIfCookie(request, user);
   if (csrf) return csrf;
   if (!env?.STRIPE_SECRET_KEY) {
-    return apiError(503, "stripe_unconfigured", "Stripe Checkout is not configured yet. Set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET via cf.");
+    return apiError(503, "stripe_unconfigured", "Stripe Checkout is not active yet. Check back shortly.");
   }
   let body = {};
   try { body = await request.json(); } catch {}
