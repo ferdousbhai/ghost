@@ -136,19 +136,34 @@ enum AppleCalendarBridge {
                 )
             }
 
-            let endDate: Date
+            let cal = Calendar.current
+            let parsedEndDate: Date?
             if let endRaw = parsed.options["--end"]?.trimmingCharacters(in: .whitespacesAndNewlines), !endRaw.isEmpty {
-                guard let endParsed = ICloudDateParser.parseWhen(endRaw) else {
+                guard let endParsed = ICloudDateParser.parseWhen(endRaw, calendar: cal) else {
                     throw ICloudCLIError.usage(
                         message: "Invalid --end timestamp '\(endRaw)'. Nothing was created.",
                         hint: "Try: --end \"2026-12-26T11:00:00Z\" or \"YYYY-MM-DD HH:MM\""
                     )
                 }
-                endDate = endParsed.date
-            } else if startParsed.isAllDay {
-                endDate = Calendar.current.date(byAdding: .day, value: 1, to: startParsed.date) ?? startParsed.date.addingTimeInterval(86_400)
+                parsedEndDate = endParsed.date
             } else {
-                endDate = startParsed.date.addingTimeInterval(3600)
+                parsedEndDate = nil
+            }
+
+            let displayEndDate: Date
+            let eventKitEndDate: Date
+            if startParsed.isAllDay {
+                let bounds = ICloudDateParser.resolveAllDayBounds(
+                    start: startParsed.date,
+                    exclusiveEnd: parsedEndDate,
+                    calendar: cal
+                )
+                displayEndDate = bounds.exclusiveEnd
+                eventKitEndDate = bounds.eventKitInclusiveEnd
+            } else {
+                let resolved = parsedEndDate ?? startParsed.date.addingTimeInterval(3600)
+                displayEndDate = resolved
+                eventKitEndDate = resolved
             }
 
             let targetCalendar: EKCalendar?
@@ -167,11 +182,11 @@ enum AppleCalendarBridge {
             }
 
             let startStr = startParsed.isAllDay
-                ? ICloudDateParser.formatDateOnly(startParsed.date)
+                ? ICloudDateParser.formatDateOnly(startParsed.date, calendar: cal)
                 : ICloudDateParser.formatRFC3339Local(startParsed.date)
             let endStr = startParsed.isAllDay
-                ? ICloudDateParser.formatDateOnly(endDate)
-                : ICloudDateParser.formatRFC3339Local(endDate)
+                ? ICloudDateParser.formatDateOnly(displayEndDate, calendar: cal)
+                : ICloudDateParser.formatRFC3339Local(displayEndDate)
 
             if parsed.isDryRun {
                 let preview = ICloudDryRunCalendarAdd(
@@ -189,14 +204,14 @@ enum AppleCalendarBridge {
             let event = EKEvent(eventStore: store)
             event.title = title
             event.startDate = startParsed.date
-            event.endDate = endDate
+            event.endDate = eventKitEndDate
             event.isAllDay = startParsed.isAllDay
             event.location = parsed.options["--location"]
             event.notes = parsed.options["--notes"]
             event.calendar = targetCalendar
 
             try store.save(event, span: .thisEvent)
-            let dto = makeDTO(event, calendar: Calendar.current)
+            let dto = makeDTO(event, calendar: cal)
             let added = ICloudCalendarAddResult(
                 id: dto.id,
                 calendar: dto.calendar,
@@ -240,8 +255,7 @@ enum AppleCalendarBridge {
         let endStr: String
         if event.isAllDay {
             startStr = ICloudDateParser.formatDateOnly(event.startDate, calendar: calendar)
-            let endStartOfDay = calendar.startOfDay(for: event.endDate)
-            let exclusiveEnd = calendar.date(byAdding: .day, value: 1, to: endStartOfDay) ?? event.endDate
+            let exclusiveEnd = ICloudDateParser.exclusiveAllDayEnd(fromEventKitEnd: event.endDate, calendar: calendar)
             endStr = ICloudDateParser.formatDateOnly(exclusiveEnd, calendar: calendar)
         } else {
             startStr = ICloudDateParser.formatRFC3339Local(event.startDate)

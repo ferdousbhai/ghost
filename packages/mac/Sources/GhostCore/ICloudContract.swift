@@ -471,6 +471,33 @@ public enum ICloudDateParser {
         }
         return String(format: "%@ %02d:%02d", day, comps.hour ?? 0, comps.minute ?? 0)
     }
+
+    /// Converts an all-day start date and optional exclusive end date (`YYYY-MM-DD`, matching `icloud-for-omarchy`)
+    /// into both the canonical exclusive end date and EventKit's inclusive `EKEvent.endDate`.
+    public static func resolveAllDayBounds(
+        start: Date,
+        exclusiveEnd: Date?,
+        calendar: Calendar = .current
+    ) -> (exclusiveEnd: Date, eventKitInclusiveEnd: Date) {
+        let startDay = calendar.startOfDay(for: start)
+        let defaultExclusive = calendar.date(byAdding: .day, value: 1, to: startDay) ?? startDay.addingTimeInterval(86_400)
+        let resolvedExclusive: Date
+        if let exclusiveEnd {
+            let endDay = calendar.startOfDay(for: exclusiveEnd)
+            resolvedExclusive = endDay > startDay ? endDay : defaultExclusive
+        } else {
+            resolvedExclusive = defaultExclusive
+        }
+        let minusOneSec = calendar.date(byAdding: .second, value: -1, to: resolvedExclusive) ?? startDay
+        let inclusiveEnd = max(startDay, minusOneSec)
+        return (exclusiveEnd: resolvedExclusive, eventKitInclusiveEnd: inclusiveEnd)
+    }
+
+    /// Converts EventKit's inclusive all-day `EKEvent.endDate` back to the canonical exclusive end date (`YYYY-MM-DD`).
+    public static func exclusiveAllDayEnd(fromEventKitEnd inclusiveEnd: Date, calendar: Calendar = .current) -> Date {
+        let endStartOfDay = calendar.startOfDay(for: inclusiveEnd)
+        return calendar.date(byAdding: .day, value: 1, to: endStartOfDay) ?? inclusiveEnd.addingTimeInterval(86_400)
+    }
 }
 
 // MARK: - Unified Mail DTOs

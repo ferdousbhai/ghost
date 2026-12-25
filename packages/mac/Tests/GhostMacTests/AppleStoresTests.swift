@@ -610,6 +610,33 @@ final class AppleStoresTests: XCTestCase {
         XCTAssertEqual(ICloudDateParser.parseWhen("2026-12-26 09:30")?.isAllDay, false)
         XCTAssertEqual(ICloudDateParser.parseWhen("tomorrow")?.isAllDay, true)
         XCTAssertEqual(ICloudDateParser.parseWhen("tomorrow 09:00")?.isAllDay, false)
+
+        // All-day EventKit inclusive <-> canonical exclusive end conversion stays consistent across dry-run and save
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let startDec26 = try XCTUnwrap(ICloudDateParser.parseDay("2026-12-26", calendar: utcCal))
+        let oneDay = ICloudDateParser.resolveAllDayBounds(start: startDec26, exclusiveEnd: nil, calendar: utcCal)
+        XCTAssertEqual(ICloudDateParser.formatDateOnly(oneDay.exclusiveEnd, calendar: utcCal), "2026-12-27")
+        XCTAssertEqual(ICloudDateParser.formatDateOnly(oneDay.eventKitInclusiveEnd, calendar: utcCal), "2026-12-26")
+        XCTAssertEqual(
+            ICloudDateParser.formatDateOnly(
+                ICloudDateParser.exclusiveAllDayEnd(fromEventKitEnd: oneDay.eventKitInclusiveEnd, calendar: utcCal),
+                calendar: utcCal
+            ),
+            "2026-12-27"
+        )
+
+        let endDec28 = try XCTUnwrap(ICloudDateParser.parseDay("2026-12-28", calendar: utcCal))
+        let twoDay = ICloudDateParser.resolveAllDayBounds(start: startDec26, exclusiveEnd: endDec28, calendar: utcCal)
+        XCTAssertEqual(ICloudDateParser.formatDateOnly(twoDay.exclusiveEnd, calendar: utcCal), "2026-12-28")
+        XCTAssertEqual(ICloudDateParser.formatDateOnly(twoDay.eventKitInclusiveEnd, calendar: utcCal), "2026-12-27")
+        XCTAssertEqual(
+            ICloudDateParser.formatDateOnly(
+                ICloudDateParser.exclusiveAllDayEnd(fromEventKitEnd: twoDay.eventKitInclusiveEnd, calendar: utcCal),
+                calendar: utcCal
+            ),
+            "2026-12-28"
+        )
     }
 
     // MARK: - Minimal CLI Surface Guardrails
