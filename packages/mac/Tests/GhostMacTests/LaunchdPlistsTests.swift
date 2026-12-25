@@ -138,4 +138,31 @@ final class LaunchdPlistsTests: XCTestCase {
         XCTAssertEqual(defObj["backend"] as? String, "npu")
         XCTAssertEqual(defObj["max_num_tokens"] as? Int, 16384)
     }
+
+    func testBundleProgramValidationAcceptsRelativeContentsPathAndRejectsTraversal() throws {
+        let validBundled: [String: Any] = [
+            "Label": LaunchdPlists.ghostdLabel,
+            "BundleProgram": "Contents/Helpers/ghostd",
+            "ProgramArguments": ["ghostd"],
+            "KeepAlive": true,
+            "RunAtLoad": true,
+        ]
+        let validData = try PropertyListSerialization.data(fromPropertyList: validBundled, format: .xml, options: 0)
+        let report = try LaunchdPlists.validate(data: validData)
+        XCTAssertEqual(report.bundleProgram, "Contents/Helpers/ghostd")
+
+        for badPath in ["/opt/homebrew/bin/ghostd", "Contents/Helpers/../../ghostd", "Helpers/ghostd", ""] {
+            let badDict: [String: Any] = [
+                "Label": LaunchdPlists.ghostdLabel,
+                "BundleProgram": badPath,
+                "KeepAlive": true,
+            ]
+            let badData = try PropertyListSerialization.data(fromPropertyList: badDict, format: .xml, options: 0)
+            XCTAssertThrowsError(try LaunchdPlists.validate(data: badData), "Expected invalidPlist for \(badPath)") { error in
+                guard case LaunchdValidationError.invalidPlist = error else {
+                    return XCTFail("Expected invalidPlist for \(badPath), got \(error)")
+                }
+            }
+        }
+    }
 }

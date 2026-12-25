@@ -78,3 +78,16 @@ jobs:
           swift --version
           swift build
           swift test
+          swift build -c release
+      - name: Assemble Ghost.app bundle and arm64 release archive
+        run: |
+          bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
+          ls -lh dist/macos/ghost-macos-arm64.tar.gz dist/macos/SHA256SUMS
+          cat dist/macos/SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ghost-macos-arm64
+          path: |
+            dist/macos/ghost-macos-arm64.tar.gz
+            dist/macos/SHA256SUMS
+          if-no-files-found: error

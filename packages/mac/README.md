@@ -18,28 +18,56 @@ swift build
 swift test
 ```
 
-Run release builds:
+Run release builds and assemble `Ghost.app` + `ghost-macos-arm64.tar.gz`:
 
 ```sh
-cd packages/mac
-swift build -c release
-.build/release/ghost-apple doctor --json
+cargo build -p ghostd --release --locked
+(cd packages/mac && swift build -c release)
+bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
+dist/macos/Ghost.app/Contents/Helpers/ghost-apple doctor --json
 ```
 
-## Signing & TCC setup
+## App bundle & release archive (`scripts/bundle-app.sh`)
+
+`packages/mac/scripts/bundle-app.sh` assembles a self-contained `Ghost.app` bundle, signs executables inside-out, verifies the signature (`codesign --verify --deep --strict`), and writes `ghost-macos-arm64.tar.gz` + `SHA256SUMS`:
+
+- `Contents/Info.plist` — `CFBundleIdentifier=com.ferdousbhai.ghost`, `LSUIElement=true`, `LSMinimumSystemVersion=15.0`, and TCC usage strings for Speech, Microphone, Calendar, Reminders, Contacts, and AppleEvents.
+- `Contents/MacOS/GhostApp` — SwiftUI/AppKit prompt bar and menu bar agent.
+- `Contents/Helpers/{ghost-apple,ghostd,ghost}` — TCC-isolated Apple bridge, loopback daemon, and `ghost` CLI.
+- `Contents/Library/LaunchAgents/{com.ferdousbhai.ghostd,com.ferdousbhai.litert-lm,com.ferdousbhai.ghost-review}.plist` — `SMAppService`-managed agents (`ghostd` and `ghost-review` use `BundleProgram`; `litert-lm` strictly binds `127.0.0.1:9379` with no `--backend` flag).
+- `Contents/Resources/GhostApp.entitlements` — checked-in Hardened Runtime entitlements (`Resources/GhostApp.entitlements`: non-sandboxed, audio input, Calendar, Contacts, AppleEvents; zero JIT/dyld/library-validation relaxations).
+- `Contents/Resources/litert-lm.config.json` and `Contents/Resources/skills/macos/SKILL.md`.
+
+### Signing & TCC setup
 
 Isolate Full Disk Access away from `ghostd` and interactive shells:
 
-1. Sign `ghost-apple` and `Ghost.app` with your Developer ID or local Apple Development certificate so macOS preserves TCC grants across rebuilds:
+1. Default CI/dev bundling signs ad-hoc (`CODESIGN_IDENTITY=-`). For production Developer ID or local Apple Development signing (with Hardened Runtime `--options runtime` and `--timestamp` on Developer ID):
    ```sh
-   codesign --force --options runtime --sign "Apple Development" .build/release/ghost-apple
+   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+     bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
    ```
-2. Grant **Full Disk Access** only to the signed `ghost-apple` binary (System Settings > Privacy & Security > Full Disk Access) if you want read-only Apple Mail `Envelope Index` and Apple Notes `NoteStore.sqlite` queries.
+2. Grant **Full Disk Access** only to the signed `ghost-apple` binary (`Ghost.app/Contents/Helpers/ghost-apple` in System Settings > Privacy & Security > Full Disk Access) if you want read-only Apple Mail `Envelope Index` and Apple Notes `NoteStore.sqlite` queries.
 3. Calendar (`EventKit`) and Contacts (`Contacts.framework`) prompt cleanly on first use without Full Disk Access.
 4. Verify readiness:
    ```sh
-   ghost-apple doctor --json
+   /Applications/Ghost.app/Contents/Helpers/ghost-apple doctor --json
    ```
+
+## Installing from a GitHub Release or Homebrew Cask
+
+Download `ghost-macos-arm64.tar.gz` and `SHA256SUMS` from GitHub Releases, verify the SHA-256 digest before extracting, then copy `Ghost.app` to `/Applications`:
+
+```sh
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/latest/download/ghost-macos-arm64.tar.gz
+curl -fsSLO https://github.com/ferdousbhai/ghost/releases/latest/download/SHA256SUMS
+grep '  ghost-macos-arm64\.tar\.gz$' SHA256SUMS > ghost-macos-arm64.sha256
+shasum -a 256 -c ghost-macos-arm64.sha256
+tar -xzf ghost-macos-arm64.tar.gz
+cp -R Ghost.app /Applications/Ghost.app
+```
+
+A ready-to-publish Homebrew Cask template ships at `contrib/homebrew/ghost.rb` (pointing at the GitHub release `ghost-macos-arm64.tar.gz` tarball with explicit SHA-256 pinning and linking `ghost`, `ghostd`, and `ghost-apple` from `Ghost.app/Contents/Helpers/`).
 
 ## LaunchAgents (`contrib/launchd/`)
 

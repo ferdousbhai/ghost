@@ -18,6 +18,7 @@ public enum LaunchdValidationError: Error, LocalizedError, Equatable, Sendable {
 
 public struct LaunchdPlistReport: Equatable, Sendable {
     public let label: String
+    public let bundleProgram: String?
     public let programArguments: [String]
     public let keepAlive: Bool
     public let runAtLoad: Bool
@@ -150,7 +151,27 @@ public enum LaunchdPlists {
         guard let label = dict["Label"] as? String, !label.isEmpty else {
             throw LaunchdValidationError.missingKey("Label")
         }
-        guard let args = dict["ProgramArguments"] as? [String], !args.isEmpty else {
+
+        let bundleProgram: String?
+        if let rawBundleProgram = dict["BundleProgram"] {
+            guard let path = rawBundleProgram as? String else {
+                throw LaunchdValidationError.invalidPlist("BundleProgram must be a string.")
+            }
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("/"),
+                  !trimmed.split(separator: "/").contains(".."),
+                  trimmed.hasPrefix("Contents/")
+            else {
+                throw LaunchdValidationError.invalidPlist("Invalid BundleProgram relative path: \(path)")
+            }
+            bundleProgram = trimmed
+        } else {
+            bundleProgram = nil
+        }
+
+        let args = (dict["ProgramArguments"] as? [String]) ?? []
+        guard !args.isEmpty || bundleProgram != nil else {
             throw LaunchdValidationError.missingKey("ProgramArguments")
         }
 
@@ -162,6 +183,7 @@ public enum LaunchdPlists {
         // 2. Reject invalid `--backend` flag (litert-lm 0.21+ configures backend via config.json).
         let isLiteRTLM = label.contains("litert-lm")
             || args.first?.lowercased().hasSuffix("litert-lm") == true
+            || bundleProgram?.lowercased().hasSuffix("litert-lm") == true
         if isLiteRTLM {
             try validateLoopbackHost(in: args)
             if args.contains(where: { $0 == "--backend" || $0.hasPrefix("--backend=") }) {
@@ -199,6 +221,7 @@ public enum LaunchdPlists {
 
         return LaunchdPlistReport(
             label: label,
+            bundleProgram: bundleProgram,
             programArguments: args,
             keepAlive: keepAlive,
             runAtLoad: runAtLoad,

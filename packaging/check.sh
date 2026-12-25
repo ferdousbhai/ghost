@@ -6,7 +6,7 @@ set -euo pipefail
 # installer and Omarchy's recipe. They need no Git metadata and build nothing.
 here="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 
-for script in "$here"/*.sh "$here"/*/*.sh "$here"/omarchy/bin/*; do
+for script in "$here"/*.sh "$here"/*/*.sh "$here"/omarchy/bin/* "$here"/../packages/mac/scripts/*.sh; do
   bash -n "$script"
 done
 
