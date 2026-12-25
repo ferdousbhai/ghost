@@ -37,24 +37,14 @@ enum AppleDoctor {
             return false
         }()
         let notesReadable = canOpenReadOnly(AppleNotesStore.defaultDatabaseURL(homeDirectory: home).path)
-        let messagesReadable = canOpenReadOnly(home.appendingPathComponent("Library/Messages/chat.db").path)
-        let fdaState = (mailReadable || messagesReadable) ? "granted" : "missing_or_no_data"
+        let messagesReadable = canOpenReadOnly(AppleMessagesStore.defaultDatabaseURL(homeDirectory: home).path)
+        let fdaState = (mailReadable || notesReadable || messagesReadable) ? "granted" : "missing_or_no_data"
 
         let calStatus = describeEventKitStatus(EKEventStore.authorizationStatus(for: .event))
         let remStatus = describeEventKitStatus(EKEventStore.authorizationStatus(for: .reminder))
         let contactsStatus = describeContactsStatus(CNContactStore.authorizationStatus(for: .contacts))
 
-        let toolNames = [
-            "imsg",
-            "remindctl",
-            "memo",
-            "intents-mcp",
-            "shortcuts",
-            "litert-lm",
-            "ghostd",
-            "for-youd",
-        ]
-        let tools = toolNames.map { name -> ToolStatus in
+        let tools = AppleDoctorCatalog.checkedTools.map { name -> ToolStatus in
             let resolved = findExecutable(named: name)
             return ToolStatus(name: name, found: resolved != nil, path: resolved)
         }

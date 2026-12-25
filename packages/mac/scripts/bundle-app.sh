@@ -261,7 +261,7 @@ cat > "$contents/Info.plist" <<EOF
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Ghost uses Apple Events through ghost-apple to create unsent Apple Mail drafts, archive or trash messages you approve, and create Apple Notes.</string>
+	<string>Ghost uses Apple Events through ghost-apple to create unsent Apple Mail drafts, archive or trash messages you approve, send confirmed Apple Messages, and create Apple Notes.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Ghost reads your upcoming events and creates events you confirm via ghost-apple.</string>
 	<key>NSCalendarsUsageDescription</key>
@@ -275,9 +275,9 @@ cat > "$contents/Info.plist" <<EOF
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>Ghost checks Reminders authorization status and surfaces actionable items you approve.</string>
+	<string>Ghost reads your Reminders and adds, completes, or uncompletes items you approve via ghost-apple.</string>
 	<key>NSRemindersUsageDescription</key>
-	<string>Ghost checks Reminders authorization status and surfaces actionable items you approve.</string>
+	<string>Ghost reads your Reminders and adds, completes, or uncompletes items you approve via ghost-apple.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Ghost uses on-device speech recognition to transcribe push-to-talk prompts in the floating bar.</string>
 	<key>NSSupportsAutomaticTermination</key>

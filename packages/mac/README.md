@@ -4,8 +4,8 @@ Self-contained native Swift Package providing the macOS desktop shell (`GhostApp
 
 ## Targets
 
-- **`GhostCore`**: `ghostd` (`127.0.0.1:7717`) and `for-youd` (`127.0.0.1:7719`) async HTTP/SSE client, strict `0600` bearer-token & XDG config resolver, `GHOST_SOURCES` JSONL writer + native macOS deep links, strictly read-only SQLite readers for Apple Mail (`Envelope Index` + `.emlx`) and Apple Notes (`NoteStore.sqlite` + RFC 1952 gzip/protobuf decoder), and LaunchAgent plist generator/validator.
-- **`ghost-apple`**: Signed CLI bridge isolating Full Disk Access (Mail/Notes), EventKit (Calendar), Contacts, and bounded `osascript` Automation away from Ghost's `bash` tool.
+- **`GhostCore`**: `ghostd` (`127.0.0.1:7717`) and `for-youd` (`127.0.0.1:7719`) async HTTP/SSE client, strict `0600` bearer-token & XDG config resolver, `GHOST_SOURCES` JSONL writer + native macOS deep links, strictly read-only SQLite readers for Apple Mail (`Envelope Index` + `.emlx`), Apple Messages (`chat.db` + `attributedBody` `NSKeyedArchiver`/`typedstream` decoder), and Apple Notes (`NoteStore.sqlite` + RFC 1952 gzip/protobuf decoder), and LaunchAgent plist generator/validator.
+- **`ghost-apple`**: Signed CLI bridge isolating Full Disk Access (Mail, Messages, Notes), EventKit (Calendar, Reminders), Contacts, and bounded `osascript` Automation away from Ghost's `bash` tool — zero unofficial third-party Mac CLI wrappers.
 - **`GhostApp`**: Native SwiftUI + AppKit desktop shell with a non-activating floating `NSPanel` (`Option+Space`, Liquid Glass on macOS 26+ with `.ultraThinMaterial` fallback on macOS 15), inline push-to-talk dictation (`SpeechAnalyzer` on macOS 26+ with `SFSpeechRecognizer` fallback), `MenuBarExtra` showing active lanes + ranked **For you** inbox with 1-click reversible actions and Undo, `AppIntents` (`AskGhostIntent`, `OpenGhostBarIntent`, `RunDailyReviewIntent`), `UNUserNotificationCenter` interactive actions, and `SMAppService` LaunchAgent controls.
 
 ## Build & test
@@ -47,8 +47,8 @@ Isolate Full Disk Access away from `ghostd` and interactive shells:
    CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
      bash packages/mac/scripts/bundle-app.sh --out-dir dist/macos
    ```
-2. Grant **Full Disk Access** only to the signed `ghost-apple` binary (`Ghost.app/Contents/Helpers/ghost-apple` in System Settings > Privacy & Security > Full Disk Access) if you want read-only Apple Mail `Envelope Index` and Apple Notes `NoteStore.sqlite` queries.
-3. Calendar (`EventKit`) and Contacts (`Contacts.framework`) prompt cleanly on first use without Full Disk Access.
+2. Grant **Full Disk Access** only to the signed `ghost-apple` binary (`Ghost.app/Contents/Helpers/ghost-apple` in System Settings > Privacy & Security > Full Disk Access) if you want read-only Apple Mail (`Envelope Index`), Apple Messages (`chat.db`), and Apple Notes (`NoteStore.sqlite`) queries.
+3. Calendar (`EventKit`), Reminders (`EventKit`), and Contacts (`Contacts.framework`) prompt cleanly on first use without Full Disk Access.
 4. Verify readiness:
    ```sh
    /Applications/Ghost.app/Contents/Helpers/ghost-apple doctor --json
@@ -91,7 +91,7 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.ferdousbhai.litert
 
 ## Progressive-disclosure skill
 
-Install the macOS skill into `~/.agents/skills/macos/` so Ghost's 3-tool contract discovers `ghost-apple`, `imsg`, `remindctl`, `memo`, `mdfind`, `shortcuts`, and `intents-mcp` on demand without adding extra model tools:
+Install the macOS skill into `~/.agents/skills/macos/` so Ghost's 3-tool contract discovers `ghost-apple`, built-in macOS CLIs (`mdfind`, `mdls`, `shortcuts`, `/usr/bin/trash`, `open`), and official optional CLIs (`gwscli`, `gh`, `hey`) on demand without adding extra model tools or unofficial third-party wrappers:
 
 ```sh
 mkdir -p ~/.agents/skills/macos

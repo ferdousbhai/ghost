@@ -409,11 +409,11 @@ public struct PromptBarView: View {
     private func iconName(for app: String) -> String {
         switch app.lowercased() {
         case "apple-mail", "mail", "cloudmail", "icloud", "hey", "gwscli": return "envelope"
-        case "imsg", "messages", "wacli", "tgcli", "sigcli": return "message"
-        case "apple-notes", "notes", "memo": return "note.text"
+        case "apple-messages", "messages", "wacli", "tgcli", "sigcli": return "message"
+        case "apple-notes", "notes": return "note.text"
         case "apple-calendar", "calendar": return "calendar"
-        case "remindctl", "reminders": return "checklist"
-        case "spotlight", "files": return "doc"
+        case "apple-reminders", "reminders": return "checklist"
+        case "mdfind", "files": return "doc"
         default: return "link"
         }
     }

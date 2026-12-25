@@ -24,7 +24,7 @@ cask "ghost" do
     Ghost.app bundles ghostd, ghost, ghost-apple, LaunchAgents, and the macOS skill.
 
     1. Open Ghost.app and register background LaunchAgents in Settings (SMAppService).
-    2. For read-only Apple Mail and Notes queries, grant Full Disk Access ONLY to:
+    2. For read-only Apple Mail, Messages, and Notes queries, grant Full Disk Access ONLY to:
          #{appdir}/Ghost.app/Contents/Helpers/ghost-apple
        Never grant Full Disk Access to ghostd or your terminal.
     3. Install the progressive-disclosure macOS skill:

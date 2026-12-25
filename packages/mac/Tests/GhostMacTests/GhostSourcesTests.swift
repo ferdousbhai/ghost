@@ -156,7 +156,13 @@ final class GhostSourcesTests: XCTestCase {
         let mailCard = GhostSourceCard(app: "apple-mail", id: "mail:hello@example.com", read: true, title: "Hi")
         XCTAssertEqual(MacDeepLink.url(for: mailCard)?.absoluteString, "message://%3Chello%40example.com%3E")
 
-        let fileCard = GhostSourceCard(app: "spotlight", id: "/tmp/report.pdf", read: false, title: "report.pdf")
+        let msgCard = GhostSourceCard(app: "apple-messages", id: "iMessage;-;+15551234567", read: true, title: "Sara")
+        XCTAssertEqual(MacDeepLink.url(for: msgCard)?.absoluteString, "messages://open?chat=iMessage;-;%2B15551234567")
+
+        let remCard = GhostSourceCard(app: "apple-reminders", id: "REM-42", read: false, title: "Book ferry")
+        XCTAssertEqual(MacDeepLink.url(for: remCard)?.absoluteString, "x-apple-reminderkit://REMCDReminder/REM-42")
+
+        let fileCard = GhostSourceCard(app: "mdfind", id: "/tmp/report.pdf", read: false, title: "report.pdf")
         XCTAssertEqual(MacDeepLink.url(for: fileCard)?.absoluteString, "file:///tmp/report.pdf")
     }
 }

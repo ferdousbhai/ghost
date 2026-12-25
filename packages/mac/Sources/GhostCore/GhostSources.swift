@@ -319,15 +319,15 @@ public enum MacDeepLink {
         switch card.app.lowercased() {
         case "apple-mail", "mail":
             return mail(messageID: rawID)
-        case "imsg", "messages":
+        case "apple-messages", "messages":
             return messages(chatIdentifier: rawID)
-        case "memo", "notes", "apple-notes":
+        case "apple-notes", "notes":
             return note(identifier: rawID)
-        case "remindctl", "reminders":
+        case "apple-reminders", "reminders":
             return reminder(identifier: rawID)
-        case "calendar", "apple-calendar":
+        case "apple-calendar", "calendar":
             return calendarEvent(identifier: rawID)
-        case "files", "spotlight", "mdfind":
+        case "files", "mdfind":
             return file(path: rawID)
         default:
             if rawID.hasPrefix("/") {

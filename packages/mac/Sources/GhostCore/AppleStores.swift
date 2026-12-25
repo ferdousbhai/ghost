@@ -988,3 +988,733 @@ public struct AppleNotesStore: Sendable {
         )
     }
 }
+
+// MARK: - Apple Messages attributedBody Decoder (NSKeyedArchiver + typedstream)
+
+/// Pure-Swift, zero-dependency decoder for Apple Messages `chat.db` `attributedBody` blobs.
+/// Supports both `NSKeyedArchiver` (`bplist00`) and Apple `typedstream` (`\x04\x0bstreamtyped`).
+public enum AppleAttributedBodyDecoder {
+    private static let bplistMagic: [UInt8] = Array("bplist00".utf8)
+    private static let nsStringMarker: [UInt8] = Array("NSString".utf8)
+    private static let nsMutableStringMarker: [UInt8] = Array("NSMutableString".utf8)
+    private static let maxDecodedBytes = 4 * 1024 * 1024
+
+    public static func decodeText(from data: Data) -> String? {
+        guard !data.isEmpty else { return nil }
+        let bytes = [UInt8](data)
+
+        if bytes.count >= bplistMagic.count && Array(bytes[0..<bplistMagic.count]) == bplistMagic {
+            if let decoded = decodeNSKeyedArchive(data) {
+                return decoded
+            }
+        }
+        return decodeTypedStream(bytes)
+    }
+
+    /// Strips Messages attachment placeholder characters (`U+FFFC`) and trims outer whitespace.
+    public static func cleanMessageText(_ raw: String) -> String? {
+        let stripped = raw.replacingOccurrences(of: "\u{FFFC}", with: "")
+        let trimmed = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Encodes a valid Apple `typedstream` `NSAttributedString` blob carrying `text` (for fixtures/tests).
+    public static func encodeTypedStream(text: String) -> Data {
+        let utf8 = [UInt8](text.utf8)
+        var out: [UInt8] = [
+            0x04, 0x0B,
+        ]
+        out.append(contentsOf: Array("streamtyped".utf8))
+        out.append(contentsOf: [
+            0x81, 0xE8, 0x03,
+            0x84, 0x01, 0x40,
+            0x84, 0x84, 0x84, 0x12,
+        ])
+        out.append(contentsOf: Array("NSAttributedString".utf8))
+        out.append(contentsOf: [0x00, 0x84, 0x84, 0x08])
+        out.append(contentsOf: Array("NSObject".utf8))
+        out.append(contentsOf: [0x00, 0x85, 0x92, 0x84, 0x84, 0x84, 0x08])
+        out.append(contentsOf: Array("NSString".utf8))
+        out.append(contentsOf: [0x01, 0x94, 0x84, 0x01, 0x2B])
+
+        if utf8.count < 0x80 {
+            out.append(UInt8(utf8.count))
+        } else if utf8.count <= Int(UInt16.max) {
+            out.append(0x81)
+            out.append(UInt8(utf8.count & 0xFF))
+            out.append(UInt8((utf8.count >> 8) & 0xFF))
+        } else {
+            let count32 = UInt32(utf8.count)
+            out.append(0x82)
+            out.append(UInt8(count32 & 0xFF))
+            out.append(UInt8((count32 >> 8) & 0xFF))
+            out.append(UInt8((count32 >> 16) & 0xFF))
+            out.append(UInt8((count32 >> 24) & 0xFF))
+        }
+
+        out.append(contentsOf: utf8)
+        out.append(0x86)
+        return Data(out)
+    }
+
+    private static func decodeNSKeyedArchive(_ data: Data) -> String? {
+        if let attributed = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSAttributedString.self, from: data),
+           let cleaned = cleanMessageText(attributed.string) {
+            return cleaned
+        }
+        if let str = try? NSKeyedUnarchiver.unarchivedObject(ofClass: NSString.self, from: data),
+           let cleaned = cleanMessageText(str as String) {
+            return cleaned
+        }
+
+        // Safe property-list fallback for keyed archives with AppKit attribute classes.
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+              let objects = plist["$objects"] as? [Any]
+        else {
+            return nil
+        }
+        for obj in objects {
+            if let dict = obj as? [String: Any],
+               let raw = dict["NS.string"] as? String,
+               let cleaned = cleanMessageText(raw) {
+                return cleaned
+            }
+        }
+        let skippedNames: Set<String> = [
+            "$null", "NSObject", "NSString", "NSMutableString",
+            "NSAttributedString", "NSMutableAttributedString",
+            "NSDictionary", "NSMutableDictionary", "NSArray", "NSMutableArray",
+        ]
+        for obj in objects {
+            if let raw = obj as? String,
+               !skippedNames.contains(raw),
+               !raw.hasPrefix("__kIM"),
+               let cleaned = cleanMessageText(raw) {
+                return cleaned
+            }
+        }
+        return nil
+    }
+
+    private static func decodeTypedStream(_ bytes: [UInt8]) -> String? {
+        let markerEnd: Int
+        if let end = findSubsequence(nsStringMarker, in: bytes, from: 0) {
+            markerEnd = end
+        } else if let end = findSubsequence(nsMutableStringMarker, in: bytes, from: 0) {
+            markerEnd = end
+        } else {
+            return nil
+        }
+
+        // Locate the typedstream string payload prefix (0x01 0x2B, i.e. '\x01+') shortly after the class marker.
+        let searchLimit = min(bytes.count, markerEnd + 64)
+        var lengthStart: Int?
+        var i = markerEnd
+        while i + 1 < searchLimit {
+            if bytes[i] == 0x01 && bytes[i + 1] == 0x2B {
+                lengthStart = i + 2
+                break
+            }
+            i += 1
+        }
+        if lengthStart == nil {
+            var j = markerEnd
+            while j < searchLimit {
+                if bytes[j] == 0x2B {
+                    lengthStart = j + 1
+                    break
+                }
+                j += 1
+            }
+        }
+        guard var idx = lengthStart, idx < bytes.count else {
+            return nil
+        }
+
+        let length: Int
+        let prefix = bytes[idx]
+        idx += 1
+        if prefix < 0x80 {
+            length = Int(prefix)
+        } else if prefix == 0x81 {
+            guard idx + 2 <= bytes.count else { return nil }
+            length = Int(bytes[idx]) | (Int(bytes[idx + 1]) << 8)
+            idx += 2
+        } else if prefix == 0x82 {
+            guard idx + 4 <= bytes.count else { return nil }
+            let raw = UInt32(bytes[idx])
+                | (UInt32(bytes[idx + 1]) << 8)
+                | (UInt32(bytes[idx + 2]) << 16)
+                | (UInt32(bytes[idx + 3]) << 24)
+            guard raw <= UInt32(maxDecodedBytes) else { return nil }
+            length = Int(raw)
+            idx += 4
+        } else if prefix == 0x83 {
+            guard idx + 8 <= bytes.count else { return nil }
+            var raw: UInt64 = 0
+            for shift in 0..<8 {
+                raw |= UInt64(bytes[idx + shift]) << UInt64(shift * 8)
+            }
+            guard raw <= UInt64(maxDecodedBytes) else { return nil }
+            length = Int(raw)
+            idx += 8
+        } else {
+            return nil
+        }
+
+        guard length > 0, length <= maxDecodedBytes, idx + length <= bytes.count else {
+            return nil
+        }
+        guard let decoded = String(bytes: bytes[idx..<(idx + length)], encoding: .utf8) else {
+            return nil
+        }
+        return cleanMessageText(decoded)
+    }
+
+    private static func findSubsequence(_ needle: [UInt8], in haystack: [UInt8], from start: Int) -> Int? {
+        guard !needle.isEmpty, haystack.count >= start + needle.count else { return nil }
+        let lastStart = haystack.count - needle.count
+        var idx = start
+        while idx <= lastStart {
+            var matched = true
+            for k in 0..<needle.count {
+                if haystack[idx + k] != needle[k] {
+                    matched = false
+                    break
+                }
+            }
+            if matched {
+                return idx + needle.count
+            }
+            idx += 1
+        }
+        return nil
+    }
+}
+
+// MARK: - Apple Messages Store (Read-Only ~/Library/Messages/chat.db)
+
+public struct AppleMessageChat: Codable, Equatable, Sendable, Identifiable {
+    public var id: Int64 { rowID }
+    public let rowID: Int64
+    public let guid: String
+    public let chatIdentifier: String
+    public let displayName: String
+    public let serviceName: String
+    public let isGroup: Bool
+    public let participants: [String]
+    public let lastMessageText: String?
+    public let lastMessageAtMs: Int64?
+    public let lastMessageFromMe: Bool
+    public let unreadCount: Int
+    public let deepLink: String?
+
+    public init(
+        rowID: Int64,
+        guid: String,
+        chatIdentifier: String,
+        displayName: String,
+        serviceName: String,
+        isGroup: Bool,
+        participants: [String],
+        lastMessageText: String?,
+        lastMessageAtMs: Int64?,
+        lastMessageFromMe: Bool,
+        unreadCount: Int,
+        deepLink: String?
+    ) {
+        self.rowID = rowID
+        self.guid = guid
+        self.chatIdentifier = chatIdentifier
+        self.displayName = displayName
+        self.serviceName = serviceName
+        self.isGroup = isGroup
+        self.participants = participants
+        self.lastMessageText = lastMessageText
+        self.lastMessageAtMs = lastMessageAtMs
+        self.lastMessageFromMe = lastMessageFromMe
+        self.unreadCount = unreadCount
+        self.deepLink = deepLink
+    }
+}
+
+public struct AppleMessageItem: Codable, Equatable, Sendable, Identifiable {
+    public var id: Int64 { rowID }
+    public let rowID: Int64
+    public let guid: String
+    public let chatRowID: Int64
+    public let chatGUID: String
+    public let chatIdentifier: String
+    public let sender: String
+    public let isFromMe: Bool
+    public let isRead: Bool
+    public let sentAtMs: Int64?
+    public let serviceName: String
+    public let text: String
+    public let deepLink: String?
+
+    public init(
+        rowID: Int64,
+        guid: String,
+        chatRowID: Int64,
+        chatGUID: String,
+        chatIdentifier: String,
+        sender: String,
+        isFromMe: Bool,
+        isRead: Bool,
+        sentAtMs: Int64?,
+        serviceName: String,
+        text: String,
+        deepLink: String?
+    ) {
+        self.rowID = rowID
+        self.guid = guid
+        self.chatRowID = chatRowID
+        self.chatGUID = chatGUID
+        self.chatIdentifier = chatIdentifier
+        self.sender = sender
+        self.isFromMe = isFromMe
+        self.isRead = isRead
+        self.sentAtMs = sentAtMs
+        self.serviceName = serviceName
+        self.text = text
+        self.deepLink = deepLink
+    }
+}
+
+public struct AppleMessagesStore: Sendable {
+    /// Apple Core Data epoch (`2001-01-01T00:00:00Z`) offset in seconds from Unix epoch (`1970-01-01T00:00:00Z`).
+    public static let appleEpochOffsetSeconds: Double = 978_307_200.0
+
+    public let databaseURL: URL
+
+    public init(databaseURL: URL) {
+        self.databaseURL = databaseURL
+    }
+
+    public static func defaultDatabaseURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory.appendingPathComponent("Library/Messages/chat.db")
+    }
+
+    public static func discoverDefault(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> AppleMessagesStore {
+        AppleMessagesStore(databaseURL: defaultDatabaseURL(homeDirectory: homeDirectory))
+    }
+
+    /// Converts Apple Messages timestamps (nanoseconds since 2001-01-01 on High Sierra+, or seconds on older stores)
+    /// into Unix epoch milliseconds.
+    public static func appleTimestampToUnixMs(_ raw: Int64?) -> Int64? {
+        guard let raw, raw != 0 else { return nil }
+        let seconds: Double
+        if raw.magnitude > 100_000_000_000 {
+            seconds = Double(raw) / 1_000_000_000.0
+        } else {
+            seconds = Double(raw)
+        }
+        return Int64((seconds + appleEpochOffsetSeconds) * 1000.0)
+    }
+
+    public func listChats(limit: Int = 25) throws -> [AppleMessageChat] {
+        let db = try ReadOnlySQLite.open(at: databaseURL)
+        defer { sqlite3_close(db) }
+
+        let cap = max(1, min(limit, 200))
+        let chatCols = ReadOnlySQLite.columnNames(db, table: "chat")
+        let msgCols = ReadOnlySQLite.columnNames(db, table: "message")
+
+        let hasStyle = chatCols.contains("style")
+        let hasDisplayName = chatCols.contains("display_name")
+        let hasServiceName = chatCols.contains("service_name")
+        let hasIsRead = msgCols.contains("is_read")
+        let hasAttributedBody = msgCols.contains("attributedbody")
+        let msgFilter = messageFilterSQL(columns: msgCols)
+
+        let styleExpr = hasStyle ? "COALESCE(c.style, 0)" : "0"
+        let displayNameExpr = hasDisplayName ? "c.display_name" : "NULL"
+        let serviceExpr = hasServiceName ? "COALESCE(c.service_name, 'iMessage')" : "'iMessage'"
+        let unreadCondition = hasIsRead ? "COALESCE(m.is_from_me, 0) = 0 AND COALESCE(m.is_read, 0) = 0" : "0"
+
+        let sql = """
+        SELECT
+            c.ROWID,
+            COALESCE(c.guid, CAST(c.ROWID AS TEXT)),
+            COALESCE(c.chat_identifier, ''),
+            \(displayNameExpr),
+            \(serviceExpr),
+            \(styleExpr),
+            (SELECT m.ROWID FROM message m
+             INNER JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+             WHERE cmj.chat_id = c.ROWID \(msgFilter)
+             ORDER BY m.date DESC, m.ROWID DESC LIMIT 1) AS last_msg_id,
+            (SELECT COUNT(*) FROM message m
+             INNER JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+             WHERE cmj.chat_id = c.ROWID AND \(unreadCondition) \(msgFilter)) AS unread_count
+        FROM chat c
+        ORDER BY COALESCE(
+            (SELECT MAX(m.date) FROM message m
+             INNER JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+             WHERE cmj.chat_id = c.ROWID \(msgFilter)),
+            0
+        ) DESC, c.ROWID DESC
+        LIMIT ?;
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw AppleStoreError.queryFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, Int64(cap))
+
+        struct RawChat {
+            let rowID: Int64
+            let guid: String
+            let chatIdentifier: String
+            let rawDisplayName: String?
+            let serviceName: String
+            let style: Int64
+            let lastMsgID: Int64?
+            let unreadCount: Int
+        }
+
+        var rows: [RawChat] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rowID = sqlite3_column_int64(stmt, 0)
+            let guid = ReadOnlySQLite.text(stmt, column: 1) ?? String(rowID)
+            let chatIdentifier = ReadOnlySQLite.text(stmt, column: 2) ?? ""
+            let rawDisplayName = ReadOnlySQLite.text(stmt, column: 3)
+            let serviceName = ReadOnlySQLite.text(stmt, column: 4) ?? "iMessage"
+            let style = ReadOnlySQLite.int64(stmt, column: 5) ?? 0
+            let lastMsgID = ReadOnlySQLite.int64(stmt, column: 6)
+            let unreadCount = Int(ReadOnlySQLite.int64(stmt, column: 7) ?? 0)
+            rows.append(RawChat(
+                rowID: rowID,
+                guid: guid,
+                chatIdentifier: chatIdentifier,
+                rawDisplayName: rawDisplayName,
+                serviceName: serviceName,
+                style: style,
+                lastMsgID: lastMsgID,
+                unreadCount: unreadCount
+            ))
+        }
+
+        var out: [AppleMessageChat] = []
+        out.reserveCapacity(rows.count)
+        for row in rows {
+            let participants = fetchParticipants(db: db, chatRowID: row.rowID)
+            let lastMsg = row.lastMsgID.flatMap { fetchLastMessageSummary(db: db, rowID: $0, hasAttributedBody: hasAttributedBody) }
+            let trimmedName = row.rawDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName: String
+            if let trimmedName, !trimmedName.isEmpty {
+                displayName = trimmedName
+            } else if !participants.isEmpty {
+                displayName = participants.joined(separator: ", ")
+            } else if !row.chatIdentifier.isEmpty {
+                displayName = row.chatIdentifier
+            } else {
+                displayName = row.guid
+            }
+            let isGroup = row.style == 43 || participants.count > 1 || row.guid.contains(";+;")
+            let link = MacDeepLink.messages(chatIdentifier: row.guid)?.absoluteString
+
+            out.append(AppleMessageChat(
+                rowID: row.rowID,
+                guid: row.guid,
+                chatIdentifier: row.chatIdentifier,
+                displayName: displayName,
+                serviceName: row.serviceName,
+                isGroup: isGroup,
+                participants: participants,
+                lastMessageText: lastMsg?.text,
+                lastMessageAtMs: lastMsg?.sentAtMs,
+                lastMessageFromMe: lastMsg?.isFromMe ?? false,
+                unreadCount: row.unreadCount,
+                deepLink: link
+            ))
+        }
+        return out
+    }
+
+    public func readHistory(chat: String, limit: Int = 30) throws -> [AppleMessageItem] {
+        let trimmedChat = chat.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChat.isEmpty else {
+            throw AppleStoreError.notFound("Apple Messages chat identifier is empty.")
+        }
+
+        let db = try ReadOnlySQLite.open(at: databaseURL)
+        defer { sqlite3_close(db) }
+
+        let cap = max(1, min(limit, 200))
+        let chatCols = ReadOnlySQLite.columnNames(db, table: "chat")
+        let msgCols = ReadOnlySQLite.columnNames(db, table: "message")
+        let hasChatService = chatCols.contains("service_name")
+        let chatServiceExpr = hasChatService ? "COALESCE(service_name, 'iMessage')" : "'iMessage'"
+
+        let resolveSQL = """
+        SELECT ROWID, COALESCE(guid, CAST(ROWID AS TEXT)), COALESCE(chat_identifier, ''), \(chatServiceExpr)
+        FROM chat
+        WHERE CAST(ROWID AS TEXT) = ? OR guid = ? OR chat_identifier = ?
+        LIMIT 1;
+        """
+        var resolveStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, resolveSQL, -1, &resolveStmt, nil) == SQLITE_OK, let resolveStmt else {
+            throw AppleStoreError.queryFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(resolveStmt) }
+        sqlite3_bind_text(resolveStmt, 1, trimmedChat, -1, sqliteTransient)
+        sqlite3_bind_text(resolveStmt, 2, trimmedChat, -1, sqliteTransient)
+        sqlite3_bind_text(resolveStmt, 3, trimmedChat, -1, sqliteTransient)
+
+        guard sqlite3_step(resolveStmt) == SQLITE_ROW else {
+            throw AppleStoreError.notFound("Apple Messages chat not found: \(trimmedChat)")
+        }
+
+        let chatRowID = sqlite3_column_int64(resolveStmt, 0)
+        let chatGUID = ReadOnlySQLite.text(resolveStmt, column: 1) ?? String(chatRowID)
+        let chatIdentifier = ReadOnlySQLite.text(resolveStmt, column: 2) ?? ""
+        let defaultService = ReadOnlySQLite.text(resolveStmt, column: 3) ?? "iMessage"
+
+        let hasAttributedBody = msgCols.contains("attributedbody")
+        let hasIsRead = msgCols.contains("is_read")
+        let hasMsgService = msgCols.contains("service")
+        let msgFilter = messageFilterSQL(columns: msgCols)
+
+        let bodyExpr = hasAttributedBody ? "m.attributedBody" : "NULL"
+        let readExpr = hasIsRead ? "COALESCE(m.is_read, 0)" : "0"
+        let serviceExpr = hasMsgService ? "COALESCE(m.service, ?)" : "?"
+
+        let historySQL = """
+        SELECT
+            m.ROWID,
+            COALESCE(m.guid, CAST(m.ROWID AS TEXT)),
+            m.text,
+            \(bodyExpr),
+            m.date,
+            COALESCE(m.is_from_me, 0),
+            \(readExpr),
+            \(serviceExpr),
+            h.id
+        FROM message m
+        INNER JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+        LEFT JOIN handle h ON m.handle_id = h.ROWID
+        WHERE cmj.chat_id = ? \(msgFilter)
+        ORDER BY m.date DESC, m.ROWID DESC
+        LIMIT ?;
+        """
+
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, historySQL, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw AppleStoreError.queryFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, defaultService, -1, sqliteTransient)
+        sqlite3_bind_int64(stmt, 2, chatRowID)
+        sqlite3_bind_int64(stmt, 3, Int64(cap))
+
+        let link = MacDeepLink.messages(chatIdentifier: chatGUID)?.absoluteString
+        var items: [AppleMessageItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let rowID = sqlite3_column_int64(stmt, 0)
+            let guid = ReadOnlySQLite.text(stmt, column: 1) ?? String(rowID)
+            let rawText = ReadOnlySQLite.text(stmt, column: 2)
+            let blob = ReadOnlySQLite.blob(stmt, column: 3)
+            let rawDate = ReadOnlySQLite.int64(stmt, column: 4)
+            let isFromMe = (ReadOnlySQLite.int64(stmt, column: 5) ?? 0) != 0
+            let isReadFlag = (ReadOnlySQLite.int64(stmt, column: 6) ?? 0) != 0
+            let serviceName = ReadOnlySQLite.text(stmt, column: 7) ?? defaultService
+            let handleID = ReadOnlySQLite.text(stmt, column: 8)
+
+            let text = Self.extractMessageText(text: rawText, attributedBody: blob) ?? ""
+            let sender = isFromMe ? "me" : (handleID ?? (chatIdentifier.isEmpty ? chatGUID : chatIdentifier))
+
+            items.append(AppleMessageItem(
+                rowID: rowID,
+                guid: guid,
+                chatRowID: chatRowID,
+                chatGUID: chatGUID,
+                chatIdentifier: chatIdentifier,
+                sender: sender,
+                isFromMe: isFromMe,
+                isRead: isFromMe || isReadFlag,
+                sentAtMs: Self.appleTimestampToUnixMs(rawDate),
+                serviceName: serviceName,
+                text: text,
+                deepLink: link
+            ))
+        }
+        return items
+    }
+
+    public static func extractMessageText(text: String?, attributedBody: Data?) -> String? {
+        if let text, let cleaned = AppleAttributedBodyDecoder.cleanMessageText(text) {
+            return cleaned
+        }
+        if let attributedBody, let decoded = AppleAttributedBodyDecoder.decodeText(from: attributedBody) {
+            return decoded
+        }
+        return nil
+    }
+
+    private func messageFilterSQL(columns: Set<String>) -> String {
+        var clauses: [String] = []
+        if columns.contains("item_type") {
+            clauses.append("COALESCE(m.item_type, 0) = 0")
+        }
+        if columns.contains("associated_message_type") {
+            clauses.append("COALESCE(m.associated_message_type, 0) = 0")
+        }
+        guard !clauses.isEmpty else { return "" }
+        return "AND " + clauses.joined(separator: " AND ")
+    }
+
+    private func fetchParticipants(db: OpaquePointer, chatRowID: Int64) -> [String] {
+        guard ReadOnlySQLite.tableExists(db, name: "chat_handle_join"),
+              ReadOnlySQLite.tableExists(db, name: "handle")
+        else {
+            return []
+        }
+        let sql = """
+        SELECT h.id
+        FROM handle h
+        INNER JOIN chat_handle_join chj ON chj.handle_id = h.ROWID
+        WHERE chj.chat_id = ?
+        ORDER BY h.ROWID ASC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, chatRowID)
+
+        var out: [String] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let handle = ReadOnlySQLite.text(stmt, column: 0), !handle.isEmpty, !out.contains(handle) {
+                out.append(handle)
+            }
+        }
+        return out
+    }
+
+    private func fetchLastMessageSummary(
+        db: OpaquePointer,
+        rowID: Int64,
+        hasAttributedBody: Bool
+    ) -> (text: String?, sentAtMs: Int64?, isFromMe: Bool)? {
+        let bodyExpr = hasAttributedBody ? "attributedBody" : "NULL"
+        let sql = "SELECT text, \(bodyExpr), date, COALESCE(is_from_me, 0) FROM message WHERE ROWID = ? LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, rowID)
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            return nil
+        }
+        let rawText = ReadOnlySQLite.text(stmt, column: 0)
+        let blob = ReadOnlySQLite.blob(stmt, column: 1)
+        let rawDate = ReadOnlySQLite.int64(stmt, column: 2)
+        let isFromMe = (ReadOnlySQLite.int64(stmt, column: 3) ?? 0) != 0
+        return (
+            text: Self.extractMessageText(text: rawText, attributedBody: blob),
+            sentAtMs: Self.appleTimestampToUnixMs(rawDate),
+            isFromMe: isFromMe
+        )
+    }
+}
+
+// MARK: - Apple Reminders & Action DTOs (Shared Contract)
+
+public struct AppleReminderDTO: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let list: String
+    public let notes: String?
+    public let dueISO: String?
+    public let dueAtMs: Int64?
+    public let priority: Int
+    public let isCompleted: Bool
+    public let completedAtMs: Int64?
+    public let deepLink: String?
+
+    public init(
+        id: String,
+        title: String,
+        list: String,
+        notes: String?,
+        dueISO: String?,
+        dueAtMs: Int64?,
+        priority: Int,
+        isCompleted: Bool,
+        completedAtMs: Int64?,
+        deepLink: String?
+    ) {
+        self.id = id
+        self.title = title
+        self.list = list
+        self.notes = notes
+        self.dueISO = dueISO
+        self.dueAtMs = dueAtMs
+        self.priority = priority
+        self.isCompleted = isCompleted
+        self.completedAtMs = completedAtMs
+        self.deepLink = deepLink
+    }
+}
+
+public struct AppleReminderActionResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let action: String
+    public let id: String
+    public let isCompleted: Bool
+    public let reminder: AppleReminderDTO?
+
+    public init(
+        ok: Bool,
+        action: String,
+        id: String,
+        isCompleted: Bool,
+        reminder: AppleReminderDTO?
+    ) {
+        self.ok = ok
+        self.action = action
+        self.id = id
+        self.isCompleted = isCompleted
+        self.reminder = reminder
+    }
+}
+
+public struct AppleActionResult: Codable, Equatable, Sendable {
+    public let ok: Bool
+    public let action: String
+    public let target: String
+    public let detail: String?
+
+    public init(ok: Bool, action: String, target: String, detail: String?) {
+        self.ok = ok
+        self.action = action
+        self.target = target
+        self.detail = detail
+    }
+}
+
+// MARK: - Doctor CLI Allowlist (Zero Unofficial 3rd-Party Mac Wrappers)
+
+public enum AppleDoctorCatalog {
+    /// Core Ghost daemons + built-in macOS CLIs + official upstream optional CLIs checked by `ghost-apple doctor`.
+    public static let checkedTools: [String] = [
+        "ghostd",
+        "for-youd",
+        "litert-lm",
+        "shortcuts",
+        "mdfind",
+        "gwscli",
+        "gh",
+        "hey",
+    ]
+}

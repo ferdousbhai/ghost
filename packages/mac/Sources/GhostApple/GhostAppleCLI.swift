@@ -157,8 +157,10 @@ enum ProcessRunner {
 struct GhostAppleCLI {
     static let valueOptions: Set<String> = [
         "--limit", "--mailbox", "--to", "--subject", "--body",
+        "--chat", "--text",
         "--days", "--title", "--start", "--end", "--calendar", "--notes",
-        "--folder", "--dir"
+        "--list", "--due", "--priority",
+        "--folder"
     ]
 
     static func main() async {
@@ -177,14 +179,16 @@ struct GhostAppleCLI {
             switch command {
             case "mail":
                 try AppleMailBridge.run(subargs: rest, parsed: parsed)
+            case "messages":
+                try AppleMessagesBridge.run(subargs: rest, parsed: parsed)
             case "calendar":
                 try await AppleCalendarBridge.run(subargs: rest, parsed: parsed)
+            case "reminders":
+                try await AppleRemindersBridge.run(subargs: rest, parsed: parsed)
             case "notes":
                 try AppleNotesBridge.run(subargs: rest, parsed: parsed)
             case "contacts":
                 try await AppleContactsBridge.run(subargs: rest, parsed: parsed)
-            case "spotlight":
-                try AppleSpotlightBridge.run(subargs: rest, parsed: parsed)
             case "doctor":
                 try AppleDoctor.run(parsed: parsed)
             default:
@@ -209,10 +213,22 @@ struct GhostAppleCLI {
           ghost-apple mail trash <message-id> [--json]
           ghost-apple mail open <message-id> [--json]
 
+          ghost-apple messages chats [--limit N] [--json]
+          ghost-apple messages history --chat <id> [--limit N] [--json]
+          ghost-apple messages send --to <handle-or-chat> --text <msg> [--json]
+          ghost-apple messages open <chat-id> [--json]
+
           ghost-apple calendar list [--days N] [--json]
           ghost-apple calendar today [--json]
           ghost-apple calendar create --title <t> --start <iso8601> [--end <iso8601>] [--calendar <name>] [--notes <text>] [--json]
           ghost-apple calendar open <event-id> [--json]
+
+          ghost-apple reminders list [--all] [--list <name>] [--json]
+          ghost-apple reminders today [--json]
+          ghost-apple reminders add --title <t> [--list <name>] [--due <iso8601>] [--notes <text>] [--priority <0-9>] [--json]
+          ghost-apple reminders complete <id> [--json]
+          ghost-apple reminders uncomplete <id> [--json]
+          ghost-apple reminders open <id> [--json]
 
           ghost-apple notes list [--limit N] [--folder <name>] [--json]
           ghost-apple notes search <query> [--limit N] [--json]
@@ -221,7 +237,6 @@ struct GhostAppleCLI {
           ghost-apple notes open <identifier> [--json]
 
           ghost-apple contacts search <query> [--limit N] [--json]
-          ghost-apple spotlight <query> [--dir <path>] [--limit N] [--json]
           ghost-apple doctor [--json]
         """)
     }
