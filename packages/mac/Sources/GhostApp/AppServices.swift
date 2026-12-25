@@ -135,7 +135,7 @@ public enum LaunchAgentService {
         AgentDescriptor(
             title: "LiteRT-LM ANE Server",
             plistName: "\(LaunchdPlists.litertLMLabel).plist",
-            summary: "Loopback 127.0.0.1:9379 with --backend npu"
+            summary: "Loopback 127.0.0.1:9379 (~/.litert-lm/config.json)"
         ),
         AgentDescriptor(
             title: "Daily Review (09:00)",

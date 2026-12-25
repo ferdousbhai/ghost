@@ -12,8 +12,6 @@
 		<string>127.0.0.1</string>
 		<string>--port</string>
 		<string>9379</string>
-		<string>--backend</string>
-		<string>npu</string>
 	</array>
 	<key>KeepAlive</key>
 	<true/>

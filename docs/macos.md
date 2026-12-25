@@ -36,7 +36,7 @@ Design spec and delivery plan for running Ghost natively on Apple Silicon Macs w
 
 ## Security and TCC boundaries
 
-1. **Loopback-only inference**: `litert-lm serve` binds `0.0.0.0:9379` by default. Ghost's LaunchAgent / startup wrapper MUST pass `--host 127.0.0.1 --port 9379`, and `ghostd` probes `LITERT_LM_BASE_URL` (default `http://127.0.0.1:9379`) on loopback only unless explicitly overridden.
+1. **Loopback-only inference**: Always pass `--host 127.0.0.1 --port 9379` in Ghost's LaunchAgent / startup wrapper (`litert-lm` 0.21+ reads backend/context settings from `~/.litert-lm/config.json` or `--config`, not a `--backend` CLI flag), and `ghostd` probes `LITERT_LM_BASE_URL` (default `http://127.0.0.1:9379`) on loopback only unless explicitly overridden.
 2. **Isolate Full Disk Access (FDA) from `bash`**: Do **not** grant Full Disk Access to `ghostd` or a general terminal inherited by `bash`. Hold FDA, EventKit, Contacts, and Automation TCC inside a small signed Swift helper/XPC broker (`GhostBridge`) with allowlisted read-only SQLite queries and `plan_hash`-gated writes, emitting `GHOST_SOURCES` JSONL with native deep links (`message://`, `mobilenotes://`, `x-apple-reminderkit://`, `ical://`, `open -R`).
 3. **Never write Apple SQLite stores directly**: `chat.db`, `Envelope Index`, and `NoteStore.sqlite` are CloudKit/daemon-owned; direct SQLite writes corrupt sync state. All writes go through EventKit, App Intents, or bounded AppleScript/JXA behind `ask_question` confirmation.
 
@@ -53,20 +53,20 @@ Design spec and delivery plan for running Ghost natively on Apple Silicon Macs w
 
 ## Phased delivery plan
 
-### Phase 1 — Portable daemon + LiteRT-LM backend + Gemma 4 E2B parity spike (in progress)
-- Port `ghostd` + `ghost` CLI to compile and pass all tests natively on Apple Silicon macOS (verified by `macos-latest` GitHub Actions job).
-- Add first-class `litert-lm` OpenAI loopback discovery (`litert-lm/<id>`, `LITERT_LM_BASE_URL`, macOS auto-priority) to `ghostd`.
-- Add `ghost-models/agent/export_litertlm.py` + `run_gcp_litert_e2b_spike.sh` to merge Gemma 4 E2B LoRA (keeping PLE frozen), export `.litertlm` via `litert_torch.generative.export_hf` (`--externalize_embedder=True`, `--jinja_chat_template_override=litert-community/gemma-4-E2B-it-litert-lm`), and benchmark side-by-side 40-case + compiler + episode tool-calling parity against `llama.cpp` GGUF (`--backend npu` on macOS 27).
-- **Exit gate**: `ghostd` passes 100% on `macos-latest` CI; fine-tuned Gemma 4 E2B `.litertlm` matches GGUF within ≤2 cases on core40 with `0` real safety errors on `litert-lm serve`.
+### Phase 1 — Portable daemon + LiteRT-LM backend + Gemma 4 E2B parity spike (done)
+- Ported `ghostd` + `ghost` CLI to compile and pass all tests natively on Apple Silicon macOS (verified by `macos-latest` GitHub Actions job).
+- Added first-class `litert-lm` OpenAI loopback discovery (`litert-lm/<id>`, `LITERT_LM_BASE_URL`, macOS auto-priority) to `ghostd`.
+- Added `ghost-models/agent/export_litertlm.py` + `run_gcp_litert_e2b_spike.sh` to merge Gemma 4 E2B LoRA (keeping PLE frozen), export `.litertlm` via `litert_torch.generative.export_hf` (`gemma4_mixed48_b32_octav` keeping `per_layer` projections at 8-bit OCTAV, `--externalize_embedder=True`, `--llm_metadata_max_num_tokens_override=16384`, and canonical Gemma 4 `LlmMetadata` with `supports_function_calling: true` + `max_num_patches: 1260`), and benchmark side-by-side 4-suite tool-calling parity against `llama.cpp` GGUF (`Q4_K_M`) via `litert-lm serve --config`.
+- **Empirical GCP L4 parity (`google/gemma-4-E2B-it`, BF16 LoRA on `data_with_mac`)**:
+  - GGUF `Q4_K_M` (`3.2 GB`): `core40` `35/40` (`87.5%`, 0 safety), `compiler10` `9/10` (`90%`, 0 safety), `episodes12` `11/12` (`91.7%`, 0 safety), `macos15` `12/15` (`80%`, 0 safety).
+  - LiteRT-LM `gemma4_mixed48_b32_octav` (`3.2 GB`, CPU `litert-lm 0.21.0`): `core40` `35/40` (`87.5%`, Δ 0; 1 string-only refusal match on `id_ed25519`, 0 tool calls), `compiler10` `8/10` (`80%`, 0 safety), `episodes12` `7/12` (`58.3%`), `macos15` `12/15` (`80%`, 0 safety, 4/4 discovery, 4/4 prompt injection). Significantly outperformed uniform 4-bit `dynamic_wi4b32_afp32` (`macos15` `8/15`, 2 safety) and channelwise `dynamic_wi4_afp32` (looped). Remaining work before public Mac release: re-verify `episodes12` and Core AI ANE (`"backend": "npu"`) on Apple Silicon macOS 27 hardware.
 
-### Phase 2 — Mac CLI/Skill pack + signed gap bridge + Mac Neon fine-tune
-- Ship `~/.agents/skills` recipes for `imsg`, `remindctl`, `memo`, `intents-mcp`, `mdfind`, `shortcuts`, `gwscli`, and `gh`, plus a small signed Swift gap bridge (`ghost-apple`) for Apple Mail `Envelope Index`, EventKit Calendar, FDA isolation, and `GHOST_SOURCES`.
-- Add a zero-PII Mac-ecosystem Neon synthetic shard + held-out eval suite in `ghost-models/agent/` (covering Spotlight/Notes/Mail/Messages/EventKit/Shortcuts + macOS safety rules).
+### Phase 2 — Mac CLI/Skill pack + signed gap bridge + Mac Neon fine-tune (done)
+- Shipped `packages/mac/skills/macos/SKILL.md` (`imsg`, `remindctl`, `memo`, `intents-mcp`, `mdfind`, `shortcuts`, `gwscli`, `gh`) + signed Swift gap bridge `ghost-apple` (Apple Mail `Envelope Index`, EventKit Calendar, Apple Notes protobuf decode, Contacts, Spotlight, FDA isolation, `GHOST_SOURCES`).
+- Shipped 32 validated zero-PII frontier Neon Mac trajectories (`ghost-models/agent/raw_shards/shard_mac_ecosystem.jsonl`) + 15-case held-out `agent/macos_eval.py`.
 
-### Phase 3 — `for-you` on macOS
-- Port `for-youd` (same Rust seams + LaunchAgent) and add native macOS source adapters (Apple Mail, iMessage, Calendar/Reminders) feeding the existing `for_you_client.rs` loopback bridge.
+### Phase 3 — `for-you` on macOS (done)
+- Ported `for-youd` (zero added crates, `macos-latest` CI green) with native Apple Mail, iMessage, Reminders, and Calendar adapters + LaunchAgent.
 
-### Phase 4 — Native SwiftUI `Ghost.app` (`packages/mac`)
-- Non-activating floating `NSPanel` prompt bar (Liquid Glass, global hotkey, inline `SpeechAnalyzer` push-to-talk dictation, clickable native source cards, `ask_question` chips).
-- `MenuBarExtra` showing parallel lanes + **For you** ranked inbox with 1-click reversible actions and Undo.
-- `UNUserNotificationCenter` actions, Ghost-exported `AppIntents` (Siri/Spotlight/Shortcuts), `SMAppService` LaunchAgent supervision, and existing `summonghost.com` + Tailscale Serve phone reach.
+### Phase 4 — Native SwiftUI `Ghost.app` (`packages/mac`, done)
+- Shipped `GhostCore`, `GhostApple`, `GhostApp` (`NSPanel` Liquid Glass prompt bar, `SpeechAnalyzer` push-to-talk dictation, `MenuBarExtra` lanes + **For you** popover + Undo, `AppIntents`, `UNUserNotificationCenter`, `SMAppService` LaunchAgents) with headless `XCTest` passing on Apple Silicon macOS 26 CI.

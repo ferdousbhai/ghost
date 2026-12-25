@@ -51,21 +51,27 @@ public enum LaunchdPlists {
         return try serializeXML(dict)
     }
 
-    /// Generates `com.ferdousbhai.litert-lm.plist`, strictly binding loopback (`127.0.0.1:9379`) on the Apple Neural Engine (`--backend npu`).
+    /// Generates `com.ferdousbhai.litert-lm.plist`, strictly binding loopback (`127.0.0.1:9379`).
+    /// Backend selection (`npu`, `gpu`, or `cpu`) is configured in `~/.litert-lm/config.json` (or `--config <path>`),
+    /// because `litert-lm serve` (0.21+) takes `--config` rather than a `--backend` CLI flag.
     public static func litertLMPlist(
         binaryPath: String = "/opt/homebrew/bin/litert-lm",
         port: UInt16 = 9379,
+        configPath: String? = nil,
         logDirectory: String = "/tmp"
     ) throws -> Data {
+        var args = [
+            binaryPath,
+            "serve",
+            "--host", "127.0.0.1",
+            "--port", String(port),
+        ]
+        if let configPath, !configPath.isEmpty {
+            args.append(contentsOf: ["--config", configPath])
+        }
         let dict: [String: Any] = [
             "Label": litertLMLabel,
-            "ProgramArguments": [
-                binaryPath,
-                "serve",
-                "--host", "127.0.0.1",
-                "--port", String(port),
-                "--backend", "npu",
-            ],
+            "ProgramArguments": args,
             "RunAtLoad": true,
             "KeepAlive": true,
             "ProcessType": "Background",
@@ -73,6 +79,34 @@ public enum LaunchdPlists {
             "StandardErrorPath": "\(logDirectory)/litert-lm.err.log",
         ]
         return try serializeXML(dict)
+    }
+
+    /// Generates a `~/.litert-lm/config.json` payload matching `litert-lm` 0.21+ `config_schema.json`.
+    public static func litertLMConfigJSON(
+        backend: String = "npu",
+        maxNumTokens: Int = 16384,
+        thinking: Bool = false,
+        enableMetalResidencySet: Bool? = nil
+    ) throws -> Data {
+        let normalized = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard ["npu", "gpu", "cpu"].contains(normalized) else {
+            throw LaunchdValidationError.invalidPlist("Unsupported litert-lm backend: \(backend)")
+        }
+        guard maxNumTokens > 0 else {
+            throw LaunchdValidationError.invalidPlist("max_num_tokens must be positive: \(maxNumTokens)")
+        }
+        var defaults: [String: Any] = [
+            "backend": normalized,
+            "max_num_tokens": maxNumTokens,
+            "thinking": thinking,
+        ]
+        if let enableMetalResidencySet {
+            defaults["gpu_enable_metal_residency_set"] = enableMetalResidencySet
+        }
+        return try JSONSerialization.data(
+            withJSONObject: ["default": defaults],
+            options: [.prettyPrinted, .sortedKeys]
+        )
     }
 
     /// Generates `com.ferdousbhai.ghost-review.plist` scheduled daily at 09:00 local time.
@@ -123,11 +157,18 @@ public enum LaunchdPlists {
         let keepAlive = (dict["KeepAlive"] as? Bool) ?? false
         let runAtLoad = (dict["RunAtLoad"] as? Bool) ?? false
 
-        // Security invariant: litert-lm serve binds 0.0.0.0 by default and MUST explicitly bind loopback.
+        // Security & CLI invariants for litert-lm serve:
+        // 1. Always explicitly pass loopback `--host 127.0.0.1`.
+        // 2. Reject invalid `--backend` flag (litert-lm 0.21+ configures backend via config.json).
         let isLiteRTLM = label.contains("litert-lm")
             || args.first?.lowercased().hasSuffix("litert-lm") == true
         if isLiteRTLM {
             try validateLoopbackHost(in: args)
+            if args.contains(where: { $0 == "--backend" || $0.hasPrefix("--backend=") }) {
+                throw LaunchdValidationError.invalidPlist(
+                    "litert-lm serve does not accept --backend; configure backend in ~/.litert-lm/config.json or pass --config."
+                )
+            }
         }
 
         var calHour: Int?

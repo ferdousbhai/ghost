@@ -10,13 +10,21 @@ final class LaunchdPlistsTests: XCTestCase {
         XCTAssertTrue(ghostdReport.keepAlive)
         XCTAssertTrue(ghostdReport.runAtLoad)
 
-        let litertData = try LaunchdPlists.litertLMPlist()
+        let litertData = try LaunchdPlists.litertLMPlist(configPath: "/Users/alice/.litert-lm/config.json")
         let litertReport = try LaunchdPlists.validate(data: litertData)
         XCTAssertEqual(litertReport.label, LaunchdPlists.litertLMLabel)
         XCTAssertTrue(litertReport.programArguments.contains("127.0.0.1"))
         XCTAssertTrue(litertReport.programArguments.contains("9379"))
-        XCTAssertTrue(litertReport.programArguments.contains("npu"))
+        XCTAssertTrue(litertReport.programArguments.contains("--config"))
+        XCTAssertFalse(litertReport.programArguments.contains("--backend"))
         XCTAssertFalse(litertReport.programArguments.contains("0.0.0.0"))
+
+        let cfgData = try LaunchdPlists.litertLMConfigJSON(backend: "npu", maxNumTokens: 16384, thinking: false)
+        let cfgObj = try XCTUnwrap(JSONSerialization.jsonObject(with: cfgData) as? [String: Any])
+        let defObj = try XCTUnwrap(cfgObj["default"] as? [String: Any])
+        XCTAssertEqual(defObj["backend"] as? String, "npu")
+        XCTAssertEqual(defObj["max_num_tokens"] as? Int, 16384)
+        XCTAssertEqual(defObj["thinking"] as? Bool, false)
 
         let reviewData = try LaunchdPlists.ghostReviewPlist()
         let reviewReport = try LaunchdPlists.validate(data: reviewData)
@@ -29,7 +37,7 @@ final class LaunchdPlistsTests: XCTestCase {
     func testLiteRTLMValidatorRejectsWildcardOrMissingHost() throws {
         let wildcardDict: [String: Any] = [
             "Label": LaunchdPlists.litertLMLabel,
-            "ProgramArguments": ["/opt/homebrew/bin/litert-lm", "serve", "--host", "0.0.0.0", "--port", "9379", "--backend", "npu"],
+            "ProgramArguments": ["/opt/homebrew/bin/litert-lm", "serve", "--host", "0.0.0.0", "--port", "9379"],
             "KeepAlive": true,
             "RunAtLoad": true,
         ]
@@ -42,7 +50,7 @@ final class LaunchdPlistsTests: XCTestCase {
 
         let missingHostDict: [String: Any] = [
             "Label": LaunchdPlists.litertLMLabel,
-            "ProgramArguments": ["/opt/homebrew/bin/litert-lm", "serve", "--port", "9379", "--backend", "npu"],
+            "ProgramArguments": ["/opt/homebrew/bin/litert-lm", "serve", "--port", "9379"],
             "KeepAlive": true,
             "RunAtLoad": true,
         ]
@@ -50,6 +58,18 @@ final class LaunchdPlistsTests: XCTestCase {
         XCTAssertThrowsError(try LaunchdPlists.validate(data: missingHostData)) { error in
             guard case LaunchdValidationError.insecureBindAddress = error else {
                 return XCTFail("Expected insecureBindAddress when --host omitted, got \(error)")
+            }
+        }
+
+        let invalidBackendFlagDict: [String: Any] = [
+            "Label": LaunchdPlists.litertLMLabel,
+            "ProgramArguments": ["/opt/homebrew/bin/litert-lm", "serve", "--host", "127.0.0.1", "--port", "9379", "--backend", "npu"],
+            "KeepAlive": true,
+        ]
+        let invalidBackendData = try PropertyListSerialization.data(fromPropertyList: invalidBackendFlagDict, format: .xml, options: 0)
+        XCTAssertThrowsError(try LaunchdPlists.validate(data: invalidBackendData)) { error in
+            guard case LaunchdValidationError.invalidPlist = error else {
+                return XCTFail("Expected invalidPlist when deprecated --backend flag is passed, got \(error)")
             }
         }
 
@@ -102,12 +122,20 @@ final class LaunchdPlistsTests: XCTestCase {
             let report = try LaunchdPlists.validate(data: data)
             if fileName.contains("litert-lm") {
                 XCTAssertTrue(report.programArguments.contains("127.0.0.1"))
-                XCTAssertTrue(report.programArguments.contains("npu"))
+                XCTAssertFalse(report.programArguments.contains("--backend"))
             }
             if fileName.contains("ghost-review") {
                 XCTAssertEqual(report.calendarHour, 9)
                 XCTAssertEqual(report.calendarMinute, 0)
             }
         }
+
+        let cfgURL = launchdDir.appendingPathComponent("litert-lm.config.json")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cfgURL.path), "Missing \(cfgURL.path)")
+        let cfgData = try Data(contentsOf: cfgURL)
+        let cfgObj = try XCTUnwrap(JSONSerialization.jsonObject(with: cfgData) as? [String: Any])
+        let defObj = try XCTUnwrap(cfgObj["default"] as? [String: Any])
+        XCTAssertEqual(defObj["backend"] as? String, "npu")
+        XCTAssertEqual(defObj["max_num_tokens"] as? Int, 16384)
     }
 }

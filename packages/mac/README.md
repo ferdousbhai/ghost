@@ -46,13 +46,14 @@ Isolate Full Disk Access away from `ghostd` and interactive shells:
 Three ready-to-install LaunchAgent templates ship in `contrib/launchd/`:
 
 - `com.ferdousbhai.ghostd.plist` — runs `ghostd` on `127.0.0.1:7717` with `LITERT_LM_BASE_URL=http://127.0.0.1:9379`.
-- `com.ferdousbhai.litert-lm.plist` — runs `litert-lm serve --host 127.0.0.1 --port 9379 --backend npu` (strictly loopback-bound, never `0.0.0.0`).
+- `com.ferdousbhai.litert-lm.plist` — runs `litert-lm serve --host 127.0.0.1 --port 9379` (strictly loopback-bound, reading `~/.litert-lm/config.json` from `contrib/launchd/litert-lm.config.json` for backend selection such as `"backend": "npu"`).
 - `com.ferdousbhai.ghost-review.plist` — runs daily review at `09:00` local time.
 
 Install into `~/Library/LaunchAgents/`:
 
 ```sh
-mkdir -p ~/Library/LaunchAgents
+mkdir -p ~/Library/LaunchAgents ~/.litert-lm
+cp contrib/launchd/litert-lm.config.json ~/.litert-lm/config.json
 cp contrib/launchd/com.ferdousbhai.ghostd.plist ~/Library/LaunchAgents/
 cp contrib/launchd/com.ferdousbhai.litert-lm.plist ~/Library/LaunchAgents/
 cp contrib/launchd/com.ferdousbhai.ghost-review.plist ~/Library/LaunchAgents/
