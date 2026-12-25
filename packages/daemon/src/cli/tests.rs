@@ -761,10 +761,6 @@ fn refuses_another_verbs_flag_on_a_verb_whose_usage_does_not_list_it() {
 fn refuses_a_missing_or_malformed_input_file_before_asking_the_daemon_anything() {
     let daemon = fake(|_, responder| unexpected(responder));
     let missing = daemon.dir.join("missing.json").display().to_string();
-    let malformed = daemon.dir.join("malformed.json").display().to_string();
-    std::fs::write(&malformed, "{ not json").unwrap();
-    let decide = daemon.run(&["decide", "--spec", &malformed]);
-    assert_eq!((decide.code, decide.stderr), (2, format!("ghost: {malformed} is not valid JSON\n")));
     let instructions = daemon.run(&["instructions", "set", &missing]);
     assert_eq!((instructions.code, instructions.stderr), (2, format!("ghost: Cannot read {missing}: No such file or directory (os error 2)\n")));
     assert!(daemon.seen().is_empty());
@@ -1887,7 +1883,7 @@ fn what_the_model_was_asked_is_one_line_with_the_cached_share_and_the_cost() {
 }
 
 #[test]
-fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
+fn decide_cli_manages_decision_model_and_rejects_retired_classification_flags() {
     let daemon = fake(|request, responder| match request.line().as_str() {
         "GET /api/ghost" => responder.json(
             200,
@@ -1914,35 +1910,6 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
                 responder.json(200, &json!({ "decisionModel": { "where": "cloud", "name": "Gemini Decision 2", "chosen": model } }))
             }
         }
-        "POST /api/decide" => {
-            let body = request.body.as_ref().unwrap();
-            if let Some(items) = body.get("items").and_then(Value::as_array) {
-                let results: Vec<Value> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        let choice = if i == 0 { "archive" } else { "handle" };
-                        json!({
-                            "ok": true,
-                            "answers": { "answer": { "type": "choice", "choice": choice, "probabilities": { "archive": 0.9, "handle": 0.1 }, "confidence": 0.9 } }
-                        })
-                    })
-                    .collect();
-                responder.json(200, &json!({ "model": "google/gemini-decision-2", "where": "cloud", "results": results, "usage": { "input": 40, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.000004 } }))
-            } else {
-                responder.json(
-                    200,
-                    &json!({
-                        "model": "google/gemini-decision-2",
-                        "where": "cloud",
-                        "answers": {
-                            "answer": { "type": "choice", "choice": "spam", "probabilities": { "spam": 0.96, "handle": 0.04 }, "confidence": 0.96 }
-                        },
-                        "usage": { "input": 25, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0000025 }
-                    }),
-                )
-            }
-        }
         _ => unexpected(responder),
     });
 
@@ -1963,59 +1930,11 @@ fn decide_cli_manages_decision_model_and_runs_single_batch_and_spec() {
     assert_eq!(reset.code, 0);
     assert!(reset.stdout.contains("No decision model"));
 
-    // Single inline choice via --state.
-    let single = daemon.run(&[
-        "decide",
-        "--question",
-        "How to handle?",
-        "--choice",
-        "handle=Needs reply",
-        "--choice",
-        "spam=Unsolicited promo",
-        "--state",
-        r#"{"subject":"Win a prize!"}"#,
-    ]);
-    assert_eq!((single.code, single.stdout.as_str()), (0, "answer: spam (96%)\n"), "{}", single.stderr);
-    let single_q = daemon.run(&[
-        "decide",
-        "-q",
-        "--question",
-        "How to handle?",
-        "--choice",
-        "handle=Needs reply",
-        "--choice",
-        "spam=Unsolicited promo",
-        "--state",
-        r#"{"subject":"Win a prize!"}"#,
-    ]);
-    assert_eq!((single_q.code, single_q.stdout.as_str()), (0, "spam\n"));
-
-    // Batch JSONL on stdin.
-    let batch_q = run_with(
-        &["decide", "--batch", "-q", "--question", "How to handle?", "--choice", "archive=Newsletter", "--choice", "handle=Reply"],
-        &daemon.env,
-        &daemon.dir,
-        piped("{\"subject\":\"Digest\"}\n{\"subject\":\"Can we meet?\"}\n"),
-    );
-    assert_eq!((batch_q.code, batch_q.stdout.as_str()), (0, "archive\nhandle\n"), "{}", batch_q.stderr);
-
-    // Spec file mode.
-    let spec_file = daemon.dir.join("spec.json");
-    std::fs::write(
-        &spec_file,
-        json!({
-            "questions": {
-                "answer": { "type": "choice", "instructions": "Pick", "criteria": { "spam": "Junk", "handle": "Keep" } }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let via_spec = run_with(&["decide", "--spec", spec_file.to_str().unwrap(), "-q"], &daemon.env, &daemon.dir, piped(r#"{"subject":"Promo"}"#));
-    assert_eq!((via_spec.code, via_spec.stdout.as_str()), (0, "spam\n"), "{}", via_spec.stderr);
-
-    // Validation errors fail offline with exit 2.
-    assert_eq!(daemon.run(&["decide", "--question", "Pick?", "--choice", "only=one"]).code, 2);
+    // Retired ad-hoc classification flags and invalid usage fail offline with exit 2.
+    assert_eq!(daemon.run(&["decide"]).code, 2);
+    assert_eq!(daemon.run(&["decide", "--batch"]).code, 2);
+    assert_eq!(daemon.run(&["decide", "--spec", "spec.json"]).code, 2);
+    assert_eq!(daemon.run(&["decide", "--question", "Pick?", "--choice", "a=1", "--choice", "b=2", "--state", "{}"]).code, 2);
     assert_eq!(daemon.run(&["decide", "model", "bad"]).code, 2);
     assert_eq!(daemon.run(&["decide", "--overrides-only"]).code, 2);
     assert_eq!(daemon.run(&["decide", "model", "--clear"]).code, 2);
@@ -2284,13 +2203,14 @@ fn setup_cli_reports_status_plans_configures_google_decision_and_removes_local_o
     assert!(parsed["hardware"]["ramGib"].as_f64().is_some());
     assert!(parsed["recommended"]["decision"]["id"].is_string());
 
-    // `--plan --local --json` previews without writing files.
-    let plan = run_with(&["setup", "--local", "--local-model", "ghost-agent-4b", "--plan", "--json"], &env, &dir, terminal());
+    // `--plan --local --json` previews Gemma 4 E2B without writing files, and rejects retired Qwen3-4B.
+    let plan = run_with(&["setup", "--local", "--local-model", "ghost-agent-e2b", "--plan", "--json"], &env, &dir, terminal());
     assert_eq!(plan.code, 0, "{}", plan.stderr);
     let plan_json: Value = serde_json::from_str(&plan.stdout).unwrap();
     let steps = plan_json["plan"]["steps"].as_array().unwrap();
-    assert!(steps.iter().any(|s| s["kind"] == "install_local_chat" && s["id"] == "ghost-agent-4b"), "{plan_json}");
+    assert!(steps.iter().any(|s| s["kind"] == "install_local_chat" && s["id"] == "ghost-agent-e2b"), "{plan_json}");
     assert!(!dir.join("config.json").exists(), "--plan must not mutate config");
+    assert_ne!(run_with(&["setup", "--local", "--local-model", "ghost-agent-4b", "--plan"], &env, &dir, terminal()).code, 0);
 
     // Non-TTY without flags fails with usage exit code 2 (never blocks on stdin).
     assert_eq!(run_with(&["setup"], &env, &dir, piped("")).code, 2);
@@ -2308,7 +2228,7 @@ fn setup_cli_reports_status_plans_configures_google_decision_and_removes_local_o
 
     // `--remove-local --yes --json` removes Ghost-managed units & models dir without touching unmanaged files.
     let unit_dir = dir.join(".config/systemd/user");
-    let models_dir = dir.join(".local/share/ghost/models/ghost-agent-4b");
+    let models_dir = dir.join(".local/share/ghost/models/ghost-agent-e2b");
     std::fs::create_dir_all(&unit_dir).unwrap();
     std::fs::create_dir_all(&models_dir).unwrap();
     std::fs::write(unit_dir.join(crate::setup::LOCAL_AGENT_UNIT), format!("{}\n[Unit]\nDescription=Managed\n", crate::setup::MANAGED_UNIT_MARKER))

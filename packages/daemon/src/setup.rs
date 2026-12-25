@@ -1,15 +1,14 @@
 //! Hardware-aware model recommendation, cloud subscription onboarding, and
 //! reversible local model setup for `ghost setup`, `ghost-bar`, the Omarchy bar
-//! widget, and the installer.
+//! widget, `Ghost.app`, and the installer.
 //!
-//! Local models always prefer `omarchy-local-ai` (`omarchy-models use <recipe>`)
-//! when a recipe is available in the machine's catalog. When a Ghost Model recipe
-//! is not yet in `omarchy-local-ai` (or on hardware it does not ship a GPU
-//! recipe for), Ghost falls back cleanly to a SHA-256-verified direct Hugging
-//! Face download under `$XDG_DATA_HOME/ghost/models/` served by a hardened
-//! loopback-only user systemd unit (`ghost-local-agent.service` on `:9931`,
-//! `ghost-decision.service` on `:9932`), cleanly undone via
-//! `ghost setup --remove-local`.
+//! On Linux/Omarchy, local models prefer `omarchy-local-ai` (`omarchy-models use <recipe>`)
+//! when a recipe is available in the machine's catalog, falling back to a
+//! SHA-256-verified direct Hugging Face download under `$XDG_DATA_HOME/ghost/models/`
+//! served by a hardened loopback-only user systemd unit (`ghost-local-agent.service`
+//! on `:9931`, `ghost-decision.service` on `:9932`), undone via `ghost setup --remove-local`.
+//! On macOS, `ghost setup` detects `litert-lm` on `127.0.0.1:9379` and `Ghost.app`
+//! `SMAppService` / `~/Library/LaunchAgents` plists instead of `omarchy-local-ai` or systemd.
 use crate::client::Client;
 use crate::config::{Overrides, load_config, save_decision_model};
 use crate::decision_client::{list_decision_models, resolve_google_api_key};
@@ -38,6 +37,29 @@ pub const LOCAL_AGENT_UNIT: &str = "ghost-local-agent.service";
 pub const LOCAL_DECISION_UNIT: &str = "ghost-decision.service";
 pub const LOCAL_AGENT_PORT: u16 = 9931;
 pub const LOCAL_DECISION_PORT: u16 = 9932;
+pub const LITERT_LM_PORT: u16 = 9379;
+pub const MACOS_GHOSTD_PLIST: &str = "com.ferdousbhai.ghostd.plist";
+pub const MACOS_LITERT_PLIST: &str = "com.ferdousbhai.litert-lm.plist";
+
+/// Host OS family used for platform-aware setup detection, planning, and execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    MacOs,
+}
+
+impl Platform {
+    pub const fn current() -> Self {
+        if cfg!(target_os = "macos") { Self::MacOs } else { Self::Linux }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::MacOs => "macos",
+        }
+    }
+}
 
 const OMARCHY_LIST_TIMEOUT: Duration = Duration::from_secs(4);
 const HEALTH_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
@@ -74,6 +96,15 @@ impl PinnedModel {
     pub fn file_url(&self, file: &PinnedFile) -> String {
         format!("https://huggingface.co/{}/resolve/{}/{}", self.repo, self.rev, file.filename)
     }
+
+    /// True only when `rev` is a 40-hex commit SHA and every file carries a positive byte count
+    /// and a 64-hex SHA-256 digest (refuses unpinned or placeholder downloads).
+    pub fn has_verified_pin(&self) -> bool {
+        self.rev.len() == 40
+            && self.rev.bytes().all(|b| b.is_ascii_hexdigit())
+            && !self.files.is_empty()
+            && self.files.iter().all(|f| f.bytes > 0 && f.sha256.len() == 64 && f.sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
 }
 
 pub const GHOST_AGENT_E4B: PinnedModel = PinnedModel {
@@ -104,24 +135,23 @@ pub const GHOST_AGENT_E4B: PinnedModel = PinnedModel {
     ],
 };
 
-pub const GHOST_AGENT_4B: PinnedModel = PinnedModel {
-    id: "ghost-agent-4b",
-    name: "Ghost Agent 4B",
+/// Gemma 4 E2B local assistant (`ferdous/ghost-agent-e2b-GGUF` for Linux/llama.cpp;
+/// `ferdous/ghost-agent-e2b-litertlm` on macOS Apple Neural Engine via `packages/mac/Resources/models.lock`).
+/// Stamp `rev` (40-hex commit SHA) and `files` (exact byte count + 64-hex SHA-256)
+/// alongside `packages/mac/Resources/models.lock` once the E2B release is published.
+pub const GHOST_AGENT_E2B: PinnedModel = PinnedModel {
+    id: "ghost-agent-e2b",
+    name: "Ghost Agent E2B",
     kind: "text",
-    repo: "ferdous/ghost-agent-4b-GGUF",
-    rev: "da2df03506a1a027acac19fd0b7132c4ad505dc5",
-    download_gib: 2.33,
+    repo: "ferdous/ghost-agent-e2b-GGUF",
+    rev: "",
+    download_gib: 3.1,
     min_ram_gib: 7.0,
-    multimodal: false,
+    multimodal: true,
     context: 16_384,
     port: LOCAL_AGENT_PORT,
     unit: LOCAL_AGENT_UNIT,
-    files: &[PinnedFile {
-        filename: "ghost-agent-4b-Q4_K_M.gguf",
-        bytes: 2_497_286_432,
-        sha256: "694fb102c5f70e2edb437285137610732cad49ded1191d0fc61292e2375b7a2f",
-        is_mmproj: false,
-    }],
+    files: &[],
 };
 
 pub const GHOST_DECISION_08B: PinnedModel = PinnedModel {
@@ -147,7 +177,7 @@ pub const GHOST_DECISION_08B: PinnedModel = PinnedModel {
 pub fn pinned_model(id: &str) -> Option<&'static PinnedModel> {
     match id {
         "ghost-agent-e4b" => Some(&GHOST_AGENT_E4B),
-        "ghost-agent-4b" => Some(&GHOST_AGENT_4B),
+        "ghost-agent-e2b" => Some(&GHOST_AGENT_E2B),
         "ghost-decision-0.8b" => Some(&GHOST_DECISION_08B),
         _ => None,
     }
@@ -156,22 +186,28 @@ pub fn pinned_model(id: &str) -> Option<&'static PinnedModel> {
 /// Hardware summary detected without mutating the machine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HardwareInfo {
+    pub platform: Platform,
     pub ram_gib: f64,
     pub arch: String,
     pub has_gpu: bool,
     pub gpu_label: String,
     pub omarchy_models: bool,
+    pub litert_lm: Option<PathBuf>,
+    pub ghost_app: Option<PathBuf>,
     pub llama_server: Option<PathBuf>,
 }
 
 impl HardwareInfo {
     pub fn to_json(&self) -> Value {
         json!({
+            "platform": self.platform.as_str(),
             "ramGib": (self.ram_gib * 10.0).round() / 10.0,
             "arch": self.arch,
             "hasGpu": self.has_gpu,
             "gpuLabel": self.gpu_label,
             "omarchyModels": self.omarchy_models,
+            "litertLm": self.litert_lm.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            "ghostApp": self.ghost_app.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "llamaServer": self.llama_server.as_ref().map(|p| p.to_string_lossy().into_owned()),
         })
     }
@@ -196,6 +232,7 @@ pub struct OmarchyCatalogEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallMethod {
     OmarchyLocalAi,
+    LiteRtLm,
     DirectLlamaServer,
 }
 
@@ -203,6 +240,7 @@ impl InstallMethod {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::OmarchyLocalAi => "omarchy-local-ai",
+            Self::LiteRtLm => "litert-lm",
             Self::DirectLlamaServer => "llama-server",
         }
     }
@@ -345,12 +383,15 @@ pub struct SetupStatus {
     pub daemon_running: bool,
     pub remote_ghost: Option<String>,
     pub local_chat_models: Vec<String>,
+    pub litert_lm_running: bool,
     pub local_decision_models: Vec<String>,
     pub decision_configured: Option<String>,
     pub has_google_api_key: bool,
     pub cloud: Vec<CloudRuntimeStatus>,
     pub managed_agent_unit: bool,
     pub managed_decision_unit: bool,
+    pub macos_ghostd_agent: bool,
+    pub macos_litert_agent: bool,
     pub recommended_chat: Option<LocalChatRecommendation>,
     pub recommended_decision: DecisionRecommendation,
 }
@@ -372,6 +413,7 @@ impl SetupStatus {
             "remoteGhost": self.remote_ghost,
             "hardware": self.hardware.to_json(),
             "localChatModels": self.local_chat_models,
+            "litertLmRunning": self.litert_lm_running,
             "localDecisionModels": self.local_decision_models,
             "decisionModel": self.decision_configured,
             "hasGoogleApiKey": self.has_google_api_key,
@@ -379,6 +421,10 @@ impl SetupStatus {
             "managedUnits": {
                 "agent": self.managed_agent_unit,
                 "decision": self.managed_decision_unit,
+            },
+            "launchAgents": {
+                "ghostd": self.macos_ghostd_agent,
+                "litertLm": self.macos_litert_agent,
             },
             "recommended": {
                 "chat": self.recommended_chat.as_ref().map(LocalChatRecommendation::to_json),
@@ -408,7 +454,7 @@ pub enum PlanStep {
     InstallLocalChat { id: String, name: String, download_gib: f64, method: InstallMethod, command: String },
     InstallLocalDecision { id: String, name: String, download_gib: f64, method: InstallMethod, command: String },
     ConfigureGoogleDecision { has_api_key: bool },
-    EnsureDaemon,
+    EnsureDaemon { platform: Platform },
     RemoveManagedUnit { unit: String },
     RemoveManagedModelsDir { path: PathBuf },
     RemoveOmarchyRecipe { id: String },
@@ -427,22 +473,30 @@ impl PlanStep {
             Self::CloudSignIn { runtime, command } => {
                 format!("Sign in with {} (`{command}`)", runtime.account_name().unwrap_or(runtime.display_name()))
             }
-            Self::InstallLocalChat { name, download_gib, method, command, .. } => {
-                if *method == InstallMethod::OmarchyLocalAi {
-                    format!("Install {name} ({download_gib:.1} GB via `{command}`)")
-                } else {
+            Self::InstallLocalChat { name, download_gib, method, command, .. } => match method {
+                InstallMethod::OmarchyLocalAi => format!("Install {name} ({download_gib:.1} GB via `{command}`)"),
+                InstallMethod::LiteRtLm => {
+                    format!("Set up {name} ({download_gib:.1} GB via LiteRT-LM on 127.0.0.1:{LITERT_LM_PORT}: `{command}`)")
+                }
+                InstallMethod::DirectLlamaServer if command.contains(LOCAL_AGENT_UNIT) => {
                     format!("Download {name} ({download_gib:.1} GB, SHA-256 verified) and start `{LOCAL_AGENT_UNIT}` on 127.0.0.1:{LOCAL_AGENT_PORT}")
                 }
-            }
-            Self::InstallLocalDecision { name, download_gib, method, command, .. } => {
-                if *method == InstallMethod::OmarchyLocalAi {
-                    format!("Install {name} ({download_gib:.1} GB via `{command}`)")
-                } else {
+                InstallMethod::DirectLlamaServer => {
+                    format!("Download {name} ({download_gib:.1} GB, SHA-256 verified) for loopback `llama-server` on 127.0.0.1:{LOCAL_AGENT_PORT}")
+                }
+            },
+            Self::InstallLocalDecision { name, download_gib, method, command, .. } => match method {
+                InstallMethod::OmarchyLocalAi => format!("Install {name} ({download_gib:.1} GB via `{command}`)"),
+                InstallMethod::LiteRtLm => format!("Set up {name} ({download_gib:.1} GB via `{command}`)"),
+                InstallMethod::DirectLlamaServer if command.contains(LOCAL_DECISION_UNIT) => {
                     format!(
                         "Download {name} ({download_gib:.1} GB, SHA-256 verified) and start `{LOCAL_DECISION_UNIT}` on 127.0.0.1:{LOCAL_DECISION_PORT}"
                     )
                 }
-            }
+                InstallMethod::DirectLlamaServer => {
+                    format!("Download {name} ({download_gib:.1} GB, SHA-256 verified) for loopback `llama-server` on 127.0.0.1:{LOCAL_DECISION_PORT}")
+                }
+            },
             Self::ConfigureGoogleDecision { has_api_key } => {
                 if *has_api_key {
                     "Configure cloud decision model `google/gemini-decision-2`".to_string()
@@ -450,7 +504,10 @@ impl PlanStep {
                     "Configure cloud decision model `google/gemini-decision-2` (requires GEMINI_API_KEY)".to_string()
                 }
             }
-            Self::EnsureDaemon => "Enable and start `ghostd.service`".to_string(),
+            Self::EnsureDaemon { platform: Platform::MacOs } => {
+                format!("Start `ghostd` via Ghost.app Settings (SMAppService) or LaunchAgent `{MACOS_GHOSTD_PLIST}`")
+            }
+            Self::EnsureDaemon { platform: Platform::Linux } => "Enable and start `ghostd.service`".to_string(),
             Self::RemoveManagedUnit { unit } => format!("Stop and remove Ghost-managed `{unit}`"),
             Self::RemoveManagedModelsDir { path } => format!("Delete downloaded weights in {}", path.display()),
             Self::RemoveOmarchyRecipe { id } => format!("Remove Omarchy recipe `{id}` (`omarchy models remove {id}`)"),
@@ -486,7 +543,13 @@ impl PlanStep {
                 "hasApiKey": has_api_key,
                 "description": self.describe(),
             }),
-            Self::EnsureDaemon => json!({ "kind": "ensure_daemon", "unit": "ghostd.service", "description": self.describe() }),
+            Self::EnsureDaemon { platform } => {
+                let unit = match platform {
+                    Platform::Linux => "ghostd.service",
+                    Platform::MacOs => MACOS_GHOSTD_PLIST,
+                };
+                json!({ "kind": "ensure_daemon", "unit": unit, "description": self.describe() })
+            }
             Self::RemoveManagedUnit { unit } => json!({ "kind": "remove_managed_unit", "unit": unit, "description": self.describe() }),
             Self::RemoveManagedModelsDir { path } => {
                 json!({ "kind": "remove_managed_models_dir", "path": path.to_string_lossy(), "description": self.describe() })
@@ -638,24 +701,54 @@ fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
+pub fn find_litert_lm(env: &Env, platform: Platform) -> Option<PathBuf> {
+    if let Some(found) = which("litert-lm", env) {
+        return Some(found);
+    }
+    if platform == Platform::MacOs {
+        return ["/opt/homebrew/bin/litert-lm", "/usr/local/bin/litert-lm"].into_iter().map(PathBuf::from).find(|candidate| is_executable(candidate));
+    }
+    None
+}
+
+pub fn find_ghost_app(home: &Path, platform: Platform) -> Option<PathBuf> {
+    if platform != Platform::MacOs {
+        return None;
+    }
+    [home.join("Applications/Ghost.app"), PathBuf::from("/Applications/Ghost.app")]
+        .into_iter()
+        .find(|candidate| candidate.join("Contents/Info.plist").is_file())
+}
+
+pub fn macos_launch_agent_installed(home: &Path, ghost_app: Option<&Path>, plist_name: &str) -> bool {
+    home.join("Library/LaunchAgents").join(plist_name).is_file()
+        || ghost_app.is_some_and(|app| app.join("Contents/Library/LaunchAgents").join(plist_name).is_file())
+}
+
 pub fn probe_hardware(env: &Env, home: &Path) -> HardwareInfo {
+    let platform = Platform::current();
     let (has_gpu, gpu_label) = detect_gpu();
     HardwareInfo {
+        platform,
         ram_gib: detect_ram_gib(),
         arch: std::env::consts::ARCH.to_string(),
         has_gpu,
         gpu_label,
-        omarchy_models: which("omarchy-models", env).is_some() || which("omarchy-local-ai", env).is_some(),
+        omarchy_models: platform == Platform::Linux && (which("omarchy-models", env).is_some() || which("omarchy-local-ai", env).is_some()),
+        litert_lm: find_litert_lm(env, platform),
+        ghost_app: find_ghost_app(home, platform),
         llama_server: find_llama_server(env, home),
     }
 }
 
 /// Fast zero-subprocess local recommendation hint for a given `HardwareInfo`.
 pub fn local_hint_for_hardware(hw: &HardwareInfo) -> Option<LocalHint> {
-    let model = if hw.ram_gib >= GHOST_AGENT_E4B.min_ram_gib {
+    let model = if hw.platform == Platform::MacOs && (hw.litert_lm.is_some() || hw.ghost_app.is_some()) && hw.ram_gib >= GHOST_AGENT_E2B.min_ram_gib {
+        &GHOST_AGENT_E2B
+    } else if hw.ram_gib >= GHOST_AGENT_E4B.min_ram_gib {
         &GHOST_AGENT_E4B
-    } else if hw.ram_gib >= GHOST_AGENT_4B.min_ram_gib {
-        &GHOST_AGENT_4B
+    } else if hw.ram_gib >= GHOST_AGENT_E2B.min_ram_gib {
+        &GHOST_AGENT_E2B
     } else {
         return None;
     };
@@ -677,12 +770,18 @@ pub fn fast_local_hint() -> Option<LocalHint> {
         let (gpu, label) = detect_gpu();
         (detect_ram_gib(), gpu, label)
     });
+    let platform = Platform::current();
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let env = Env::new();
     let hw = HardwareInfo {
+        platform,
         ram_gib: *ram_gib,
         arch: std::env::consts::ARCH.to_string(),
         has_gpu: *has_gpu,
         gpu_label: gpu_label.clone(),
         omarchy_models: false,
+        litert_lm: find_litert_lm(&env, platform),
+        ghost_app: find_ghost_app(&home, platform),
         llama_server: None,
     };
     local_hint_for_hardware(&hw)
@@ -761,9 +860,24 @@ pub fn is_managed_unit_present(env: &Env, home: &Path, unit_name: &str) -> bool 
 
 /// Recommend the best local conversational model for `(hw, catalog)`.
 pub fn recommend_chat(hw: &HardwareInfo, catalog: &[OmarchyCatalogEntry]) -> Option<LocalChatRecommendation> {
-    // 1. If `omarchy-local-ai` ships a dedicated GPU best text model for this machine
+    // 1. On macOS with LiteRT-LM or Ghost.app present, recommend Gemma 4 E2B on ANE/GPU via LiteRT-LM (:9379).
+    if hw.platform == Platform::MacOs && (hw.litert_lm.is_some() || hw.ghost_app.is_some()) && hw.ram_gib >= GHOST_AGENT_E2B.min_ram_gib {
+        return Some(LocalChatRecommendation {
+            id: GHOST_AGENT_E2B.id.to_string(),
+            name: GHOST_AGENT_E2B.name.to_string(),
+            download_gib: GHOST_AGENT_E2B.download_gib,
+            multimodal: GHOST_AGENT_E2B.multimodal,
+            method: InstallMethod::LiteRtLm,
+            installed: false,
+            reason: format!("Gemma 4 E2B via LiteRT-LM on 127.0.0.1:{LITERT_LM_PORT} (Apple Neural Engine / GPU)"),
+        });
+    }
+
+    // 2. On Linux, if `omarchy-local-ai` ships a dedicated GPU best text model for this machine
     //    (e.g. Strix Halo, RTX, Arc, GB10), prefer it directly.
-    if let Some(best) = catalog.iter().find(|e| e.kind == "text" && e.best && e.available && !e.id.starts_with("ghost-agent-")) {
+    if hw.platform == Platform::Linux
+        && let Some(best) = catalog.iter().find(|e| e.kind == "text" && e.best && e.available && !e.id.starts_with("ghost-agent-"))
+    {
         return Some(LocalChatRecommendation {
             id: best.id.clone(),
             name: best.name.clone(),
@@ -775,25 +889,25 @@ pub fn recommend_chat(hw: &HardwareInfo, catalog: &[OmarchyCatalogEntry]) -> Opt
         });
     }
 
-    // 2. Otherwise pick the right Ghost Model for the machine's RAM tier:
+    // 3. Otherwise pick the Gemma 4 Ghost Model for the machine's RAM tier:
     //    >= 14 GiB -> multimodal Ghost Agent E4B (5.86 GiB);
-    //    >=  7 GiB -> text Ghost Agent 4B (2.33 GiB);
+    //    >=  7 GiB -> compact multimodal Ghost Agent E2B (3.1 GiB);
     //    <   7 GiB -> cloud or tailnet ghost only.
     let picked = if hw.ram_gib >= GHOST_AGENT_E4B.min_ram_gib {
         &GHOST_AGENT_E4B
-    } else if hw.ram_gib >= GHOST_AGENT_4B.min_ram_gib {
-        &GHOST_AGENT_4B
+    } else if hw.ram_gib >= GHOST_AGENT_E2B.min_ram_gib {
+        &GHOST_AGENT_E2B
     } else {
         return None;
     };
 
-    let cat_entry = catalog.iter().find(|e| e.id == picked.id && e.available);
+    let cat_entry = (hw.platform == Platform::Linux).then(|| catalog.iter().find(|e| e.id == picked.id && e.available)).flatten();
     let method = if cat_entry.is_some() { InstallMethod::OmarchyLocalAi } else { InstallMethod::DirectLlamaServer };
     let installed = cat_entry.is_some_and(|e| e.installed);
-    let reason = if picked.multimodal {
-        format!("Fits {:.0} GB RAM with text + image support", hw.ram_gib)
+    let reason = if picked.id == GHOST_AGENT_E4B.id {
+        format!("Fits {:.0} GB RAM with Gemma 4 E4B text + image support", hw.ram_gib)
     } else {
-        format!("Compact local assistant tuned for {:.0} GB RAM", hw.ram_gib)
+        format!("Compact Gemma 4 E2B assistant tuned for {:.0} GB RAM", hw.ram_gib)
     };
     Some(LocalChatRecommendation {
         id: picked.id.to_string(),
@@ -809,7 +923,7 @@ pub fn recommend_chat(hw: &HardwareInfo, catalog: &[OmarchyCatalogEntry]) -> Opt
 /// Recommend the best decision model for `(hw, catalog, has_google_api_key)`.
 pub fn recommend_decision(hw: &HardwareInfo, catalog: &[OmarchyCatalogEntry], has_google_api_key: bool) -> DecisionRecommendation {
     if hw.ram_gib >= GHOST_DECISION_08B.min_ram_gib {
-        let cat_entry = catalog.iter().find(|e| e.id == GHOST_DECISION_08B.id && e.available);
+        let cat_entry = (hw.platform == Platform::Linux).then(|| catalog.iter().find(|e| e.id == GHOST_DECISION_08B.id && e.available)).flatten();
         let method = if cat_entry.is_some() { InstallMethod::OmarchyLocalAi } else { InstallMethod::DirectLlamaServer };
         return DecisionRecommendation {
             id: GHOST_DECISION_08B.id.to_string(),
@@ -837,13 +951,15 @@ pub fn recommend_decision(hw: &HardwareInfo, catalog: &[OmarchyCatalogEntry], ha
 /// Probe hardware, catalog, runtimes, decision models, and daemon readiness.
 pub fn probe_setup(env: &Env, home: &Path) -> SetupStatus {
     let hardware = probe_hardware(env, home);
-    let catalog = probe_omarchy_catalog(env);
+    let catalog = if hardware.platform == Platform::Linux { probe_omarchy_catalog(env) } else { Vec::new() };
     let config = load_config(&Overrides::default(), env, home).ok();
     let remote_ghost = config.as_ref().and_then(|c| c.ghost.as_ref().map(|g| g.machine().to_string()));
     let decision_configured = config.as_ref().and_then(|c| c.decision_model.clone());
     let has_google_api_key = resolve_google_api_key(env, home).is_some();
 
-    let local_chat_models: Vec<String> = LocalBackend::new(env.clone(), home.to_path_buf()).list_models().into_iter().map(|m| m.name).collect();
+    let listed_local = LocalBackend::new(env.clone(), home.to_path_buf()).list_models();
+    let litert_lm_running = listed_local.iter().any(|m| m.id.starts_with("litert-lm/"));
+    let local_chat_models: Vec<String> = listed_local.into_iter().map(|m| m.name).collect();
     let local_decision_models: Vec<String> =
         list_decision_models(env, home, &[]).into_iter().filter(|m| m.local).map(|m| format!("{}/{}", m.provider, m.model)).collect();
 
@@ -866,8 +982,12 @@ pub fn probe_setup(env: &Env, home: &Path) -> SetupStatus {
 
     let daemon_running =
         Client::local(env, home).ok().is_some_and(|mut c| c.request("GET", "/api/status", None, Some(Duration::from_millis(800))).is_ok());
-    let managed_agent_unit = is_managed_unit_present(env, home, LOCAL_AGENT_UNIT);
-    let managed_decision_unit = is_managed_unit_present(env, home, LOCAL_DECISION_UNIT);
+    let managed_agent_unit = hardware.platform == Platform::Linux && is_managed_unit_present(env, home, LOCAL_AGENT_UNIT);
+    let managed_decision_unit = hardware.platform == Platform::Linux && is_managed_unit_present(env, home, LOCAL_DECISION_UNIT);
+    let macos_ghostd_agent =
+        hardware.platform == Platform::MacOs && macos_launch_agent_installed(home, hardware.ghost_app.as_deref(), MACOS_GHOSTD_PLIST);
+    let macos_litert_agent =
+        hardware.platform == Platform::MacOs && macos_launch_agent_installed(home, hardware.ghost_app.as_deref(), MACOS_LITERT_PLIST);
 
     let recommended_chat = recommend_chat(&hardware, &catalog);
     let recommended_decision = recommend_decision(&hardware, &catalog, has_google_api_key);
@@ -878,12 +998,15 @@ pub fn probe_setup(env: &Env, home: &Path) -> SetupStatus {
         daemon_running,
         remote_ghost,
         local_chat_models,
+        litert_lm_running,
         local_decision_models,
         decision_configured,
         has_google_api_key,
         cloud,
         managed_agent_unit,
         managed_decision_unit,
+        macos_ghostd_agent,
+        macos_litert_agent,
         recommended_chat,
         recommended_decision,
     }
@@ -895,10 +1018,36 @@ fn omarchy_use_command(env: &Env, recipe: &str) -> String {
     if which("omarchy", env).is_some() { format!("omarchy models use {recipe}") } else { format!("omarchy-local-ai use {recipe}") }
 }
 
+fn direct_command_label(platform: Platform, id: &str, unit: &str, port: u16) -> String {
+    match platform {
+        Platform::Linux => format!("download {id} + start {unit}"),
+        Platform::MacOs => format!("download {id} + run loopback llama-server on 127.0.0.1:{port}"),
+    }
+}
+
+fn litert_serve_command() -> String {
+    format!("litert-lm serve --host 127.0.0.1 --port {LITERT_LM_PORT}")
+}
+
+fn cloud_sign_in_command(platform: Platform, rt: RuntimeKind) -> String {
+    match platform {
+        Platform::Linux => rt.sign_in_command().unwrap_or_else(|| format!("omarchy agent account add {}", rt.as_str())),
+        Platform::MacOs => match rt {
+            RuntimeKind::Agy => "agy".to_string(),
+            RuntimeKind::Claude => "claude".to_string(),
+            RuntimeKind::Codex => "codex".to_string(),
+            RuntimeKind::Local => String::new(),
+        },
+    }
+}
+
 fn resolve_local_chat_step(status: &SetupStatus, env: &Env, override_id: Option<&str>) -> Result<Option<PlanStep>, String> {
+    let platform = status.hardware.platform;
     let explicit = override_id.map(str::trim).filter(|s| !s.is_empty() && *s != "auto" && *s != "best");
     if let Some(recipe) = explicit {
-        if let Some(cat) = status.catalog.iter().find(|e| e.id == recipe && e.kind == "text") {
+        if platform == Platform::Linux
+            && let Some(cat) = status.catalog.iter().find(|e| e.id == recipe && e.kind == "text")
+        {
             if !cat.available {
                 return Err(format!(
                     "Recipe `{recipe}` is not available on this machine ({}).",
@@ -914,33 +1063,52 @@ fn resolve_local_chat_step(status: &SetupStatus, env: &Env, override_id: Option<
             }));
         }
         if let Some(pinned) = pinned_model(recipe).filter(|m| m.kind == "text") {
+            if platform == Platform::MacOs
+                && pinned.id == GHOST_AGENT_E2B.id
+                && (status.hardware.litert_lm.is_some() || status.hardware.ghost_app.is_some())
+            {
+                return Ok(Some(PlanStep::InstallLocalChat {
+                    id: pinned.id.to_string(),
+                    name: pinned.name.to_string(),
+                    download_gib: pinned.download_gib,
+                    method: InstallMethod::LiteRtLm,
+                    command: litert_serve_command(),
+                }));
+            }
             return Ok(Some(PlanStep::InstallLocalChat {
                 id: pinned.id.to_string(),
                 name: pinned.name.to_string(),
                 download_gib: pinned.download_gib,
                 method: InstallMethod::DirectLlamaServer,
-                command: format!("download {} + start {LOCAL_AGENT_UNIT}", pinned.id),
+                command: direct_command_label(platform, pinned.id, LOCAL_AGENT_UNIT, LOCAL_AGENT_PORT),
             }));
         }
-        return Err(format!("Unknown local model `{recipe}`. Use `auto`, `ghost-agent-e4b`, `ghost-agent-4b`, or an `omarchy models list` id."));
+        let hint = if platform == Platform::MacOs {
+            "Use `auto`, `ghost-agent-e2b`, or `ghost-agent-e4b`."
+        } else {
+            "Use `auto`, `ghost-agent-e4b`, `ghost-agent-e2b`, or an `omarchy models list` id."
+        };
+        return Err(format!("Unknown local model `{recipe}`. {hint}"));
     }
 
     let Some(rec) = &status.recommended_chat else {
         return Ok(None);
     };
-    let command = if rec.method == InstallMethod::OmarchyLocalAi {
-        omarchy_use_command(env, &rec.id)
-    } else {
-        format!("download {} + start {LOCAL_AGENT_UNIT}", rec.id)
+    let command = match rec.method {
+        InstallMethod::OmarchyLocalAi => omarchy_use_command(env, &rec.id),
+        InstallMethod::LiteRtLm => litert_serve_command(),
+        InstallMethod::DirectLlamaServer => direct_command_label(platform, &rec.id, LOCAL_AGENT_UNIT, LOCAL_AGENT_PORT),
     };
     Ok(Some(PlanStep::InstallLocalChat { id: rec.id.clone(), name: rec.name.clone(), download_gib: rec.download_gib, method: rec.method, command }))
 }
 
 /// Build an explicit, previewable setup plan with zero side effects.
 pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Path) -> Result<SetupPlan, String> {
+    let platform = status.hardware.platform;
     let mut steps = Vec::new();
     let mut notes = Vec::new();
     let mut used_direct_fallback = false;
+    let mut used_litert_lm = false;
     let mut installed_omarchy_ids: Vec<String> = Vec::new();
 
     if req.remove_local {
@@ -954,12 +1122,19 @@ pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Pa
         if models_dir.exists() {
             steps.push(PlanStep::RemoveManagedModelsDir { path: models_dir });
         }
-        for id in ["ghost-agent-e4b", "ghost-agent-4b", "ghost-decision-0.8b"] {
-            if status.catalog.iter().any(|e| e.id == id && e.installed) {
-                steps.push(PlanStep::RemoveOmarchyRecipe { id: id.to_string() });
+        if platform == Platform::Linux {
+            for id in ["ghost-agent-e4b", "ghost-agent-e2b", "ghost-decision-0.8b"] {
+                if status.catalog.iter().any(|e| e.id == id && e.installed) {
+                    steps.push(PlanStep::RemoveOmarchyRecipe { id: id.to_string() });
+                }
             }
+        } else if status.macos_litert_agent {
+            notes.push(
+                "To stop LiteRT-LM on macOS, unregister it in Ghost.app Settings or run `launchctl bootout gui/$(id -u)/com.ferdousbhai.litert-lm`."
+                    .to_string(),
+            );
         }
-        if steps.is_empty() {
+        if steps.is_empty() && notes.is_empty() {
             notes.push("No Ghost-managed local models or units found.".to_string());
         }
         return Ok(SetupPlan { steps, notes, total_download_gib: 0.0, undo: None });
@@ -974,7 +1149,7 @@ pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Pa
             notes.push(format!("{} is already signed in.", rt.display_name()));
             continue;
         }
-        let command = rt.sign_in_command().unwrap_or_else(|| format!("omarchy agent account add {}", rt.as_str()));
+        let command = cloud_sign_in_command(platform, rt);
         steps.push(PlanStep::CloudSignIn { runtime: rt, command });
     }
 
@@ -987,8 +1162,16 @@ pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Pa
                 Some(step) => {
                     if let PlanStep::InstallLocalChat { id, method, .. } = &step {
                         match method {
-                            InstallMethod::DirectLlamaServer => used_direct_fallback = true,
+                            InstallMethod::DirectLlamaServer => {
+                                used_direct_fallback = true;
+                                if pinned_model(id).is_some_and(|p| !p.has_verified_pin()) {
+                                    notes.push(format!(
+                                        "Direct download for `{id}` awaits its pinned Hugging Face SHA-256; install via `omarchy-local-ai`, LiteRT-LM on macOS, or use `--local-model ghost-agent-e4b`."
+                                    ));
+                                }
+                            }
                             InstallMethod::OmarchyLocalAi => installed_omarchy_ids.push(id.clone()),
+                            InstallMethod::LiteRtLm => used_litert_lm = true,
                         }
                     }
                     steps.push(step);
@@ -1015,14 +1198,14 @@ pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Pa
                         status.hardware.ram_gib
                     ));
                 } else {
-                    let in_catalog = status.catalog.iter().any(|e| e.id == GHOST_DECISION_08B.id && e.available);
+                    let in_catalog = platform == Platform::Linux && status.catalog.iter().any(|e| e.id == GHOST_DECISION_08B.id && e.available);
                     let method = if in_catalog { InstallMethod::OmarchyLocalAi } else { InstallMethod::DirectLlamaServer };
                     let command = if method == InstallMethod::OmarchyLocalAi {
                         installed_omarchy_ids.push(GHOST_DECISION_08B.id.to_string());
                         omarchy_use_command(env, GHOST_DECISION_08B.id)
                     } else {
                         used_direct_fallback = true;
-                        format!("download {} + start {LOCAL_DECISION_UNIT}", GHOST_DECISION_08B.id)
+                        direct_command_label(platform, GHOST_DECISION_08B.id, LOCAL_DECISION_UNIT, LOCAL_DECISION_PORT)
                     };
                     steps.push(PlanStep::InstallLocalDecision {
                         id: GHOST_DECISION_08B.id.to_string(),
@@ -1038,7 +1221,7 @@ pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Pa
     }
 
     if req.ensure_daemon && !status.daemon_running && status.remote_ghost.is_none() {
-        steps.push(PlanStep::EnsureDaemon);
+        steps.push(PlanStep::EnsureDaemon { platform });
     }
 
     let total_download_gib: f64 = steps.iter().fold(0.0, |acc, step| acc + step.download_gib());
@@ -1046,6 +1229,8 @@ pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Pa
         Some("ghost setup --remove-local".to_string())
     } else if !installed_omarchy_ids.is_empty() {
         Some(installed_omarchy_ids.iter().map(|id| format!("omarchy models remove {id}")).collect::<Vec<_>>().join(" && "))
+    } else if used_litert_lm {
+        Some("launchctl bootout gui/$(id -u)/com.ferdousbhai.litert-lm".to_string())
     } else {
         None
     };
@@ -1259,7 +1444,44 @@ fn install_direct_pinned(
     home: &Path,
     interactive: bool,
     out: &mut dyn Write,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    if !model.has_verified_pin() {
+        return Err(format!(
+            "`{}` does not have a pinned release SHA-256 yet; install via `omarchy models use {}`, LiteRT-LM on macOS, or use `ghost-agent-e4b`.",
+            model.id, model.id
+        ));
+    }
+
+    let model_dir = managed_models_dir(env, home).join(model.id);
+
+    if status.hardware.platform == Platform::MacOs {
+        for file in model.files {
+            if interactive {
+                let _ = writeln!(out, "Downloading {} ({:.2} GB)...", file.filename, file.bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+                let _ = out.flush();
+            }
+            download_verified_file(model, file, &model_dir, env, interactive)?;
+        }
+        let gguf = model.files.iter().find(|f| !f.is_mmproj).expect("pinned model has GGUF");
+        let bin = status.hardware.llama_server.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "llama-server".to_string());
+        let mut cmd = format!(
+            "{bin} --host 127.0.0.1 --port {} -m {} --alias {} -c {} --no-webui",
+            model.port,
+            quote_systemd_arg(&model_dir.join(gguf.filename).to_string_lossy()),
+            model.id,
+            model.context
+        );
+        if model.kind == "decision" {
+            cmd.push_str(" -ngl 0 -t 6");
+        } else {
+            cmd.push_str(" --jinja --flash-attn on --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0 -ngl 99");
+            if let Some(proj) = model.files.iter().find(|f| f.is_mmproj) {
+                cmd.push_str(&format!(" --mmproj {}", quote_systemd_arg(&model_dir.join(proj.filename).to_string_lossy())));
+            }
+        }
+        return Ok(Some(format!("Start loopback server: {cmd}")));
+    }
+
     let unit_dir = systemd_user_dir(env, home);
     let unit_path = unit_dir.join(model.unit);
     let managed = is_managed_unit_present(env, home, model.unit);
@@ -1284,7 +1506,6 @@ fn install_direct_pinned(
         return Err(format!("No `llama-server` binary found for direct fallback. {hint}"));
     };
 
-    let model_dir = managed_models_dir(env, home).join(model.id);
     for file in model.files {
         if interactive {
             let _ = writeln!(out, "Downloading {} ({:.2} GB)...", file.filename, file.bytes as f64 / (1024.0 * 1024.0 * 1024.0));
@@ -1311,7 +1532,17 @@ fn install_direct_pinned(
             ));
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+fn try_bootstrap_macos_launch_agent(env: &Env, home: &Path, plist_name: &str) -> bool {
+    let plist_path = home.join("Library/LaunchAgents").join(plist_name);
+    if !plist_path.is_file() || which("launchctl", env).is_none() {
+        return false;
+    }
+    let domain = format!("gui/{}", unsafe { libc::geteuid() });
+    let plist_str = plist_path.to_string_lossy();
+    run_interactive_or_captured("launchctl", &["bootstrap", &domain, &plist_str], env, false).is_ok()
 }
 
 /// Remove ONLY Ghost-managed fallback systemd units and downloaded weights under `$XDG_DATA_HOME/ghost/models/`.
@@ -1351,32 +1582,55 @@ pub fn execute_plan(
                     continue;
                 }
                 let agent = runtime.usage_agent().unwrap_or(runtime.as_str());
-                if which("omarchy", env).is_some() {
+                if status.hardware.platform == Platform::Linux && which("omarchy", env).is_some() {
                     let _ = writeln!(out, "\nSigning in with {}...", runtime.account_name().unwrap_or(runtime.display_name()));
                     let _ = out.flush();
                     run_interactive_or_captured("omarchy", &["agent", "account", "add", agent], env, true)?;
                     outcome.completed.push(format!("Signed in with {}", runtime.account_name().unwrap_or(runtime.display_name())));
                 } else {
-                    outcome.skipped.push(format!("`omarchy` CLI not found; run `{command}` manually."));
+                    outcome.skipped.push(format!("Run `{command}` in a terminal to sign in with {}.", runtime.display_name()));
                     outcome.next_steps.push(command.clone());
                 }
             }
-            PlanStep::InstallLocalChat { id, name, method, .. } => {
-                if *method == InstallMethod::OmarchyLocalAi {
+            PlanStep::InstallLocalChat { id, name, method, command, .. } => match method {
+                InstallMethod::OmarchyLocalAi => {
                     if interactive {
                         let _ = writeln!(out, "\nInstalling {name} via omarchy-local-ai...");
                         let _ = out.flush();
                     }
                     run_interactive_or_captured(omarchy_bin, &["use", id], env, interactive)?;
                     outcome.completed.push(format!("Installed {name} ({id}) via omarchy-local-ai"));
-                } else {
+                }
+                InstallMethod::LiteRtLm => {
+                    if status.litert_lm_running {
+                        outcome.completed.push(format!("LiteRT-LM already serving on 127.0.0.1:{LITERT_LM_PORT}"));
+                    } else if try_bootstrap_macos_launch_agent(env, home, MACOS_LITERT_PLIST) {
+                        outcome.completed.push(format!("Bootstrapped {MACOS_LITERT_PLIST} for {name} on 127.0.0.1:{LITERT_LM_PORT}"));
+                    } else {
+                        outcome.skipped.push(format!("LiteRT-LM for {name} needs Ghost.app Settings (SMAppService) or manual start."));
+                        if status.hardware.litert_lm.is_none() {
+                            outcome.next_steps.push(
+                                "Install `litert-lm` and copy `Ghost.app/Contents/Resources/litert-lm.config.json` to `~/.litert-lm/config.json`."
+                                    .to_string(),
+                            );
+                        }
+                        outcome.next_steps.push(format!("Enable LiteRT-LM ANE Server in Ghost.app Settings (SMAppService) or run: {command}"));
+                    }
+                }
+                InstallMethod::DirectLlamaServer => {
                     let pinned = pinned_model(id).ok_or_else(|| format!("No pinned download metadata for `{id}`."))?;
-                    install_direct_pinned(pinned, status, env, home, interactive, out)?;
-                    outcome.completed.push(format!("Installed {name} ({LOCAL_AGENT_UNIT} on 127.0.0.1:{LOCAL_AGENT_PORT})"));
+                    if let Some(next_cmd) = install_direct_pinned(pinned, status, env, home, interactive, out)? {
+                        outcome
+                            .completed
+                            .push(format!("Downloaded verified {name} weights under {}", managed_models_dir(env, home).join(id).display()));
+                        outcome.next_steps.push(next_cmd);
+                    } else {
+                        outcome.completed.push(format!("Installed {name} ({LOCAL_AGENT_UNIT} on 127.0.0.1:{LOCAL_AGENT_PORT})"));
+                    }
                 }
-            }
-            PlanStep::InstallLocalDecision { id, name, method, .. } => {
-                if *method == InstallMethod::OmarchyLocalAi {
+            },
+            PlanStep::InstallLocalDecision { id, name, method, .. } => match method {
+                InstallMethod::OmarchyLocalAi => {
                     if interactive {
                         let _ = writeln!(out, "\nInstalling {name} via omarchy-local-ai...");
                         let _ = out.flush();
@@ -1384,12 +1638,20 @@ pub fn execute_plan(
                     run_interactive_or_captured(omarchy_bin, &["use", id], env, interactive)?;
                     let _ = save_decision_model(env, home, None);
                     outcome.completed.push(format!("Installed {name} ({id}) via omarchy-local-ai"));
-                } else {
-                    install_direct_pinned(&GHOST_DECISION_08B, status, env, home, interactive, out)?;
-                    let _ = save_decision_model(env, home, None);
-                    outcome.completed.push(format!("Installed {name} ({LOCAL_DECISION_UNIT} on 127.0.0.1:{LOCAL_DECISION_PORT})"));
                 }
-            }
+                InstallMethod::LiteRtLm | InstallMethod::DirectLlamaServer => {
+                    if let Some(next_cmd) = install_direct_pinned(&GHOST_DECISION_08B, status, env, home, interactive, out)? {
+                        let _ = save_decision_model(env, home, None);
+                        outcome
+                            .completed
+                            .push(format!("Downloaded verified {name} weights under {}", managed_models_dir(env, home).join(id).display()));
+                        outcome.next_steps.push(next_cmd);
+                    } else {
+                        let _ = save_decision_model(env, home, None);
+                        outcome.completed.push(format!("Installed {name} ({LOCAL_DECISION_UNIT} on 127.0.0.1:{LOCAL_DECISION_PORT})"));
+                    }
+                }
+            },
             PlanStep::ConfigureGoogleDecision { has_api_key } => {
                 save_decision_model(env, home, Some("google/gemini-decision-2"))?;
                 outcome.completed.push("Configured decision model: google/gemini-decision-2".to_string());
@@ -1398,16 +1660,27 @@ pub fn execute_plan(
                     outcome.next_steps.push(format!("Save your Gemini API key (mode 0600) to {} or set GEMINI_API_KEY.", key_path.display()));
                 }
             }
-            PlanStep::EnsureDaemon => {
-                if which("systemctl", env).is_some() {
-                    let _ = run_command("systemctl", &["--user", "daemon-reload"], env, Duration::from_secs(10));
-                    if run_interactive_or_captured("systemctl", &["--user", "enable", "--now", "ghostd.service"], env, false).is_ok() {
-                        outcome.completed.push("Started ghostd.service".to_string());
-                    } else {
-                        outcome.next_steps.push("Start the daemon: systemctl --user enable --now ghostd.service".to_string());
+            PlanStep::EnsureDaemon { platform } => match platform {
+                Platform::Linux => {
+                    if which("systemctl", env).is_some() {
+                        let _ = run_command("systemctl", &["--user", "daemon-reload"], env, Duration::from_secs(10));
+                        if run_interactive_or_captured("systemctl", &["--user", "enable", "--now", "ghostd.service"], env, false).is_ok() {
+                            outcome.completed.push("Started ghostd.service".to_string());
+                        } else {
+                            outcome.next_steps.push("Start the daemon: systemctl --user enable --now ghostd.service".to_string());
+                        }
                     }
                 }
-            }
+                Platform::MacOs => {
+                    if try_bootstrap_macos_launch_agent(env, home, MACOS_GHOSTD_PLIST) {
+                        outcome.completed.push(format!("Bootstrapped {MACOS_GHOSTD_PLIST}"));
+                    } else {
+                        outcome.next_steps.push(format!(
+                            "Enable Ghost Daemon (ghostd) in Ghost.app Settings (SMAppService) or bootstrap ~/Library/LaunchAgents/{MACOS_GHOSTD_PLIST}."
+                        ));
+                    }
+                }
+            },
             PlanStep::RemoveManagedUnit { unit } => {
                 if remove_local_managed(env, home, unit)? {
                     outcome.completed.push(format!("Removed {unit}"));
@@ -1435,12 +1708,29 @@ mod tests {
 
     fn hw(ram_gib: f64, has_gpu: bool, omarchy_models: bool) -> HardwareInfo {
         HardwareInfo {
+            platform: Platform::Linux,
             ram_gib,
             arch: "x86_64".into(),
             has_gpu,
             gpu_label: if has_gpu { "GPU".into() } else { "CPU".into() },
             omarchy_models,
+            litert_lm: None,
+            ghost_app: None,
             llama_server: Some(PathBuf::from("/usr/bin/llama-server")),
+        }
+    }
+
+    fn mac_hw(ram_gib: f64, litert_lm: bool, ghost_app: bool) -> HardwareInfo {
+        HardwareInfo {
+            platform: Platform::MacOs,
+            ram_gib,
+            arch: "aarch64".into(),
+            has_gpu: true,
+            gpu_label: "Apple Silicon".into(),
+            omarchy_models: false,
+            litert_lm: litert_lm.then(|| PathBuf::from("/opt/homebrew/bin/litert-lm")),
+            ghost_app: ghost_app.then(|| PathBuf::from("/Applications/Ghost.app")),
+            llama_server: Some(PathBuf::from("/opt/homebrew/bin/llama-server")),
         }
     }
 
@@ -1468,7 +1758,19 @@ mod tests {
     }
 
     #[test]
-    fn recommends_models_across_every_hardware_tier() {
+    fn pinned_lineup_is_gemma4_only_and_guards_unpinned_e2b_downloads() {
+        assert!(pinned_model("ghost-agent-4b").is_none(), "Qwen3-4B is retired");
+        assert!(GHOST_AGENT_E4B.has_verified_pin());
+        assert!(GHOST_DECISION_08B.has_verified_pin());
+        assert_eq!(pinned_model("ghost-agent-e2b").map(|m| m.repo), Some("ferdous/ghost-agent-e2b-GGUF"));
+        // Until HF commit SHA + SHA-256 are stamped, direct download refuses safely instead of fetching unpinned weights.
+        if GHOST_AGENT_E2B.rev.is_empty() {
+            assert!(!GHOST_AGENT_E2B.has_verified_pin());
+        }
+    }
+
+    #[test]
+    fn recommends_models_across_every_hardware_tier_on_linux_and_macos() {
         // 1. 128 GB Strix Halo / RTX with omarchy-local-ai GPU best -> picks GPU best via omarchy-local-ai.
         let gpu_catalog = vec![
             cat_entry("inkling-2-mini", "text", "Inkling 2 Mini", true, true, false, 18.5),
@@ -1480,24 +1782,24 @@ mod tests {
         let dec = recommend_decision(&hw(128.0, true, true), &gpu_catalog, false);
         assert_eq!((dec.id.as_str(), dec.method), ("ghost-decision-0.8b", Some(InstallMethod::OmarchyLocalAi)));
 
-        // 2. 64 GB Apple Silicon / 16 GB laptop WITH ghost-agent-e4b in omarchy-local-ai -> picks E4B via omarchy-local-ai.
+        // 2. 64 GB / 16 GB Linux WITH ghost-agent-e4b in omarchy-local-ai -> picks E4B via omarchy-local-ai.
         let ghost_catalog = vec![
             cat_entry("ghost-agent-e4b", "text", "Ghost Agent E4B", true, true, false, 5.86),
-            cat_entry("ghost-agent-4b", "text", "Ghost Agent 4B", true, false, false, 2.33),
+            cat_entry("ghost-agent-e2b", "text", "Ghost Agent E2B", true, false, false, 3.1),
             cat_entry("ghost-decision-0.8b", "decision", "Ghost Decision 0.8B", true, true, false, 0.76),
         ];
         let rec = recommend_chat(&hw(64.0, true, true), &ghost_catalog).unwrap();
         assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-e4b", true, InstallMethod::OmarchyLocalAi));
 
-        // 3. 16 GB laptop WITHOUT ghost-agent-e4b in omarchy-local-ai -> falls back cleanly to direct llama-server.
+        // 3. 16 GB Linux WITHOUT ghost-agent-e4b in omarchy-local-ai -> falls back cleanly to direct llama-server.
         let rec = recommend_chat(&hw(16.0, false, true), &[]).unwrap();
         assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-e4b", true, InstallMethod::DirectLlamaServer));
         let dec = recommend_decision(&hw(16.0, false, true), &[], false);
         assert_eq!((dec.id.as_str(), dec.method), ("ghost-decision-0.8b", Some(InstallMethod::DirectLlamaServer)));
 
-        // 4. 8 GB laptop -> picks compact Ghost Agent 4B (2.33 GiB).
+        // 4. 8 GB Linux -> picks compact Gemma 4 E2B (3.1 GiB).
         let rec = recommend_chat(&hw(8.0, false, true), &ghost_catalog).unwrap();
-        assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-4b", false, InstallMethod::OmarchyLocalAi));
+        assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-e2b", true, InstallMethod::OmarchyLocalAi));
 
         // 5. 4 GB VM -> skips local chat (cloud/tailnet only), still fits 0.8B CPU decision model.
         assert!(recommend_chat(&hw(4.0, false, false), &[]).is_none());
@@ -1507,6 +1809,16 @@ mod tests {
         // 6. 2 GB tiny box -> recommends cloud Gemini Decision 2.
         let dec = recommend_decision(&hw(2.0, false, false), &[], true);
         assert_eq!((dec.id.as_str(), dec.local, dec.method), ("google/gemini-decision-2", false, None));
+
+        // 7. Apple Silicon macOS with LiteRT-LM or Ghost.app -> picks Gemma 4 E2B via LiteRT-LM (:9379), never omarchy-local-ai.
+        let mac_rec = recommend_chat(&mac_hw(32.0, true, true), &ghost_catalog).unwrap();
+        assert_eq!((mac_rec.id.as_str(), mac_rec.multimodal, mac_rec.method), ("ghost-agent-e2b", true, InstallMethod::LiteRtLm));
+        let mac_dec = recommend_decision(&mac_hw(32.0, true, true), &ghost_catalog, false);
+        assert_eq!((mac_dec.id.as_str(), mac_dec.method), ("ghost-decision-0.8b", Some(InstallMethod::DirectLlamaServer)));
+
+        // 8. Apple Silicon macOS without LiteRT-LM / Ghost.app -> falls back to direct llama-server E4B on >=14 GB.
+        let mac_llama = recommend_chat(&mac_hw(32.0, false, false), &[]).unwrap();
+        assert_eq!((mac_llama.id.as_str(), mac_llama.method), ("ghost-agent-e4b", InstallMethod::DirectLlamaServer));
     }
 
     #[test]
@@ -1516,9 +1828,12 @@ mod tests {
         assert_eq!(e4b.summary, "Ghost Agent E4B · 5.9 GB (text + images)");
         assert_eq!(e4b.command, "ghost setup --local");
 
-        let b4 = local_hint_for_hardware(&hw(8.0, false, false)).unwrap();
-        assert_eq!(b4.recipe, "ghost-agent-4b");
-        assert_eq!(b4.summary, "Ghost Agent 4B · 2.3 GB (text)");
+        let e2b = local_hint_for_hardware(&hw(8.0, false, false)).unwrap();
+        assert_eq!(e2b.recipe, "ghost-agent-e2b");
+        assert_eq!(e2b.summary, "Ghost Agent E2B · 3.1 GB (text + images)");
+
+        let mac = local_hint_for_hardware(&mac_hw(32.0, true, false)).unwrap();
+        assert_eq!(mac.recipe, "ghost-agent-e2b");
 
         assert!(local_hint_for_hardware(&hw(4.0, false, false)).is_none());
     }
@@ -1550,7 +1865,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_hardened_systemd_units_for_e4b_4b_and_decision() {
+    fn renders_hardened_systemd_units_for_e4b_cpu_and_decision() {
         let dir = Path::new("/home/u/.local/share/ghost/models/ghost-agent-e4b");
         let bin = Path::new("/usr/bin/llama-server");
 
@@ -1564,9 +1879,18 @@ mod tests {
         assert!(e4b_unit.contains("ProtectSystem=strict"));
         assert!(!e4b_unit.contains("--reasoning-budget"), "Gemma 4 thinking stays enabled");
 
-        let b4_unit = render_systemd_unit(&GHOST_AGENT_4B, bin, Path::new("/home/u/.local/share/ghost/models/ghost-agent-4b"), false);
-        assert!(b4_unit.contains("-ngl 0"));
-        assert!(!b4_unit.contains("--mmproj"));
+        let e2b_sample = PinnedModel {
+            files: &[PinnedFile {
+                filename: "ghost-agent-e2b-Q4_K_M.gguf",
+                bytes: 3_200_000_000,
+                sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+                is_mmproj: false,
+            }],
+            ..GHOST_AGENT_E2B
+        };
+        let e2b_unit = render_systemd_unit(&e2b_sample, bin, Path::new("/home/u/.local/share/ghost/models/ghost-agent-e2b"), false);
+        assert!(e2b_unit.contains("-ngl 0"));
+        assert!(!e2b_unit.contains("--mmproj"));
 
         let dec_unit = render_systemd_unit(&GHOST_DECISION_08B, bin, Path::new("/home/u/.local/share/ghost/models/ghost-decision-0.8b"), true);
         assert!(dec_unit.contains("--host 127.0.0.1 --port 9932"));
@@ -1580,7 +1904,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ghost-setup-rm-{}", crate::random::uuid()));
         let unit_dir = dir.join(".config/systemd/user");
         let conv_dir = dir.join(".local/share/ghost/conversation");
-        let models_dir = dir.join(".local/share/ghost/models/ghost-agent-4b");
+        let models_dir = dir.join(".local/share/ghost/models/ghost-agent-e2b");
         std::fs::create_dir_all(&unit_dir).unwrap();
         std::fs::create_dir_all(&conv_dir).unwrap();
         std::fs::create_dir_all(&models_dir).unwrap();
@@ -1609,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_plans_for_mixed_local_cloud_and_remove_flows() {
+    fn builds_plans_for_mixed_local_cloud_and_macos_flows() {
         let dir = std::env::temp_dir().join(format!("ghost-setup-plan-{}", crate::random::uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let env = Env::new();
@@ -1620,6 +1944,7 @@ mod tests {
             daemon_running: false,
             remote_ghost: None,
             local_chat_models: vec![],
+            litert_lm_running: false,
             local_decision_models: vec![],
             decision_configured: None,
             has_google_api_key: false,
@@ -1643,6 +1968,8 @@ mod tests {
             ],
             managed_agent_unit: false,
             managed_decision_unit: false,
+            macos_ghostd_agent: false,
+            macos_litert_agent: false,
             recommended_chat: recommend_chat(&hardware, &[]),
             recommended_decision: recommend_decision(&hardware, &[], false),
         };
@@ -1670,9 +1997,53 @@ mod tests {
         assert!(
             matches!(&plan.steps[2], PlanStep::InstallLocalDecision { id, method: InstallMethod::DirectLlamaServer, .. } if id == "ghost-decision-0.8b")
         );
-        assert!(matches!(&plan.steps[3], PlanStep::EnsureDaemon));
+        assert!(matches!(&plan.steps[3], PlanStep::EnsureDaemon { platform: Platform::Linux }));
         assert!((plan.total_download_gib - (5.86 + 0.76)).abs() < 0.01);
         assert_eq!(plan.undo.as_deref(), Some("ghost setup --remove-local"));
+
+        // macOS plan uses LiteRT-LM (:9379), Ghost.app LaunchAgent, and native CLI sign-in (never systemd/omarchy).
+        let m_hw = mac_hw(32.0, true, true);
+        let m_status = SetupStatus {
+            hardware: m_hw.clone(),
+            macos_ghostd_agent: true,
+            macos_litert_agent: true,
+            recommended_chat: recommend_chat(&m_hw, &[]),
+            recommended_decision: recommend_decision(&m_hw, &[], false),
+            ..status
+        };
+        let m_plan = build_plan(
+            &m_status,
+            &SetupRequest {
+                cloud: vec![RuntimeKind::Claude],
+                install_local_chat: true,
+                local_model_override: None,
+                decision: Some("google".into()),
+                remove_local: false,
+                ensure_daemon: true,
+            },
+            &env,
+            &dir,
+        )
+        .unwrap();
+        assert!(matches!(&m_plan.steps[0], PlanStep::CloudSignIn { runtime: RuntimeKind::Claude, command } if command == "claude"));
+        assert!(matches!(&m_plan.steps[1], PlanStep::InstallLocalChat { id, method: InstallMethod::LiteRtLm, .. } if id == "ghost-agent-e2b"));
+        assert!(matches!(&m_plan.steps[3], PlanStep::EnsureDaemon { platform: Platform::MacOs }));
+        assert!(!m_plan.steps.iter().any(|s| s.describe().contains("ghostd.service") || s.describe().contains("omarchy")));
+        assert!(m_plan.undo.as_deref().is_some_and(|u| u.contains("launchctl bootout")));
+
+        // Detecting LaunchAgents in ~/Library/LaunchAgents or Ghost.app/Contents/Library/LaunchAgents works offline.
+        let la_dir = dir.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&la_dir).unwrap();
+        std::fs::write(la_dir.join(MACOS_GHOSTD_PLIST), "<plist/>").unwrap();
+        assert!(macos_launch_agent_installed(&dir, None, MACOS_GHOSTD_PLIST));
+        assert!(!macos_launch_agent_installed(&dir, None, MACOS_LITERT_PLIST));
+
+        let fake_app = dir.join("Applications/Ghost.app");
+        std::fs::create_dir_all(fake_app.join("Contents/Library/LaunchAgents")).unwrap();
+        std::fs::write(fake_app.join("Contents/Info.plist"), "<plist/>").unwrap();
+        std::fs::write(fake_app.join("Contents/Library/LaunchAgents").join(MACOS_LITERT_PLIST), "<plist/>").unwrap();
+        assert_eq!(find_ghost_app(&dir, Platform::MacOs).as_deref(), Some(fake_app.as_path()));
+        assert!(macos_launch_agent_installed(&dir, Some(&fake_app), MACOS_LITERT_PLIST));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

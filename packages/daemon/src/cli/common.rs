@@ -1,6 +1,5 @@
 //! What several verbs share: reading stdin and files named on the command line.
 use super::{CliError, Stdin};
-use serde_json::Value;
 use std::io::Read;
 
 /// All of stdin as text; with `cap`, more bytes than that is an error.
@@ -41,8 +40,4 @@ pub(crate) fn read_argument_file(path: &str) -> Result<String, CliError> {
 /// Read a file named on the command line, or stdin when `path == "-"`.
 pub(crate) fn read_argument_file_or_stdin(path: &str, stdin: &mut Stdin) -> Result<String, CliError> {
     if path == "-" { stdin_text(stdin, Some(MAX_ARG_FILE_BYTES)).map_err(CliError::usage) } else { read_argument_file(path) }
-}
-
-pub(crate) fn read_argument_json(path: &str) -> Result<Value, CliError> {
-    serde_json::from_str(&read_argument_file(path)?).map_err(|_| CliError::usage(format!("{path} is not valid JSON")))
 }

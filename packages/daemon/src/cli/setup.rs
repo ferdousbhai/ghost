@@ -1,6 +1,7 @@
 //! `ghost setup`: hardware-aware onboarding for cloud subscriptions, local
-//! Ghost Models (`omarchy-local-ai` first, SHA-256-verified `llama-server`
-//! fallback), decision models, and clean removal (`--remove-local`).
+//! Gemma 4 Ghost Models (`omarchy-local-ai` / SHA-256-verified `llama-server`
+//! on Linux, `litert-lm` on `:9379` / `Ghost.app` LaunchAgents on macOS),
+//! decision models, and clean removal (`--remove-local`).
 //!
 //! Runs without requiring `ghostd` to already be up so fresh installs and
 //! first-run triggers work end-to-end.
@@ -9,7 +10,9 @@ use super::{CliError, Context, EXIT_FAILURE, EXIT_SUCCESS};
 use crate::env::Env;
 use crate::ghosts::{self, tailscale_runner};
 use crate::quota::RuntimeKind;
-use crate::setup::{GHOST_AGENT_4B, GHOST_AGENT_E4B, SetupPlan, SetupRequest, SetupStatus, build_plan, execute_plan, probe_setup};
+use crate::setup::{
+    GHOST_AGENT_E2B, GHOST_AGENT_E4B, LITERT_LM_PORT, Platform, SetupPlan, SetupRequest, SetupStatus, build_plan, execute_plan, probe_setup,
+};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -49,6 +52,26 @@ fn format_status(status: &SetupStatus) -> String {
     lines.push("Ghost setup".to_string());
     lines.push(format!("  Hardware: {:.1} GB RAM · {} ({})", status.hardware.ram_gib, status.hardware.gpu_label, status.hardware.arch));
     lines.push(format!("  Daemon:   {}", if status.daemon_running { "running" } else { "stopped" }));
+
+    if status.hardware.platform == Platform::MacOs {
+        let litert_state = if status.litert_lm_running {
+            format!("running on 127.0.0.1:{LITERT_LM_PORT}")
+        } else if status.hardware.litert_lm.is_some() {
+            format!("installed (stopped; 127.0.0.1:{LITERT_LM_PORT})")
+        } else {
+            "not installed".to_string()
+        };
+        lines.push(format!("  LiteRT:   {litert_state}"));
+        let mut agents = Vec::new();
+        if status.macos_ghostd_agent {
+            agents.push("ghostd");
+        }
+        if status.macos_litert_agent {
+            agents.push("litert-lm");
+        }
+        let agent_text = if agents.is_empty() { "not installed".to_string() } else { agents.join(", ") };
+        lines.push(format!("  Agents:   {agent_text}"));
+    }
 
     if let Some(remote) = &status.remote_ghost {
         lines.push(format!("  Remote:   using ghost on {remote}"));
@@ -309,10 +332,10 @@ fn run_interactive_wizard(
                 write_out(
                     out,
                     &format!(
-                        "\nLocal model:\n  1) {} (Recommended)\n  2) {} · {:.1} GB (smaller, text only)\n  3) Skip\nChoice [1]: ",
+                        "\nLocal model:\n  1) {} (Recommended)\n  2) {} · {:.1} GB (smaller, faster)\n  3) Skip\nChoice [1]: ",
                         rec.summary(),
-                        GHOST_AGENT_4B.name,
-                        GHOST_AGENT_4B.download_gib
+                        GHOST_AGENT_E2B.name,
+                        GHOST_AGENT_E2B.download_gib
                     ),
                 );
                 let pick = read_prompt_line(reader).unwrap_or_default();
@@ -322,7 +345,7 @@ fn run_interactive_wizard(
                     }
                     "2" => {
                         req.install_local_chat = true;
-                        req.local_model_override = Some(GHOST_AGENT_4B.id.to_string());
+                        req.local_model_override = Some(GHOST_AGENT_E2B.id.to_string());
                     }
                     _ => {}
                 }

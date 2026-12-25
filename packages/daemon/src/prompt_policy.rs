@@ -24,7 +24,7 @@ pub fn policy_sections(home_dir: &Path, documents_dir: &Path, deciding: Option<&
     if let Some(active) = deciding {
         let label = active.chosen.as_deref().or(active.name.as_deref()).unwrap_or("local");
         let place = if active.cloud { "cloud; leaves machine" } else { "local" };
-        ghost.push_str(&format!("\n- Decision model: {label} ({place}) — `ghost decide` for bulk triage."));
+        ghost.push_str(&format!("\n- Decision model: {label} ({place}) — `ghost decide model`."));
     }
     let mut sections = vec![ghost];
     if first_meeting {
@@ -88,7 +88,7 @@ mod tests {
 
     // A size ratchet over the stable text every request carries: any growth has to
     // be a deliberate decision justified in the commit message.
-    const CEILINGS: [(&str, usize); 2] = [("Ghost", 652), ("First meeting", 121)];
+    const CEILINGS: [(&str, usize); 2] = [("Ghost", 642), ("First meeting", 121)];
 
     fn measure() -> Vec<(String, usize)> {
         policy_sections(Path::new(HOME_DIR), Path::new(DOCUMENTS), Some(&cloud_decider()), true)

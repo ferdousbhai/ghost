@@ -250,14 +250,14 @@ fn persona_reflects_active_or_absent_decision_model() {
     host.choose_decision(Some("google/gemini-decision-2".to_string()));
     turn(&host, "second");
     assert!(
-        fake.calls()[1].persona.contains("- Decision model: google/gemini-decision-2 (cloud; leaves machine) — `ghost decide`"),
+        fake.calls()[1].persona.contains("- Decision model: google/gemini-decision-2 (cloud; leaves machine) — `ghost decide model`"),
         "{}",
         fake.calls()[1].persona
     );
 
     host.choose_decision(Some("llama.cpp/qev-0.8b".to_string()));
     turn(&host, "third");
-    assert!(fake.calls()[2].persona.contains("- Decision model: llama.cpp/qev-0.8b (local) — `ghost decide`"), "{}", fake.calls()[2].persona);
+    assert!(fake.calls()[2].persona.contains("- Decision model: llama.cpp/qev-0.8b (local) — `ghost decide model`"), "{}", fake.calls()[2].persona);
 }
 
 #[test]
