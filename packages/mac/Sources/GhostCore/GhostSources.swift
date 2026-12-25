@@ -300,11 +300,23 @@ public enum MacDeepLink {
         if rawID.hasPrefix("mail:") {
             return mail(messageID: String(rawID.dropFirst(5)))
         }
+        if rawID.hasPrefix("messages:") {
+            return messages(chatIdentifier: String(rawID.dropFirst(9)))
+        }
+        if rawID.hasPrefix("notes:") {
+            return note(identifier: String(rawID.dropFirst(6)))
+        }
         if rawID.hasPrefix("note:") {
             return note(identifier: String(rawID.dropFirst(5)))
         }
+        if rawID.hasPrefix("calendar:") {
+            return calendarEvent(identifier: String(rawID.dropFirst(9)))
+        }
         if rawID.hasPrefix("cal:") {
             return calendarEvent(identifier: String(rawID.dropFirst(4)))
+        }
+        if rawID.hasPrefix("reminders:") {
+            return reminder(identifier: String(rawID.dropFirst(10)))
         }
         if rawID.hasPrefix("reminder:") {
             return reminder(identifier: String(rawID.dropFirst(9)))

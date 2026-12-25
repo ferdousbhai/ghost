@@ -377,7 +377,7 @@ public struct PromptBarView: View {
                         viewModel.openSource(card)
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: iconName(for: card.app))
+                            Image(systemName: iconName(for: card))
                                 .font(.caption2)
                                 .foregroundStyle(Color.accentColor)
                             VStack(alignment: .leading, spacing: 1) {
@@ -406,9 +406,18 @@ public struct PromptBarView: View {
         }
     }
 
-    private func iconName(for app: String) -> String {
-        switch app.lowercased() {
-        case "apple-mail", "mail", "cloudmail", "icloud", "hey", "gwscli": return "envelope"
+    private func iconName(for card: GhostSourceCard) -> String {
+        let app = card.app.lowercased()
+        if app == "icloud" {
+            if card.id.hasPrefix("messages:") { return "message" }
+            if card.id.hasPrefix("notes:") { return "note.text" }
+            if card.id.hasPrefix("calendar:") { return "calendar" }
+            if card.id.hasPrefix("reminders:") { return "checklist" }
+            if card.id.hasPrefix("contacts:") { return "person" }
+            return "envelope"
+        }
+        switch app {
+        case "apple-mail", "mail", "cloudmail", "hey", "gwscli": return "envelope"
         case "apple-messages", "messages", "wacli", "tgcli", "sigcli": return "message"
         case "apple-notes", "notes": return "note.text"
         case "apple-calendar", "calendar": return "calendar"

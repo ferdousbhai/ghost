@@ -10,7 +10,7 @@ final class AppleStoresTests: XCTestCase {
 
     override func setUpWithError() throws {
         tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ghost-apple-stores-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("ghost-icloud-stores-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     }
 
@@ -136,11 +136,21 @@ final class AppleStoresTests: XCTestCase {
         let noMatch = try store.searchMessages(query: "nonexistent-term", limit: 10)
         XCTAssertTrue(noMatch.isEmpty)
 
-        // readMessage parses .emlx multipart quoted-printable body cleanly.
+        // readMessage parses .emlx multipart quoted-printable body cleanly via rowID, bare message-id, or <message-id>.
         let detail = try store.readMessage(rowID: 42)
         XCTAssertEqual(detail.message.messageID, "<ferry-42@example.com>")
         XCTAssertEqual(detail.body, "Hi! Two tickets are booked for the 9:10 ferry from Pier 4.")
         XCTAssertNotNil(detail.emlxPath)
+        XCTAssertEqual(try store.readMessage(id: "42"), detail)
+        XCTAssertEqual(try store.readMessage(id: "ferry-42@example.com"), detail)
+        XCTAssertEqual(try store.readMessage(id: "<ferry-42@example.com>"), detail)
+        XCTAssertEqual(store.resolveRFCMessageID(id: "42"), "ferry-42@example.com")
+
+        // --unread + --mailbox inbox filtering
+        let unreadInbox = try store.listMessages(limit: 10, mailboxFilter: "inbox", unreadOnly: true)
+        XCTAssertEqual(unreadInbox.map(\.rowID), [42])
+        let archiveList = try store.listMessages(limit: 10, mailboxFilter: "archive", unreadOnly: false)
+        XCTAssertTrue(archiveList.isEmpty)
     }
 
     // MARK: - Read-Only Apple Notes NoteStore.sqlite
@@ -207,11 +217,12 @@ final class AppleStoresTests: XCTestCase {
         let hits = try store.searchNotes(query: "ANE latency", limit: 10)
         XCTAssertEqual(hits.map(\.identifier), ["NOTE-UUID-1"])
 
-        // Read decodes full protobuf text and computes mobilenotes:// link.
+        // Read decodes full protobuf text by UUID, PK, or case-insensitive title, and computes mobilenotes:// link.
         let detail = try store.readNote(identifierOrPK: "NOTE-UUID-1")
         XCTAssertEqual(detail.body, fullText)
         XCTAssertEqual(detail.summary.deepLink, "mobilenotes://showNote?identifier=NOTE-UUID-1")
         XCTAssertEqual(detail.summary.modifiedAtMs, Int64((780_000_000.0 + AppleNotesStore.coreDataEpochOffset) * 1000.0))
+        XCTAssertEqual(try store.readNote(identifierOrPK: "q3 launch checklist").summary.identifier, "NOTE-UUID-1")
 
         // Locked note fails safely with passwordProtected.
         XCTAssertThrowsError(try store.readNote(identifierOrPK: "NOTE-UUID-3")) { error in
@@ -412,106 +423,198 @@ final class AppleStoresTests: XCTestCase {
         }
     }
 
-    // MARK: - Messages & Reminders JSON Schema Contract Tests
+    // MARK: - Unified icloud CLI Contract & Envelope Tests
 
-    func testMessagesAndRemindersJSONSchemasMatchContract() throws {
+    func testUnifiedICloudSchemasOutputEnvelopesAndErrors() throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let decoder = JSONDecoder()
 
-        let chat = AppleMessageChat(
-            rowID: 1,
-            guid: "iMessage;-;+15551234567",
+        // Output mode resolution & precedence (--ids-only > --count > --quiet > --json > --styled)
+        XCTAssertEqual(ICloudOutputMode.resolve(flags: [], isTTY: false), .json)
+        XCTAssertEqual(ICloudOutputMode.resolve(flags: [], isTTY: true), .styled)
+        XCTAssertEqual(ICloudOutputMode.resolve(flags: ["--quiet", "--json"], isTTY: true), .quiet)
+        XCTAssertEqual(ICloudOutputMode.resolve(flags: ["--ids-only", "--count", "--quiet"], isTTY: true), .idsOnly)
+
+        // Mail summary matches icloud-for-omarchy snake_case fields
+        let mail = ICloudMailSummary(
+            id: "ferry-42@example.com",
+            subject: "Ferry tickets",
+            folder: "inbox",
+            snippet: "Two tickets for 9:10",
+            from: ICloudMailAddress(name: "Sara Lind", email: "sara@example.com"),
+            messageCount: 1,
+            unread: true,
+            flagged: false,
+            lastAt: 1_760_000_000_000,
+            deepLink: "message://%3Cferry-42%40example.com%3E"
+        )
+        let quietMail = try ICloudFormatter.formatSuccess(
+            data: [mail],
+            summary: "showing 1 message",
+            ids: [mail.id],
+            count: 1,
+            mode: .quiet,
+            styled: { "" }
+        )
+        let mailArr = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(quietMail.utf8)) as? [[String: Any]])
+        XCTAssertEqual(Set(mailArr[0].keys), [
+            "id", "subject", "folder", "snippet", "from", "message_count", "unread", "flagged", "last_at", "deep_link",
+        ])
+
+        // JSON envelope wraps data + summary with ok: true
+        let envMail = try ICloudFormatter.formatSuccess(
+            data: [mail],
+            summary: "showing 1 message",
+            mode: .json,
+            styled: { "" }
+        )
+        let envObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(envMail.utf8)) as? [String: Any])
+        XCTAssertEqual(envObj["ok"] as? Bool, true)
+        XCTAssertEqual(envObj["summary"] as? String, "showing 1 message")
+        XCTAssertNotNil(envObj["data"] as? [[String: Any]])
+
+        // Empty list summary never emits silent empty output
+        XCTAssertEqual(ICloudFormatter.listSummary(count: 0, singular: "message"), "No matches (0).")
+
+        // Missing --yes confirmation exits 2 with self-healing error envelope
+        let confirmErr = ICloudCLIError.confirmationRequired(
+            message: "Nothing was moved to Trash.",
+            hint: "Try: icloud mail delete 42 --yes"
+        )
+        XCTAssertEqual(confirmErr.exitCode, 2)
+        XCTAssertEqual(confirmErr.code, "usage")
+        let errLine = ICloudFormatter.formatError(confirmErr, machine: true)
+        let errDecoded = try decoder.decode(ICloudErrorEnvelope.self, from: Data(errLine.utf8))
+        XCTAssertFalse(errDecoded.ok)
+        XCTAssertEqual(errDecoded.error.code, "usage")
+        XCTAssertEqual(errDecoded.error.hint, "Try: icloud mail delete 42 --yes")
+
+        // FDA & TCC error codes
+        let fdaErr = ICloudCLIError.fromStoreError(.databaseOpenFailed("EPERM"), app: "Mail", listCommand: "icloud mail list")
+        XCTAssertEqual(fdaErr.code, "fda_required")
+        XCTAssertEqual(fdaErr.exitCode, 1)
+        XCTAssertTrue(fdaErr.hint?.contains("Contents/Helpers/icloud") == true)
+        let tccErr = ICloudCLIError.tccDenied(app: "Reminders")
+        XCTAssertEqual(tccErr.code, "tcc_denied")
+        XCTAssertEqual(tccErr.exitCode, 1)
+
+        // Messages chat & item unified snake_case schema
+        let chat = ICloudMessageChat(
+            id: "iMessage;-;+15551234567",
             chatIdentifier: "+15551234567",
-            displayName: "Sara Lind",
-            serviceName: "iMessage",
+            name: "Sara Lind",
+            service: "iMessage",
             isGroup: false,
             participants: ["+15551234567"],
-            lastMessageText: "On my way",
-            lastMessageAtMs: 1_760_000_000_000,
-            lastMessageFromMe: false,
+            lastMessage: "On my way",
+            lastAt: 1_760_000_000_000,
+            fromMe: false,
             unreadCount: 2,
             deepLink: "messages://open?chat=iMessage;-;%2B15551234567"
         )
         let chatData = try encoder.encode([chat])
         let chatArr = try XCTUnwrap(JSONSerialization.jsonObject(with: chatData) as? [[String: Any]])
         XCTAssertEqual(Set(chatArr[0].keys), [
-            "rowID", "guid", "chatIdentifier", "displayName", "serviceName",
-            "isGroup", "participants", "lastMessageText", "lastMessageAtMs",
-            "lastMessageFromMe", "unreadCount", "deepLink",
+            "id", "chat_identifier", "name", "service", "is_group", "participants",
+            "last_message", "last_at", "from_me", "unread_count", "deep_link",
         ])
-        XCTAssertEqual(try decoder.decode([AppleMessageChat].self, from: chatData), [chat])
+        XCTAssertEqual(try decoder.decode([ICloudMessageChat].self, from: chatData), [chat])
 
-        let msg = AppleMessageItem(
-            rowID: 101,
-            guid: "p:0/ABCD",
-            chatRowID: 1,
-            chatGUID: "iMessage;-;+15551234567",
+        let msg = ICloudMessageItem(
+            id: "101",
+            chatID: "iMessage;-;+15551234567",
             chatIdentifier: "+15551234567",
             sender: "+15551234567",
-            isFromMe: false,
-            isRead: false,
-            sentAtMs: 1_760_000_000_000,
-            serviceName: "iMessage",
+            fromMe: false,
+            unread: true,
+            at: 1_760_000_000_000,
+            service: "iMessage",
             text: "On my way",
             deepLink: "messages://open?chat=iMessage;-;%2B15551234567"
         )
         let msgData = try encoder.encode([msg])
         let msgArr = try XCTUnwrap(JSONSerialization.jsonObject(with: msgData) as? [[String: Any]])
         XCTAssertEqual(Set(msgArr[0].keys), [
-            "rowID", "guid", "chatRowID", "chatGUID", "chatIdentifier",
-            "sender", "isFromMe", "isRead", "sentAtMs", "serviceName",
-            "text", "deepLink",
+            "id", "chat_id", "chat_identifier", "sender", "from_me", "unread", "at", "service", "text", "deep_link",
         ])
-        XCTAssertEqual(try decoder.decode([AppleMessageItem].self, from: msgData), [msg])
+        XCTAssertEqual(try decoder.decode([ICloudMessageItem].self, from: msgData), [msg])
 
-        let reminder = AppleReminderDTO(
+        // Reminders unified schema matches icloud-for-omarchy
+        let reminder = ICloudReminderItem(
             id: "REM-1",
             title: "Check in",
             list: "Reminders",
+            due: "2026-12-26 09:00",
+            dueAt: 1_798_275_600_000,
+            allDay: false,
+            priority: "high",
             notes: "Bring passport",
-            dueISO: "2025-10-10T00:00:00Z",
-            dueAtMs: 1_760_054_400_000,
-            priority: 1,
-            isCompleted: false,
-            completedAtMs: nil,
+            done: false,
             deepLink: "x-apple-reminderkit://REMCDReminder/REM-1"
         )
         let remData = try encoder.encode([reminder])
         let remArr = try XCTUnwrap(JSONSerialization.jsonObject(with: remData) as? [[String: Any]])
         XCTAssertEqual(Set(remArr[0].keys), [
-            "id", "title", "list", "notes", "dueISO", "dueAtMs",
-            "priority", "isCompleted", "deepLink",
+            "id", "title", "list", "due", "due_at", "all_day", "priority", "notes", "done", "deep_link",
         ])
-        XCTAssertEqual(try decoder.decode([AppleReminderDTO].self, from: remData), [reminder])
+        XCTAssertEqual(try decoder.decode([ICloudReminderItem].self, from: remData), [reminder])
 
-        let action = AppleReminderActionResult(
-            ok: true,
-            action: "complete",
+        let writeResult = ICloudReminderWriteResult(
             id: "REM-1",
-            isCompleted: true,
-            reminder: AppleReminderDTO(
-                id: "REM-1",
-                title: "Check in",
-                list: "Reminders",
-                notes: "Bring passport",
-                dueISO: "2025-10-10T00:00:00Z",
-                dueAtMs: 1_760_054_400_000,
-                priority: 1,
-                isCompleted: true,
-                completedAtMs: 1_760_060_000_000,
-                deepLink: "x-apple-reminderkit://REMCDReminder/REM-1"
-            )
+            title: "Check in",
+            list: "Reminders",
+            done: true,
+            changed: true,
+            deepLink: "x-apple-reminderkit://REMCDReminder/REM-1"
         )
-        let actionData = try encoder.encode(action)
-        let actionObj = try XCTUnwrap(JSONSerialization.jsonObject(with: actionData) as? [String: Any])
-        XCTAssertEqual(Set(actionObj.keys), ["ok", "action", "id", "isCompleted", "reminder"])
-        XCTAssertEqual(try decoder.decode(AppleReminderActionResult.self, from: actionData), action)
+        let writeData = try encoder.encode(writeResult)
+        let writeObj = try XCTUnwrap(JSONSerialization.jsonObject(with: writeData) as? [String: Any])
+        XCTAssertEqual(Set(writeObj.keys), ["id", "title", "list", "done", "changed", "deep_link"])
+        XCTAssertEqual(try decoder.decode(ICloudReminderWriteResult.self, from: writeData), writeResult)
+
+        // Calendar event unified schema
+        let calEvent = ICloudCalendarEvent(
+            id: "EVT-1",
+            calendarID: "CAL-1",
+            calendar: "Work",
+            title: "Sync",
+            start: "2026-12-26T14:00:00Z",
+            end: "2026-12-26T14:45:00Z",
+            allDay: false,
+            location: "Room 4",
+            notes: nil,
+            recurring: false,
+            deepLink: "ical://ekevent/EVT-1"
+        )
+        let calData = try encoder.encode([calEvent])
+        let calArr = try XCTUnwrap(JSONSerialization.jsonObject(with: calData) as? [[String: Any]])
+        XCTAssertEqual(Set(calArr[0].keys), [
+            "id", "calendar_id", "calendar", "title", "start", "end", "all_day", "location", "recurring", "deep_link",
+        ])
+
+        // Argument parser accepts flags at any position & rejects unsupported flags cleanly
+        let parsed = ICloudParsedArgs.parse(["--quiet", "mail", "list", "--unread", "--limit", "10"])
+        XCTAssertEqual(parsed.positionals, ["mail", "list"])
+        XCTAssertTrue(parsed.flags.contains("--quiet"))
+        XCTAssertTrue(parsed.flags.contains("--unread"))
+        XCTAssertEqual(parsed.intOption("--limit", default: 15), 10)
+        XCTAssertNoThrow(try parsed.validateAllowed(flags: ["--unread"], options: ["--mailbox", "--limit"], command: "mail list", helpCommand: "icloud mail --help"))
+
+        let badParsed = ICloudParsedArgs.parse(["mail", "list", "--bogus"])
+        XCTAssertThrowsError(try badParsed.validateAllowed(flags: ["--unread"], options: ["--mailbox", "--limit"], command: "mail list", helpCommand: "icloud mail --help"))
+
+        // Date parser supports ISO-8601, YYYY-MM-DD, DAY HH:MM, and relative days
+        XCTAssertNotNil(ICloudDateParser.parseWhen("2026-12-26T14:00:00Z"))
+        XCTAssertEqual(ICloudDateParser.parseWhen("2026-12-26")?.isAllDay, true)
+        XCTAssertEqual(ICloudDateParser.parseWhen("2026-12-26 09:30")?.isAllDay, false)
+        XCTAssertEqual(ICloudDateParser.parseWhen("tomorrow")?.isAllDay, true)
+        XCTAssertEqual(ICloudDateParser.parseWhen("tomorrow 09:00")?.isAllDay, false)
     }
 
     // MARK: - Minimal CLI Surface Guardrails
 
-    func testSpotlightAndUnofficialThirdPartyCLIsAreRemoved() throws {
+    func testSpotlightLegacyGhostAppleAndUnofficialThirdPartyCLIsAreRemoved() throws {
         let macRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // GhostMacTests
             .deletingLastPathComponent() // Tests
@@ -520,9 +623,9 @@ final class AppleStoresTests: XCTestCase {
             .deletingLastPathComponent() // packages
             .deletingLastPathComponent() // repo root
 
-        // Redundant ghost-apple spotlight bridge must be deleted.
-        let spotlightFile = macRoot.appendingPathComponent("Sources/GhostApple/AppleSpotlightBridge.swift")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: spotlightFile.path))
+        // Superseded Sources/GhostApple directory must be deleted.
+        let legacyDir = macRoot.appendingPathComponent("Sources/GhostApple")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyDir.path))
 
         // Doctor allowlist keeps core + built-in + official optional CLIs and bans unofficial 3rd-party wrappers.
         XCTAssertEqual(AppleDoctorCatalog.checkedTools, [
@@ -532,10 +635,11 @@ final class AppleStoresTests: XCTestCase {
             XCTAssertFalse(AppleDoctorCatalog.checkedTools.contains(banned))
         }
 
-        // Verify zero banned CLI or spotlight references and zero shell-pipe install commands across CLI + docs.
+        // Verify zero banned CLI, spotlight, or legacy binary references and zero shell-pipe install commands across CLI + docs.
         let checkedFiles = [
-            macRoot.appendingPathComponent("Sources/GhostApple/GhostAppleCLI.swift"),
-            macRoot.appendingPathComponent("Sources/GhostApple/AppleDoctor.swift"),
+            macRoot.appendingPathComponent("Package.swift"),
+            macRoot.appendingPathComponent("Sources/icloud/ICloudCLI.swift"),
+            macRoot.appendingPathComponent("Sources/icloud/AppleDoctor.swift"),
             macRoot.appendingPathComponent("skills/macos/SKILL.md"),
             macRoot.appendingPathComponent("README.md"),
             repoRoot.appendingPathComponent("docs/macos.md"),
@@ -545,7 +649,8 @@ final class AppleStoresTests: XCTestCase {
             #"\bremindctl\b"#,
             #"\bmemo\b"#,
             #"intents-mcp"#,
-            #"ghost-apple spotlight"#,
+            #"ghost-apple"#,
+            #"GhostApple"#,
             #"AppleSpotlightBridge"#,
             #"\|[ \t]+(sudo[ \t]+)?(ba|z)?sh([ \t]|`|$)"#,
         ]

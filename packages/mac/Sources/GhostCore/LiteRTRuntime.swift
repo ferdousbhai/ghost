@@ -230,7 +230,7 @@ public enum LiteRTRuntimeResolver {
         if let fw = bundle.privateFrameworksURL {
             return fw
         }
-        // When invoked from Ghost.app/Contents/Helpers/ghost-apple, resolve sibling ../Frameworks/.
+        // When invoked from Ghost.app/Contents/Helpers/icloud, resolve sibling ../Frameworks/.
         let exeURL = URL(fileURLWithPath: CommandLine.arguments.first ?? "").resolvingSymlinksInPath()
         let helpersDir = exeURL.deletingLastPathComponent()
         if helpersDir.lastPathComponent == "Helpers" {

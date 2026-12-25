@@ -59,7 +59,7 @@ const SETUP_LINES: &[&str] = &[
     r"# Setup",
     r"Run `ghost setup` (or `ghost setup --status --json` / `ghost setup --plan --json`) to configure cloud subscriptions (`agy`, `claude`, `codex`), local Gemma 4 `ghost-agent-e2b` (or your GPU's best `omarchy-local-ai` model; SHA-256-verified `llama-server` fallback on Linux, `litert-lm` on `127.0.0.1:9379` / `Ghost.app` LaunchAgents on macOS), and the decision model (`ghost-decision-0.8b` or `google/gemini-decision-2`; undo with `ghost setup --remove-local`).",
     r"Cross-app For you triage, event watchers, and inbox setup live in standalone `for-you` (`https://github.com/ferdousbhai/for-you`).",
-    r"1. Read `Notes/Setup.md` if present (optional; do not create if unused) and check `for-you setup --status --json` (install `for-you` first if missing; migrate an older Ghost config with `for-you setup --import-ghost`). On macOS also check `ghost-apple doctor --json` (grant Full Disk Access ONLY to signed `Ghost.app/Contents/Helpers/ghost-apple`, never `ghostd` or a terminal), verify `Ghost.app` SMAppService LaunchAgents (`com.ferdousbhai.ghostd`, `com.ferdousbhai.litert-lm`) and `~/.litert-lm/config.json`, and install `~/.agents/skills/macos/SKILL.md`. On Linux also check if `omacloud` (local CLI or remote MCP) is available.",
+    r"1. Read `Notes/Setup.md` if present (optional; do not create if unused) and check `for-you setup --status --json` (install `for-you` first if missing; migrate an older Ghost config with `for-you setup --import-ghost`). On macOS also check `icloud doctor --json` (grant Full Disk Access ONLY to signed `Ghost.app/Contents/Helpers/icloud`, never `ghostd` or a terminal), verify `Ghost.app` SMAppService LaunchAgents (`com.ferdousbhai.ghostd`, `com.ferdousbhai.litert-lm`) and `~/.litert-lm/config.json`, and install `~/.agents/skills/macos/SKILL.md`. On Linux also check if `omacloud` (local CLI or remote MCP) is available.",
     r"2. Ask what the owner uses (skipping settled groups) and their decision-model choice (`local` 774 MiB private CPU via `ghost setup --decision local`, cloud `google` / `google/gemini-decision-2` with zero download, or `none`). Install nothing unused.",
     r"3. Preview with `for-you setup --apps <csv|ready|none> --decision <local|google|none> --plan --json`. After confirmation, run with `--yes --json`. Run commands needing `sudo` or interactive login in a visible terminal (on Omarchy: `omarchy-launch-floating-terminal-with-presentation '<command>'` alone). Never take passwords, keys, or codes in chat.",
     r"   Google (`gmail`): skip if `gwscli auth status` is signed in. Open `https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true` (`omarchy-launch-browser` on Omarchy, `open` on macOS) for a Desktop client JSON, then in a visible terminal run `gwscli auth setup --oauth_client_file=<file>` and `gwscli auth login gmail calendar`. Ask whether you may answer `ALLOW_ONCE` for read-only Gmail calls and save to `instructions.md` (1-click Gmail writes need one-time `ALLOW_ALWAYS` in a terminal).",
@@ -70,7 +70,7 @@ const SETUP_LINES: &[&str] = &[
 const STYLE_LINES: &[&str] = &[
     r"# Style",
     r"Learn how the owner writes, thinks, and decides from their own text, then save it in `instructions.md` (and an optional voice note in `Notes/` if they use `Notes/`). Privacy: if `ghost status` shows a cloud model, confirm before reading private samples.",
-    r"1. Gather available sources via their skills (install nothing): chats (`tgcli`, `wacli`, `sigcli`, or `ghost-apple messages` on macOS), sent mail (`gwscli`, `hey`, `icloud`, `cloudmail`, or `ghost-apple mail` on macOS), and owner-written notes/docs (local, `ghost-apple notes` on macOS, or via `omacloud`). Keep only the owner's own words (drop forwards, quotes, signatures, pasted/AI text).",
+    r"1. Gather available sources via their skills (install nothing): chats (`tgcli`, `wacli`, `sigcli`, or `icloud messages` on macOS), sent mail (`gwscli`, `hey`, `icloud`, `cloudmail`), and owner-written notes/docs (local, `icloud notes`, or via `omacloud`). Keep only the owner's own words (drop forwards, quotes, signatures, pasted/AI text).",
     r"2. Measure with a script using one temp file under `${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}` (delete when done): per-year counts, median words, share <20 words, capitalization, endings, emoji, rapid follow-ups, top phrases/shorthand (last 2 years take precedence).",
     r"3. Read ~100 recent messages (8–45 words), the 20 longest, and 10 exchanges to capture reasoning (openings, evidence, hedging, disagreement, humor) across registers (friends, family/practical, work/formal), plus `$XDG_DATA_HOME/ghost/decisions.jsonl` if present for recurring owner choices and tradeoffs.",
     r"4. If the owner uses `Notes/`, write one voice note there by register (backed by counts or anonymized short quotes — no names, amounts, addresses, or secrets).",
@@ -193,9 +193,9 @@ mod tests {
         let setup = topic("setup");
         assert!(setup.contains("ghost-agent-e2b"), "{setup}");
         assert!(!setup.contains("ghost-agent-e4b") && !setup.contains("ghost-agent-4b"), "{setup}");
-        assert!(setup.contains("litert-lm") && setup.contains("ghost-apple"), "{setup}");
+        assert!(setup.contains("litert-lm") && setup.contains("icloud doctor --json"), "{setup}");
 
-        assert!(style.contains("ghost-apple"), "{style}");
+        assert!(style.contains("icloud messages") && !style.contains("ghost-apple"), "{style}");
     }
 
     #[test]

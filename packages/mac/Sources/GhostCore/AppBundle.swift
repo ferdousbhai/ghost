@@ -201,7 +201,7 @@ public enum AppBundleValidator {
     ) throws -> AppBundleReport {
         let requiredExecutables = [
             "Contents/MacOS/GhostApp",
-            "Contents/Helpers/ghost-apple",
+            "Contents/Helpers/icloud",
             "Contents/Helpers/ghostd",
             "Contents/Helpers/ghost",
         ]

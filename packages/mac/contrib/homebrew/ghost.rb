@@ -18,14 +18,14 @@ cask "ghost" do
   app "Ghost.app"
   binary "#{appdir}/Ghost.app/Contents/Helpers/ghost"
   binary "#{appdir}/Ghost.app/Contents/Helpers/ghostd"
-  binary "#{appdir}/Ghost.app/Contents/Helpers/ghost-apple"
+  binary "#{appdir}/Ghost.app/Contents/Helpers/icloud"
 
   caveats <<~EOS
-    Ghost.app bundles ghostd, ghost, ghost-apple, LaunchAgents, and the macOS skill.
+    Ghost.app bundles ghostd, ghost, the unified icloud helper, LaunchAgents, and the macOS skill.
 
     1. Open Ghost.app and register background LaunchAgents in Settings (SMAppService).
     2. For read-only Apple Mail, Messages, and Notes queries, grant Full Disk Access ONLY to:
-         #{appdir}/Ghost.app/Contents/Helpers/ghost-apple
+         #{appdir}/Ghost.app/Contents/Helpers/icloud
        Never grant Full Disk Access to ghostd or your terminal.
     3. Install the progressive-disclosure macOS skill:
          mkdir -p ~/.agents/skills/macos

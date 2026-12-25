@@ -8,7 +8,7 @@ let package = Package(
     ],
     products: [
         .library(name: "GhostCore", targets: ["GhostCore"]),
-        .executable(name: "ghost-apple", targets: ["GhostApple"]),
+        .executable(name: "icloud", targets: ["icloud"]),
         .executable(name: "GhostApp", targets: ["GhostApp"]),
     ],
     dependencies: [],
@@ -21,7 +21,7 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "GhostApple",
+            name: "icloud",
             dependencies: ["GhostCore"]
         ),
         .executableTarget(

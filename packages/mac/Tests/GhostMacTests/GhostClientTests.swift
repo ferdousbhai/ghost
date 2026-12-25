@@ -85,8 +85,8 @@ final class GhostClientTests: XCTestCase {
             "event: ping\ndata: {\"type\":\"ping\"}\n\n",
             "id: 7\ndata: {\"type\":\"start\",\"lane\":\"main\",\"runningCount\":1}\n\n",
             "data: {\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Hello \"}\n\n",
-            "data: {\"type\":\"tool_execution_start\",\"id\":\"t1\",\"toolName\":\"bash\",\"arguments\":{\"command\":\"ghost-apple mail list\"}}\n\n",
-            "data: {\"type\":\"sources\",\"cited\":[{\"app\":\"apple-mail\",\"id\":\"mail:1\",\"read\":true,\"title\":\"Invoice\"}],\"also\":[]}\n\n",
+            "data: {\"type\":\"tool_execution_start\",\"id\":\"t1\",\"toolName\":\"bash\",\"arguments\":{\"command\":\"icloud mail list --quiet\"}}\n\n",
+            "data: {\"type\":\"sources\",\"cited\":[{\"app\":\"icloud\",\"id\":\"mail:1\",\"read\":true,\"title\":\"Invoice\"}],\"also\":[]}\n\n",
             "data: {\"type\":\"done\"}\n\n",
         ].joined()
 
@@ -116,11 +116,11 @@ final class GhostClientTests: XCTestCase {
         )
         XCTAssertEqual(
             try GhostTurnEvent.decode(from: Data(frames[3].data.utf8)),
-            .toolStart(id: "t1", toolName: "bash", command: "ghost-apple mail list")
+            .toolStart(id: "t1", toolName: "bash", command: "icloud mail list --quiet")
         )
         if case .sources(let cited, _) = try GhostTurnEvent.decode(from: Data(frames[4].data.utf8)) {
             XCTAssertEqual(cited.count, 1)
-            XCTAssertEqual(cited[0].app, "apple-mail")
+            XCTAssertEqual(cited[0].app, "icloud")
             XCTAssertEqual(cited[0].title, "Invoice")
         } else {
             XCTFail("Expected sources event")

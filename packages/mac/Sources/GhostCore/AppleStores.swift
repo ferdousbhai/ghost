@@ -608,21 +608,87 @@ public struct AppleMailStore: Sendable {
         )
     }
 
-    public func listMessages(limit: Int = 25, mailboxFilter: String? = nil) throws -> [AppleMailMessage] {
-        try queryMessages(searchQuery: nil, mailboxFilter: mailboxFilter, rowID: nil, limit: max(1, min(limit, 200)))
+    public func listMessages(
+        limit: Int = 15,
+        mailboxFilter: String? = "inbox",
+        unreadOnly: Bool = false
+    ) throws -> [AppleMailMessage] {
+        try queryMessages(
+            searchQuery: nil,
+            mailboxFilter: mailboxFilter,
+            unreadOnly: unreadOnly,
+            rowID: nil,
+            messageIDMatch: nil,
+            limit: max(1, min(limit, 200))
+        )
     }
 
-    public func searchMessages(query: String, limit: Int = 25) throws -> [AppleMailMessage] {
-        try queryMessages(searchQuery: query, mailboxFilter: nil, rowID: nil, limit: max(1, min(limit, 200)))
+    public func searchMessages(query: String, limit: Int = 15) throws -> [AppleMailMessage] {
+        try queryMessages(
+            searchQuery: query,
+            mailboxFilter: nil,
+            unreadOnly: false,
+            rowID: nil,
+            messageIDMatch: nil,
+            limit: max(1, min(limit, 200))
+        )
+    }
+
+    public func readMessage(id: String) throws -> AppleMailMessageDetail {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw AppleStoreError.notFound("Mail message identifier is empty.")
+        }
+        if let rowID = Int64(trimmed) {
+            return try readMessage(rowID: rowID)
+        }
+        let matches = try queryMessages(
+            searchQuery: nil,
+            mailboxFilter: nil,
+            unreadOnly: false,
+            rowID: nil,
+            messageIDMatch: trimmed,
+            limit: 1
+        )
+        guard let msg = matches.first else {
+            throw AppleStoreError.notFound("Mail message not found: \(trimmed)")
+        }
+        return try loadDetail(for: msg)
+    }
+
+    public func resolveRFCMessageID(id: String) -> String? {
+        let bare = ICloudMailSummary.stripAngleBrackets(id)
+        if bare.contains("@") {
+            return bare
+        }
+        if let detail = try? readMessage(id: bare),
+           let msgID = detail.message.messageID {
+            let resolved = ICloudMailSummary.stripAngleBrackets(msgID)
+            if resolved.contains("@") {
+                return resolved
+            }
+        }
+        return nil
     }
 
     public func readMessage(rowID: Int64) throws -> AppleMailMessageDetail {
-        let matches = try queryMessages(searchQuery: nil, mailboxFilter: nil, rowID: rowID, limit: 1)
-        guard var msg = matches.first else {
+        let matches = try queryMessages(
+            searchQuery: nil,
+            mailboxFilter: nil,
+            unreadOnly: false,
+            rowID: rowID,
+            messageIDMatch: nil,
+            limit: 1
+        )
+        guard let msg = matches.first else {
             throw AppleStoreError.notFound("Mail message ROWID \(rowID) not found.")
         }
+        return try loadDetail(for: msg)
+    }
 
-        if let emlxURL = findEMLXFile(rowID: rowID), let data = try? Data(contentsOf: emlxURL) {
+    private func loadDetail(for initial: AppleMailMessage) throws -> AppleMailMessageDetail {
+        var msg = initial
+        if let emlxURL = findEMLXFile(rowID: msg.rowID), let data = try? Data(contentsOf: emlxURL) {
             let parsed = EMLXParser.parse(data)
             let resolvedMessageID = parsed.messageID ?? msg.messageID
             let resolvedLink = resolvedMessageID.flatMap { MacDeepLink.mail(messageID: $0)?.absoluteString } ?? msg.deepLink
@@ -658,7 +724,9 @@ public struct AppleMailStore: Sendable {
     private func queryMessages(
         searchQuery: String?,
         mailboxFilter: String?,
+        unreadOnly: Bool,
         rowID: Int64?,
+        messageIDMatch: String?,
         limit: Int
     ) throws -> [AppleMailMessage] {
         let db = try ReadOnlySQLite.open(at: databaseURL)
@@ -668,10 +736,20 @@ public struct AppleMailStore: Sendable {
         let hasSummaries = ReadOnlySQLite.tableExists(db, name: "summaries") && msgCols.contains("summary")
         let hasDeleted = msgCols.contains("deleted")
         let hasMessageID = msgCols.contains("message_id")
+        let hasMessageIDHeader = msgCols.contains("message_id_header")
         let hasFlagged = msgCols.contains("flagged")
         let hasRead = msgCols.contains("read")
 
-        let msgIDExpr = hasMessageID ? "CAST(m.message_id AS TEXT)" : "NULL"
+        let msgIDExpr: String
+        if hasMessageIDHeader && hasMessageID {
+            msgIDExpr = "COALESCE(NULLIF(CAST(m.message_id_header AS TEXT), ''), CAST(m.message_id AS TEXT))"
+        } else if hasMessageIDHeader {
+            msgIDExpr = "CAST(m.message_id_header AS TEXT)"
+        } else if hasMessageID {
+            msgIDExpr = "CAST(m.message_id AS TEXT)"
+        } else {
+            msgIDExpr = "NULL"
+        }
         let readExpr = hasRead ? "COALESCE(m.read, 0)" : "0"
         let flaggedExpr = hasFlagged ? "COALESCE(m.flagged, 0)" : "0"
         let summaryJoin = hasSummaries ? "LEFT JOIN summaries sm ON m.summary = sm.ROWID" : ""
@@ -681,13 +759,34 @@ public struct AppleMailStore: Sendable {
         if hasDeleted {
             conditions.append("COALESCE(m.deleted, 0) = 0")
         }
+        if unreadOnly && hasRead {
+            conditions.append("COALESCE(m.read, 0) = 0")
+        }
         var bindings: [String] = []
         if let rowID {
             conditions.append("m.ROWID = \(rowID)")
         }
-        if let mailboxFilter, !mailboxFilter.isEmpty {
-            conditions.append("mb.url LIKE ?")
-            bindings.append("%\(mailboxFilter)%")
+        if let messageIDMatch, !messageIDMatch.isEmpty {
+            let bare = ICloudMailSummary.stripAngleBrackets(messageIDMatch)
+            conditions.append("(\(msgIDExpr) = ? OR \(msgIDExpr) = ?)")
+            bindings.append(bare)
+            bindings.append("<\(bare)>")
+        }
+        if let mailboxFilter {
+            let normalized = mailboxFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            switch normalized {
+            case "", "all":
+                break
+            case "inbox":
+                conditions.append("(LOWER(mb.url) LIKE '%/inbox%' OR LOWER(mb.url) LIKE '%inbox')")
+            case "archive":
+                conditions.append("(LOWER(mb.url) LIKE '%archive%' OR LOWER(mb.url) LIKE '%all%20mail%' OR LOWER(mb.url) LIKE '%all mail%')")
+            case "sent":
+                conditions.append("LOWER(mb.url) LIKE '%sent%'")
+            default:
+                conditions.append("LOWER(mb.url) LIKE ?")
+                bindings.append("%\(normalized)%")
+            }
         }
         if let searchQuery, !searchQuery.isEmpty {
             let pattern = "%\(searchQuery)%"
@@ -926,7 +1025,8 @@ public struct AppleNotesStore: Sendable {
         LEFT JOIN ZICNOTEDATA d ON n.ZNOTEDATA = d.Z_PK
         WHERE n.ZNOTEDATA IS NOT NULL
           AND COALESCE(n.ZMARKEDFORDELETION, 0) = 0
-          AND (n.ZIDENTIFIER = ? OR CAST(n.Z_PK AS TEXT) = ?)
+          AND (n.ZIDENTIFIER = ? OR CAST(n.Z_PK AS TEXT) = ? OR LOWER(n.ZTITLE1) = LOWER(?))
+        ORDER BY CASE WHEN n.ZIDENTIFIER = ? THEN 0 WHEN CAST(n.Z_PK AS TEXT) = ? THEN 1 ELSE 2 END, n.ZMODIFICATIONDATE1 DESC
         LIMIT 1;
         """
 
@@ -938,6 +1038,9 @@ public struct AppleNotesStore: Sendable {
 
         sqlite3_bind_text(stmt, 1, identifierOrPK, -1, sqliteTransient)
         sqlite3_bind_text(stmt, 2, identifierOrPK, -1, sqliteTransient)
+        sqlite3_bind_text(stmt, 3, identifierOrPK, -1, sqliteTransient)
+        sqlite3_bind_text(stmt, 4, identifierOrPK, -1, sqliteTransient)
+        sqlite3_bind_text(stmt, 5, identifierOrPK, -1, sqliteTransient)
 
         guard sqlite3_step(stmt) == SQLITE_ROW else {
             throw AppleStoreError.notFound("Apple Note not found: \(identifierOrPK)")
@@ -1628,85 +1731,10 @@ public struct AppleMessagesStore: Sendable {
     }
 }
 
-// MARK: - Apple Reminders & Action DTOs (Shared Contract)
-
-public struct AppleReminderDTO: Codable, Equatable, Sendable, Identifiable {
-    public let id: String
-    public let title: String
-    public let list: String
-    public let notes: String?
-    public let dueISO: String?
-    public let dueAtMs: Int64?
-    public let priority: Int
-    public let isCompleted: Bool
-    public let completedAtMs: Int64?
-    public let deepLink: String?
-
-    public init(
-        id: String,
-        title: String,
-        list: String,
-        notes: String?,
-        dueISO: String?,
-        dueAtMs: Int64?,
-        priority: Int,
-        isCompleted: Bool,
-        completedAtMs: Int64?,
-        deepLink: String?
-    ) {
-        self.id = id
-        self.title = title
-        self.list = list
-        self.notes = notes
-        self.dueISO = dueISO
-        self.dueAtMs = dueAtMs
-        self.priority = priority
-        self.isCompleted = isCompleted
-        self.completedAtMs = completedAtMs
-        self.deepLink = deepLink
-    }
-}
-
-public struct AppleReminderActionResult: Codable, Equatable, Sendable {
-    public let ok: Bool
-    public let action: String
-    public let id: String
-    public let isCompleted: Bool
-    public let reminder: AppleReminderDTO?
-
-    public init(
-        ok: Bool,
-        action: String,
-        id: String,
-        isCompleted: Bool,
-        reminder: AppleReminderDTO?
-    ) {
-        self.ok = ok
-        self.action = action
-        self.id = id
-        self.isCompleted = isCompleted
-        self.reminder = reminder
-    }
-}
-
-public struct AppleActionResult: Codable, Equatable, Sendable {
-    public let ok: Bool
-    public let action: String
-    public let target: String
-    public let detail: String?
-
-    public init(ok: Bool, action: String, target: String, detail: String?) {
-        self.ok = ok
-        self.action = action
-        self.target = target
-        self.detail = detail
-    }
-}
-
 // MARK: - Doctor CLI Allowlist (Zero Unofficial 3rd-Party Mac Wrappers)
 
 public enum AppleDoctorCatalog {
-    /// Core Ghost daemons + built-in macOS CLIs + official upstream optional CLIs checked by `ghost-apple doctor`.
+    /// Core Ghost daemons + built-in macOS CLIs + official upstream optional CLIs checked by `icloud doctor`.
     public static let checkedTools: [String] = [
         "ghostd",
         "for-youd",

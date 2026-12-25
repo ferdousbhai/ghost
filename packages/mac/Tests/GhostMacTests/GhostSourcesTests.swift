@@ -153,14 +153,20 @@ final class GhostSourcesTests: XCTestCase {
             "file:///Users/alice/Documents/Plan.md"
         )
 
-        let mailCard = GhostSourceCard(app: "apple-mail", id: "mail:hello@example.com", read: true, title: "Hi")
+        let mailCard = GhostSourceCard(app: "icloud", id: "mail:hello@example.com", read: true, title: "Hi")
         XCTAssertEqual(MacDeepLink.url(for: mailCard)?.absoluteString, "message://%3Chello%40example.com%3E")
 
-        let msgCard = GhostSourceCard(app: "apple-messages", id: "iMessage;-;+15551234567", read: true, title: "Sara")
+        let msgCard = GhostSourceCard(app: "icloud", id: "messages:iMessage;-;+15551234567", read: true, title: "Sara")
         XCTAssertEqual(MacDeepLink.url(for: msgCard)?.absoluteString, "messages://open?chat=iMessage;-;%2B15551234567")
 
-        let remCard = GhostSourceCard(app: "apple-reminders", id: "REM-42", read: false, title: "Book ferry")
+        let calCard = GhostSourceCard(app: "icloud", id: "calendar:EVT-99", read: false, title: "Sync")
+        XCTAssertEqual(MacDeepLink.url(for: calCard)?.absoluteString, "ical://ekevent/EVT-99")
+
+        let remCard = GhostSourceCard(app: "icloud", id: "reminders:REM-42", read: false, title: "Book ferry")
         XCTAssertEqual(MacDeepLink.url(for: remCard)?.absoluteString, "x-apple-reminderkit://REMCDReminder/REM-42")
+
+        let noteCard = GhostSourceCard(app: "icloud", id: "notes:NOTE-1", read: true, title: "Plan")
+        XCTAssertEqual(MacDeepLink.url(for: noteCard)?.absoluteString, "mobilenotes://showNote?identifier=NOTE-1")
 
         let fileCard = GhostSourceCard(app: "mdfind", id: "/tmp/report.pdf", read: false, title: "report.pdf")
         XCTAssertEqual(MacDeepLink.url(for: fileCard)?.absoluteString, "file:///tmp/report.pdf")

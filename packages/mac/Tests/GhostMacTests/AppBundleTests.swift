@@ -125,7 +125,7 @@ final class AppBundleTests: XCTestCase {
         }
 
         let ghostApp = try makeStub("GhostApp")
-        let ghostApple = try makeStub("ghost-apple")
+        let icloudHelper = try makeStub("icloud")
         let ghostd = try makeStub("ghostd")
         let ghost = try makeStub("ghost")
 
@@ -133,10 +133,10 @@ final class AppBundleTests: XCTestCase {
             "/bin/bash",
             arguments: [
                 scriptURL.path,
-                "--version", "0.30.0",
+                "--version", "0.30.3",
                 "--out-dir", outDir.path,
                 "--ghost-app", ghostApp.path,
-                "--ghost-apple", ghostApple.path,
+                "--icloud", icloudHelper.path,
                 "--ghostd", ghostd.path,
                 "--ghost", ghost.path,
                 "--skip-codesign",
@@ -148,7 +148,7 @@ final class AppBundleTests: XCTestCase {
         let report = try AppBundleValidator.validateAppBundle(at: bundleURL)
         XCTAssertEqual(report.info.bundleIdentifier, "com.ferdousbhai.ghost")
         XCTAssertEqual(report.info.executableName, "GhostApp")
-        XCTAssertEqual(report.info.shortVersion, "0.30.0")
+        XCTAssertEqual(report.info.shortVersion, "0.30.3")
         XCTAssertTrue(report.info.isUIElement)
         XCTAssertEqual(report.litertBackend, "npu")
         XCTAssertEqual(report.litertMaxNumTokens, 16384)
@@ -247,7 +247,8 @@ final class AppBundleTests: XCTestCase {
         XCTAssertTrue(text.contains(#"https://github.com/ferdousbhai/ghost/releases/download/v#{version}/ghost-macos-arm64.tar.gz"#))
         XCTAssertTrue(text.contains("depends_on arch: :arm64"))
         XCTAssertTrue(text.contains(#"app "Ghost.app""#))
-        XCTAssertTrue(text.contains("Contents/Helpers/ghost-apple"))
+        XCTAssertTrue(text.contains("Contents/Helpers/icloud"))
+        XCTAssertFalse(text.contains("ghost-apple"))
         XCTAssertTrue(text.contains("Contents/Helpers/ghostd"))
         XCTAssertTrue(text.contains(#"Contents/Helpers/ghost""#))
 

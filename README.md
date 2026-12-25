@@ -1,6 +1,6 @@
 # Ghost
 
-Personal desktop AI assistant for [Omarchy](https://omarchy.org) and Linux that works across your local mail, chats, calendar, reminders, notes, photos, files, code repos, and GitHub (or remote [Omacloud](https://omacloud.computer)). Built as a native Rust daemon (`ghostd`) with a GTK4 prompt bar (`ghost-bar`), terminal CLI (`ghost`), bar widget, and phone client.
+Personal desktop AI assistant for [Omarchy](https://omarchy.org), Linux, and Apple Silicon macOS that works across your local mail, chats, calendar, reminders, notes, photos, files, code repos, and GitHub (or remote [Omacloud](https://omacloud.computer)). Built as a native Rust daemon (`ghostd`) with a GTK4 prompt bar (`ghost-bar`) on Linux, native SwiftUI `Ghost.app` with unified `icloud` helper on macOS, terminal CLI (`ghost`), bar widget, and phone client.
 
 ![Ghost bar answering across local files, calendar, and WhatsApp with clickable source cards](docs/preview.webp)
 

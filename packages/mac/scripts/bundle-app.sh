@@ -14,7 +14,7 @@ Options:
   --version <x.y.z>         Bundle version (default: workspace Cargo.toml version)
   --out-dir <dir>           Output directory (default: <repo>/dist/macos)
   --ghost-app <path>        Path to GhostApp executable
-  --ghost-apple <path>      Path to ghost-apple executable
+  --icloud <path>           Path to unified icloud helper executable
   --ghostd <path>           Path to ghostd executable
   --ghost <path>            Path to ghost CLI executable
   --litert-lib <path>       Optional path to liblitert-lm.dylib (staged into Contents/Frameworks)
@@ -102,7 +102,7 @@ repo_root="$(resolve_dir "$mac_root/../..")"
 version="${GHOST_VERSION:-}"
 out_dir="${GHOST_OUT_DIR:-$repo_root/dist/macos}"
 ghost_app_bin="${GHOST_APP_BIN:-}"
-ghost_apple_bin="${GHOST_APPLE_BIN:-}"
+icloud_bin="${GHOST_ICLOUD_BIN:-}"
 ghostd_bin="${GHOSTD_BIN:-}"
 ghost_bin="${GHOST_BIN:-}"
 litert_lib_bin="${GHOST_LITERT_LIB:-}"
@@ -128,9 +128,9 @@ while (( $# > 0 )); do
       ghost_app_bin="$2"
       shift 2
       ;;
-    --ghost-apple)
-      (( $# >= 2 )) || die "--ghost-apple requires an argument"
-      ghost_apple_bin="$2"
+    --icloud)
+      (( $# >= 2 )) || die "--icloud requires an argument"
+      icloud_bin="$2"
       shift 2
       ;;
     --ghostd)
@@ -184,8 +184,8 @@ validate_version "$version"
 if [[ -z "$ghost_app_bin" ]]; then
   ghost_app_bin="$(find_swift_bin GhostApp)"
 fi
-if [[ -z "$ghost_apple_bin" ]]; then
-  ghost_apple_bin="$(find_swift_bin ghost-apple)"
+if [[ -z "$icloud_bin" ]]; then
+  icloud_bin="$(find_swift_bin icloud)"
 fi
 if [[ -z "$ghostd_bin" ]]; then
   ghostd_bin="$repo_root/target/release/ghostd"
@@ -200,7 +200,7 @@ if [[ -z "$ghost_bin" ]]; then
 fi
 
 [[ -x "$ghost_app_bin" ]] || die "GhostApp executable not found or not executable: $ghost_app_bin"
-[[ -x "$ghost_apple_bin" ]] || die "ghost-apple executable not found or not executable: $ghost_apple_bin"
+[[ -x "$icloud_bin" ]] || die "icloud executable not found or not executable: $icloud_bin"
 [[ -x "$ghostd_bin" ]] || die "ghostd executable not found or not executable: $ghostd_bin"
 [[ -x "$ghost_bin" ]] || die "ghost executable not found or not executable: $ghost_bin"
 
@@ -232,7 +232,7 @@ if [[ -n "$litert_dispatch_bin" ]]; then
 fi
 
 ghost_app_bin="$(resolve_file "$ghost_app_bin")"
-ghost_apple_bin="$(resolve_file "$ghost_apple_bin")"
+icloud_bin="$(resolve_file "$icloud_bin")"
 ghostd_bin="$(resolve_file "$ghostd_bin")"
 ghost_bin="$(resolve_file "$ghost_bin")"
 
@@ -256,7 +256,7 @@ mkdir -p \
 printf 'APPL????' > "$contents/PkgInfo"
 
 install -m 755 -- "$ghost_app_bin" "$contents/MacOS/GhostApp"
-install -m 755 -- "$ghost_apple_bin" "$contents/Helpers/ghost-apple"
+install -m 755 -- "$icloud_bin" "$contents/Helpers/icloud"
 install -m 755 -- "$ghostd_bin" "$contents/Helpers/ghostd"
 install -m 755 -- "$ghost_bin" "$contents/Helpers/ghost"
 
@@ -306,13 +306,13 @@ cat > "$contents/Info.plist" <<EOF
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Ghost uses Apple Events through ghost-apple to create unsent Apple Mail drafts, archive or trash messages you approve, send confirmed Apple Messages, and create Apple Notes.</string>
+	<string>Ghost uses Apple Events through its bundled icloud helper to create unsent Apple Mail drafts, archive or trash messages you approve, send confirmed Apple Messages, and add Apple Notes.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Ghost reads your upcoming events and creates events you confirm via ghost-apple.</string>
+	<string>Ghost reads your upcoming events and adds events you confirm via its bundled icloud helper.</string>
 	<key>NSCalendarsUsageDescription</key>
-	<string>Ghost reads your upcoming events and creates events you confirm via ghost-apple.</string>
+	<string>Ghost reads your upcoming events and adds events you confirm via its bundled icloud helper.</string>
 	<key>NSContactsUsageDescription</key>
-	<string>Ghost looks up people and addresses through ghost-apple before drafting messages you request.</string>
+	<string>Ghost looks up people and addresses through its bundled icloud helper before drafting messages you request.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
@@ -320,9 +320,9 @@ cat > "$contents/Info.plist" <<EOF
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
-	<string>Ghost reads your Reminders and adds, completes, or uncompletes items you approve via ghost-apple.</string>
+	<string>Ghost reads your Reminders and adds or updates items you approve via its bundled icloud helper.</string>
 	<key>NSRemindersUsageDescription</key>
-	<string>Ghost reads your Reminders and adds, completes, or uncompletes items you approve via ghost-apple.</string>
+	<string>Ghost reads your Reminders and adds or updates items you approve via its bundled icloud helper.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Ghost uses on-device speech recognition to transcribe push-to-talk prompts in the floating bar.</string>
 	<key>NSSupportsAutomaticTermination</key>
@@ -432,7 +432,7 @@ if (( skip_codesign == 0 )); then
     fi
     codesign --force --sign - "$contents/Helpers/ghostd"
     codesign --force --sign - "$contents/Helpers/ghost"
-    codesign --force --sign - --entitlements "$entitlements_dst" "$contents/Helpers/ghost-apple"
+    codesign --force --sign - --entitlements "$entitlements_dst" "$contents/Helpers/icloud"
     codesign --force --sign - --entitlements "$entitlements_dst" "$stage_app"
   else
     sign_flags=(--force --options runtime --sign "$codesign_identity")
@@ -448,7 +448,7 @@ if (( skip_codesign == 0 )); then
     fi
     codesign "${sign_flags[@]}" "$contents/Helpers/ghostd"
     codesign "${sign_flags[@]}" "$contents/Helpers/ghost"
-    codesign "${sign_flags[@]}" --entitlements "$entitlements_dst" "$contents/Helpers/ghost-apple"
+    codesign "${sign_flags[@]}" --entitlements "$entitlements_dst" "$contents/Helpers/icloud"
     codesign "${sign_flags[@]}" --entitlements "$entitlements_dst" "$stage_app"
   fi
   codesign --verify --deep --strict --verbose=2 "$stage_app"
