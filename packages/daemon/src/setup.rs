@@ -574,7 +574,7 @@ fn detect_ram_gib() -> f64 {
 fn detect_gpu() -> (bool, String) {
     #[cfg(target_os = "macos")]
     {
-        return (true, "Apple Silicon".to_string());
+        (true, "Apple Silicon".to_string())
     }
     #[cfg(target_os = "linux")]
     {
