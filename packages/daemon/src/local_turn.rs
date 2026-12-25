@@ -2871,8 +2871,8 @@ mod tests {
         let endpoint = LocalEndpoint {
             url: format!("http://{}/v1", chat_srv.address),
             api_key: None,
-            model_id: "ghost-agent-4b".into(),
-            name: "Ghost Agent 4B".into(),
+            model_id: "ghost-agent-e2b".into(),
+            name: "Ghost Agent E2B".into(),
             context: 16_384,
         };
         let input = PassInput {
@@ -2948,8 +2948,8 @@ mod tests {
         let rm_ep = LocalEndpoint {
             url: format!("http://{}/v1", rm_srv.address),
             api_key: None,
-            model_id: "ghost-agent-4b".into(),
-            name: "Ghost Agent 4B".into(),
+            model_id: "ghost-agent-e2b".into(),
+            name: "Ghost Agent E2B".into(),
             context: 16_384,
         };
         let mut tool_outputs = Vec::new();

@@ -2203,7 +2203,7 @@ fn setup_cli_reports_status_plans_configures_google_decision_and_removes_local_o
     assert!(parsed["hardware"]["ramGib"].as_f64().is_some());
     assert!(parsed["recommended"]["decision"]["id"].is_string());
 
-    // `--plan --local --json` previews Gemma 4 E2B without writing files, and rejects retired Qwen3-4B.
+    // `--plan --local --json` previews Gemma 4 E2B without writing files, and rejects retired Qwen3-4B / Gemma 4 E4B.
     let plan = run_with(&["setup", "--local", "--local-model", "ghost-agent-e2b", "--plan", "--json"], &env, &dir, terminal());
     assert_eq!(plan.code, 0, "{}", plan.stderr);
     let plan_json: Value = serde_json::from_str(&plan.stdout).unwrap();
@@ -2211,6 +2211,14 @@ fn setup_cli_reports_status_plans_configures_google_decision_and_removes_local_o
     assert!(steps.iter().any(|s| s["kind"] == "install_local_chat" && s["id"] == "ghost-agent-e2b"), "{plan_json}");
     assert!(!dir.join("config.json").exists(), "--plan must not mutate config");
     assert_ne!(run_with(&["setup", "--local", "--local-model", "ghost-agent-4b", "--plan"], &env, &dir, terminal()).code, 0);
+    assert_ne!(run_with(&["setup", "--local", "--local-model", "ghost-agent-e4b", "--plan"], &env, &dir, terminal()).code, 0);
+    if parsed["hardware"]["ramGib"].as_f64().unwrap_or(0.0) >= 7.0 {
+        let default_plan = run_with(&["setup", "--local", "--plan", "--json"], &env, &dir, terminal());
+        assert_eq!(default_plan.code, 0, "{}", default_plan.stderr);
+        let default_json: Value = serde_json::from_str(&default_plan.stdout).unwrap();
+        let default_steps = default_json["plan"]["steps"].as_array().unwrap();
+        assert!(default_steps.iter().any(|s| s["kind"] == "install_local_chat" && s["id"] == "ghost-agent-e2b"), "{default_json}");
+    }
 
     // Non-TTY without flags fails with usage exit code 2 (never blocks on stdin).
     assert_eq!(run_with(&["setup"], &env, &dir, piped("")).code, 2);

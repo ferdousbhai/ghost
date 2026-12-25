@@ -10,9 +10,7 @@ use super::{CliError, Context, EXIT_FAILURE, EXIT_SUCCESS};
 use crate::env::Env;
 use crate::ghosts::{self, tailscale_runner};
 use crate::quota::RuntimeKind;
-use crate::setup::{
-    GHOST_AGENT_E2B, GHOST_AGENT_E4B, LITERT_LM_PORT, Platform, SetupPlan, SetupRequest, SetupStatus, build_plan, execute_plan, probe_setup,
-};
+use crate::setup::{LITERT_LM_PORT, Platform, SetupPlan, SetupRequest, SetupStatus, build_plan, execute_plan, probe_setup};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -328,33 +326,10 @@ fn run_interactive_wizard(
                 req.install_local_chat = true;
             }
         } else if let Some(rec) = &status.recommended_chat {
-            if rec.id == GHOST_AGENT_E4B.id {
-                write_out(
-                    out,
-                    &format!(
-                        "\nLocal model:\n  1) {} (Recommended)\n  2) {} · {:.1} GB (smaller, faster)\n  3) Skip\nChoice [1]: ",
-                        rec.summary(),
-                        GHOST_AGENT_E2B.name,
-                        GHOST_AGENT_E2B.download_gib
-                    ),
-                );
-                let pick = read_prompt_line(reader).unwrap_or_default();
-                match pick.as_str() {
-                    "" | "1" => {
-                        req.install_local_chat = true;
-                    }
-                    "2" => {
-                        req.install_local_chat = true;
-                        req.local_model_override = Some(GHOST_AGENT_E2B.id.to_string());
-                    }
-                    _ => {}
-                }
-            } else {
-                write_out(out, &format!("\nDownload {}? [Y/n]: ", rec.summary()));
-                let ans = read_prompt_line(reader).unwrap_or_default().to_ascii_lowercase();
-                if ans.is_empty() || ans == "y" || ans == "yes" {
-                    req.install_local_chat = true;
-                }
+            write_out(out, &format!("\nDownload {}? [Y/n]: ", rec.summary()));
+            let ans = read_prompt_line(reader).unwrap_or_default().to_ascii_lowercase();
+            if ans.is_empty() || ans == "y" || ans == "yes" {
+                req.install_local_chat = true;
             }
         } else {
             write_out(out, &format!("\nThis machine has {:.1} GB RAM (under 7 GB); skipping local chat model.\n", status.hardware.ram_gib));

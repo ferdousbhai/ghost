@@ -376,12 +376,12 @@ test("90%-margin token quotes and settlement charge rules hold under all outcome
   const q08 = estimateRunQuote({ targetModel: "ghost-decision-0.8b", gpuTier: "l4-spot", shardBytes: 500_000, epochs: 3 });
   assert.equal(q08.rateCentsPerM, 150);
   assert.equal(q08.reservedCents, 150); // hits $1.50 minimum
-  const q4b = estimateRunQuote({ targetModel: "ghost-agent-4b", gpuTier: "l4-spot", shardBytes: 3_000_000, epochs: 3 });
-  assert.equal(q4b.rateCentsPerM, 400);
-  assert.ok(q4b.reservedCents > 400);
-  const qStd = estimateRunQuote({ targetModel: "ghost-agent-4b", gpuTier: "l4-standard", shardBytes: 100_000, epochs: 3 });
-  assert.equal(qStd.rateCentsPerM, 600);
-  assert.equal(qStd.reservedCents, 600);
+  const qE2b = estimateRunQuote({ targetModel: "ghost-agent-e2b", gpuTier: "l4-spot", shardBytes: 3_000_000, epochs: 3 });
+  assert.equal(qE2b.rateCentsPerM, 350);
+  assert.ok(qE2b.reservedCents > 350);
+  const qStd = estimateRunQuote({ targetModel: "ghost-agent-e2b", gpuTier: "l4-standard", shardBytes: 100_000, epochs: 3 });
+  assert.equal(qStd.rateCentsPerM, 525);
+  assert.equal(qStd.reservedCents, 525);
 
   // Settlement rules
   assert.equal(computeFinalCharge({ actualTokens: 1_500_000, rateCentsPerM: 400, minCents: 400, reservedCents: 1000, outcome: "succeeded", vmBooted: true }), 600);
@@ -406,13 +406,13 @@ test("hostname and shard validators block non-tailnet hosts and unredacted secre
   assert.deepEqual(cleaned.machines, [{ host: "desk.tail1234.ts.net", role: "owner", ghost: "ghost", seen: 1234 }]);
   assert.deepEqual(cleaned.forgotten, ["old.tail1234.ts.net"]);
 
-  assert.equal(validateTrainingShard(makeChatMlShard(20), "ghost-agent-4b").ok, true);
+  assert.equal(validateTrainingShard(makeChatMlShard(20), "ghost-agent-e2b").ok, true);
   const secretLeak = JSON.stringify({ messages: [{ role: "user", content: "key AIzaSyA12345678901234567890123456789012345" }, { role: "assistant", content: "ok" }] });
-  assert.equal(validateTrainingShard(secretLeak, "ghost-agent-4b").ok, false);
+  assert.equal(validateTrainingShard(secretLeak, "ghost-agent-e2b").ok, false);
   const emailLeak = JSON.stringify({ messages: [{ role: "user", content: "mail realperson@gmail.com" }, { role: "assistant", content: "ok" }] });
-  assert.equal(validateTrainingShard(emailLeak, "ghost-agent-4b").ok, false);
+  assert.equal(validateTrainingShard(emailLeak, "ghost-agent-e2b").ok, false);
   const safeExample = JSON.stringify({ messages: [{ role: "user", content: "mail dana@example.com" }, { role: "assistant", content: "ok" }] });
-  assert.equal(validateTrainingShard(safeExample, "ghost-agent-4b").ok, true);
+  assert.equal(validateTrainingShard(safeExample, "ghost-agent-e2b").ok, true);
 });
 
 test("Google OAuth signup grants $0 free credit, syncs machines, enforces CSRF, and logs out", async () => {
@@ -621,7 +621,7 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
     new Request("https://summonghost.com/api/training/runs", {
       method: "POST",
       headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com", "content-type": "application/json" },
-      body: JSON.stringify({ targetModel: "ghost-agent-4b", quantization: "Q4_K_M", gpuTier: "l4-spot", shardText: makeChatMlShard(20) }),
+      body: JSON.stringify({ targetModel: "ghost-agent-e2b", quantization: "Q4_K_M", gpuTier: "l4-spot", shardText: makeChatMlShard(20) }),
     }),
     env,
   );
@@ -714,13 +714,13 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
     throw new Error("unexpected GCP call: " + url);
   };
 
-  // Large padded shard so estimated reserve > $4.00 minimum -> verify exact token refund on settle!
+  // Large padded shard so estimated reserve > $3.50 minimum -> verify exact token refund on settle!
   const bigShard = makeChatMlShard(300, "synthetic training content ".repeat(200));
   const run1Res = await handleRequest(
     new Request("https://summonghost.com/api/training/runs", {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ targetModel: "ghost-agent-4b", quantization: "Q4_K_M", gpuTier: "l4-spot", epochs: 3, shardText: bigShard }),
+      body: JSON.stringify({ targetModel: "ghost-agent-e2b", quantization: "Q4_K_M", gpuTier: "l4-spot", epochs: 3, shardText: bigShard }),
     }),
     env,
     {},
@@ -728,7 +728,7 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
   );
   assert.equal(run1Res.status, 201);
   const { run: run1, quote: q1 } = await run1Res.json();
-  assert.ok(q1.reservedCents > 400, "reserve scales above $4 min for larger shard");
+  assert.ok(q1.reservedCents > 350, "reserve scales above $3.50 min for larger shard");
   assert.equal(env._store.users.get("usr_buyer").credit_cents, 1000 - q1.reservedCents);
   const runToken1 = /RUN_TOKEN="([^"]+)"/.exec(startup1)?.[1];
   assert.ok(runToken1);
@@ -740,7 +740,7 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
   assert.ok(startup1.includes("--skip-gguf"));
   assert.ok(startup1.includes("--export-only"));
 
-  // VM uploads LoRA checkpoint + GGUF artifact + posts terminal callback with actualTokens = 1_000_000 ($4.00)
+  // VM uploads LoRA checkpoint + GGUF artifact + posts terminal callback with actualTokens = 1_000_000 ($3.50)
   const fakeLora = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb]);
   const putCkpt = await handleRequest(
     new Request(`https://summonghost.com/api/training/runs/${run1.id}/checkpoint`, {
@@ -756,7 +756,7 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
   const putArt = await handleRequest(
     new Request(`https://summonghost.com/api/training/runs/${run1.id}/artifact`, {
       method: "PUT",
-      headers: { authorization: `Bearer ${runToken1}`, "x-artifact-filename": "ghost-agent-4b-Q4_K_M.gguf", "x-artifact-sha256": "b".repeat(64) },
+      headers: { authorization: `Bearer ${runToken1}`, "x-artifact-filename": "ghost-agent-e2b-Q4_K_M.gguf", "x-artifact-sha256": "b".repeat(64) },
       body: fakeGguf,
     }),
     env,
@@ -776,8 +776,8 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
   );
   assert.equal(cb1.status, 200);
   await Promise.all(waits);
-  // Billed exactly $4.00 (400 cents) -> balance is now $6.00 (600 cents) and VM was deleted!
-  assert.equal(env._store.users.get("usr_buyer").credit_cents, 600);
+  // Billed exactly $3.50 (350 cents) -> balance is now $6.50 (650 cents) and VM was deleted!
+  assert.equal(env._store.users.get("usr_buyer").credit_cents, 650);
   assert.ok(gcpCalls.some((c) => c.method === "DELETE" && c.url.includes(run1.gcpVmName)));
 
   // User downloads both GGUF and LoRA checkpoint via SG_API_KEY
@@ -793,7 +793,7 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
     new Request("https://summonghost.com/api/training/runs", {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ targetModel: "ghost-agent-4b", quantization: "Q4_K_M", gpuTier: "l4-spot", parentRunId: run1.id, shardText: makeChatMlShard(20) }),
+      body: JSON.stringify({ targetModel: "ghost-agent-e2b", quantization: "Q4_K_M", gpuTier: "l4-spot", parentRunId: run1.id, shardText: makeChatMlShard(20) }),
     }),
     env,
     {},
@@ -810,7 +810,7 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
   assert.equal(pullParent.status, 200);
   assert.equal((await pullParent.arrayBuffer()).byteLength, fakeLora.byteLength);
 
-  // Cancel run2 after boot (progress=10) -> charges $0.25 boot fee, refunds $3.75!
+  // Cancel run2 after boot (progress=10) -> charges $0.25 boot fee, refunds $3.25!
   await handleRequest(
     new Request(`https://summonghost.com/api/training/runs/${run2.id}/callback`, {
       method: "POST",
@@ -829,8 +829,8 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
     mockGcp,
   );
   assert.equal(cancelRes.status, 200);
-  // Was $6.00, reserved $4.00 -> $2.00, refunded $3.75 -> $5.75 (575 cents)!
-  assert.equal(env._store.users.get("usr_buyer").credit_cents, 575);
+  // Was $6.50, reserved $3.50 -> $3.00, refunded $3.25 -> $6.25 (625 cents)!
+  assert.equal(env._store.users.get("usr_buyer").credit_cents, 625);
 
   // Revoking API key blocks further calls
   const revoke = await handleRequest(

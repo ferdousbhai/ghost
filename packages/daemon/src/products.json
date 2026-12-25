@@ -22,12 +22,12 @@
     },
     {
       "id": "ghost-agent",
-      "need": "Apache-2.0 multimodal Gemma 4 3-tool assistants for Ghost: 3.11 GiB E2B for 8-16 GB laptops and macOS ANE (65/77 GGUF, 63/77 LiteRT-LM) and 4.94 GiB E4B (59/62, 0 safety errors)",
-      "name": "Ghost Agent (E2B & E4B)",
+      "need": "Apache-2.0 multimodal Gemma 4 E2B 3-tool assistant for Ghost: 3.11 GiB LiteRT-LM for macOS ANE (63/77) and 3.17 GiB GGUF + 940 MiB mmproj for Linux/macOS (65/77, 0 real safety errors)",
+      "name": "Ghost Agent E2B",
       "source": "https://github.com/ferdousbhai/ghost-models/tree/main/agent",
       "install": "ghost setup --local",
       "site": "/ghost-models#agent",
-      "note": "weights on Hugging Face ([E2B LiteRT-LM](https://huggingface.co/ferdous/ghost-agent-e2b-litertlm), [E2B GGUF](https://huggingface.co/ferdous/ghost-agent-e2b-GGUF), [E4B GGUF](https://huggingface.co/ferdous/ghost-agent-e4b-GGUF)); runs locally via [omarchy-local-ai](https://github.com/omacom/omarchy-local-ai), LiteRT-LM or llama-server"
+      "note": "weights on Hugging Face ([LiteRT-LM](https://huggingface.co/ferdous/ghost-agent-e2b-litertlm), [GGUF](https://huggingface.co/ferdous/ghost-agent-e2b-GGUF)); runs locally via [omarchy-local-ai](https://github.com/omacom/omarchy-local-ai), LiteRT-LM or llama-server"
     },
     {
       "id": "for-you",

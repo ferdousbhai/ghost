@@ -57,7 +57,7 @@ const MEMORY_LINES: &[&str] = &[
 
 const SETUP_LINES: &[&str] = &[
     r"# Setup",
-    r"Run `ghost setup` (or `ghost setup --status --json` / `ghost setup --plan --json`) to configure cloud subscriptions (`agy`, `claude`, `codex`), hardware-matched Gemma 4 local models (`ghost-agent-e4b` / `ghost-agent-e2b` via `omarchy-local-ai` or SHA-256-verified `llama-server` on Linux, or `litert-lm` on `127.0.0.1:9379` / `Ghost.app` LaunchAgents on macOS), and the decision model (`ghost-decision-0.8b` or `google/gemini-decision-2`; undo with `ghost setup --remove-local`).",
+    r"Run `ghost setup` (or `ghost setup --status --json` / `ghost setup --plan --json`) to configure cloud subscriptions (`agy`, `claude`, `codex`), local Gemma 4 `ghost-agent-e2b` (or your GPU's best `omarchy-local-ai` model; SHA-256-verified `llama-server` fallback on Linux, `litert-lm` on `127.0.0.1:9379` / `Ghost.app` LaunchAgents on macOS), and the decision model (`ghost-decision-0.8b` or `google/gemini-decision-2`; undo with `ghost setup --remove-local`).",
     r"Cross-app For you triage, event watchers, and inbox setup live in standalone `for-you` (`https://github.com/ferdousbhai/for-you`).",
     r"1. Read `Notes/Setup.md` if present (optional; do not create if unused) and check `for-you setup --status --json` (install `for-you` first if missing; migrate an older Ghost config with `for-you setup --import-ghost`). On macOS also check `ghost-apple doctor --json` (grant Full Disk Access ONLY to signed `Ghost.app/Contents/Helpers/ghost-apple`, never `ghostd` or a terminal), verify `Ghost.app` SMAppService LaunchAgents (`com.ferdousbhai.ghostd`, `com.ferdousbhai.litert-lm`) and `~/.litert-lm/config.json`, and install `~/.agents/skills/macos/SKILL.md`. On Linux also check if `omacloud` (local CLI or remote MCP) is available.",
     r"2. Ask what the owner uses (skipping settled groups) and their decision-model choice (`local` 774 MiB private CPU via `ghost setup --decision local`, cloud `google` / `google/gemini-decision-2` with zero download, or `none`). Install nothing unused.",
@@ -191,8 +191,8 @@ mod tests {
         assert!(!decide.contains("ghost decide --batch"), "{decide}");
 
         let setup = topic("setup");
-        assert!(setup.contains("ghost-agent-e4b") && setup.contains("ghost-agent-e2b"), "{setup}");
-        assert!(!setup.contains("ghost-agent-4b"), "{setup}");
+        assert!(setup.contains("ghost-agent-e2b"), "{setup}");
+        assert!(!setup.contains("ghost-agent-e4b") && !setup.contains("ghost-agent-4b"), "{setup}");
         assert!(setup.contains("litert-lm") && setup.contains("ghost-apple"), "{setup}");
 
         assert!(style.contains("ghost-apple"), "{style}");

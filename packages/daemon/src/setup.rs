@@ -107,34 +107,6 @@ impl PinnedModel {
     }
 }
 
-pub const GHOST_AGENT_E4B: PinnedModel = PinnedModel {
-    id: "ghost-agent-e4b",
-    name: "Ghost Agent E4B",
-    kind: "text",
-    repo: "ferdous/ghost-agent-e4b-GGUF",
-    rev: "7d9253430584b809943527021fb4710eac63717f",
-    download_gib: 5.86,
-    min_ram_gib: 14.0,
-    multimodal: true,
-    context: 16_384,
-    port: LOCAL_AGENT_PORT,
-    unit: LOCAL_AGENT_UNIT,
-    files: &[
-        PinnedFile {
-            filename: "ghost-agent-e4b-Q4_K_M.gguf",
-            bytes: 5_302_281_824,
-            sha256: "d9b7da32e6c1897568bb088f0c49ae20074031bf66b51ab8828d2f55bea468a6",
-            is_mmproj: false,
-        },
-        PinnedFile {
-            filename: "mmproj-ghost-agent-e4b-F16.gguf",
-            bytes: 990_372_192,
-            sha256: "b22a94cd1fb13da40ae4cb169a9a393e967e8b619a0a64b1767c9e2be6d34ea6",
-            is_mmproj: true,
-        },
-    ],
-};
-
 /// Gemma 4 E2B local assistant (`ferdous/ghost-agent-e2b-GGUF` for Linux/llama.cpp;
 /// `ferdous/ghost-agent-e2b-litertlm` on macOS Apple Neural Engine via `packages/mac/Resources/models.lock`).
 pub const GHOST_AGENT_E2B: PinnedModel = PinnedModel {
@@ -187,7 +159,6 @@ pub const GHOST_DECISION_08B: PinnedModel = PinnedModel {
 
 pub fn pinned_model(id: &str) -> Option<&'static PinnedModel> {
     match id {
-        "ghost-agent-e4b" => Some(&GHOST_AGENT_E4B),
         "ghost-agent-e2b" => Some(&GHOST_AGENT_E2B),
         "ghost-decision-0.8b" => Some(&GHOST_DECISION_08B),
         _ => None,
@@ -754,15 +725,10 @@ pub fn probe_hardware(env: &Env, home: &Path) -> HardwareInfo {
 
 /// Fast zero-subprocess local recommendation hint for a given `HardwareInfo`.
 pub fn local_hint_for_hardware(hw: &HardwareInfo) -> Option<LocalHint> {
-    let model = if hw.platform == Platform::MacOs && (hw.litert_lm.is_some() || hw.ghost_app.is_some()) && hw.ram_gib >= GHOST_AGENT_E2B.min_ram_gib {
-        &GHOST_AGENT_E2B
-    } else if hw.ram_gib >= GHOST_AGENT_E4B.min_ram_gib {
-        &GHOST_AGENT_E4B
-    } else if hw.ram_gib >= GHOST_AGENT_E2B.min_ram_gib {
-        &GHOST_AGENT_E2B
-    } else {
+    if hw.ram_gib < GHOST_AGENT_E2B.min_ram_gib {
         return None;
-    };
+    }
+    let model = &GHOST_AGENT_E2B;
     let cap = if model.multimodal { "text + images" } else { "text" };
     Some(LocalHint {
         recipe: model.id,
@@ -900,26 +866,16 @@ pub fn recommend_chat(hw: &HardwareInfo, catalog: &[OmarchyCatalogEntry]) -> Opt
         });
     }
 
-    // 3. Otherwise pick the Gemma 4 Ghost Model for the machine's RAM tier:
-    //    >= 14 GiB -> multimodal Ghost Agent E4B (5.86 GiB);
-    //    >=  7 GiB -> compact multimodal Ghost Agent E2B (4.10 GiB);
-    //    <   7 GiB -> cloud or tailnet ghost only.
-    let picked = if hw.ram_gib >= GHOST_AGENT_E4B.min_ram_gib {
-        &GHOST_AGENT_E4B
-    } else if hw.ram_gib >= GHOST_AGENT_E2B.min_ram_gib {
-        &GHOST_AGENT_E2B
-    } else {
+    // 3. Otherwise recommend the single multimodal Gemma 4 E2B assistant on >= 7 GiB RAM
+    //    (< 7 GiB -> cloud or tailnet ghost only).
+    if hw.ram_gib < GHOST_AGENT_E2B.min_ram_gib {
         return None;
-    };
-
+    }
+    let picked = &GHOST_AGENT_E2B;
     let cat_entry = (hw.platform == Platform::Linux).then(|| catalog.iter().find(|e| e.id == picked.id && e.available)).flatten();
     let method = if cat_entry.is_some() { InstallMethod::OmarchyLocalAi } else { InstallMethod::DirectLlamaServer };
     let installed = cat_entry.is_some_and(|e| e.installed);
-    let reason = if picked.id == GHOST_AGENT_E4B.id {
-        format!("Fits {:.0} GB RAM with Gemma 4 E4B text + image support", hw.ram_gib)
-    } else {
-        format!("Compact Gemma 4 E2B assistant tuned for {:.0} GB RAM", hw.ram_gib)
-    };
+    let reason = format!("Multimodal Gemma 4 E2B assistant tuned for {:.0} GB RAM", hw.ram_gib);
     Some(LocalChatRecommendation {
         id: picked.id.to_string(),
         name: picked.name.to_string(),
@@ -1095,9 +1051,9 @@ fn resolve_local_chat_step(status: &SetupStatus, env: &Env, override_id: Option<
             }));
         }
         let hint = if platform == Platform::MacOs {
-            "Use `auto`, `ghost-agent-e2b`, or `ghost-agent-e4b`."
+            "Use `auto` or `ghost-agent-e2b`."
         } else {
-            "Use `auto`, `ghost-agent-e4b`, `ghost-agent-e2b`, or an `omarchy models list` id."
+            "Use `auto`, `ghost-agent-e2b`, or an `omarchy models list` id."
         };
         return Err(format!("Unknown local model `{recipe}`. {hint}"));
     }
@@ -1134,7 +1090,7 @@ pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Pa
             steps.push(PlanStep::RemoveManagedModelsDir { path: models_dir });
         }
         if platform == Platform::Linux {
-            for id in ["ghost-agent-e4b", "ghost-agent-e2b", "ghost-decision-0.8b"] {
+            for id in ["ghost-agent-e2b", "ghost-decision-0.8b"] {
                 if status.catalog.iter().any(|e| e.id == id && e.installed) {
                     steps.push(PlanStep::RemoveOmarchyRecipe { id: id.to_string() });
                 }
@@ -1177,7 +1133,7 @@ pub fn build_plan(status: &SetupStatus, req: &SetupRequest, env: &Env, home: &Pa
                                 used_direct_fallback = true;
                                 if pinned_model(id).is_some_and(|p| !p.has_verified_pin()) {
                                     notes.push(format!(
-                                        "Direct download for `{id}` awaits its pinned Hugging Face SHA-256; install via `omarchy-local-ai`, LiteRT-LM on macOS, or use `--local-model ghost-agent-e4b`."
+                                        "Direct download for `{id}` awaits its pinned Hugging Face SHA-256; install via `omarchy-local-ai` or LiteRT-LM on macOS."
                                     ));
                                 }
                             }
@@ -1458,7 +1414,7 @@ fn install_direct_pinned(
 ) -> Result<Option<String>, String> {
     if !model.has_verified_pin() {
         return Err(format!(
-            "`{}` does not have a pinned release SHA-256 yet; install via `omarchy models use {}`, LiteRT-LM on macOS, or use `ghost-agent-e4b`.",
+            "`{}` does not have a pinned release SHA-256 yet; install via `omarchy models use {}` or LiteRT-LM on macOS.",
             model.id, model.id
         ));
     }
@@ -1769,9 +1725,9 @@ mod tests {
     }
 
     #[test]
-    fn pinned_lineup_is_gemma4_only_and_guards_unpinned_e2b_downloads() {
+    fn pinned_lineup_is_gemma4_e2b_only_and_guards_unpinned_downloads() {
         assert!(pinned_model("ghost-agent-4b").is_none(), "Qwen3-4B is retired");
-        assert!(GHOST_AGENT_E4B.has_verified_pin());
+        assert!(pinned_model("ghost-agent-e4b").is_none(), "Gemma 4 E4B is retired");
         assert!(GHOST_AGENT_E2B.has_verified_pin());
         assert!(GHOST_DECISION_08B.has_verified_pin());
         assert_eq!(pinned_model("ghost-agent-e2b").map(|m| m.repo), Some("ferdous/ghost-agent-e2b-GGUF"));
@@ -1785,7 +1741,7 @@ mod tests {
         // 1. 128 GB Strix Halo / RTX with omarchy-local-ai GPU best -> picks GPU best via omarchy-local-ai.
         let gpu_catalog = vec![
             cat_entry("inkling-2-mini", "text", "Inkling 2 Mini", true, true, false, 18.5),
-            cat_entry("ghost-agent-e4b", "text", "Ghost Agent E4B", true, false, false, 5.86),
+            cat_entry("ghost-agent-e2b", "text", "Ghost Agent E2B", true, false, false, 4.10),
             cat_entry("ghost-decision-0.8b", "decision", "Ghost Decision 0.8B", true, true, false, 0.76),
         ];
         let rec = recommend_chat(&hw(128.0, true, true), &gpu_catalog).unwrap();
@@ -1793,22 +1749,21 @@ mod tests {
         let dec = recommend_decision(&hw(128.0, true, true), &gpu_catalog, false);
         assert_eq!((dec.id.as_str(), dec.method), ("ghost-decision-0.8b", Some(InstallMethod::OmarchyLocalAi)));
 
-        // 2. 64 GB / 16 GB Linux WITH ghost-agent-e4b in omarchy-local-ai -> picks E4B via omarchy-local-ai.
+        // 2. 64 GB / 16 GB Linux WITH ghost-agent-e2b in omarchy-local-ai -> picks E2B via omarchy-local-ai.
         let ghost_catalog = vec![
-            cat_entry("ghost-agent-e4b", "text", "Ghost Agent E4B", true, true, false, 5.86),
-            cat_entry("ghost-agent-e2b", "text", "Ghost Agent E2B", true, false, false, 3.1),
+            cat_entry("ghost-agent-e2b", "text", "Ghost Agent E2B", true, true, false, 4.10),
             cat_entry("ghost-decision-0.8b", "decision", "Ghost Decision 0.8B", true, true, false, 0.76),
         ];
         let rec = recommend_chat(&hw(64.0, true, true), &ghost_catalog).unwrap();
-        assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-e4b", true, InstallMethod::OmarchyLocalAi));
+        assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-e2b", true, InstallMethod::OmarchyLocalAi));
 
-        // 3. 16 GB Linux WITHOUT ghost-agent-e4b in omarchy-local-ai -> falls back cleanly to direct llama-server.
+        // 3. 16 GB Linux WITHOUT ghost-agent-e2b in omarchy-local-ai -> falls back cleanly to direct llama-server.
         let rec = recommend_chat(&hw(16.0, false, true), &[]).unwrap();
-        assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-e4b", true, InstallMethod::DirectLlamaServer));
+        assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-e2b", true, InstallMethod::DirectLlamaServer));
         let dec = recommend_decision(&hw(16.0, false, true), &[], false);
         assert_eq!((dec.id.as_str(), dec.method), ("ghost-decision-0.8b", Some(InstallMethod::DirectLlamaServer)));
 
-        // 4. 8 GB Linux -> picks compact Gemma 4 E2B (3.1 GiB).
+        // 4. 8 GB Linux -> picks Gemma 4 E2B (4.10 GiB).
         let rec = recommend_chat(&hw(8.0, false, true), &ghost_catalog).unwrap();
         assert_eq!((rec.id.as_str(), rec.multimodal, rec.method), ("ghost-agent-e2b", true, InstallMethod::OmarchyLocalAi));
 
@@ -1827,21 +1782,21 @@ mod tests {
         let mac_dec = recommend_decision(&mac_hw(32.0, true, true), &ghost_catalog, false);
         assert_eq!((mac_dec.id.as_str(), mac_dec.method), ("ghost-decision-0.8b", Some(InstallMethod::DirectLlamaServer)));
 
-        // 8. Apple Silicon macOS without LiteRT-LM / Ghost.app -> falls back to direct llama-server E4B on >=14 GB.
+        // 8. Apple Silicon macOS without LiteRT-LM / Ghost.app -> falls back to direct llama-server E2B on >=7 GB.
         let mac_llama = recommend_chat(&mac_hw(32.0, false, false), &[]).unwrap();
-        assert_eq!((mac_llama.id.as_str(), mac_llama.method), ("ghost-agent-e4b", InstallMethod::DirectLlamaServer));
+        assert_eq!((mac_llama.id.as_str(), mac_llama.method), ("ghost-agent-e2b", InstallMethod::DirectLlamaServer));
     }
 
     #[test]
     fn fast_local_hint_formats_each_tier() {
-        let e4b = local_hint_for_hardware(&hw(16.0, true, false)).unwrap();
-        assert_eq!(e4b.recipe, "ghost-agent-e4b");
-        assert_eq!(e4b.summary, "Ghost Agent E4B · 5.9 GB (text + images)");
-        assert_eq!(e4b.command, "ghost setup --local");
+        let large = local_hint_for_hardware(&hw(16.0, true, false)).unwrap();
+        assert_eq!(large.recipe, "ghost-agent-e2b");
+        assert_eq!(large.summary, "Ghost Agent E2B · 4.1 GB (text + images)");
+        assert_eq!(large.command, "ghost setup --local");
 
-        let e2b = local_hint_for_hardware(&hw(8.0, false, false)).unwrap();
-        assert_eq!(e2b.recipe, "ghost-agent-e2b");
-        assert_eq!(e2b.summary, "Ghost Agent E2B · 4.1 GB (text + images)");
+        let small = local_hint_for_hardware(&hw(8.0, false, false)).unwrap();
+        assert_eq!(small.recipe, "ghost-agent-e2b");
+        assert_eq!(small.summary, "Ghost Agent E2B · 4.1 GB (text + images)");
 
         let mac = local_hint_for_hardware(&mac_hw(32.0, true, false)).unwrap();
         assert_eq!(mac.recipe, "ghost-agent-e2b");
@@ -1876,32 +1831,32 @@ mod tests {
     }
 
     #[test]
-    fn renders_hardened_systemd_units_for_e4b_cpu_and_decision() {
-        let dir = Path::new("/home/u/.local/share/ghost/models/ghost-agent-e4b");
+    fn renders_hardened_systemd_units_for_e2b_cpu_and_decision() {
+        let dir = Path::new("/home/u/.local/share/ghost/models/ghost-agent-e2b");
         let bin = Path::new("/usr/bin/llama-server");
 
-        let e4b_unit = render_systemd_unit(&GHOST_AGENT_E4B, bin, dir, true);
-        assert!(e4b_unit.starts_with(MANAGED_UNIT_MARKER));
-        assert!(e4b_unit.contains("--host 127.0.0.1 --port 9931"));
-        assert!(e4b_unit.contains("--jinja"));
-        assert!(e4b_unit.contains("--mmproj /home/u/.local/share/ghost/models/ghost-agent-e4b/mmproj-ghost-agent-e4b-F16.gguf"));
-        assert!(e4b_unit.contains("-ngl 99"));
-        assert!(e4b_unit.contains("--no-webui"));
-        assert!(e4b_unit.contains("ProtectSystem=strict"));
-        assert!(!e4b_unit.contains("--reasoning-budget"), "Gemma 4 thinking stays enabled");
+        let e2b_gpu_unit = render_systemd_unit(&GHOST_AGENT_E2B, bin, dir, true);
+        assert!(e2b_gpu_unit.starts_with(MANAGED_UNIT_MARKER));
+        assert!(e2b_gpu_unit.contains("--host 127.0.0.1 --port 9931"));
+        assert!(e2b_gpu_unit.contains("--jinja"));
+        assert!(e2b_gpu_unit.contains("--mmproj /home/u/.local/share/ghost/models/ghost-agent-e2b/mmproj-ghost-agent-e2b-F16.gguf"));
+        assert!(e2b_gpu_unit.contains("-ngl 99"));
+        assert!(e2b_gpu_unit.contains("--no-webui"));
+        assert!(e2b_gpu_unit.contains("ProtectSystem=strict"));
+        assert!(!e2b_gpu_unit.contains("--reasoning-budget"), "Gemma 4 thinking stays enabled");
 
-        let e2b_sample = PinnedModel {
+        let e2b_cpu_sample = PinnedModel {
             files: &[PinnedFile {
                 filename: "ghost-agent-e2b-Q4_K_M.gguf",
-                bytes: 3_200_000_000,
+                bytes: 3_416_124_992,
                 sha256: "0000000000000000000000000000000000000000000000000000000000000000",
                 is_mmproj: false,
             }],
             ..GHOST_AGENT_E2B
         };
-        let e2b_unit = render_systemd_unit(&e2b_sample, bin, Path::new("/home/u/.local/share/ghost/models/ghost-agent-e2b"), false);
-        assert!(e2b_unit.contains("-ngl 0"));
-        assert!(!e2b_unit.contains("--mmproj"));
+        let e2b_cpu_unit = render_systemd_unit(&e2b_cpu_sample, bin, dir, false);
+        assert!(e2b_cpu_unit.contains("-ngl 0"));
+        assert!(!e2b_cpu_unit.contains("--mmproj"));
 
         let dec_unit = render_systemd_unit(&GHOST_DECISION_08B, bin, Path::new("/home/u/.local/share/ghost/models/ghost-decision-0.8b"), true);
         assert!(dec_unit.contains("--host 127.0.0.1 --port 9932"));
@@ -2000,16 +1955,16 @@ mod tests {
         )
         .unwrap();
 
-        // Agy already ready -> skipped with note; Claude sign-in + E4B + 0.8B + daemon planned.
+        // Agy already ready -> skipped with note; Claude sign-in + E2B + 0.8B + daemon planned.
         assert!(plan.notes.iter().any(|n| n.contains("Gemini is already signed in")));
         assert_eq!(plan.steps.len(), 4);
         assert!(matches!(&plan.steps[0], PlanStep::CloudSignIn { runtime: RuntimeKind::Claude, .. }));
-        assert!(matches!(&plan.steps[1], PlanStep::InstallLocalChat { id, method: InstallMethod::DirectLlamaServer, .. } if id == "ghost-agent-e4b"));
+        assert!(matches!(&plan.steps[1], PlanStep::InstallLocalChat { id, method: InstallMethod::DirectLlamaServer, .. } if id == "ghost-agent-e2b"));
         assert!(
             matches!(&plan.steps[2], PlanStep::InstallLocalDecision { id, method: InstallMethod::DirectLlamaServer, .. } if id == "ghost-decision-0.8b")
         );
         assert!(matches!(&plan.steps[3], PlanStep::EnsureDaemon { platform: Platform::Linux }));
-        assert!((plan.total_download_gib - (5.86 + 0.76)).abs() < 0.01);
+        assert!((plan.total_download_gib - (4.10 + 0.76)).abs() < 0.01);
         assert_eq!(plan.undo.as_deref(), Some("ghost setup --remove-local"));
 
         // macOS plan uses LiteRT-LM (:9379), Ghost.app LaunchAgent, and native CLI sign-in (never systemd/omarchy).

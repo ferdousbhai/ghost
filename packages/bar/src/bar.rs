@@ -5433,12 +5433,12 @@ mod tests {
     fn a_machine_where_nothing_answers_is_offered_its_ghosts_then_a_sign_in_to_each_cloud_model_then_a_local_one() {
         let alarm = Ghost { machine: "alarm".into(), address: GhostAddress::parse("alarm.tailnet.ts.net"), in_use: false };
         let labels = |ways: &[(Offered, RowAction)]| ways.iter().map(|((label, _), _)| label.clone()).collect::<Vec<_>>();
-        let first_run = ways_in(vec![alarm.clone()], |_| true, true, Some("Ghost Agent E4B · 5.9 GB (text + images)".into()));
+        let first_run = ways_in(vec![alarm.clone()], |_| true, true, Some("Ghost Agent E2B · 4.1 GB (text + images)".into()));
         assert_eq!(
             labels(&first_run),
             ["Use the ghost on alarm", "Sign in with Gemini", "Sign in with Claude", "Sign in with ChatGPT", "Set up a local model", "Guided setup",]
         );
-        assert_eq!(first_run[4].0.1.as_deref(), Some("Ghost Agent E4B · 5.9 GB (text + images)"));
+        assert_eq!(first_run[4].0.1.as_deref(), Some("Ghost Agent E2B · 4.1 GB (text + images)"));
         assert_eq!(first_run[0].1, RowAction::Ghost(alarm.address.clone().unwrap()));
         // Signing in is Omarchy's, alone in its terminal: Ghost keeps none of its own.
         assert_eq!(
@@ -5459,14 +5459,14 @@ mod tests {
         assert!(ways_in_for(&stuck).is_empty(), "local and Codex can answer");
         let stuck = json!({
             "runtimes": [runtime("local", false, false), runtime("agy", true, true), runtime("claude", false, false), runtime("codex", true, true)],
-            "localSetup": { "summary": "Ghost Agent 4B · 2.3 GB (text)" }
+            "localSetup": { "summary": "Ghost Agent E2B · 4.1 GB (text + images)" }
         });
         let stuck_ways = ways_in_for(&stuck);
         assert_eq!(
             labels(&stuck_ways),
             ["Sign in with Gemini", "Sign in with Claude", "Sign in with ChatGPT", "Set up a local model", "Guided setup"]
         );
-        assert_eq!(stuck_ways[3].0.1.as_deref(), Some("Ghost Agent 4B · 2.3 GB (text)"));
+        assert_eq!(stuck_ways[3].0.1.as_deref(), Some("Ghost Agent E2B · 4.1 GB (text + images)"));
         let exhausted =
             json!({ "runtimes": [{ "id": "claude", "available": true, "exhausted": true, "signedOut": false }, runtime("codex", false, false)] });
         assert_eq!(labels(&ways_in_for(&exhausted)), ["Sign in with ChatGPT"], "an exhausted plan needs no sign-in, and Gemini is not in the order");

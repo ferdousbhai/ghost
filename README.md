@@ -5,7 +5,7 @@ Personal desktop AI assistant for [Omarchy](https://omarchy.org) and Linux that 
 ![Ghost bar answering across local files, calendar, and WhatsApp with clickable source cards](docs/preview.webp)
 
 - **One key away from any window**: summon `ghost-bar` over whatever you are working on, run `ghost` in a terminal, or message your computer from your phone at [summonghost.com](https://summonghost.com) over Tailscale. One continuous conversation with up to 3 parallel lanes keeps quick side questions from interrupting active tasks.
-- **Local-first models with automatic failover**: run locally on your own machine (for example [Ghost Models](https://ferdousbhai.com/ghost-models): Gemma 4 `ghost-agent-e2b` or multimodal `ghost-agent-e4b`, or Inkling 2 Mini) or fall back across your installed CLIs (`agy`, Claude Code, Codex), skipping exhausted quotas automatically.
+- **Local-first models with automatic failover**: run locally on your own machine (for example [Ghost Models](https://ferdousbhai.com/ghost-models): multimodal Gemma 4 `ghost-agent-e2b`, or Inkling 2 Mini) or fall back across your installed CLIs (`agy`, Claude Code, Codex), skipping exhausted quotas automatically.
 - **Works across your real apps with clickable sources**: connects to whichever mail, messaging, calendar, code, [For you](https://github.com/ferdousbhai/for-you) triage, or [Omacloud](https://github.com/ferdousbhai/omacloud) tools you use, showing clickable source cards for every item read.
 - **Plain files and clear safety rails**: optional `Notes/` and `Reminders/` live as plain Markdown in `~/Documents` (never auto-scanned or silently uploaded), and Ghost asks before sending messages, spending money, or deleting permanently.
 
@@ -19,7 +19,7 @@ systemctl --user enable --now ghostd.service
 ghost setup
 ```
 
-`ghost setup` checks your hardware and walks you through signing in with an existing cloud subscription (Gemini, Claude, ChatGPT), setting up the right local model for your RAM/GPU (Gemma 4 `ghost-agent-e4b`, `ghost-agent-e2b`, or your GPU's best `omarchy-local-ai` model; `litert-lm` on macOS), and configuring `ghost-decision-0.8b`.
+`ghost setup` checks your hardware and walks you through signing in with an existing cloud subscription (Gemini, Claude, ChatGPT), setting up the right local model for your RAM/GPU (Gemma 4 `ghost-agent-e2b`, or your GPU's best `omarchy-local-ai` model; `litert-lm` on macOS), and configuring `ghost-decision-0.8b`.
 
 Then ask from `ghost-bar` or your terminal:
 

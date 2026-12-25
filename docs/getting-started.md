@@ -5,7 +5,7 @@ Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`.
 ## 0. Requirements
 
 - **Omarchy** (no generic Arch/Hyprland support promise).
-- At least one conversational backend: run `ghost setup` to sign in with an existing cloud subscription (`agy`, `claude`, `codex`) and/or install the right local model for your machine (GPU `omarchy-local-ai` best, Gemma 4 `ghost-agent-e4b` on 16+ GB, or `ghost-agent-e2b` on 8 GB; see [Ghost Models](https://ferdousbhai.com/ghost-models)). Without one, `ghost-bar` offers your other tailnet ghosts, cloud sign-ins, and 1-click local setup.
+- At least one conversational backend: run `ghost setup` to sign in with an existing cloud subscription (`agy`, `claude`, `codex`) and/or install the right local model for your machine (GPU `omarchy-local-ai` best, or multimodal Gemma 4 `ghost-agent-e2b` on 7+ GB RAM; see [Ghost Models](https://ferdousbhai.com/ghost-models)). Without one, `ghost-bar` offers your other tailnet ghosts, cloud sign-ins, and 1-click local setup.
 - Optional decision model for lane/privacy routing and runtime prompt-injection tool veto (`ghost decide model` / `ghost decide audit`; bulk item triage lives in `for-you decide`): local `ghost-decision-0.8b` (`774 MiB` CPU via `ghost setup --decision local`, delegating to `omarchy-local-ai` or a SHA-256-verified loopback `llama-server` fallback on `:9932`) or cloud Gemini Decision 2 (`ghost setup --decision google`, zero download, `GEMINI_API_KEY`).
 
 ## 1. Install the package
