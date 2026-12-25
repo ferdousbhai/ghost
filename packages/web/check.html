@@ -240,13 +240,17 @@ try {
     await Promise.all(envUncached.waitPromises);
   }
 
-  // HTML + CSS checks: always-mounted aria-live connection pill, floating ↓ button, WebKit-guarded content-visibility.
+  // HTML + CSS checks: always-mounted aria-live connection pill, floating ↓ button, WebKit-guarded content-visibility, and Coming soon training view.
   const htmlSrc = read("public/index.html");
   const cssSrc = read("public/app.css");
-  check(htmlSrc !== null && cssSrc !== null, "public/index.html and public/app.css exist");
+  const accountSrc = read("public/js/account.js");
+  check(htmlSrc !== null && cssSrc !== null && accountSrc !== null, "public/index.html, public/app.css, and public/js/account.js exist");
   check(/<output[^>]*id="conn-status"[^>]*aria-live="polite"/.test(htmlSrc), "index.html mounts <output id=conn-status aria-live=polite>");
   check(!/<output[^>]*id="conn-status"[^>]*\bhidden\b/.test(htmlSrc), "conn-status output stays mounted (not hidden attr)");
   check(/<button[^>]*id="jump-bottom"/.test(htmlSrc), "index.html includes #jump-bottom button");
+  check(/id="train-coming-soon"/.test(htmlSrc) && htmlSrc.includes("Coming soon"), "index.html renders Coming soon card on #/train");
+  check(!htmlSrc.includes("billing-card") && !htmlSrc.includes("train-form") && !htmlSrc.includes("Prepaid credits"), "index.html omits inactive Stripe/training launch controls");
+  check(!accountSrc.includes("STRIPE_SECRET_KEY") && !accountSrc.includes("Stripe Checkout not configured yet"), "account.js omits disabled Stripe setup notices");
   check(/@supports\s*\(overflow-anchor:\s*auto\)\s*and\s*\(overflow-clip-margin:\s*1px\)[\s\S]*\.msg[\s\S]*content-visibility:\s*auto[\s\S]*contain-intrinsic-size:\s*auto\s+96px/.test(cssSrc),
     "app.css guards content-visibility: auto with @supports (overflow-anchor: auto) and (overflow-clip-margin: 1px)");
 

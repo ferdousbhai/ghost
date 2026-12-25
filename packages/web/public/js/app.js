@@ -543,7 +543,7 @@ function applyRoute() {
     route = null;
     stray = null;
     document.body.dataset.view = "train";
-    document.title = "Train · SummonGhost";
+    document.title = "Custom training · SummonGhost";
     if (wasChat) openChat();
     renderHome();
     renderTrainView();
