@@ -9,6 +9,7 @@ mod common;
 mod decide;
 mod output;
 mod say;
+mod setup;
 #[cfg(test)]
 mod tests;
 
@@ -302,6 +303,16 @@ fn commands() -> Vec<Command> {
             none,
             none,
             commands::model_command,
+        ),
+        command(
+            "setup",
+            "setup [--status | --plan | --yes] [--mode <both|cloud|local>] [--cloud <csv|none>] [--local] [--local-model <id|auto>] [--decision <local|google|none>] [--remove-local] [--json] [-q]",
+            "Set up cloud subscriptions, hardware-matched local models, and the decision model.",
+            "ghost setup",
+            (0, 0),
+            &["status", "plan", "yes", "local", "remove-local"],
+            &["mode", "cloud", "local-model", "decision"],
+            setup::setup_command,
         ),
         command(
             "decide",

@@ -408,7 +408,7 @@ fn a_turn_fails_plainly_when_nothing_can_answer_it() {
     let last = events.last().unwrap();
     assert_eq!(last["type"], "error");
     assert_eq!(last["errorMessage"], crate::turn::NO_MODEL);
-    assert!(crate::turn::NO_MODEL.contains("`omarchy agent account add agy`") && crate::turn::NO_MODEL.contains("`ghost use`"));
+    assert!(crate::turn::NO_MODEL.contains("`ghost setup`") && crate::turn::NO_MODEL.contains("`ghost use`"));
 }
 
 // ── Queued follow-ups and aborts ───────────────────────────────────────

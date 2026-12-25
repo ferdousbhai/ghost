@@ -62,12 +62,17 @@ Column {
     if (id === "codex") return card.words.t("card.model.codex")
     return id
   }
-  // A cloud runtime that is not installed or whose sign-in lapsed is signed in to from its row.
+  // A cloud runtime that is not installed or whose sign-in lapsed is signed in to from its row;
+  // an absent local model is set up from its row too.
   function needsSignIn(rt) {
     return rt.id !== "local" && (!rt.available || rt.signedOut)
   }
+  function needsLocalSetup(rt) {
+    return rt.id === "local" && !rt.available
+  }
   function runtimeQuota(rt) {
     if (card.needsSignIn(rt)) return card.words.t("card.model.signin")
+    if (card.needsLocalSetup(rt)) return card.words.t("card.model.setup")
     if (!rt.available) return card.words.t("card.model.quota.off")
     if (rt.exhausted) return card.words.t("card.model.quota.exhausted")
     if (rt.hasQuota) return card.words.t("card.model.quota.left").arg(rt.remainingPercent)
@@ -764,6 +769,11 @@ Column {
           active: card.widget.chosen === "codex"
           onClicked: { card.widget.chooseCodex(); card.picking = false }
         }
+        PillButton {
+          visible: card.widget.answering === ""
+          text: card.words.t("card.setup")
+          onClicked: { card.widget.runSetup(); card.picking = false }
+        }
       }
       // Quota-aware automatic fallback priority order with inline ↑/↓ reordering.
       Column {
@@ -837,10 +847,13 @@ Column {
                 id: signInMouse
                 anchors.fill: parent
                 anchors.margins: -Style.space(4)
-                enabled: card.needsSignIn(rtRow.modelData)
+                enabled: card.needsSignIn(rtRow.modelData) || card.needsLocalSetup(rtRow.modelData)
                 hoverEnabled: true
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-                onClicked: card.widget.signIn(rtRow.modelData.id)
+                onClicked: {
+                  if (card.needsLocalSetup(rtRow.modelData)) card.widget.setupLocal()
+                  else card.widget.signIn(rtRow.modelData.id)
+                }
               }
             }
             Row {
@@ -974,6 +987,11 @@ Column {
           text: card.words.t("card.model.local")
           active: card.widget.decisionIsLocal && card.widget.decisionChosen === ""
           onClicked: { card.widget.chooseDecisionLocal(); card.pickingDecision = false }
+        }
+        PillButton {
+          visible: !card.widget.decisionIsLocal
+          text: card.words.t("card.decision.setup")
+          onClicked: { card.widget.setupDecisionLocal(); card.pickingDecision = false }
         }
         Repeater {
           model: card.widget.decisionProviders

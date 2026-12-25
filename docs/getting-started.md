@@ -5,8 +5,8 @@ Install Ghost on Omarchy and start talking from `ghost-bar` or `ghost`.
 ## 0. Requirements
 
 - **Omarchy** (no generic Arch/Hyprland support promise).
-- At least one conversational backend: a local model (`omarchy models use ghost-agent-4b`, `omarchy models use best text`, or `llama-server` on `127.0.0.1:9931` running e.g. multimodal `ghost-agent-e4b`; see [Ghost Models](https://ferdousbhai.com/ghost-models)) and/or an installed CLI (`agy`, `claude`, or `codex`). Without one, `ghost-bar` offers any ghost running on your other tailnet machines.
-- Optional decision model for lane/privacy routing, runtime prompt-injection tool veto, and `ghost decide`: local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy models use ghost-decision-0.8b`, or any `llama-server` via `LLAMA_DECISION_BASE_URL`; also enables on-device local/cloud privacy routing and `tool_veto` injection checks) or cloud Gemini Decision 2 (`google/gemini-decision-2`, zero download, `GEMINI_API_KEY`, works without `omarchy-local-ai`).
+- At least one conversational backend: run `ghost setup` to sign in with an existing cloud subscription (`agy`, `claude`, `codex`) and/or install the right local model for your machine (GPU `omarchy-local-ai` best, multimodal `ghost-agent-e4b` on 16+ GB, or `ghost-agent-4b` on 8 GB; see [Ghost Models](https://ferdousbhai.com/ghost-models)). Without one, `ghost-bar` offers your other tailnet ghosts, cloud sign-ins, and 1-click local setup.
+- Optional decision model for lane/privacy routing, runtime prompt-injection tool veto, and `ghost decide`: local `ghost-decision-0.8b` (`774 MiB` CPU via `ghost setup --decision local`, delegating to `omarchy-local-ai` or a SHA-256-verified loopback `llama-server` fallback on `:9932`) or cloud Gemini Decision 2 (`ghost setup --decision google`, zero download, `GEMINI_API_KEY`).
 
 ## 1. Install the package
 
@@ -40,10 +40,11 @@ For cross-app **For you** triage (watchers, pollers, bar inbox widget, 1-click r
 
 ## 3. Models and decision engine
 
+- **Guided setup**: run `ghost setup` anytime (interactive wizard, or `--status`, `--plan`, `--yes`, `--local`, `--decision <local|google|none>`, `--remove-local`). Local installs prefer `omarchy-local-ai` when the recipe is in your catalog and fall back cleanly to a SHA-256-verified direct Hugging Face download under `~/.local/share/ghost/models/` served on loopback (`ghost-local-agent.service` `:9931` / `ghost-decision.service` `:9932`). Remove local units and weights anytime with `ghost setup --remove-local`.
 - **Conversational turns**: automatic default walks `modelOrder` (default `local -> agy -> claude -> codex`), skipping runtimes exhausted in Omarchy usage state and failing over live on quota rejections. Inspect/pin with `ghost model list`, `ghost model <target>` (`local`, `local/<recipe>`, `llama.cpp/<id>`, `agy`, `claude`, `codex`, `<runtime>/<id>`, or `default`), `ghost model order ...`, or the bar widget right-click menu.
 - **Decision model (lane/privacy routing + `ghost decide`)**: independent of `model`; never falls back to cloud silently.
-  - Local (default): run `omarchy models use ghost-decision-0.8b` (or `for-you setup --decision local --yes`, which delegates to `omarchy-local-ai` on CPU; both `ghostd` and `for-youd` auto-discover it from `omarchy-local-ai`'s `status.json`, or from `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`).
-  - Cloud alternative (works anywhere, no `omarchy-local-ai` required): set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key` / `~/.config/for-you/gemini-api-key`) and run `ghost decide model google/gemini-decision-2` (or configure via `for-you setup --decision google`).
+  - Local (default): run `ghost setup --decision local` (or `omarchy models use ghost-decision-0.8b`; both `ghostd` and `for-youd` auto-discover it from `omarchy-local-ai`'s `status.json`, or from `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`).
+  - Cloud alternative (works anywhere, no `omarchy-local-ai` required): set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key` / `~/.config/for-you/gemini-api-key`) and run `ghost setup --decision google` (or `ghost decide model google/gemini-decision-2`).
   - List reachable models with `ghost decide model list`.
 
 ## 4. Data and notes

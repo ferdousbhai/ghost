@@ -94,6 +94,11 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"ordering.command = ["ghost", "model", "order", "-q", "default"]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]"#));
     assert!(widget.contains(r#"choosingDecision.command = ["ghost", "decide", "model", "-q", "local"]"#));
+    assert!(widget.contains(r#"signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup"]"#));
+    assert!(widget.contains(r#"signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup --local"]"#));
+    assert!(widget.contains(r#"signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup --decision local"]"#));
+    assert!(card.contains("card.needsLocalSetup") && card.contains("card.widget.setupLocal()"));
+    assert!(card.contains("card.widget.setupDecisionLocal()") && card.contains("card.widget.runSetup()"));
     assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--lane", clean]"#));
     assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--new"]"#));
     assert!(widget.contains("function openQuestionLane()") && card.contains("card.widget.openQuestionLane()"));

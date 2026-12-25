@@ -282,7 +282,7 @@ impl LocalBackend {
                 if let Some(first) = llama.first() {
                     return Ok((openai_endpoint(first, llama_api_key(&self.env)), Hold::none()));
                 }
-                Err("No local model is ready: set one up with `omarchy models use best text`, start `litert-lm serve --host 127.0.0.1` or a local `llama.cpp` server, or switch with `ghost model default` / `ghost model agy`.".to_string())
+                Err("No local model is ready: run `ghost setup --local`, start `litert-lm serve --host 127.0.0.1` or a local `llama.cpp` server, or switch with `ghost model default` / `ghost model agy`.".to_string())
             }
             LocalChoice::Omarchy(recipe) => {
                 let Some(model) = self.engine.model_by_recipe(recipe) else {

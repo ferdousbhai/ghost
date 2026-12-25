@@ -588,6 +588,7 @@ impl Shared {
                     "model": crate::turn::model_json(snap.model.clone()),
                     "modelOrder": model_order,
                     "runtimes": runtimes,
+                    "localSetup": crate::setup::fast_local_hint().map(|hint| hint.to_json()),
                     "decisionModel": crate::turn::model_json(snap.deciding.clone()),
                     "notes": { "path": notes.to_string_lossy() },
                     "usage": options.host.spent(),

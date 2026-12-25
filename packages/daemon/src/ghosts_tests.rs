@@ -224,7 +224,7 @@ fn a_ghost_is_saved_only_after_it_answers_its_owner_and_every_failure_writes_not
     assert_eq!(
         use_it(&empty),
         Err(Refusal::Failed(
-            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or sign in to Gemini, Claude, or ChatGPT there (`omarchy agent account add agy`, `claude`, or `codex`)."
+            "The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `ghost setup` there to install a local model or sign in to Gemini, Claude, or ChatGPT."
                 .to_string()
         ))
     );

@@ -170,8 +170,10 @@ const QUEUED: &str = "Queued behind what the ghost is doing";
 const NO_MODEL: &str = "No model on this machine.";
 /// What a machine whose models are all signed out or missing is told, over the ways in.
 const NONE_ANSWERS: &str = "No model can answer yet.";
-/// How Omarchy sets up a local model.
-const LOCAL_SETUP: &str = "omarchy models use best text";
+/// Hardware-aware local model setup (uses `omarchy-local-ai` when available, else verified `llama-server`).
+const LOCAL_SETUP: &str = "ghost setup --local";
+/// Full interactive setup for cloud subscriptions, local models, and the decision model.
+const GUIDED_SETUP: &str = "ghost setup";
 /// Omarchy's terminal for a command that asks for a browser, a code or a password.
 const TERMINAL: &str = "omarchy-launch-floating-terminal-with-presentation";
 const CLOUDS: [RuntimeKind; 3] = [RuntimeKind::Agy, RuntimeKind::Claude, RuntimeKind::Codex];
@@ -187,8 +189,9 @@ enum RowAction {
 }
 
 /// The ways in for a machine where nothing answers, in order: the owner's ghosts on other machines, a sign-in to
-/// each cloud model that `signs_in` says is missing or lapsed, and, when `local`, a local model.
-fn ways_in(ghosts: Vec<Ghost>, signs_in: impl Fn(RuntimeKind) -> bool, local: bool) -> Vec<(Offered, RowAction)> {
+/// each cloud model that `signs_in` says is missing or lapsed, and, when `local`, a hardware-matched local model
+/// plus guided setup.
+fn ways_in(ghosts: Vec<Ghost>, signs_in: impl Fn(RuntimeKind) -> bool, local: bool, local_hint: Option<String>) -> Vec<(Offered, RowAction)> {
     let mut ways: Vec<(Offered, RowAction)> = ghosts
         .into_iter()
         .filter_map(|ghost| Some(((format!("Use the ghost on {}", ghost.machine), None), RowAction::Ghost(ghost.address?))))
@@ -199,7 +202,11 @@ fn ways_in(ghosts: Vec<Ghost>, signs_in: impl Fn(RuntimeKind) -> bool, local: bo
         }
     }
     if local {
-        ways.push((("Set up a local model".to_string(), None), RowAction::Terminal(LOCAL_SETUP.to_string())));
+        ways.push((("Set up a local model".to_string(), local_hint), RowAction::Terminal(LOCAL_SETUP.to_string())));
+        ways.push((
+            ("Guided setup".to_string(), Some("Cloud, local, and decision model".to_string())),
+            RowAction::Terminal(GUIDED_SETUP.to_string()),
+        ));
     }
     ways
 }
@@ -219,7 +226,9 @@ fn ways_in_for(ghost: &Value) -> Vec<(Offered, RowAction)> {
     let of = |runtime: RuntimeKind| runtimes.iter().find(|entry| entry["id"] == runtime.as_str());
     // Only runtimes in the ghost's model order: one left out of it would not answer once signed in.
     let signs_in = |runtime| of(runtime).is_some_and(|entry| entry["available"] != true || entry["signedOut"] == true);
-    ways_in(Vec::new(), signs_in, of(RuntimeKind::Local).is_some_and(|entry| entry["available"] != true))
+    let local_hint =
+        ghost["localSetup"]["summary"].as_str().map(str::to_string).or_else(|| ghostd::setup::fast_local_hint().map(|hint| hint.summary));
+    ways_in(Vec::new(), signs_in, of(RuntimeKind::Local).is_some_and(|entry| entry["available"] != true), local_hint)
 }
 
 /// `ASK`, naming the machine when the ghost is on another: its commands run there, not here.
@@ -4713,7 +4722,8 @@ impl Bar {
     /// the bar is put away, and is looked for again when it is summoned. A tailnet that cannot be asked offers no
     /// ghost; the sign-ins still stand.
     fn offer(self: &Rc<Self>, found: Result<Vec<Ghost>, Tailnet>) {
-        self.offer_ways(NO_MODEL, ways_in(found.unwrap_or_default(), |_| true, true));
+        let local_hint = ghostd::setup::fast_local_hint().map(|hint| hint.summary);
+        self.offer_ways(NO_MODEL, ways_in(found.unwrap_or_default(), |_| true, true, local_hint));
     }
 
     /// `line` over the rows of `ways`, unless they are on screen already, so the arrows keep their place.
@@ -4733,7 +4743,7 @@ impl Bar {
     fn offer_sign_in_for(self: &Rc<Self>, failure: Option<&str>) {
         let runtime = failure.and_then(signed_out_runtime).filter(|_| self.machine.borrow().is_none());
         if let Some(runtime) = runtime {
-            let (labels, actions): (Vec<Offered>, Vec<RowAction>) = ways_in(Vec::new(), |other| other == runtime, false).into_iter().unzip();
+            let (labels, actions): (Vec<Offered>, Vec<RowAction>) = ways_in(Vec::new(), |other| other == runtime, false, None).into_iter().unzip();
             if *self.actions.borrow() != actions {
                 self.rows(&labels, actions);
             }
@@ -5423,11 +5433,12 @@ mod tests {
     fn a_machine_where_nothing_answers_is_offered_its_ghosts_then_a_sign_in_to_each_cloud_model_then_a_local_one() {
         let alarm = Ghost { machine: "alarm".into(), address: GhostAddress::parse("alarm.tailnet.ts.net"), in_use: false };
         let labels = |ways: &[(Offered, RowAction)]| ways.iter().map(|((label, _), _)| label.clone()).collect::<Vec<_>>();
-        let first_run = ways_in(vec![alarm.clone()], |_| true, true);
+        let first_run = ways_in(vec![alarm.clone()], |_| true, true, Some("Ghost Agent E4B · 5.9 GB (text + images)".into()));
         assert_eq!(
             labels(&first_run),
-            ["Use the ghost on alarm", "Sign in with Gemini", "Sign in with Claude", "Sign in with ChatGPT", "Set up a local model"]
+            ["Use the ghost on alarm", "Sign in with Gemini", "Sign in with Claude", "Sign in with ChatGPT", "Set up a local model", "Guided setup",]
         );
+        assert_eq!(first_run[4].0.1.as_deref(), Some("Ghost Agent E4B · 5.9 GB (text + images)"));
         assert_eq!(first_run[0].1, RowAction::Ghost(alarm.address.clone().unwrap()));
         // Signing in is Omarchy's, alone in its terminal: Ghost keeps none of its own.
         assert_eq!(
@@ -5436,7 +5447,8 @@ mod tests {
                 RowAction::Terminal("omarchy agent account add agy".into()),
                 RowAction::Terminal("omarchy agent account add claude".into()),
                 RowAction::Terminal("omarchy agent account add codex".into()),
-                RowAction::Terminal("omarchy models use best text".into()),
+                RowAction::Terminal("ghost setup --local".into()),
+                RowAction::Terminal("ghost setup".into()),
             ]
         );
 
@@ -5445,8 +5457,16 @@ mod tests {
             |id: &str, available: bool, signed_out: bool| json!({ "id": id, "available": available, "exhausted": false, "signedOut": signed_out });
         let stuck = json!({ "runtimes": [runtime("local", true, false), runtime("agy", true, true), runtime("claude", false, false), runtime("codex", true, false)] });
         assert!(ways_in_for(&stuck).is_empty(), "local and Codex can answer");
-        let stuck = json!({ "runtimes": [runtime("local", false, false), runtime("agy", true, true), runtime("claude", false, false), runtime("codex", true, true)] });
-        assert_eq!(labels(&ways_in_for(&stuck)), ["Sign in with Gemini", "Sign in with Claude", "Sign in with ChatGPT", "Set up a local model"]);
+        let stuck = json!({
+            "runtimes": [runtime("local", false, false), runtime("agy", true, true), runtime("claude", false, false), runtime("codex", true, true)],
+            "localSetup": { "summary": "Ghost Agent 4B · 2.3 GB (text)" }
+        });
+        let stuck_ways = ways_in_for(&stuck);
+        assert_eq!(
+            labels(&stuck_ways),
+            ["Sign in with Gemini", "Sign in with Claude", "Sign in with ChatGPT", "Set up a local model", "Guided setup"]
+        );
+        assert_eq!(stuck_ways[3].0.1.as_deref(), Some("Ghost Agent 4B · 2.3 GB (text)"));
         let exhausted =
             json!({ "runtimes": [{ "id": "claude", "available": true, "exhausted": true, "signedOut": false }, runtime("codex", false, false)] });
         assert_eq!(labels(&ways_in_for(&exhausted)), ["Sign in with ChatGPT"], "an exhausted plan needs no sign-in, and Gemini is not in the order");

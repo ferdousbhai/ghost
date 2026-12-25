@@ -49,9 +49,21 @@ fi
 
 echo ""
 echo "Ghost is installed. The ghost in your bar, Ghost in your app launcher, or a key bound to ghost-bar, summons it at the bottom of the screen."
+
+if command -v ghost >/dev/null 2>&1; then
+  if [[ -t 0 && -t 1 && -z ${GHOST_SKIP_SETUP:-} ]] \
+    && ! ghost setup --status --json 2>/dev/null | grep -q '"ready":true'; then
+    echo ""
+    ghost setup || true
+  else
+    echo ""
+    echo "Configure cloud subscriptions or local models anytime:  ghost setup"
+  fi
+fi
+
 echo ""
-echo "Or talk to your ghost from a terminal:  ghost say \"hello\"   (what answers: ghost model)"
+echo "Talk to your ghost from a terminal:  ghost say \"hello\"   (what answers: ghost model)"
 echo "Is your ghost on another of your machines? Summon the bar, or run:  ghost use"
 
 echo ""
-echo "Optional: install for-you (https://github.com/ferdousbhai/for-you) and run  for-you setup  for cross-app For you triage and the local decision model."
+echo "Optional: install for-you (https://github.com/ferdousbhai/for-you) and run  for-you setup  for cross-app For you triage."

@@ -16,7 +16,10 @@ On Omarchy:
 ```sh
 omarchy pkg add ghost
 systemctl --user enable --now ghostd.service
+ghost setup
 ```
+
+`ghost setup` checks your hardware and walks you through signing in with an existing cloud subscription (Gemini, Claude, ChatGPT), downloading the right local model for your RAM/GPU (`ghost-agent-e4b`, `ghost-agent-4b`, or your GPU's best `omarchy-local-ai` model), and setting up `ghost-decision-0.8b`.
 
 Then ask from `ghost-bar` or your terminal:
 

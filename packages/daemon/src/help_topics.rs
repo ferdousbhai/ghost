@@ -54,9 +54,10 @@ const MEMORY_LINES: &[&str] = &[
 
 const SETUP_LINES: &[&str] = &[
     r"# Setup",
-    r"Cross-app For you triage, event watchers, and local decision model setup live in standalone `for-you` (`https://github.com/ferdousbhai/for-you`).",
+    r"Run `ghost setup` (or `ghost setup --status --json` / `ghost setup --plan --json`) to configure cloud subscriptions (`agy`, `claude`, `codex`), hardware-matched local Ghost Models (`ghost-agent-e4b` / `ghost-agent-4b` via `omarchy-local-ai` or SHA-256-verified `llama-server` fallback), and the decision model (`ghost-decision-0.8b` or `google/gemini-decision-2`; undo with `ghost setup --remove-local`).",
+    r"Cross-app For you triage, event watchers, and inbox setup live in standalone `for-you` (`https://github.com/ferdousbhai/for-you`).",
     r"1. Read `Notes/Setup.md` if present (optional; do not create if unused) and check `for-you setup --status --json` (install `for-you` first if missing; migrate an older Ghost config with `for-you setup --import-ghost`). Also check if `omacloud` (local CLI or remote MCP) is available for synced files/context.",
-    r"2. Ask what the owner uses (skipping settled groups) and their decision-model choice (`local` 774 MiB private CPU via `omarchy-local-ai`, cloud `google` / `google/gemini-decision-2` with zero download — works anywhere without `omarchy-local-ai`, or `none`). Install nothing unused.",
+    r"2. Ask what the owner uses (skipping settled groups) and their decision-model choice (`local` 774 MiB private CPU via `ghost setup --decision local`, cloud `google` / `google/gemini-decision-2` with zero download, or `none`). Install nothing unused.",
     r"3. Preview with `for-you setup --apps <csv|ready|none> --decision <local|google|none> --plan --json`. After confirmation, run with `--yes --json`. Run commands needing `sudo` or interactive login in a floating terminal alone: `omarchy-launch-floating-terminal-with-presentation '<command>'`. Never take passwords, keys, or codes in chat.",
     r"   Google (`gmail`): skip if `gwscli auth status` is signed in. Open `https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true` (`omarchy-launch-browser`) for a Desktop client JSON, then in the floating terminal run `gwscli auth setup --oauth_client_file=<file>` and `gwscli auth login gmail calendar`. Ask whether you may answer `ALLOW_ONCE` for read-only Gmail calls and save to `instructions.md` (1-click Gmail writes need one-time `ALLOW_ALWAYS` in a terminal).",
     r#"4. Re-run `for-you setup --apps <csv> --yes --json` after sign-ins to wire `events`/`sources` (`dryRun: true` shadow mode; never watch duplicate HEY + Cloudmail) and refresh For you. Update or remove the `omarchy-local-ai` decision model via `for-you setup --update-decision` / `--remove-decision` (or `omarchy models update/remove ghost-decision-0.8b`), or disconnect apps with `for-you setup --disconnect <apps>`."#,
@@ -88,7 +89,7 @@ const DECIDE_LINES: &[&str] = &[
     r"# Decide",
     r"Classify bulk items with the decision model (`ghost decide`) instead of loading them into context. Returns calibrated `choice`, `bool`, and `score` answers.",
     r"Privacy: `ghost decide model` shows local vs cloud; confirm before sending bulk private items to a cloud decision model for a new workflow.",
-    r"Models: `omarchy models use ghost-decision-0.8b` (or `for-you setup --decision local --yes`) runs local `ghost-decision-0.8b` via `omarchy-local-ai` (`LLAMA_DECISION_BASE_URL` / `:9932` fallback; update/undo: `for-you setup --update-decision` / `--remove-decision`), or use cloud `google/gemini-decision-2`. `ghost decide model list`, `ghost decide model <provider>/<model>`, `ghost decide model local`.",
+    r"Models: `ghost setup --decision local` (or `omarchy models use ghost-decision-0.8b`) runs local `ghost-decision-0.8b` via `omarchy-local-ai` or a verified `llama-server` fallback on `:9932` (undo: `ghost setup --remove-local`), or use cloud `google/gemini-decision-2` (`ghost setup --decision google`). `ghost decide model list`, `ghost decide model <provider>/<model>`, `ghost decide model local`.",
     r"1. Batch triage:",
     r"```sh",
     r#"<items-jsonl> | ghost decide --batch \"#,

@@ -507,6 +507,24 @@ BarWidget {
     signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "omarchy agent account add " + id]
     signingIn.running = true
   }
+  function runSetup() {
+    close()
+    signingIn.running = false
+    signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup"]
+    signingIn.running = true
+  }
+  function setupLocal() {
+    close()
+    signingIn.running = false
+    signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup --local"]
+    signingIn.running = true
+  }
+  function setupDecisionLocal() {
+    close()
+    signingIn.running = false
+    signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup --decision local"]
+    signingIn.running = true
+  }
   Process { id: ordering }
   function moveRuntime(runtimeId, delta) {
     var order = modelOrder.slice()

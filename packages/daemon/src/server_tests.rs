@@ -407,6 +407,7 @@ fn names_the_machines_one_ghost() {
         "model": model,
         "modelOrder": model_order,
         "runtimes": runtimes,
+        "localSetup": crate::setup::fast_local_hint().map(|hint| hint.to_json()),
         "decisionModel": false,
         "notes": { "path": notes.to_string_lossy() },
         "usage": usage,

@@ -43,6 +43,7 @@ pub mod random;
 mod remote;
 mod running_source;
 mod server;
+pub mod setup;
 mod sidecars;
 pub mod sources;
 mod text;

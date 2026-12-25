@@ -702,7 +702,7 @@ fn prints_the_usage_screen_with_no_verb() {
     let verbs: Vec<&str> = listed.lines().map(|line| line.split_whitespace().next().unwrap()).collect();
     assert_eq!(
         verbs,
-        ["say", "stop", "lane", "show", "archive", "new", "answer", "instructions", "status", "use", "model", "decide", "world", "help"]
+        ["say", "stop", "lane", "show", "archive", "new", "answer", "instructions", "status", "use", "model", "setup", "decide", "world", "help"]
     );
     assert!(bare.stdout.contains("\n  -v, --version            Show the ghost package version\n"));
     assert!(bare.stdout.contains("\nRun `ghost help <verb>` for flags and examples.\n"));
@@ -1615,7 +1615,7 @@ fn what_answers_is_one_sentence_that_says_when_a_turn_leaves_the_machine() {
     );
     assert_eq!(
         answers(&json!(false), None),
-        "No model answers on this machine: sign in to Gemini, Claude, or ChatGPT (`omarchy agent account add agy`, `claude`, or `codex`) or set up a local model (`omarchy models use best text`)."
+        "No model answers on this machine: run `ghost setup` to sign in to Gemini, Claude, or ChatGPT or set up a local model."
     );
 }
 
@@ -1745,7 +1745,7 @@ fn use_writes_nothing_and_says_which_thing_failed() {
         failed(&["use", &no_model]),
         (
             1,
-            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: set up a local model (`omarchy models use best text` or `llama serve`) or sign in to Gemini, Claude, or ChatGPT there (`omarchy agent account add agy`, `claude`, or `codex`).\n"
+            "ghost: The ghost on 127.0.0.1 has no model to answer with, so nothing was saved: run `ghost setup` there to install a local model or sign in to Gemini, Claude, or ChatGPT.\n"
                 .to_string()
         )
     );
@@ -2260,6 +2260,72 @@ fn world_cli_manages_map_skills_run_passthrough_and_verify_offline() {
     let verified = run_with(&["world", "verify", "--json"], &env, &dir, terminal());
     assert_eq!(verified.code, 0, "{}", verified.stderr);
     assert!(verified.stdout.contains("\"ok\":true") || verified.stdout.contains("\"ok\": true"), "{}", verified.stdout);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn setup_cli_reports_status_plans_configures_google_decision_and_removes_local_offline() {
+    let dir = scratch();
+    let nobody = refusing();
+    let mut env = scratch_env(&dir, nobody.port);
+    // Keep PATH isolated so local host binaries never interfere with this offline test.
+    env.insert("PATH".into(), dir.join("empty-bin").display().to_string());
+    env.insert("LLAMA_BASE_URL".into(), format!("http://127.0.0.1:{}", nobody.port));
+    env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", nobody.port));
+    env.insert("LITERT_LM_BASE_URL".into(), "off".into());
+
+    // `--status --json` works without ghostd running and emits hardware + recommendations.
+    let status = run_with(&["setup", "--status", "--json"], &env, &dir, terminal());
+    assert_eq!(status.code, 0, "{}", status.stderr);
+    let parsed: Value = serde_json::from_str(&status.stdout).unwrap();
+    assert_eq!(parsed["ready"], false);
+    assert_eq!(parsed["daemonRunning"], false);
+    assert!(parsed["hardware"]["ramGib"].as_f64().is_some());
+    assert!(parsed["recommended"]["decision"]["id"].is_string());
+
+    // `--plan --local --json` previews without writing files.
+    let plan = run_with(&["setup", "--local", "--local-model", "ghost-agent-4b", "--plan", "--json"], &env, &dir, terminal());
+    assert_eq!(plan.code, 0, "{}", plan.stderr);
+    let plan_json: Value = serde_json::from_str(&plan.stdout).unwrap();
+    let steps = plan_json["plan"]["steps"].as_array().unwrap();
+    assert!(steps.iter().any(|s| s["kind"] == "install_local_chat" && s["id"] == "ghost-agent-4b"), "{plan_json}");
+    assert!(!dir.join("config.json").exists(), "--plan must not mutate config");
+
+    // Non-TTY without flags fails with usage exit code 2 (never blocks on stdin).
+    assert_eq!(run_with(&["setup"], &env, &dir, piped("")).code, 2);
+    // Mutually exclusive flags fail with usage exit code 2.
+    assert_eq!(run_with(&["setup", "--remove-local", "--local"], &env, &dir, piped("")).code, 2);
+    assert_eq!(run_with(&["setup", "--mode", "bogus"], &env, &dir, piped("")).code, 2);
+
+    // `--decision google --yes --json` persists `decisionModel` into config.json cleanly.
+    let google = run_with(&["setup", "--decision", "google", "--yes", "--json"], &env, &dir, piped(""));
+    assert_eq!(google.code, 0, "{}", google.stderr);
+    let g_json: Value = serde_json::from_str(&google.stdout).unwrap();
+    assert_eq!(g_json["ok"], true);
+    let saved = std::fs::read_to_string(dir.join("config.json")).unwrap();
+    assert!(saved.contains("google/gemini-decision-2"), "{saved}");
+
+    // `--remove-local --yes --json` removes Ghost-managed units & models dir without touching unmanaged files.
+    let unit_dir = dir.join(".config/systemd/user");
+    let models_dir = dir.join(".local/share/ghost/models/ghost-agent-4b");
+    std::fs::create_dir_all(&unit_dir).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    std::fs::write(unit_dir.join(crate::setup::LOCAL_AGENT_UNIT), format!("{}\n[Unit]\nDescription=Managed\n", crate::setup::MANAGED_UNIT_MARKER))
+        .unwrap();
+    std::fs::write(models_dir.join("dummy.gguf"), "weights").unwrap();
+
+    let rm = run_with(&["setup", "--remove-local", "--yes", "--json"], &env, &dir, piped(""));
+    assert_eq!(rm.code, 0, "{}", rm.stderr);
+    assert!(!unit_dir.join(crate::setup::LOCAL_AGENT_UNIT).exists());
+    assert!(!dir.join(".local/share/ghost/models").exists());
+
+    // Interactive TTY wizard prompts cleanly and cancels without mutating when user answers `n`.
+    let tty_in = Stdin { reader: Box::new(Cursor::new("2\nskip\n2\nn\n".to_string())), is_tty: true };
+    let wiz = run_with_tty(&["setup"], &env, &dir, tty_in);
+    assert_eq!(wiz.code, 0, "{}", wiz.stderr);
+    assert!(wiz.stdout.contains("How should Ghost answer?"), "{}", wiz.stdout);
+    assert!(wiz.stdout.contains("Cancelled."), "{}", wiz.stdout);
 
     std::fs::remove_dir_all(dir).unwrap();
 }

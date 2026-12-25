@@ -1137,9 +1137,7 @@ pub fn answers(model: &Value, machine: Option<&str>) -> String {
             format!("{shown}{detail} answers, a cloud model: every turn leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
-            format!(
-                "No model answers on {place}: sign in to Gemini, Claude, or ChatGPT (`omarchy agent account add agy`, `claude`, or `codex`) or set up a local model (`omarchy models use best text`)."
-            )
+            format!("No model answers on {place}: run `ghost setup` to sign in to Gemini, Claude, or ChatGPT or set up a local model.")
         }
         (_, name) => format!("{}{detail} answers, on {place}.", name.unwrap_or("A local model")),
     }
@@ -1204,8 +1202,7 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
     ctx.emit(&json!({ "models": models }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No models found. Sign in to Gemini, Claude, or ChatGPT (`omarchy agent account add agy`, `claude`, or `codex`) or set up a local model (`omarchy models use best text`).\n"
-                    .to_string(),
+                human: "No models found. Run `ghost setup` to sign in to Gemini, Claude, or ChatGPT or set up a local model.\n".to_string(),
                 quiet: String::new(),
             };
         }
