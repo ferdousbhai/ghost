@@ -115,6 +115,16 @@
       "site": "/algorave"
     },
     {
+      "id": "omashop",
+      "need": "Native shopping app in Blood + Vulkan: 100 vetted animal-free picks from upgraded.living, live Shopify Global Catalog search, and Shop checkout and orders",
+      "name": "Omashop",
+      "source": "https://github.com/ferdousbhai/omashop",
+      "cli": "omashop",
+      "skill": "omashop",
+      "install": "curl -fsSL https://ferdousbhai.com/omashop/install.sh | sudo bash",
+      "site": "/omashop"
+    },
+    {
       "id": "omdrop",
       "need": "AirDrop with nearby Apple devices",
       "name": "Omdrop",
