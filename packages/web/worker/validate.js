@@ -26,12 +26,68 @@ export const ALLOWED_GCP_ZONES = [
   "europe-west4-b",
 ];
 
-/** Prepaid credit packs sold via Stripe Checkout (sizes keep Stripe fixed fees <= 3%). */
-export const CREDIT_PACKS = [
-  { id: "pack_10", label: "$10", cents: 1000, description: "Starter prepaid training credits" },
-  { id: "pack_25", label: "$25", cents: 2500, description: "Standard prepaid training credits" },
-  { id: "pack_100", label: "$100", cents: 10000, description: "Power user prepaid training credits" },
-];
+/** Custom prepaid credit top-up bounds ($5-$500) and quick-fill presets for Stripe Checkout. */
+export const MIN_TOPUP_CENTS = 500;
+export const MAX_TOPUP_CENTS = 50000;
+export const QUICK_TOPUP_DOLLARS = [5, 20, 50];
+
+const LEGACY_PACK_CENTS = {
+  pack_10: 1000,
+  pack_25: 2500,
+  pack_100: 10000,
+};
+
+function parseStrictInt(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) ? value : null;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const n = Number(value.trim());
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
+export function formatTopupLabel(cents) {
+  const n = Math.floor(Number(cents) || 0);
+  return n % 100 === 0 ? `$${n / 100}` : `$${(n / 100).toFixed(2)}`;
+}
+
+/** Validates custom whole-dollar (`amountDollars`), integer-cent (`amountCents`), or legacy `packId` top-up requests. */
+export function parseTopupCents(body) {
+  const minDollars = Math.ceil(MIN_TOPUP_CENTS / 100);
+  const maxDollars = Math.floor(MAX_TOPUP_CENTS / 100);
+  const rangeError = `Enter a whole dollar amount between $${minDollars} and $${maxDollars}.`;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, error: rangeError };
+  }
+  const hasDollars = Object.prototype.hasOwnProperty.call(body, "amountDollars") && body.amountDollars !== undefined;
+  const hasCents = Object.prototype.hasOwnProperty.call(body, "amountCents") && body.amountCents !== undefined;
+  if (hasDollars || hasCents) {
+    let fromDollars = null;
+    if (hasDollars) {
+      const dollars = parseStrictInt(body.amountDollars);
+      if (dollars === null || dollars < minDollars || dollars > maxDollars) {
+        return { ok: false, error: rangeError };
+      }
+      fromDollars = dollars * 100;
+    }
+    let fromCents = null;
+    if (hasCents) {
+      const cents = parseStrictInt(body.amountCents);
+      if (cents === null || cents < MIN_TOPUP_CENTS || cents > MAX_TOPUP_CENTS) {
+        return { ok: false, error: `Amount must be between $${minDollars} and $${maxDollars}.` };
+      }
+      fromCents = cents;
+    }
+    if (fromDollars !== null && fromCents !== null && fromDollars !== fromCents) {
+      return { ok: false, error: "amountDollars and amountCents must match." };
+    }
+    return { ok: true, amountCents: fromDollars ?? fromCents };
+  }
+  if (typeof body.packId === "string" && Object.prototype.hasOwnProperty.call(LEGACY_PACK_CENTS, body.packId)) {
+    return { ok: true, amountCents: LEGACY_PACK_CENTS[body.packId] };
+  }
+  return { ok: false, error: rangeError };
+}
 
 /**
  * Per-1M train token rates calibrated for >=90% gross margin over ephemeral

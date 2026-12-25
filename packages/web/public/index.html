@@ -160,7 +160,7 @@
           </tbody>
         </table>
       </div>
-      <p id="train-billing-foot" class="faint">Prepaid credits ($10, $25, $100) via Stripe. 1M token minimum per run; unused reserve is refunded on settle.</p>
+      <p id="train-billing-foot" class="faint">Prepaid credits from $5 ($5-$500) with a 1M token minimum per run; unused reserve is refunded on settle.</p>
       <div class="train-cta">
         <a id="train-signin" class="pill" href="/auth/google?next=%2F%23%2Ftrain">Sign in with Google</a>
         <a class="pill quiet" href="https://github.com/ferdousbhai/ghost-models" target="_blank" rel="noopener noreferrer">Open-source recipes</a>
@@ -170,12 +170,21 @@
 
     <div id="train-signed-in" hidden>
       <div id="billing-card" class="train-card">
-        <div class="run-head">
+        <div class="billing-head">
           <div>
             <h2>Prepaid credits</h2>
             <div id="billing-balance" class="balance-amount">$0.00</div>
           </div>
-          <div id="billing-packs" class="topup-packs"></div>
+          <form id="billing-topup" class="topup-form" hidden>
+            <div class="topup-controls">
+              <div class="topup-input-wrap">
+                <span class="topup-prefix" aria-hidden="true">$</span>
+                <input id="topup-amount" name="amountDollars" type="number" min="5" max="500" step="1" value="5" inputmode="numeric" aria-label="Top-up amount in USD" required>
+              </div>
+              <button id="topup-submit" class="pill" type="submit">Add $5</button>
+            </div>
+            <div id="topup-quick" class="topup-quick" role="group" aria-label="Quick top-up amounts"></div>
+          </form>
         </div>
         <p id="billing-note" class="faint" role="status"></p>
         <p id="billing-error" class="error" role="status"></p>
@@ -234,6 +243,7 @@
         <p id="train-quote" class="quote-line" hidden></p>
         <div class="train-cta">
           <button id="train-submit" class="pill" type="submit">Launch on Google Cloud L4</button>
+          <button id="train-topup-run" class="pill" type="button" hidden>Top up $5 to run</button>
         </div>
         <p id="train-error" class="error" role="status"></p>
       </form>

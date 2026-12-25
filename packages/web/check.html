@@ -43,7 +43,7 @@ check(scripts.length > 0, "no scripts listed");
 for (const name of scripts) document.write(`<script type="module" src="public/js/${name}"><\/script>`);
 </script>
 <script type="module">
-import { authNoticeFromHash, billingNoticeFromHash, formatUsd, isTrainHash, previewQuote } from "./public/js/account.js";
+import { authNoticeFromHash, billingNoticeFromHash, computeShortfallDollars, formatUsd, isTrainHash, previewQuote } from "./public/js/account.js";
 import { createDraftStore, createScrollGesture, fillGhost, wireCopyButton, wireJumpButton } from "./public/js/app.js";
 import { renderMarkdown } from "./public/js/markdown.js";
 import {
@@ -249,7 +249,8 @@ try {
   check(!/<output[^>]*id="conn-status"[^>]*\bhidden\b/.test(htmlSrc), "conn-status output stays mounted (not hidden attr)");
   check(/<button[^>]*id="jump-bottom"/.test(htmlSrc), "index.html includes #jump-bottom button");
   check(!htmlSrc.includes("train-coming-soon") && !htmlSrc.includes("Coming soon"), "index.html restores live custom training view");
-  check(htmlSrc.includes('id="train-signed-out"') && htmlSrc.includes('id="train-signed-in"') && htmlSrc.includes('id="billing-card"') && htmlSrc.includes('id="train-form"') && htmlSrc.includes('id="keys-card"') && htmlSrc.includes('id="train-runs"'), "index.html mounts full custom training console");
+  check(htmlSrc.includes('id="train-signed-out"') && htmlSrc.includes('id="train-signed-in"') && htmlSrc.includes('id="billing-card"') && htmlSrc.includes('id="billing-topup"') && htmlSrc.includes('id="topup-amount"') && htmlSrc.includes('id="topup-submit"') && htmlSrc.includes('id="topup-quick"') && htmlSrc.includes('id="train-form"') && htmlSrc.includes('id="train-topup-run"') && htmlSrc.includes('id="keys-card"') && htmlSrc.includes('id="train-runs"'), "index.html mounts full custom training console with custom top-up controls");
+  check(htmlSrc.includes("Prepaid credits from $5 ($5-$500)"), "index.html shows $5-$500 custom top-up copy");
   check(!/\bstyle="/.test(htmlSrc), "index.html has zero inline style attributes");
   check(!accountSrc.includes("STRIPE_SECRET_KEY") && !accountSrc.includes("Stripe Checkout not configured yet"), "account.js omits disabled Stripe setup notices");
   check(/@supports\s*\(overflow-anchor:\s*auto\)\s*and\s*\(overflow-clip-margin:\s*1px\)[\s\S]*\.msg[\s\S]*content-visibility:\s*auto[\s\S]*contain-intrinsic-size:\s*auto\s+96px/.test(cssSrc),
@@ -289,6 +290,11 @@ try {
   equal(formatUsd(425), "$4.25", "formatUsd");
   const q = previewQuote({ model: { rateCentsPerM: 400, minCents: 400 }, tier: { multiplier: 1.5 }, shardBytes: 100000, epochs: 3 });
   equal(q.reservedCents, 600, "previewQuote applies 1.5x Dedicated multiplier and minimum");
+  equal(computeShortfallDollars(150, 0), 5, "computeShortfallDollars enforces $5 Stripe minimum");
+  equal(computeShortfallDollars(400, 0), 5, "computeShortfallDollars rounds $4 shortfall up to $5 min");
+  equal(computeShortfallDollars(1850, 200), 17, "computeShortfallDollars ceils fractional dollar shortfall");
+  equal(computeShortfallDollars(400, 400), 0, "computeShortfallDollars returns 0 when balance covers quote");
+  equal(computeShortfallDollars(400, 600), 0, "computeShortfallDollars returns 0 when balance exceeds quote");
 } catch (error) {
   failures.push(`sw.js: ${error.message}`);
 }

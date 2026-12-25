@@ -8,7 +8,17 @@ import { OAUTH_COOKIE, SESSION_COOKIE } from "./auth.js";
 import { verifyStripeSignature } from "./billing.js";
 import { sha256Hex, signGcpJwt, signToken, timingSafeEqual, verifyToken } from "./crypto.js";
 import { handleRequest } from "./index.js";
-import { computeFinalCharge, estimateRunQuote, normalizeHost, sanitizeMachinesPayload, validateTrainingShard } from "./validate.js";
+import {
+  computeFinalCharge,
+  estimateRunQuote,
+  MAX_TOPUP_CENTS,
+  MIN_TOPUP_CENTS,
+  normalizeHost,
+  parseTopupCents,
+  QUICK_TOPUP_DOLLARS,
+  sanitizeMachinesPayload,
+  validateTrainingShard,
+} from "./validate.js";
 
 /** Minimal in-memory D1 + R2 mock covering the exact SQL queries used by the Worker. */
 function makeEnv(extra = {}) {
@@ -472,6 +482,133 @@ test("Google OAuth signup grants $0 free credit, syncs machines, enforces CSRF, 
   assert.equal(after.status, 401);
 });
 
+test("custom top-up validation, GET /api/billing bounds, Stripe Checkout dynamic unit_amount, and exact amount_cents webhook", async () => {
+  assert.equal(MIN_TOPUP_CENTS, 500);
+  assert.equal(MAX_TOPUP_CENTS, 50000);
+  assert.deepEqual(QUICK_TOPUP_DOLLARS, [5, 20, 50]);
+
+  assert.deepEqual(parseTopupCents({ amountDollars: 5 }), { ok: true, amountCents: 500 });
+  assert.deepEqual(parseTopupCents({ amountDollars: 17 }), { ok: true, amountCents: 1700 });
+  assert.deepEqual(parseTopupCents({ amountDollars: 500 }), { ok: true, amountCents: 50000 });
+  assert.deepEqual(parseTopupCents({ amountCents: 2500 }), { ok: true, amountCents: 2500 });
+  assert.deepEqual(parseTopupCents({ packId: "pack_10" }), { ok: true, amountCents: 1000 });
+  assert.equal(parseTopupCents({ amountDollars: 4 }).ok, false);
+  assert.equal(parseTopupCents({ amountDollars: 501 }).ok, false);
+  assert.equal(parseTopupCents({ amountDollars: 12.5 }).ok, false);
+  assert.equal(parseTopupCents({ amountDollars: Number.NaN }).ok, false);
+  assert.equal(parseTopupCents({ amountCents: 499 }).ok, false);
+  assert.equal(parseTopupCents({ amountCents: 50001 }).ok, false);
+  assert.equal(parseTopupCents({ amountCents: 1000.5 }).ok, false);
+  assert.equal(parseTopupCents({ packId: "pack_999" }).ok, false);
+
+  const env = makeEnv();
+  const rawSess = "topup_session_0123456789abcdefghijklmnopqrstuvwxyz";
+  env._store.users.set("usr_topup", { id: "usr_topup", google_sub: "sub-topup", email: "topup@example.com", name: "Topup", credit_cents: 0 });
+  env._store.sessions.set(await sha256Hex(rawSess), { id_hash: await sha256Hex(rawSess), user_id: "usr_topup", expires_at: Date.now() + 60_000 });
+
+  const billingRes = await handleRequest(
+    new Request("https://summonghost.com/api/billing", { headers: { cookie: `${SESSION_COOKIE}=${rawSess}` } }),
+    env,
+  );
+  assert.equal(billingRes.status, 200);
+  const billingData = await billingRes.json();
+  assert.equal(billingData.minTopupCents, 500);
+  assert.equal(billingData.maxTopupCents, 50000);
+  assert.deepEqual(billingData.quickTopupDollars, [5, 20, 50]);
+
+  const meRes = await handleRequest(
+    new Request("https://summonghost.com/api/me", { headers: { cookie: `${SESSION_COOKIE}=${rawSess}` } }),
+    env,
+  );
+  const meData = await meRes.json();
+  assert.equal(meData.minTopupCents, 500);
+  assert.equal(meData.maxTopupCents, 50000);
+  assert.deepEqual(meData.quickTopupDollars, [5, 20, 50]);
+
+  // Valid custom amounts: $5, $17, $500, plus integer amountCents and legacy packId
+  for (const [payload, expectedCents, expectedLabel] of [
+    [{ amountDollars: 5 }, 500, "$5"],
+    [{ amountDollars: 17 }, 1700, "$17"],
+    [{ amountDollars: 500 }, 50000, "$500"],
+    [{ amountCents: 1700 }, 1700, "$17"],
+    [{ packId: "pack_25" }, 2500, "$25"],
+  ]) {
+    let seenBody = null;
+    const res = await handleRequest(
+      new Request("https://summonghost.com/api/billing/checkout", {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com", "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      {},
+      async (url, init) => {
+        assert.ok(String(url).includes("api.stripe.com/v1/checkout/sessions"));
+        seenBody = new URLSearchParams(init.body.toString());
+        return new Response(JSON.stringify({ id: `cs_${expectedCents}`, url: `https://checkout.stripe.com/c/pay/cs_${expectedCents}` }), { status: 200 });
+      },
+    );
+    assert.equal(res.status, 200, `accepted ${JSON.stringify(payload)}`);
+    const data = await res.json();
+    assert.equal(data.amountCents, expectedCents);
+    assert.equal(seenBody.get("line_items[0][price_data][unit_amount]"), String(expectedCents));
+    assert.equal(seenBody.get("line_items[0][price_data][product_data][name]"), `Ghost Training Credits (${expectedLabel})`);
+    assert.equal(seenBody.get("metadata[user_id]"), "usr_topup");
+    assert.equal(seenBody.get("metadata[amount_cents]"), String(expectedCents));
+    assert.equal(seenBody.get("payment_intent_data[metadata][user_id]"), "usr_topup");
+    assert.equal(seenBody.get("payment_intent_data[metadata][amount_cents]"), String(expectedCents));
+  }
+
+  // Invalid amounts rejected with 400 before calling Stripe
+  for (const badBody of [
+    JSON.stringify({ amountDollars: 4 }),
+    JSON.stringify({ amountDollars: 501 }),
+    JSON.stringify({ amountDollars: 12.5 }),
+    JSON.stringify({ amountDollars: "NaN" }),
+    JSON.stringify({ amountDollars: null }),
+    JSON.stringify({ amountCents: 400 }),
+    JSON.stringify({ amountCents: 50001 }),
+    JSON.stringify({ amountCents: 1700.5 }),
+    JSON.stringify({ amountDollars: 10, amountCents: 2000 }),
+    JSON.stringify({ packId: "pack_unknown" }),
+    JSON.stringify({}),
+    "not-json",
+  ]) {
+    const res = await handleRequest(
+      new Request("https://summonghost.com/api/billing/checkout", {
+        method: "POST",
+        headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com", "content-type": "application/json" },
+        body: badBody,
+      }),
+      env,
+      {},
+      async () => { throw new Error("Stripe must not be called for invalid checkout amount"); },
+    );
+    assert.equal(res.status, 400, `rejected ${badBody}`);
+  }
+
+  // Webhook credits exact metadata.amount_cents (e.g. $17 = 1700 cents) idempotently
+  const whPayload = JSON.stringify({
+    id: "evt_custom_17",
+    type: "checkout.session.completed",
+    data: { object: { id: "cs_custom_17", payment_status: "paid", client_reference_id: "usr_topup", metadata: { user_id: "usr_topup", amount_cents: "1700" } } },
+  });
+  const sig = await signStripeHeader(env.STRIPE_WEBHOOK_SECRET, whPayload);
+  for (let i = 0; i < 2; i++) {
+    const whRes = await handleRequest(
+      new Request("https://summonghost.com/api/billing/webhook", {
+        method: "POST",
+        headers: { "stripe-signature": sig },
+        body: whPayload,
+      }),
+      env,
+    );
+    assert.equal(whRes.status, 200);
+  }
+  assert.equal(env._store.users.get("usr_topup").credit_cents, 1700);
+  assert.equal(env._store.ledger.at(-1).note, "Stripe credit top-up ($17)");
+});
+
 test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, reserve/settle, and LoRA checkpoint resume", async () => {
   const saJson = await makeFakeSaJson();
   const env = makeEnv({ GCP_SERVICE_ACCOUNT_JSON: saJson });
@@ -493,18 +630,21 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
   assert.equal(deniedBody.error.code, "insufficient_credits");
   assert.equal(env._store.r2.size, 0, "zero R2 writes for unpaid request");
 
-  // 2. User creates Stripe Checkout session for $10 pack
+  // 2. User creates Stripe Checkout session for custom $10 top-up
   const checkoutRes = await handleRequest(
     new Request("https://summonghost.com/api/billing/checkout", {
       method: "POST",
       headers: { cookie: `${SESSION_COOKIE}=${rawSess}`, origin: "https://summonghost.com", "content-type": "application/json" },
-      body: JSON.stringify({ packId: "pack_10" }),
+      body: JSON.stringify({ amountDollars: 10 }),
     }),
     env,
     {},
     async (url, init) => {
       assert.ok(String(url).includes("api.stripe.com/v1/checkout/sessions"));
       assert.equal(init.method, "POST");
+      const params = new URLSearchParams(init.body.toString());
+      assert.equal(params.get("line_items[0][price_data][unit_amount]"), "1000");
+      assert.equal(params.get("metadata[amount_cents]"), "1000");
       return new Response(JSON.stringify({ id: "cs_test_123", url: "https://checkout.stripe.com/c/pay/cs_test_123" }), { status: 200 });
     },
   );
@@ -515,7 +655,7 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
   const webhookPayload = JSON.stringify({
     id: "evt_1",
     type: "checkout.session.completed",
-    data: { object: { id: "cs_test_123", payment_status: "paid", client_reference_id: "usr_buyer", metadata: { user_id: "usr_buyer", pack_id: "pack_10", credit_cents: "1000" } } },
+    data: { object: { id: "cs_test_123", payment_status: "paid", client_reference_id: "usr_buyer", metadata: { user_id: "usr_buyer", amount_cents: "1000" } } },
   });
   const badSigRes = await handleRequest(
     new Request("https://summonghost.com/api/billing/webhook", {

@@ -43,7 +43,9 @@ let state = {
   allowedZones: [],
   models: [],
   gpuTiers: [],
-  creditPacks: [],
+  minTopupCents: 500,
+  maxTopupCents: 50000,
+  quickTopupDollars: [5, 20, 50],
   ledger: [],
   keys: [],
   runs: [],
@@ -91,6 +93,70 @@ export function formatUsd(cents) {
   const n = Number(cents) || 0;
   const sign = n < 0 ? "-" : "";
   return `${sign}$${(Math.abs(n) / 100).toFixed(2)}`;
+}
+
+/** Computes minimum whole-dollar Stripe top-up needed to cover a run quote shortfall. */
+export function computeShortfallDollars(quoteCents, balanceCents, minCents = 500, maxCents = 50000) {
+  const diff = Math.max(0, (Number(quoteCents) || 0) - (Number(balanceCents) || 0));
+  if (diff <= 0) return 0;
+  const minDollars = Math.ceil((Number(minCents) || 500) / 100);
+  const maxDollars = Math.floor((Number(maxCents) || 50000) / 100);
+  return Math.min(maxDollars, Math.max(minDollars, Math.ceil(diff / 100)));
+}
+
+function parseTopupInput(raw, minDollars, maxDollars) {
+  const trimmed = String(raw ?? "").trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < minDollars || n > maxDollars) return null;
+  return n;
+}
+
+function syncTopupUi() {
+  const input = $("topup-amount");
+  const submitBtn = $("topup-submit");
+  const quickEl = $("topup-quick");
+  if (!input || !submitBtn) return;
+  const minDollars = Math.ceil((state.minTopupCents || 500) / 100);
+  const maxDollars = Math.floor((state.maxTopupCents || 50000) / 100);
+  input.min = String(minDollars);
+  input.max = String(maxDollars);
+  const valid = parseTopupInput(input.value, minDollars, maxDollars);
+  submitBtn.textContent = valid ? `Add $${valid}` : "Add credits";
+  if (quickEl) {
+    for (const chip of quickEl.querySelectorAll(".quick-chip")) {
+      const active = valid !== null && Number(chip.dataset.dollars) === valid;
+      chip.classList.toggle("active", active);
+      chip.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+}
+
+async function startTopupCheckout(rawDollars, triggerBtn, errorEl) {
+  const minDollars = Math.ceil((state.minTopupCents || 500) / 100);
+  const maxDollars = Math.floor((state.maxTopupCents || 50000) / 100);
+  const amountDollars = parseTopupInput(rawDollars, minDollars, maxDollars);
+  if (errorEl) errorEl.textContent = "";
+  if (!amountDollars) {
+    if (errorEl) errorEl.textContent = `Enter a whole dollar amount between $${minDollars} and $${maxDollars}.`;
+    return;
+  }
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const res = await fetchJson("/api/billing/checkout", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ amountDollars }),
+    });
+    if (res.url) {
+      location.assign(res.url);
+      return;
+    }
+    if (triggerBtn) triggerBtn.disabled = false;
+  } catch (err) {
+    if (errorEl) errorEl.textContent = err.message;
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
 }
 
 /** Client-side mirror of Worker token pricing quote (used for instant UI preview). */
@@ -197,39 +263,39 @@ function renderAccountChrome() {
 
 function renderBilling() {
   const balEl = $("billing-balance");
-  const packsEl = $("billing-packs");
+  const topupForm = $("billing-topup");
+  const quickEl = $("topup-quick");
   const noteEl = $("billing-note");
   const ledgerEl = $("billing-ledger");
-  if (!balEl || !packsEl) return;
+  if (!balEl || !topupForm) return;
 
   balEl.textContent = state.isHouse
     ? `${formatUsd(state.creditCents)} (House)`
     : formatUsd(state.creditCents);
 
-  packsEl.replaceChildren();
-  packsEl.hidden = !state.stripeConfigured;
+  topupForm.hidden = !state.stripeConfigured;
   if (state.stripeConfigured) {
-    for (const pack of state.creditPacks) {
-      const btn = el("button", "pack-btn", `+${pack.label}`);
-      btn.type = "button";
-      btn.title = `Add ${pack.label} via Stripe Checkout`;
-      btn.onclick = async () => {
-        $("billing-error").textContent = "";
-        btn.disabled = true;
-        try {
-          const res = await fetchJson("/api/billing/checkout", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ packId: pack.id }),
-          });
-          if (res.url) location.assign(res.url);
-        } catch (err) {
-          $("billing-error").textContent = err.message;
-          btn.disabled = false;
+    if (quickEl) {
+      const presets = state.quickTopupDollars.length ? state.quickTopupDollars : [5, 20, 50];
+      const key = presets.join(",");
+      if (quickEl.dataset.rendered !== key) {
+        quickEl.replaceChildren();
+        for (const dollars of presets) {
+          const btn = el("button", "quick-chip", `$${dollars}`);
+          btn.type = "button";
+          btn.dataset.dollars = String(dollars);
+          btn.onclick = () => {
+            const input = $("topup-amount");
+            if (input) input.value = String(dollars);
+            if ($("billing-error")) $("billing-error").textContent = "";
+            syncTopupUi();
+          };
+          quickEl.append(btn);
         }
-      };
-      packsEl.append(btn);
+        quickEl.dataset.rendered = key;
+      }
     }
+    syncTopupUi();
   }
 
   if (noteEl) {
@@ -272,6 +338,8 @@ function updateQuotePreview() {
   const modelSel = $("train-model");
   const tierSel = $("train-tier");
   const epochsSel = $("train-epochs");
+  const submitBtn = $("train-submit");
+  const topupRunBtn = $("train-topup-run");
   if (!quoteEl || !modelSel) return;
 
   const model = state.models.find((m) => m.id === modelSel.value);
@@ -282,6 +350,25 @@ function updateQuotePreview() {
     shardBytes: state.lastShardBytes,
     epochs: Number(epochsSel?.value || 3),
   });
+  const minReserveCents = model
+    ? Math.round((Number(model.minCents) || 150) * (Number(tier?.multiplier) || 1))
+    : 0;
+  const requiredCents = quote ? quote.reservedCents : minReserveCents;
+  const shortfallDollars = (!state.isHouse && state.stripeConfigured && requiredCents > 0 && state.creditCents < requiredCents)
+    ? computeShortfallDollars(requiredCents, state.creditCents, state.minTopupCents, state.maxTopupCents)
+    : 0;
+
+  if (submitBtn && topupRunBtn) {
+    submitBtn.hidden = shortfallDollars > 0;
+    topupRunBtn.hidden = shortfallDollars <= 0;
+    if (shortfallDollars > 0) {
+      topupRunBtn.textContent = `Top up $${shortfallDollars} to run`;
+      topupRunBtn.dataset.dollars = String(shortfallDollars);
+    } else {
+      topupRunBtn.dataset.dollars = "";
+    }
+  }
+
   if (!quote) {
     quoteEl.hidden = true;
     return;
@@ -292,8 +379,7 @@ function updateQuotePreview() {
   if (state.isHouse) {
     quoteEl.textContent = `Est. ~${formatTokens(quote.estimatedTokens)} · Retail value ${formatUsd(quote.reservedCents)} (House billing)`;
   } else if (short) {
-    const suffix = state.stripeConfigured ? " (top up credits above)" : "";
-    quoteEl.textContent = `Est. ~${formatTokens(quote.estimatedTokens)} · Reserve ${formatUsd(quote.reservedCents)} · Short ${formatUsd(quote.reservedCents - state.creditCents)}${suffix}`;
+    quoteEl.textContent = `Est. ~${formatTokens(quote.estimatedTokens)} · Reserve ${formatUsd(quote.reservedCents)} · Short ${formatUsd(quote.reservedCents - state.creditCents)}`;
   } else {
     quoteEl.textContent = `Est. ~${formatTokens(quote.estimatedTokens)} · Reserve ${formatUsd(quote.reservedCents)} (${formatUsd(quote.rateCentsPerM)}/1M tok) · Unused refunded on settle`;
   }
@@ -578,8 +664,8 @@ export function renderTrainView() {
     if (signInBtn) signInBtn.hidden = state.loaded && !state.authConfigured;
     if (billingFoot && state.loaded) {
       billingFoot.textContent = state.stripeConfigured
-        ? "Prepaid credits ($10, $25, $100) via Stripe. 1M token minimum per run; unused reserve is refunded on settle."
-        : "Prepaid credits ($10, $25, $100) with a 1M token minimum per run; unused reserve is refunded on settle. Card top-ups via Stripe are activating shortly.";
+        ? "Prepaid credits from $5 ($5-$500) with a 1M token minimum per run; unused reserve is refunded on settle."
+        : "Prepaid credits from $5 ($5-$500) with a 1M token minimum per run; unused reserve is refunded on settle. Card top-ups via Stripe are activating shortly.";
     }
     if (authNote) {
       authNote.textContent = hashNotice
@@ -604,7 +690,11 @@ export async function loadBilling() {
   state.creditCents = Number(data?.creditCents) || 0;
   state.isHouse = Boolean(data?.isHouse);
   state.stripeConfigured = Boolean(data?.stripeConfigured);
-  state.creditPacks = Array.isArray(data?.packs) ? data.packs : state.creditPacks;
+  state.minTopupCents = Number(data?.minTopupCents) || state.minTopupCents;
+  state.maxTopupCents = Number(data?.maxTopupCents) || state.maxTopupCents;
+  state.quickTopupDollars = Array.isArray(data?.quickTopupDollars) && data.quickTopupDollars.length
+    ? data.quickTopupDollars
+    : state.quickTopupDollars;
   state.ledger = Array.isArray(data?.ledger) ? data.ledger : [];
   renderTrainView();
   return data;
@@ -675,7 +765,11 @@ export async function refreshAccount() {
       allowedZones: Array.isArray(me.allowedZones) ? me.allowedZones : [],
       models: Array.isArray(me.models) ? me.models : [],
       gpuTiers: Array.isArray(me.gpuTiers) ? me.gpuTiers : [],
-      creditPacks: Array.isArray(me.creditPacks) ? me.creditPacks : [],
+      minTopupCents: Number(me.minTopupCents) || 500,
+      maxTopupCents: Number(me.maxTopupCents) || 50000,
+      quickTopupDollars: Array.isArray(me.quickTopupDollars) && me.quickTopupDollars.length
+        ? me.quickTopupDollars
+        : [5, 20, 50],
     };
   } catch {
     state.loaded = true;
@@ -721,6 +815,29 @@ export function initAccount({ onRemoteMachines, onStateChange } = {}) {
   if (refreshBtn) {
     refreshBtn.onclick = () => Promise.all([loadBilling(), loadKeys(), loadRuns()])
       .catch((err) => { $("train-error").textContent = err.message; });
+  }
+
+  const topupInput = $("topup-amount");
+  if (topupInput) {
+    topupInput.oninput = () => {
+      if ($("billing-error")) $("billing-error").textContent = "";
+      syncTopupUi();
+    };
+  }
+
+  const topupForm = $("billing-topup");
+  if (topupForm) {
+    topupForm.onsubmit = async (event) => {
+      event.preventDefault();
+      await startTopupCheckout($("topup-amount")?.value, $("topup-submit"), $("billing-error"));
+    };
+  }
+
+  const topupRunBtn = $("train-topup-run");
+  if (topupRunBtn) {
+    topupRunBtn.onclick = async () => {
+      await startTopupCheckout(topupRunBtn.dataset.dollars, topupRunBtn, $("train-error"));
+    };
   }
 
   const modelSel = $("train-model");
@@ -786,6 +903,7 @@ export function initAccount({ onRemoteMachines, onStateChange } = {}) {
       event.preventDefault();
       const errEl = $("train-error");
       const submitBtn = $("train-submit");
+      if (submitBtn?.hidden) return;
       errEl.textContent = "";
       const file = $("train-shard")?.files?.[0];
       if (!file) {
@@ -812,6 +930,10 @@ export function initAccount({ onRemoteMachines, onStateChange } = {}) {
         await Promise.all([loadBilling(), loadRuns()]);
       } catch (err) {
         errEl.textContent = err.message;
+        if (err.code === "insufficient_credits" && typeof err.body?.balanceCents === "number") {
+          state.creditCents = err.body.balanceCents;
+          renderTrainView();
+        }
       } finally {
         submitBtn.disabled = false;
       }

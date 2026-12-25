@@ -10,7 +10,14 @@
  */
 import { apiError, assertSameOriginIfCookie, isHouseUser, json } from "./auth.js";
 import { randomHex, timingSafeEqual } from "./crypto.js";
-import { computeFinalCharge, CREDIT_PACKS } from "./validate.js";
+import {
+  computeFinalCharge,
+  formatTopupLabel,
+  MAX_TOPUP_CENTS,
+  MIN_TOPUP_CENTS,
+  parseTopupCents,
+  QUICK_TOPUP_DOLLARS,
+} from "./validate.js";
 
 const STRIPE_API = "https://api.stripe.com/v1";
 const WEBHOOK_TOLERANCE_SEC = 300;
@@ -152,7 +159,9 @@ export async function handleGetBilling(user, env) {
     creditCents: balanceCents,
     isHouse: isHouseUser(env, user),
     stripeConfigured: isStripeConfigured(env),
-    packs: CREDIT_PACKS,
+    minTopupCents: MIN_TOPUP_CENTS,
+    maxTopupCents: MAX_TOPUP_CENTS,
+    quickTopupDollars: QUICK_TOPUP_DOLLARS,
     ledger: (res?.results || []).map((r) => ({
       id: r.id,
       kind: r.kind,
@@ -171,12 +180,16 @@ export async function handleCreateCheckout(request, user, env, fetchImpl = fetch
   if (!env?.STRIPE_SECRET_KEY) {
     return apiError(503, "stripe_unconfigured", "Stripe Checkout is not active yet. Check back shortly.");
   }
-  let body = {};
-  try { body = await request.json(); } catch {}
-  const pack = CREDIT_PACKS.find((p) => p.id === body?.packId);
-  if (!pack) {
-    return apiError(400, "invalid_pack", `Choose one of: ${CREDIT_PACKS.map((p) => p.id).join(", ")}.`);
+  let body;
+  try { body = await request.json(); } catch {
+    return apiError(400, "invalid_json", "Request body must be JSON.");
   }
+  const parsed = parseTopupCents(body);
+  if (!parsed.ok) {
+    return apiError(400, "invalid_amount", parsed.error);
+  }
+  const amountCents = parsed.amountCents;
+  const label = formatTopupLabel(amountCents);
 
   const origin = new URL(request.url).origin;
   const params = new URLSearchParams({
@@ -186,13 +199,15 @@ export async function handleCreateCheckout(request, user, env, fetchImpl = fetch
     success_url: `${origin}/#/train?billing=success`,
     cancel_url: `${origin}/#/train?billing=cancelled`,
     "line_items[0][price_data][currency]": "usd",
-    "line_items[0][price_data][unit_amount]": String(pack.cents),
-    "line_items[0][price_data][product_data][name]": `SummonGhost Training Credits (${pack.label})`,
+    "line_items[0][price_data][unit_amount]": String(amountCents),
+    "line_items[0][price_data][product_data][name]": `Ghost Training Credits (${label})`,
     "line_items[0][price_data][product_data][description]": "Prepaid token credits for Ghost LoRA training on Google Cloud L4 GPUs.",
     "line_items[0][quantity]": "1",
     "metadata[user_id]": user.id,
-    "metadata[pack_id]": pack.id,
-    "metadata[credit_cents]": String(pack.cents),
+    "metadata[amount_cents]": String(amountCents),
+    "metadata[credit_cents]": String(amountCents),
+    "payment_intent_data[metadata][user_id]": user.id,
+    "payment_intent_data[metadata][amount_cents]": String(amountCents),
   });
 
   const stripeRes = await fetchImpl(`${STRIPE_API}/checkout/sessions`, {
@@ -207,7 +222,7 @@ export async function handleCreateCheckout(request, user, env, fetchImpl = fetch
   if (!stripeRes.ok || !data?.url) {
     return apiError(502, "stripe_error", data?.error?.message || "Could not start Stripe Checkout.");
   }
-  return json({ url: data.url, sessionId: data.id });
+  return json({ url: data.url, sessionId: data.id, amountCents });
 }
 
 export async function handleStripeWebhook(request, env) {
@@ -228,17 +243,16 @@ export async function handleStripeWebhook(request, env) {
     const sess = event.data?.object;
     if (sess?.payment_status === "paid") {
       const userId = String(sess.metadata?.user_id || sess.client_reference_id || "");
-      const creditCents = Number(sess.metadata?.credit_cents || sess.amount_total || 0);
-      const packId = String(sess.metadata?.pack_id || "topup");
-      if (userId && creditCents > 0) {
+      const amountCents = Math.floor(Number(sess.metadata?.amount_cents || sess.metadata?.credit_cents || sess.amount_total || 0));
+      if (userId && Number.isSafeInteger(amountCents) && amountCents > 0) {
         const userExists = await env.DB.prepare("SELECT id FROM users WHERE id = ?1").bind(userId).first();
         if (userExists) {
           await addCredits(env, {
             userId,
-            amountCents: creditCents,
+            amountCents,
             kind: "topup",
             externalRef: `stripe:${sess.id}`,
-            note: `Stripe credit top-up (${packId})`,
+            note: `Stripe credit top-up (${formatTopupLabel(amountCents)})`,
           });
         }
       }

@@ -16,7 +16,14 @@ import {
   verifyToken,
 } from "./crypto.js";
 import { getApiKeyUser } from "./keys.js";
-import { ALLOWED_GCP_ZONES, CREDIT_PACKS, GPU_TIERS, MODELS } from "./validate.js";
+import {
+  ALLOWED_GCP_ZONES,
+  GPU_TIERS,
+  MAX_TOPUP_CENTS,
+  MIN_TOPUP_CENTS,
+  MODELS,
+  QUICK_TOPUP_DOLLARS,
+} from "./validate.js";
 
 export const OAUTH_COOKIE = "__Host-sg_oauth";
 export const SESSION_COOKIE = "__Host-sg_session";
@@ -270,6 +277,8 @@ export async function handleMe(request, env) {
     allowedZones: ALLOWED_GCP_ZONES,
     models: Object.values(MODELS),
     gpuTiers: Object.values(GPU_TIERS),
-    creditPacks: CREDIT_PACKS,
+    minTopupCents: MIN_TOPUP_CENTS,
+    maxTopupCents: MAX_TOPUP_CENTS,
+    quickTopupDollars: QUICK_TOPUP_DOLLARS,
   });
 }
