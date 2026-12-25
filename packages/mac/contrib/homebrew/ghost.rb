@@ -3,7 +3,7 @@
 # Release maintainer: set `version` to the GitHub release tag (without leading `v`)
 # and `sha256` to the `ghost-macos-arm64.tar.gz` digest from that release's SHA256SUMS.
 cask "ghost" do
-  version "0.30.2"
+  version "0.30.3"
   sha256 "REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS"
 
   url "https://github.com/ferdousbhai/ghost/releases/download/v#{version}/ghost-macos-arm64.tar.gz",
