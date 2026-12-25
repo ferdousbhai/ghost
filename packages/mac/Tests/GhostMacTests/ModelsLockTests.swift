@@ -140,7 +140,7 @@ final class ModelsLockTests: XCTestCase {
         url = "https://huggingface.co/ferdous/ghost-agent-e2b-litertlm/resolve/\(commit)/ghost-agent-e2b.litertlm"
         sha256 = "\(sha)"
         bytes = 3_200_000_000
-        license = "Gemma Terms of Use"
+        license = "Apache-2.0"
         gated = false
         """
 

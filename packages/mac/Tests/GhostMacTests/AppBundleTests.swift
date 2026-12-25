@@ -152,6 +152,7 @@ final class AppBundleTests: XCTestCase {
         XCTAssertTrue(report.info.isUIElement)
         XCTAssertEqual(report.litertBackend, "npu")
         XCTAssertEqual(report.litertMaxNumTokens, 16384)
+        XCTAssertTrue(report.litertThinking)
         XCTAssertEqual(report.modelsLockCount, 0)
         XCTAssertEqual(report.runtimeLock.litertLMNightlyVersion, "0.21.0.dev20261217")
         XCTAssertEqual(report.runtimeLock.appleCoreAINightlyVersion, "2.6.0.dev20261218")
@@ -185,6 +186,18 @@ final class AppBundleTests: XCTestCase {
         let sumsText = try String(contentsOf: sumsURL, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertEqual(sumsText, "\(expectedHash)  ghost-macos-arm64.tar.gz")
+
+        // Tampering bundled litert-lm.config.json with thinking=false fails validation.
+        let litertCfgURL = bundleURL.appendingPathComponent("Contents/Resources/litert-lm.config.json")
+        let savedCfgData = try Data(contentsOf: litertCfgURL)
+        try LaunchdPlists.litertLMConfigJSON(backend: "npu", maxNumTokens: 16384, thinking: false)
+            .write(to: litertCfgURL)
+        XCTAssertThrowsError(try AppBundleValidator.validateAppBundle(at: bundleURL)) { error in
+            guard case AppBundleValidationError.invalidConfig = error else {
+                return XCTFail("Expected invalidConfig when thinking=false, got \(error)")
+            }
+        }
+        try savedCfgData.write(to: litertCfgURL)
 
         // Tampering bundled litert-lm.plist with --backend or wildcard host fails validation.
         let litertPlistURL = bundleURL.appendingPathComponent("Contents/Library/LaunchAgents/com.ferdousbhai.litert-lm.plist")

@@ -19,12 +19,12 @@ final class LaunchdPlistsTests: XCTestCase {
         XCTAssertFalse(litertReport.programArguments.contains("--backend"))
         XCTAssertFalse(litertReport.programArguments.contains("0.0.0.0"))
 
-        let cfgData = try LaunchdPlists.litertLMConfigJSON(backend: "npu", maxNumTokens: 16384, thinking: false)
+        let cfgData = try LaunchdPlists.litertLMConfigJSON(backend: "npu", maxNumTokens: 16384)
         let cfgObj = try XCTUnwrap(JSONSerialization.jsonObject(with: cfgData) as? [String: Any])
         let defObj = try XCTUnwrap(cfgObj["default"] as? [String: Any])
         XCTAssertEqual(defObj["backend"] as? String, "npu")
         XCTAssertEqual(defObj["max_num_tokens"] as? Int, 16384)
-        XCTAssertEqual(defObj["thinking"] as? Bool, false)
+        XCTAssertEqual(defObj["thinking"] as? Bool, true)
 
         let reviewData = try LaunchdPlists.ghostReviewPlist()
         let reviewReport = try LaunchdPlists.validate(data: reviewData)
@@ -137,6 +137,7 @@ final class LaunchdPlistsTests: XCTestCase {
         let defObj = try XCTUnwrap(cfgObj["default"] as? [String: Any])
         XCTAssertEqual(defObj["backend"] as? String, "npu")
         XCTAssertEqual(defObj["max_num_tokens"] as? Int, 16384)
+        XCTAssertEqual(defObj["thinking"] as? Bool, true)
     }
 
     func testBundleProgramValidationAcceptsRelativeContentsPathAndRejectsTraversal() throws {

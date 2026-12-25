@@ -61,6 +61,7 @@ public struct AppBundleReport: Equatable, Sendable {
     public let launchAgents: [String: LaunchdPlistReport]
     public let litertBackend: String
     public let litertMaxNumTokens: Int
+    public let litertThinking: Bool
     public let modelsLockCount: Int
     public let runtimeLock: RuntimeLockConfig
 }
@@ -240,7 +241,7 @@ public enum AppBundleValidator {
         guard fileManager.fileExists(atPath: configURL.path) else {
             throw AppBundleValidationError.missingFile("Contents/Resources/litert-lm.config.json")
         }
-        let (backend, maxTokens) = try validateLiteRTConfig(data: try Data(contentsOf: configURL))
+        let (backend, maxTokens, thinking) = try validateLiteRTConfig(data: try Data(contentsOf: configURL))
 
         let modelsLockURL = bundleURL.appendingPathComponent("Contents/Resources/models.lock")
         guard fileManager.fileExists(atPath: modelsLockURL.path) else {
@@ -325,6 +326,7 @@ public enum AppBundleValidator {
             launchAgents: agents,
             litertBackend: backend,
             litertMaxNumTokens: maxTokens,
+            litertThinking: thinking,
             modelsLockCount: parsedModels.count,
             runtimeLock: runtimeLock
         )
@@ -372,7 +374,7 @@ public enum AppBundleValidator {
         return true
     }
 
-    private static func validateLiteRTConfig(data: Data) throws -> (String, Int) {
+    private static func validateLiteRTConfig(data: Data) throws -> (String, Int, Bool) {
         let parsed: Any
         do {
             parsed = try JSONSerialization.jsonObject(with: data, options: [])
@@ -389,7 +391,10 @@ public enum AppBundleValidator {
         else {
             throw AppBundleValidationError.invalidConfig("litert-lm.config.json must define default.backend and positive default.max_num_tokens.")
         }
-        return (backend.lowercased(), maxTokensNum.intValue)
+        guard strictBool(forKey: "thinking", in: defaults) == true else {
+            throw AppBundleValidationError.invalidConfig("litert-lm.config.json must set default.thinking = true (disabling thinking causes safety regressions on Gemma 4 E2B).")
+        }
+        return (backend.lowercased(), maxTokensNum.intValue, true)
     }
 
     private static func isValidSemver(_ raw: String) -> Bool {

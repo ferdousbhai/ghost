@@ -15,5 +15,5 @@
 # url = "https://huggingface.co/ferdous/ghost-agent-e2b-litertlm/resolve/<40-hex-commit-sha>/ghost-agent-e2b.litertlm"
 # sha256 = "<64-hex-sha256>"
 # bytes = 3200000000
-# license = "Gemma Terms of Use"
+# license = "Apache-2.0"
 # gated = false

@@ -83,10 +83,11 @@ public enum LaunchdPlists {
     }
 
     /// Generates a `~/.litert-lm/config.json` payload matching `litert-lm` 0.21+ `config_schema.json`.
+    /// Defaults `thinking` to `true` (disabling thinking causes safety regressions and tool loops on Gemma 4 E2B).
     public static func litertLMConfigJSON(
         backend: String = "npu",
         maxNumTokens: Int = 16384,
-        thinking: Bool = false,
+        thinking: Bool = true,
         enableMetalResidencySet: Bool? = nil
     ) throws -> Data {
         let normalized = backend.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
