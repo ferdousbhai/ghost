@@ -124,8 +124,15 @@ final class ModelsLockTests: XCTestCase {
         let lockURL = macRootURL.appendingPathComponent("Resources/models.lock")
         XCTAssertTrue(FileManager.default.fileExists(atPath: lockURL.path))
         let entries = try ModelsLockParser.parse(fileURL: lockURL)
-        // Checked-in template has zero unverified placeholder entries until final HF SHA is published.
-        XCTAssertEqual(entries, [])
+        XCTAssertEqual(entries.count, 1)
+        let entry = try XCTUnwrap(entries.first)
+        XCTAssertEqual(entry.id, "ghost-agent-e2b")
+        XCTAssertEqual(entry.dest, "ghost-agent-e2b.litertlm")
+        XCTAssertTrue(entry.url.contains("47eef18c3e47d5a949bd285c4db847263ab647ff"))
+        XCTAssertEqual(entry.sha256, "e626b6ecb6c51827291435fd92a45a3a7abee4348d2ca224e80d141bf8f6f716")
+        XCTAssertEqual(entry.bytes, 3_336_781_824)
+        XCTAssertEqual(entry.license, "Apache-2.0")
+        XCTAssertFalse(entry.gated)
     }
 
     func testModelsLockParserValidatesCommitPinAndRejectsFloatingRefs() throws {

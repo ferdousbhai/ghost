@@ -137,21 +137,32 @@ pub const GHOST_AGENT_E4B: PinnedModel = PinnedModel {
 
 /// Gemma 4 E2B local assistant (`ferdous/ghost-agent-e2b-GGUF` for Linux/llama.cpp;
 /// `ferdous/ghost-agent-e2b-litertlm` on macOS Apple Neural Engine via `packages/mac/Resources/models.lock`).
-/// Stamp `rev` (40-hex commit SHA) and `files` (exact byte count + 64-hex SHA-256)
-/// alongside `packages/mac/Resources/models.lock` once the E2B release is published.
 pub const GHOST_AGENT_E2B: PinnedModel = PinnedModel {
     id: "ghost-agent-e2b",
     name: "Ghost Agent E2B",
     kind: "text",
     repo: "ferdous/ghost-agent-e2b-GGUF",
-    rev: "",
-    download_gib: 3.1,
+    rev: "9d69e34e605815ccda138dcdb00ba81cf8dfcc80",
+    download_gib: 4.10,
     min_ram_gib: 7.0,
     multimodal: true,
     context: 16_384,
     port: LOCAL_AGENT_PORT,
     unit: LOCAL_AGENT_UNIT,
-    files: &[],
+    files: &[
+        PinnedFile {
+            filename: "ghost-agent-e2b-Q4_K_M.gguf",
+            bytes: 3_416_124_992,
+            sha256: "50fe1277159dda4e0fe5f081b19113dbe0555c83481a542a57b19ea3b80454f8",
+            is_mmproj: false,
+        },
+        PinnedFile {
+            filename: "mmproj-ghost-agent-e2b-F16.gguf",
+            bytes: 985_653_600,
+            sha256: "a2188302d2496a245e610d4ad9c09464e6da838c8060bff0a6f3d3f699093cff",
+            is_mmproj: true,
+        },
+    ],
 };
 
 pub const GHOST_DECISION_08B: PinnedModel = PinnedModel {
@@ -891,7 +902,7 @@ pub fn recommend_chat(hw: &HardwareInfo, catalog: &[OmarchyCatalogEntry]) -> Opt
 
     // 3. Otherwise pick the Gemma 4 Ghost Model for the machine's RAM tier:
     //    >= 14 GiB -> multimodal Ghost Agent E4B (5.86 GiB);
-    //    >=  7 GiB -> compact multimodal Ghost Agent E2B (3.1 GiB);
+    //    >=  7 GiB -> compact multimodal Ghost Agent E2B (4.10 GiB);
     //    <   7 GiB -> cloud or tailnet ghost only.
     let picked = if hw.ram_gib >= GHOST_AGENT_E4B.min_ram_gib {
         &GHOST_AGENT_E4B
@@ -1761,12 +1772,12 @@ mod tests {
     fn pinned_lineup_is_gemma4_only_and_guards_unpinned_e2b_downloads() {
         assert!(pinned_model("ghost-agent-4b").is_none(), "Qwen3-4B is retired");
         assert!(GHOST_AGENT_E4B.has_verified_pin());
+        assert!(GHOST_AGENT_E2B.has_verified_pin());
         assert!(GHOST_DECISION_08B.has_verified_pin());
         assert_eq!(pinned_model("ghost-agent-e2b").map(|m| m.repo), Some("ferdous/ghost-agent-e2b-GGUF"));
-        // Until HF commit SHA + SHA-256 are stamped, direct download refuses safely instead of fetching unpinned weights.
-        if GHOST_AGENT_E2B.rev.is_empty() {
-            assert!(!GHOST_AGENT_E2B.has_verified_pin());
-        }
+        // Unpinned models are still refused safely instead of fetching unverified weights.
+        let unpinned = PinnedModel { rev: "", files: &[], ..GHOST_AGENT_E2B };
+        assert!(!unpinned.has_verified_pin());
     }
 
     #[test]
@@ -1830,7 +1841,7 @@ mod tests {
 
         let e2b = local_hint_for_hardware(&hw(8.0, false, false)).unwrap();
         assert_eq!(e2b.recipe, "ghost-agent-e2b");
-        assert_eq!(e2b.summary, "Ghost Agent E2B · 3.1 GB (text + images)");
+        assert_eq!(e2b.summary, "Ghost Agent E2B · 4.1 GB (text + images)");
 
         let mac = local_hint_for_hardware(&mac_hw(32.0, true, false)).unwrap();
         assert_eq!(mac.recipe, "ghost-agent-e2b");

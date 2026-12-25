@@ -153,7 +153,7 @@ final class AppBundleTests: XCTestCase {
         XCTAssertEqual(report.litertBackend, "npu")
         XCTAssertEqual(report.litertMaxNumTokens, 16384)
         XCTAssertTrue(report.litertThinking)
-        XCTAssertEqual(report.modelsLockCount, 0)
+        XCTAssertEqual(report.modelsLockCount, 1)
         XCTAssertEqual(report.runtimeLock.litertLMNightlyVersion, "0.21.0.dev20261217")
         XCTAssertEqual(report.runtimeLock.appleCoreAINightlyVersion, "2.6.0.dev20261218")
 
