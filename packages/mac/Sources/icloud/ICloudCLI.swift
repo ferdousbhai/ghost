@@ -116,7 +116,7 @@ enum ProcessRunner {
 
 @main
 struct ICloudCLI {
-    static let cliVersion = "0.30.3"
+    static let cliVersion = "0.30.4"
 
     static func main() async {
         let rawArgs = Array(CommandLine.arguments.dropFirst())

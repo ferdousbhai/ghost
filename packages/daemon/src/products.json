@@ -2,42 +2,54 @@
   "products": [
     {
       "id": "ghost",
-      "need": "Your ghost in the shell over your own data: mail, chats, calendar, notes, photos etc. Local model or your existing AI subscriptions",
+      "need": "Personal AI assistant over your own mail, chats, calendar, notes and photos. Runs on local models or your existing AI subscriptions",
       "name": "Ghost",
       "source": "https://github.com/ferdousbhai/ghost",
       "site": "/ghost",
       "cli": "ghost",
+      "platforms": ["omarchy", "macos"],
       "install": "omarchy pkg add ghost",
+      "install_macos": "curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash",
       "host": true,
-      "note": "then follow [getting started](https://github.com/ferdousbhai/ghost/blob/main/docs/getting-started.md) to enable it"
+      "note": "then enable the daemon (`systemctl --user enable --now ghostd.service`) and run `ghost setup`",
+      "mac_note": "requires Apple Silicon (macOS 15+); installs `Ghost.app`, `ghostd`, `ghost`, the unified `icloud` helper and the macOS skill (or use `ghost.rb` on [Releases](https://github.com/ferdousbhai/ghost/releases))"
     },
     {
       "id": "ghost-decision",
       "need": "774 MiB Apache-2.0 CPU decision and tool-veto model for Ghost and For you: 245/250 (98.0%) held-out score, 50/50 runtime prompt-injection veto, 0 safety or privacy errors",
       "name": "Ghost Decision 0.8B",
       "source": "https://github.com/ferdousbhai/ghost-models/tree/main/decision",
+      "platforms": ["omarchy", "macos"],
       "install": "omarchy models use ghost-decision-0.8b",
+      "install_macos": "llama-server -hf ferdous/ghost-decision-0.8b-GGUF:Q8_0 \\\n  --alias ghost-decision-0.8b --host 127.0.0.1 --port 9932 -ngl 0 -c 8192 --no-webui",
       "site": "/ghost-models#decision",
-      "note": "weights on [Hugging Face](https://huggingface.co/ferdous/ghost-decision-0.8b-GGUF); runs on CPU via [omarchy-local-ai](https://github.com/omacom/omarchy-local-ai)"
+      "note": "weights on [Hugging Face](https://huggingface.co/ferdous/ghost-decision-0.8b-GGUF); runs on CPU via [omarchy-local-ai](https://github.com/omacom/omarchy-local-ai)",
+      "mac_note": "requires `llama.cpp` (`brew install llama.cpp`); weights on [Hugging Face](https://huggingface.co/ferdous/ghost-decision-0.8b-GGUF)"
     },
     {
       "id": "ghost-agent",
       "need": "Apache-2.0 multimodal Gemma 4 E2B 3-tool assistant for Ghost: 3.11 GiB LiteRT-LM for macOS ANE (63/77) and 3.17 GiB GGUF + 940 MiB mmproj for Linux/macOS (65/77, 0 real safety errors)",
       "name": "Ghost Agent E2B",
       "source": "https://github.com/ferdousbhai/ghost-models/tree/main/agent",
+      "platforms": ["omarchy", "macos"],
       "install": "ghost setup --local",
+      "install_macos": "llama-server -hf ferdous/ghost-agent-e2b-GGUF:Q4_K_M \\\n  --alias ghost-agent-e2b --jinja -c 16384 --host 127.0.0.1 --port 9931 --no-webui",
       "site": "/ghost-models#agent",
-      "note": "weights on Hugging Face ([LiteRT-LM](https://huggingface.co/ferdous/ghost-agent-e2b-litertlm), [GGUF](https://huggingface.co/ferdous/ghost-agent-e2b-GGUF)); runs locally via [omarchy-local-ai](https://github.com/omacom/omarchy-local-ai), LiteRT-LM or llama-server"
+      "note": "weights on Hugging Face ([LiteRT-LM](https://huggingface.co/ferdous/ghost-agent-e2b-litertlm), [GGUF](https://huggingface.co/ferdous/ghost-agent-e2b-GGUF)); runs locally via [omarchy-local-ai](https://github.com/omacom/omarchy-local-ai), LiteRT-LM or llama-server",
+      "mac_note": "Ghost.app downloads the 3.11 GiB [LiteRT-LM](https://huggingface.co/ferdous/ghost-agent-e2b-litertlm) build for Apple Silicon ANE automatically, or run the [GGUF](https://huggingface.co/ferdous/ghost-agent-e2b-GGUF) build above via `llama.cpp`"
     },
     {
       "id": "for-you",
-      "need": "Cross-app attention and decision hub for mail, chats, calendar, GitHub and reminders, with 1-click actions, undo and a classifier CLI",
+      "need": "One inbox for what actually needs you across mail, chats, calendar, GitHub and reminders, with 1-click actions, undo and a classifier CLI",
       "name": "For you",
       "source": "https://github.com/ferdousbhai/for-you",
       "cli": "for-you",
       "skill": "for-you",
+      "platforms": ["omarchy", "macos"],
       "install": "curl -fsSL https://ferdousbhai.com/for-you/install.sh | bash",
-      "site": "/for-you"
+      "install_macos": "curl -fsSL https://ferdousbhai.com/for-you/install.sh | bash",
+      "site": "/for-you",
+      "mac_note": "installs `for-you`, `for-youd`, the macOS LaunchAgent and agent skill (or install via `for-you.rb` on [Releases](https://github.com/ferdousbhai/for-you/releases))"
     },
     {
       "id": "icloud",
@@ -46,6 +58,7 @@
       "source": "https://github.com/ferdousbhai/icloud-for-omarchy",
       "cli": "icloud",
       "skill": "icloud",
+      "platforms": ["omarchy"],
       "install": "curl -fsSL https://ferdousbhai.com/icloud/install.sh | sudo bash",
       "alone": "curl -fsSL https://ferdousbhai.com/{package}/install.sh | sudo bash",
       "site": "/icloud",
@@ -59,6 +72,7 @@
       "source": "https://github.com/ferdousbhai/messages-for-omarchy",
       "cli": "wacli",
       "skill": "wacli",
+      "platforms": ["omarchy"],
       "install": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash",
       "alone": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash -s -- {package}",
       "site": "/messages"
@@ -70,8 +84,11 @@
       "source": "https://github.com/ferdousbhai/cloudmail",
       "cli": "cloudmail",
       "skill": "cloudmail",
+      "platforms": ["omarchy", "macos"],
       "install": "curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash",
-      "site": "/cloudmail"
+      "install_macos": "curl -fsSL https://ferdousbhai.com/cloudmail/install-macos.sh | bash",
+      "site": "/cloudmail",
+      "mac_note": "requires Apple Silicon (macOS 15+); installs native SwiftUI `Cloudmail.app`, the `cloudmail` / `cmail` CLI with macOS Keychain support and Worker source (or use `cloudmail.rb` on [Releases](https://github.com/ferdousbhai/cloudmail/releases))"
     },
     {
       "id": "omacloud",
@@ -80,6 +97,7 @@
       "source": "https://github.com/ferdousbhai/omacloud",
       "cli": "omacloud",
       "skill": "omacloud",
+      "platforms": ["omarchy"],
       "install": "curl -fsSL https://ferdousbhai.com/omacloud/install.sh | sudo bash",
       "site": "https://omacloud.computer"
     },
@@ -90,6 +108,7 @@
       "source": "https://github.com/ferdousbhai/recall-for-omarchy",
       "cli": "recall",
       "skill": "recall",
+      "platforms": ["omarchy"],
       "install": "curl -fsSL https://ferdousbhai.com/recall/install.sh | sudo bash",
       "section": "Recall",
       "site": "/recall"
@@ -101,28 +120,35 @@
       "source": "https://github.com/ferdousbhai/lastbook-for-omarchy",
       "cli": "lastbook",
       "skill": "lastbook",
+      "platforms": ["omarchy"],
       "install": "curl -fsSL https://ferdousbhai.com/lastbook/install.sh | sudo bash",
       "site": "/lastbook"
     },
     {
       "id": "algorave",
-      "need": "Native live-coding music studio with Strudel Web Audio, a time-aware AI DJ (local model or default Omarchy agent) and agent CLI",
+      "need": "Native live-coding music studio with Strudel Web Audio, a time-aware AI DJ and agent CLI",
       "name": "Algorave",
       "source": "https://github.com/ferdousbhai/algorave",
       "cli": "algorave",
       "skill": "algorave",
+      "platforms": ["omarchy", "macos"],
       "install": "curl -fsSL https://ferdousbhai.com/algorave/install.sh | sudo bash",
-      "site": "/algorave"
+      "install_macos": "curl -fsSL https://ferdousbhai.com/algorave/install.sh | bash",
+      "site": "/algorave",
+      "mac_note": "requires Apple Silicon (macOS 15+); installs native SwiftUI `Algorave.app`, the `algorave` CLI and embedded Strudel engine (or use `algorave.rb` on [Releases](https://github.com/ferdousbhai/algorave/releases))"
     },
     {
       "id": "omashop",
-      "need": "Native shopping app in Blood (Linux Vulkan & macOS Metal): 100 vetted animal-free picks from upgraded.living, visual clipboard/screenshot Shopify Catalog search, price-drop & delivery alerts, and Shop checkout",
+      "need": "100 third-party tested animal-free picks from upgraded.living, screenshot visual search across Shopify stores, price-drop and delivery alerts, and native Shop checkout",
       "name": "Omashop",
       "source": "https://github.com/ferdousbhai/omashop",
       "cli": "omashop",
       "skill": "omashop",
+      "platforms": ["omarchy", "macos"],
       "install": "curl -fsSL https://ferdousbhai.com/omashop/install.sh | sudo bash",
-      "site": "/omashop"
+      "install_macos": "curl -fsSL https://ferdousbhai.com/omashop/install.sh | bash",
+      "site": "/omashop",
+      "mac_note": "installs native Metal `Omashop.app` and the `omashop` CLI on Apple Silicon (macOS 15+); pass `-s -- --with-skill` for the agent skill"
     },
     {
       "id": "omdrop",
