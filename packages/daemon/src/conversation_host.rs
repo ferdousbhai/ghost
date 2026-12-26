@@ -996,14 +996,20 @@ impl ConversationHost {
         let dir = self.dir();
         let path = read_path(&dir);
         let mut cache = self.inner.read_mark.lock().unwrap();
-        let stamp = file_stamp(&path).ok().flatten();
-        if cache.loaded && cache.stamp == stamp {
+        let before = file_stamp(&path).ok().flatten();
+        if cache.loaded && cache.stamp == before {
             return cache.state.clone();
         }
         let state = read_read_state(&dir);
-        cache.loaded = true;
-        cache.stamp = file_stamp(&path).ok().flatten();
-        cache.state = state.clone();
+        let after = file_stamp(&path).ok().flatten();
+        if before == after {
+            cache.loaded = true;
+            cache.stamp = after;
+            cache.state = state.clone();
+        } else {
+            cache.loaded = false;
+            cache.stamp = None;
+        }
         state
     }
 
