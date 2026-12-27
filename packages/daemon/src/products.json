@@ -139,7 +139,7 @@
     },
     {
       "id": "omashop",
-      "need": "100 third-party tested animal-free picks from upgraded.living, screenshot visual search across Shopify stores, price-drop and delivery alerts, and native Shop checkout",
+      "need": "Third-party tested animal-free picks from upgraded.living, screenshot visual search across Shopify stores, price-drop and delivery alerts, and native Shop checkout",
       "name": "Omashop",
       "source": "https://github.com/ferdousbhai/omashop",
       "cli": "omashop",
