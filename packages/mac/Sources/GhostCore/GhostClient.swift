@@ -178,6 +178,62 @@ public final class GhostClient: @unchecked Sendable {
         return try decode(GhostSummary.self, from: data)
     }
 
+    public func setModel(_ target: String) async throws -> GhostModelUpdateResponse {
+        let payload = try JSONSerialization.data(withJSONObject: ["model": target])
+        let data = try await requestGhost(method: "PUT", path: "/api/ghost/model", body: payload)
+        return try decode(GhostModelUpdateResponse.self, from: data)
+    }
+
+    public func setModelOrder(_ order: [String]) async throws {
+        let payload = try JSONSerialization.data(withJSONObject: ["order": order])
+        _ = try await requestGhost(method: "PUT", path: "/api/ghost/model-order", body: payload)
+    }
+
+    public func fetchModels(query: String? = nil) async throws -> [GhostListedModel] {
+        var queryItems: [URLQueryItem] = []
+        if let query, !query.isEmpty {
+            queryItems.append(URLQueryItem(name: "q", value: query))
+        }
+        let data = try await requestGhost(method: "GET", path: "/api/ghost/models", queryItems: queryItems)
+        struct Envelope: Decodable { let models: [GhostListedModel] }
+        return try decode(Envelope.self, from: data).models
+    }
+
+    public func fetchAccounts() async throws -> [GhostAccountSummary] {
+        let data = try await requestGhost(method: "GET", path: "/api/accounts")
+        struct Envelope: Decodable { let accounts: [GhostAccountSummary] }
+        return try decode(Envelope.self, from: data).accounts
+    }
+
+    public func saveApiAccount(
+        provider: String,
+        apiKey: String,
+        label: String? = nil,
+        baseURL: String? = nil,
+        apiProtocol: String? = nil,
+        defaultModel: String? = nil,
+        verify: Bool = true
+    ) async throws -> GhostAccountSummary {
+        var body: [String: Any] = [
+            "provider": provider,
+            "apiKey": apiKey,
+            "verify": verify,
+        ]
+        if let label, !label.isEmpty { body["label"] = label }
+        if let baseURL, !baseURL.isEmpty { body["baseUrl"] = baseURL }
+        if let apiProtocol, !apiProtocol.isEmpty { body["protocol"] = apiProtocol }
+        if let defaultModel, !defaultModel.isEmpty { body["defaultModel"] = defaultModel }
+        let payload = try JSONSerialization.data(withJSONObject: body)
+        let data = try await requestGhost(method: "POST", path: "/api/accounts/api", body: payload)
+        struct Envelope: Decodable { let account: GhostAccountSummary }
+        return try decode(Envelope.self, from: data).account
+    }
+
+    public func removeApiAccount(id: String) async throws {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        _ = try await requestGhost(method: "DELETE", path: "/api/accounts/api/\(encoded)")
+    }
+
     public func fetchStatus() async throws -> GhostStatus {
         let data = try await requestGhost(method: "GET", path: "/api/status")
         return try decode(GhostStatus.self, from: data)

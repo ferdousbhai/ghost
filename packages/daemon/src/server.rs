@@ -129,11 +129,35 @@ fn answering(host: &ConversationHost) -> Value {
 }
 
 fn model_order_json(host: &ConversationHost) -> Value {
-    Value::Array(host.model_order().into_iter().map(|rt| json!(rt.as_str())).collect())
+    Value::Array(host.model_order().into_iter().map(|entry| json!(entry.as_string())).collect())
 }
 
 fn runtimes_json(host: &ConversationHost) -> Value {
     Value::Array(host.runtimes().into_iter().map(|rt| rt.to_json()).collect())
+}
+
+fn accounts_json(host: &ConversationHost) -> Value {
+    Value::Array(host.accounts().into_iter().map(|a| a.to_json()).collect())
+}
+
+fn api_presets_json() -> Value {
+    Value::Array(
+        crate::accounts::API_PRESETS
+            .iter()
+            .map(|p| {
+                json!({
+                    "provider": p.provider,
+                    "defaultId": p.default_id,
+                    "label": p.label,
+                    "protocol": p.protocol.as_str(),
+                    "baseUrl": p.base_url,
+                    "defaultModel": p.default_model,
+                    "defaultContext": p.default_context,
+                    "defaultEnvVar": p.default_env_var,
+                })
+            })
+            .collect(),
+    )
 }
 
 fn deciding(host: &ConversationHost) -> Value {
@@ -152,9 +176,13 @@ enum Route {
     Status,
     ClientErrors,
     Ghost,
+    ModelsGet,
     ModelPut,
     ModelOrderPut,
     DecisionModelPut,
+    AccountsGet,
+    ApiAccountPost,
+    ApiAccountDelete(String),
     InstructionsGet,
     InstructionsPut,
     Decide,
@@ -187,6 +215,7 @@ enum Matched<'a> {
     Found(Route),
     Attachment(&'a str),
     SessionDelete(&'a str),
+    ApiAccountDelete(&'a str),
     NotFound,
     MethodNotAllowed,
 }
@@ -226,9 +255,13 @@ routes! {
     ["api", "push", "subscription"] => { "PUT" => Matched::Found(Route::PushPut), "DELETE" => Matched::Found(Route::PushDelete) },
     ["api", "push", "test"] => { "POST" => Matched::Found(Route::PushTest) },
     ["api", "ghost"] => { "GET" => Matched::Found(Route::Ghost) },
+    ["api", "ghost", "models"] => { "GET" => Matched::Found(Route::ModelsGet) },
     ["api", "ghost", "model"] => { "PUT" => Matched::Found(Route::ModelPut) },
     ["api", "ghost", "model-order"] => { "PUT" => Matched::Found(Route::ModelOrderPut) },
     ["api", "ghost", "decision-model"] => { "PUT" => Matched::Found(Route::DecisionModelPut) },
+    ["api", "accounts"] => { "GET" => Matched::Found(Route::AccountsGet) },
+    ["api", "accounts", "api"] => { "POST" => Matched::Found(Route::ApiAccountPost) },
+    ["api", "accounts", "api", :id] => { "DELETE" => Matched::ApiAccountDelete(id) },
     ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
     ["api", "decide"] => { "POST" => Matched::Found(Route::Decide) },
     ["api", "decide", "audit"] => { "GET" => Matched::Found(Route::DecideAuditGet), "DELETE" => Matched::Found(Route::DecideAuditDelete) },
@@ -580,33 +613,170 @@ impl Shared {
                 let notes = options.host.notes_path();
                 let identity = options.host.identity();
                 let snap = options.host.runtime_snapshot();
-                let model_order: Vec<Value> = snap.model_order.iter().map(|rt| json!(rt.as_str())).collect();
+                let model_order: Vec<Value> = snap.model_order.iter().map(|entry| json!(entry.as_string())).collect();
                 let runtimes: Vec<Value> = snap.runtimes.iter().map(|rt| rt.to_json()).collect();
+                let accounts: Vec<Value> = snap.accounts.iter().map(|a| a.to_json()).collect();
                 ok(json!({
                     "owner": identity.owner,
                     "machine": identity.machine,
                     "model": crate::turn::model_json(snap.model.clone()),
                     "modelOrder": model_order,
                     "runtimes": runtimes,
+                    "accounts": accounts,
                     "localSetup": crate::setup::fast_local_hint().map(|hint| hint.to_json()),
                     "decisionModel": crate::turn::model_json(snap.deciding.clone()),
                     "notes": { "path": notes.to_string_lossy() },
                     "usage": options.host.spent(),
                 }))
             }
+            Route::ModelsGet => {
+                let search: Vec<String> = context.request.query("q").map(|q| q.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
+                let listed = crate::answerer::list_all_models(&options.env, &options.home, &search).unwrap_or_default();
+                let models: Vec<Value> = listed
+                    .into_iter()
+                    .map(|m| {
+                        let mut obj = Map::new();
+                        obj.insert("id".to_string(), json!(m.id));
+                        obj.insert("name".to_string(), json!(m.name));
+                        obj.insert("where".to_string(), json!(if m.cloud { "cloud" } else { "local" }));
+                        obj.insert("runtime".to_string(), json!(m.runtime));
+                        obj.insert("auth".to_string(), json!(m.auth));
+                        if let Some(ctx) = m.context {
+                            obj.insert("context".to_string(), json!(ctx));
+                        }
+                        Value::Object(obj)
+                    })
+                    .collect();
+                ok(json!({ "models": models }))
+            }
+            Route::AccountsGet => {
+                options.host.refresh_accounts();
+                ok(json!({
+                    "accounts": accounts_json(&options.host),
+                    "presets": api_presets_json(),
+                }))
+            }
+            Route::ApiAccountPost => {
+                let body = context.body()?;
+                let provider = string_field(&body, "provider")?.trim().to_string();
+                if provider.is_empty() {
+                    return Err(GhostError::invalid("\"provider\" must be a non-empty string."));
+                }
+                let opt_str = |key: &str| -> Result<Option<String>> {
+                    match body.get(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(s)) => Ok(Some(s.trim().to_string()).filter(|v| !v.is_empty())),
+                        Some(_) => Err(GhostError::invalid(format!("\"{key}\" must be a string."))),
+                    }
+                };
+                let id = opt_str("id")?;
+                let label = opt_str("label")?.unwrap_or_default();
+                let protocol = match opt_str("protocol")? {
+                    Some(raw) => Some(
+                        crate::accounts::ApiProtocol::parse(&raw)
+                            .ok_or_else(|| GhostError::invalid("\"protocol\" must be \"openai\" or \"anthropic\"."))?,
+                    ),
+                    None => None,
+                };
+                let base_url = opt_str("baseUrl")?;
+                let default_model = opt_str("defaultModel")?;
+                let env_var = opt_str("envVar")?;
+                let api_key = opt_str("apiKey")?;
+                let context_window = match body.get("context") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(n)) => n.as_u64().filter(|v| *v >= 1_024),
+                    Some(_) => return Err(GhostError::invalid("\"context\" must be a positive integer.")),
+                };
+                let verify = body.get("verify").and_then(Value::as_bool).unwrap_or(false);
+                if verify {
+                    let preset = crate::accounts::api_preset(&provider);
+                    let probe_proto = protocol.or_else(|| preset.map(|p| p.protocol)).unwrap_or(crate::accounts::ApiProtocol::OpenAi);
+                    let probe_url = base_url
+                        .clone()
+                        .or_else(|| preset.map(|p| p.base_url.to_string()).filter(|s| !s.is_empty()))
+                        .ok_or_else(|| GhostError::invalid("Custom API providers require \"baseUrl\"."))?;
+                    let probe_id = id.clone().unwrap_or_else(|| crate::accounts::slugify_account_id(&provider));
+                    let probe_acct = crate::accounts::ApiAccount {
+                        id: probe_id,
+                        label: if label.is_empty() { provider.clone() } else { label.clone() },
+                        provider: provider.clone(),
+                        protocol: probe_proto,
+                        base_url: probe_url,
+                        default_model: default_model.clone(),
+                        context: context_window,
+                        env_var: env_var.clone(),
+                    };
+                    let probe_key = api_key
+                        .clone()
+                        .or_else(|| crate::accounts::resolve_api_key(&options.env, &options.home, &probe_acct))
+                        .ok_or_else(|| GhostError::invalid("Provide \"apiKey\" or \"envVar\"."))?;
+                    crate::api_turn::fetch_account_models(&probe_acct, &probe_key).map_err(|err| GhostError::new("api_key_rejected", err, 400))?;
+                }
+                let saved = crate::accounts::save_api_account(
+                    &options.env,
+                    &options.home,
+                    crate::accounts::SaveApiAccountInput {
+                        id,
+                        label,
+                        provider,
+                        protocol,
+                        base_url,
+                        default_model,
+                        context: context_window,
+                        env_var,
+                        api_key,
+                    },
+                )
+                .map_err(GhostError::invalid)?;
+                options.host.refresh_accounts();
+                let accounts = accounts_json(&options.host);
+                let summary = accounts.as_array().and_then(|arr| arr.iter().find(|a| a["target"] == saved.target()).cloned()).unwrap_or_else(
+                    || json!({ "target": saved.target(), "id": saved.id, "label": saved.label, "provider": saved.provider, "auth": "api" }),
+                );
+                ok(json!({ "account": summary, "accounts": accounts }))
+            }
+            Route::ApiAccountDelete(id) => {
+                if !crate::accounts::is_valid_account_id(&id) {
+                    return Err(GhostError::invalid(format!("Invalid API account id \"{id}\".")));
+                }
+                let removed = crate::accounts::remove_api_account(&options.env, &options.home, &id)
+                    .map_err(|err| GhostError::new("config_unwritable", err, 500))?;
+                if !removed {
+                    return Err(GhostError::not_found(format!("No API account named \"{id}\".")));
+                }
+                // If the deleted API account was pinned as `model` or listed in `modelOrder`, clean up cleanly.
+                let prefix = format!("api:{id}");
+                if let Ok(cfg) = crate::config::load_config(&crate::config::Overrides::default(), &options.env, &options.home) {
+                    if cfg.model.as_deref().is_some_and(|m| m == prefix || m.starts_with(&format!("{prefix}/"))) {
+                        let _ = crate::config::save_model(&options.env, &options.home, None);
+                        options.host.choose_model(None);
+                    }
+                    if let Some(order) = cfg.model_order {
+                        let filtered: Vec<_> =
+                            order.into_iter().filter(|e| !matches!(e, crate::quota::OrderEntry::ApiAccount(aid) if aid == &id)).collect();
+                        let next = (!filtered.is_empty()).then_some(filtered);
+                        let _ = crate::config::save_model_order(&options.env, &options.home, next.as_deref());
+                        options.host.choose_model_order(next);
+                    }
+                }
+                options.host.refresh_accounts();
+                ok(json!({ "removed": id, "accounts": accounts_json(&options.host), "model": answering(&options.host) }))
+            }
             Route::ModelPut => {
                 let named = context.body()?.get("model").and_then(Value::as_str).and_then(crate::config::model_choice).ok_or_else(|| {
-                    GhostError::invalid("model must be \"default\", \"local\", \"agy\", \"claude\", \"codex\", or a valid model id.")
+                    GhostError::invalid("model must be \"default\", \"local\", \"agy\", \"claude\", \"codex\", \"<rt>@<account>\", \"api:<id>\", or a valid model id.")
                 })?;
                 // Saved first: a choice that could not be kept is not made.
                 crate::config::save_model(&options.env, &options.home, named.as_deref())
                     .map_err(|error| GhostError::new("config_unwritable", error, 500))?;
                 options.host.choose_model(named);
-                ok(json!({ "model": answering(&options.host) }))
+                ok(json!({ "model": answering(&options.host), "accounts": accounts_json(&options.host) }))
             }
             Route::ModelOrderPut => {
                 let order = context.body()?.get("order").and_then(crate::config::model_order_choice).ok_or_else(|| {
-                    GhostError::invalid("order must be \"default\", null, or a non-empty list of unique runtimes (local, agy, claude, codex).")
+                    GhostError::invalid(
+                        "order must be \"default\", null, or a non-empty list of unique targets (local, agy, claude, codex, <rt>@<account>, or api:<id>).",
+                    )
                 })?;
                 // Saved first: a choice that could not be kept is not made.
                 crate::config::save_model_order(&options.env, &options.home, order.as_deref())
@@ -616,6 +786,7 @@ impl Shared {
                     "modelOrder": model_order_json(&options.host),
                     "model": answering(&options.host),
                     "runtimes": runtimes_json(&options.host),
+                    "accounts": accounts_json(&options.host),
                 }))
             }
             Route::DecisionModelPut => {
@@ -972,6 +1143,10 @@ impl Shared {
             Matched::SessionDelete(id) => {
                 let decoded = percent_decode(id).ok_or_else(|| GhostError::invalid("URL path segments must use valid percent-encoding."))?;
                 Route::SessionDelete(decoded)
+            }
+            Matched::ApiAccountDelete(id) => {
+                let decoded = percent_decode(id).ok_or_else(|| GhostError::invalid("URL path segments must use valid percent-encoding."))?;
+                Route::ApiAccountDelete(decoded)
             }
             Matched::NotFound => return Err(GhostError::not_found("Not found.")),
             Matched::MethodNotAllowed => {

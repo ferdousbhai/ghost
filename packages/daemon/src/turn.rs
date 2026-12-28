@@ -797,30 +797,37 @@ pub struct PassInput {
 pub struct Answering {
     /// A cloud model: what a turn or decision holds leaves the machine.
     pub cloud: bool,
-    /// Active runtime identifier (`"local"`, `"agy"`, `"claude"`, `"codex"`), where applicable.
+    /// Active runtime identifier (`"local"`, `"agy"`, `"claude"`, `"codex"`, or `"api:<id>"`), where applicable.
     pub runtime: Option<String>,
+    /// Provider family (`"local"`, `"agy"`, `"claude"`, `"codex"`, `"anthropic"`, `"openai"`, `"gemini"`, `"openrouter"`, …).
+    pub provider: Option<String>,
+    /// Active account slug (`"main"`, `"summonghost"`, `"anthropic"`, …), when applicable.
+    pub account: Option<String>,
+    /// Auth mode (`"local"`, `"sub"`, `"api"`), when applicable.
+    pub auth: Option<String>,
     /// Display name, where known.
     pub name: Option<String>,
     /// Context window in tokens, where known.
     pub context: Option<u64>,
-    /// Subscription tier name (e.g. "Google AI Ultra", "Max 20x"), where reported by CLI or Omarchy usage state.
+    /// Subscription tier or API account label (e.g. "Google AI Ultra", "Team 5x", "Anthropic API"), where known.
     pub tier: Option<String>,
-    /// Explicitly configured model id (`<model>` or `<provider>/<model>`); None for default/auto.
+    /// Explicitly configured model/account target; None for default/auto.
     pub chosen: Option<String>,
 }
 
-/// Combined runtime, quota, and decision-model discovery snapshot cached off the hot path.
+/// Combined runtime, quota, account, and decision-model discovery snapshot cached off the hot path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeSnapshot {
     pub model: Option<Answering>,
-    pub model_order: Vec<crate::quota::RuntimeKind>,
+    pub model_order: Vec<crate::quota::OrderEntry>,
     pub runtimes: Vec<crate::quota::RuntimeSummary>,
+    pub accounts: Vec<crate::accounts::AccountSummary>,
     pub deciding: Option<Answering>,
 }
 
 impl Default for RuntimeSnapshot {
     fn default() -> Self {
-        Self { model: None, model_order: crate::quota::DEFAULT_ORDER.to_vec(), runtimes: Vec::new(), deciding: None }
+        Self { model: None, model_order: crate::quota::default_order_entries(), runtimes: Vec::new(), accounts: Vec::new(), deciding: None }
     }
 }
 
@@ -832,6 +839,15 @@ pub fn model_json(chosen: Option<Answering>) -> Value {
             obj.insert("where".to_string(), json!(if answering.cloud { "cloud" } else { "local" }));
             if let Some(runtime) = answering.runtime {
                 obj.insert("runtime".to_string(), json!(runtime));
+            }
+            if let Some(provider) = answering.provider {
+                obj.insert("provider".to_string(), json!(provider));
+            }
+            if let Some(account) = answering.account {
+                obj.insert("account".to_string(), json!(account));
+            }
+            if let Some(auth) = answering.auth {
+                obj.insert("auth".to_string(), json!(auth));
             }
             obj.insert("name".to_string(), json!(answering.name));
             obj.insert("chosen".to_string(), json!(answering.chosen));
@@ -1781,14 +1797,18 @@ pub trait Answerer: Send + Sync {
     }
     /// The owner's model choice: `None` for automatic default, or `Some("<model>")`.
     fn choose_model(&self, _named: Option<String>) {}
-    /// Effective fallback runtime order for automatic default mode.
-    fn model_order(&self) -> Vec<crate::quota::RuntimeKind> {
-        crate::quota::DEFAULT_ORDER.to_vec()
+    /// Effective fallback priority order for automatic default mode.
+    fn model_order(&self) -> Vec<crate::quota::OrderEntry> {
+        crate::quota::default_order_entries()
     }
-    /// Update the fallback runtime order (`None` restores `DEFAULT_ORDER`).
-    fn choose_model_order(&self, _order: Option<Vec<crate::quota::RuntimeKind>>) {}
-    /// Runtime availability and quota summaries in `model_order` order.
+    /// Update the fallback priority order (`None` restores default order).
+    fn choose_model_order(&self, _order: Option<Vec<crate::quota::OrderEntry>>) {}
+    /// Runtime availability and quota summaries.
     fn runtimes(&self) -> Vec<crate::quota::RuntimeSummary> {
+        Vec::new()
+    }
+    /// All switchable subscription and API-key accounts across providers.
+    fn accounts(&self) -> Vec<crate::accounts::AccountSummary> {
         Vec::new()
     }
     /// Warm up an existing CLI session on disk so tier/context and prompt cache are ready.
@@ -1807,9 +1827,15 @@ pub trait Answerer: Send + Sync {
     fn decide(&self, _request: &crate::decision::DecisionRequest, _abort: &Abort) -> Result<crate::decision::DecisionResponse, String> {
         Err(crate::decision::NO_DECISION_MODEL.to_string())
     }
-    /// Collect conversational model, fallback order, runtime/quota summaries, and decision model in one pass.
+    /// Collect conversational model, fallback order, runtime/quota summaries, accounts, and decision model in one pass.
     fn snapshot(&self) -> RuntimeSnapshot {
-        RuntimeSnapshot { model: self.answering(), model_order: self.model_order(), runtimes: self.runtimes(), deciding: self.deciding() }
+        RuntimeSnapshot {
+            model: self.answering(),
+            model_order: self.model_order(),
+            runtimes: self.runtimes(),
+            accounts: self.accounts(),
+            deciding: self.deciding(),
+        }
     }
 }
 

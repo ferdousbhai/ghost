@@ -407,6 +407,7 @@ fn names_the_machines_one_ghost() {
         "model": model,
         "modelOrder": model_order,
         "runtimes": runtimes,
+        "accounts": [],
         "localSetup": crate::setup::fast_local_hint().map(|hint| hint.to_json()),
         "decisionModel": false,
         "notes": { "path": notes.to_string_lossy() },
@@ -430,14 +431,14 @@ fn the_owner_chooses_a_model_or_default_and_the_choice_is_saved() {
 
     let cloud = json!({ "where": "cloud", "name": "gemini-4-neon-high", "chosen": "gemini-4-neon-high" });
     let chosen = daemon.put(route, &json!({ "model": "gemini-4-neon-high" }));
-    assert_eq!((chosen.status, chosen.json()), (200, json!({ "model": cloud })));
+    assert_eq!((chosen.status, chosen.json()), (200, json!({ "model": cloud, "accounts": [] })));
     assert_eq!(saved(), Some(json!({ "model": "gemini-4-neon-high" })));
     assert_eq!(daemon.get("/api/ghost").json()["model"], cloud);
 
     // Back to default: the key goes, and every other key of the file stays.
     std::fs::write(&config, json!({ "port": 7000, "model": "gemini-4-neon-high" }).to_string()).unwrap();
     let back = daemon.put(route, &json!({ "model": "default" }));
-    assert_eq!((back.status, back.json()), (200, json!({ "model": { "where": "cloud", "name": "agy", "chosen": null } })));
+    assert_eq!((back.status, back.json()), (200, json!({ "model": { "where": "cloud", "name": "agy", "chosen": null }, "accounts": [] })));
     assert_eq!(saved(), Some(json!({ "port": 7000 })));
 
     // Anything else (including bare "cloud" or flag-like/whitespace ids) is no choice, and a config that cannot be kept changes nothing.
@@ -473,6 +474,44 @@ fn the_owner_sets_and_resets_model_order_and_invalid_orders_are_refused() {
     for refused in [json!({ "order": [] }), json!({ "order": ["agy", "agy"] }), json!({ "order": ["bogus"] }), json!({})] {
         assert_eq!(daemon.put(route, &refused).status, 400, "{refused}");
     }
+}
+
+#[test]
+fn api_accounts_can_be_added_listed_selected_and_removed_without_leaking_keys() {
+    let daemon = Daemon::start();
+    let created = daemon.post(
+        "/api/accounts/api",
+        &json!({
+            "id": "work-anthropic",
+            "label": "Work Anthropic",
+            "provider": "anthropic",
+            "defaultModel": "claude-sonnet-4-6",
+            "apiKey": "sk-ant-super-secret-value",
+            "verify": false
+        }),
+    );
+    let created_text = String::from_utf8_lossy(&created.body);
+    assert_eq!(created.status, 200, "{created_text}");
+    assert!(!created_text.contains("sk-ant-super-secret-value"), "raw secret must never be returned");
+    assert_eq!(created.json()["account"]["target"], "api:work-anthropic");
+
+    let listed = daemon.get("/api/accounts");
+    assert_eq!(listed.status, 200);
+    assert!(!String::from_utf8_lossy(&listed.body).contains("sk-ant-super-secret-value"));
+    assert!(listed.json()["presets"].as_array().is_some_and(|p| p.iter().any(|x| x["provider"] == "anthropic")));
+
+    // Can place `api:work-anthropic` and specific sub accounts into `modelOrder`.
+    let ordered = daemon.put("/api/ghost/model-order", &json!({ "order": ["claude@summonghost", "api:work-anthropic", "local"] }));
+    assert_eq!(ordered.status, 200);
+    assert_eq!(ordered.json()["modelOrder"], json!(["claude@summonghost", "api:work-anthropic", "local"]));
+
+    // Deleting the API account cleans up both its key file and any `modelOrder` / `model` references.
+    let _ = daemon.put("/api/ghost/model", &json!({ "model": "api:work-anthropic" }));
+    let deleted = daemon.delete("/api/accounts/api/work-anthropic");
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["removed"], "work-anthropic");
+    assert!(!daemon.root.join(".config/ghost/keys/work-anthropic").exists());
+    assert_eq!(daemon.get("/api/ghost").json()["modelOrder"], json!(["claude@summonghost", "local"]));
 }
 
 #[test]
@@ -1133,10 +1172,14 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/push/subscription", &["PUT", "DELETE"]),
     ("/api/push/test", &["POST"]),
     ("/api/ghost", &["GET"]),
+    ("/api/ghost/models", &["GET"]),
     ("/api/instructions", &["GET", "PUT"]),
     ("/api/ghost/model", &["PUT"]),
     ("/api/ghost/model-order", &["PUT"]),
     ("/api/ghost/decision-model", &["PUT"]),
+    ("/api/accounts", &["GET"]),
+    ("/api/accounts/api", &["POST"]),
+    ("/api/accounts/api/:id", &["DELETE"]),
     ("/api/decide", &["POST"]),
     ("/api/decide/audit", &["GET", "DELETE"]),
     ("/api/messages", &["POST"]),

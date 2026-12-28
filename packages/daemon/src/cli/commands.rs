@@ -1131,6 +1131,11 @@ pub fn spent(usage: &Value) -> String {
 pub fn answers(model: &Value, machine: Option<&str>) -> String {
     let place = machine.unwrap_or("this machine");
     let mut details = Vec::new();
+    if let Some(acct) = model["account"].as_str().filter(|s| !s.is_empty() && *s != "main")
+        && model["auth"].as_str() != Some("api")
+    {
+        details.push(acct.to_string());
+    }
     if let Some(tier) = model["tier"].as_str().filter(|s| !s.is_empty()) {
         details.push(tier.to_string());
     }
@@ -1201,6 +1206,7 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
             obj.insert("name".to_string(), json!(entry.name));
             obj.insert("where".to_string(), json!(if entry.cloud { "cloud" } else { "local" }));
             obj.insert("runtime".to_string(), json!(entry.runtime));
+            obj.insert("auth".to_string(), json!(entry.auth));
             if let Some(ctx_tokens) = entry.context {
                 obj.insert("context".to_string(), json!(ctx_tokens));
             }
@@ -1216,7 +1222,16 @@ fn listed_models(ctx: &mut Context) -> Result<i32, CliError> {
         }
         let rows: Vec<Vec<String>> = listed
             .iter()
-            .map(|entry| vec![entry.id.clone(), if entry.cloud { "cloud".to_string() } else { "local".to_string() }, entry.name.clone()])
+            .map(|entry| {
+                let place = if !entry.cloud {
+                    "local".to_string()
+                } else if entry.auth == "api" {
+                    "cloud (api)".to_string()
+                } else {
+                    "cloud".to_string()
+                };
+                vec![entry.id.clone(), place, entry.name.clone()]
+            })
             .collect();
         let quiet: String = listed.iter().map(|entry| format!("{}\n", entry.id)).collect();
         Rendered::Both { human: format!("{}\n", table(&rows, Some(&["MODEL", "WHERE", "NAME"]))), quiet }
@@ -1231,19 +1246,24 @@ fn model_order_command(ctx: &mut Context) -> Result<i32, CliError> {
         let about = ctx.request("GET", "/api/ghost", None)?;
         let order = about.get("modelOrder").cloned().unwrap_or_else(|| json!(["local", "agy", "claude", "codex"]));
         let runtimes = about.get("runtimes").cloned().unwrap_or_else(|| json!([]));
+        let accounts = about.get("accounts").cloned().unwrap_or_else(|| json!([]));
         let body = json!({
             "modelOrder": order,
             "runtimes": runtimes,
+            "accounts": accounts,
             "model": about.get("model").cloned().unwrap_or(Value::Bool(false)),
         });
         ctx.emit(&body, || {
             let order_names: Vec<&str> = body["modelOrder"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let rt_arr = body["runtimes"].as_array();
+            let acct_arr = body["accounts"].as_array();
             let rows: Vec<Vec<String>> = order_names
                 .iter()
                 .enumerate()
                 .map(|(i, id)| {
-                    let info = rt_arr.and_then(|arr| arr.iter().find(|r| r["id"].as_str() == Some(*id)));
+                    let info = rt_arr
+                        .and_then(|arr| arr.iter().find(|r| r["id"].as_str() == Some(*id)))
+                        .or_else(|| acct_arr.and_then(|arr| arr.iter().find(|a| a["target"].as_str() == Some(*id))));
                     let status = match info {
                         Some(r) => {
                             let mut tags = Vec::new();
@@ -1254,6 +1274,7 @@ fn model_order_command(ctx: &mut Context) -> Result<i32, CliError> {
                             if r["available"] != true {
                                 tags.push(match &sign_in {
                                     Some(command) => format!("not signed in: {command}"),
+                                    None if id.starts_with("api:") => "key missing".to_string(),
                                     None => "not set up".to_string(),
                                 });
                             } else if r["signedOut"] == true {
@@ -1262,12 +1283,12 @@ fn model_order_command(ctx: &mut Context) -> Result<i32, CliError> {
                                 tags.push("quota exhausted".to_string());
                             } else if let Some(pct) = r["remainingPercent"].as_u64() {
                                 tags.push(format!("{pct}% left"));
-                            } else if *id == "local" {
+                            } else if *id == "local" || id.starts_with("api:") {
                                 tags.push("ready".to_string());
                             } else {
                                 tags.push("available".to_string());
                             }
-                            if let Some(tier) = r["tier"].as_str().filter(|s| !s.is_empty()) {
+                            if let Some(tier) = r["tier"].as_str().or_else(|| r["plan"].as_str()).filter(|s| !s.is_empty()) {
                                 tags.push(tier.to_string());
                             }
                             tags.join(", ")
@@ -1286,12 +1307,14 @@ fn model_order_command(ctx: &mut Context) -> Result<i32, CliError> {
     let payload = if args.len() == 1 && args[0] == "default" {
         json!({ "order": "default" })
     } else {
-        // Accept both space-separated (`claude agy codex local`) and comma-separated (`claude,agy,codex,local`).
+        // Accept both space-separated (`claude@summonghost agy api:anthropic local`) and comma-separated lists.
         let words: Vec<&str> = args.iter().flat_map(|a| a.split(',')).map(str::trim).filter(|s| !s.is_empty()).collect();
         let Some(parsed) = crate::config::parse_model_order_words(&words) else {
-            return Err(CliError::usage("ghost model order takes `default` or a unique list of runtimes from: local, agy, claude, codex."));
+            return Err(CliError::usage(
+                "ghost model order takes `default` or a unique list of targets (local, agy, claude, codex, <rt>@<account>, or api:<id>).",
+            ));
         };
-        let names: Vec<&str> = parsed.into_iter().map(crate::quota::RuntimeKind::as_str).collect();
+        let names: Vec<String> = parsed.iter().map(crate::quota::OrderEntry::as_string).collect();
         json!({ "order": names })
     };
 
@@ -1320,7 +1343,7 @@ pub fn model_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         Some(other) => {
             return Err(CliError::usage(format!(
-                "ghost model does not know \"{other}\"; use default, local, agy, claude, codex, a model id, list, or order. Try: `ghost model list`"
+                "ghost model does not know \"{other}\"; use default, local, agy, claude, codex, <rt>@<account>, api:<id>, a model id, list, or order. Try: `ghost model list`"
             )));
         }
     };

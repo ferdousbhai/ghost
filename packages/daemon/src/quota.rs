@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Conversational runtime backend identifiers in `modelOrder`.
+/// Conversational runtime backend identifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeKind {
     Local,
@@ -25,8 +25,69 @@ pub enum RuntimeKind {
     Codex,
 }
 
+/// One entry in `modelOrder`:
+/// - `"local"` → local model
+/// - `"agy"`, `"claude"`, `"codex"` → subscription provider (walks all ready sub accounts)
+/// - `"claude@summonghost"`, `"codex@work"`, `"agy@main"` → one specific subscription account
+/// - `"api:<id>"` → one opt-in pure-Rust API-key account
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OrderEntry {
+    Local,
+    Runtime(RuntimeKind),
+    SubAccount { runtime: RuntimeKind, account_id: String },
+    ApiAccount(String),
+}
+
+impl OrderEntry {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed == "local" {
+            return Some(Self::Local);
+        }
+        if let Some(rt) = RuntimeKind::parse(trimmed) {
+            return Some(if rt == RuntimeKind::Local { Self::Local } else { Self::Runtime(rt) });
+        }
+        if let Some(id) = trimmed.strip_prefix("api:") {
+            return crate::accounts::is_valid_account_id(id).then(|| Self::ApiAccount(id.to_string()));
+        }
+        if let Some((rt_raw, acct_raw)) = trimmed.split_once('@')
+            && let Some(rt) = RuntimeKind::parse(rt_raw).filter(|r| r.is_cloud())
+            && crate::accounts::is_valid_account_id(acct_raw)
+        {
+            return Some(Self::SubAccount { runtime: rt, account_id: acct_raw.to_string() });
+        }
+        None
+    }
+
+    pub fn as_string(&self) -> String {
+        match self {
+            Self::Local => "local".to_string(),
+            Self::Runtime(rt) => rt.as_str().to_string(),
+            Self::SubAccount { runtime, account_id } => format!("{}@{account_id}", runtime.as_str()),
+            Self::ApiAccount(id) => format!("api:{id}"),
+        }
+    }
+
+    pub fn is_cloud(&self) -> bool {
+        !matches!(self, Self::Local)
+    }
+
+    pub fn runtime_kind(&self) -> Option<RuntimeKind> {
+        match self {
+            Self::Local => Some(RuntimeKind::Local),
+            Self::Runtime(rt) | Self::SubAccount { runtime: rt, .. } => Some(*rt),
+            Self::ApiAccount(_) => None,
+        }
+    }
+}
+
 /// Default automatic fallback priority: local first, then Omarchy's cloud CLIs.
 pub const DEFAULT_ORDER: [RuntimeKind; 4] = [RuntimeKind::Local, RuntimeKind::Agy, RuntimeKind::Claude, RuntimeKind::Codex];
+
+/// Default `modelOrder` as [`OrderEntry`] values (`["local", "agy", "claude", "codex"]`; API keys stay opt-in).
+pub fn default_order_entries() -> Vec<OrderEntry> {
+    vec![OrderEntry::Local, OrderEntry::Runtime(RuntimeKind::Agy), OrderEntry::Runtime(RuntimeKind::Claude), OrderEntry::Runtime(RuntimeKind::Codex)]
+}
 
 /// Default cooldown when a live turn hits a rate-limit error with no explicit `resetsAt`.
 const DEFAULT_COOLDOWN_MS: i64 = 15 * 60 * 1_000;
@@ -139,6 +200,7 @@ pub struct RuntimeSummary {
     pub remaining_percent: Option<u8>,
     pub resets_at: Option<String>,
     pub tier: Option<String>,
+    pub accounts: Vec<crate::accounts::AccountSummary>,
 }
 
 impl RuntimeSummary {
@@ -163,8 +225,18 @@ impl RuntimeSummary {
         if let Some(tier) = &self.tier {
             obj.insert("tier".to_string(), json!(tier));
         }
+        if !self.accounts.is_empty() {
+            obj.insert("accounts".to_string(), Value::Array(self.accounts.iter().map(crate::accounts::AccountSummary::to_json).collect()));
+        }
         Value::Object(obj)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CooldownKey {
+    Runtime(RuntimeKind),
+    SubAccount(RuntimeKind, String),
+    ApiAccount(String),
 }
 
 #[derive(Clone, Debug)]
@@ -185,12 +257,24 @@ struct ParsedLimit {
 }
 
 #[derive(Clone, Debug)]
+struct ParsedAccountUsage {
+    id: String,
+    active: bool,
+    tier: Option<String>,
+    stale: bool,
+    signed_out: bool,
+    fetched_at_secs: Option<u64>,
+    limits: Vec<ParsedLimit>,
+}
+
+#[derive(Clone, Debug)]
 struct ParsedUsage {
     tier: Option<String>,
     stale: bool,
     signed_out: bool,
-    fetched_at: Option<u64>,
+    fetched_at_secs: Option<u64>,
     limits: Vec<ParsedLimit>,
+    accounts: Vec<ParsedAccountUsage>,
 }
 
 struct UsageCacheEntry {
@@ -204,11 +288,17 @@ fn usage_file_stamp(path: &Path) -> Option<FileStamp> {
     Some((meta.dev(), meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()))
 }
 
-/// Reads Omarchy usage JSON files and tracks live rate-limit cooldowns per runtime.
+/// Normalize an Omarchy `limitsFetchedAt` / `fetchedAt` timestamp (either Unix seconds or Unix ms) into Unix seconds.
+fn timestamp_to_secs(raw: u64) -> u64 {
+    if raw >= 10_000_000_000 { raw / 1_000 } else { raw }
+}
+
+/// Reads Omarchy usage JSON files and tracks live rate-limit cooldowns per runtime,
+/// per subscription account, and per API-key account.
 pub struct QuotaTracker {
     env: Env,
     home: PathBuf,
-    cooldowns: Mutex<HashMap<RuntimeKind, LiveCooldown>>,
+    cooldowns: Mutex<HashMap<CooldownKey, LiveCooldown>>,
     last_refresh: Mutex<HashMap<RuntimeKind, Instant>>,
     usage_cache: Mutex<HashMap<RuntimeKind, UsageCacheEntry>>,
 }
@@ -224,9 +314,19 @@ impl QuotaTracker {
         Some(base_dir(&self.env, Base::State, &self.home).join("omarchy").join("agents").join("usage").join(format!("{agent}.json")))
     }
 
-    /// Current quota status for `runtime` at `now_ms`.
+    /// Current quota status for `runtime` (top-level / active account) at `now_ms`.
     pub fn status(&self, runtime: RuntimeKind) -> QuotaStatus {
         self.status_at(runtime, clock::now_ms())
+    }
+
+    /// Current quota status for one specific subscription account (`runtime`, `account_id`).
+    pub fn account_status(&self, runtime: RuntimeKind, account_id: &str) -> QuotaStatus {
+        self.account_status_at(runtime, account_id, clock::now_ms())
+    }
+
+    /// Current cooldown status for one pure-Rust API-key account (`api:<id>`).
+    pub fn api_status(&self, account_id: &str) -> QuotaStatus {
+        self.api_status_at(account_id, clock::now_ms())
     }
 
     fn load_usage(&self, runtime: RuntimeKind, path: &Path) -> Option<ParsedUsage> {
@@ -245,19 +345,14 @@ impl QuotaTracker {
         parsed
     }
 
-    pub(crate) fn status_at(&self, runtime: RuntimeKind, now_ms: i64) -> QuotaStatus {
-        let Some(path) = self.usage_file(runtime) else {
-            return QuotaStatus::default();
-        };
-        let (mut status, fetched_at) = self.load_usage(runtime, &path).map(|u| evaluate_usage(&u, now_ms)).unwrap_or_default();
-
+    fn apply_cooldown(&self, key: &CooldownKey, status: &mut QuotaStatus, fetched_at_secs: Option<u64>, now_ms: i64) {
         let mut cooldowns = self.cooldowns.lock().unwrap();
-        if let Some(cd) = cooldowns.get(&runtime).cloned() {
+        if let Some(cd) = cooldowns.get(key).cloned() {
             if cd.until_ms <= now_ms {
-                cooldowns.remove(&runtime);
-            } else if fetched_at.is_some_and(|at| at > cd.observed_at_secs) && !status.exhausted {
+                cooldowns.remove(key);
+            } else if fetched_at_secs.is_some_and(|at| at > cd.observed_at_secs) && !status.exhausted {
                 // Omarchy refreshed usage data after our live rejection and confirms quota is available again.
-                cooldowns.remove(&runtime);
+                cooldowns.remove(key);
             } else {
                 status.exhausted = true;
                 status.remaining_percent = Some(0);
@@ -266,6 +361,47 @@ impl QuotaTracker {
                 }
             }
         }
+    }
+
+    pub(crate) fn status_at(&self, runtime: RuntimeKind, now_ms: i64) -> QuotaStatus {
+        let Some(path) = self.usage_file(runtime) else {
+            return QuotaStatus::default();
+        };
+        let (mut status, fetched_at) = self.load_usage(runtime, &path).map(|u| evaluate_usage(&u, now_ms)).unwrap_or_default();
+        self.apply_cooldown(&CooldownKey::Runtime(runtime), &mut status, fetched_at, now_ms);
+        status
+    }
+
+    pub(crate) fn account_status_at(&self, runtime: RuntimeKind, account_id: &str, now_ms: i64) -> QuotaStatus {
+        let Some(path) = self.usage_file(runtime) else {
+            return QuotaStatus::default();
+        };
+        let (mut status, fetched_at) = match self.load_usage(runtime, &path) {
+            Some(usage) => {
+                if let Some(acct) = usage.accounts.iter().find(|a| a.id == account_id) {
+                    evaluate_limits(&acct.limits, acct.tier.clone(), acct.stale, acct.signed_out, acct.fetched_at_secs, now_ms)
+                } else if usage.accounts.is_empty() && account_id == "main" {
+                    evaluate_usage(&usage, now_ms)
+                } else {
+                    (QuotaStatus::default(), None)
+                }
+            }
+            None => (QuotaStatus::default(), None),
+        };
+        self.apply_cooldown(&CooldownKey::SubAccount(runtime, account_id.to_string()), &mut status, fetched_at, now_ms);
+        // If no account-specific cooldown exists, still respect a runtime-wide cooldown only when single-account.
+        if !status.exhausted && account_id == "main" {
+            let has_multi = self.load_usage(runtime, &path).is_some_and(|u| u.accounts.len() > 1);
+            if !has_multi {
+                self.apply_cooldown(&CooldownKey::Runtime(runtime), &mut status, fetched_at, now_ms);
+            }
+        }
+        status
+    }
+
+    pub(crate) fn api_status_at(&self, account_id: &str, now_ms: i64) -> QuotaStatus {
+        let mut status = QuotaStatus::default();
+        self.apply_cooldown(&CooldownKey::ApiAccount(account_id.to_string()), &mut status, None, now_ms);
         status
     }
 
@@ -275,10 +411,17 @@ impl QuotaTracker {
         self.record_exhausted_at(runtime, resets_at, clock::now_ms(), !cfg!(test));
     }
 
-    pub(crate) fn record_exhausted_at(&self, runtime: RuntimeKind, resets_at: Option<String>, now_ms: i64, trigger_refresh: bool) {
-        if !runtime.is_cloud() {
-            return;
-        }
+    /// Record that one specific subscription account hit a live rate limit.
+    pub fn record_account_exhausted(&self, runtime: RuntimeKind, account_id: &str, resets_at: Option<String>) {
+        self.record_account_exhausted_at(runtime, account_id, resets_at, clock::now_ms(), !cfg!(test));
+    }
+
+    /// Record that one API-key account hit a live rate limit / quota error.
+    pub fn record_api_exhausted(&self, account_id: &str, resets_at: Option<String>) {
+        self.insert_cooldown(CooldownKey::ApiAccount(account_id.to_string()), resets_at, clock::now_ms());
+    }
+
+    fn insert_cooldown(&self, key: CooldownKey, resets_at: Option<String>, now_ms: i64) {
         let until_ms = resets_at
             .as_deref()
             .and_then(parse_iso_ms)
@@ -286,8 +429,31 @@ impl QuotaTracker {
             .map(|ms| ms.min(now_ms.saturating_add(MAX_COOLDOWN_MS)))
             .unwrap_or_else(|| now_ms.saturating_add(DEFAULT_COOLDOWN_MS));
         let observed_at_secs = u64::try_from(now_ms.max(0) / 1000).unwrap_or(0);
-        self.cooldowns.lock().unwrap().insert(runtime, LiveCooldown { until_ms, observed_at_secs, resets_at });
+        self.cooldowns.lock().unwrap().insert(key, LiveCooldown { until_ms, observed_at_secs, resets_at });
+    }
 
+    pub(crate) fn record_exhausted_at(&self, runtime: RuntimeKind, resets_at: Option<String>, now_ms: i64, trigger_refresh: bool) {
+        if !runtime.is_cloud() {
+            return;
+        }
+        self.insert_cooldown(CooldownKey::Runtime(runtime), resets_at, now_ms);
+        if trigger_refresh {
+            self.trigger_usage_refresh(runtime);
+        }
+    }
+
+    pub(crate) fn record_account_exhausted_at(
+        &self,
+        runtime: RuntimeKind,
+        account_id: &str,
+        resets_at: Option<String>,
+        now_ms: i64,
+        trigger_refresh: bool,
+    ) {
+        if !runtime.is_cloud() {
+            return;
+        }
+        self.insert_cooldown(CooldownKey::SubAccount(runtime, account_id.to_string()), resets_at, now_ms);
         if trigger_refresh {
             self.trigger_usage_refresh(runtime);
         }
@@ -354,6 +520,22 @@ fn is_general_limit(label: &str, title: Option<&str>) -> bool {
     check(&lower) || (!title_lower.is_empty() && check(&title_lower))
 }
 
+fn parse_limits_array(entries: Option<&Vec<Value>>) -> Vec<ParsedLimit> {
+    let mut limits = Vec::new();
+    if let Some(entries) = entries {
+        limits.reserve(entries.len());
+        for entry in entries {
+            let Some(used) = entry["percent"].as_f64().filter(|v| v.is_finite()) else { continue };
+            let resets_at = entry["resetsAt"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let reset_ms = resets_at.as_deref().and_then(parse_iso_ms);
+            let label = entry["label"].as_str().unwrap_or("");
+            let title = entry["title"].as_str();
+            limits.push(ParsedLimit { general: is_general_limit(label, title), used: used.clamp(0.0, 1.0), resets_at, reset_ms });
+        }
+    }
+    limits
+}
+
 fn parse_usage_file(path: &Path) -> Option<ParsedUsage> {
     use std::io::Read;
     const MAX_USAGE_FILE_BYTES: u64 = 4 * 1_048_576;
@@ -369,31 +551,48 @@ fn parse_usage_file(path: &Path) -> Option<ParsedUsage> {
     let stale = doc["limitsStale"].as_bool().unwrap_or(false);
     // Omarchy's agents panel reads these two as a lapsed or missing sign-in (its `signedOut`).
     let signed_out = matches!(doc["usageStatusText"].as_str(), Some("Sign-in expired" | "Waiting for auth"));
-    let fetched_at = doc["limitsFetchedAt"].as_u64();
+    let fetched_at_secs = doc["limitsFetchedAt"].as_u64().map(timestamp_to_secs);
+    let limits = parse_limits_array(doc["limits"].as_array());
 
-    let mut limits = Vec::new();
-    if let Some(entries) = doc["limits"].as_array() {
-        limits.reserve(entries.len());
+    let mut accounts = Vec::new();
+    if let Some(entries) = doc["accounts"].as_array() {
         for entry in entries {
-            let Some(used) = entry["percent"].as_f64().filter(|v| v.is_finite()) else { continue };
-            let resets_at = entry["resetsAt"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            let reset_ms = resets_at.as_deref().and_then(parse_iso_ms);
-            let label = entry["label"].as_str().unwrap_or("");
-            let title = entry["title"].as_str();
-            limits.push(ParsedLimit { general: is_general_limit(label, title), used: used.clamp(0.0, 1.0), resets_at, reset_ms });
+            let Some(id) = entry["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string) else { continue };
+            let active = entry["active"].as_bool().unwrap_or(false);
+            let acct_tier = entry["plan"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let acct_stale = entry["stale"].as_bool().unwrap_or(false);
+            let acct_signed_out = matches!(entry["usageStatusText"].as_str(), Some("Sign-in expired" | "Waiting for auth"));
+            let acct_fetched = entry["fetchedAt"].as_u64().map(timestamp_to_secs).or(fetched_at_secs);
+            let acct_limits = parse_limits_array(entry["limits"].as_array());
+            accounts.push(ParsedAccountUsage {
+                id,
+                active,
+                tier: acct_tier,
+                stale: acct_stale,
+                signed_out: acct_signed_out,
+                fetched_at_secs: acct_fetched,
+                limits: acct_limits,
+            });
         }
     }
-    Some(ParsedUsage { tier, stale, signed_out, fetched_at, limits })
+    Some(ParsedUsage { tier, stale, signed_out, fetched_at_secs, limits, accounts })
 }
 
-fn evaluate_usage(usage: &ParsedUsage, now_ms: i64) -> (QuotaStatus, Option<u64>) {
+fn evaluate_limits(
+    limits: &[ParsedLimit],
+    tier: Option<String>,
+    stale: bool,
+    signed_out: bool,
+    fetched_at_secs: Option<u64>,
+    now_ms: i64,
+) -> (QuotaStatus, Option<u64>) {
     let is_active = |l: &&ParsedLimit| !l.reset_ms.is_some_and(|ms| ms <= now_ms);
     // Check across all parsed limits so an expired general window does not silently fall back to model sub-limits.
-    let has_general = usage.limits.iter().any(|l| l.general);
+    let has_general = limits.iter().any(|l| l.general);
 
     let mut max_used: Option<f64> = None;
     let mut constraining_reset: Option<&str> = None;
-    for limit in usage.limits.iter().filter(is_active) {
+    for limit in limits.iter().filter(is_active) {
         if has_general && !limit.general {
             continue;
         }
@@ -406,17 +605,23 @@ fn evaluate_usage(usage: &ParsedUsage, now_ms: i64) -> (QuotaStatus, Option<u64>
     let exhausted = max_used.is_some_and(|u| u >= EXHAUSTED_THRESHOLD);
     let remaining_percent = max_used.map(|u| ((1.0 - u).clamp(0.0, 1.0) * 100.0).round() as u8);
 
-    (
-        QuotaStatus {
-            exhausted,
-            remaining_percent,
-            resets_at: constraining_reset.map(str::to_string),
-            tier: usage.tier.clone(),
-            stale: usage.stale,
-            signed_out: usage.signed_out,
-        },
-        usage.fetched_at,
-    )
+    (QuotaStatus { exhausted, remaining_percent, resets_at: constraining_reset.map(str::to_string), tier, stale, signed_out }, fetched_at_secs)
+}
+
+fn evaluate_usage(usage: &ParsedUsage, now_ms: i64) -> (QuotaStatus, Option<u64>) {
+    if !usage.accounts.is_empty()
+        && let Some(active) = usage.accounts.iter().find(|a| a.active)
+    {
+        return evaluate_limits(
+            &active.limits,
+            active.tier.clone().or_else(|| usage.tier.clone()),
+            active.stale,
+            active.signed_out,
+            active.fetched_at_secs,
+            now_ms,
+        );
+    }
+    evaluate_limits(&usage.limits, usage.tier.clone(), usage.stale, usage.signed_out, usage.fetched_at_secs, now_ms)
 }
 
 /// Whether an error message from a conversational CLI indicates token quota or rate-limit exhaustion
@@ -713,5 +918,68 @@ mod tests {
         assert!(!looks_like_quota_error("agy is not signed in: run `agy login`."));
         assert!(!looks_like_quota_error("Connected to 127.0.0.1:4290"));
         assert!(!looks_like_quota_error("The conversation no longer fits the model's context."));
+    }
+
+    #[test]
+    fn parses_per_account_omarchy_usage_and_isolates_per_account_cooldowns() {
+        let s = Scratch::new();
+        let now = parse_iso_ms("2026-12-28T14:00:00Z").unwrap();
+        let now_ms_u64 = now as u64;
+        s.write_usage(
+            "claude",
+            json!({
+                "schemaVersion": 1,
+                "tierLabel": "Team 5x",
+                "limitsFetchedAt": now_ms_u64 - 60_000,
+                "limits": [
+                    { "label": "Session (5-hour)", "percent": 0.26, "resetsAt": "2026-12-28T17:40:00+00:00" }
+                ],
+                "accounts": [
+                    {
+                        "id": "main",
+                        "label": "Main",
+                        "active": false,
+                        "plan": "Pro",
+                        "fetchedAt": now_ms_u64 - 60_000,
+                        "limits": [{ "label": "Session (5-hour)", "percent": 1.0, "resetsAt": "2026-12-28T16:00:00+00:00" }]
+                    },
+                    {
+                        "id": "summonghost",
+                        "label": "SummonGhost",
+                        "active": true,
+                        "plan": "Team 5x",
+                        "fetchedAt": now_ms_u64 - 60_000,
+                        "limits": [{ "label": "Session (5-hour)", "percent": 0.26, "resetsAt": "2026-12-28T17:40:00+00:00" }]
+                    },
+                    {
+                        "id": "summonghost-2",
+                        "label": "SummonGhost 2",
+                        "active": false,
+                        "plan": "Team 5x",
+                        "fetchedAt": now_ms_u64 - 60_000,
+                        "limits": [{ "label": "Session (5-hour)", "percent": 0.0, "resetsAt": "" }]
+                    }
+                ]
+            }),
+        );
+        let tracker = QuotaTracker::new(s.env(), s.0.clone());
+        let main = tracker.account_status_at(RuntimeKind::Claude, "main", now);
+        assert!(main.exhausted);
+        assert_eq!(main.remaining_percent, Some(0));
+        assert_eq!(main.tier.as_deref(), Some("Pro"));
+
+        let sg1 = tracker.account_status_at(RuntimeKind::Claude, "summonghost", now);
+        assert!(!sg1.exhausted);
+        assert_eq!(sg1.remaining_percent, Some(74));
+
+        let sg2 = tracker.account_status_at(RuntimeKind::Claude, "summonghost-2", now);
+        assert!(!sg2.exhausted);
+        assert_eq!(sg2.remaining_percent, Some(100));
+
+        // Recording a live cooldown on summonghost must NOT exhaust summonghost-2.
+        tracker.record_account_exhausted_at(RuntimeKind::Claude, "summonghost", None, now, false);
+        assert!(tracker.account_status_at(RuntimeKind::Claude, "summonghost", now + 30_000).exhausted);
+        assert!(!tracker.account_status_at(RuntimeKind::Claude, "summonghost-2", now + 30_000).exhausted);
+        assert_eq!(tracker.account_status_at(RuntimeKind::Claude, "summonghost-2", now + 30_000).remaining_percent, Some(100));
     }
 }

@@ -174,6 +174,40 @@ export function wireCopyButton(
   };
 }
 
+/** Short label for the active model/account pill in the chat header. */
+export function formatModelBadge(about) {
+  const model = about?.model;
+  if (!model || typeof model !== "object" || !model.name) return "";
+  const short = String(model.name).split("/").pop() || "";
+  if (!short) return "";
+  const auth = String(model.auth || "");
+  const rawAcct = typeof model.account === "string" ? model.account.trim() : "";
+  const matched = rawAcct && Array.isArray(about?.accounts)
+    ? about.accounts.find((a) => a?.id === rawAcct && (!auth || a.auth === auth))
+    : null;
+  const acct = (typeof matched?.label === "string" && matched.label.trim()) || rawAcct;
+  if (auth === "api") {
+    return acct && acct.toLowerCase() !== short.toLowerCase() ? `${short} · ${acct} · API` : `${short} · API`;
+  }
+  if (auth === "sub" && rawAcct && rawAcct.toLowerCase() !== "main") {
+    return `${short} · ${acct}`;
+  }
+  return short;
+}
+
+const PROVIDER_DISPLAY = {
+  agy: "Gemini",
+  claude: "Claude",
+  codex: "Codex",
+  anthropic: "Anthropic",
+  openai: "OpenAI",
+  gemini: "Gemini",
+  openrouter: "OpenRouter",
+  deepseek: "DeepSeek",
+  fireworks: "Fireworks",
+};
+const providerLabel = (p) => PROVIDER_DISPLAY[String(p || "").toLowerCase()] || String(p || "");
+
 const hasAppDom = Boolean($("home") && $("chat") && $("log"));
 
 // ── Machines ────────────────────────────────────────────────────────────────
@@ -285,6 +319,8 @@ function refreshMachine(m) {
       m.role = who.role;
       // A machine has one ghost, its owner's: it has no name beside the machine's.
       m.ghost = typeof about.machine === "string" ? "ghost" : null;
+      // Keep the latest in-memory ghost snapshot (model, runtimes, accounts) for the header switcher.
+      m.about = about;
       // A cloud model answers there: what is typed then leaves that machine, and the composer says so.
       m.cloud = about.model?.where === "cloud";
       m.seen = Date.now();
@@ -1564,6 +1600,12 @@ function drawMeta() {
   const c = m.conv;
   $("chat-title").textContent = machineName();
   $("chat-sub").textContent = m.host + (m.status === "offline" ? " · offline" : "");
+  const modelBtn = $("chat-model");
+  if (modelBtn) {
+    const badge = owner() ? formatModelBadge(m.about) : "";
+    modelBtn.textContent = badge;
+    modelBtn.hidden = !badge;
+  }
   document.title = machineName() + " · SummonGhost";
   $("chat-tools").hidden = !owner() || !c?.messageCount;
   const question = openQuestion();
@@ -1642,6 +1684,293 @@ if (hasAppDom) {
       menu.querySelector("summary").focus();
     }
   });
+}
+
+// ── Provider, multi-account, and API-key switcher ──────────────────────────
+
+const modelPicker = $("model-picker");
+let modelPickerBusy = false;
+let modelCatalogHost = null;
+let modelCatalog = [];
+
+function setModelPickerNote(text) {
+  const note = $("model-picker-note");
+  if (note) note.textContent = text || "";
+}
+
+function renderModelCatalog() {
+  const list = $("model-picker-catalog-list");
+  if (!list) return;
+  const host = route, m = machineOf(host);
+  const chosen = m?.about?.model?.chosen || null;
+  const q = ($("model-picker-filter")?.value || "").trim().toLowerCase();
+  list.replaceChildren();
+  let count = 0;
+  for (const item of modelCatalog) {
+    const id = String(item?.id || "");
+    if (!id) continue;
+    const name = String(item?.name || id);
+    if (q && !id.toLowerCase().includes(q) && !name.toLowerCase().includes(q)) continue;
+    const row = el("button", "model-row" + (chosen === id ? " active" : ""));
+    row.type = "button";
+    const left = el("span", "model-row-main");
+    left.append(el("span", "model-row-title", name));
+    if (item.auth === "api") left.append(el("span", "tag", "API"));
+    row.append(left, el("span", "model-row-meta", id));
+    row.onclick = () => selectModelTarget(host, id);
+    list.append(row);
+    if (++count >= 60) break;
+  }
+  if (!count) list.append(el("p", "faint", "No matching models."));
+}
+
+function renderModelPicker() {
+  const host = route, m = machineOf(host);
+  const list = $("model-picker-list");
+  if (!host || !m || !list) return;
+  const about = m.about || {};
+  const chosen = about.model?.chosen || null;
+  $("model-pick-auto")?.classList.toggle("active", !chosen);
+  list.replaceChildren();
+
+  const addRow = (target, title, badge, meta, active, apiId) => {
+    const wrap = el("div", "model-row-wrap");
+    const btn = el("button", "model-row" + (active ? " active" : ""));
+    btn.type = "button";
+    const left = el("span", "model-row-main");
+    left.append(el("span", "model-row-title", title));
+    if (badge) left.append(el("span", "tag", badge));
+    btn.append(left);
+    if (meta) btn.append(el("span", "model-row-meta", meta));
+    btn.onclick = () => selectModelTarget(host, target);
+    wrap.append(btn);
+    if (apiId) {
+      const rm = el("button", "model-row-rm", "×");
+      rm.type = "button";
+      rm.setAttribute("aria-label", `Remove ${title}`);
+      rm.title = "Remove API key";
+      rm.onclick = () => removeApiAccount(host, apiId);
+      wrap.append(rm);
+    }
+    list.append(wrap);
+  };
+
+  const runtimes = Array.isArray(about.runtimes) ? about.runtimes : [];
+  const localRt = runtimes.find((r) => r.id === "local" && r.available === true);
+  if (localRt) {
+    addRow("local", "Local", null, "On machine", chosen === "local" || (!chosen && localRt.active === true), null);
+  }
+
+  const accounts = Array.isArray(about.accounts) ? about.accounts : [];
+  if (accounts.length) {
+    for (const a of accounts) {
+      if (!a?.target) continue;
+      const isApi = a.auth === "api";
+      const prov = providerLabel(a.provider);
+      const lbl = a.label || a.id || a.target;
+      const title = isApi || lbl.toLowerCase() === prov.toLowerCase() ? lbl : `${prov} · ${lbl}`;
+      const parts = [];
+      if (a.plan) parts.push(a.plan);
+      if (a.available !== true) parts.push(isApi ? "key missing" : "not installed");
+      else if (a.signedOut) parts.push("signed out");
+      else if (a.exhausted) parts.push("0% left");
+      else if (typeof a.remainingPercent === "number") parts.push(`${Math.round(a.remainingPercent)}% left`);
+      else if (isApi && a.defaultModel) parts.push(a.defaultModel);
+      const active = chosen === a.target || (!chosen && a.active === true);
+      addRow(a.target, title, isApi ? "API" : null, parts.join(" · "), active, isApi ? a.id : null);
+    }
+  } else {
+    for (const rt of runtimes) {
+      if (!rt?.id || rt.id === "local" || rt.available !== true) continue;
+      const meta = rt.signedOut ? "signed out" : rt.exhausted ? "0% left"
+        : typeof rt.remainingPercent === "number" ? `${Math.round(rt.remainingPercent)}% left` : "";
+      addRow(rt.id, providerLabel(rt.id), null, meta, chosen === rt.id || (!chosen && rt.active === true), null);
+    }
+  }
+}
+
+async function openModelPicker() {
+  const host = route, m = machineOf(host);
+  if (!host || !m || !owner() || !modelPicker) return;
+  setModelPickerNote("");
+  $("model-api-form").hidden = true;
+  $("model-picker-catalog").hidden = true;
+  $("model-pick-add-api")?.classList.remove("active");
+  $("model-pick-models")?.classList.remove("active");
+  renderModelPicker();
+  if (!modelPicker.open) modelPicker.showModal();
+  try {
+    const fresh = await api(host, "/ghost", { diagnose: false });
+    if (route === host) {
+      m.about = fresh;
+      m.cloud = fresh.model?.where === "cloud";
+      drawMeta();
+      renderModelPicker();
+    }
+  } catch (error) {
+    if (route === host) setModelPickerNote(error.message);
+  }
+}
+
+async function selectModelTarget(host, target) {
+  if (modelPickerBusy || route !== host) return;
+  modelPickerBusy = true;
+  setModelPickerNote("");
+  try {
+    const resp = await api(host, "/ghost/model", { method: "PUT", body: { model: target } });
+    const m = machineOf(host);
+    if (m) {
+      m.about = { ...(m.about || {}), model: resp.model, ...(Array.isArray(resp.accounts) ? { accounts: resp.accounts } : {}) };
+      m.cloud = resp.model?.where === "cloud";
+    }
+    if (route === host) {
+      drawMeta();
+      modelPicker?.close();
+    }
+  } catch (error) {
+    if (route === host) setModelPickerNote(error.message);
+  } finally {
+    modelPickerBusy = false;
+  }
+}
+
+async function removeApiAccount(host, id) {
+  if (modelPickerBusy || route !== host) return;
+  modelPickerBusy = true;
+  setModelPickerNote("");
+  try {
+    await api(host, `/accounts/api/${seg(id)}`, { method: "DELETE" });
+    modelCatalogHost = null;
+    const fresh = await api(host, "/ghost", { diagnose: false });
+    const m = machineOf(host);
+    if (m) {
+      m.about = fresh;
+      m.cloud = fresh.model?.where === "cloud";
+    }
+    if (route === host) {
+      drawMeta();
+      renderModelPicker();
+    }
+  } catch (error) {
+    if (route === host) setModelPickerNote(error.message);
+  } finally {
+    modelPickerBusy = false;
+  }
+}
+
+if (hasAppDom && modelPicker) {
+  $("chat-model").onclick = () => openModelPicker();
+  $("model-picker-close").onclick = () => modelPicker.close();
+  modelPicker.addEventListener("close", () => {
+    const keyInput = $("model-api-key");
+    if (keyInput) keyInput.value = "";
+  });
+  $("model-pick-auto").onclick = () => route && selectModelTarget(route, "default");
+  $("model-pick-models").onclick = async () => {
+    const box = $("model-picker-catalog");
+    const open = box.hidden;
+    box.hidden = !open;
+    $("model-pick-models").classList.toggle("active", open);
+    if (open) {
+      $("model-api-form").hidden = true;
+      $("model-pick-add-api").classList.remove("active");
+      $("model-picker-filter").value = "";
+      $("model-picker-filter").focus();
+      const host = route;
+      if (host && modelCatalogHost !== host) {
+        setModelPickerNote("Loading models…");
+        try {
+          const res = await api(host, "/ghost/models");
+          if (route === host) {
+            modelCatalogHost = host;
+            modelCatalog = Array.isArray(res.models) ? res.models : [];
+            setModelPickerNote("");
+            renderModelCatalog();
+          }
+        } catch (error) {
+          if (route === host) setModelPickerNote(error.message);
+        }
+      } else {
+        renderModelCatalog();
+      }
+    }
+  };
+  $("model-picker-filter").oninput = () => renderModelCatalog();
+  $("model-pick-add-api").onclick = () => {
+    const form = $("model-api-form");
+    const open = form.hidden;
+    form.hidden = !open;
+    $("model-pick-add-api").classList.toggle("active", open);
+    if (open) {
+      $("model-picker-catalog").hidden = true;
+      $("model-pick-models").classList.remove("active");
+      setModelPickerNote("");
+      $("model-api-key").focus();
+    } else {
+      $("model-api-key").value = "";
+    }
+  };
+  $("model-api-provider").onchange = () => {
+    const custom = $("model-api-provider").value === "custom";
+    $("model-api-url-wrap").hidden = !custom;
+    $("model-api-proto-wrap").hidden = !custom;
+    $("model-api-url").required = custom;
+  };
+  $("model-api-cancel").onclick = () => {
+    $("model-api-key").value = "";
+    $("model-api-form").hidden = true;
+    $("model-pick-add-api").classList.remove("active");
+  };
+  $("model-api-form").onsubmit = async (event) => {
+    event.preventDefault();
+    const host = route;
+    if (!host || modelPickerBusy) return;
+    const provider = $("model-api-provider").value;
+    const apiKey = $("model-api-key").value.trim();
+    if (!apiKey) return;
+    const body = { provider, apiKey, verify: true };
+    const labelVal = $("model-api-label").value.trim();
+    if (labelVal) body.label = labelVal;
+    const modelVal = $("model-api-model").value.trim();
+    if (modelVal) body.defaultModel = modelVal;
+    if (provider === "custom") {
+      body.baseUrl = $("model-api-url").value.trim();
+      body.protocol = $("model-api-proto").value;
+    }
+    modelPickerBusy = true;
+    $("model-api-save").disabled = true;
+    setModelPickerNote("Verifying key…");
+    try {
+      const savedApi = await api(host, "/accounts/api", { method: "POST", body });
+      $("model-api-key").value = "";
+      $("model-api-label").value = "";
+      $("model-api-model").value = "";
+      $("model-api-url").value = "";
+      $("model-api-form").hidden = true;
+      $("model-pick-add-api").classList.remove("active");
+      modelCatalogHost = null;
+      modelPickerBusy = false;
+      if (savedApi?.account?.target) {
+        await selectModelTarget(host, savedApi.account.target);
+      } else {
+        const fresh = await api(host, "/ghost", { diagnose: false });
+        const m = machineOf(host);
+        if (m) {
+          m.about = fresh;
+          m.cloud = fresh.model?.where === "cloud";
+        }
+        if (route === host) {
+          drawMeta();
+          renderModelPicker();
+        }
+      }
+    } catch (error) {
+      if (route === host) setModelPickerNote(error.message);
+    } finally {
+      modelPickerBusy = false;
+      $("model-api-save").disabled = false;
+    }
+  };
 }
 
 // ── Starting over ───────────────────────────────────────────────────────────

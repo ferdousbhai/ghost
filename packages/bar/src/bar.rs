@@ -220,7 +220,7 @@ fn ready(runtime: &Value) -> bool {
 /// answer.
 fn ways_in_for(ghost: &Value) -> Vec<(Offered, RowAction)> {
     let Some(runtimes) = ghost["runtimes"].as_array().filter(|runtimes| !runtimes.is_empty()) else { return Vec::new() };
-    if runtimes.iter().any(ready) {
+    if runtimes.iter().any(ready) || ghost["accounts"].as_array().is_some_and(|accts| accts.iter().any(ready)) {
         return Vec::new();
     }
     let of = |runtime: RuntimeKind| runtimes.iter().find(|entry| entry["id"] == runtime.as_str());
@@ -235,13 +235,56 @@ fn ways_in_for(ghost: &Value) -> Vec<(Offered, RowAction)> {
 fn asking(machine: Option<&str>) -> String {
     machine.map_or_else(|| ASK.to_string(), |machine| format!("{ASK} on {machine}"))
 }
-/// The model that answers (`GET /api/ghost`), as the prompt footer names it: its name without its provider, and a
-/// cloud before one that is not on the machine, since what is typed then leaves it.
+/// The model that answers (`GET /api/ghost`), as the prompt footer names it: its name without its provider, plus the
+/// non-default account label or `API` suffix when active, and a cloud glyph before any model that leaves the machine.
 fn model_named(ghost: &Value) -> String {
     let name = ghost["model"]["name"].as_str().unwrap_or_default();
-    let name = name.rsplit('/').next().unwrap_or_default();
+    let short = name.rsplit('/').next().unwrap_or_default();
+    if short.is_empty() {
+        return String::new();
+    }
+    let auth = ghost["model"]["auth"].as_str().unwrap_or_default();
+    let raw_account = ghost["model"]["account"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let account = raw_account.map(|id| {
+        ghost["accounts"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|a| a["id"].as_str() == Some(id) && (auth.is_empty() || a["auth"].as_str() == Some(auth))))
+            .and_then(|a| a["label"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
+    });
+    let shown = match auth {
+        "api" => match account {
+            Some(acct) if !short.eq_ignore_ascii_case(acct) => format!("{short} · {acct} · API"),
+            _ => format!("{short} · API"),
+        },
+        "sub" => match account {
+            Some(acct) if !raw_account.is_some_and(|id| id.eq_ignore_ascii_case("main")) => format!("{short} · {acct}"),
+            _ => short.to_string(),
+        },
+        _ => short.to_string(),
+    };
     // Two spaces: the glyph is drawn wider than the one cell it advances, and would touch the name.
-    if !name.is_empty() && ghost["model"]["where"] == "cloud" { format!("{CLOUD}  {name}") } else { name.to_string() }
+    if ghost["model"]["where"] == "cloud" { format!("{CLOUD}  {shown}") } else { shown }
+}
+
+const API_PROVIDER_IDS: [&str; 7] = ["anthropic", "openai", "gemini", "openrouter", "deepseek", "fireworks", "custom"];
+const API_PROVIDER_LABELS: [&str; 7] = ["Anthropic", "OpenAI", "Gemini", "OpenRouter", "DeepSeek", "Fireworks", "Custom"];
+
+fn provider_display_name(provider: &str) -> String {
+    match provider {
+        "agy" => "Gemini".to_string(),
+        "claude" => "Claude".to_string(),
+        "codex" => "Codex".to_string(),
+        "anthropic" => "Anthropic".to_string(),
+        "openai" => "OpenAI".to_string(),
+        "gemini" => "Gemini".to_string(),
+        "openrouter" => "OpenRouter".to_string(),
+        "deepseek" => "DeepSeek".to_string(),
+        "fireworks" => "Fireworks".to_string(),
+        other => other.to_string(),
+    }
 }
 /// Omarchy's glyph for a cloud, and for a ghost.
 const CLOUD: &str = "\u{f0163}";
@@ -1224,8 +1267,31 @@ pub struct Bar {
     busy_upload: Cell<bool>,
     /// The ghost at the prompt's head, which takes the colour of what it is doing.
     ghost: gtk::Label,
-    /// The model that answers, in the prompt footer.
+    /// The model that answers, in the prompt footer, wrapped in a flat button that opens the inline switcher.
     model: gtk::Label,
+    model_button: gtk::Button,
+    /// Latest `GET /api/ghost` payload powering the inline provider/account/API switcher.
+    ghost_info: RefCell<Value>,
+    /// Inline collapsible switcher card above the prompt for providers, accounts, API keys, and models.
+    switcher: gtk::Box,
+    switcher_auto_btn: gtk::Button,
+    switcher_models_btn: gtk::Button,
+    switcher_add_api_btn: gtk::Button,
+    switcher_note: gtk::Label,
+    switcher_list: gtk::Box,
+    switcher_models_box: gtk::Box,
+    switcher_models_filter: gtk::Entry,
+    switcher_models_list: gtk::Box,
+    switcher_models_cache: RefCell<Vec<Value>>,
+    switcher_api_box: gtk::Box,
+    switcher_api_provider: gtk::DropDown,
+    switcher_api_custom_row: gtk::Box,
+    switcher_api_url: gtk::Entry,
+    switcher_api_proto: gtk::DropDown,
+    switcher_api_label: gtk::Entry,
+    switcher_api_model: gtk::Entry,
+    switcher_api_key: gtk::Entry,
+    switcher_busy: Cell<bool>,
     /// What the bar shrinks to when put away mid-turn: the ghost, in the colour of what it is doing, the
     /// words for that, and a button that sends it off the screen.
     capsule: gtk::Box,
@@ -1837,6 +1903,14 @@ impl Bar {
             .valign(gtk::Align::Center)
             .visible(false)
             .build();
+        let model_button = gtk::Button::builder()
+            .child(&model)
+            .css_classes(["bar-model-btn"])
+            .focus_on_click(false)
+            .valign(gtk::Align::Center)
+            .tooltip_text("Switch provider, account, or API key (Alt+M)")
+            .visible(false)
+            .build();
         let meta_end = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         meta_end.set_valign(gtk::Align::Center);
         let hints = gtk::Label::builder()
@@ -1872,11 +1946,104 @@ impl Bar {
         } else {
             None
         };
-        prompt_meta.set_start_widget(Some(&model));
+        prompt_meta.set_start_widget(Some(&model_button));
         prompt_meta.set_end_widget(Some(&meta_end));
         prompt.append(&prompt_meta);
         entry.bind_property("visible", &prompt, "visible").sync_create().build();
+
+        // Inline collapsible provider / account / API-key switcher card (avoids layer-shell popover edge clipping).
+        let switcher = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        switcher.add_css_class("bar-switcher");
+        switcher.set_visible(false);
+        let switcher_head = gtk::CenterBox::new();
+        let switcher_head_left = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let switcher_auto_btn = gtk::Button::builder()
+            .label("Auto")
+            .css_classes(["bar-switcher-pill"])
+            .tooltip_text("Follow automatic failover across local and subscription accounts")
+            .focus_on_click(false)
+            .build();
+        let switcher_models_btn = gtk::Button::builder().label("Models").css_classes(["bar-switcher-pill"]).focus_on_click(false).build();
+        switcher_head_left.append(&switcher_auto_btn);
+        switcher_head_left.append(&switcher_models_btn);
+        let switcher_head_right = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let switcher_add_api_btn = gtk::Button::builder().label("+ API key").css_classes(["bar-switcher-pill"]).focus_on_click(false).build();
+        let switcher_close_btn = gtk::Button::builder().label("\u{d7}").css_classes(["bar-dismiss"]).focus_on_click(false).build();
+        switcher_close_btn.update_property(&[Property::Label("Close model switcher")]);
+        switcher_head_right.append(&switcher_add_api_btn);
+        switcher_head_right.append(&switcher_close_btn);
+        switcher_head.set_start_widget(Some(&switcher_head_left));
+        switcher_head.set_end_widget(Some(&switcher_head_right));
+        let switcher_note = line("bar-switcher-note");
+        let switcher_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let switcher_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(240)
+            .focusable(false)
+            .child(&switcher_list)
+            .build();
+
+        let switcher_models_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        switcher_models_box.add_css_class("bar-switcher-sub");
+        switcher_models_box.set_visible(false);
+        let switcher_models_filter = gtk::Entry::builder().placeholder_text("Filter models").css_classes(["bar-switcher-input"]).build();
+        let switcher_models_list = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let switcher_models_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(180)
+            .focusable(false)
+            .child(&switcher_models_list)
+            .build();
+        switcher_models_box.append(&switcher_models_filter);
+        switcher_models_box.append(&switcher_models_scroll);
+
+        let switcher_api_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        switcher_api_box.add_css_class("bar-switcher-sub");
+        switcher_api_box.set_visible(false);
+        let switcher_api_provider = gtk::DropDown::from_strings(&API_PROVIDER_LABELS);
+        switcher_api_provider.add_css_class("bar-switcher-select");
+        let switcher_api_custom_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        switcher_api_custom_row.set_visible(false);
+        let switcher_api_url =
+            gtk::Entry::builder().placeholder_text("Base URL (https://...)").css_classes(["bar-switcher-input"]).hexpand(true).build();
+        let switcher_api_proto = gtk::DropDown::from_strings(&["OpenAI", "Anthropic"]);
+        switcher_api_proto.add_css_class("bar-switcher-select");
+        switcher_api_custom_row.append(&switcher_api_url);
+        switcher_api_custom_row.append(&switcher_api_proto);
+        let switcher_api_meta_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let switcher_api_label = gtk::Entry::builder().placeholder_text("Label (optional)").css_classes(["bar-switcher-input"]).hexpand(true).build();
+        let switcher_api_model =
+            gtk::Entry::builder().placeholder_text("Default model (optional)").css_classes(["bar-switcher-input"]).hexpand(true).build();
+        switcher_api_meta_row.append(&switcher_api_label);
+        switcher_api_meta_row.append(&switcher_api_model);
+        let switcher_api_key = gtk::Entry::builder()
+            .placeholder_text("API key")
+            .visibility(false)
+            .input_purpose(gtk::InputPurpose::Password)
+            .css_classes(["bar-switcher-input"])
+            .build();
+        let switcher_api_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        switcher_api_actions.set_halign(gtk::Align::End);
+        let switcher_api_cancel = gtk::Button::builder().label("Cancel").css_classes(["bar-draft-btn"]).focus_on_click(false).build();
+        let switcher_api_save = gtk::Button::builder().label("Save key").css_classes(["bar-draft-btn", "primary"]).focus_on_click(false).build();
+        switcher_api_actions.append(&switcher_api_cancel);
+        switcher_api_actions.append(&switcher_api_save);
+        switcher_api_box.append(&switcher_api_provider);
+        switcher_api_box.append(&switcher_api_custom_row);
+        switcher_api_box.append(&switcher_api_meta_row);
+        switcher_api_box.append(&switcher_api_key);
+        switcher_api_box.append(&switcher_api_actions);
+
+        switcher.append(&switcher_head);
+        switcher.append(&switcher_note);
+        switcher.append(&switcher_scroll);
+        switcher.append(&switcher_models_box);
+        switcher.append(&switcher_api_box);
+
         root.append(&panel);
+        root.append(&switcher);
         root.append(&prompt);
         let capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         capsule.add_css_class("bar-capsule");
@@ -1987,6 +2154,27 @@ impl Bar {
             busy_upload: Cell::new(false),
             ghost,
             model,
+            model_button,
+            ghost_info: RefCell::new(Value::Null),
+            switcher,
+            switcher_auto_btn,
+            switcher_models_btn,
+            switcher_add_api_btn,
+            switcher_note,
+            switcher_list,
+            switcher_models_box,
+            switcher_models_filter,
+            switcher_models_list,
+            switcher_models_cache: RefCell::new(Vec::new()),
+            switcher_api_box,
+            switcher_api_provider,
+            switcher_api_custom_row,
+            switcher_api_url,
+            switcher_api_proto,
+            switcher_api_label,
+            switcher_api_model,
+            switcher_api_key,
+            switcher_busy: Cell::new(false),
             capsule,
             capsule_ghost,
             doing,
@@ -1998,6 +2186,30 @@ impl Bar {
 
         let this = bar.clone();
         bar.copy_button.connect_clicked(move |_| this.copy());
+        let this = bar.clone();
+        bar.model_button.connect_clicked(move |_| this.toggle_switcher());
+        let this = bar.clone();
+        bar.switcher_auto_btn.connect_clicked(move |_| this.choose_model_target("default"));
+        let this = bar.clone();
+        bar.switcher_models_btn.connect_clicked(move |_| this.toggle_switcher_models());
+        let this = bar.clone();
+        bar.switcher_add_api_btn.connect_clicked(move |_| this.toggle_switcher_api_form());
+        let this = bar.clone();
+        switcher_close_btn.connect_clicked(move |_| this.close_switcher());
+        let this = bar.clone();
+        bar.switcher_models_filter.connect_changed(move |_| this.render_switcher_models());
+        let this = bar.clone();
+        bar.switcher_api_provider.connect_selected_notify(move |dd| {
+            let idx = dd.selected() as usize;
+            let custom = API_PROVIDER_IDS.get(idx).copied() == Some("custom");
+            this.switcher_api_custom_row.set_visible(custom);
+        });
+        let this = bar.clone();
+        switcher_api_cancel.connect_clicked(move |_| this.hide_switcher_api_form());
+        let this = bar.clone();
+        switcher_api_save.connect_clicked(move |_| this.save_switcher_api_key());
+        let this = bar.clone();
+        bar.switcher_api_key.connect_activate(move |_| this.save_switcher_api_key());
         let this = bar.clone();
         bar.draft_open_btn.connect_clicked(move |_| this.open_active_draft());
         let this = bar.clone();
@@ -2067,6 +2279,23 @@ impl Bar {
                 }
                 return glib::Propagation::Proceed;
             }
+            if this.switcher.get_visible() {
+                if key == gdk::Key::Escape {
+                    if this.switcher_api_box.get_visible() {
+                        this.hide_switcher_api_form();
+                    } else {
+                        this.close_switcher();
+                    }
+                    return glib::Propagation::Stop;
+                }
+                if matches!(key, gdk::Key::m | gdk::Key::M) && alt && !control && !shift && !super_mod {
+                    this.close_switcher();
+                    return glib::Propagation::Stop;
+                }
+                if this.switcher_api_box.get_visible() || this.switcher_models_filter.has_focus() {
+                    return glib::Propagation::Proceed;
+                }
+            }
             // Inline `"Which conversation?"` disambiguation picker: 1–9 / Enter pick, N picks New conversation,
             // Esc / Ctrl+C cancels and restores the owner's prompt text without dismissing the bar.
             if this.has_disambig() {
@@ -2131,6 +2360,8 @@ impl Bar {
                 gdk::Key::Insert if shift && !control && !other && this.entry.get_visible() && this.clipboard_prefers_attachment() => {
                     this.paste_from_clipboard()
                 }
+                // Alt+M: toggle inline provider / account / API-key switcher.
+                gdk::Key::m | gdk::Key::M if alt && !control && !shift && !super_mod && this.entry.get_visible() => this.toggle_switcher(),
                 // Alt+S: capture the focused window behind Ghost directly into an attachment chip.
                 gdk::Key::s | gdk::Key::S if alt && !control && !shift && !super_mod && this.entry.get_visible() && this.capture_button.is_some() => {
                     this.capture_screen_attachment()
@@ -2259,7 +2490,8 @@ impl Bar {
         let (_, high) = screen(&self.window);
         let outer_w = (width(&self.window) - ROOT_PAD_X).max(200);
         let inner_w = (outer_w - PANEL_INSET_X).max(160);
-        let prompt_h = if self.entry.get_visible() { self.prompt.measure(gtk::Orientation::Vertical, outer_w).1.max(56) } else { 0 };
+        let prompt_h = if self.entry.get_visible() { self.prompt.measure(gtk::Orientation::Vertical, outer_w).1.max(56) } else { 0 }
+            + if self.switcher.get_visible() { self.switcher.measure(gtk::Orientation::Vertical, outer_w).1 + ROOT_GAP } else { 0 };
         let lanes_h = if self.lane_tabs.get_visible() { self.lane_tabs.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let asked_natural = if self.asked.get_visible() { self.asked.measure(gtk::Orientation::Vertical, inner_w).1 } else { 0 };
         let asked_h = asked_natural.min(ASKED_MAX);
@@ -2603,6 +2835,7 @@ impl Bar {
     /// Off the screen. While a turn is running, shrinks to the capsule so the screen is the owner's while the ghost
     /// works; an answer that had ended is hidden, though Up brings it back.
     fn put_away(self: &Rc<Self>) {
+        self.close_switcher();
         self.last_typed.set(None);
         // A turn this bar is reading keeps its capsule.
         if self.live.borrow().is_some() {
@@ -2623,6 +2856,7 @@ impl Bar {
     /// The capsule takes no keyboard, and the pointer only on itself. It says what the ghost is doing, and when the
     /// ghost has answered or asks; summoned (a click on it, or the key), the bar is whole again and shows the turn.
     fn shrink(&self) {
+        self.close_switcher();
         self.shown.set(self.shown.get() + 1);
         self.away.set(true);
         self.entry.set_visible(false);
@@ -2705,6 +2939,428 @@ impl Bar {
 
     fn has_disambig(&self) -> bool {
         self.pending_disambig.borrow().is_some()
+    }
+
+    fn set_switcher_note(&self, text: &str, is_error: bool) {
+        omui::set_class(&self.switcher_note, "error", is_error);
+        self.set_label(&self.switcher_note, text);
+    }
+
+    fn toggle_switcher(self: &Rc<Self>) {
+        if self.switcher.get_visible() {
+            self.close_switcher();
+            return;
+        }
+        self.set_switcher_note("", false);
+        self.switcher_api_box.set_visible(false);
+        self.switcher_models_box.set_visible(false);
+        omui::set_class(&self.switcher_add_api_btn, "active", false);
+        omui::set_class(&self.switcher_models_btn, "active", false);
+        self.render_switcher();
+        self.switcher.set_visible(true);
+        self.fit_panel();
+    }
+
+    fn close_switcher(&self) {
+        if !self.switcher.get_visible() {
+            return;
+        }
+        self.switcher.set_visible(false);
+        self.hide_switcher_api_form();
+        self.switcher_models_box.set_visible(false);
+        omui::set_class(&self.switcher_models_btn, "active", false);
+        self.set_switcher_note("", false);
+        if self.entry.get_visible() && !self.away.get() {
+            self.entry.grab_focus_without_selecting();
+        }
+        self.fit_panel();
+    }
+
+    fn hide_switcher_api_form(&self) {
+        self.switcher_api_key.set_text("");
+        self.switcher_api_box.set_visible(false);
+        omui::set_class(&self.switcher_add_api_btn, "active", false);
+        if self.entry.get_visible() && !self.away.get() && !self.switcher.get_visible() {
+            self.entry.grab_focus_without_selecting();
+        }
+        self.fit_panel();
+    }
+
+    fn toggle_switcher_api_form(self: &Rc<Self>) {
+        if self.switcher_api_box.get_visible() {
+            self.hide_switcher_api_form();
+            return;
+        }
+        self.switcher_models_box.set_visible(false);
+        omui::set_class(&self.switcher_models_btn, "active", false);
+        self.set_switcher_note("", false);
+        self.switcher_api_box.set_visible(true);
+        omui::set_class(&self.switcher_add_api_btn, "active", true);
+        self.switcher_api_key.grab_focus();
+        self.fit_panel();
+    }
+
+    fn toggle_switcher_models(self: &Rc<Self>) {
+        if self.switcher_models_box.get_visible() {
+            self.switcher_models_box.set_visible(false);
+            omui::set_class(&self.switcher_models_btn, "active", false);
+            self.fit_panel();
+            return;
+        }
+        self.hide_switcher_api_form();
+        self.switcher_models_box.set_visible(true);
+        omui::set_class(&self.switcher_models_btn, "active", true);
+        self.switcher_models_filter.set_text("");
+        self.switcher_models_filter.grab_focus();
+        if self.switcher_models_cache.borrow().is_empty() {
+            self.set_switcher_note("Loading models…", false);
+            let this = self.clone();
+            glib::spawn_future_local(async move {
+                match api::call("GET", "/api/ghost/models".to_string(), None).await {
+                    Ok(body) => {
+                        let list = body["models"].as_array().cloned().unwrap_or_default();
+                        *this.switcher_models_cache.borrow_mut() = list;
+                        this.set_switcher_note("", false);
+                        this.render_switcher_models();
+                    }
+                    Err(err) => this.set_switcher_note(&err, true),
+                }
+            });
+        } else {
+            self.render_switcher_models();
+        }
+        self.fit_panel();
+    }
+
+    fn render_switcher_models(self: &Rc<Self>) {
+        omui::clear(&self.switcher_models_list);
+        let q = self.switcher_models_filter.text().trim().to_ascii_lowercase();
+        let chosen = self.ghost_info.borrow()["model"]["chosen"].as_str().map(str::to_string);
+        let models = self.switcher_models_cache.borrow().clone();
+        let mut shown = 0usize;
+        for item in &models {
+            let id = item["id"].as_str().unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let name = item["name"].as_str().unwrap_or(id);
+            let auth = item["auth"].as_str().unwrap_or("");
+            if !q.is_empty() && !id.to_ascii_lowercase().contains(&q) && !name.to_ascii_lowercase().contains(&q) {
+                continue;
+            }
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let title = gtk::Label::builder()
+                .label(name)
+                .xalign(0.0)
+                .hexpand(true)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .css_classes(["bar-switcher-title"])
+                .build();
+            row.append(&title);
+            if auth == "api" {
+                let badge = gtk::Label::builder().label("API").css_classes(["bar-switcher-badge"]).build();
+                row.append(&badge);
+            }
+            let id_lbl = gtk::Label::builder()
+                .label(id)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .max_width_chars(28)
+                .css_classes(["bar-switcher-meta"])
+                .build();
+            row.append(&id_lbl);
+            let btn = gtk::Button::builder().child(&row).css_classes(["bar-switcher-row"]).focus_on_click(false).build();
+            if chosen.as_deref() == Some(id) {
+                btn.add_css_class("active");
+            }
+            let (this, target) = (Rc::downgrade(self), id.to_string());
+            btn.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.choose_model_target(&target);
+                }
+            });
+            self.switcher_models_list.append(&btn);
+            shown += 1;
+            if shown >= 40 {
+                break;
+            }
+        }
+        if shown == 0 {
+            let empty = gtk::Label::builder().label("No matching models.").xalign(0.0).css_classes(["bar-switcher-meta"]).build();
+            self.switcher_models_list.append(&empty);
+        }
+        self.fit_panel();
+    }
+
+    fn render_switcher(self: &Rc<Self>) {
+        omui::clear(&self.switcher_list);
+        let ghost = self.ghost_info.borrow().clone();
+        let chosen = ghost["model"]["chosen"].as_str().map(str::to_string);
+        omui::set_class(&self.switcher_auto_btn, "active", chosen.is_none());
+
+        let append_row = |target: String,
+                          title_text: String,
+                          badge_text: Option<&str>,
+                          meta_text: String,
+                          active: bool,
+                          removable_api_id: Option<String>| {
+            let wrap = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            wrap.add_css_class("bar-switcher-row-wrap");
+            let inner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            let title = gtk::Label::builder()
+                .label(&title_text)
+                .xalign(0.0)
+                .hexpand(true)
+                .single_line_mode(true)
+                .ellipsize(gtk::pango::EllipsizeMode::End)
+                .css_classes(["bar-switcher-title"])
+                .build();
+            inner.append(&title);
+            if let Some(b) = badge_text {
+                let badge = gtk::Label::builder().label(b).css_classes(["bar-switcher-badge"]).build();
+                inner.append(&badge);
+            }
+            if !meta_text.is_empty() {
+                let meta = gtk::Label::builder()
+                    .label(&meta_text)
+                    .single_line_mode(true)
+                    .ellipsize(gtk::pango::EllipsizeMode::End)
+                    .max_width_chars(28)
+                    .css_classes(["bar-switcher-meta"])
+                    .build();
+                inner.append(&meta);
+            }
+            let btn = gtk::Button::builder().child(&inner).css_classes(["bar-switcher-row"]).hexpand(true).focus_on_click(false).build();
+            if active {
+                btn.add_css_class("active");
+            }
+            btn.update_property(&[Property::Label(&title_text)]);
+            let (this, tgt) = (Rc::downgrade(self), target);
+            btn.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.choose_model_target(&tgt);
+                }
+            });
+            wrap.append(&btn);
+            if let Some(api_id) = removable_api_id {
+                let rm =
+                    gtk::Button::builder().label("\u{d7}").css_classes(["bar-dismiss"]).tooltip_text("Remove API key").focus_on_click(false).build();
+                rm.update_property(&[Property::Label(&format!("Remove {title_text}"))]);
+                let this = Rc::downgrade(self);
+                rm.connect_clicked(move |_| {
+                    if let Some(this) = this.upgrade() {
+                        this.remove_switcher_api_key(api_id.clone());
+                    }
+                });
+                wrap.append(&rm);
+            }
+            self.switcher_list.append(&wrap);
+        };
+
+        // 1. Local model row when available.
+        if let Some(runtimes) = ghost["runtimes"].as_array()
+            && let Some(local) = runtimes.iter().find(|r| r["id"] == "local" && r["available"] == true)
+        {
+            let active = chosen.as_deref() == Some("local") || (chosen.is_none() && local["active"] == true);
+            append_row("local".to_string(), "Local".to_string(), None, "On this machine".to_string(), active, None);
+        }
+
+        // 2. Subscription and API-key accounts.
+        let mut any_account = false;
+        if let Some(accounts) = ghost["accounts"].as_array() {
+            for acct in accounts {
+                let target = acct["target"].as_str().unwrap_or_default();
+                if target.is_empty() {
+                    continue;
+                }
+                any_account = true;
+                let auth = acct["auth"].as_str().unwrap_or("");
+                let provider = provider_display_name(acct["provider"].as_str().unwrap_or(""));
+                let label = acct["label"].as_str().filter(|s| !s.is_empty()).unwrap_or(target);
+                let title = if auth == "api" || label.eq_ignore_ascii_case(&provider) { label.to_string() } else { format!("{provider} · {label}") };
+                let mut meta_parts = Vec::new();
+                if let Some(plan) = acct["plan"].as_str().filter(|s| !s.is_empty()) {
+                    meta_parts.push(plan.to_string());
+                }
+                if acct["available"] != true {
+                    meta_parts.push(if auth == "api" { "key missing" } else { "not installed" }.to_string());
+                } else if acct["signedOut"] == true {
+                    meta_parts.push("signed out".to_string());
+                } else if acct["exhausted"] == true {
+                    meta_parts.push("0% left".to_string());
+                } else if let Some(pct) = acct["remainingPercent"].as_u64() {
+                    meta_parts.push(format!("{pct}% left"));
+                } else if auth == "api"
+                    && let Some(def_model) = acct["defaultModel"].as_str().filter(|s| !s.is_empty())
+                {
+                    meta_parts.push(def_model.to_string());
+                }
+                let active = chosen.as_deref() == Some(target) || (chosen.is_none() && acct["active"] == true);
+                let api_id = (auth == "api").then(|| acct["id"].as_str().unwrap_or_default().to_string()).filter(|s| !s.is_empty());
+                append_row(target.to_string(), title, (auth == "api").then_some("API"), meta_parts.join(" · "), active, api_id);
+            }
+        }
+
+        // 3. Fallback provider rows when talking to an older daemon that does not emit `accounts[]`.
+        if !any_account && let Some(runtimes) = ghost["runtimes"].as_array() {
+            for rt in runtimes {
+                let id = rt["id"].as_str().unwrap_or_default();
+                if id.is_empty() || id == "local" || rt["available"] != true {
+                    continue;
+                }
+                let active = chosen.as_deref() == Some(id) || (chosen.is_none() && rt["active"] == true);
+                let meta = if rt["signedOut"] == true {
+                    "signed out".to_string()
+                } else if rt["exhausted"] == true {
+                    "0% left".to_string()
+                } else if let Some(pct) = rt["remainingPercent"].as_u64() {
+                    format!("{pct}% left")
+                } else {
+                    String::new()
+                };
+                append_row(id.to_string(), provider_display_name(id), None, meta, active, None);
+            }
+        }
+
+        // 4. On local Omarchy desktops, offer 1-click `+ Claude`, `+ Codex`, `+ Gemini` subscription account login.
+        if self.machine.borrow().is_none() && env::which("omarchy", &env::current()).is_some() {
+            let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            footer.add_css_class("bar-switcher-footer");
+            for (rt_id, label) in [("claude", "+ Claude"), ("codex", "+ Codex"), ("agy", "+ Gemini")] {
+                let add = gtk::Button::builder().label(label).css_classes(["bar-switcher-pill"]).focus_on_click(false).build();
+                let this = Rc::downgrade(self);
+                let cmd = format!("omarchy agent account add {rt_id}");
+                add.connect_clicked(move |_| {
+                    if let Some(this) = this.upgrade() {
+                        this.close_switcher();
+                        this.run_in_terminal(&cmd);
+                    }
+                });
+                footer.append(&add);
+            }
+            self.switcher_list.append(&footer);
+        }
+        self.fit_panel();
+    }
+
+    fn choose_model_target(self: &Rc<Self>, target: &str) {
+        if self.switcher_busy.replace(true) {
+            return;
+        }
+        let target = target.to_string();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let result = api::call("PUT", "/api/ghost/model".to_string(), Some(json!({ "model": target }))).await;
+            this.switcher_busy.set(false);
+            match result {
+                Ok(resp) => {
+                    {
+                        let mut ghost = this.ghost_info.borrow_mut();
+                        if !ghost.is_object() {
+                            *ghost = json!({});
+                        }
+                        if let Some(obj) = ghost.as_object_mut() {
+                            if !resp["model"].is_null() {
+                                obj.insert("model".to_string(), resp["model"].clone());
+                            }
+                            if resp["accounts"].is_array() {
+                                obj.insert("accounts".to_string(), resp["accounts"].clone());
+                            }
+                        }
+                    }
+                    let shown = model_named(&this.ghost_info.borrow());
+                    if this.model.text().as_str() != shown {
+                        this.model.set_text(&shown);
+                    }
+                    this.close_switcher();
+                    this.shape();
+                    this.settle().await;
+                }
+                Err(err) => this.set_switcher_note(&err, true),
+            }
+        });
+    }
+
+    fn save_switcher_api_key(self: &Rc<Self>) {
+        if self.switcher_busy.get() {
+            return;
+        }
+        let idx = self.switcher_api_provider.selected() as usize;
+        let provider = API_PROVIDER_IDS.get(idx).copied().unwrap_or("custom").to_string();
+        let key = self.switcher_api_key.text().trim().to_string();
+        if key.is_empty() {
+            self.set_switcher_note("Paste an API key first.", true);
+            self.switcher_api_key.grab_focus();
+            return;
+        }
+        let mut payload = serde_json::Map::new();
+        payload.insert("provider".to_string(), json!(provider));
+        payload.insert("apiKey".to_string(), json!(key));
+        payload.insert("verify".to_string(), json!(true));
+        let label = self.switcher_api_label.text().trim().to_string();
+        if !label.is_empty() {
+            payload.insert("label".to_string(), json!(label));
+        }
+        let default_model = self.switcher_api_model.text().trim().to_string();
+        if !default_model.is_empty() {
+            payload.insert("defaultModel".to_string(), json!(default_model));
+        }
+        if provider == "custom" {
+            let base_url = self.switcher_api_url.text().trim().to_string();
+            if base_url.is_empty() {
+                self.set_switcher_note("Custom providers require a base URL.", true);
+                self.switcher_api_url.grab_focus();
+                return;
+            }
+            payload.insert("baseUrl".to_string(), json!(base_url));
+            let proto = if self.switcher_api_proto.selected() == 1 { "anthropic" } else { "openai" };
+            payload.insert("protocol".to_string(), json!(proto));
+        }
+
+        self.switcher_busy.set(true);
+        self.set_switcher_note("Verifying key…", false);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let result = api::call("POST", "/api/accounts/api".to_string(), Some(Value::Object(payload))).await;
+            this.switcher_busy.set(false);
+            match result {
+                Ok(resp) => {
+                    this.switcher_api_key.set_text("");
+                    this.switcher_api_label.set_text("");
+                    this.switcher_api_model.set_text("");
+                    this.switcher_api_url.set_text("");
+                    this.switcher_models_cache.borrow_mut().clear();
+                    this.hide_switcher_api_form();
+                    this.set_switcher_note("", false);
+                    if let Some(target) = resp["account"]["target"].as_str() {
+                        this.choose_model_target(target);
+                    } else {
+                        this.settle().await;
+                    }
+                }
+                Err(err) => this.set_switcher_note(&err, true),
+            }
+        });
+    }
+
+    fn remove_switcher_api_key(self: &Rc<Self>, id: String) {
+        if self.switcher_busy.replace(true) {
+            return;
+        }
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let result = api::call("DELETE", format!("/api/accounts/api/{id}"), None).await;
+            this.switcher_busy.set(false);
+            match result {
+                Ok(_) => {
+                    this.switcher_models_cache.borrow_mut().clear();
+                    this.set_switcher_note("", false);
+                    this.settle().await;
+                }
+                Err(err) => this.set_switcher_note(&err, true),
+            }
+        });
     }
 
     fn clear_disambig(&self) {
@@ -3419,9 +4075,10 @@ impl Bar {
         let viewing_running = self.viewed_running_lane().is_some();
         let hint = prompt_hint(live, viewing_running, options_visible, multi_select, disambig, lane_turns, at, self.running_count.get(), open_count);
         self.set_label(&self.hints, &hint);
-        self.model.set_visible(!self.model.text().is_empty());
-        self.prompt_meta
-            .set_visible(self.model.get_visible() || self.hints.get_visible() || self.microphone.is_some() || self.capture_button.is_some());
+        let has_model = !self.model.text().is_empty();
+        self.model.set_visible(has_model);
+        self.model_button.set_visible(has_model);
+        self.prompt_meta.set_visible(has_model || self.hints.get_visible() || self.microphone.is_some() || self.capture_button.is_some());
 
         // Answer panel footer: per-thread turn counter on the left while stepping, Copy button on the right on settled answers.
         let counter = turn_counter(at, lane_turns);
@@ -3886,9 +4543,13 @@ impl Bar {
         *self.machine.borrow_mut() = settled.machine.clone();
         // A ghost here whose models are all signed out or missing: the ways in, while nothing else is on screen.
         let ways = if settled.machine.is_none() { ways_in_for(&settled.ghost) } else { Vec::new() };
+        *self.ghost_info.borrow_mut() = settled.ghost.clone();
         let model = model_named(&settled.ghost);
         if self.model.text().as_str() != model {
             self.model.set_text(&model);
+        }
+        if self.switcher.get_visible() {
+            self.render_switcher();
         }
         let transcript = match settled.transcript {
             Ok(api::TranscriptUpdate::Full(page)) => {
@@ -6048,5 +6709,40 @@ mod tests {
             merge_withdrawn_follow_ups(&multi, "Current draft").as_deref(),
             Some("First follow-up\n\nSecond follow-up\n\nThird from l2\n\nCurrent draft")
         );
+    }
+
+    #[test]
+    fn model_named_and_ways_in_for_handle_multi_account_subscriptions_and_api_keys() {
+        // Legacy/default stand-in keeps exact label so Broadway QA matches unchanged.
+        assert_eq!(model_named(&json!({ "model": { "where": "cloud", "name": "Stand-in", "chosen": null } })), format!("{CLOUD}  Stand-in"));
+        // Main subscription omits redundant "Main" suffix; secondary account shows its label.
+        assert_eq!(
+            model_named(&json!({ "model": { "where": "cloud", "name": "claude-opus-4-6", "account": "Main", "auth": "sub" } })),
+            format!("{CLOUD}  claude-opus-4-6")
+        );
+        assert_eq!(
+            model_named(&json!({ "model": { "where": "cloud", "name": "claude-opus-4-6", "account": "SummonGhost", "auth": "sub" } })),
+            format!("{CLOUD}  claude-opus-4-6 · SummonGhost")
+        );
+        // API-key account clearly shows `API` suffix.
+        assert_eq!(
+            model_named(&json!({ "model": { "where": "cloud", "name": "claude-sonnet-4-6", "account": "Work", "auth": "api" } })),
+            format!("{CLOUD}  claude-sonnet-4-6 · Work · API")
+        );
+        assert_eq!(
+            model_named(&json!({ "model": { "where": "cloud", "name": "Anthropic", "account": "Anthropic", "auth": "api" } })),
+            format!("{CLOUD}  Anthropic · API")
+        );
+        // A ready API key satisfies `ways_in_for` so the bar does not claim no model can answer.
+        let ghost_with_api = json!({
+            "runtimes": [
+                { "id": "local", "available": false, "exhausted": false, "signedOut": false },
+                { "id": "agy", "available": false, "exhausted": false, "signedOut": false }
+            ],
+            "accounts": [
+                { "target": "api:anthropic", "auth": "api", "available": true, "exhausted": false, "signedOut": false }
+            ]
+        });
+        assert!(ways_in_for(&ghost_with_api).is_empty());
     }
 }

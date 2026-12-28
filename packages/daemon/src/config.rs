@@ -89,9 +89,9 @@ pub struct DaemonConfig {
     /// `"claude"`, `"claude/<id>"`, `"codex"`, `"codex/<id>"`, or `"<agy-id>"`);
     /// None means automatic default walking `model_order` by available quota.
     pub model: Option<String>,
-    /// Automatic fallback priority order (`"modelOrder"`: non-empty unique subset of `local|agy|claude|codex`);
+    /// Automatic fallback priority order (`"modelOrder"`: non-empty unique list of `local|agy|claude|codex|<rt>@<acct>|api:<id>`);
     /// None means default `["local", "agy", "claude", "codex"]`.
-    pub model_order: Option<Vec<crate::quota::RuntimeKind>>,
+    pub model_order: Option<Vec<crate::quota::OrderEntry>>,
     /// The decision model the owner named (`"decisionModel": "<provider>/<model>"`, including `"llama.cpp/<model>"`);
     /// None means local automatic resolution (`llama.cpp` router).
     pub decision_model: Option<String>,
@@ -161,7 +161,7 @@ struct ConfigFile {
     owner: Option<String>,
     apps: Option<Vec<String>>,
     model: Option<String>,
-    model_order: Option<Vec<crate::quota::RuntimeKind>>,
+    model_order: Option<Vec<crate::quota::OrderEntry>>,
     decision_model: Option<String>,
     ghost: Option<GhostAddress>,
 }
@@ -199,10 +199,9 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
             .ok_or_else(|| format!("{shown}: \"model\" must be \"default\", \"local\", \"agy\", \"claude\", \"codex\", or a valid model id."))?;
     }
     if let Some(order) = file.get("modelOrder") {
-        config.model_order = Some(
-            parse_model_order_value(order)
-                .ok_or_else(|| format!("{shown}: \"modelOrder\" must be a non-empty list of unique runtimes (local, agy, claude, codex)."))?,
-        );
+        config.model_order = Some(parse_model_order_value(order).ok_or_else(|| {
+            format!("{shown}: \"modelOrder\" must be a non-empty list of unique targets (local, agy, claude, codex, <rt>@<account>, or api:<id>).")
+        })?);
     }
     if let Some(model) = file.get("decisionModel") {
         config.decision_model = model
@@ -247,40 +246,41 @@ pub fn save_model(env: &Env, home: &Path, named: Option<&str>) -> Result<(), Str
     save_key(env, home, "model", named.map(|name| Value::String(name.to_string())))
 }
 
-/// Set the file's `modelOrder` to the named runtime priority list, or remove it when `None` or matching the default order.
-pub fn save_model_order(env: &Env, home: &Path, order: Option<&[crate::quota::RuntimeKind]>) -> Result<(), String> {
+/// Set the file's `modelOrder` to the named priority list, or remove it when `None` or matching the default order.
+pub fn save_model_order(env: &Env, home: &Path, order: Option<&[crate::quota::OrderEntry]>) -> Result<(), String> {
+    let default = crate::quota::default_order_entries();
     let stored = order
-        .filter(|list| *list != crate::quota::DEFAULT_ORDER)
-        .map(|list| Value::Array(list.iter().map(|rt| Value::String(rt.as_str().to_string())).collect()));
+        .filter(|list| *list != default.as_slice())
+        .map(|list| Value::Array(list.iter().map(|entry| Value::String(entry.as_string())).collect()));
     save_key(env, home, "modelOrder", stored)
 }
 
-/// Parse a non-empty unique list of runtime names (`local`, `agy`, `claude`, `codex`).
-pub fn parse_model_order_words<S: AsRef<str>>(words: &[S]) -> Option<Vec<crate::quota::RuntimeKind>> {
-    if words.is_empty() || words.len() > crate::quota::DEFAULT_ORDER.len() {
+/// Parse a non-empty unique list of order targets (`local`, `agy`, `claude`, `codex`, `<rt>@<account>`, `api:<id>`).
+pub fn parse_model_order_words<S: AsRef<str>>(words: &[S]) -> Option<Vec<crate::quota::OrderEntry>> {
+    if words.is_empty() || words.len() > 32 {
         return None;
     }
     let mut out = Vec::with_capacity(words.len());
     for word in words {
-        let rt = crate::quota::RuntimeKind::parse(word.as_ref())?;
-        if out.contains(&rt) {
+        let entry = crate::quota::OrderEntry::parse(word.as_ref())?;
+        if out.contains(&entry) {
             return None;
         }
-        out.push(rt);
+        out.push(entry);
     }
     Some(out)
 }
 
-/// Parse `modelOrder` from a JSON array of unique runtime names.
-pub fn parse_model_order_value(raw: &Value) -> Option<Vec<crate::quota::RuntimeKind>> {
+/// Parse `modelOrder` from a JSON array of unique order targets.
+pub fn parse_model_order_value(raw: &Value) -> Option<Vec<crate::quota::OrderEntry>> {
     let items: Option<Vec<&str>> = raw.as_array()?.iter().map(Value::as_str).collect();
     parse_model_order_words(&items?)
 }
 
 /// Parse an API `PUT /api/ghost/model-order` `"order"` value:
 /// - `"default"` or `null` → `Some(None)` (restore default order)
-/// - `["claude", "agy", ...]` → `Some(Some(order))`
-pub fn model_order_choice(raw: &Value) -> Option<Option<Vec<crate::quota::RuntimeKind>>> {
+/// - `["claude@summonghost", "agy", "api:anthropic", ...]` → `Some(Some(order))`
+pub fn model_order_choice(raw: &Value) -> Option<Option<Vec<crate::quota::OrderEntry>>> {
     match raw {
         Value::Null => Some(None),
         Value::String(s) if s == "default" => Some(None),
@@ -603,20 +603,26 @@ mod tests {
 
     #[test]
     fn model_order_is_validated_saved_and_removed() {
-        use crate::quota::RuntimeKind;
+        use crate::quota::{OrderEntry, RuntimeKind};
         let (dir, env) = scratch(None);
         let path = dir.join(".config/ghost/config.json");
         assert_eq!(load(&dir, &env).unwrap().model_order, None);
 
-        save_model_order(&env, &dir, Some(&[RuntimeKind::Claude, RuntimeKind::Agy, RuntimeKind::Codex, RuntimeKind::Local])).unwrap();
-        assert_eq!(load(&dir, &env).unwrap().model_order, Some(vec![RuntimeKind::Claude, RuntimeKind::Agy, RuntimeKind::Codex, RuntimeKind::Local]));
+        let custom = vec![
+            OrderEntry::SubAccount { runtime: RuntimeKind::Claude, account_id: "summonghost-2".into() },
+            OrderEntry::Runtime(RuntimeKind::Agy),
+            OrderEntry::ApiAccount("anthropic".into()),
+            OrderEntry::Local,
+        ];
+        save_model_order(&env, &dir, Some(&custom)).unwrap();
+        assert_eq!(load(&dir, &env).unwrap().model_order, Some(custom));
 
         // Saving the default order removes the key cleanly.
-        save_model_order(&env, &dir, Some(&crate::quota::DEFAULT_ORDER)).unwrap();
+        save_model_order(&env, &dir, Some(&crate::quota::default_order_entries())).unwrap();
         assert_eq!(load(&dir, &env).unwrap().model_order, None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
 
-        for bad in [json!([]), json!(["agy", "agy"]), json!(["bogus"]), json!("agy")] {
+        for bad in [json!([]), json!(["agy", "agy"]), json!(["bogus"]), json!("agy"), json!(["api:../bad"]), json!(["local@main"])] {
             rewrite(&dir, json!({ "modelOrder": bad }));
             assert!(load(&dir, &env).unwrap_err().contains("\"modelOrder\""), "{bad}");
         }

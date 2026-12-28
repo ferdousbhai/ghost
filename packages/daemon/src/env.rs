@@ -21,7 +21,7 @@ pub fn home(env: &Env) -> PathBuf {
 }
 
 /// The executable `name` resolves to on `env`'s `PATH`, or None.
-pub(crate) fn which(name: &str, env: &Env) -> Option<PathBuf> {
+pub fn which(name: &str, env: &Env) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     env.get("PATH")?.split(':').filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join(name)).find(|path| {
         // What `access(X_OK)` would say for the owner: a file with an execute bit.

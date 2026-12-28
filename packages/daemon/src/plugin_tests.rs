@@ -97,6 +97,8 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(widget.contains(r#"signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup"]"#));
     assert!(widget.contains(r#"signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup --local"]"#));
     assert!(widget.contains(r#"signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup --decision local"]"#));
+    assert!(widget.contains(r#"signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost account add --api"]"#));
+    assert!(card.contains("card.widget.accounts") && card.contains("card.widget.addApiAccount()"));
     assert!(card.contains("card.needsLocalSetup") && card.contains("card.widget.setupLocal()"));
     assert!(card.contains("card.widget.setupDecisionLocal()") && card.contains("card.widget.runSetup()"));
     assert!(widget.contains(r#"launchingBar.command = ["ghost-bar", "--lane", clean]"#));

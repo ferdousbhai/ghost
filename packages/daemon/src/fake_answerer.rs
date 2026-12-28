@@ -112,7 +112,7 @@ pub(crate) struct Fake {
     /// The model the owner named (`<model>`), or None for default.
     named: Mutex<Option<String>>,
     /// The owner's runtime priority order.
-    order: Mutex<Vec<crate::quota::RuntimeKind>>,
+    order: Mutex<Vec<crate::quota::OrderEntry>>,
     /// Whether `Local` is reported available alongside `Agy` (for testing local-vs-cloud decision routing).
     local_available: Mutex<bool>,
     /// The decision model the owner named (`<provider>/<model>`), or None for local.
@@ -130,7 +130,7 @@ impl Fake {
             next_call: AtomicUsize::new(0),
             calls: Seen::new(),
             named: Mutex::new(None),
-            order: Mutex::new(crate::quota::DEFAULT_ORDER.to_vec()),
+            order: Mutex::new(crate::quota::default_order_entries()),
             local_available: Mutex::new(false),
             decision_named: Mutex::new(None),
             decision_reply: Mutex::new(None),
@@ -230,26 +230,33 @@ impl Answerer for Fake {
     fn answering(&self) -> Option<crate::turn::Answering> {
         let chosen = self.named.lock().unwrap().clone();
         let name = chosen.clone().unwrap_or_else(|| "agy".to_string());
-        Some(crate::turn::Answering { cloud: true, runtime: None, name: Some(name), context: None, tier: None, chosen })
+        Some(crate::turn::Answering { cloud: true, name: Some(name), chosen, ..Default::default() })
     }
 
     fn choose_model(&self, named: Option<String>) {
         *self.named.lock().unwrap() = named;
     }
 
-    fn model_order(&self) -> Vec<crate::quota::RuntimeKind> {
+    fn model_order(&self) -> Vec<crate::quota::OrderEntry> {
         self.order.lock().unwrap().clone()
     }
 
-    fn choose_model_order(&self, order: Option<Vec<crate::quota::RuntimeKind>>) {
-        *self.order.lock().unwrap() = order.unwrap_or_else(|| crate::quota::DEFAULT_ORDER.to_vec());
+    fn choose_model_order(&self, order: Option<Vec<crate::quota::OrderEntry>>) {
+        *self.order.lock().unwrap() = order.unwrap_or_else(crate::quota::default_order_entries);
     }
 
     fn runtimes(&self) -> Vec<crate::quota::RuntimeSummary> {
         let order = self.order.lock().unwrap().clone();
         let local_ready = *self.local_available.lock().unwrap();
-        order
-            .into_iter()
+        let mut seen = Vec::new();
+        for entry in order {
+            if let Some(rt) = entry.runtime_kind()
+                && !seen.contains(&rt)
+            {
+                seen.push(rt);
+            }
+        }
+        seen.into_iter()
             .map(|id| crate::quota::RuntimeSummary {
                 id,
                 available: id == crate::quota::RuntimeKind::Agy || (local_ready && id == crate::quota::RuntimeKind::Local),
@@ -259,6 +266,7 @@ impl Answerer for Fake {
                 remaining_percent: None,
                 resets_at: None,
                 tier: None,
+                accounts: Vec::new(),
             })
             .collect()
     }
@@ -269,11 +277,10 @@ impl Answerer for Fake {
             let cloud = !spec.starts_with("llama.cpp/");
             return Some(crate::turn::Answering {
                 cloud,
-                runtime: None,
                 name: Some(if cloud { "Gemini Decision 2".to_string() } else { spec.strip_prefix("llama.cpp/").unwrap_or(&spec).to_string() }),
                 context: Some(262_144),
-                tier: None,
                 chosen: Some(spec),
+                ..Default::default()
             });
         }
         None

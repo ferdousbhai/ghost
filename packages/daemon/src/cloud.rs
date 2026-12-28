@@ -30,7 +30,7 @@ use crate::config::{Overrides, load_config};
 use crate::env::Env;
 use crate::log::redact_str;
 use crate::process::{ProcessOptions, run_process};
-use crate::quota::{DEFAULT_ORDER, QuotaTracker, RuntimeKind, looks_like_quota_error, signed_out_runtime};
+use crate::quota::{OrderEntry, QuotaTracker, RuntimeKind, default_order_entries, looks_like_quota_error, signed_out_runtime};
 use crate::xdg::{expand_home, resolve};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -216,13 +216,16 @@ pub fn resolve_cloud_candidates(env: &Env, home: &Path, pinned: Option<RuntimeKi
         return Ok(vec![rt]);
     }
 
-    let mut order: Vec<RuntimeKind> = load_config(&Overrides::default(), env, home)
-        .ok()
-        .and_then(|cfg| cfg.model_order)
-        .unwrap_or_else(|| DEFAULT_ORDER.to_vec())
-        .into_iter()
-        .filter(|rt| rt.is_cloud())
-        .collect();
+    let raw_order: Vec<OrderEntry> =
+        load_config(&Overrides::default(), env, home).ok().and_then(|cfg| cfg.model_order).unwrap_or_else(default_order_entries);
+    let mut order: Vec<RuntimeKind> = Vec::new();
+    for entry in raw_order {
+        if let Some(rt) = entry.runtime_kind().filter(|rt| rt.is_cloud())
+            && !order.contains(&rt)
+        {
+            order.push(rt);
+        }
+    }
     for rt in CLOUD_FALLBACK_ORDER {
         if !order.contains(&rt) {
             order.push(rt);
@@ -235,11 +238,20 @@ pub fn resolve_cloud_candidates(env: &Env, home: &Path, pinned: Option<RuntimeKi
         if find_cloud_bin(rt, env).is_none() {
             continue;
         }
-        let st = quota.status(rt);
-        if st.exhausted || st.signed_out {
-            held.push(rt);
+        let sub_accounts = crate::accounts::list_sub_accounts(env, home, rt);
+        let any_ready = if sub_accounts.is_empty() {
+            let st = quota.status(rt);
+            !st.exhausted && !st.signed_out
         } else {
+            sub_accounts.iter().any(|a| {
+                let st = quota.account_status(rt, &a.id);
+                !st.exhausted && !st.signed_out
+            })
+        };
+        if any_ready {
             ready.push(rt);
+        } else {
+            held.push(rt);
         }
     }
     ready.extend(held);
@@ -511,12 +523,23 @@ fn invoke_cloud_argv(
     (exit.code, exit.timed_out, exit.spawn_error, stdout, exit.stderr)
 }
 
-fn run_single_cloud_runtime(rt: RuntimeKind, prompt: &str, exec_cwd: &Path, isolated: bool, env: &Env, abort: &Abort) -> Result<String, String> {
+fn run_single_cloud_runtime(
+    rt: RuntimeKind,
+    account: Option<&crate::accounts::SubAccount>,
+    prompt: &str,
+    exec_cwd: &Path,
+    isolated: bool,
+    env: &Env,
+    abort: &Abort,
+) -> Result<String, String> {
     let Some(bin_path) = find_cloud_bin(rt, env) else {
         return Err(format!("Cloud runtime `{}` is not installed.", rt.as_str()));
     };
     let bin = bin_path.to_string_lossy().into_owned();
-    let child_env = cloud_child_env(env);
+    let mut child_env = cloud_child_env(env);
+    if let Some(acct) = account {
+        crate::accounts::apply_sub_account_env(rt, acct.config_dir.as_deref(), &mut child_env);
+    }
     let codex_tmp =
         (rt == RuntimeKind::Codex).then(|| TempFileCleanup(std::env::temp_dir().join(format!("ghost-cloud-codex-{}.txt", crate::random::uuid()))));
     let combined_prompt = format!("{}\n\n{prompt}", if isolated { ISOLATED_SYSTEM_PROMPT } else { REPO_SYSTEM_PROMPT });
@@ -651,43 +674,67 @@ pub fn run_cloud_offload(req: &CloudRequest, env: &Env, home: &Path, process_cwd
 
     let mut last_err = String::new();
     for (idx, rt) in candidates.iter().copied().enumerate() {
-        match run_single_cloud_runtime(rt, &req.prompt, &exec_cwd, isolated, env, &abort) {
-            Ok(text) => {
-                let final_text = if text.is_empty() || text.ends_with('\n') { text } else { format!("{text}\n") };
-                let bytes = final_text.len();
-                let lines = final_text.lines().count();
-                if let Some(out) = &resolved_out {
-                    write_artifact_atomic(out, &final_text, req.overwrite, env).map_err(|e| (false, e))?;
+        let mut sub_accounts = crate::accounts::list_sub_accounts(env, home, rt);
+        // Prefer ready accounts first (Omarchy-active first, then highest remaining quota).
+        sub_accounts.sort_by_key(|a| {
+            let st = quota.account_status(rt, &a.id);
+            let held = u8::from(st.exhausted || st.signed_out);
+            let active_rank = u8::from(!a.omarchy_active);
+            let inv_pct = 100u8.saturating_sub(st.remaining_percent.unwrap_or(50));
+            (held, active_rank, inv_pct)
+        });
+        let attempts: Vec<Option<crate::accounts::SubAccount>> =
+            if sub_accounts.is_empty() { vec![None] } else { sub_accounts.into_iter().map(Some).collect() };
+        let mut runtime_succeeded = false;
+        for (acct_idx, acct) in attempts.iter().enumerate() {
+            match run_single_cloud_runtime(rt, acct.as_ref(), &req.prompt, &exec_cwd, isolated, env, &abort) {
+                Ok(text) => {
+                    let final_text = if text.is_empty() || text.ends_with('\n') { text } else { format!("{text}\n") };
+                    let bytes = final_text.len();
+                    let lines = final_text.lines().count();
+                    if let Some(out) = &resolved_out {
+                        write_artifact_atomic(out, &final_text, req.overwrite, env).map_err(|e| (false, e))?;
+                    }
+                    return Ok(CloudResult {
+                        runtime: rt,
+                        candidates,
+                        isolated,
+                        cwd_label,
+                        text: final_text,
+                        out_path: resolved_out,
+                        bytes,
+                        lines,
+                        dry_run: false,
+                    });
                 }
-                return Ok(CloudResult {
-                    runtime: rt,
-                    candidates,
-                    isolated,
-                    cwd_label,
-                    text: final_text,
-                    out_path: resolved_out,
-                    bytes,
-                    lines,
-                    dry_run: false,
-                });
-            }
-            Err(err) => {
-                let retryable = if looks_like_quota_error(&err) {
-                    quota.record_exhausted(rt, None);
-                    true
-                } else if signed_out_runtime(&err) == Some(rt) {
-                    quota.record_signed_out(rt);
-                    true
-                } else {
-                    false
-                };
-                if retryable && req.runtime.is_none() && idx + 1 < candidates.len() {
-                    last_err = err;
-                    continue;
+                Err(err) => {
+                    let retryable = if looks_like_quota_error(&err) {
+                        if let Some(a) = acct {
+                            quota.record_account_exhausted(rt, &a.id, None);
+                        } else {
+                            quota.record_exhausted(rt, None);
+                        }
+                        true
+                    } else if signed_out_runtime(&err) == Some(rt) {
+                        quota.record_signed_out(rt);
+                        true
+                    } else {
+                        false
+                    };
+                    if retryable && acct_idx + 1 < attempts.len() {
+                        last_err = err;
+                        continue;
+                    }
+                    if retryable && req.runtime.is_none() && idx + 1 < candidates.len() {
+                        last_err = err;
+                        runtime_succeeded = false;
+                        break;
+                    }
+                    return Err((false, err));
                 }
-                return Err((false, err));
             }
         }
+        let _ = runtime_succeeded;
     }
     Err((false, if last_err.is_empty() { "No cloud runtime answered.".to_string() } else { last_err }))
 }

@@ -1282,8 +1282,9 @@ impl ConversationHost {
         let (running_count, doing, question, question_lane, unread, unread_count, failed, open_lanes_count, lanes_rev) = self.state_summary();
         let snap = self.runtime_snapshot_for_publish();
         let model = crate::turn::model_json(snap.model.clone());
-        let model_order: Vec<&str> = snap.model_order.iter().map(|rt| rt.as_str()).collect();
+        let model_order: Vec<String> = snap.model_order.iter().map(crate::quota::OrderEntry::as_string).collect();
         let runtimes: Vec<Value> = snap.runtimes.iter().map(|r| r.to_json()).collect();
+        let accounts: Vec<Value> = snap.accounts.iter().map(crate::accounts::AccountSummary::to_json).collect();
         let decision_model = crate::turn::model_json(snap.deciding.clone());
         let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
         let said = json!({
@@ -1291,6 +1292,7 @@ impl ConversationHost {
             "model": model,
             "modelOrder": model_order,
             "runtimes": runtimes,
+            "accounts": accounts,
             "decisionModel": decision_model,
             "running": running_count > 0,
             "runningCount": running_count,
@@ -2158,13 +2160,13 @@ impl ConversationHost {
         self.inner.lane_audit.lock().unwrap().clear(&self.inner.ghost.lanes_audit_file())
     }
 
-    /// Effective fallback runtime priority order for automatic default mode.
-    pub fn model_order(&self) -> Vec<crate::quota::RuntimeKind> {
+    /// Effective fallback priority order for automatic default mode.
+    pub fn model_order(&self) -> Vec<crate::quota::OrderEntry> {
         self.runtime_snapshot().model_order.clone()
     }
 
-    /// Update the fallback runtime priority order (`None` restores default `local → agy → claude → codex`).
-    pub fn choose_model_order(&self, order: Option<Vec<crate::quota::RuntimeKind>>) {
+    /// Update the fallback priority order (`None` restores default `local → agy → claude → codex`).
+    pub fn choose_model_order(&self, order: Option<Vec<crate::quota::OrderEntry>>) {
         if let Some(answerer) = &self.inner.answerer {
             answerer.choose_model_order(order);
         }
@@ -2172,9 +2174,20 @@ impl ConversationHost {
         self.announce();
     }
 
-    /// Availability and quota summaries for runtimes in `model_order` order.
+    /// Availability and quota summaries for runtimes.
     pub fn runtimes(&self) -> Vec<crate::quota::RuntimeSummary> {
         self.runtime_snapshot().runtimes.clone()
+    }
+
+    /// All switchable subscription and API-key accounts across providers.
+    pub fn accounts(&self) -> Vec<crate::accounts::AccountSummary> {
+        self.runtime_snapshot().accounts.clone()
+    }
+
+    /// Refresh the cached runtime/account snapshot and broadcast an SSE invalidation.
+    pub fn refresh_accounts(&self) {
+        self.refresh_runtime_snapshot_now();
+        self.announce();
     }
 
     /// What decision model would classify requests now; None, none is available.

@@ -1750,14 +1750,7 @@ fn sequential_questions_scope_question_said_and_drafts_per_decision_and_exclude_
     }
     impl Answerer for ReviewAnswerer {
         fn answering(&self) -> Option<crate::turn::Answering> {
-            Some(crate::turn::Answering {
-                cloud: false,
-                runtime: Some("fake".into()),
-                name: Some("fake".into()),
-                context: None,
-                tier: None,
-                chosen: None,
-            })
+            Some(crate::turn::Answering { cloud: false, runtime: Some("fake".into()), name: Some("fake".into()), ..Default::default() })
         }
         fn turn(&self, input: &crate::turn::PassInput, on_event: &mut dyn FnMut(PassEvent)) -> std::result::Result<(), String> {
             let opt = |value: &str, label: &str| QuestionOption { value: value.into(), label: label.into(), description: None };
@@ -2014,16 +2007,10 @@ fn hot_doing_and_announce_never_run_probes_inline_and_coalesce_state_writes_whil
             }
             let name = self.model_label.lock().unwrap().clone();
             crate::turn::RuntimeSnapshot {
-                model: Some(crate::turn::Answering {
-                    cloud: false,
-                    runtime: Some("local".into()),
-                    name: Some(name),
-                    context: None,
-                    tier: None,
-                    chosen: None,
-                }),
-                model_order: crate::quota::DEFAULT_ORDER.to_vec(),
+                model: Some(crate::turn::Answering { cloud: false, runtime: Some("local".into()), name: Some(name), ..Default::default() }),
+                model_order: crate::quota::default_order_entries(),
                 runtimes: Vec::new(),
+                accounts: Vec::new(),
                 deciding: None,
             }
         }

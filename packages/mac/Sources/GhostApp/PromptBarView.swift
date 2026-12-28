@@ -195,9 +195,57 @@ public struct PromptBarView: View {
     }
 
     private var modelBadge: some View {
-        Text(viewModel.modelBadgeText)
-            .font(.caption2.weight(.medium))
-            .lineLimit(1)
+        Menu {
+            Button {
+                viewModel.selectModel("default")
+            } label: {
+                if viewModel.chosenTarget == nil {
+                    Label("Auto", systemImage: "checkmark")
+                } else {
+                    Text("Auto")
+                }
+            }
+
+            if viewModel.hasLocalRuntime {
+                Button {
+                    viewModel.selectModel("local")
+                } label: {
+                    if viewModel.chosenTarget == "local" {
+                        Label("Local", systemImage: "checkmark")
+                    } else {
+                        Text("Local")
+                    }
+                }
+            }
+
+            if !viewModel.accounts.isEmpty {
+                Divider()
+                ForEach(viewModel.accounts) { account in
+                    let isSelected = viewModel.chosenTarget == account.target
+                        || (viewModel.chosenTarget == nil && account.active)
+                    let suffix = account.isAPI
+                        ? (account.statusDetail.isEmpty ? "API" : "API · \(account.statusDetail)")
+                        : account.statusDetail
+                    let title = suffix.isEmpty ? account.displayTitle : "\(account.displayTitle) — \(suffix)"
+                    Button {
+                        viewModel.selectModel(account.target)
+                    } label: {
+                        if isSelected {
+                            Label(title, systemImage: "checkmark")
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(viewModel.modelBadgeText)
+                    .font(.caption2.weight(.medium))
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+            }
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(
@@ -208,6 +256,10 @@ public struct PromptBarView: View {
                 )
             )
             .foregroundStyle(viewModel.isANEModel ? Color.green : Color.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Switch provider, account, or API key")
     }
 
     // MARK: - Interactive ask_question Card

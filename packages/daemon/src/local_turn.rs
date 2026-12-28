@@ -201,6 +201,9 @@ impl LocalBackend {
         let local_ans = |name: String, context: Option<u64>, chosen: Option<String>| Answering {
             cloud: false,
             runtime: Some("local".to_string()),
+            provider: Some("local".to_string()),
+            account: None,
+            auth: Some("local".to_string()),
             name: Some(name),
             context,
             tier: None,
@@ -498,8 +501,24 @@ pub(crate) fn run_local_loop_with_decisions(
     input: &PassInput,
     on_event: &mut dyn FnMut(PassEvent),
 ) -> Result<(), String> {
+    run_tool_loop(endpoint, crate::accounts::ApiProtocol::OpenAi, false, owner_home, decisions, input, on_event)
+}
+
+/// Core multi-round 3-tool streaming loop shared by local models (`omarchy-local-ai`, `litert-lm`, `llama.cpp`)
+/// and pure-Rust cloud API-key accounts (`OpenAi` and `Anthropic` protocols).
+pub(crate) fn run_tool_loop(
+    endpoint: &LocalEndpoint,
+    protocol: crate::accounts::ApiProtocol,
+    cloud_api: bool,
+    owner_home: &Path,
+    decisions: Option<&DecisionClient>,
+    input: &PassInput,
+    on_event: &mut dyn FnMut(PassEvent),
+) -> Result<(), String> {
     let local_persona = if input.persona.trim().is_empty() {
         String::new()
+    } else if cloud_api {
+        format!("{}\n- App CLIs: read `~/.agents/skills/<app>/SKILL.md` first. Omarchy: `omarchy commands --json`.", input.persona.trim_end())
     } else {
         format!(
             "{}\n- App CLIs: read `~/.agents/skills/<app>/SKILL.md` first. Omarchy: `omarchy commands --json`.\n{LOCAL_CLOUD_OFFLOAD_LINE}",
@@ -601,19 +620,33 @@ pub(crate) fn run_local_loop_with_decisions(
         let mut overflow_retries = 0usize;
         let (reply, sent_message_chars) = loop {
             let sent_chars = characters(&messages);
-            match stream_round_with_retry(
-                pooled.conn.as_mut().expect("pooled connection lives until drop"),
-                &parsed_endpoint,
-                endpoint,
-                &local_persona,
-                &messages,
-                &tools,
-                include_stream_options,
-                reasoning_effort,
-                round,
-                &input.abort,
-                on_event,
-            ) {
+            let round_res = match protocol {
+                crate::accounts::ApiProtocol::Anthropic => crate::api_turn::stream_anthropic_round_with_retry(
+                    pooled.conn.as_mut().expect("pooled connection lives until drop"),
+                    &parsed_endpoint,
+                    endpoint,
+                    &local_persona,
+                    &messages,
+                    &tools,
+                    round,
+                    &input.abort,
+                    on_event,
+                ),
+                crate::accounts::ApiProtocol::OpenAi => stream_round_with_retry(
+                    pooled.conn.as_mut().expect("pooled connection lives until drop"),
+                    &parsed_endpoint,
+                    endpoint,
+                    &local_persona,
+                    &messages,
+                    &tools,
+                    include_stream_options,
+                    reasoning_effort,
+                    round,
+                    &input.abort,
+                    on_event,
+                ),
+            };
+            match round_res {
                 Ok(reply) => break (reply, sent_chars),
                 Err(StreamError::UnsupportedStreamOptions) if include_stream_options => {
                     include_stream_options = false;
@@ -856,20 +889,20 @@ fn parse_tool_arguments(raw: &str) -> (Value, Option<String>) {
 // ── Streaming OpenAI `/chat/completions` client ──────────────────────────
 
 #[derive(Debug)]
-struct PendingToolCall {
-    id: String,
-    name: String,
-    raw_arguments: String,
+pub(crate) struct PendingToolCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) raw_arguments: String,
 }
 
 #[derive(Debug)]
-struct RoundReply {
-    text: String,
-    tool_calls: Vec<PendingToolCall>,
-    usage: Option<Usage>,
+pub(crate) struct RoundReply {
+    pub(crate) text: String,
+    pub(crate) tool_calls: Vec<PendingToolCall>,
+    pub(crate) usage: Option<Usage>,
 }
 
-enum StreamError {
+pub(crate) enum StreamError {
     Aborted,
     ContextOverflow(String),
     UnsupportedStreamOptions,
@@ -877,13 +910,13 @@ enum StreamError {
     Other(String),
 }
 
-fn looks_like_context_overflow(message: &str) -> bool {
+pub(crate) fn looks_like_context_overflow(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     (lower.contains("context") || lower.contains("n_ctx") || lower.contains("prompt"))
         && ["exceed", "too long", "too large", "n_ctx", "overflow", "maximum context", "token limit"].iter().any(|s| lower.contains(s))
 }
 
-fn extract_http_error(body: &str, status: u16) -> String {
+pub(crate) fn extract_http_error(body: &str, status: u16) -> String {
     if let Ok(parsed) = serde_json::from_str::<Value>(body)
         && let Some(msg) = parsed
             .get("error")
@@ -896,7 +929,7 @@ fn extract_http_error(body: &str, status: u16) -> String {
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        format!("Local model server returned HTTP {status}.")
+        format!("Model server returned HTTP {status}.")
     } else if trimmed.len() > 240 {
         format!("HTTP {status}: {}…", crate::text::prefix(trimmed, 240))
     } else {
@@ -937,7 +970,7 @@ fn stream_round_with_retry(
     }
 }
 
-enum StreamOutcome {
+pub(crate) enum StreamOutcome {
     Fatal(StreamError),
     Retryable { why: String, retry_after: Option<Duration> },
 }
@@ -1011,7 +1044,10 @@ fn stream_round_once(
         let status = response.status;
         let retry_after = parse_retry_after(response.headers());
         let text = response.text(MAX_ERROR_BODY).unwrap_or_default();
-        let detail = extract_http_error(&text, status);
+        let mut detail = extract_http_error(&text, status);
+        if status == 429 && !crate::quota::looks_like_quota_error(&detail) {
+            detail = format!("HTTP 429 rate limit: {detail}");
+        }
         if status == 400 && detail.to_ascii_lowercase().contains("stream_options") {
             return Err(StreamOutcome::Fatal(StreamError::UnsupportedStreamOptions));
         }

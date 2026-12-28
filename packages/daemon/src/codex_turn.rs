@@ -648,6 +648,8 @@ fn handle_idle_server_request(stdin: &Arc<Mutex<ChildStdin>>, msg: &Value) {
 struct CodexClient {
     codex_path: PathBuf,
     cwd: PathBuf,
+    account_id: Option<String>,
+    config_dir: Option<PathBuf>,
     child: Child,
     pid: u32,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
@@ -693,10 +695,12 @@ fn elicit_async_question(
 }
 
 impl CodexClient {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         lane: &str,
         codex: &Path,
         cwd: &Path,
+        account: Option<&crate::accounts::SubAccount>,
         env: &Env,
         meta: &Arc<Mutex<CodexMeta>>,
         idle_sink: Arc<Mutex<Option<IdleSink>>>,
@@ -704,6 +708,9 @@ impl CodexClient {
         let mut child_env = env.clone();
         if !child_env.contains_key(crate::sources::VARIABLE) {
             child_env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(cwd).to_string_lossy().into_owned());
+        }
+        if let Some(acct) = account {
+            crate::accounts::apply_sub_account_env(crate::quota::RuntimeKind::Codex, acct.config_dir.as_deref(), &mut child_env);
         }
 
         let mut cmd = Command::new(codex);
@@ -752,6 +759,8 @@ impl CodexClient {
         let mut client = Self {
             codex_path: codex.to_path_buf(),
             cwd: cwd.to_path_buf(),
+            account_id: account.map(|a| a.id.clone()),
+            config_dir: account.and_then(|a| a.config_dir.clone()),
             child,
             pid,
             stdin: Some(stdin),
@@ -1507,37 +1516,59 @@ impl CodexBackend {
         *self.idle_sink.lock().unwrap() = Some(sink);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_connected<'a>(
         guard: &'a mut Option<CodexClient>,
         lane: &str,
         codex: &Path,
         cwd: &Path,
+        account: Option<&crate::accounts::SubAccount>,
         env: &Env,
         meta: &Arc<Mutex<CodexMeta>>,
         idle_sink: &Arc<Mutex<Option<IdleSink>>>,
     ) -> Result<&'a mut CodexClient, String> {
-        let reuse = guard.as_mut().is_some_and(|c| c.is_alive() && c.codex_path == codex && c.cwd == cwd);
+        let target_account_id = account.map(|a| a.id.as_str());
+        let target_config_dir = account.and_then(|a| a.config_dir.as_deref());
+        let reuse = guard.as_mut().is_some_and(|c| {
+            c.is_alive()
+                && c.codex_path == codex
+                && c.cwd == cwd
+                && c.account_id.as_deref() == target_account_id
+                && c.config_dir.as_deref() == target_config_dir
+        });
         if !reuse {
             *guard = None;
-            let spawned = CodexClient::spawn(lane, codex, cwd, env, meta, idle_sink.clone())?;
+            let spawned = CodexClient::spawn(lane, codex, cwd, account, env, meta, idle_sink.clone())?;
             *guard = Some(spawned);
         }
         Ok(guard.as_mut().expect("just connected"))
     }
 
+    #[cfg(test)]
     pub fn turn(&self, model_id: Option<&str>, prompt_text: &str, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        self.turn_for_account(model_id, None, prompt_text, input, on_event)
+    }
+
+    pub fn turn_for_account(
+        &self,
+        model_id: Option<&str>,
+        account: Option<&crate::accounts::SubAccount>,
+        prompt_text: &str,
+        input: &PassInput,
+        on_event: &mut dyn FnMut(PassEvent),
+    ) -> Result<(), String> {
         let Some(codex) = find_codex(&self.env) else {
             return Err(NO_MODEL.to_string());
         };
         let session_file = crate::lanes::session_file(SESSION_FILE, &input.lane);
         let slot = self.clients.slot(&input.lane);
         let mut guard = slot.lock().unwrap();
-        let client = Self::ensure_connected(&mut guard, &input.lane, &codex, &input.cwd, &input.env, &self.meta, &self.idle_sink)?;
+        let client = Self::ensure_connected(&mut guard, &input.lane, &codex, &input.cwd, account, &input.env, &self.meta, &self.idle_sink)?;
         let thread_id = match client.ensure_thread(&session_file, &input.persona, model_id, Some(&input.abort)) {
             Ok(tid) => tid,
             Err(_) if !client.is_alive() && !input.abort.is_aborted() => {
                 *guard = None;
-                let fresh = Self::ensure_connected(&mut guard, &input.lane, &codex, &input.cwd, &input.env, &self.meta, &self.idle_sink)?;
+                let fresh = Self::ensure_connected(&mut guard, &input.lane, &codex, &input.cwd, account, &input.env, &self.meta, &self.idle_sink)?;
                 fresh.ensure_thread(&session_file, &input.persona, model_id, Some(&input.abort))?
             }
             Err(err) => return Err(err),
@@ -1564,15 +1595,31 @@ impl CodexBackend {
         }
     }
 
-    pub fn answering(&self, model_id: Option<&str>, chosen: Option<String>, fallback_tier: Option<String>) -> Option<Answering> {
+    pub fn answering(
+        &self,
+        model_id: Option<&str>,
+        chosen: Option<String>,
+        fallback_tier: Option<String>,
+        account: Option<&crate::accounts::SubAccount>,
+    ) -> Option<Answering> {
         find_codex(&self.env)?;
         let meta = self.meta.lock().unwrap();
         let name = match model_id.or(meta.default_model_id.as_deref()) {
             Some(id) => meta.names.get(id).cloned().unwrap_or_else(|| id.to_string()),
             None => "Codex".to_string(),
         };
-        let tier = meta.tier.clone().or(fallback_tier);
-        Some(Answering { cloud: true, runtime: Some("codex".to_string()), name: Some(name), context: meta.context, tier, chosen })
+        let tier = account.and_then(|a| a.plan.clone()).or(fallback_tier).or_else(|| meta.tier.clone());
+        Some(Answering {
+            cloud: true,
+            runtime: Some("codex".to_string()),
+            provider: Some("codex".to_string()),
+            account: account.map(|a| a.id.clone()),
+            auth: Some("sub".to_string()),
+            name: Some(name),
+            context: meta.context,
+            tier,
+            chosen,
+        })
     }
 
     pub fn reset_session(&self) {
@@ -1820,7 +1867,7 @@ for msg in incoming:
         assert!(events.iter().any(|e| matches!(e, PassEvent::Usage(u) if u.input == 30 && u.cache_read == 10 && u.output == 8)));
         assert_eq!(read_session_file(&conv, SESSION_FILE).as_deref(), Some("thr-99"));
 
-        let ans = backend.answering(None, None, None).unwrap();
+        let ans = backend.answering(None, None, None, None).unwrap();
         assert_eq!(ans.runtime.as_deref(), Some("codex"));
         assert_eq!(ans.name.as_deref(), Some("GPT-6.4"));
         assert_eq!(ans.context, Some(258_400));

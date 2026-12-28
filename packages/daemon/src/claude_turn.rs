@@ -705,6 +705,8 @@ struct ClaudeClient {
     claude_path: PathBuf,
     cwd: PathBuf,
     documents_dir: PathBuf,
+    account_id: Option<String>,
+    config_dir: Option<PathBuf>,
     loaded_persona: String,
     applied_model: Option<String>,
     session_id: Option<String>,
@@ -727,7 +729,9 @@ impl ClaudeClient {
     fn spawn(
         claude: &Path,
         documents: &Path,
+        account: Option<&crate::accounts::SubAccount>,
         resume_session: Option<&str>,
+        allow_account_switch: bool,
         model: Option<&str>,
         input: &PassInput,
         meta: &Arc<Mutex<ClaudeMeta>>,
@@ -736,6 +740,9 @@ impl ClaudeClient {
         let mut child_env = input.env.clone();
         if !child_env.contains_key(crate::sources::VARIABLE) {
             child_env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(&input.cwd).to_string_lossy().into_owned());
+        }
+        if let Some(acct) = account {
+            crate::accounts::apply_sub_account_env(crate::quota::RuntimeKind::Claude, acct.config_dir.as_deref(), &mut child_env);
         }
 
         let mut cmd = Command::new(claude);
@@ -764,6 +771,9 @@ impl ClaudeClient {
         }
         if let Some(sid) = resume_session {
             cmd.arg("--resume").arg(sid);
+            if allow_account_switch {
+                cmd.arg("--allow-account-switch");
+            }
         }
         if let Some(m) = model {
             cmd.arg("--model").arg(m);
@@ -811,6 +821,8 @@ impl ClaudeClient {
             claude_path: claude.to_path_buf(),
             cwd: input.cwd.clone(),
             documents_dir: documents.to_path_buf(),
+            account_id: account.map(|a| a.id.clone()),
+            config_dir: account.and_then(|a| a.config_dir.clone()),
             loaded_persona: input.persona.clone(),
             applied_model: model.map(str::to_string),
             session_id: resume_session.map(str::to_string),
@@ -1267,7 +1279,19 @@ impl ClaudeBackend {
         *self.idle_sink.lock().unwrap() = Some(sink);
     }
 
+    #[cfg(test)]
     pub fn turn(&self, model_id: Option<&str>, prompt_text: &str, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
+        self.turn_for_account(model_id, None, prompt_text, input, on_event)
+    }
+
+    pub fn turn_for_account(
+        &self,
+        model_id: Option<&str>,
+        account: Option<&crate::accounts::SubAccount>,
+        prompt_text: &str,
+        input: &PassInput,
+        on_event: &mut dyn FnMut(PassEvent),
+    ) -> Result<(), String> {
         let Some(claude) = find_claude(&self.env) else {
             return Err(NO_MODEL.to_string());
         };
@@ -1277,14 +1301,28 @@ impl ClaudeBackend {
         let mut guard = slot.lock().unwrap();
 
         let disk_session = read_session_file(&input.cwd, &session_file);
+        let target_account_id = account.map(|a| a.id.as_str());
+        let target_config_dir = account.and_then(|a| a.config_dir.as_deref());
         let can_reuse = guard.as_mut().is_some_and(|c| {
             c.is_alive()
                 && c.claude_path == claude
                 && c.cwd == input.cwd
                 && c.documents_dir == documents
+                && c.account_id.as_deref() == target_account_id
+                && c.config_dir.as_deref() == target_config_dir
                 && c.loaded_persona == input.persona
                 && c.session_id == disk_session
         });
+
+        let spawn_resuming = |sid: Option<&str>| -> Result<ClaudeClient, String> {
+            match ClaudeClient::spawn(&claude, &documents, account, sid, sid.is_some(), model_id, input, &self.meta, self.idle_sink.clone()) {
+                Ok(c) => Ok(c),
+                Err(err) if sid.is_some() && err.to_ascii_lowercase().contains("allow-account-switch") => {
+                    ClaudeClient::spawn(&claude, &documents, account, sid, false, model_id, input, &self.meta, self.idle_sink.clone())
+                }
+                Err(err) => Err(err),
+            }
+        };
 
         if !can_reuse {
             if let Some(old) = guard.as_mut()
@@ -1293,13 +1331,13 @@ impl ClaudeBackend {
                 old.idle.discard();
             }
             *guard = None;
-            let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta, self.idle_sink.clone())?;
+            let spawned = spawn_resuming(disk_session.as_deref())?;
             *guard = Some(spawned);
         } else if let Some(client) = guard.as_mut()
             && client.set_model(model_id, &input.abort).is_err()
         {
             *guard = None;
-            let spawned = ClaudeClient::spawn(&claude, &documents, disk_session.as_deref(), model_id, input, &self.meta, self.idle_sink.clone())?;
+            let spawned = spawn_resuming(disk_session.as_deref())?;
             *guard = Some(spawned);
         }
 
@@ -1330,7 +1368,7 @@ impl ClaudeBackend {
                 if disk_session.is_some() && !saw_output && !input.abort.is_aborted() && looks_like_missing_session(&err) {
                     remove_session_file(&input.cwd, &session_file);
                     *guard = None;
-                    let fresh = ClaudeClient::spawn(&claude, &documents, None, model_id, input, &self.meta, self.idle_sink.clone())?;
+                    let fresh = spawn_resuming(None)?;
                     *guard = Some(fresh);
                     let retry = guard.as_mut().expect("connected").run_prompt(prompt_text, input, &self.meta, on_event);
                     if guard.as_ref().is_some_and(|c| c.holds_untaken) {
@@ -1356,7 +1394,13 @@ impl ClaudeBackend {
         }
     }
 
-    pub fn answering(&self, model_id: Option<&str>, chosen: Option<String>, fallback_tier: Option<String>) -> Option<Answering> {
+    pub fn answering(
+        &self,
+        model_id: Option<&str>,
+        chosen: Option<String>,
+        fallback_tier: Option<String>,
+        account: Option<&crate::accounts::SubAccount>,
+    ) -> Option<Answering> {
         find_claude(&self.env)?;
         let meta = self.meta.lock().unwrap();
         let name = match model_id {
@@ -1368,8 +1412,18 @@ impl ClaudeBackend {
                 .or_else(|| meta.default_model_name.clone())
                 .unwrap_or_else(|| "Claude".to_string()),
         };
-        let tier = meta.tier.clone().or(fallback_tier);
-        Some(Answering { cloud: true, runtime: Some("claude".to_string()), name: Some(name), context: meta.context, tier, chosen })
+        let tier = account.and_then(|a| a.plan.clone()).or(fallback_tier).or_else(|| meta.tier.clone());
+        Some(Answering {
+            cloud: true,
+            runtime: Some("claude".to_string()),
+            provider: Some("claude".to_string()),
+            account: account.map(|a| a.id.clone()),
+            auth: Some("sub".to_string()),
+            name: Some(name),
+            context: meta.context,
+            tier,
+            chosen,
+        })
     }
 
     pub fn reset_session(&self) {
@@ -1682,7 +1736,7 @@ for msg in messages:
         assert!(events.iter().any(|e| matches!(e, PassEvent::Usage(u) if u.input == 50 && u.cache_read == 20)));
         assert_eq!(read_session_file(&conv, SESSION_FILE).as_deref(), Some("claude-sess-42"));
 
-        let ans = backend.answering(None, None, None).unwrap();
+        let ans = backend.answering(None, None, None, None).unwrap();
         assert_eq!(ans.runtime.as_deref(), Some("claude"));
         assert_eq!(ans.context, Some(200_000));
         assert_eq!(ans.tier.as_deref(), Some("Max 20x"));

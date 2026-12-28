@@ -44,7 +44,7 @@ for (const name of scripts) document.write(`<script type="module" src="public/js
 </script>
 <script type="module">
 import { authNoticeFromHash, billingNoticeFromHash, computeShortfallDollars, formatUsd, isTrainHash, previewQuote } from "./public/js/account.js";
-import { createDraftStore, createScrollGesture, fillGhost, wireCopyButton, wireJumpButton } from "./public/js/app.js";
+import { createDraftStore, createScrollGesture, fillGhost, formatModelBadge, wireCopyButton, wireJumpButton } from "./public/js/app.js";
 import { renderMarkdown } from "./public/js/markdown.js";
 import {
   collectWithdrawn, createErrorCollector, createSseWatcher, makeRequestId,
@@ -248,6 +248,13 @@ try {
   check(/<output[^>]*id="conn-status"[^>]*aria-live="polite"/.test(htmlSrc), "index.html mounts <output id=conn-status aria-live=polite>");
   check(!/<output[^>]*id="conn-status"[^>]*\bhidden\b/.test(htmlSrc), "conn-status output stays mounted (not hidden attr)");
   check(/<button[^>]*id="jump-bottom"/.test(htmlSrc), "index.html includes #jump-bottom button");
+  check(/<button[^>]*id="chat-model"/.test(htmlSrc), "index.html includes #chat-model switcher button");
+  check(/<dialog[^>]*id="model-picker"/.test(htmlSrc), "index.html includes #model-picker dialog");
+  check(appSrc.includes('"/ghost/model"') && appSrc.includes('"/accounts/api"'), "app.js wires provider/account/API switcher endpoints");
+  equal(formatModelBadge({ model: { name: "claude/claude-opus-4-6", account: "Main", auth: "sub" } }), "claude-opus-4-6", "main sub hides redundant Main");
+  equal(formatModelBadge({ model: { name: "claude/claude-opus-4-6", account: "SummonGhost", auth: "sub" } }), "claude-opus-4-6 · SummonGhost", "secondary sub shows account label");
+  equal(formatModelBadge({ model: { name: "claude-sonnet-4-6", account: "Work", auth: "api" } }), "claude-sonnet-4-6 · Work · API", "API key badge shows account + API");
+  equal(formatModelBadge({ model: { name: "Anthropic", account: "Anthropic", auth: "api" } }), "Anthropic · API", "API key badge avoids repeating identical name");
   check(!htmlSrc.includes("train-coming-soon") && !htmlSrc.includes("Coming soon"), "index.html restores live custom training view");
   check(htmlSrc.includes('id="train-signed-out"') && htmlSrc.includes('id="train-signed-in"') && htmlSrc.includes('id="billing-card"') && htmlSrc.includes('id="billing-topup"') && htmlSrc.includes('id="topup-amount"') && htmlSrc.includes('id="topup-submit"') && htmlSrc.includes('id="topup-quick"') && htmlSrc.includes('id="train-form"') && htmlSrc.includes('id="train-topup-run"') && htmlSrc.includes('id="keys-card"') && htmlSrc.includes('id="train-runs"'), "index.html mounts full custom training console with custom top-up controls");
   check(htmlSrc.includes("Prepaid credits from $5 ($5-$500)"), "index.html shows $5-$500 custom top-up copy");

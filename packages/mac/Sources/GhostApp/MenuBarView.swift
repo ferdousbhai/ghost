@@ -24,6 +24,14 @@ public struct MenuBarView: View {
     @ObservedObject var viewModel: GhostViewModel
     let onOpenBar: () -> Void
 
+    @State private var showAddApiKey: Bool = false
+    @State private var apiProvider: String = "anthropic"
+    @State private var apiBaseURL: String = ""
+    @State private var apiProtocol: String = "openai"
+    @State private var apiLabel: String = ""
+    @State private var apiDefaultModel: String = ""
+    @State private var apiKeyInput: String = ""
+
     public init(viewModel: GhostViewModel, onOpenBar: @escaping () -> Void) {
         self.viewModel = viewModel
         self.onOpenBar = onOpenBar
@@ -32,6 +40,10 @@ public struct MenuBarView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             headerSection
+
+            Divider()
+
+            accountsSection
 
             Divider()
 
@@ -98,6 +110,224 @@ public struct MenuBarView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
         }
+    }
+
+    // MARK: - Providers, Accounts & API Keys
+
+    private var accountsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Providers & accounts")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Auto") {
+                    viewModel.selectModel("default")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(viewModel.isUpdatingAccount || viewModel.chosenTarget == nil)
+
+                Button(showAddApiKey ? "Close" : "+ API key") {
+                    if showAddApiKey {
+                        clearApiForm()
+                    }
+                    showAddApiKey.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            if let err = viewModel.errorMessage, !err.isEmpty {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+
+            if viewModel.hasLocalRuntime || !viewModel.accounts.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    if viewModel.hasLocalRuntime {
+                        accountRow(
+                            title: "Local",
+                            badge: nil,
+                            detail: "On this Mac",
+                            active: viewModel.chosenTarget == "local"
+                                || (viewModel.chosenTarget == nil && viewModel.isLocalModel),
+                            onSelect: { viewModel.selectModel("local") },
+                            onRemove: nil
+                        )
+                    }
+                    ForEach(viewModel.accounts) { account in
+                        let isActive = viewModel.chosenTarget == account.target
+                            || (viewModel.chosenTarget == nil && account.active)
+                        accountRow(
+                            title: account.displayTitle,
+                            badge: account.isAPI ? "API" : nil,
+                            detail: account.statusDetail,
+                            active: isActive,
+                            onSelect: { viewModel.selectModel(account.target) },
+                            onRemove: account.isAPI ? { viewModel.removeApiAccount(id: account.accountId) } : nil
+                        )
+                    }
+                }
+            }
+
+            if showAddApiKey {
+                addApiKeyForm
+            }
+        }
+    }
+
+    private func accountRow(
+        title: String,
+        badge: String?,
+        detail: String,
+        active: Bool,
+        onSelect: @escaping () -> Void,
+        onRemove: (() -> Void)?
+    ) -> some View {
+        HStack(spacing: 6) {
+            Button(action: onSelect) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(active ? Color.accentColor : Color.secondary.opacity(0.3))
+                        .frame(width: 6, height: 6)
+                    Text(title)
+                        .font(.caption.weight(active ? .semibold : .regular))
+                        .lineLimit(1)
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 9, weight: .bold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Spacer()
+                    if !detail.isEmpty {
+                        Text(detail)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(active ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(viewModel.isUpdatingAccount)
+
+            if let onRemove {
+                Button {
+                    onRemove()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("Remove API key")
+                .disabled(viewModel.isUpdatingAccount)
+            }
+        }
+    }
+
+    private var addApiKeyForm: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker("Provider", selection: $apiProvider) {
+                Text("Anthropic").tag("anthropic")
+                Text("OpenAI").tag("openai")
+                Text("Gemini").tag("gemini")
+                Text("OpenRouter").tag("openrouter")
+                Text("DeepSeek").tag("deepseek")
+                Text("Fireworks").tag("fireworks")
+                Text("Custom").tag("custom")
+            }
+            .pickerStyle(.menu)
+            .controlSize(.small)
+
+            if apiProvider == "custom" {
+                HStack(spacing: 6) {
+                    TextField("Base URL (https://...)", text: $apiBaseURL)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    Picker("", selection: $apiProtocol) {
+                        Text("OpenAI").tag("openai")
+                        Text("Anthropic").tag("anthropic")
+                    }
+                    .labelsHidden()
+                    .frame(width: 92)
+                    .controlSize(.small)
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("Label (optional)", text: $apiLabel)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                TextField("Default model (optional)", text: $apiDefaultModel)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+            }
+
+            SecureField("API key", text: $apiKeyInput)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption)
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    clearApiForm()
+                    showAddApiKey = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("Save key") {
+                    let key = apiKeyInput
+                    let prov = apiProvider
+                    let url = prov == "custom" ? apiBaseURL : nil
+                    let proto = prov == "custom" ? apiProtocol : nil
+                    let lbl = apiLabel
+                    let model = apiDefaultModel
+                    viewModel.saveApiAccount(
+                        provider: prov,
+                        apiKey: key,
+                        label: lbl.isEmpty ? nil : lbl,
+                        baseURL: url,
+                        apiProtocol: proto,
+                        defaultModel: model.isEmpty ? nil : model
+                    ) {
+                        clearApiForm()
+                        showAddApiKey = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+                .disabled(
+                    viewModel.isUpdatingAccount
+                        || apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || (apiProvider == "custom" && apiBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                )
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+    }
+
+    private func clearApiForm() {
+        apiKeyInput = ""
+        apiLabel = ""
+        apiDefaultModel = ""
+        apiBaseURL = ""
     }
 
     // MARK: - Active & Open Lanes

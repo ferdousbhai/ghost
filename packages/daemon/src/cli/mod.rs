@@ -3,6 +3,7 @@
 //! and the owner's scripts rely
 //! on. Nothing in this tree reads the process's environment, home or streams:
 //! they come in through [`CliRuntime`].
+mod account;
 mod args;
 mod cloud;
 mod commands;
@@ -311,13 +312,23 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "model",
-            "model [default|local|agy|claude|codex|<model>|list|order [default|<rt>...]] [--json] [-q]",
-            "Say or choose which runtime or model answers, list available models, or set the quota fallback order.",
-            "ghost model order claude agy codex local",
+            "model [default|local|agy|claude|codex|<rt>@<acct>|api:<id>|<model>|list|order [default|<target>...]] [--json] [-q]",
+            "Say or choose which provider, account, API key, or model answers, list models, or set fallback order.",
+            "ghost model claude@summonghost",
             (0, usize::MAX),
             none,
             none,
             commands::model_command,
+        ),
+        command(
+            "account",
+            "account [list | use <target> | add <provider> [label] [--api] [--id <slug>] [--base-url <url>] [--protocol openai|anthropic] [--model <id>] [--key-stdin | --key-file <path> | --key-env <VAR>] [--no-verify] | remove <target> --yes] [--json] [-q]",
+            "List, switch, add, or remove subscription accounts and API-key providers.",
+            "ghost account add anthropic Work --api --key-stdin",
+            (0, 3),
+            &["api", "key-stdin", "no-verify", "yes"],
+            &["id", "base-url", "protocol", "model", "key-file", "key-env"],
+            account::account_command,
         ),
         command(
             "setup",
@@ -415,6 +426,7 @@ fn suggest_command(verb: &str, commands: &[Command]) -> String {
         "learn" => "ghost instructions learn --json".to_string(),
         "doctor" | "health" | "info" | "ping" | "check" => "ghost status".to_string(),
         "models" => "ghost model list".to_string(),
+        "accounts" | "key" | "keys" | "apikey" | "provider" | "providers" => "ghost account list".to_string(),
         "skills" | "map" => "ghost world".to_string(),
         "archives" | "sessions" => "ghost archive list".to_string(),
         _ => match closest_match(verb, commands.iter().map(|c| c.doc.verb), 2) {

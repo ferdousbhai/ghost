@@ -43,14 +43,7 @@ mod tests {
     const DOCUMENTS: &str = "/home/owner/Documents";
 
     fn cloud_decider() -> Answering {
-        Answering {
-            cloud: true,
-            runtime: None,
-            name: Some("Gemini Decision 2".into()),
-            context: None,
-            tier: None,
-            chosen: Some("google/gemini-decision-2".into()),
-        }
+        Answering { cloud: true, name: Some("Gemini Decision 2".into()), chosen: Some("google/gemini-decision-2".into()), ..Default::default() }
     }
 
     #[test]

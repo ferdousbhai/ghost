@@ -446,6 +446,8 @@ struct AcpClient {
     agent_path: PathBuf,
     cwd: PathBuf,
     documents_dir: PathBuf,
+    account_id: Option<String>,
+    config_dir: Option<PathBuf>,
     child: Child,
     pid: u32,
     stdin: Option<Arc<Mutex<ChildStdin>>>,
@@ -466,11 +468,13 @@ struct AcpClient {
 }
 
 impl AcpClient {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         lane: &str,
         agent: &Path,
         cwd: &Path,
         documents: &Path,
+        account: Option<&crate::accounts::SubAccount>,
         env: &Env,
         meta: &Arc<Mutex<AcpMeta>>,
         idle_sink: Arc<Mutex<Option<IdleSink>>>,
@@ -478,6 +482,9 @@ impl AcpClient {
         let mut child_env = env.clone();
         if !child_env.contains_key(crate::sources::VARIABLE) {
             child_env.insert(crate::sources::VARIABLE.to_string(), crate::sources::file(cwd).to_string_lossy().into_owned());
+        }
+        if let Some(acct) = account {
+            crate::accounts::apply_sub_account_env(crate::quota::RuntimeKind::Agy, acct.config_dir.as_deref(), &mut child_env);
         }
 
         let mut cmd = Command::new(agent);
@@ -520,6 +527,8 @@ impl AcpClient {
             agent_path: agent.to_path_buf(),
             cwd: cwd.to_path_buf(),
             documents_dir: documents.to_path_buf(),
+            account_id: account.map(|a| a.id.clone()),
+            config_dir: account.and_then(|a| a.config_dir.clone()),
             child,
             pid,
             stdin: Some(stdin),
@@ -977,14 +986,24 @@ impl AgyBackend {
         agent: &Path,
         cwd: &Path,
         documents: &Path,
+        account: Option<&crate::accounts::SubAccount>,
         env: &Env,
         meta: &Arc<Mutex<AcpMeta>>,
         idle_sink: &Arc<Mutex<Option<IdleSink>>>,
     ) -> Result<(&'a mut AcpClient, bool), String> {
-        let reuse = guard.as_mut().is_some_and(|c| c.is_alive() && c.agent_path == agent && c.cwd == cwd && c.documents_dir == documents);
+        let target_account_id = account.map(|a| a.id.as_str());
+        let target_config_dir = account.and_then(|a| a.config_dir.as_deref());
+        let reuse = guard.as_mut().is_some_and(|c| {
+            c.is_alive()
+                && c.agent_path == agent
+                && c.cwd == cwd
+                && c.documents_dir == documents
+                && c.account_id.as_deref() == target_account_id
+                && c.config_dir.as_deref() == target_config_dir
+        });
         if !reuse {
             *guard = None;
-            let spawned = AcpClient::spawn(lane, agent, cwd, documents, env, meta, idle_sink.clone())?;
+            let spawned = AcpClient::spawn(lane, agent, cwd, documents, account, env, meta, idle_sink.clone())?;
             *guard = Some(spawned);
         }
         Ok((guard.as_mut().expect("just connected"), reuse))
@@ -992,12 +1011,13 @@ impl AgyBackend {
 
     #[cfg(test)]
     pub fn turn(&self, model_id: Option<&str>, input: &PassInput, on_event: &mut dyn FnMut(PassEvent)) -> Result<(), String> {
-        self.turn_with_prompt(model_id, &input.prompt, input, on_event)
+        self.turn_with_prompt(model_id, None, &input.prompt, input, on_event)
     }
 
     pub fn turn_with_prompt(
         &self,
         model_id: Option<&str>,
+        account: Option<&crate::accounts::SubAccount>,
         prompt_text: &str,
         input: &PassInput,
         on_event: &mut dyn FnMut(PassEvent),
@@ -1012,15 +1032,24 @@ impl AgyBackend {
 
         let had_disk_session = read_session_file(&input.cwd, &session_file).is_some();
         let (client, reused) =
-            Self::ensure_connected(&mut guard, &input.lane, &agent, &input.cwd, &documents, &input.env, &self.meta, &self.idle_sink)?;
+            Self::ensure_connected(&mut guard, &input.lane, &agent, &input.cwd, &documents, account, &input.env, &self.meta, &self.idle_sink)?;
         let session_id = match client.ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort)) {
             Ok(Some(sid)) => sid,
             Ok(None) => return Err("Could not open an ACP session.".to_string()),
             Err(err) if !input.abort.is_aborted() && (!client.is_alive() || (reused && err == AGY_MODEL_LIST_UNREACHABLE)) => {
                 // Transparently respawn once if an idle ACP subprocess died or was warmed offline with an empty catalog.
                 *guard = None;
-                let (fresh, _) =
-                    Self::ensure_connected(&mut guard, &input.lane, &agent, &input.cwd, &documents, &input.env, &self.meta, &self.idle_sink)?;
+                let (fresh, _) = Self::ensure_connected(
+                    &mut guard,
+                    &input.lane,
+                    &agent,
+                    &input.cwd,
+                    &documents,
+                    account,
+                    &input.env,
+                    &self.meta,
+                    &self.idle_sink,
+                )?;
                 match fresh.ensure_session(&session_file, &input.persona, model_id, true, &self.meta, Some(&input.abort)) {
                     Ok(Some(sid)) => sid,
                     Ok(None) => return Err("Could not open an ACP session.".to_string()),
@@ -1075,17 +1104,33 @@ impl AgyBackend {
         }
     }
 
-    pub fn answering(&self, model_id: Option<&str>, chosen: Option<String>, fallback_tier: Option<String>) -> Option<Answering> {
+    pub fn answering(
+        &self,
+        model_id: Option<&str>,
+        chosen: Option<String>,
+        fallback_tier: Option<String>,
+        account: Option<&crate::accounts::SubAccount>,
+    ) -> Option<Answering> {
         find_agent(&self.env)?;
         let (default_id, context, tier) = {
             let meta = self.meta.lock().unwrap();
-            (meta.default_model_id.clone(), meta.context, meta.tier.clone().or(fallback_tier))
+            (meta.default_model_id.clone(), meta.context, account.and_then(|a| a.plan.clone()).or(fallback_tier).or_else(|| meta.tier.clone()))
         };
         let name = match model_id.or(default_id.as_deref()) {
             Some(id) => self.display_name_for(id),
             None => "agy".to_string(),
         };
-        Some(Answering { cloud: true, runtime: Some("agy".to_string()), name: Some(name), context, tier, chosen })
+        Some(Answering {
+            cloud: true,
+            runtime: Some("agy".to_string()),
+            provider: Some("agy".to_string()),
+            account: account.map(|a| a.id.clone()),
+            auth: Some("sub".to_string()),
+            name: Some(name),
+            context,
+            tier,
+            chosen,
+        })
     }
 
     pub fn warm_session(&self, cwd: &Path, persona: &str, model_id: Option<&str>) {
@@ -1097,7 +1142,7 @@ impl AgyBackend {
         let slot = self.clients.slot(crate::lanes::PRIMARY_LANE);
         let mut guard = slot.lock().unwrap();
         if let Ok((client, _)) =
-            Self::ensure_connected(&mut guard, crate::lanes::PRIMARY_LANE, &agent, cwd, &documents, &self.env, &self.meta, &self.idle_sink)
+            Self::ensure_connected(&mut guard, crate::lanes::PRIMARY_LANE, &agent, cwd, &documents, None, &self.env, &self.meta, &self.idle_sink)
         {
             let ready = client.ensure_session(SESSION_FILE, persona, model_id, false, &self.meta, None).is_ok() && client.has_model_catalog;
             if !ready {
@@ -1328,7 +1373,7 @@ for raw in sys.stdin:
 
         // Session id persisted, subscription tier + 1M context captured in `answering()`.
         assert_eq!(read_session_id(&conv).as_deref(), Some("acp-sess-1"));
-        let ans = backend.answering(Some("gemini-4-neon-high"), Some("gemini-4-neon-high".into()), None).unwrap();
+        let ans = backend.answering(Some("gemini-4-neon-high"), Some("gemini-4-neon-high".into()), None, None).unwrap();
         assert!(ans.cloud);
         assert_eq!(ans.name.as_deref(), Some("Gemini 4 Neon (High)"));
         assert_eq!(ans.tier.as_deref(), Some("Google AI Ultra"));

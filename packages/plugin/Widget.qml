@@ -46,12 +46,24 @@ BarWidget {
   property bool fresh: false
   // Last parsed state.json payload excluding its heartbeat timestamp (`at`), so 30s heartbeats skip QML re-bindings.
   property string lastStateBody: ""
+  // Accept providers (`local`, `agy`, `claude`, `codex`), specific sub accounts (`claude@summonghost`),
+  // and opt-in API accounts (`api:anthropic`).
   readonly property var validRuntimes: ["local", "agy", "claude", "codex"]
   property var modelOrder: ["local", "agy", "claude", "codex"]
   property string modelOrderSig: "local,agy,claude,codex"
   readonly property bool customOrder: modelOrderSig !== "local,agy,claude,codex"
   property var runtimes: []
   property string runtimesSig: "[]"
+  property var accounts: []
+  property string accountsSig: "[]"
+
+  function isValidOrderTarget(value) {
+    var s = String(value || "")
+    if (validRuntimes.indexOf(s) !== -1) return true
+    if (/^(?:agy|claude|codex)@[a-z0-9][a-z0-9._-]{0,47}$/.test(s)) return true
+    if (/^api:[a-z0-9][a-z0-9._-]{0,47}$/.test(s)) return true
+    return false
+  }
 
   function isObject(value) {
     return !!value && typeof value === "object" && !Array.isArray(value)
@@ -96,7 +108,7 @@ BarWidget {
     var rawOrder = isFresh && Array.isArray(parsed.modelOrder) ? parsed.modelOrder : []
     for (var i = 0; i < rawOrder.length; i++) {
       var oid = String(rawOrder[i] || "")
-      if (validRuntimes.indexOf(oid) !== -1 && nextOrder.indexOf(oid) === -1) nextOrder.push(oid)
+      if (isValidOrderTarget(oid) && nextOrder.indexOf(oid) === -1) nextOrder.push(oid)
     }
     if (nextOrder.length === 0) nextOrder = ["local", "agy", "claude", "codex"]
     var nextOrderSig = nextOrder.join(",")
@@ -126,6 +138,34 @@ BarWidget {
     if (nextRuntimesSig !== root.runtimesSig) {
       root.runtimesSig = nextRuntimesSig
       root.runtimes = nextRuntimes
+    }
+
+    var nextAccounts = []
+    var rawAccounts = isFresh && Array.isArray(parsed.accounts) ? parsed.accounts : []
+    for (var a = 0; a < rawAccounts.length; a++) {
+      var ae = isObject(rawAccounts[a]) ? rawAccounts[a] : {}
+      var target = String(ae.target || "")
+      if (!/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(target)) continue
+      nextAccounts.push({
+        target: target,
+        id: clipped(ae.id, 48),
+        provider: clipped(ae.provider, 32),
+        label: clipped(ae.label || ae.id, 64),
+        auth: clipped(ae.auth, 8),
+        defaultModel: clipped(ae.defaultModel, 80),
+        plan: clipped(ae.plan, 40),
+        available: ae.available === true,
+        active: ae.active === true,
+        exhausted: ae.exhausted === true,
+        signedOut: ae.signedOut === true,
+        hasQuota: typeof ae.remainingPercent === "number",
+        remainingPercent: typeof ae.remainingPercent === "number" ? Math.max(0, Math.min(100, Math.round(ae.remainingPercent))) : -1
+      })
+    }
+    var nextAccountsSig = JSON.stringify(nextAccounts)
+    if (nextAccountsSig !== root.accountsSig) {
+      root.accountsSig = nextAccountsSig
+      root.accounts = nextAccounts
     }
 
     var nextOptions = []
@@ -210,7 +250,25 @@ BarWidget {
   // the bar's tooltip, which may read its text as markup.
   readonly property string standing: strings.t("state." + state_)
   // The name of what answers, as ghostd knows it; "" where it has none.
-  readonly property string answering: fresh && isObject(said.model) ? clipped(said.model.name, nameLength) : ""
+  readonly property string answering: {
+    if (!fresh || !isObject(said.model)) return ""
+    var base = clipped(said.model.name, nameLength)
+    if (base === "") return ""
+    var auth = clipped(said.model.auth, 8)
+    var acctId = clipped(said.model.account, 48)
+    var acctLabel = acctId
+    if (acctId !== "") {
+      for (var i = 0; i < accounts.length; i++) {
+        if (accounts[i].id === acctId && (auth === "" || accounts[i].auth === auth) && accounts[i].label !== "") {
+          acctLabel = accounts[i].label
+          break
+        }
+      }
+    }
+    if (auth === "api") return clipped(base + " · API", nameLength)
+    if (acctId !== "" && acctId !== "main") return clipped(base + " · " + acctLabel, nameLength)
+    return base
+  }
   readonly property string decisionAnswering: fresh && isObject(said.decisionModel) ? clipped(said.decisionModel.name, nameLength) : ""
   readonly property string decisionWhere: fresh && isObject(said.decisionModel) ? clipped(said.decisionModel.where, 16) : ""
   readonly property bool decisionIsLocal: decisionWhere === "local"
@@ -541,6 +599,12 @@ BarWidget {
     signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost setup --decision local"]
     signingIn.running = true
   }
+  function addApiAccount() {
+    close()
+    signingIn.running = false
+    signingIn.command = ["omarchy-launch-floating-terminal-with-presentation", "ghost account add --api"]
+    signingIn.running = true
+  }
   Process { id: ordering }
   function moveRuntime(runtimeId, delta) {
     var order = modelOrder.slice()
@@ -551,7 +615,7 @@ BarWidget {
     order[index] = order[target]
     order[target] = tmp
     for (var i = 0; i < order.length; i++) {
-      if (validRuntimes.indexOf(order[i]) === -1) return
+      if (!isValidOrderTarget(order[i])) return
     }
     ordering.running = false
     ordering.command = ["ghost", "model", "order", "-q"].concat(order)

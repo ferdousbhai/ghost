@@ -168,7 +168,102 @@ button.bar-lane-new {
 /* Quiet footer inside the prompt: active model on the left, contextual cue and dictation mic on the right. */
 .bar-meta { font-size: 0.82em; }
 .bar-model { color: alpha(@om_text, 0.48); }
+button.bar-model-btn {
+  background: none;
+  border: none;
+  box-shadow: none;
+  border-radius: 6px;
+  min-height: 0;
+  min-width: 0;
+  padding: 2px 6px;
+  margin-left: -6px;
+  transition: background-color 140ms ease-out;
+}
+button.bar-model-btn:hover { background: alpha(@om_text, 0.08); }
+button.bar-model-btn:hover .bar-model { color: @om_text; }
 .bar-hints { color: alpha(@om_text, 0.45); }
+
+/* Inline collapsible provider / account / API-key switcher above the prompt card. */
+.bar-switcher {
+  background: alpha(@om_canvas, 0.98);
+  border: 1px solid alpha(@om_text, 0.12);
+  border-radius: 18px;
+  padding: 12px 16px;
+  box-shadow: 0 14px 36px @om_shadow;
+}
+button.bar-switcher-pill {
+  background: alpha(@om_text, 0.05);
+  border: 1px solid alpha(@om_text, 0.10);
+  border-radius: 999px;
+  box-shadow: none;
+  color: @om_dim_text;
+  font-size: 0.84em;
+  min-height: 0;
+  padding: 3px 11px;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+button.bar-switcher-pill:hover { color: @om_text; background: alpha(@om_text, 0.10); }
+button.bar-switcher-pill.active {
+  color: @om_text;
+  border-color: alpha(@om_accent, 0.7);
+  background: alpha(@om_accent, 0.14);
+  font-weight: 600;
+}
+.bar-switcher-note { font-size: 0.86em; color: @om_dim_text; }
+.bar-switcher-note.error { color: @om_danger; }
+.bar-switcher-row-wrap { margin: 0; }
+button.bar-switcher-row {
+  background: alpha(@om_text, 0.035);
+  border: 1px solid alpha(@om_text, 0.07);
+  border-radius: 10px;
+  box-shadow: none;
+  padding: 7px 11px;
+  min-height: 0;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out;
+}
+button.bar-switcher-row:hover { background: alpha(@om_text, 0.08); border-color: alpha(@om_accent, 0.45); }
+button.bar-switcher-row.active {
+  border-color: alpha(@om_accent, 0.72);
+  background: alpha(@om_accent, 0.13);
+}
+.bar-switcher-title { color: @om_text; font-size: 0.92em; font-weight: 500; }
+.bar-switcher-meta { color: @om_dim_text; font-size: 0.82em; }
+.bar-switcher-badge {
+  background: alpha(@om_accent, 0.16);
+  border-radius: 999px;
+  color: @om_accent;
+  font-size: 0.74em;
+  font-weight: 600;
+  padding: 1px 7px;
+}
+.bar-switcher-sub {
+  margin-top: 2px;
+  padding-top: 8px;
+  border-top: 1px solid alpha(@om_text, 0.08);
+}
+.bar-switcher-input {
+  background: alpha(@om_bg, 0.75);
+  border: 1px solid alpha(@om_text, 0.14);
+  border-radius: 8px;
+  color: @om_text;
+  font-size: 0.9em;
+  min-height: 0;
+  padding: 5px 9px;
+}
+.bar-switcher-input:focus { border-color: alpha(@om_accent, 0.72); }
+.bar-switcher-select button {
+  background: alpha(@om_text, 0.05);
+  border: 1px solid alpha(@om_text, 0.12);
+  border-radius: 8px;
+  font-size: 0.88em;
+  min-height: 0;
+  padding: 4px 10px;
+}
+.bar-switcher-footer {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid alpha(@om_text, 0.08);
+}
 /* The field is the prompt's own box: it draws none of its own. */
 .bar-input > entry {
   background: none;

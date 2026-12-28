@@ -19,6 +19,7 @@ public final class GhostViewModel: ObservableObject {
     @Published public var latestSources: [GhostSourceCard] = []
     @Published public var errorMessage: String?
     @Published public var isConnected: Bool = false
+    @Published public var isUpdatingAccount: Bool = false
     @Published public var localModels: [LocalModelStatus] = []
     @Published public var modelDownloadProgress: [String: Double] = [:]
     @Published public var activeModelDownloadID: String?
@@ -36,8 +37,11 @@ public final class GhostViewModel: ObservableObject {
     }
 
     public var modelBadgeText: String {
-        if let info = ghostSummary?.model.info {
-            return info.badgeLabel
+        if let summary = ghostSummary, let info = summary.model.info {
+            let label = info.account.flatMap { acctId in
+                summary.accounts.first(where: { $0.accountId == acctId && (info.auth == nil || $0.auth == info.auth) })?.label
+            }
+            return info.badgeLabel(accountLabel: label)
         }
         if let state = client?.readCachedStateFile(), let info = state.model?.info {
             return info.badgeLabel
@@ -51,6 +55,18 @@ public final class GhostViewModel: ObservableObject {
 
     public var isLocalModel: Bool {
         ghostSummary?.model.info?.isLocal ?? false
+    }
+
+    public var accounts: [GhostAccountSummary] {
+        ghostSummary?.accounts ?? []
+    }
+
+    public var chosenTarget: String? {
+        ghostSummary?.model.info?.chosen
+    }
+
+    public var hasLocalRuntime: Bool {
+        ghostSummary?.runtimes.contains(where: { $0.id == "local" && $0.available == true }) == true
     }
 
     public var menuBarSymbolName: String {
@@ -222,6 +238,81 @@ public final class GhostViewModel: ObservableObject {
     public func openSource(_ card: GhostSourceCard) {
         if let url = MacDeepLink.url(for: card) {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    // MARK: - Provider, Account & API Key Switching
+
+    public func selectModel(_ target: String) {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        guard let client, !isUpdatingAccount else { return }
+        isUpdatingAccount = true
+        errorMessage = nil
+        Task {
+            defer { self.isUpdatingAccount = false }
+            do {
+                _ = try await client.setModel(target)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func saveApiAccount(
+        provider: String,
+        apiKey: String,
+        label: String? = nil,
+        baseURL: String? = nil,
+        apiProtocol: String? = nil,
+        defaultModel: String? = nil,
+        onSaved: @escaping () -> Void = {}
+    ) {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let client, !trimmedKey.isEmpty, !isUpdatingAccount else { return }
+        isUpdatingAccount = true
+        errorMessage = nil
+        Task {
+            defer { self.isUpdatingAccount = false }
+            do {
+                let saved = try await client.saveApiAccount(
+                    provider: provider,
+                    apiKey: trimmedKey,
+                    label: label?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    baseURL: baseURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    apiProtocol: apiProtocol,
+                    defaultModel: defaultModel?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    verify: true
+                )
+                _ = try? await client.setModel(saved.target)
+                await refreshAll()
+                onSaved()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func removeApiAccount(id: String) {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        guard let client, !isUpdatingAccount else { return }
+        isUpdatingAccount = true
+        errorMessage = nil
+        Task {
+            defer { self.isUpdatingAccount = false }
+            do {
+                try await client.removeApiAccount(id: id)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 

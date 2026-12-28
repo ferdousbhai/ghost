@@ -1,14 +1,17 @@
 import Foundation
 
-// MARK: - Model & Runtime Summary
+// MARK: - Model, Account & Runtime Summary
 
 public struct GhostModelInfo: Codable, Equatable, Sendable {
     public let location: String
     public let runtime: String?
     public let name: String
-    public let chosen: Bool?
+    public let chosen: String?
     public let context: Int?
     public let tier: String?
+    public let provider: String?
+    public let account: String?
+    public let auth: String?
 
     enum CodingKeys: String, CodingKey {
         case location = "where"
@@ -17,6 +20,48 @@ public struct GhostModelInfo: Codable, Equatable, Sendable {
         case chosen
         case context
         case tier
+        case provider
+        case account
+        case auth
+    }
+
+    public init(
+        location: String,
+        runtime: String? = nil,
+        name: String,
+        chosen: String? = nil,
+        context: Int? = nil,
+        tier: String? = nil,
+        provider: String? = nil,
+        account: String? = nil,
+        auth: String? = nil
+    ) {
+        self.location = location
+        self.runtime = runtime
+        self.name = name
+        self.chosen = chosen
+        self.context = context
+        self.tier = tier
+        self.provider = provider
+        self.account = account
+        self.auth = auth
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.location = try c.decodeIfPresent(String.self, forKey: .location) ?? "cloud"
+        self.runtime = try c.decodeIfPresent(String.self, forKey: .runtime)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        if let str = try? c.decodeIfPresent(String.self, forKey: .chosen) {
+            self.chosen = str
+        } else {
+            self.chosen = nil
+        }
+        self.context = try c.decodeIfPresent(Int.self, forKey: .context)
+        self.tier = try c.decodeIfPresent(String.self, forKey: .tier)
+        self.provider = try c.decodeIfPresent(String.self, forKey: .provider)
+        self.account = try c.decodeIfPresent(String.self, forKey: .account)
+        self.auth = try c.decodeIfPresent(String.self, forKey: .auth)
     }
 
     public var isLocal: Bool {
@@ -28,11 +73,27 @@ public struct GhostModelInfo: Codable, Equatable, Sendable {
     }
 
     public var badgeLabel: String {
+        badgeLabel(accountLabel: nil)
+    }
+
+    public func badgeLabel(accountLabel: String?) -> String {
         if isANE {
             return "ANE · \(name)"
         }
         if isLocal {
             return "Local · \(name)"
+        }
+        let shortName = name.split(separator: "/").last.map(String.init) ?? name
+        let rawAccount = account?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let shownAccount = (accountLabel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? rawAccount
+        if auth == "api" {
+            if !shownAccount.isEmpty && shownAccount.lowercased() != shortName.lowercased() {
+                return "\(shortName) · \(shownAccount) · API"
+            }
+            return "\(shortName) · API"
+        }
+        if auth == "sub" && !rawAccount.isEmpty && rawAccount.lowercased() != "main" {
+            return "Cloud · \(shortName) · \(shownAccount)"
         }
         return "Cloud · \(name)"
     }
@@ -75,11 +136,167 @@ public enum GhostAnswering: Equatable, Sendable, Codable {
     }
 }
 
+public struct GhostAccountSummary: Codable, Equatable, Sendable, Identifiable {
+    public var id: String { target }
+    public let target: String
+    public let accountId: String
+    public let provider: String
+    public let label: String
+    public let auth: String
+    public let defaultModel: String?
+    public let plan: String?
+    public let email: String?
+    public let available: Bool
+    public let active: Bool
+    public let exhausted: Bool
+    public let signedOut: Bool
+    public let remainingPercent: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case target
+        case accountId = "id"
+        case provider
+        case label
+        case auth
+        case defaultModel
+        case plan
+        case email
+        case available
+        case active
+        case exhausted
+        case signedOut
+        case remainingPercent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.target = try c.decode(String.self, forKey: .target)
+        self.accountId = try c.decodeIfPresent(String.self, forKey: .accountId) ?? self.target
+        self.provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? self.accountId
+        self.auth = try c.decodeIfPresent(String.self, forKey: .auth) ?? "sub"
+        self.defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
+        self.plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        self.email = try c.decodeIfPresent(String.self, forKey: .email)
+        self.available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? true
+        self.active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        self.exhausted = try c.decodeIfPresent(Bool.self, forKey: .exhausted) ?? false
+        self.signedOut = try c.decodeIfPresent(Bool.self, forKey: .signedOut) ?? false
+        self.remainingPercent = try c.decodeIfPresent(Int.self, forKey: .remainingPercent)
+    }
+
+    public var isAPI: Bool {
+        auth == "api"
+    }
+
+    public var displayTitle: String {
+        let prov: String
+        switch provider.lowercased() {
+        case "agy": prov = "Gemini"
+        case "claude": prov = "Claude"
+        case "codex": prov = "Codex"
+        case "anthropic": prov = "Anthropic"
+        case "openai": prov = "OpenAI"
+        case "gemini": prov = "Gemini"
+        case "openrouter": prov = "OpenRouter"
+        case "deepseek": prov = "DeepSeek"
+        case "fireworks": prov = "Fireworks"
+        default: prov = provider
+        }
+        if isAPI || prov.isEmpty || label.lowercased() == prov.lowercased() {
+            return label
+        }
+        return "\(prov) · \(label)"
+    }
+
+    public var statusDetail: String {
+        var parts: [String] = []
+        if let plan, !plan.isEmpty {
+            parts.append(plan)
+        }
+        if !available {
+            parts.append(isAPI ? "key missing" : "not installed")
+        } else if signedOut {
+            parts.append("signed out")
+        } else if exhausted {
+            parts.append("0% left")
+        } else if let pct = remainingPercent {
+            parts.append("\(pct)% left")
+        } else if isAPI, let model = defaultModel, !model.isEmpty {
+            parts.append(model)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+public struct GhostListedModel: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let location: String
+    public let runtime: String?
+    public let auth: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case location = "where"
+        case runtime
+        case auth
+    }
+}
+
+public struct GhostModelUpdateResponse: Codable, Equatable, Sendable {
+    public let model: GhostAnswering
+    public let accounts: [GhostAccountSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case model, accounts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.model = try c.decodeIfPresent(GhostAnswering.self, forKey: .model) ?? .unavailable
+        self.accounts = try c.decodeIfPresent([GhostAccountSummary].self, forKey: .accounts) ?? []
+    }
+}
+
 public struct GhostRuntimeSummary: Codable, Equatable, Sendable {
-    public let runtime: String
+    public let id: String
+    public var runtime: String { id }
     public let available: Bool?
+    public let active: Bool?
+    public let exhausted: Bool?
     public let signedOut: Bool?
+    public let remainingPercent: Int?
     public let name: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, runtime, available, active, exhausted, signedOut, remainingPercent, name
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedId = try c.decodeIfPresent(String.self, forKey: .id)
+        let decodedRuntime = try c.decodeIfPresent(String.self, forKey: .runtime)
+        self.id = decodedId ?? decodedRuntime ?? ""
+        self.available = try c.decodeIfPresent(Bool.self, forKey: .available)
+        self.active = try c.decodeIfPresent(Bool.self, forKey: .active)
+        self.exhausted = try c.decodeIfPresent(Bool.self, forKey: .exhausted)
+        self.signedOut = try c.decodeIfPresent(Bool.self, forKey: .signedOut)
+        self.remainingPercent = try c.decodeIfPresent(Int.self, forKey: .remainingPercent)
+        self.name = try c.decodeIfPresent(String.self, forKey: .name)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encodeIfPresent(available, forKey: .available)
+        try c.encodeIfPresent(active, forKey: .active)
+        try c.encodeIfPresent(exhausted, forKey: .exhausted)
+        try c.encodeIfPresent(signedOut, forKey: .signedOut)
+        try c.encodeIfPresent(remainingPercent, forKey: .remainingPercent)
+        try c.encodeIfPresent(name, forKey: .name)
+    }
 }
 
 public struct GhostSummary: Codable, Equatable, Sendable {
@@ -88,10 +305,11 @@ public struct GhostSummary: Codable, Equatable, Sendable {
     public let model: GhostAnswering
     public let modelOrder: [String]
     public let runtimes: [GhostRuntimeSummary]
+    public let accounts: [GhostAccountSummary]
     public let decisionModel: GhostAnswering
 
     enum CodingKeys: String, CodingKey {
-        case owner, machine, model, modelOrder, runtimes, decisionModel
+        case owner, machine, model, modelOrder, runtimes, accounts, decisionModel
     }
 
     public init(from decoder: Decoder) throws {
@@ -101,6 +319,7 @@ public struct GhostSummary: Codable, Equatable, Sendable {
         self.model = try c.decodeIfPresent(GhostAnswering.self, forKey: .model) ?? .unavailable
         self.modelOrder = try c.decodeIfPresent([String].self, forKey: .modelOrder) ?? []
         self.runtimes = try c.decodeIfPresent([GhostRuntimeSummary].self, forKey: .runtimes) ?? []
+        self.accounts = try c.decodeIfPresent([GhostAccountSummary].self, forKey: .accounts) ?? []
         self.decisionModel = try c.decodeIfPresent(GhostAnswering.self, forKey: .decisionModel) ?? .unavailable
     }
 }

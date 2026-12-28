@@ -717,6 +717,7 @@ fn prints_the_usage_screen_with_no_verb() {
             "status",
             "use",
             "model",
+            "account",
             "setup",
             "decide",
             "world",
@@ -1550,8 +1551,8 @@ fn model_list_queries_agy_and_decide_list_runs_without_node() {
         serde_json::from_str::<Value>(&daemon.run(&["model", "list", "--json"]).stdout).unwrap(),
         json!({
             "models": [
-                { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)", "where": "cloud", "runtime": "agy" },
-                { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)", "where": "cloud", "runtime": "agy" },
+                { "id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)", "where": "cloud", "runtime": "agy", "auth": "sub" },
+                { "id": "claude-opus-5-5-high", "name": "Claude Opus 5.5 (High)", "where": "cloud", "runtime": "agy", "auth": "sub" },
             ]
         })
     );
@@ -2419,4 +2420,119 @@ else:
     assert!(coding.stdout.contains("# Report\nUpgrade @types/node"), "{}", coding.stdout);
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn account_cli_lists_switches_adds_interactively_and_removes_api_accounts() {
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "GET /api/accounts" => responder.json(
+            200,
+            &json!({
+                "accounts": [
+                    {
+                        "target": "claude@summonghost",
+                        "id": "summonghost",
+                        "provider": "claude",
+                        "label": "SummonGhost",
+                        "auth": "sub",
+                        "plan": "Team 5x",
+                        "available": true,
+                        "active": true,
+                        "exhausted": false,
+                        "signedOut": false,
+                        "remainingPercent": 82
+                    },
+                    {
+                        "target": "api:anthropic",
+                        "id": "anthropic",
+                        "provider": "anthropic",
+                        "label": "Anthropic",
+                        "auth": "api",
+                        "defaultModel": "claude-sonnet-4-6",
+                        "available": true,
+                        "active": false,
+                        "exhausted": false,
+                        "signedOut": false
+                    }
+                ]
+            }),
+        ),
+        "PUT /api/ghost/model" => {
+            let chosen = request.body.as_ref().and_then(|b| b["model"].as_str()).unwrap_or("default");
+            responder.json(
+                200,
+                &json!({
+                    "model": {
+                        "where": "cloud",
+                        "name": chosen,
+                        "chosen": chosen,
+                        "provider": "claude",
+                        "account": "SummonGhost",
+                        "auth": "sub"
+                    },
+                    "accounts": []
+                }),
+            )
+        }
+        "POST /api/accounts/api" => {
+            let body = request.body.as_ref().unwrap();
+            let provider = body["provider"].as_str().unwrap_or("custom");
+            let id = body["id"].as_str().unwrap_or(provider);
+            let label = body["label"].as_str().unwrap_or(provider);
+            responder.json(
+                201,
+                &json!({
+                    "account": {
+                        "target": format!("api:{id}"),
+                        "id": id,
+                        "label": label,
+                        "provider": provider,
+                        "auth": "api",
+                        "defaultModel": body["defaultModel"]
+                    }
+                }),
+            )
+        }
+        "DELETE /api/accounts/api/anthropic" => responder.json(200, &json!({ "removed": "anthropic" })),
+        _ => unexpected(responder),
+    });
+
+    // 1. `ghost account` lists sub and API accounts with status and quiet target ids.
+    let listed = daemon.run(&["account"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    assert!(
+        listed.stdout.contains("claude@summonghost") && listed.stdout.contains("82% left") && listed.stdout.contains("api:anthropic"),
+        "{}",
+        listed.stdout
+    );
+    assert_eq!(daemon.run(&["account", "list", "-q"]).stdout, "claude@summonghost\napi:anthropic\n");
+
+    // 2. `ghost account use` routes through PUT /api/ghost/model.
+    let switched = daemon.run(&["account", "use", "claude@summonghost"]);
+    assert_eq!(switched.code, 0, "{}", switched.stderr);
+    assert!(switched.stdout.contains("claude@summonghost"), "{}", switched.stdout);
+
+    // 3. `ghost account add anthropic --api --key-stdin --no-verify` reads the secret from stdin without echoing it.
+    let added = run_with(
+        &["account", "add", "anthropic", "Work API", "--api", "--key-stdin", "--no-verify", "--model", "claude-sonnet-4-6"],
+        &daemon.env,
+        &daemon.dir,
+        piped("sk-ant-test-secret-123\n"),
+    );
+    assert_eq!(added.code, 0, "{}", added.stderr);
+    assert!(!added.stdout.contains("sk-ant-test-secret-123"), "API key leaked to stdout: {}", added.stdout);
+    assert!(added.stdout.contains("api:anthropic"), "{}", added.stdout);
+
+    // 4. Interactive `ghost account add --api` (used by Omarchy plugin's `+ API key` button) prompts for provider, label, model, key.
+    let interactive =
+        run_at_a_terminal(&daemon, &["account", "add", "--api", "--no-verify"], "4\nMy Router\nanthropic/claude-sonnet-4.6\nsk-or-secret-999\n");
+    assert_eq!(interactive.code, 0, "{}", interactive.stderr);
+    assert!(interactive.stdout.contains("api:openrouter"), "{}", interactive.stdout);
+    assert!(!interactive.stdout.contains("sk-or-secret-999") && !interactive.stderr.contains("sk-or-secret-999"));
+
+    // 5. `ghost account remove` requires `--yes` and deletes cleanly when confirmed.
+    assert_eq!(daemon.run(&["account", "remove", "api:anthropic"]).code, 2);
+    let removed = daemon.run(&["account", "remove", "api:anthropic", "--yes"]);
+    assert_eq!(removed.code, 0, "{}", removed.stderr);
+    assert!(removed.stdout.contains("Removed API account api:anthropic"), "{}", removed.stdout);
 }

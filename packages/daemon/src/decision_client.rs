@@ -824,28 +824,26 @@ impl DecisionClient {
                 });
                 return Some(Answering {
                     cloud,
-                    runtime: None,
                     name: Some(found.as_ref().map_or_else(|| model_id.to_string(), |m| m.name.clone())),
                     context: found.and_then(|m| m.context),
-                    tier: None,
                     chosen: Some(spec),
+                    ..Default::default()
                 });
             }
             if let Some(model_id) = parse_google_decision_model(&spec) {
                 return Some(Answering {
                     cloud: true,
-                    runtime: None,
                     name: Some(google_model_display_name(model_id)),
                     context: Some(GOOGLE_CONTEXT_WINDOW),
-                    tier: None,
                     chosen: Some(spec),
+                    ..Default::default()
                 });
             }
             return None;
         }
         let picked = self.probe_llama_cached().into_iter().next()?;
         let cloud = !ParsedUrl::parse(&picked.root).is_ok_and(|u| u.is_loopback());
-        Some(Answering { cloud, runtime: None, name: Some(picked.name), context: picked.context, tier: None, chosen: None })
+        Some(Answering { cloud, name: Some(picked.name), context: picked.context, ..Default::default() })
     }
 
     /// Run a decision request ONLY against a loopback native local decision model (`!cloud`).

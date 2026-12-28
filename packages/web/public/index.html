@@ -100,6 +100,7 @@
     <a id="chat-back" class="round small back" href="#/" aria-label="Machines"><svg class="icon"><use href="#i-back"/></svg></a>
     <span class="avatar small"><svg class="glyph"><use href="#i-ghost"/></svg></span>
     <div class="titles"><div id="chat-title" class="chat-title"></div><div id="chat-sub" class="sub"></div></div>
+    <button id="chat-model" class="model-pill" type="button" hidden aria-label="Switch provider, account, or API key"></button>
     <output id="conn-status" class="conn-pill" aria-live="polite"></output>
     <details id="chat-tools" class="tools" hidden><summary aria-label="Conversation menu">⋯</summary><div>
       <button id="chat-restart" type="button">Start over…</button>
@@ -291,6 +292,63 @@ curl -H "Authorization: Bearer $SG_API_KEY" https://summonghost.com/api/training
     <button id="confirm-add-cancel" class="pill quiet" type="button">Cancel</button>
     <button id="confirm-add-ok" class="pill" type="button">Add machine</button>
   </div>
+</dialog>
+
+<dialog id="model-picker" class="model-dialog" aria-labelledby="model-picker-title">
+  <div class="model-dialog-head">
+    <h2 id="model-picker-title">Providers &amp; accounts</h2>
+    <button id="model-picker-close" class="round small" type="button" aria-label="Close">×</button>
+  </div>
+  <div class="model-dialog-bar">
+    <button id="model-pick-auto" class="quick-chip" type="button">Auto</button>
+    <button id="model-pick-models" class="quick-chip" type="button">Models</button>
+    <button id="model-pick-add-api" class="quick-chip" type="button">+ API key</button>
+  </div>
+  <p id="model-picker-note" class="error" role="status"></p>
+  <div id="model-picker-list" class="model-list"></div>
+  <div id="model-picker-catalog" class="model-sub" hidden>
+    <input id="model-picker-filter" class="model-filter" type="search" placeholder="Filter models" autocomplete="off" spellcheck="false">
+    <div id="model-picker-catalog-list" class="model-list"></div>
+  </div>
+  <form id="model-api-form" class="model-sub" hidden>
+    <div class="field-grid">
+      <label class="field"><span>Provider</span>
+        <select id="model-api-provider" name="provider">
+          <option value="anthropic">Anthropic</option>
+          <option value="openai">OpenAI</option>
+          <option value="gemini">Gemini</option>
+          <option value="openrouter">OpenRouter</option>
+          <option value="deepseek">DeepSeek</option>
+          <option value="fireworks">Fireworks</option>
+          <option value="custom">Custom</option>
+        </select>
+      </label>
+      <label class="field" id="model-api-proto-wrap" hidden><span>Protocol</span>
+        <select id="model-api-proto" name="protocol">
+          <option value="openai">OpenAI</option>
+          <option value="anthropic">Anthropic</option>
+        </select>
+      </label>
+    </div>
+    <label class="field" id="model-api-url-wrap" hidden><span>Base URL</span>
+      <input id="model-api-url" name="baseUrl" type="url" placeholder="https://api.example.com/v1" autocomplete="off" spellcheck="false">
+    </label>
+    <div class="field-grid">
+      <label class="field"><span>Label (optional)</span>
+        <input id="model-api-label" name="label" maxlength="64" placeholder="Work API" autocomplete="off">
+      </label>
+      <label class="field"><span>Default model (optional)</span>
+        <input id="model-api-model" name="defaultModel" maxlength="120" placeholder="claude-sonnet-4-6" autocomplete="off" spellcheck="false">
+      </label>
+    </div>
+    <label class="field"><span>API key</span>
+      <input id="model-api-key" name="apiKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false" required>
+    </label>
+    <div class="dialog-actions">
+      <button id="model-api-cancel" class="pill quiet" type="button">Cancel</button>
+      <button id="model-api-save" class="pill" type="submit">Save key</button>
+    </div>
+  </form>
 </dialog>
 
 <template id="empty-log"><div class="empty"><svg class="glyph"><use href="#i-ghost"/></svg><span></span></div></template>

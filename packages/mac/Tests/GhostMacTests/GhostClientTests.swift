@@ -226,8 +226,23 @@ final class GhostClientTests: XCTestCase {
 
             switch (method, path) {
             case ("GET", "/api/ghost"):
-                let json = #"{"owner":"alice","machine":"mac","model":{"where":"local","runtime":"litert-lm","name":"gemma-4-e2b"},"modelOrder":["local","agy"],"runtimes":[],"decisionModel":{"where":"local","name":"ghost-decision-0.8b"}}"#
+                let json = #"{"owner":"alice","machine":"mac","model":{"where":"local","runtime":"litert-lm","name":"gemma-4-e2b","chosen":null},"modelOrder":["local","agy"],"runtimes":[{"id":"local","available":true,"active":true,"exhausted":false,"signedOut":false}],"accounts":[{"target":"claude@summonghost","id":"summonghost","provider":"claude","label":"SummonGhost","auth":"sub","plan":"Team 5x","available":true,"active":false,"exhausted":false,"signedOut":false,"remainingPercent":82}],"decisionModel":{"where":"local","name":"ghost-decision-0.8b"}}"#
                 return (200, ["Content-Type": "application/json"], Data(json.utf8))
+            case ("PUT", "/api/ghost/model"):
+                let json = #"{"model":{"where":"cloud","name":"claude-sonnet-4-6","chosen":"api:anthropic","provider":"anthropic","account":"Work","auth":"api"},"accounts":[{"target":"api:anthropic","id":"anthropic","provider":"anthropic","label":"Work","auth":"api","defaultModel":"claude-sonnet-4-6","available":true,"active":true,"exhausted":false,"signedOut":false}]}"#
+                return (200, ["Content-Type": "application/json"], Data(json.utf8))
+            case ("GET", "/api/ghost/models"):
+                let json = #"{"models":[{"id":"api:anthropic/claude-sonnet-4-6","name":"Claude Sonnet 4.6","where":"cloud","runtime":"api:anthropic","auth":"api"}]}"#
+                return (200, ["Content-Type": "application/json"], Data(json.utf8))
+            case ("GET", "/api/accounts"):
+                let json = #"{"accounts":[{"target":"claude@summonghost","id":"summonghost","provider":"claude","label":"SummonGhost","auth":"sub","plan":"Team 5x","available":true,"active":false,"exhausted":false,"signedOut":false,"remainingPercent":82}]}"#
+                return (200, ["Content-Type": "application/json"], Data(json.utf8))
+            case ("POST", "/api/accounts/api"):
+                XCTAssertNotNil(body)
+                let json = #"{"account":{"target":"api:anthropic","id":"anthropic","provider":"anthropic","label":"Work","auth":"api","defaultModel":"claude-sonnet-4-6"}}"#
+                return (201, ["Content-Type": "application/json"], Data(json.utf8))
+            case ("DELETE", "/api/accounts/api/anthropic"):
+                return (200, ["Content-Type": "application/json"], Data(#"{"removed":"anthropic"}"#.utf8))
             case ("GET", "/api/conversation"):
                 let json = #"{"messageCount":2,"unread":false,"failed":false,"running":false,"runningCount":0,"activeLanes":[],"openLanes":[],"unreadLanes":[]}"#
                 return (200, ["Content-Type": "application/json"], Data(json.utf8))
@@ -263,6 +278,19 @@ final class GhostClientTests: XCTestCase {
         XCTAssertEqual(summary.owner, "alice")
         XCTAssertEqual(summary.model.info?.isANE, true)
         XCTAssertEqual(summary.model.info?.badgeLabel, "ANE · gemma-4-e2b")
+        XCTAssertEqual(summary.accounts.count, 1)
+        XCTAssertEqual(summary.accounts[0].displayTitle, "Claude · SummonGhost")
+        XCTAssertEqual(summary.accounts[0].statusDetail, "Team 5x · 82% left")
+
+        let savedApi = try await client.saveApiAccount(provider: "anthropic", apiKey: "sk-ant-test", label: "Work", defaultModel: "claude-sonnet-4-6")
+        XCTAssertEqual(savedApi.target, "api:anthropic")
+        let updatedModel = try await client.setModel("api:anthropic")
+        XCTAssertEqual(updatedModel.model.info?.badgeLabel, "claude-sonnet-4-6 · Work · API")
+        let listedModels = try await client.fetchModels()
+        XCTAssertEqual(listedModels.first?.id, "api:anthropic/claude-sonnet-4-6")
+        let listedAccounts = try await client.fetchAccounts()
+        XCTAssertEqual(listedAccounts.first?.target, "claude@summonghost")
+        try await client.removeApiAccount(id: "anthropic")
 
         let conv = try await client.fetchConversation()
         XCTAssertEqual(conv.messageCount, 2)

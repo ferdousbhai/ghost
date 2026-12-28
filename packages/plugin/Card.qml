@@ -60,7 +60,20 @@ Column {
     if (id === "agy") return card.words.t("card.model.agy")
     if (id === "claude") return card.words.t("card.model.claude")
     if (id === "codex") return card.words.t("card.model.codex")
+    if (id.indexOf("api:") === 0) return id.slice(4) + " · " + card.words.t("card.model.api")
     return id
+  }
+  function accountMeta(acct) {
+    if (acct.auth === "api") {
+      if (!acct.available) return card.words.t("card.model.quota.off")
+      return acct.defaultModel !== "" ? card.words.t("card.model.api") + " · " + acct.defaultModel : card.words.t("card.model.api")
+    }
+    if (!acct.available || acct.signedOut) return card.words.t("card.model.signin")
+    if (acct.exhausted) return card.words.t("card.model.quota.exhausted")
+    var parts = []
+    if (acct.plan !== "") parts.push(acct.plan)
+    if (acct.hasQuota) parts.push(card.words.t("card.model.quota.left").arg(acct.remainingPercent))
+    return parts.length > 0 ? parts.join(" · ") : card.words.t("card.model.quota.ready")
   }
   // A cloud runtime that is not installed or whose sign-in lapsed is signed in to from its row;
   // an absent local model is set up from its row too.
@@ -773,6 +786,97 @@ Column {
           visible: card.widget.answering === ""
           text: card.words.t("card.setup")
           onClicked: { card.widget.runSetup(); card.picking = false }
+        }
+      }
+      // Switchable subscription accounts and API-key providers (one click to switch independently of Omarchy terminals).
+      Column {
+        visible: card.widget.accounts.length > 0
+        width: parent.width
+        spacing: Style.space(2)
+
+        Item {
+          width: parent.width
+          height: accountsHeader.implicitHeight
+
+          Plain {
+            id: accountsHeader
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.words.t("card.model.accounts")
+            font.pixelSize: Style.font.caption
+            opacity: card.faint
+          }
+          Plain {
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.words.t("card.model.addApi")
+            font.pixelSize: Style.font.caption
+            opacity: addApiMouse.containsMouse ? 1 : card.faint
+            MouseArea {
+              id: addApiMouse
+              anchors.fill: parent
+              anchors.margins: -Style.space(4)
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: { card.widget.addApiAccount(); card.picking = false }
+            }
+          }
+        }
+        Repeater {
+          model: card.picking ? card.widget.accounts : []
+
+          delegate: Rectangle {
+            id: acctRow
+            required property var modelData
+            readonly property bool isChosen: card.widget.chosen === modelData.target || (card.widget.chosen === "" && modelData.active)
+            readonly property bool canSwitch: modelData.available
+
+            width: card.width
+            height: card.rowHeight
+            radius: Style.cornerRadius
+            color: acctMouse.containsMouse ? Style.hoverFill : "transparent"
+            border.width: 1
+            border.color: Qt.alpha(card.ink, acctRow.isChosen ? 0.6 : 0.16)
+
+            Plain {
+              id: acctLabel
+              anchors.left: parent.left
+              anchors.leftMargin: Style.spacing.controlPaddingX
+              anchors.right: acctStatus.left
+              anchors.rightMargin: Style.space(6)
+              anchors.verticalCenter: parent.verticalCenter
+              text: acctRow.modelData.auth === "api"
+                ? acctRow.modelData.label
+                : card.runtimeLabel(acctRow.modelData.provider) + " · " + acctRow.modelData.label
+              font.pixelSize: Style.font.bodySmall
+              font.bold: acctRow.isChosen
+              opacity: acctRow.modelData.available ? (acctRow.modelData.exhausted ? 0.55 : 1) : 0.45
+            }
+            Plain {
+              id: acctStatus
+              anchors.right: parent.right
+              anchors.rightMargin: Style.spacing.controlPaddingX
+              anchors.verticalCenter: parent.verticalCenter
+              text: card.accountMeta(acctRow.modelData)
+              font.pixelSize: Style.font.caption
+              color: acctRow.modelData.exhausted ? Commons.Color.urgent : card.ink
+              opacity: acctRow.modelData.exhausted ? 0.95 : card.faint
+            }
+            MouseArea {
+              id: acctMouse
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: {
+                if (!acctRow.canSwitch && acctRow.modelData.auth === "sub") {
+                  card.widget.signIn(acctRow.modelData.provider)
+                } else {
+                  card.widget.choose(acctRow.modelData.target)
+                }
+                card.picking = false
+              }
+            }
+          }
         }
       }
       // Quota-aware automatic fallback priority order with inline ↑/↓ reordering.

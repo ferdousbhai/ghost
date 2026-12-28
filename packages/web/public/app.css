@@ -431,3 +431,31 @@ progress.progress-track::-moz-progress-bar { background: var(--amber-fill); bord
 .ledger-pos { font-family: var(--mono); color: var(--green); }
 .ledger-neg { font-family: var(--mono); color: var(--dim); }
 .run-downloads { display: flex; flex-wrap: wrap; gap: .45rem; align-items: center; }
+
+/* Provider, multi-account, and API-key switcher in chat header. */
+.model-pill {
+  flex: none; max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--mono); font-size: .72rem; line-height: 1.1; color: var(--dim);
+  border: 1px solid var(--line); background: var(--surface); border-radius: 1rem; padding: .28rem .65rem;
+}
+.model-pill:hover { color: var(--strong); border-color: var(--amber-line); }
+.model-dialog { width: min(28rem, calc(100vw - 1.5rem)); max-height: 85dvh; overflow-y: auto; }
+.model-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin-bottom: .6rem; }
+.model-dialog-head h2 { margin: 0; }
+.model-dialog-bar { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .6rem; }
+.model-list { display: flex; flex-direction: column; gap: .38rem; max-height: 44dvh; overflow-y: auto; }
+.model-row-wrap { display: flex; align-items: center; gap: .35rem; }
+.model-row {
+  flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: .5rem;
+  text-align: left; background: var(--deep); border: 1px solid var(--line); border-radius: .65rem; padding: .5rem .7rem;
+}
+.model-row:hover { border-color: var(--amber-line); }
+.model-row.active { border-color: var(--amber); background: var(--amber-soft); }
+.model-row-main { min-width: 0; display: flex; align-items: center; gap: .4rem; }
+.model-row-title { font-size: .88rem; font-weight: 600; color: var(--strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-row-meta { flex: none; font-family: var(--mono); font-size: .72rem; color: var(--dim); max-width: 10rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-row-rm { flex: none; width: 1.8rem; height: 1.8rem; border-radius: 50%; color: var(--faint); font-size: 1rem; display: grid; place-items: center; }
+.model-row-rm:hover { color: var(--rose); background: var(--deep); }
+.model-sub { margin-top: .7rem; padding-top: .7rem; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: .55rem; }
+.model-filter { width: 100%; background: var(--deep); border: 1px solid var(--line); border-radius: .65rem; padding: .42rem .7rem; font-size: 16px; outline: none; }
+.model-filter:focus { border-color: var(--amber-line); }
