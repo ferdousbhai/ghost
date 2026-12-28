@@ -429,6 +429,119 @@ fn account_add(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
+fn decode_base64url(raw: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in raw.bytes() {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn format_plan_label(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("team") && lower.contains("5x") {
+        return Some("Team 5x".to_string());
+    }
+    if lower.contains("max") && lower.contains("20x") {
+        return Some("Max 20x".to_string());
+    }
+    if lower.contains("max") && lower.contains("5x") {
+        return Some("Max 5x".to_string());
+    }
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    Some(first.to_uppercase().collect::<String>() + chars.as_str())
+}
+
+fn probe_claude_auth_meta(bin: &std::path::Path, env: &crate::env::Env) -> (bool, Option<String>, Option<String>) {
+    let Ok(out) = Command::new(bin).args(["auth", "status", "--json"]).env_clear().envs(env).output() else {
+        return (false, None, None);
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return (out.status.success(), None, None);
+    };
+    let logged_in = val["loggedIn"].as_bool().unwrap_or(out.status.success());
+    let email = val["email"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let plan = val["planTier"].as_str().or_else(|| val["subscriptionType"].as_str()).and_then(format_plan_label);
+    (logged_in, email, plan)
+}
+
+fn probe_codex_auth_meta(home_dir: &std::path::Path) -> (Option<String>, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(home_dir.join("auth.json")) else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return (None, None);
+    };
+    let token = val["tokens"]["id_token"]
+        .as_str()
+        .or_else(|| val["tokens"]["access_token"].as_str())
+        .or_else(|| val["id_token"].as_str())
+        .or_else(|| val["access_token"].as_str());
+    let Some(payload_b64) = token.and_then(|t| t.split('.').nth(1)) else {
+        return (None, None);
+    };
+    let Some(bytes) = decode_base64url(payload_b64) else {
+        return (None, None);
+    };
+    let Ok(claims) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None);
+    };
+    let email = claims["email"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let plan = claims["https://api.openai.com/auth"]["chatgpt_plan_type"]
+        .as_str()
+        .or_else(|| claims["chatgpt_plan_type"].as_str())
+        .and_then(format_plan_label);
+    (email, plan)
+}
+
+fn primary_sub_signed_in(rt: RuntimeKind, bin: &std::path::Path, env: &crate::env::Env) -> bool {
+    let mut check_env = env.clone();
+    crate::accounts::apply_sub_account_env(rt, None, &mut check_env);
+    match rt {
+        RuntimeKind::Claude => probe_claude_auth_meta(bin, &check_env).0,
+        RuntimeKind::Codex => Command::new(bin)
+            .args(["login", "status"])
+            .env_clear()
+            .envs(&check_env)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()),
+        RuntimeKind::Agy => Command::new(bin)
+            .args(["login", "--status"])
+            .env_clear()
+            .envs(&check_env)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()),
+        RuntimeKind::Local => false,
+    }
+}
+
 fn account_add_subscription(ctx: &mut Context, rt: RuntimeKind, label: &str, explicit_id: Option<&str>) -> Result<i32, CliError> {
     if ctx.client().ok().and_then(|c| c.machine()).is_some() {
         return Err(CliError::usage("Subscription sign-in runs interactively on that machine; run `ghost account add` there."));
@@ -451,9 +564,53 @@ fn account_add_subscription(ctx: &mut Context, rt: RuntimeKind, label: &str, exp
         return Ok(EXIT_SUCCESS);
     }
 
-    // Non-Omarchy / macOS host: create an isolated Ghost-managed account home and launch the CLI's own login.
+    // Non-Omarchy / macOS host: launch the CLI's native sign-in directly.
+    let bin = match rt {
+        RuntimeKind::Claude => crate::claude_turn::find_claude(ctx.runtime.env),
+        RuntimeKind::Codex => crate::codex_turn::find_codex(ctx.runtime.env),
+        RuntimeKind::Agy => crate::agy_turn::find_agent(ctx.runtime.env),
+        RuntimeKind::Local => None,
+    }
+    .ok_or_else(|| CliError::failure(format!("`{}` is not installed on this machine.", rt.as_str())))?;
+
+    // `agy` keeps a single CLI sign-in; signing into primary refreshes it directly.
+    // For Claude and Codex, if the primary home (~/.claude or ~/.codex) is not signed in yet and no distinct
+    // secondary label/id was asked for, sign into the primary home first.
+    let sign_into_primary = rt == RuntimeKind::Agy
+        || ((label.is_empty() || label.eq_ignore_ascii_case("main")) && explicit_id.is_none() && !primary_sub_signed_in(rt, &bin, ctx.runtime.env));
+
+    if sign_into_primary {
+        let mut login_env = ctx.runtime.env.clone();
+        crate::accounts::apply_sub_account_env(rt, None, &mut login_env);
+        let mut cmd = Command::new(&bin);
+        match rt {
+            RuntimeKind::Claude => {
+                cmd.args(["auth", "login"]);
+            }
+            RuntimeKind::Codex | RuntimeKind::Agy => {
+                cmd.arg("login");
+            }
+            RuntimeKind::Local => {}
+        }
+        cmd.env_clear().envs(&login_env);
+        let status = cmd.status().map_err(|e| CliError::failure(format!("Could not run `{}` login: {e}", rt.as_str())))?;
+        if !status.success() {
+            return Err(CliError::failure(format!("{} sign-in did not finish.", rt.display_name())));
+        }
+        let _ = ctx.request("GET", "/api/accounts", None);
+        let target = format!("{}@main", rt.as_str());
+        let body = json!({ "account": { "target": target, "id": "main", "label": "Main", "provider": rt.as_str(), "auth": "sub", "primary": true } });
+        ctx.emit(&body, || Rendered::Both {
+            human: format!("Signed in {} ({target}). Switch with `ghost model {target}`.\n", rt.display_name()),
+            quiet: format!("{target}\n"),
+        });
+        return Ok(EXIT_SUCCESS);
+    }
+
+    // Additional Claude or Codex account on macOS / non-Omarchy: create an isolated Ghost-managed home
+    // (on macOS both CLIs scope their Keychain entry by CLAUDE_CONFIG_DIR / CODEX_HOME automatically).
     let existing = list_sub_accounts(ctx.runtime.env, ctx.runtime.home, rt);
-    let chosen_label = if label.is_empty() { format!("Account {}", existing.len() + 1) } else { label.to_string() };
+    let preliminary_label = if label.is_empty() { format!("Account {}", existing.len() + 1) } else { label.to_string() };
     let id = match explicit_id {
         Some(raw) => {
             if !is_valid_account_id(raw) {
@@ -462,7 +619,7 @@ fn account_add_subscription(ctx: &mut Context, rt: RuntimeKind, label: &str, exp
             raw.to_string()
         }
         None => {
-            let base = slugify_account_id(&chosen_label);
+            let base = slugify_account_id(&preliminary_label);
             if existing.iter().any(|a| a.id == base) {
                 let mut n = 2usize;
                 loop {
@@ -477,13 +634,6 @@ fn account_add_subscription(ctx: &mut Context, rt: RuntimeKind, label: &str, exp
             }
         }
     };
-    let bin = match rt {
-        RuntimeKind::Claude => crate::claude_turn::find_claude(ctx.runtime.env),
-        RuntimeKind::Codex => crate::codex_turn::find_codex(ctx.runtime.env),
-        RuntimeKind::Agy => crate::agy_turn::find_agent(ctx.runtime.env),
-        RuntimeKind::Local => None,
-    }
-    .ok_or_else(|| CliError::failure(format!("`{}` is not installed on this machine.", rt.as_str())))?;
 
     let home_dir = prepare_ghost_sub_home(ctx.runtime.env, ctx.runtime.home, rt, &id).map_err(CliError::failure)?;
     let mut login_env = ctx.runtime.env.clone();
@@ -497,10 +647,7 @@ fn account_add_subscription(ctx: &mut Context, rt: RuntimeKind, label: &str, exp
         RuntimeKind::Codex => {
             cmd.arg("login");
         }
-        RuntimeKind::Agy => {
-            cmd.arg("login");
-        }
-        RuntimeKind::Local => {}
+        RuntimeKind::Agy | RuntimeKind::Local => {}
     }
     cmd.env_clear().envs(&login_env);
     let status = cmd.status().map_err(|e| CliError::failure(format!("Could not run `{}` login: {e}", rt.as_str())))?;
@@ -508,15 +655,40 @@ fn account_add_subscription(ctx: &mut Context, rt: RuntimeKind, label: &str, exp
         let _ = std::fs::remove_dir_all(&home_dir);
         return Err(CliError::failure(format!("{} sign-in did not finish.", rt.display_name())));
     }
+    let (email, plan) = match rt {
+        RuntimeKind::Claude => {
+            let (_, email, plan) = probe_claude_auth_meta(&bin, &login_env);
+            (email, plan)
+        }
+        RuntimeKind::Codex => probe_codex_auth_meta(&home_dir),
+        RuntimeKind::Agy | RuntimeKind::Local => (None, None),
+    };
+    let chosen_label = if !label.is_empty() {
+        label.to_string()
+    } else if let Some(prefix) = email.as_deref().and_then(|e| e.split('@').next()).filter(|s| !s.is_empty()) {
+        prefix.to_string()
+    } else {
+        preliminary_label
+    };
     let saved = save_ghost_sub_account(
         ctx.runtime.env,
         ctx.runtime.home,
-        SaveSubAccountInput { runtime: rt, id: &id, label: &chosen_label, account_home: &home_dir, email: None, plan: None },
+        SaveSubAccountInput { runtime: rt, id: &id, label: &chosen_label, account_home: &home_dir, email, plan },
     )
     .map_err(CliError::failure)?;
     let _ = ctx.request("GET", "/api/accounts", None);
     let target = saved.target();
-    let body = json!({ "account": { "target": target, "id": saved.id, "label": saved.label, "provider": rt.as_str(), "auth": "sub" } });
+    let body = json!({
+        "account": {
+            "target": target,
+            "id": saved.id,
+            "label": saved.label,
+            "provider": rt.as_str(),
+            "auth": "sub",
+            "email": saved.email,
+            "plan": saved.plan,
+        }
+    });
     ctx.emit(&body, || Rendered::Both {
         human: format!("Added {} subscription account {} ({target}). Switch with `ghost model {target}`.\n", rt.display_name(), saved.label),
         quiet: format!("{target}\n"),
@@ -535,22 +707,27 @@ fn account_remove(ctx: &mut Context) -> Result<i32, CliError> {
     if let Some((rt_str, aid)) = raw.split_once('@')
         && let Some(rt) = RuntimeKind::parse(rt_str).filter(|r| r.is_cloud())
     {
-        if let Some(sub) = find_sub_account(ctx.runtime.env, ctx.runtime.home, rt, aid)
-            && sub.omarchy_managed
-        {
-            return Err(CliError::usage(format!(
-                "{} is managed by Omarchy. Remove it with: omarchy agent account remove {} {}",
-                sub.target(),
-                rt.as_str(),
-                sub.id
-            )));
-        }
-        let removed = remove_ghost_sub_account(ctx.runtime.env, ctx.runtime.home, rt, aid).map_err(CliError::failure)?;
-        if !removed {
-            return Err(CliError::failure(format!("No Ghost-managed {} account named \"{aid}\".", rt.display_name())));
-        }
-        let _ = ctx.request("GET", "/api/accounts", None);
-        let body = json!({ "removed": raw });
+        let body = match ctx.request("DELETE", &format!("/api/accounts/sub/{raw}"), None) {
+            Ok(resp) => resp,
+            Err(err) if err.exit_code == super::EXIT_UNREACHABLE && ctx.client().ok().and_then(|c| c.machine()).is_none() => {
+                if let Some(sub) = find_sub_account(ctx.runtime.env, ctx.runtime.home, rt, aid)
+                    && sub.omarchy_managed
+                {
+                    return Err(CliError::usage(format!(
+                        "{} is managed by Omarchy. Remove it with: omarchy agent account remove {} {}",
+                        sub.target(),
+                        rt.as_str(),
+                        sub.id
+                    )));
+                }
+                let removed = remove_ghost_sub_account(ctx.runtime.env, ctx.runtime.home, rt, aid).map_err(CliError::failure)?;
+                if !removed {
+                    return Err(CliError::failure(format!("No Ghost-managed {} account named \"{aid}\".", rt.display_name())));
+                }
+                json!({ "removed": raw })
+            }
+            Err(err) => return Err(err),
+        };
         ctx.emit(&body, || Rendered::Secondary(format!("Removed {raw}.\n")));
         return Ok(EXIT_SUCCESS);
     }
@@ -584,5 +761,27 @@ pub fn account_command(ctx: &mut Context) -> Result<i32, CliError> {
         other => Err(CliError::usage(format!(
             "Unknown `ghost account` action \"{other}\". Try: ghost account list, ghost account use <target>, ghost account add <provider>, or ghost account remove <id> --yes"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_codex_jwt_metadata_and_formats_plans() {
+        assert_eq!(format_plan_label("default_claude_max_20x").as_deref(), Some("Max 20x"));
+        assert_eq!(format_plan_label("team_5x").as_deref(), Some("Team 5x"));
+        assert_eq!(format_plan_label("plus").as_deref(), Some("Plus"));
+
+        // Standard base64url JWT payload (`{"email":"mac@example.com","https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}}`).
+        let payload_b64 = "eyJlbWFpbCI6Im1hY0BleGFtcGxlLmNvbSIsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X3BsYW5fdHlwZSI6InBybyJ9fQ";
+        let dir = std::env::temp_dir().join(format!("ghost-codex-meta-{}", crate::random::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("auth.json"), json!({ "tokens": { "id_token": format!("hdr.{payload_b64}.sig") } }).to_string()).unwrap();
+        let (email, plan) = probe_codex_auth_meta(&dir);
+        assert_eq!(email.as_deref(), Some("mac@example.com"));
+        assert_eq!(plan.as_deref(), Some("Pro"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

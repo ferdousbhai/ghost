@@ -151,25 +151,40 @@ impl RuntimeKind {
         }
     }
 
-    /// Omarchy's sign-in for a cloud runtime: it installs the CLI when missing and runs the provider's own login, so
-    /// Ghost keeps no sign-in of its own.
+    /// Sign-in command for a cloud runtime: on Omarchy delegates to `omarchy agent account add`,
+    /// and on macOS / non-Omarchy uses `ghost account add`.
     pub fn sign_in_command(self) -> Option<String> {
-        self.usage_agent().map(|agent| format!("omarchy agent account add {agent}"))
+        #[cfg(target_os = "macos")]
+        {
+            self.is_cloud().then(|| format!("ghost account add {}", self.as_str()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.usage_agent().map(|agent| format!("omarchy agent account add {agent}"))
+        }
     }
 
     /// What a turn fails with when this runtime's CLI is signed out.
     pub fn signed_out_message(self) -> String {
-        let agent = self.usage_agent().unwrap_or(self.as_str());
-        format!("{} {SIGNED_OUT}{agent}`.", self.display_name())
+        #[cfg(target_os = "macos")]
+        {
+            format!("{} {SIGNED_OUT_GHOST}{}`.", self.display_name(), self.as_str())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let agent = self.usage_agent().unwrap_or(self.as_str());
+            format!("{} {SIGNED_OUT}{agent}`.", self.display_name())
+        }
     }
 }
 
 /// What every signed-out turn failure says before the agent's name, which `signed_out_runtime` reads back.
 const SIGNED_OUT: &str = "is not signed in: run `omarchy agent account add ";
+const SIGNED_OUT_GHOST: &str = "is not signed in: run `ghost account add ";
 
 /// The runtime a failure says is signed out (`RuntimeKind::signed_out_message`).
 pub fn signed_out_runtime(message: &str) -> Option<RuntimeKind> {
-    let (_, rest) = message.split_once(SIGNED_OUT)?;
+    let rest = message.split_once(SIGNED_OUT).or_else(|| message.split_once(SIGNED_OUT_GHOST))?.1;
     RuntimeKind::parse(rest.split('`').next()?).filter(|runtime| runtime.is_cloud())
 }
 

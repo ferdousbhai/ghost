@@ -20,6 +20,8 @@ public final class GhostViewModel: ObservableObject {
     @Published public var errorMessage: String?
     @Published public var isConnected: Bool = false
     @Published public var isUpdatingAccount: Bool = false
+    @Published public var availableModels: [GhostListedModel] = []
+    @Published public var isLoadingModels: Bool = false
     @Published public var localModels: [LocalModelStatus] = []
     @Published public var modelDownloadProgress: [String: Double] = [:]
     @Published public var activeModelDownloadID: String?
@@ -67,6 +69,10 @@ public final class GhostViewModel: ObservableObject {
 
     public var hasLocalRuntime: Bool {
         ghostSummary?.runtimes.contains(where: { $0.id == "local" && $0.available == true }) == true
+    }
+
+    public var modelOrder: [String] {
+        ghostSummary?.modelOrder ?? []
     }
 
     public var menuBarSymbolName: String {
@@ -290,6 +296,7 @@ public final class GhostViewModel: ObservableObject {
                     verify: true
                 )
                 _ = try? await client.setModel(saved.target)
+                self.availableModels = []
                 await refreshAll()
                 onSaved()
             } catch {
@@ -309,10 +316,105 @@ public final class GhostViewModel: ObservableObject {
             defer { self.isUpdatingAccount = false }
             do {
                 try await client.removeApiAccount(id: id)
+                self.availableModels = []
                 await refreshAll()
             } catch {
                 self.errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    public func removeSubAccount(target: String) {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        guard let client, !isUpdatingAccount else { return }
+        isUpdatingAccount = true
+        errorMessage = nil
+        Task {
+            defer { self.isUpdatingAccount = false }
+            do {
+                try await client.removeSubAccount(target: target)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func loadModels() {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        guard let client, !isLoadingModels else { return }
+        isLoadingModels = true
+        Task {
+            defer { self.isLoadingModels = false }
+            if let models = try? await client.fetchModels() {
+                self.availableModels = models
+            }
+        }
+    }
+
+    public func moveModelOrder(from index: Int, delta: Int) {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        var order = modelOrder
+        let dest = index + delta
+        guard let client, !isUpdatingAccount, index >= 0, index < order.count, dest >= 0, dest < order.count else {
+            return
+        }
+        order.swapAt(index, dest)
+        isUpdatingAccount = true
+        errorMessage = nil
+        Task {
+            defer { self.isUpdatingAccount = false }
+            do {
+                try await client.setModelOrder(order)
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func resetModelOrder() {
+        if client == nil {
+            client = try? GhostClient()
+        }
+        guard let client, !isUpdatingAccount else { return }
+        isUpdatingAccount = true
+        errorMessage = nil
+        Task {
+            defer { self.isUpdatingAccount = false }
+            do {
+                try await client.resetModelOrder()
+                await refreshAll()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    /// Opens Terminal.app cleanly via a mode-0700 self-deleting `.command` script so the user can
+    /// complete interactive OAuth login for a Claude, Codex, or Gemini subscription without AppleScript prompts.
+    public func launchAddSubscriptionAccount(provider: String) {
+        guard ["claude", "codex", "agy"].contains(provider) else { return }
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ghost-account-add-\(provider)-\(UUID().uuidString).command")
+        let script = """
+        #!/bin/sh
+        export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+        rm -f -- "$0"
+        exec ghost account add \(provider)
+        """
+        do {
+            try Data(script.utf8).write(to: scriptURL, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            NSWorkspace.shared.open(scriptURL)
+        } catch {
+            errorMessage = "Run `ghost account add \(provider)` in Terminal."
         }
     }
 

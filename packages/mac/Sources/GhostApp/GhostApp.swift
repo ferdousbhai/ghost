@@ -79,6 +79,97 @@ struct GhostSettingsView: View {
                 LabeledContent("Status", value: viewModel.isConnected ? "Connected to ghostd" : "Disconnected")
             }
 
+            Section("Providers, Accounts & Fallback Order") {
+                HStack(spacing: 8) {
+                    Button("Auto") {
+                        viewModel.selectModel("default")
+                    }
+                    .controlSize(.small)
+                    .disabled(viewModel.isUpdatingAccount || viewModel.chosenTarget == nil)
+
+                    Button("+ Claude") {
+                        viewModel.launchAddSubscriptionAccount(provider: "claude")
+                    }
+                    .controlSize(.small)
+
+                    Button("+ Codex") {
+                        viewModel.launchAddSubscriptionAccount(provider: "codex")
+                    }
+                    .controlSize(.small)
+
+                    Button("+ Gemini") {
+                        viewModel.launchAddSubscriptionAccount(provider: "agy")
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button("Reset order") {
+                        viewModel.resetModelOrder()
+                    }
+                    .controlSize(.small)
+                    .disabled(viewModel.isUpdatingAccount)
+                }
+
+                ForEach(viewModel.accounts) { account in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(account.displayTitle)
+                                    .font(.body.weight(account.active || viewModel.chosenTarget == account.target ? .semibold : .regular))
+                                if account.isAPI {
+                                    Text("API")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            if !account.statusDetail.isEmpty {
+                                Text(account.statusDetail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button("Use") {
+                            viewModel.selectModel(account.target)
+                        }
+                        .controlSize(.small)
+                        .disabled(viewModel.isUpdatingAccount || viewModel.chosenTarget == account.target)
+                        if account.canRemoveInApp {
+                            Button("Remove") {
+                                if account.isAPI {
+                                    viewModel.removeApiAccount(id: account.accountId)
+                                } else {
+                                    viewModel.removeSubAccount(target: account.target)
+                                }
+                            }
+                            .controlSize(.small)
+                            .disabled(viewModel.isUpdatingAccount)
+                        }
+                    }
+                }
+
+                if !viewModel.modelOrder.isEmpty {
+                    ForEach(Array(viewModel.modelOrder.enumerated()), id: \.element) { idx, entry in
+                        HStack {
+                            Text("\(idx + 1). \(entry)")
+                                .font(.caption.monospaced())
+                            Spacer()
+                            Button("↑") {
+                                viewModel.moveModelOrder(from: idx, delta: -1)
+                            }
+                            .controlSize(.mini)
+                            .disabled(viewModel.isUpdatingAccount || idx == 0)
+                            Button("↓") {
+                                viewModel.moveModelOrder(from: idx, delta: 1)
+                            }
+                            .controlSize(.mini)
+                            .disabled(viewModel.isUpdatingAccount || idx + 1 >= viewModel.modelOrder.count)
+                        }
+                    }
+                }
+            }
+
             Section("On-Device Runtime & Pinned Models") {
                 if let probe = viewModel.runtimeProbe {
                     LabeledContent("LiteRT-LM Mode", value: probe.mode)
@@ -158,7 +249,7 @@ struct GhostSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 540, height: 460)
+        .frame(width: 560, height: 560)
     }
 }
 

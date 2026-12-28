@@ -167,10 +167,40 @@ public struct MenuBarView: View {
                             detail: account.statusDetail,
                             active: isActive,
                             onSelect: { viewModel.selectModel(account.target) },
-                            onRemove: account.isAPI ? { viewModel.removeApiAccount(id: account.accountId) } : nil
+                            onRemove: account.canRemoveInApp
+                                ? {
+                                    if account.isAPI {
+                                        viewModel.removeApiAccount(id: account.accountId)
+                                    } else {
+                                        viewModel.removeSubAccount(target: account.target)
+                                    }
+                                }
+                                : nil
                         )
                     }
                 }
+            }
+
+            HStack(spacing: 6) {
+                Button("+ Claude") {
+                    viewModel.launchAddSubscriptionAccount(provider: "claude")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("+ Codex") {
+                    viewModel.launchAddSubscriptionAccount(provider: "codex")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button("+ Gemini") {
+                    viewModel.launchAddSubscriptionAccount(provider: "agy")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Spacer()
             }
 
             if showAddApiKey {

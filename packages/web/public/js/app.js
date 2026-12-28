@@ -1733,7 +1733,7 @@ function renderModelPicker() {
   $("model-pick-auto")?.classList.toggle("active", !chosen);
   list.replaceChildren();
 
-  const addRow = (target, title, badge, meta, active, apiId) => {
+  const addRow = (target, title, badge, meta, active, removeAction) => {
     const wrap = el("div", "model-row-wrap");
     const btn = el("button", "model-row" + (active ? " active" : ""));
     btn.type = "button";
@@ -1744,12 +1744,12 @@ function renderModelPicker() {
     if (meta) btn.append(el("span", "model-row-meta", meta));
     btn.onclick = () => selectModelTarget(host, target);
     wrap.append(btn);
-    if (apiId) {
+    if (removeAction) {
       const rm = el("button", "model-row-rm", "×");
       rm.type = "button";
       rm.setAttribute("aria-label", `Remove ${title}`);
-      rm.title = "Remove API key";
-      rm.onclick = () => removeApiAccount(host, apiId);
+      rm.title = removeAction.title;
+      rm.onclick = () => removeAccount(host, removeAction.path);
       wrap.append(rm);
     }
     list.append(wrap);
@@ -1777,7 +1777,12 @@ function renderModelPicker() {
       else if (typeof a.remainingPercent === "number") parts.push(`${Math.round(a.remainingPercent)}% left`);
       else if (isApi && a.defaultModel) parts.push(a.defaultModel);
       const active = chosen === a.target || (!chosen && a.active === true);
-      addRow(a.target, title, isApi ? "API" : null, parts.join(" · "), active, isApi ? a.id : null);
+      const removeAction = isApi
+        ? { path: `/accounts/api/${seg(a.id)}`, title: "Remove API key" }
+        : (!a.primary && !a.omarchyManaged)
+          ? { path: `/accounts/sub/${seg(a.target)}`, title: "Remove account" }
+          : null;
+      addRow(a.target, title, isApi ? "API" : null, parts.join(" · "), active, removeAction);
     }
   } else {
     for (const rt of runtimes) {
@@ -1834,12 +1839,12 @@ async function selectModelTarget(host, target) {
   }
 }
 
-async function removeApiAccount(host, id) {
+async function removeAccount(host, path) {
   if (modelPickerBusy || route !== host) return;
   modelPickerBusy = true;
   setModelPickerNote("");
   try {
-    await api(host, `/accounts/api/${seg(id)}`, { method: "DELETE" });
+    await api(host, path, { method: "DELETE" });
     modelCatalogHost = null;
     const fresh = await api(host, "/ghost", { diagnose: false });
     const m = machineOf(host);

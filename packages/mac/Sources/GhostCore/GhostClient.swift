@@ -189,6 +189,11 @@ public final class GhostClient: @unchecked Sendable {
         _ = try await requestGhost(method: "PUT", path: "/api/ghost/model-order", body: payload)
     }
 
+    public func resetModelOrder() async throws {
+        let payload = try JSONSerialization.data(withJSONObject: ["order": "default"])
+        _ = try await requestGhost(method: "PUT", path: "/api/ghost/model-order", body: payload)
+    }
+
     public func fetchModels(query: String? = nil) async throws -> [GhostListedModel] {
         var queryItems: [URLQueryItem] = []
         if let query, !query.isEmpty {
@@ -232,6 +237,11 @@ public final class GhostClient: @unchecked Sendable {
     public func removeApiAccount(id: String) async throws {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         _ = try await requestGhost(method: "DELETE", path: "/api/accounts/api/\(encoded)")
+    }
+
+    public func removeSubAccount(target: String) async throws {
+        let encoded = target.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? target
+        _ = try await requestGhost(method: "DELETE", path: "/api/accounts/sub/\(encoded)")
     }
 
     public func fetchStatus() async throws -> GhostStatus {

@@ -146,6 +146,8 @@ public struct GhostAccountSummary: Codable, Equatable, Sendable, Identifiable {
     public let defaultModel: String?
     public let plan: String?
     public let email: String?
+    public let primary: Bool
+    public let omarchyManaged: Bool
     public let available: Bool
     public let active: Bool
     public let exhausted: Bool
@@ -161,6 +163,8 @@ public struct GhostAccountSummary: Codable, Equatable, Sendable, Identifiable {
         case defaultModel
         case plan
         case email
+        case primary
+        case omarchyManaged
         case available
         case active
         case exhausted
@@ -178,6 +182,8 @@ public struct GhostAccountSummary: Codable, Equatable, Sendable, Identifiable {
         self.defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel)
         self.plan = try c.decodeIfPresent(String.self, forKey: .plan)
         self.email = try c.decodeIfPresent(String.self, forKey: .email)
+        self.primary = try c.decodeIfPresent(Bool.self, forKey: .primary) ?? false
+        self.omarchyManaged = try c.decodeIfPresent(Bool.self, forKey: .omarchyManaged) ?? false
         self.available = try c.decodeIfPresent(Bool.self, forKey: .available) ?? true
         self.active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
         self.exhausted = try c.decodeIfPresent(Bool.self, forKey: .exhausted) ?? false
@@ -187,6 +193,10 @@ public struct GhostAccountSummary: Codable, Equatable, Sendable, Identifiable {
 
     public var isAPI: Bool {
         auth == "api"
+    }
+
+    public var canRemoveInApp: Bool {
+        isAPI || (!primary && !omarchyManaged)
     }
 
     public var displayTitle: String {

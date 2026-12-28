@@ -81,6 +81,9 @@ public struct PromptBarView: View {
         .ghostGlassSurface(cornerRadius: 22)
         .onAppear {
             isPromptFocused = true
+            if viewModel.availableModels.isEmpty && viewModel.isConnected {
+                viewModel.loadModels()
+            }
         }
         .onExitCommand {
             onDismiss()
@@ -234,6 +237,30 @@ public struct PromptBarView: View {
                             Label(title, systemImage: "checkmark")
                         } else {
                             Text(title)
+                        }
+                    }
+                }
+            }
+
+            Divider()
+            if viewModel.availableModels.isEmpty {
+                Button(viewModel.isLoadingModels ? "Loading models..." : "Load models...") {
+                    viewModel.loadModels()
+                }
+                .disabled(viewModel.isLoadingModels)
+            } else {
+                Menu("Models") {
+                    ForEach(viewModel.availableModels.prefix(40)) { item in
+                        let isSelected = viewModel.chosenTarget == item.id
+                        let label = item.auth == "api" ? "\(item.name) (API)" : item.name
+                        Button {
+                            viewModel.selectModel(item.id)
+                        } label: {
+                            if isSelected {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
                         }
                     }
                 }

@@ -512,6 +512,28 @@ fn api_accounts_can_be_added_listed_selected_and_removed_without_leaking_keys() 
     assert_eq!(deleted.json()["removed"], "work-anthropic");
     assert!(!daemon.root.join(".config/ghost/keys/work-anthropic").exists());
     assert_eq!(daemon.get("/api/ghost").json()["modelOrder"], json!(["claude@summonghost", "local"]));
+
+    // Non-Omarchy / macOS Ghost-managed subscription accounts can also be removed over HTTP and clean up modelOrder.
+    let sub_home = crate::accounts::prepare_ghost_sub_home(&daemon.env, &daemon.root, crate::quota::RuntimeKind::Claude, "summonghost").unwrap();
+    crate::accounts::save_ghost_sub_account(
+        &daemon.env,
+        &daemon.root,
+        crate::accounts::SaveSubAccountInput {
+            runtime: crate::quota::RuntimeKind::Claude,
+            id: "summonghost",
+            label: "SummonGhost",
+            account_home: &sub_home,
+            email: Some("team@example.com".into()),
+            plan: Some("Team 5x".into()),
+        },
+    )
+    .unwrap();
+    let _ = daemon.put("/api/ghost/model", &json!({ "model": "claude@summonghost" }));
+    let del_sub = daemon.delete("/api/accounts/sub/claude@summonghost");
+    assert_eq!(del_sub.status, 200, "{}", String::from_utf8_lossy(&del_sub.body));
+    assert_eq!(del_sub.json()["removed"], "claude@summonghost");
+    assert!(!sub_home.exists());
+    assert_eq!(daemon.get("/api/ghost").json()["modelOrder"], json!(["local"]));
 }
 
 #[test]
@@ -1180,6 +1202,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/accounts", &["GET"]),
     ("/api/accounts/api", &["POST"]),
     ("/api/accounts/api/:id", &["DELETE"]),
+    ("/api/accounts/sub/:target", &["DELETE"]),
     ("/api/decide", &["POST"]),
     ("/api/decide/audit", &["GET", "DELETE"]),
     ("/api/messages", &["POST"]),
@@ -1264,7 +1287,7 @@ fn answers_exactly_the_contracts_route_table_and_405s_every_other_method_on_it()
 
     let daemon = Daemon::start();
     for (path, allowed) in ROUTE_TABLE {
-        let target = path.replace(":file", "x.png").replace(":id", "2026-12-14T00-00-00Z");
+        let target = path.replace(":file", "x.png").replace(":id", "2026-12-14T00-00-00Z").replace(":target", "claude@work");
         for method in METHODS {
             let response = daemon.open(method, &target, &[JSON], (method != "GET").then_some(b"{}"));
             let status = response.status;

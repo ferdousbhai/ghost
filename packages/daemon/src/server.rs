@@ -183,6 +183,7 @@ enum Route {
     AccountsGet,
     ApiAccountPost,
     ApiAccountDelete(String),
+    SubAccountDelete(String),
     InstructionsGet,
     InstructionsPut,
     Decide,
@@ -216,6 +217,7 @@ enum Matched<'a> {
     Attachment(&'a str),
     SessionDelete(&'a str),
     ApiAccountDelete(&'a str),
+    SubAccountDelete(&'a str),
     NotFound,
     MethodNotAllowed,
 }
@@ -262,6 +264,7 @@ routes! {
     ["api", "accounts"] => { "GET" => Matched::Found(Route::AccountsGet) },
     ["api", "accounts", "api"] => { "POST" => Matched::Found(Route::ApiAccountPost) },
     ["api", "accounts", "api", :id] => { "DELETE" => Matched::ApiAccountDelete(id) },
+    ["api", "accounts", "sub", :target] => { "DELETE" => Matched::SubAccountDelete(target) },
     ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
     ["api", "decide"] => { "POST" => Matched::Found(Route::Decide) },
     ["api", "decide", "audit"] => { "GET" => Matched::Found(Route::DecideAuditGet), "DELETE" => Matched::Found(Route::DecideAuditDelete) },
@@ -762,6 +765,55 @@ impl Shared {
                 options.host.refresh_accounts();
                 ok(json!({ "removed": id, "accounts": accounts_json(&options.host), "model": answering(&options.host) }))
             }
+            Route::SubAccountDelete(target) => {
+                let Some((rt_str, aid)) = target.split_once('@') else {
+                    return Err(GhostError::invalid(format!("Subscription account target must be `<runtime>@<id>`, got \"{target}\".")));
+                };
+                let Some(rt) = crate::quota::RuntimeKind::parse(rt_str).filter(|r| r.is_cloud()) else {
+                    return Err(GhostError::invalid(format!("Unknown cloud runtime \"{rt_str}\".")));
+                };
+                if !crate::accounts::is_valid_account_id(aid) {
+                    return Err(GhostError::invalid(format!("Invalid account id \"{aid}\".")));
+                }
+                if let Some(sub) = crate::accounts::find_sub_account(&options.env, &options.home, rt, aid) {
+                    if sub.omarchy_managed {
+                        return Err(GhostError::invalid(format!(
+                            "{} is managed by Omarchy. Remove it with: omarchy agent account remove {} {}",
+                            sub.target(),
+                            rt.as_str(),
+                            sub.id
+                        )));
+                    }
+                    if sub.primary {
+                        return Err(GhostError::invalid(format!("Primary {} account cannot be removed here.", rt.display_name())));
+                    }
+                }
+                let removed = crate::accounts::remove_ghost_sub_account(&options.env, &options.home, rt, aid)
+                    .map_err(|err| GhostError::new("config_unwritable", err, 500))?;
+                if !removed {
+                    return Err(GhostError::not_found(format!("No Ghost-managed {} account named \"{aid}\".", rt.display_name())));
+                }
+                let canonical = format!("{}@{aid}", rt.as_str());
+                if let Ok(cfg) = crate::config::load_config(&crate::config::Overrides::default(), &options.env, &options.home) {
+                    if cfg.model.as_deref().is_some_and(|m| m == canonical || m.starts_with(&format!("{canonical}/"))) {
+                        let _ = crate::config::save_model(&options.env, &options.home, None);
+                        options.host.choose_model(None);
+                    }
+                    if let Some(order) = cfg.model_order {
+                        let filtered: Vec<_> = order
+                            .into_iter()
+                            .filter(
+                                |e| !matches!(e, crate::quota::OrderEntry::SubAccount { runtime, account_id } if *runtime == rt && account_id == aid),
+                            )
+                            .collect();
+                        let next = (!filtered.is_empty()).then_some(filtered);
+                        let _ = crate::config::save_model_order(&options.env, &options.home, next.as_deref());
+                        options.host.choose_model_order(next);
+                    }
+                }
+                options.host.refresh_accounts();
+                ok(json!({ "removed": canonical, "accounts": accounts_json(&options.host), "model": answering(&options.host) }))
+            }
             Route::ModelPut => {
                 let named = context.body()?.get("model").and_then(Value::as_str).and_then(crate::config::model_choice).ok_or_else(|| {
                     GhostError::invalid("model must be \"default\", \"local\", \"agy\", \"claude\", \"codex\", \"<rt>@<account>\", \"api:<id>\", or a valid model id.")
@@ -1147,6 +1199,10 @@ impl Shared {
             Matched::ApiAccountDelete(id) => {
                 let decoded = percent_decode(id).ok_or_else(|| GhostError::invalid("URL path segments must use valid percent-encoding."))?;
                 Route::ApiAccountDelete(decoded)
+            }
+            Matched::SubAccountDelete(target) => {
+                let decoded = percent_decode(target).ok_or_else(|| GhostError::invalid("URL path segments must use valid percent-encoding."))?;
+                Route::SubAccountDelete(decoded)
             }
             Matched::NotFound => return Err(GhostError::not_found("Not found.")),
             Matched::MethodNotAllowed => {
