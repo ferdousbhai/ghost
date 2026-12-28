@@ -43,7 +43,7 @@ See [docs/getting-started.md](docs/getting-started.md) for the verified latest-r
 | `packages/daemon/` | `ghostd` daemon + `ghost` CLI (HTTP/SSE, lanes, local/agy/claude/codex runtimes, decision engine, `for-youd` bridge) |
 | [packages/bar/README.md](packages/bar/README.md) | `ghost-bar` GTK4 layer-shell prompt/capsule (omui) and QA harness |
 | `packages/plugin/` | Omarchy shell bar icon, parallel working runs + open threads hover card (1-click close with decision-gated handoff), settings card, and completion glow |
-| [packages/web/README.md](packages/web/README.md) | Static `summonghost.com` phone client (no backend) |
+| [packages/web/README.md](packages/web/README.md) | Direct Tailscale `summonghost.com` phone client + optional Google-auth Cloudflare Worker (sync + GCP L4 training) |
 | [packaging/release/README.md](packaging/release/README.md) | Release pipeline and Omarchy package feed |
 
 ## Provenance cards (`GHOST_SOURCES`)

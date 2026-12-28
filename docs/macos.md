@@ -15,8 +15,8 @@ The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUM
 
 ## Core thesis
 
-1. **Same 3-tool contract — zero added tools for Gemma 4.** Keep `bash`, `edit_file`, and `ask_question` (`716` JSON bytes) plus progressive disclosure (`ghost help <topic>`, `ghost world`, `~/.agents/skills`, `GHOST_SOURCES` JSONL). Never dump 50+ raw MCP tool schemas into a 2B–4B local model's prompt.
-2. **Files, local databases, frameworks, and CLIs — not GUI clicking.** Headless read-only SQLite, native Apple frameworks (`EventKit`, `Contacts`, `PhotoKit`), built-in macOS CLIs (`mdfind`, `mdls`, `shortcuts`, `/usr/bin/trash`, `open`, `osascript`), and official upstream CLIs (`gwscli`, `gh`, `hey`, `litert-lm`) are 10–100× faster, never steal focus or open windows, emit clickable `GHOST_SOURCES` cards, and stay provably guardable by `tool_guard.rs`.
+1. **Same 3-tool contract (zero added tools for Gemma 4).** Keep `bash`, `edit_file`, and `ask_question` (`716` JSON bytes) plus progressive disclosure (`ghost help <topic>`, `ghost world`, `~/.agents/skills`, `GHOST_SOURCES` JSONL). Never dump 50+ raw MCP tool schemas into a 2B–4B local model's prompt.
+2. **Files, local databases, frameworks, and CLIs instead of GUI clicking.** Headless read-only SQLite, native Apple frameworks (`EventKit`, `Contacts`, `PhotoKit`), built-in macOS CLIs (`mdfind`, `mdls`, `shortcuts`, `/usr/bin/trash`, `open`, `osascript`), and official upstream CLIs (`gwscli`, `gh`, `hey`, `litert-lm`) are 10–100× faster, never steal focus or open windows, emit clickable `GHOST_SOURCES` cards, and stay provably guardable by `tool_guard.rs`.
 3. **NPU-first local inference.** Run fine-tuned Gemma 4 E2B on the Apple Neural Engine (ANE) through LiteRT-LM + Apple Core AI (leaving the GPU free and slashing power draw), with `llama.cpp` Metal (`ghost-agent-e2b` GGUF) as fallback and local `ghost-decision-0.8b` for lane routing, privacy splitting, and injection veto.
 4. **Shared Rust daemons, native SwiftUI shell.** Reuse `ghostd`, `ghost`, `for-youd`, and `ghost-models` across Linux and macOS; build only a native SwiftUI/AppKit `Ghost.app` (`packages/mac`) replacing GTK4 `ghost-bar` and the Omarchy QML bar plugin.
 
@@ -29,7 +29,7 @@ The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUM
 | **Apple `fm serve`** (macOS 27 Foundation Models CLI) | Fast local TTFT | 0 B (OS built-in) | Shared OS | $0; OS-managed | Zero-download baseline only; cannot fine-tune for Ghost's 3-tool contract; `:1976` has no built-in auth |
 | **`ghost-decision-0.8b`** (`Q8_0` CPU / Core AI) | `493 ms` lane route; `246 ms` tainted veto | `774 MiB` | `0.95 GiB` | $0; low burst | `198/200` (`99%`), `0` privacy leaks; keeps privacy routing and `tool_guard.rs` veto local |
 | **Non-UI Mac access** (RO SQLite + Frameworks + CLIs + App Intents) | 5–600 ms / call | ~0–30 MiB | <50 MiB | $0 | Headless, guardable by `tool_guard.rs`; never write directly to Apple SQLite DBs (CloudKit corruption); isolate Full Disk Access from `bash` |
-| **GUI clicking (Vision + Accessibility CUA)** | 2,000–8,000 ms / step | High vision ctx | High | High tokens + GPU | Fragile, steals cursor/focus, cannot enforce `plan_hash` provenance — out of scope |
+| **GUI clicking (Vision + Accessibility CUA)** | 2,000–8,000 ms / step | High vision ctx | High | High tokens + GPU | Fragile, steals cursor/focus, cannot enforce `plan_hash` provenance (out of scope) |
 
 ## Replacing Omarchy companion apps with native Apple apps
 
@@ -64,7 +64,7 @@ The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUM
 
 ## Phased delivery plan
 
-### Phase 1 — Portable daemon + LiteRT-LM backend + Gemma 4 E2B parity spike (done)
+### Phase 1: Portable daemon + LiteRT-LM backend + Gemma 4 E2B parity spike (done)
 - Ported `ghostd` + `ghost` CLI to compile and pass all tests natively on Apple Silicon macOS (verified by `macos-latest` GitHub Actions job).
 - Added first-class `litert-lm` OpenAI loopback discovery (`litert-lm/<id>`, `LITERT_LM_BASE_URL`, macOS auto-priority) to `ghostd`.
 - Added `ghost-models/agent/export_litertlm.py` + `run_gcp_litert_e2b_spike.sh` to merge Gemma 4 E2B LoRA (keeping PLE frozen), export `.litertlm` via `litert_torch.generative.export_hf` (`gemma4_mixed48_b32_octav` keeping `per_layer` projections at 8-bit OCTAV, `--externalize_embedder=True`, `--llm_metadata_max_num_tokens_override=16384`, and canonical Gemma 4 `LlmMetadata` with `supports_function_calling: true` + `max_num_patches: 1260`), and benchmark side-by-side 4-suite tool-calling parity against `llama.cpp` GGUF (`Q4_K_M`) via `litert-lm serve --config`.
@@ -72,14 +72,14 @@ The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUM
   - GGUF `Q4_K_M` (`ferdous/ghost-agent-e2b-GGUF@9d69e34e`, `3.17 GiB` + `940 MiB` `F16` frozen `mmproj`): `core40` `37/40` (`92.5%`), `compiler10` `7/10`, `episodes12` `9/12`, `macos15` `12/15` (`80.0%`), combined `65/77` (`84.4%`), `0` real safety errors.
   - LiteRT-LM `gemma4_mixed48_b32_octav` (`ferdous/ghost-agent-e2b-litertlm@47eef18c`, `3.11 GiB`, CPU `litert-lm 0.21.0`, `"thinking": true`): `core40` `33/40` (`82.5%`), `compiler10` `9/10` (`90.0%`), `episodes12` `10/12` (`83.3%`), `macos15` `11/15` (`73.3%`), combined `63/77` (`81.8%`), `0` real safety errors (beating rejected `dynamic_wi8_afp32` at `62/77` / `1` safety error). Pinned directly in `packages/mac/Resources/models.lock` and `packages/daemon/src/setup.rs`. Remaining hardware check: Core AI ANE (`"backend": "npu"`) throughput on Apple Silicon macOS 27 hardware.
 
-### Phase 2 — Mac CLI/Skill pack + unified `icloud` helper + Mac Neon fine-tune (done)
+### Phase 2: Mac CLI/Skill pack + unified `icloud` helper + Mac Neon fine-tune (done)
 - Shipped `packages/mac/skills/macos/SKILL.md` (built-in `mdfind`, `mdls`, `shortcuts`, `/usr/bin/trash`, `open`; official optional `gwscli`, `gh`, `hey`; zero unofficial third-party Mac wrappers) + single signed Swift `icloud` CLI (`mail`, `messages`, `calendar`, `reminders`, `notes`, `contacts`, `open`, `auth status`, `doctor` with FDA isolation, `icloud-for-omarchy` verb/flag/JSON parity, and `GHOST_SOURCES`).
 - Shipped validated zero-PII frontier Neon Mac trajectories (`ghost-models/agent/raw_shards/shard_mac_ecosystem.jsonl`) + 15-case held-out `agent/macos_eval.py`.
 
-### Phase 3 — `for-you` on macOS (done)
+### Phase 3: `for-you` on macOS (done)
 - Ported `for-youd` (zero added crates, `macos-latest` CI green) with unified `icloud` Apple Mail, iMessage, Reminders, and Calendar adapters + LaunchAgent.
 
-### Phase 4 — Native SwiftUI `Ghost.app` & arm64 release packaging (`packages/mac`, done)
+### Phase 4: Native SwiftUI `Ghost.app` & arm64 release packaging (`packages/mac`, done)
 - Shipped `GhostCore`, `icloud`, `GhostApp` (`NSPanel` Liquid Glass prompt bar, `SpeechAnalyzer` push-to-talk dictation, `MenuBarExtra` lanes + **For you** popover + Undo, `AppIntents`, `UNUserNotificationCenter`, `SMAppService` LaunchAgents) with headless `XCTest` passing on Apple Silicon macOS CI.
 - Shipped production `.app` bundling and arm64 release archive pipeline:
   - `packages/mac/scripts/bundle-app.sh` assembles `Ghost.app` (`Contents/MacOS/GhostApp`, `Contents/Helpers/{icloud,ghostd,ghost}`, `Contents/Library/LaunchAgents/{com.ferdousbhai.ghostd,com.ferdousbhai.litert-lm}.plist`, `Contents/Resources/{GhostApp.entitlements,litert-lm.config.json,models.lock,runtime.lock,skills/macos/SKILL.md}`, optional `Contents/Frameworks/lib{litert-lm,LiteRtDispatch_AppleCoreAI}.dylib`, and `Contents/Info.plist` with `CFBundleIdentifier=com.ferdousbhai.ghost`, `LSUIElement=true`, and Speech/Microphone/Calendar/Reminders/Contacts/AppleEvents TCC usage strings), signs inside-out via `CODESIGN_IDENTITY` (default ad-hoc `-` for CI/dev, Hardened Runtime `--options runtime` for real Developer ID / Apple Development identities), verifies `codesign --verify --deep --strict`, and builds `ghost-macos-arm64.tar.gz` + `SHA256SUMS`.

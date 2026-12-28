@@ -90,7 +90,6 @@ header h1 { margin: 0; flex: 1; font: 600 .95rem var(--mono); letter-spacing: .0
 .scroll > * { width: 100%; max-width: 40rem; margin-inline: auto; }
 
 #first-run { text-align: left; padding: .5rem 0; }
-#first-run .hero { display: block; font-size: 3.2rem; margin: .5rem auto 1rem; color: var(--amber); opacity: .7; filter: drop-shadow(0 0 14px var(--amber-glow)); animation: float 4s ease-in-out infinite; }
 #first-run h2 { font: 600 1.05rem var(--mono); color: var(--amber); text-align: center; margin: 0 0 .8rem; }
 #first-run p, #first-run li { color: var(--dim); }
 #first-run ol { padding-left: 1.3em; }
@@ -179,7 +178,7 @@ main > * { max-width: 46rem; margin-inline: auto; }
 .empty .glyph { display: block; font-size: 3.2rem; margin: 0 auto .9rem; color: var(--amber); opacity: .55; filter: drop-shadow(0 0 14px var(--amber-glow)); animation: float 4s ease-in-out infinite; }
 #placeholder { align-items: center; justify-content: center; }
 @keyframes float { 50% { transform: translateY(-5px); } }
-@media (prefers-reduced-motion: reduce) { .empty .glyph, #first-run .hero { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .empty .glyph { animation: none; } }
 
 .msg { width: auto; max-width: min(88%, 40rem); padding: .5rem .8rem; border: 1px solid var(--line); overflow-wrap: anywhere; }
 /* Guard off-screen skipping to browsers with scroll anchoring + clip-margin (avoids WebKit bug 321501). */
@@ -340,8 +339,6 @@ body.page { height: auto; min-height: 100%; overflow: auto; display: block; }
 .account-btn:hover { background: var(--amber-soft); }
 .account-avatar { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: 50%; background: var(--amber-soft); border: 1px solid var(--amber-line); color: var(--amber); font: 600 .75rem var(--mono); }
 .menu-email { font-family: var(--mono); font-size: .72rem; color: var(--faint); padding: .35rem .6rem .5rem; border-bottom: 1px solid var(--line); margin-bottom: .25rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 14rem; }
-.menu-link { display: block; padding: .55rem .6rem; border-radius: .35rem; color: var(--fg); text-decoration: none; white-space: nowrap; }
-.menu-link:hover { background: var(--surface); }
 .side-section { border-top: 1px solid var(--line); padding-top: .25rem; }
 .train-scroll > * { max-width: 44rem; }
 #train-signed-in { display: flex; flex-direction: column; gap: .9rem; }

@@ -440,6 +440,7 @@ function renderHome() {
   renderBanner();
   const empty = !machines.length;
   $("first-run").hidden = !empty;
+  $("add-toggle").hidden = empty;
   if (empty) $("add-form").hidden = false;
   renderAlerts().catch(() => {});
   const list = $("machines");

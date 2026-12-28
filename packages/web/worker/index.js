@@ -13,6 +13,7 @@ import {
   handleAuthGoogle,
   handleAuthLogout,
   handleMe,
+  SECURITY_HEADERS,
 } from "./auth.js";
 import {
   handleAdminGrantCredits,
@@ -134,7 +135,14 @@ export async function handleRequest(request, env, ctx, fetchImpl = fetch) {
   if (env?.ASSETS?.fetch) {
     return env.ASSETS.fetch(request);
   }
-  return new Response("Not found", { status: 404 });
+  return new Response("Not found", {
+    status: 404,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      ...SECURITY_HEADERS,
+    },
+  });
 }
 
 export default {

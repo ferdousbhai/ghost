@@ -1,6 +1,6 @@
 # Work from a phone
 
-Phone client: [summonghost.com](https://summonghost.com) (static site, zero backend, no accounts or storage; technical details in [packages/web/README.md](../packages/web/README.md)).
+Phone client: [summonghost.com](https://summonghost.com) (direct Tailscale chat with zero server chat storage or required account; optional Google Sign-In adds device-list sync and cloud model training; technical details in [packages/web/README.md](../packages/web/README.md)).
 
 ## Setup
 

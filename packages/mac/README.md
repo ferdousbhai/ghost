@@ -5,7 +5,7 @@ Self-contained native Swift Package providing the macOS desktop shell (`GhostApp
 ## Targets
 
 - **`GhostCore`**: `ghostd` (`127.0.0.1:7717`) and `for-youd` (`127.0.0.1:7719`) async HTTP/SSE client, strict `0600` bearer-token & XDG config resolver, unified `icloud` CLI contract & `GHOST_SOURCES` JSONL writer + native macOS deep links, strictly read-only SQLite readers for Apple Mail (`Envelope Index` + `.emlx`), Apple Messages (`chat.db` + `attributedBody` `NSKeyedArchiver`/`typedstream` decoder), and Apple Notes (`NoteStore.sqlite` + RFC 1952 gzip/protobuf decoder), commit-pinned `models.lock` resumable SHA-256 downloader, pure-Foundation `dlopen` LiteRT-LM + Core AI loader with persistent `litert-cache/` and `runtime.lock`, app-name dictation vocabulary scanner, and LaunchAgent plist generator/validator.
-- **`icloud`**: Signed CLI matching `icloud-for-omarchy`'s exact verb/flag/JSON contract (`mail`, `messages`, `calendar`, `reminders`, `notes`, `contacts`, `open`, `auth status`, `doctor`) while isolating Full Disk Access, EventKit, Contacts, and bounded `osascript` Automation away from Ghost's `bash` tool — zero unofficial third-party Mac CLI wrappers.
+- **`icloud`**: Signed CLI matching `icloud-for-omarchy`'s exact verb/flag/JSON contract (`mail`, `messages`, `calendar`, `reminders`, `notes`, `contacts`, `open`, `auth status`, `doctor`) while isolating Full Disk Access, EventKit, Contacts, and bounded `osascript` Automation away from Ghost's `bash` tool, with zero unofficial third-party Mac CLI wrappers.
 - **`GhostApp`**: Native SwiftUI + AppKit desktop shell with a non-activating floating `NSPanel` (`Option+Space`, Liquid Glass on macOS 26+ with `.ultraThinMaterial` fallback on macOS 15), inline push-to-talk dictation (`SpeechAnalyzer` on macOS 26+ with `SFSpeechRecognizer` fallback), `MenuBarExtra` showing active lanes + ranked **For you** inbox with 1-click reversible actions and Undo, `AppIntents` (`AskGhostIntent`, `OpenGhostBarIntent`), `UNUserNotificationCenter` interactive actions, and `SMAppService` LaunchAgent controls.
 
 ## Build & test
@@ -31,11 +31,11 @@ dist/macos/Ghost.app/Contents/Helpers/icloud doctor --json
 
 `packages/mac/scripts/bundle-app.sh` assembles a self-contained `Ghost.app` bundle, signs executables inside-out, verifies the signature (`codesign --verify --deep --strict`), and writes `ghost-macos-arm64.tar.gz` + `SHA256SUMS`:
 
-- `Contents/Info.plist` — `CFBundleIdentifier=com.ferdousbhai.ghost`, `LSUIElement=true`, `LSMinimumSystemVersion=15.0`, and TCC usage strings for Speech, Microphone, Calendar, Reminders, Contacts, and AppleEvents.
-- `Contents/MacOS/GhostApp` — SwiftUI/AppKit prompt bar and menu bar agent.
-- `Contents/Helpers/{icloud,ghostd,ghost}` — TCC-isolated unified Apple CLI, loopback daemon, and `ghost` CLI.
-- `Contents/Library/LaunchAgents/{com.ferdousbhai.ghostd,com.ferdousbhai.litert-lm}.plist` — `SMAppService`-managed agents (`ghostd` uses `BundleProgram`; `litert-lm` strictly binds `127.0.0.1:9379` with no `--backend` flag).
-- `Contents/Resources/GhostApp.entitlements` — checked-in Hardened Runtime entitlements (`Resources/GhostApp.entitlements`: non-sandboxed, audio input, Calendar, Contacts, AppleEvents; zero JIT/dyld/library-validation relaxations).
+- `Contents/Info.plist`: `CFBundleIdentifier=com.ferdousbhai.ghost`, `LSUIElement=true`, `LSMinimumSystemVersion=15.0`, and TCC usage strings for Speech, Microphone, Calendar, Reminders, Contacts, and AppleEvents.
+- `Contents/MacOS/GhostApp`: SwiftUI/AppKit prompt bar and menu bar agent.
+- `Contents/Helpers/{icloud,ghostd,ghost}`: TCC-isolated unified Apple CLI, loopback daemon, and `ghost` CLI.
+- `Contents/Library/LaunchAgents/{com.ferdousbhai.ghostd,com.ferdousbhai.litert-lm}.plist`: `SMAppService`-managed agents (`ghostd` uses `BundleProgram`; `litert-lm` strictly binds `127.0.0.1:9379` with no `--backend` flag).
+- `Contents/Resources/GhostApp.entitlements`: checked-in Hardened Runtime entitlements (`Resources/GhostApp.entitlements`: non-sandboxed, audio input, Calendar, Contacts, AppleEvents; zero JIT/dyld/library-validation relaxations).
 - `Contents/Resources/litert-lm.config.json`, `Contents/Resources/models.lock`, `Contents/Resources/runtime.lock`, and `Contents/Resources/skills/macos/SKILL.md` (plus optional staged `Contents/Frameworks/liblitert-lm.dylib` and `libLiteRtDispatch_AppleCoreAI.dylib`).
 
 ### Signing & TCC setup
@@ -82,8 +82,8 @@ A ready-to-publish Homebrew Cask template ships at `contrib/homebrew/ghost.rb` (
 
 Two ready-to-install LaunchAgent templates ship in `contrib/launchd/`:
 
-- `com.ferdousbhai.ghostd.plist` — runs `ghostd` on `127.0.0.1:7717` with `LITERT_LM_BASE_URL=http://127.0.0.1:9379`.
-- `com.ferdousbhai.litert-lm.plist` — runs `litert-lm serve --host 127.0.0.1 --port 9379` (strictly loopback-bound, reading `~/.litert-lm/config.json` from `contrib/launchd/litert-lm.config.json` for backend selection such as `"backend": "npu"`).
+- `com.ferdousbhai.ghostd.plist`: runs `ghostd` on `127.0.0.1:7717` with `LITERT_LM_BASE_URL=http://127.0.0.1:9379`.
+- `com.ferdousbhai.litert-lm.plist`: runs `litert-lm serve --host 127.0.0.1 --port 9379` (strictly loopback-bound, reading `~/.litert-lm/config.json` from `contrib/launchd/litert-lm.config.json` for backend selection such as `"backend": "npu"`).
 
 Install into `~/Library/LaunchAgents/`:
 

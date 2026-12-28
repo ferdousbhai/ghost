@@ -2218,6 +2218,12 @@ fn explicit_wrap_up_auto_closes_on_read_respects_privacy_and_ambiguous_routing_r
     assert_eq!(daemon.post_turn(&turn_body("Check my tax filing deadline")).events().last(), Some(&json!({ "type": "done" })));
     assert_eq!(daemon.fake.calls()[0].route, crate::turn::RoutePreference::Local);
     daemon.wait_settled();
+    // Wait for `main`'s background closure check to consume Step 1's mock reply before swapping it for Step 2.
+    let step1_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while daemon.fake.decision_calls() < 2 && std::time::Instant::now() < step1_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(daemon.fake.decision_calls(), 2);
     assert_eq!(daemon.put("/api/conversation/read", &json!({ "lane": "main" })).status, 200);
     // Normal Q&A stays open!
     assert_eq!(daemon.conversation()["openLanes"].as_array().unwrap().len(), 1);

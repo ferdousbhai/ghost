@@ -47,15 +47,21 @@ export function isHouseUser(env, user) {
   return raw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean).includes(email);
 }
 
+export const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "x-frame-options": "DENY",
+  "permissions-policy": "camera=(), geolocation=(), microphone=(), payment=(), usb=()",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
+};
+
 export function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-      "referrer-policy": "no-referrer",
-      "x-frame-options": "DENY",
+      ...SECURITY_HEADERS,
       ...extraHeaders,
     },
   });
@@ -120,8 +126,7 @@ function redirect(location, cookies = []) {
   const headers = new Headers({
     location,
     "cache-control": "no-store",
-    "x-content-type-options": "nosniff",
-    "referrer-policy": "no-referrer",
+    ...SECURITY_HEADERS,
   });
   for (const c of cookies) headers.append("set-cookie", c);
   return new Response(null, { status: 302, headers });

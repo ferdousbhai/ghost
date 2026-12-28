@@ -30,6 +30,9 @@ Native Rust daemon (`ghostd`), CLI (`ghost`), GTK4 layer-shell bar (`ghost-bar`)
 7. **Prefer existing tools & explicit fallbacks**: prefer installed CLIs, `~/.agents/skills`, and Omarchy facilities over new Ghost machinery; never bundle CLIs, never silently fall back to `google/gemini-decision-2`, and pinned local/CLI runtimes never fall back.
 8. **Reversibility**: pair every write/delete with a way back (Trash, archive, undo, disable) and a way to inspect it. Delete superseded machinery instead of keeping parallel paths.
 9. **Cloudflare CLI**: use `cf` alone (`cf cli search "..."`) for `packages/web` Worker/DNS work; never Wrangler.
+10. **Subtractive UI & clean copy**: cut redundant sections, controls, logos, and repeated CTAs across `ghost-bar`, `packages/plugin`, `packages/web`, and docs; drop restating subtitles and defensive hedges.
+11. **Web security & visual checks**: preserve strict CSP, `X-Frame-Options`, `Permissions-Policy`, `Referrer-Policy`, `X-Content-Type-Options`, and `Cache-Control` headers across `packages/web/public/_headers` and `packages/web/worker/`; never trust raw `X-Forwarded-Host`/`Proto` on cached or redirect responses; verify headless desktop and mobile renders.
+12. **Push, CI, and live lag**: commit straight to `main`, run `.githooks/verify`, push, and watch triggered GitHub Actions workflows green (`gh run watch`); report if locally installed `ghost`/`ghostd`/`ghost-bar` binaries or running `ghostd.service`/`ghost-decision.service` lag `HEAD` without restarting live services.
 
 ## Verification
 

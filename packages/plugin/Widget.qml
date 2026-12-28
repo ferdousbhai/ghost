@@ -34,6 +34,8 @@ BarWidget {
   readonly property int optionLength: 400
   readonly property int questionLength: 600
   readonly property int contextLength: 2400
+  readonly property int maxStateBytes: 131072
+  readonly property int maxJsonBytes: 1048576
 
   // What ghostd last said: { at, model: false | { where, runtime?, name, chosen },
   // modelOrder: [...], runtimes: [{ id, available, active, exhausted, signedOut, remainingPercent?, resetsAt?, tier? }],
@@ -51,6 +53,9 @@ BarWidget {
   property var runtimes: []
   property string runtimesSig: "[]"
 
+  function isObject(value) {
+    return !!value && typeof value === "object" && !Array.isArray(value)
+  }
   function clipped(value, length) {
     return typeof value === "string" ? value.slice(0, length) : ""
   }
@@ -69,7 +74,7 @@ BarWidget {
   readonly property bool failed: fresh && said.failed === true
   // The ghostd binary on disk is newer than the running daemon.
   readonly property bool restartNeeded: fresh && said.restartNeeded === true
-  readonly property var question: fresh && said.question && typeof said.question === "object" ? said.question : null
+  readonly property var question: fresh && isObject(said.question) ? said.question : null
   readonly property string questionId: question ? clipped(question.id, 128) : ""
   readonly property string questionLane: fresh ? cleanLaneId(said.questionLane) : ""
   readonly property string questionText: question ? clipped(question.text, questionLength) : ""
@@ -103,7 +108,7 @@ BarWidget {
     var nextRuntimes = []
     var rawRuntimes = isFresh && Array.isArray(parsed.runtimes) ? parsed.runtimes : []
     for (var r = 0; r < rawRuntimes.length; r++) {
-      var entry = rawRuntimes[r] && typeof rawRuntimes[r] === "object" ? rawRuntimes[r] : {}
+      var entry = isObject(rawRuntimes[r]) ? rawRuntimes[r] : {}
       var rid = String(entry.id || "")
       if (validRuntimes.indexOf(rid) === -1) continue
       nextRuntimes.push({
@@ -124,7 +129,7 @@ BarWidget {
     }
 
     var nextOptions = []
-    var q = isFresh && parsed.question && typeof parsed.question === "object" ? parsed.question : null
+    var q = isFresh && isObject(parsed.question) ? parsed.question : null
     var offered = q && Array.isArray(q.options) ? q.options : []
     for (var o = 0; o < offered.length; o++) {
       var label = offered[o] ? clipped(offered[o].label, optionLength) : ""
@@ -140,6 +145,7 @@ BarWidget {
 
   function read(text) {
     var raw = String(text || "")
+    if (raw.length > root.maxStateBytes) raw = ""
     var atMatch = /(?:^|[{,\s])"at"\s*:\s*(\d+)/.exec(raw)
     var at = atMatch ? Number(atMatch[1]) : 0
     var left = at > 0 ? Math.min(root.oldAfter, at + root.oldAfter - Date.now() / 1000) : 0
@@ -147,8 +153,8 @@ BarWidget {
     var body = atMatch ? raw.replace(/(^|[{,\s])"at"\s*:\s*\d+/, "$1\"at\":0") : raw
     if (!(nextFresh && root.fresh && body === root.lastStateBody)) {
       var parsed
-      try { parsed = JSON.parse(raw) } catch (e) { parsed = {} }
-      if (!parsed || typeof parsed !== "object") parsed = {}
+      try { parsed = raw !== "" ? JSON.parse(raw) : {} } catch (e) { parsed = {} }
+      if (!root.isObject(parsed)) parsed = {}
       var parsedAt = Number(parsed.at)
       if (parsedAt !== at) {
         left = parsedAt > 0 ? Math.min(root.oldAfter, parsedAt + root.oldAfter - Date.now() / 1000) : 0
@@ -204,16 +210,16 @@ BarWidget {
   // the bar's tooltip, which may read its text as markup.
   readonly property string standing: strings.t("state." + state_)
   // The name of what answers, as ghostd knows it; "" where it has none.
-  readonly property string answering: fresh && said.model && typeof said.model === "object" ? clipped(said.model.name, nameLength) : ""
-  readonly property string decisionAnswering: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.name, nameLength) : ""
-  readonly property string decisionWhere: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.where, 16) : ""
+  readonly property string answering: fresh && isObject(said.model) ? clipped(said.model.name, nameLength) : ""
+  readonly property string decisionAnswering: fresh && isObject(said.decisionModel) ? clipped(said.decisionModel.name, nameLength) : ""
+  readonly property string decisionWhere: fresh && isObject(said.decisionModel) ? clipped(said.decisionModel.where, 16) : ""
   readonly property bool decisionIsLocal: decisionWhere === "local"
-  readonly property string decisionChosen: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.chosen, 200) : ""
+  readonly property string decisionChosen: fresh && isObject(said.decisionModel) ? clipped(said.decisionModel.chosen, 200) : ""
   // What answers, in a line.
   readonly property string answers: {
     if (!fresh) return ""
     var model = said.model
-    if (!model || typeof model !== "object") return strings.t("model.none")
+    if (!isObject(model)) return strings.t("model.none")
     var named = clipped(model.name, nameLength) !== "" ? clipped(model.name, nameLength) : strings.t("model.unnamed")
     return strings.t(model.where === "cloud" ? "model.cloud" : "model.local").arg(named)
   }
@@ -379,7 +385,7 @@ BarWidget {
   // each `{ id, name, cloud, runtime }`. A model id is validated strictly before it can become an argument to `ghost model`.
   property var models: []
   // The pinned model choice ("local", "agy", "claude", "codex", or a model id); "" for automatic default.
-  readonly property string chosen: fresh && said.model && typeof said.model === "object" ? clipped(said.model.chosen, 200) : ""
+  readonly property string chosen: fresh && isObject(said.model) ? clipped(said.model.chosen, 200) : ""
   Process {
     id: listing
     command: ["ghost", "model", "list", "--json"]
@@ -387,12 +393,17 @@ BarWidget {
       onStreamFinished: {
         var kept = []
         try {
-          var listed = JSON.parse(String(text)).models
+          var raw = String(text || "")
+          if (raw.length > root.maxJsonBytes) throw new Error("too large")
+          var parsed = JSON.parse(raw)
+          var listed = root.isObject(parsed) ? parsed.models : null
           for (var i = 0; Array.isArray(listed) && i < listed.length; i++) {
-            var id = String(listed[i].id || "")
-            var name = root.clipped(listed[i].name || id, 120)
-            var cloud = listed[i].where === "cloud"
-            var rt = root.clipped(listed[i].runtime || "", 16)
+            var item = root.isObject(listed[i]) ? listed[i] : null
+            if (!item) continue
+            var id = String(item.id || "")
+            var name = root.clipped(item.name || id, 120)
+            var cloud = item.where === "cloud"
+            var rt = root.clipped(item.runtime || "", 16)
             if (/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,159}$/.test(id)) kept.push({ id: id, name: name, cloud: cloud, runtime: rt })
           }
         } catch (e) { kept = [] }
@@ -429,9 +440,14 @@ BarWidget {
       onStreamFinished: {
         var kept = []
         try {
-          var listed = JSON.parse(String(text)).latest
+          var raw = String(text || "")
+          if (raw.length > root.maxJsonBytes) throw new Error("too large")
+          var parsed = JSON.parse(raw)
+          var listed = root.isObject(parsed) ? parsed.latest : null
           for (var i = 0; Array.isArray(listed) && i < listed.length; i++) {
-            var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
+            var item = root.isObject(listed[i]) ? listed[i] : null
+            if (!item) continue
+            var provider = String(item.provider || ""), model = String(item.model || "")
             if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(model)) kept.push({ provider: provider, model: model })
           }
         } catch (e) { kept = [] }
@@ -590,28 +606,28 @@ BarWidget {
     return Math.floor(s / 604800) + "w"
   }
   function parseLanes(status) {
-    var conv = status && typeof status.conversation === "object" && status.conversation ? status.conversation : {}
+    var conv = root.isObject(status) && root.isObject(status.conversation) ? status.conversation : {}
     var active = Array.isArray(conv.activeLanes) ? conv.activeLanes : []
-    var activeSet = {}
+    var activeSet = Object.create(null)
     var working = []
     var open = []
     var titleForQuestion = ""
     var saidForQuestion = ""
     var draftsForQuestion = []
     for (var i = 0; i < active.length; i++) {
-      var a = active[i] && typeof active[i] === "object" ? active[i] : {}
+      var a = root.isObject(active[i]) ? active[i] : {}
       var lid = root.cleanLaneId(a.lane)
       if (lid === "") continue
       activeSet[lid] = true
-      var qObj = a.question && typeof a.question === "object" ? a.question : null
+      var qObj = root.isObject(a.question) ? a.question : null
       var qid = qObj ? root.clipped(qObj.id, 128) : ""
       var isForegroundQuestion = qid !== "" && qid === root.questionId
       if (isForegroundQuestion) {
         titleForQuestion = root.clipped(a.asked || "", 80)
         saidForQuestion = root.formatQuestionContext(typeof a.questionSaid === "string" ? a.questionSaid : (a.said || ""))
-        var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (a.draft && typeof a.draft === "object" ? [a.draft] : [])
+        var rawDrafts = Array.isArray(a.drafts) ? a.drafts : (root.isObject(a.draft) ? [a.draft] : [])
         for (var k = 0; k < rawDrafts.length; k++) {
-          var d = rawDrafts[k] && typeof rawDrafts[k] === "object" ? rawDrafts[k] : null
+          var d = root.isObject(rawDrafts[k]) ? rawDrafts[k] : null
           if (!d) continue
           var dApp = String(d.app || "").trim()
           var dId = String(d.id || "").trim()
@@ -644,9 +660,9 @@ BarWidget {
       })
     }
     var rawOpen = Array.isArray(conv.openLanes) ? conv.openLanes : (Array.isArray(conv.unreadLanes) ? conv.unreadLanes : [])
-    var seenOpen = {}
+    var seenOpen = Object.create(null)
     for (var j = 0; j < rawOpen.length; j++) {
-      var u = rawOpen[j] && typeof rawOpen[j] === "object" ? rawOpen[j] : {}
+      var u = root.isObject(rawOpen[j]) ? rawOpen[j] : {}
       var ulid = root.cleanLaneId(u.lane)
       if (ulid === "" || activeSet[ulid] || seenOpen[ulid]) continue
       seenOpen[ulid] = true
@@ -680,7 +696,9 @@ BarWidget {
       onStreamFinished: {
         root.lastConvStatusAtMs = Date.now()
         try {
-          root.parseLanes(JSON.parse(String(text)))
+          var raw = String(text || "")
+          if (raw.length > root.maxJsonBytes) throw new Error("too large")
+          root.parseLanes(JSON.parse(raw))
         } catch (e) {
           root.questionTitle = ""
           root.questionSaid = ""
@@ -705,9 +723,11 @@ BarWidget {
         root.lastStatusAtMs = Date.now()
         root.lastConvStatusAtMs = root.lastStatusAtMs
         try {
-          var status = JSON.parse(String(text))
-          var remote = status && typeof status.remote === "object" && status.remote ? status.remote : {}
-          var app = remote.app && typeof remote.app === "object" ? remote.app : {}
+          var raw = String(text || "")
+          if (raw.length > root.maxJsonBytes) throw new Error("too large")
+          var status = JSON.parse(raw)
+          var remote = root.isObject(status) && root.isObject(status.remote) ? status.remote : {}
+          var app = root.isObject(remote.app) ? remote.app : {}
           root.reach = {
             on: remote.state === "on",
             host: root.clipped(remote.hostname, 253),

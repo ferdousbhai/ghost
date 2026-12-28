@@ -16,10 +16,10 @@ Ghost's only desktop window: a single-instance GTK4 layer-shell prompt (`gtk4-la
 
 ## Behavior and gotchas
 
-- **Stateless client**: reads the daemon transcript on summon and turn completion so terminal and phone turns stay in sync. Shows rendered Markdown answers, active tool status line, `update_steps` checklist, `ask_question` option chips (single/multi-select and multi-step), and Sources cards; raw reasoning and command output stay in `ghost show`.
-- **Attention-first & parallel lanes**: summoning `ghost-bar` while an unread reply, error, or open `ask_question` waits opens directly to that lane's output (ordered by completion time) + input box, marking only that lane read. When 2+ parallel lanes have unread replies, open questions, or active turns, compact lane pills appear at the top of the panel to switch between them. `--lane <id>` jumps directly to a lane; `--prefill <text>` opens a clean composer with prefilled text.
+- **Stateless client**: reads the daemon transcript on summon and turn completion so terminal and phone turns stay in sync. It displays rendered Markdown answers, the active tool status line, `update_steps` checklists, `ask_question` option chips (single/multi-select and multi-step), and Sources cards, while raw reasoning and command output stay in `ghost show`.
+- **Attention-first & parallel lanes**: summoning `ghost-bar` while an unread reply, error, or open `ask_question` waits opens directly to that lane's output (ordered by completion time) alongside the input box, marking only that lane read. When 2+ parallel lanes have unread replies, open questions, or active turns, compact lane pills appear at the top of the panel to switch between them; pass `--lane <id>` to jump directly to a lane or `--prefill <text>` to open a clean composer with prefilled text.
 - **Two-row composer**: full-width prompt on top, quiet footer below (answering model with cloud icon when remote, contextual hint `↑ earlier` or `Ctrl+C stop`, dictation mic button). Settled answers have their own footer (`N / M` history counter + Copy).
-- **No local model/CLI**: on a machine with no `ghost` config, no local model, and no installed agent CLI (`agy`, `claude`, `codex`), summoning queries tailnet ghosts via `ghostd::ghosts` and offers a picker that writes `"ghost"` into `~/.config/ghost/config.json` (`ghost use local` reverts).
+- **No local model/CLI**: on a machine without a `ghost` config, local model, or installed agent CLI (`agy`, `claude`, `codex`), summoning queries tailnet ghosts via `ghostd::ghosts` and offers a picker that writes `"ghost"` into `~/.config/ghost/config.json` (`ghost use local` reverts).
 
 ## Keys
 

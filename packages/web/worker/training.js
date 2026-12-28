@@ -4,7 +4,7 @@
  * - Atomic reserve -> exact token metering -> idempotent settle/refund.
  * - LoRA checkpoint storage & resume (`parentRunId`) + streaming GGUF download.
  */
-import { apiError, assertSameOriginIfCookie, isGcpConfigured, isHouseUser, json } from "./auth.js";
+import { apiError, assertSameOriginIfCookie, isGcpConfigured, isHouseUser, json, SECURITY_HEADERS } from "./auth.js";
 import { addCredits, getUserCreditCents, reserveCredits, settleRunCredits } from "./billing.js";
 import { randomHex, randomToken, sha256Hex, timingSafeEqual } from "./crypto.js";
 import { deleteTrainingVm, getTrainingVmStatus, launchTrainingVm } from "./gcp.js";
@@ -476,7 +476,7 @@ export async function handleDownloadArtifact(runId, user, env) {
     "content-type": "application/octet-stream",
     "content-disposition": `attachment; filename="${filename}"`,
     "cache-control": "private, no-store",
-    "x-content-type-options": "nosniff",
+    ...SECURITY_HEADERS,
   });
   if (typeof obj.size === "number") headers.set("content-length", String(obj.size));
   return new Response(obj.body, { status: 200, headers });
@@ -494,7 +494,7 @@ export async function handleDownloadCheckpoint(runId, user, env) {
     "content-type": "application/gzip",
     "content-disposition": `attachment; filename="${filename}"`,
     "cache-control": "private, no-store",
-    "x-content-type-options": "nosniff",
+    ...SECURITY_HEADERS,
   });
   if (typeof obj.size === "number") headers.set("content-length", String(obj.size));
   return new Response(obj.body, { status: 200, headers });
@@ -520,7 +520,11 @@ export async function handleVmGetShard(runId, request, env) {
   if (!obj) return apiError(404, "not_found", "Shard not found.");
   return new Response(obj.body, {
     status: 200,
-    headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store" },
+    headers: {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+      ...SECURITY_HEADERS,
+    },
   });
 }
 
@@ -536,7 +540,11 @@ export async function handleVmGetParentCheckpoint(runId, request, env) {
   if (!obj) return apiError(404, "not_found", "Parent LoRA checkpoint expired.");
   return new Response(obj.body, {
     status: 200,
-    headers: { "content-type": "application/gzip", "cache-control": "no-store" },
+    headers: {
+      "content-type": "application/gzip",
+      "cache-control": "no-store",
+      ...SECURITY_HEADERS,
+    },
   });
 }
 

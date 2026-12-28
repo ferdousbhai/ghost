@@ -81,7 +81,7 @@ ghost new --yes                               # moves conversation/ to Trash
 
 - `ghost say` streams tool output to stderr so stdout stays the answer. `--json` prints raw API JSON / JSONL; `-q` keeps primary output only; `ghost help exit-codes` lists exit codes.
 - In `ghost-bar`, `Esc` / click-away mid-turn shrinks to a capsule (never stops the turn); `Ctrl+C` stops; `Shift+Enter` or leading `? ` starts a parallel aside. Full keys in [packages/bar/README.md](../packages/bar/README.md).
-- Bar widget: a breathing yellow outline signals active work and a solid red ghost signals attention (unread reply, error, or question — click opens `ghost-bar`). Hover shows all currently working parallel runs (with live status and per-lane **Stop**) and all open threads that have not been closed or expired yet (click jumps to that thread; row hover offers 1-click **✓** to close immediately — `ghost-decision` automatically decides on close and 4h idle expiry whether to flush unsaved durable decisions into Notes/Reminders in the background). Right-click opens settings and model pickers.
+- Bar widget: a breathing yellow outline signals active work and a solid red ghost signals attention (unread reply, error, or question; click opens `ghost-bar`). Hover shows all currently working parallel runs (with live status and per-lane **Stop**) and all open threads (click jumps to that thread; row hover offers 1-click **Close**, where `ghost-decision` checks whether to flush unsaved durable decisions into Notes/Reminders in the background). Right-click opens settings and model pickers.
 - Dictation uses Omarchy's own dictation key; browser automation uses `agent-browser` (`ghost help browser`).
 
 ### From another machine

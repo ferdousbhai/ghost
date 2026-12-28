@@ -22,6 +22,7 @@ Item {
   readonly property string folder: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/ghost" : ""
   // A file older than this is a daemon that is gone, as the widget reads it.
   readonly property int oldAfter: 120
+  readonly property int maxStateBytes: 131072
 
   // Whether a turn was running at the last word from ghostd; null before the first.
   property var wasRunning: null
@@ -47,12 +48,15 @@ Item {
   ]
 
   function read(text) {
+    var raw = String(text || "")
     var said = {}
-    try { said = JSON.parse(text) } catch (e) { said = {} }
-    if (!said || typeof said !== "object") said = {}
+    if (raw.length <= root.maxStateBytes) {
+      try { said = raw !== "" ? JSON.parse(raw) : {} } catch (e) { said = {} }
+    }
+    if (!said || typeof said !== "object" || Array.isArray(said)) said = {}
     var fresh = Number(said.at) > 0 && Number(said.at) + root.oldAfter > Date.now() / 1000
     var running = fresh && said.running === true
-    var questionId = fresh && said.question && typeof said.question === "object" && typeof said.question.id === "string"
+    var questionId = fresh && said.question && typeof said.question === "object" && !Array.isArray(said.question) && typeof said.question.id === "string"
       ? said.question.id : ""
     var waiting = fresh && (said.unread === true || said.failed === true || questionId !== "")
     // Fire when a turn finishes with unread output/error, or when a new mid-turn question opens while running.

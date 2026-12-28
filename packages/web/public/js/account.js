@@ -236,8 +236,8 @@ function renderAccountChrome() {
     emailEl.textContent = state.user.email;
   } else {
     menu.hidden = true;
-    signInLink.hidden = state.loaded && !state.authConfigured;
-    signInLink.href = isTrainHash(location.hash) ? "/auth/google?next=%2F%23%2Ftrain" : "/auth/google?next=%2F";
+    signInLink.hidden = isTrainHash(location.hash) || (state.loaded && !state.authConfigured);
+    signInLink.href = "/auth/google?next=%2F";
   }
 
   if (trainLink) {
@@ -790,9 +790,6 @@ export async function refreshAccount() {
 export function initAccount({ onRemoteMachines, onStateChange } = {}) {
   onSyncCallback = onRemoteMachines || null;
   onStateChangeCallback = onStateChange || null;
-
-  const menuLink = document.querySelector("#account-menu .menu-link");
-  if (menuLink) menuLink.onclick = () => { $("account-menu").open = false; };
 
   const logoutBtn = $("account-logout");
   if (logoutBtn) {

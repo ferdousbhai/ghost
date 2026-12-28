@@ -128,6 +128,12 @@ fn no_text_the_widget_draws_is_read_as_markup() {
     assert!(!widget.contains("rows.length < 6"));
     assert!(!widget.contains("draftsForQuestion.length < 8"));
     assert!(!widget.contains("kept.length < 200") && !widget.contains("kept.length < 400"));
+    // Untrusted runtime state.json and CLI JSON stdout are byte-capped and prototype-safe before parsing.
+    assert!(widget.contains("readonly property int maxStateBytes:") && widget.contains("readonly property int maxJsonBytes:"));
+    assert!(widget.contains("raw.length > root.maxStateBytes") && widget.contains("raw.length > root.maxJsonBytes"));
+    assert!(widget.contains("Object.create(null)") && widget.contains("!Array.isArray(value)"));
+    assert!(glow.contains("readonly property int maxStateBytes:") && glow.contains("raw.length <= root.maxStateBytes"));
+    assert!(glow.contains("Array.isArray(said)") && glow.contains("!Array.isArray(said.question)"));
     // What the ghost is doing reaches the bar's own tooltip, which the widget cannot make plain: angle brackets are neutralized.
     assert!(widget.contains(r#"["ghost", "status", "--conversation", "--json"]"#));
     assert!(widget.contains("root.unmarked(root.doing)"));

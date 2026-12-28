@@ -91,4 +91,4 @@ Restart `ghostd` via a transient unit. The clone stays intact on disk.
 
 ## Updates
 
-While running from a clone, `omarchy update` updates the package without affecting the running clone binary. Pull, rebuild, and restart the clone manually when authorized; see [getting-started.md](getting-started.md#10-if-something-is-wrong) for packaged upgrades.
+While running from a clone, `omarchy update` updates the package without affecting the running clone binary. Pull, rebuild, and restart the clone manually when authorized; see [getting-started.md](getting-started.md#7-if-something-is-wrong) for packaged upgrades.

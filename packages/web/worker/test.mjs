@@ -3,6 +3,7 @@
  * Runs via `node --test packages/web/worker/test.mjs`.
  */
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { OAUTH_COOKIE, SESSION_COOKIE } from "./auth.js";
 import { verifyStripeSignature } from "./billing.js";
@@ -854,4 +855,152 @@ test("zero-free-compute gate, Stripe Checkout + idempotent webhook, SG_API_KEY, 
     env,
   );
   assert.equal(nonAdmin.status, 403);
+});
+
+test("security headers, Cache-Control, static _headers, and spoofed X-Forwarded-* immunity", async () => {
+  const env = makeEnv({
+    GCP_SERVICE_ACCOUNT_JSON: await makeFakeSaJson(),
+  });
+
+  const assertSecurityHeaders = (res, expectedCache) => {
+    assert.equal(res.headers.get("cache-control"), expectedCache);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(res.headers.get("x-frame-options"), "DENY");
+    assert.match(res.headers.get("permissions-policy") || "", /camera=\(\)/);
+    assert.match(res.headers.get("content-security-policy") || "", /frame-ancestors 'none'/);
+  };
+
+  // JSON endpoint + fallback 404 emit full security headers and no-store cache control.
+  const meRes = await handleRequest(new Request("https://summonghost.com/api/me"), env);
+  assert.equal(meRes.status, 200);
+  assertSecurityHeaders(meRes, "no-store");
+
+  const missRes = await handleRequest(new Request("https://summonghost.com/nope"), { ...env, ASSETS: null });
+  assert.equal(missRes.status, 404);
+  assertSecurityHeaders(missRes, "no-store");
+
+  // Spoofed X-Forwarded-Host / X-Forwarded-Proto are never trusted in OAuth redirects, Stripe return URLs, or GCP VM callbacks.
+  const spoofedHeaders = {
+    "x-forwarded-host": "evil.example",
+    "x-forwarded-proto": "http",
+  };
+  const authStart = await handleRequest(
+    new Request("https://summonghost.com/auth/google?next=%2F%23%2Ftrain", { headers: spoofedHeaders }),
+    env,
+  );
+  assert.equal(authStart.status, 302);
+  assertSecurityHeaders(authStart, "no-store");
+  const googleUrl = new URL(authStart.headers.get("location"));
+  assert.equal(googleUrl.searchParams.get("redirect_uri"), "https://summonghost.com/auth/google/callback");
+  assert.ok(!googleUrl.toString().includes("evil.example"));
+
+  // Authenticated house user: Stripe checkout and training VM startup script ignore spoofed forwarded headers.
+  const now = Date.now();
+  env._store.users.set("usr_sec", {
+    id: "usr_sec",
+    google_sub: "sub_sec",
+    email: "owner@example.com",
+    name: "Owner",
+    credit_cents: 0,
+    created_at: now,
+    updated_at: now,
+  });
+  const rawSess = "sess_sec_headers_test_0123456789abcd";
+  env._store.sessions.set(await sha256Hex(rawSess), {
+    id_hash: await sha256Hex(rawSess),
+    user_id: "usr_sec",
+    expires_at: now + 60_000,
+    created_at: now,
+  });
+
+  let stripeBody = "";
+  const checkoutRes = await handleRequest(
+    new Request("https://summonghost.com/api/billing/checkout", {
+      method: "POST",
+      headers: {
+        ...spoofedHeaders,
+        cookie: `${SESSION_COOKIE}=${rawSess}`,
+        origin: "https://summonghost.com",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ amountDollars: 10 }),
+    }),
+    env,
+    {},
+    async (url, init) => {
+      assert.ok(String(url).includes("/checkout/sessions"));
+      stripeBody = init.body.toString();
+      return new Response(JSON.stringify({ id: "cs_sec", url: "https://checkout.stripe.com/pay/cs_sec" }), { status: 200 });
+    },
+  );
+  assert.equal(checkoutRes.status, 200);
+  assertSecurityHeaders(checkoutRes, "no-store");
+  assert.ok(stripeBody.includes(encodeURIComponent("https://summonghost.com/#/train?billing=success")));
+  assert.ok(!stripeBody.includes("evil.example"));
+
+  let vmStartup = "";
+  const runRes = await handleRequest(
+    new Request("https://summonghost.com/api/training/runs", {
+      method: "POST",
+      headers: {
+        ...spoofedHeaders,
+        cookie: `${SESSION_COOKIE}=${rawSess}`,
+        origin: "https://summonghost.com",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ targetModel: "ghost-decision-0.8b", shardText: makeChatMlShard(10) }),
+    }),
+    env,
+    {},
+    async (url, init) => {
+      if (String(url).includes("oauth2.googleapis.com/token")) {
+        return new Response(JSON.stringify({ access_token: "gcp_sec_tok" }), { status: 200 });
+      }
+      const parsed = JSON.parse(init.body);
+      vmStartup = parsed.metadata.items.find((i) => i.key === "startup-script")?.value || "";
+      return new Response(JSON.stringify({ name: "op-sec" }), { status: 200 });
+    },
+  );
+  assert.equal(runRes.status, 201);
+  assertSecurityHeaders(runRes, "no-store");
+  assert.ok(vmStartup.includes('API_ORIGIN="https://summonghost.com"'));
+  assert.ok(!vmStartup.includes("evil.example"));
+
+  // Artifact and checkpoint downloads carry private no-store + security headers.
+  const { run } = await runRes.json();
+  const runRow = env._store.runs.get(run.id);
+  runRow.artifact_key = `artifacts/usr_sec/${run.id}/m.gguf`;
+  runRow.artifact_filename = "m.gguf";
+  runRow.checkpoint_key = `checkpoints/usr_sec/${run.id}/lora.tar.gz`;
+  env._store.r2.set(runRow.artifact_key, new Uint8Array([1, 2, 3]));
+  env._store.r2.set(runRow.checkpoint_key, new Uint8Array([4, 5]));
+
+  const dlArtifact = await handleRequest(
+    new Request(`https://summonghost.com/api/training/runs/${run.id}/download`, {
+      headers: { cookie: `${SESSION_COOKIE}=${rawSess}` },
+    }),
+    env,
+  );
+  assert.equal(dlArtifact.status, 200);
+  assertSecurityHeaders(dlArtifact, "private, no-store");
+
+  const dlCheckpoint = await handleRequest(
+    new Request(`https://summonghost.com/api/training/runs/${run.id}/checkpoint`, {
+      headers: { cookie: `${SESSION_COOKIE}=${rawSess}` },
+    }),
+    env,
+  );
+  assert.equal(dlCheckpoint.status, 200);
+  assertSecurityHeaders(dlCheckpoint, "private, no-store");
+
+  // Static _headers policy retains CSP frame-ancestors, Permissions-Policy, X-Frame-Options, and cache rules.
+  const headersFile = readFileSync(new URL("../public/_headers", import.meta.url), "utf8");
+  assert.match(headersFile, /Content-Security-Policy:.*frame-ancestors 'none'/);
+  assert.match(headersFile, /Permissions-Policy:\s*camera=\(\)/);
+  assert.match(headersFile, /X-Frame-Options:\s*DENY/);
+  assert.match(headersFile, /Referrer-Policy:\s*no-referrer/);
+  assert.match(headersFile, /X-Content-Type-Options:\s*nosniff/);
+  assert.match(headersFile, /\/sw\.js[\s\S]*Cache-Control:\s*no-cache/);
+  assert.match(headersFile, /\/og-card\.png[\s\S]*Cache-Control:\s*public,\s*max-age=86400/);
 });
