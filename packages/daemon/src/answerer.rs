@@ -1439,10 +1439,10 @@ for line in sys.stdin:
         assert!(notices.iter().any(|n| n == "Claude is not signed in; switching to Codex…"), "{notices:?}");
         assert_eq!(said, "CODEX");
 
-        // Pinned to Claude, the refusal is the turn's failure, and it names Omarchy's sign-in.
+        // Pinned to Claude, the refusal is the turn's failure, and it names the platform sign-in command.
         answerer.choose_model(Some("claude".into()));
         let err = answerer.turn(&input, &mut |_| {}).unwrap_err();
-        assert_eq!(err, "Claude is not signed in: run `omarchy agent account add claude`.");
+        assert_eq!(err, RuntimeKind::Claude.signed_out_message());
         answerer.shut_down();
     }
 

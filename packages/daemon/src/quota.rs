@@ -810,7 +810,12 @@ mod tests {
             assert!(message.contains(&runtime.sign_in_command().unwrap()), "{message}");
             assert!(!looks_like_quota_error(&message), "{message}");
         }
+        #[cfg(target_os = "macos")]
+        assert_eq!(RuntimeKind::Claude.signed_out_message(), "Claude is not signed in: run `ghost account add claude`.");
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(RuntimeKind::Claude.signed_out_message(), "Claude is not signed in: run `omarchy agent account add claude`.");
+        assert_eq!(signed_out_runtime("Claude is not signed in: run `ghost account add claude`."), Some(RuntimeKind::Claude));
+        assert_eq!(signed_out_runtime("Claude is not signed in: run `omarchy agent account add claude`."), Some(RuntimeKind::Claude));
         assert_eq!(signed_out_runtime("Tailscale is not signed in here"), None);
         assert_eq!(RuntimeKind::Local.sign_in_command(), None);
     }
