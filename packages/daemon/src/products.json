@@ -79,7 +79,7 @@
     },
     {
       "id": "cloudmail",
-      "need": "Self-hosted email on your own domains in your own Cloudflare account: native app, web client, Screener, CLI and remote MCP",
+      "need": "Unlimited custom-domain email (*@domain) in your own Cloudflare account: 1-click deploy, web PWA, Screener, CLI, remote MCP, and native Linux + macOS apps",
       "name": "Cloudmail",
       "source": "https://github.com/ferdousbhai/cloudmail",
       "cli": "cloudmail",
