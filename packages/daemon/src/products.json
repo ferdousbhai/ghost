@@ -86,9 +86,9 @@
       "skill": "cloudmail",
       "platforms": ["omarchy", "macos"],
       "install": "curl -fsSL https://ferdousbhai.com/cloudmail/install.sh | sudo bash",
-      "install_macos": "curl -fsSL https://ferdousbhai.com/cloudmail/install-macos.sh | bash",
+      "install_macos": "brew install --cask ferdousbhai/tap/cloudmail",
       "site": "/cloudmail",
-      "mac_note": "requires Apple Silicon (macOS 15+); installs native SwiftUI `Cloudmail.app`, the `cloudmail` / `cmail` CLI with macOS Keychain support and Worker source (or use `cloudmail.rb` on [Releases](https://github.com/ferdousbhai/cloudmail/releases))"
+      "mac_note": "requires Apple Silicon (macOS 15+); installs native SwiftUI `Cloudmail.app` and the `cloudmail` / `cmail` CLI with macOS Keychain support (or use `curl -fsSL https://ferdousbhai.com/cloudmail/install-macos.sh | bash`)"
     },
     {
       "id": "omacloud",
