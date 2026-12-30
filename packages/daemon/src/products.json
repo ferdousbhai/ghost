@@ -40,7 +40,7 @@
     },
     {
       "id": "for-you",
-      "need": "One inbox for what actually needs you across mail, chats, calendar, GitHub and reminders, with 1-click actions, undo and a classifier CLI",
+      "need": "Your local AI chief of staff across mail, chats, calendar, and GitHub. Mutes the noise, queues 1-click actions with undo, and wakes your coding agents when real events hit",
       "name": "For you",
       "source": "https://github.com/ferdousbhai/for-you",
       "cli": "for-you",
