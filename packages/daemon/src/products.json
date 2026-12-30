@@ -92,7 +92,7 @@
     },
     {
       "id": "omacloud",
-      "need": "End-to-end encrypted backup, sync and 24/7 remote MCP access to your files on Omarchy (one machine or many). Free 1 GB + 20 preview calls, free forever on your own Drive/Dropbox/S3/NAS + local omacloud mcp, or 100 GB + unlimited hosted remote MCP ($3.99/mo, 14-day free trial)",
+      "need": "Encrypted iCloud alternative for Omarchy (iCloud Drive, Time Machine, and Migration Assistant): sync and back up files, dotfiles, settings, AI agents, and keys, plus 24/7 remote MCP. Free 1 GB + 20 preview calls, free forever on your own Drive/Dropbox/S3/NAS + local omacloud mcp, or 100 GB + unlimited hosted remote MCP ($3.99/mo, 14-day free trial)",
       "name": "Omacloud",
       "source": "https://github.com/ferdousbhai/omacloud",
       "cli": "omacloud",

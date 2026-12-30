@@ -179,7 +179,7 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
         spawning.stdout(Stdio::piped()).stderr(Stdio::piped());
         None
     };
-    let spawned = spawning.spawn();
+    let spawned = crate::turn::spawn_retry(&mut spawning);
     // The builder holds this side's copies of the pipe's write end; the pipe ends only once they are closed.
     drop(spawning);
     let mut child = match spawned {
@@ -386,6 +386,36 @@ mod tests {
             |chunk| out.push_str(chunk),
         );
         (exit, out)
+    }
+
+    #[test]
+    fn a_program_still_open_for_writing_is_tried_again() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("ghost-busy-{}", crate::random::uuid()));
+        let mut writer = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o755).open(&path).unwrap();
+        writer.write_all(b"#!/bin/sh\necho ran\n").unwrap();
+        let closing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(writer);
+        });
+        let env = Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let mut said = String::new();
+        let exit = run_process(
+            ProcessOptions {
+                argv: &[&path.to_string_lossy()],
+                cwd: Path::new("/"),
+                env: &env,
+                abort: &Abort::new(),
+                timeout: None,
+                stdin: None,
+                merge_stderr: true,
+                tick: false,
+            },
+            |chunk| said.push_str(chunk),
+        );
+        closing.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((exit.spawn_error, said.as_str()), (None, "ran\n"));
     }
 
     #[test]
