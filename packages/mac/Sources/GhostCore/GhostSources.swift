@@ -245,6 +245,24 @@ public enum MacDeepLink {
         return URL(string: "messages://open?chat=\(encoded)")
     }
 
+    /// `whatsapp://send?phone=<digits>`, which opens the chat and sends nothing; nil for a group, which has no link.
+    public static func whatsapp(chatIdentifier: String) -> URL? {
+        guard chatIdentifier.hasSuffix("@s.whatsapp.net"), let user = chatIdentifier.split(separator: "@").first,
+              user.allSatisfy({ ("0"..."9").contains($0) })
+        else {
+            return nil
+        }
+        return URL(string: "whatsapp://send?phone=\(user)")
+    }
+
+    /// `sgnl://signal.me/#p/+<digits>`; nil for a chat without a phone number.
+    public static func signal(chatIdentifier: String) -> URL? {
+        guard chatIdentifier.hasPrefix("+"), chatIdentifier.count > 1, chatIdentifier.dropFirst().allSatisfy({ ("0"..."9").contains($0) }) else {
+            return nil
+        }
+        return URL(string: "sgnl://signal.me/#p/\(chatIdentifier)")
+    }
+
     /// `mobilenotes://showNote?identifier=<encoded>`
     public static func note(identifier: String) -> URL? {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -302,6 +320,12 @@ public enum MacDeepLink {
         }
         if rawID.hasPrefix("messages:") {
             return messages(chatIdentifier: String(rawID.dropFirst(9)))
+        }
+        if rawID.hasPrefix("whatsapp:") {
+            return whatsapp(chatIdentifier: String(rawID.dropFirst(9)))
+        }
+        if rawID.hasPrefix("signal:") {
+            return signal(chatIdentifier: String(rawID.dropFirst(7)))
         }
         if rawID.hasPrefix("notes:") {
             return note(identifier: String(rawID.dropFirst(6)))

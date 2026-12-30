@@ -10,6 +10,8 @@ enum AppleDoctor {
         let mailDatabaseReadable: Bool
         let notesDatabaseReadable: Bool
         let messagesDatabaseReadable: Bool
+        let whatsappDatabaseReadable: Bool
+        let signalDatabaseReadable: Bool
         let calendar: String
         let reminders: String
         let contacts: String
@@ -20,6 +22,8 @@ enum AppleDoctor {
             case mailDatabaseReadable = "mail_database_readable"
             case notesDatabaseReadable = "notes_database_readable"
             case messagesDatabaseReadable = "messages_database_readable"
+            case whatsappDatabaseReadable = "whatsapp_database_readable"
+            case signalDatabaseReadable = "signal_database_readable"
         }
     }
 
@@ -79,6 +83,8 @@ enum AppleDoctor {
             mailDatabaseReadable: tcc.mailDatabaseReadable,
             notesDatabaseReadable: tcc.notesDatabaseReadable,
             messagesDatabaseReadable: tcc.messagesDatabaseReadable,
+            whatsappDatabaseReadable: tcc.whatsappDatabaseReadable,
+            signalDatabaseReadable: tcc.signalDatabaseReadable,
             calendar: tcc.calendar,
             reminders: tcc.reminders,
             contacts: tcc.contacts
@@ -91,7 +97,7 @@ enum AppleDoctor {
             """
             mode: macos_local
             ready: \(anyReady)
-            full_disk_access: \(tcc.fullDiskAccess) (Mail=\(tcc.mailDatabaseReadable), Notes=\(tcc.notesDatabaseReadable), Messages=\(tcc.messagesDatabaseReadable))
+            full_disk_access: \(tcc.fullDiskAccess) (Mail=\(tcc.mailDatabaseReadable), Notes=\(tcc.notesDatabaseReadable), Messages=\(tcc.messagesDatabaseReadable), WhatsApp=\(tcc.whatsappDatabaseReadable), Signal=\(tcc.signalDatabaseReadable))
             calendar: \(tcc.calendar)
             reminders: \(tcc.reminders)
             contacts: \(tcc.contacts)
@@ -149,7 +155,7 @@ enum AppleDoctor {
             var lines = [
                 "macOS: \(report.macOSVersion)",
                 "TCC Permissions (Ghost.app/Contents/Helpers/icloud):",
-                "  Full Disk Access: \(report.tcc.fullDiskAccess) (Mail=\(report.tcc.mailDatabaseReadable), Notes=\(report.tcc.notesDatabaseReadable), Messages=\(report.tcc.messagesDatabaseReadable))",
+                "  Full Disk Access: \(report.tcc.fullDiskAccess) (Mail=\(report.tcc.mailDatabaseReadable), Notes=\(report.tcc.notesDatabaseReadable), Messages=\(report.tcc.messagesDatabaseReadable), WhatsApp=\(report.tcc.whatsappDatabaseReadable), Signal=\(report.tcc.signalDatabaseReadable))",
                 "  Calendar:  \(report.tcc.calendar)",
                 "  Reminders: \(report.tcc.reminders)",
                 "  Contacts:  \(report.tcc.contacts)",
@@ -189,6 +195,9 @@ enum AppleDoctor {
             mailDatabaseReadable: mailReadable,
             notesDatabaseReadable: notesReadable,
             messagesDatabaseReadable: messagesReadable,
+            // Whether the files are there and open; the Keychain is not asked for Signal's key here.
+            whatsappDatabaseReadable: canOpenReadOnly(MacChatApp.whatsapp.databaseURL(homeDirectory: home).path),
+            signalDatabaseReadable: canOpenReadOnly(MacChatApp.signal.databaseURL(homeDirectory: home).path),
             calendar: calStatus,
             reminders: remStatus,
             contacts: contactsStatus

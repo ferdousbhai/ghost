@@ -15,6 +15,7 @@ public enum AppleStoreError: Error, LocalizedError, Equatable, Sendable {
     case decompressionLimitExceeded(Int)
     case invalidProtobuf(String)
     case passwordProtected
+    case keyUnavailable(String)
 
     public var errorDescription: String? {
         switch self {
@@ -26,6 +27,7 @@ public enum AppleStoreError: Error, LocalizedError, Equatable, Sendable {
         case .decompressionLimitExceeded(let limit): return "Decompressed payload exceeded limit (\(limit) bytes)."
         case .invalidProtobuf(let msg): return "Invalid Apple Notes protobuf: \(msg)"
         case .passwordProtected: return "Note is password-protected."
+        case .keyUnavailable(let msg): return msg
         }
     }
 }
