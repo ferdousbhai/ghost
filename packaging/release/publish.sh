@@ -142,5 +142,7 @@ gh release create "$tag" \
   "$out/omarchy-install-ai-ghost"
 
 printf '\npublished https://github.com/%s/releases/tag/%s\n' "$repository" "$tag"
+# The Mac app is built on GitHub from the commit just pushed (about 15 minutes).
+bash "$script_root/attach-macos.sh" "$version"
 printf "Omarchy's sync-upstream bumps pkgbuilds/ghost within six hours; owners get it from omarchy update once Omarchy builds and promotes it. Recipe changes need an omarchy-pkgs PR.\n"
 printf 'next: "After publishing" in packaging/release/README.md\n'
