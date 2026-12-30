@@ -36,8 +36,8 @@ The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUM
 | Omarchy companion app | Native Apple app | Fast headless read path | Guarded reversible write path | Tooling strategy |
 |---|---|---|---|---|
 | `icloud-for-omarchy` (Mail) + `cloudmail` | **Apple Mail** | Read-only SQLite on `~/Library/Mail/V*/MailData/Envelope Index` + `.emlx` | AppleScript drafts (`draft add`), `edit --mailbox archive\|inbox`, `delete --yes` | `icloud mail` (+ official `gwscli` / `hey` / `cloudmail` if used) |
-| `messages-for-omarchy` (iMessage/SMS) | **Apple Messages** | Read-only SQLite on `~/Library/Messages/chat.db` (`?mode=ro` + `attributedBody` `NSKeyedArchiver`/`typedstream`) | Bounded Messages AppleScript `send --yes` after `ask_question` confirmation | `icloud messages` (single FDA binary) |
-| `messages-for-omarchy` (WA/TG/Signal) | Native Mac apps or existing CLIs | Existing `wacli` / `tgcli` / `sigcli` (no GUI app to build) | Existing CLI draft/send flows | Reuse existing CLIs |
+| `messages-for-omarchy` (iMessage/SMS) | **Apple Messages** | Read-only SQLite on `~/Library/Messages/chat.db` (`?mode=ro` + `attributedBody` `NSKeyedArchiver`/`typedstream`) | Bounded Messages AppleScript after `ask_question` confirmation | `smscli auth --iphone`, as on Linux; `icloud messages` until `smscli` is proven on real Macs |
+| `messages-for-omarchy` (WA/TG/Signal) | Native Mac apps | `wacli` / `tgcli` / `sigcli`, as on Linux (no GUI app to build) | CLI draft/send flows | The same CLIs and skills |
 | `icloud-for-omarchy` (Calendar & Reminders) | **Calendar & Reminders** | **EventKit** (instant, no Full Disk Access needed) | **EventKit** CRUD (`add`, reversible `edit --done\|--undone`) | `icloud calendar` & `icloud reminders` |
 | `icloud-for-omarchy` (Notes) | **Apple Notes** | Read-only SQLite + gzipped protobuf decode on `NoteStore.sqlite` | Bounded AppleScript `notes add` (never write `NoteStore.sqlite`) | `icloud notes` |
 | `recall-for-omarchy` | **Spotlight & Files** | Built-in `mdfind` / `mdls` (PDFs, Office, Mail, Notes, Photos OCR) | `edit_file` + `/usr/bin/trash`; `open` / `open -R` for source cards | Built into macOS |
