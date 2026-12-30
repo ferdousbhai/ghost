@@ -322,8 +322,8 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "account",
-            "account [list | use <target> | add <provider> [label] [--api] [--id <slug>] [--base-url <url>] [--protocol openai|anthropic] [--model <id>] [--key-stdin | --key-file <path> | --key-env <VAR>] [--no-verify] | remove <target> --yes] [--json] [-q]",
-            "List, switch, add, or remove subscription accounts and API-key providers.",
+            "account [list | add <provider> [label] [--api] [--id <slug>] [--base-url <url>] [--protocol openai|anthropic] [--model <id>] [--key-stdin | --key-file <path> | --key-env <VAR>] [--no-verify] | remove <target> --yes] [--json] [-q]",
+            "List, add, or remove subscription accounts and API-key providers.",
             "ghost account add anthropic Work --api --key-stdin",
             (0, 3),
             &["api", "key-stdin", "no-verify", "yes"],
@@ -621,7 +621,10 @@ pub(crate) fn validate_cli_invocation(argv: &[String]) -> Result<(), String> {
         ("instructions", Some(sub)) if !matches!(sub, "show" | "set" | "learn") => {
             return Err(format!("Unknown instructions action: {sub}"));
         }
-        ("world", Some(sub)) if !matches!(sub, "show" | "map" | "run" | "verify" | "prune") => {
+        ("account", Some(sub)) if !matches!(sub, "list" | "add" | "remove") => {
+            return Err(format!("Unknown account action: {sub}"));
+        }
+        ("world", Some(sub)) if !matches!(sub, "map" | "run" | "verify" | "prune") => {
             return Err(format!("Unknown world action: {sub}"));
         }
         ("decide", Some(sub)) if !matches!(sub, "model" | "audit") => {

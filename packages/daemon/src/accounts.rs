@@ -225,7 +225,7 @@ pub struct SubAccount {
 }
 
 impl SubAccount {
-    /// Canonical target string accepted by `ghost model`, `ghost account use`, and `modelOrder`
+    /// Canonical target string accepted by `ghost model` and `modelOrder`
     /// (e.g. `"claude@summonghost"`).
     pub fn target(&self) -> String {
         format!("{}@{}", self.runtime.as_str(), self.id)
@@ -246,7 +246,7 @@ pub struct ApiAccount {
 }
 
 impl ApiAccount {
-    /// Canonical target string accepted by `ghost model`, `ghost account use`, and `modelOrder`
+    /// Canonical target string accepted by `ghost model` and `modelOrder`
     /// (e.g. `"api:anthropic"`).
     pub fn target(&self) -> String {
         format!("api:{}", self.id)

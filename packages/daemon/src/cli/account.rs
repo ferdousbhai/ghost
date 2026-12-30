@@ -1,4 +1,4 @@
-//! `ghost account`: list, switch, add, and remove multi-account subscriptions
+//! `ghost account`: list, add, and remove multi-account subscriptions
 //! and pure-Rust API-key accounts across providers.
 use super::output::{Rendered, table};
 use super::{CliError, Context, EXIT_SUCCESS};
@@ -7,7 +7,6 @@ use crate::accounts::{
     is_valid_account_id, list_api_accounts, list_sub_accounts, prepare_ghost_sub_home, remove_api_account, remove_ghost_sub_account, resolve_api_key,
     save_api_account, save_ghost_sub_account, slugify_account_id,
 };
-use crate::cli::commands::answers;
 use crate::env::which;
 use crate::quota::RuntimeKind;
 use crate::xdg::expand_home;
@@ -172,23 +171,6 @@ fn account_list(ctx: &mut Context) -> Result<i32, CliError> {
         let quiet: String = list.iter().filter_map(|a| a["target"].as_str()).map(|t| format!("{t}\n")).collect();
         Rendered::Both { human: format!("{}\n", table(&rows, Some(&["TARGET", "PROVIDER", "AUTH", "LABEL", "STATUS"]))), quiet }
     });
-    Ok(EXIT_SUCCESS)
-}
-
-fn account_use(ctx: &mut Context) -> Result<i32, CliError> {
-    if ctx.parsed.positionals.len() != 2 {
-        return Err(CliError::usage(
-            "Usage: ghost account use <target> (e.g. default, local, claude@summonghost, codex@work, api:anthropic, api:gemini/gemini-2.5-pro)",
-        ));
-    }
-    let target = ctx.parsed.positionals[1].trim().to_string();
-    if crate::config::model_choice(&target).is_none() {
-        return Err(CliError::usage(format!("Invalid account or model target \"{target}\".")));
-    }
-    let body = ctx.request("PUT", "/api/ghost/model", Some(&json!({ "model": target })))?;
-    let machine = ctx.client()?.machine().map(str::to_string);
-    let sentence = format!("{}\n", answers(&body["model"], machine.as_deref()));
-    ctx.emit(&body, || Rendered::Secondary(sentence));
     Ok(EXIT_SUCCESS)
 }
 
@@ -753,13 +735,15 @@ fn account_remove(ctx: &mut Context) -> Result<i32, CliError> {
 
 pub fn account_command(ctx: &mut Context) -> Result<i32, CliError> {
     let action = ctx.parsed.positionals.first().map(String::as_str).unwrap_or("list");
+    let target = || ctx.parsed.positionals.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("<target>");
     match action {
         "list" => account_list(ctx),
-        "use" => account_use(ctx),
         "add" => account_add(ctx),
-        "remove" | "rm" | "delete" => account_remove(ctx),
+        "remove" => account_remove(ctx),
+        "use" => Err(CliError::usage(format!("Unknown `ghost account` action \"use\". Try: ghost model {}", target()))),
+        "rm" | "delete" => Err(CliError::usage(format!("Unknown `ghost account` action \"{action}\". Try: ghost account remove {} --yes", target()))),
         other => Err(CliError::usage(format!(
-            "Unknown `ghost account` action \"{other}\". Try: ghost account list, ghost account use <target>, ghost account add <provider>, or ghost account remove <id> --yes"
+            "Unknown `ghost account` action \"{other}\". Try: ghost account list, ghost account add <provider>, or ghost account remove <target> --yes"
         ))),
     }
 }

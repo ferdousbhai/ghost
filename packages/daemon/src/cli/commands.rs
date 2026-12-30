@@ -667,12 +667,8 @@ pub fn world_run_passthrough(name: &str, args: &[String], runtime: &mut super::C
 /// `ghost world [map [set <file>] | run <name> [args...] | verify | prune <name>]`.
 pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
     let world_dir = crate::world::resolve_world_dir(ctx.runtime.env, ctx.runtime.home);
-    let action = ctx.parsed.positionals.first().map(String::as_str).unwrap_or("show");
-    match action {
-        "show" => {
-            if ctx.parsed.positionals.len() > 1 {
-                return Err(CliError::usage("ghost world takes no extra arguments."));
-            }
+    match ctx.parsed.positionals.first().map(String::as_str) {
+        None => {
             let map = crate::world::read_map(&world_dir).map_err(CliError::failure)?;
             let skills = crate::world::list_skills(&world_dir).map_err(CliError::failure)?;
             let payload = json!({
@@ -686,7 +682,8 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
             ctx.emit(&payload, || Rendered::Both { human, quiet });
             Ok(EXIT_SUCCESS)
         }
-        "map" => match ctx.parsed.positionals.get(1).map(String::as_str) {
+        Some("show") => Err(CliError::usage("Unknown `ghost world` action \"show\". Try: ghost world")),
+        Some("map") => match ctx.parsed.positionals.get(1).map(String::as_str) {
             None => {
                 let map = crate::world::read_map(&world_dir).map_err(CliError::failure)?.unwrap_or_else(|| json!({}));
                 let pretty = format!("{}\n", serde_json::to_string_pretty(&map).expect("json"));
@@ -706,14 +703,14 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
             }
             Some(other) => Err(CliError::usage(format!("Unknown `ghost world map` action \"{other}\"; expected `set <file>`."))),
         },
-        "run" => {
+        Some("run") => {
             let Some(name) = ctx.parsed.positionals.get(1).cloned() else {
                 return Err(CliError::usage("Usage: ghost world run <name> [args...]"));
             };
             let args = &ctx.parsed.positionals[2..];
             world_run_passthrough(&name, args, ctx.runtime)
         }
-        "verify" => {
+        Some("verify") => {
             if ctx.parsed.positionals.len() > 1 {
                 return Err(CliError::usage("ghost world verify takes no extra arguments."));
             }
@@ -724,7 +721,7 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
             ctx.emit(&payload, || Rendered::Both { human, quiet });
             Ok(if report.ok { EXIT_SUCCESS } else { super::EXIT_FAILURE })
         }
-        "prune" => {
+        Some("prune") => {
             if ctx.parsed.positionals.len() != 2 {
                 return Err(CliError::usage("Usage: ghost world prune <name>"));
             }
@@ -735,7 +732,7 @@ pub fn world_command(ctx: &mut Context) -> Result<i32, CliError> {
             ctx.emit(&body, || Rendered::Secondary(format!("Moved skill `{name}` to Trash.\n")));
             Ok(EXIT_SUCCESS)
         }
-        other => Err(CliError::usage(format!(
+        Some(other) => Err(CliError::usage(format!(
             "Unknown `ghost world` action \"{other}\". Try: ghost world, ghost world map, ghost world run <name>, ghost world verify, or ghost world prune <name>"
         ))),
     }

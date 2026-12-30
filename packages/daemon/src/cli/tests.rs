@@ -2207,6 +2207,9 @@ fn world_cli_manages_map_skills_run_passthrough_and_verify_offline() {
     assert_eq!(overview.code, 0, "{}", overview.stderr);
     assert!(overview.stdout.contains("\"demo\""), "{}", overview.stdout);
     assert_eq!(run_with(&["world", "-q"], &env, &dir, terminal()).stdout, "demo\n");
+    let hidden_show = run_with(&["world", "show"], &env, &dir, terminal());
+    assert_eq!(hidden_show.code, 2);
+    assert!(hidden_show.stderr.contains("Try: ghost world"), "{}", hidden_show.stderr);
 
     let verified = run_with(&["world", "verify", "--json"], &env, &dir, terminal());
     assert_eq!(verified.code, 0, "{}", verified.stderr);
@@ -2507,10 +2510,13 @@ fn account_cli_lists_switches_adds_interactively_and_removes_api_accounts() {
     );
     assert_eq!(daemon.run(&["account", "list", "-q"]).stdout, "claude@summonghost\napi:anthropic\n");
 
-    // 2. `ghost account use` routes through PUT /api/ghost/model.
-    let switched = daemon.run(&["account", "use", "claude@summonghost"]);
+    // 2. Switching to an account target goes through `ghost model <target>`, not removed `ghost account use`.
+    let switched = daemon.run(&["model", "claude@summonghost"]);
     assert_eq!(switched.code, 0, "{}", switched.stderr);
     assert!(switched.stdout.contains("claude@summonghost"), "{}", switched.stdout);
+    let old_use = daemon.run(&["account", "use", "claude@summonghost"]);
+    assert_eq!(old_use.code, 2);
+    assert!(old_use.stderr.contains("Try: ghost model claude@summonghost"), "{}", old_use.stderr);
 
     // 3. `ghost account add anthropic --api --key-stdin --no-verify` reads the secret from stdin without echoing it.
     let added = run_with(
@@ -2530,8 +2536,13 @@ fn account_cli_lists_switches_adds_interactively_and_removes_api_accounts() {
     assert!(interactive.stdout.contains("api:openrouter"), "{}", interactive.stdout);
     assert!(!interactive.stdout.contains("sk-or-secret-999") && !interactive.stderr.contains("sk-or-secret-999"));
 
-    // 5. `ghost account remove` requires `--yes` and deletes cleanly when confirmed.
+    // 5. `ghost account remove` requires `--yes`, deletes cleanly when confirmed, and rejects removed `rm`/`delete` aliases.
     assert_eq!(daemon.run(&["account", "remove", "api:anthropic"]).code, 2);
+    for alias in ["rm", "delete"] {
+        let res = daemon.run(&["account", alias, "api:anthropic", "--yes"]);
+        assert_eq!(res.code, 2, "{alias}: {}", res.stderr);
+        assert!(res.stderr.contains("Try: ghost account remove api:anthropic --yes"), "{alias}: {}", res.stderr);
+    }
     let removed = daemon.run(&["account", "remove", "api:anthropic", "--yes"]);
     assert_eq!(removed.code, 0, "{}", removed.stderr);
     assert!(removed.stdout.contains("Removed API account api:anthropic"), "{}", removed.stdout);
