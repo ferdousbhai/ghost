@@ -1542,55 +1542,73 @@ public struct AppleMessagesStore: Sendable {
         return out
     }
 
-    public func readHistory(chat: String, limit: Int = 30) throws -> [AppleMessageItem] {
+    /// The newest `limit` messages of one chat, newest first. `before` is the id (`rowID`) of a message already read:
+    /// only those older than it come back, so a chat of any length can be read in pages.
+    public func readHistory(chat: String, limit: Int = 30, before: Int64? = nil) throws -> [AppleMessageItem] {
+        let db = try ReadOnlySQLite.open(at: databaseURL)
+        defer { sqlite3_close(db) }
+        return try fetchMessages(db: db, chatRowID: try resolveChat(db: db, chat), limit: limit, before: before)
+    }
+
+    /// The newest `limit` messages whose text has `query` in it, whatever its case, in every chat or in `chat` alone.
+    /// The text is often only in `attributedBody`, which SQL can't search, so every message is decoded and compared.
+    public func searchMessages(query: String, chat: String? = nil, limit: Int = 15) throws -> [AppleMessageItem] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return [] }
+        let db = try ReadOnlySQLite.open(at: databaseURL)
+        defer { sqlite3_close(db) }
+        let chatRowID = try chat.map { try resolveChat(db: db, $0) }
+        return try fetchMessages(db: db, chatRowID: chatRowID, limit: limit, matching: needle)
+    }
+
+    private func resolveChat(db: OpaquePointer, _ chat: String) throws -> Int64 {
         let trimmedChat = chat.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedChat.isEmpty else {
             throw AppleStoreError.notFound("Apple Messages chat identifier is empty.")
         }
+        let sql = """
+        SELECT ROWID FROM chat
+        WHERE CAST(ROWID AS TEXT) = ?1 OR guid = ?1 OR chat_identifier = ?1
+        LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw AppleStoreError.queryFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, trimmedChat, -1, sqliteTransient)
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            throw AppleStoreError.notFound("Apple Messages chat not found: \(trimmedChat)")
+        }
+        return sqlite3_column_int64(stmt, 0)
+    }
 
-        let db = try ReadOnlySQLite.open(at: databaseURL)
-        defer { sqlite3_close(db) }
-
+    private func fetchMessages(
+        db: OpaquePointer,
+        chatRowID: Int64?,
+        limit: Int,
+        before: Int64? = nil,
+        matching needle: String? = nil
+    ) throws -> [AppleMessageItem] {
         let cap = max(1, min(limit, 200))
         let chatCols = ReadOnlySQLite.columnNames(db, table: "chat")
         let msgCols = ReadOnlySQLite.columnNames(db, table: "message")
-        let hasChatService = chatCols.contains("service_name")
-        let chatServiceExpr = hasChatService ? "COALESCE(service_name, 'iMessage')" : "'iMessage'"
+        let chatServiceExpr = chatCols.contains("service_name") ? "COALESCE(c.service_name, 'iMessage')" : "'iMessage'"
+        let bodyExpr = msgCols.contains("attributedbody") ? "m.attributedBody" : "NULL"
+        let readExpr = msgCols.contains("is_read") ? "COALESCE(m.is_read, 0)" : "0"
+        let serviceExpr = msgCols.contains("service") ? "COALESCE(m.service, \(chatServiceExpr))" : chatServiceExpr
 
-        let resolveSQL = """
-        SELECT ROWID, COALESCE(guid, CAST(ROWID AS TEXT)), COALESCE(chat_identifier, ''), \(chatServiceExpr)
-        FROM chat
-        WHERE CAST(ROWID AS TEXT) = ? OR guid = ? OR chat_identifier = ?
-        LIMIT 1;
-        """
-        var resolveStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, resolveSQL, -1, &resolveStmt, nil) == SQLITE_OK, let resolveStmt else {
-            throw AppleStoreError.queryFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(resolveStmt) }
-        sqlite3_bind_text(resolveStmt, 1, trimmedChat, -1, sqliteTransient)
-        sqlite3_bind_text(resolveStmt, 2, trimmedChat, -1, sqliteTransient)
-        sqlite3_bind_text(resolveStmt, 3, trimmedChat, -1, sqliteTransient)
-
-        guard sqlite3_step(resolveStmt) == SQLITE_ROW else {
-            throw AppleStoreError.notFound("Apple Messages chat not found: \(trimmedChat)")
+        // Row ids are integers of ours, not text from outside: they go into the statement as they are.
+        var scope = messageFilterSQL(columns: msgCols)
+        if let chatRowID { scope += " AND cmj.chat_id = \(chatRowID)" }
+        if let before {
+            guard messageExists(db: db, rowID: before) else {
+                throw AppleStoreError.notFound("Apple Messages message not found: \(before)")
+            }
+            scope += " AND (m.date, m.ROWID) < (SELECT date, ROWID FROM message WHERE ROWID = \(before))"
         }
 
-        let chatRowID = sqlite3_column_int64(resolveStmt, 0)
-        let chatGUID = ReadOnlySQLite.text(resolveStmt, column: 1) ?? String(chatRowID)
-        let chatIdentifier = ReadOnlySQLite.text(resolveStmt, column: 2) ?? ""
-        let defaultService = ReadOnlySQLite.text(resolveStmt, column: 3) ?? "iMessage"
-
-        let hasAttributedBody = msgCols.contains("attributedbody")
-        let hasIsRead = msgCols.contains("is_read")
-        let hasMsgService = msgCols.contains("service")
-        let msgFilter = messageFilterSQL(columns: msgCols)
-
-        let bodyExpr = hasAttributedBody ? "m.attributedBody" : "NULL"
-        let readExpr = hasIsRead ? "COALESCE(m.is_read, 0)" : "0"
-        let serviceExpr = hasMsgService ? "COALESCE(m.service, ?)" : "?"
-
-        let historySQL = """
+        let sql = """
         SELECT
             m.ROWID,
             COALESCE(m.guid, CAST(m.ROWID AS TEXT)),
@@ -1600,56 +1618,66 @@ public struct AppleMessagesStore: Sendable {
             COALESCE(m.is_from_me, 0),
             \(readExpr),
             \(serviceExpr),
-            h.id
+            h.id,
+            c.ROWID,
+            COALESCE(c.guid, CAST(c.ROWID AS TEXT)),
+            COALESCE(c.chat_identifier, '')
         FROM message m
         INNER JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
+        INNER JOIN chat c ON c.ROWID = cmj.chat_id
         LEFT JOIN handle h ON m.handle_id = h.ROWID
-        WHERE cmj.chat_id = ? \(msgFilter)
-        ORDER BY m.date DESC, m.ROWID DESC
-        LIMIT ?;
+        WHERE 1 = 1 \(scope)
+        ORDER BY m.date DESC, m.ROWID DESC;
         """
 
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, historySQL, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw AppleStoreError.queryFailed(String(cString: sqlite3_errmsg(db)))
         }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, defaultService, -1, sqliteTransient)
-        sqlite3_bind_int64(stmt, 2, chatRowID)
-        sqlite3_bind_int64(stmt, 3, Int64(cap))
 
-        let link = MacDeepLink.messages(chatIdentifier: chatGUID)?.absoluteString
         var items: [AppleMessageItem] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        while items.count < cap, sqlite3_step(stmt) == SQLITE_ROW {
             let rowID = sqlite3_column_int64(stmt, 0)
-            let guid = ReadOnlySQLite.text(stmt, column: 1) ?? String(rowID)
-            let rawText = ReadOnlySQLite.text(stmt, column: 2)
-            let blob = ReadOnlySQLite.blob(stmt, column: 3)
-            let rawDate = ReadOnlySQLite.int64(stmt, column: 4)
+            let text = Self.extractMessageText(
+                text: ReadOnlySQLite.text(stmt, column: 2),
+                attributedBody: ReadOnlySQLite.blob(stmt, column: 3)
+            ) ?? ""
+            if let needle, text.range(of: needle, options: .caseInsensitive) == nil { continue }
+
             let isFromMe = (ReadOnlySQLite.int64(stmt, column: 5) ?? 0) != 0
             let isReadFlag = (ReadOnlySQLite.int64(stmt, column: 6) ?? 0) != 0
-            let serviceName = ReadOnlySQLite.text(stmt, column: 7) ?? defaultService
+            let itemChatRowID = sqlite3_column_int64(stmt, 9)
+            let chatGUID = ReadOnlySQLite.text(stmt, column: 10) ?? String(itemChatRowID)
+            let chatIdentifier = ReadOnlySQLite.text(stmt, column: 11) ?? ""
             let handleID = ReadOnlySQLite.text(stmt, column: 8)
-
-            let text = Self.extractMessageText(text: rawText, attributedBody: blob) ?? ""
-            let sender = isFromMe ? "me" : (handleID ?? (chatIdentifier.isEmpty ? chatGUID : chatIdentifier))
 
             items.append(AppleMessageItem(
                 rowID: rowID,
-                guid: guid,
-                chatRowID: chatRowID,
+                guid: ReadOnlySQLite.text(stmt, column: 1) ?? String(rowID),
+                chatRowID: itemChatRowID,
                 chatGUID: chatGUID,
                 chatIdentifier: chatIdentifier,
-                sender: sender,
+                sender: isFromMe ? "me" : (handleID ?? (chatIdentifier.isEmpty ? chatGUID : chatIdentifier)),
                 isFromMe: isFromMe,
                 isRead: isFromMe || isReadFlag,
-                sentAtMs: Self.appleTimestampToUnixMs(rawDate),
-                serviceName: serviceName,
+                sentAtMs: Self.appleTimestampToUnixMs(ReadOnlySQLite.int64(stmt, column: 4)),
+                serviceName: ReadOnlySQLite.text(stmt, column: 7) ?? "iMessage",
                 text: text,
-                deepLink: link
+                deepLink: MacDeepLink.messages(chatIdentifier: chatGUID)?.absoluteString
             ))
         }
         return items
+    }
+
+    private func messageExists(db: OpaquePointer, rowID: Int64) -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM message WHERE ROWID = ?;", -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, rowID)
+        return sqlite3_step(stmt) == SQLITE_ROW
     }
 
     public static func extractMessageText(text: String?, attributedBody: Data?) -> String? {

@@ -364,7 +364,7 @@ fn items(value: &Value, app: &str, listed: bool, depth: usize, found: &mut Vec<S
 /// so the owner can open it in the app's composer or edit it directly inside `ghost-bar`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftCard {
-    /// App CLI command name (`wacli`, `tgcli`, `sigcli`, `cloudmail`, `icloud`).
+    /// App CLI command name (`wacli`, `tgcli`, `sigcli`, `smscli`, `cloudmail`, `icloud`).
     pub app: String,
     /// Single validated argument for `<app> open <id>`.
     pub id: String,
@@ -396,7 +396,7 @@ impl DraftCard {
     }
 
     fn new(app: &str, id: &str, title: &str, body: &str) -> Option<Self> {
-        if !matches!(app, "wacli" | "tgcli" | "sigcli" | "cloudmail" | "icloud") {
+        if !matches!(app, "wacli" | "tgcli" | "sigcli" | "smscli" | "cloudmail" | "icloud") {
             return None;
         }
         if id.is_empty() || id.len() > 1_000 || id.starts_with('-') || id.chars().any(char::is_control) {
@@ -566,7 +566,7 @@ fn draft_update_step(step: &str, output: &str, values: &mut Option<Vec<Value>>, 
     let rest: Vec<&str> = iter.map(String::as_str).collect();
     let subs = positional_args(&rest);
     let is_draft_set = match app {
-        "wacli" | "tgcli" | "sigcli" => match (subs.first().copied(), subs.get(1).copied()) {
+        "wacli" | "tgcli" | "sigcli" | "smscli" => match (subs.first().copied(), subs.get(1).copied()) {
             (Some("draft"), Some("create" | "edit" | "show")) => true,
             (Some("draft"), Some("send" | "delete")) => {
                 let id = subs.get(2).map(|s| (*s).to_string()).or_else(|| draft_id_from_values(values.get_or_insert_with(|| json_values(output))));

@@ -497,7 +497,7 @@ public struct PromptBarView: View {
         }
         switch app {
         case "apple-mail", "mail", "cloudmail", "hey", "gwscli": return "envelope"
-        case "apple-messages", "messages", "wacli", "tgcli", "sigcli": return "message"
+        case "apple-messages", "messages", "wacli", "tgcli", "sigcli", "smscli": return "message"
         case "apple-notes", "notes": return "note.text"
         case "apple-calendar", "calendar": return "calendar"
         case "apple-reminders", "reminders": return "checklist"

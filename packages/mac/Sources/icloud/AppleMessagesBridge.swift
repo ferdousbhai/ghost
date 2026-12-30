@@ -43,7 +43,7 @@ enum AppleMessagesBridge {
             }
 
         case "history":
-            try parsed.validateAllowed(options: ["--chat", "--limit"], command: "messages history", helpCommand: "icloud messages --help")
+            try parsed.validateAllowed(options: ["--chat", "--limit", "--before"], command: "messages history", helpCommand: "icloud messages --help")
             let chatID = (parsed.options["--chat"] ?? args.first)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard let chatID, !chatID.isEmpty else {
@@ -52,30 +52,28 @@ enum AppleMessagesBridge {
                     hint: "Try: icloud messages history --chat <id> --limit 20  (list chats with: icloud messages chats)"
                 )
             }
-            let limit = parsed.intOption("--limit", default: 20)
-            let rawItems: [AppleMessageItem]
-            do {
-                let store = AppleMessagesStore.discoverDefault()
-                rawItems = try store.readHistory(chat: chatID, limit: limit)
-            } catch let err as AppleStoreError {
-                throw ICloudCLIError.fromStoreError(err, app: "Messages", listCommand: "icloud messages chats --limit 15")
+            let before = parsed.options["--before"].map { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if case .some(.none) = before {
+                throw ICloudCLIError.usage(
+                    message: "--before takes the id of a message in this chat.",
+                    hint: "Try: icloud messages history --chat <id> --before <oldest message id you have>"
+                )
             }
-            let items = rawItems.map(ICloudMessageItem.from)
-            emitMessageSources(items)
-            let summary = ICloudFormatter.listSummary(count: items.count, singular: "message", limit: limit)
-            try CLIOutput.emit(
-                data: items,
-                summary: summary,
-                ids: items.map(\.id),
-                count: items.count,
-                parsed: parsed
-            ) {
-                guard !items.isEmpty else { return "No matches (0)." }
-                var lines = items.map { m in
-                    "[\(m.id)] \(m.sender): \(m.text)"
-                }
-                lines.append(summary)
-                return lines.joined(separator: "\n")
+            try emitMessages(limit: parsed.intOption("--limit", default: 20), parsed: parsed) { store, limit in
+                try store.readHistory(chat: chatID, limit: limit, before: before ?? nil)
+            }
+
+        case "search":
+            try parsed.validateAllowed(options: ["--chat", "--limit"], command: "messages search", helpCommand: "icloud messages --help")
+            let query = args.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !query.isEmpty else {
+                throw ICloudCLIError.usage(
+                    message: "Missing search query for 'messages search'.",
+                    hint: "Try: icloud messages search \"<query>\" --limit 15"
+                )
+            }
+            try emitMessages(limit: parsed.intOption("--limit", default: ICloudFormatter.defaultListLimit), parsed: parsed) { store, limit in
+                try store.searchMessages(query: query, chat: parsed.options["--chat"], limit: limit)
             }
 
         case "send":
@@ -165,12 +163,44 @@ enum AppleMessagesBridge {
             switch sub.lowercased() {
             case "list", "ls":
                 hint = "Try: icloud messages chats --limit 15"
+            case "find":
+                hint = "Try: icloud messages search \"<q>\""
             case "show", "read", "messages":
                 hint = "Try: icloud messages history --chat <id> --limit 20"
             default:
                 hint = "Try: icloud messages --help"
             }
             throw ICloudCLIError.usage(message: "Unknown messages verb '\(sub)'. Nothing was sent.", hint: hint)
+        }
+    }
+
+    private static func emitMessages(
+        limit: Int,
+        parsed: ICloudParsedArgs,
+        _ read: (AppleMessagesStore, Int) throws -> [AppleMessageItem]
+    ) throws {
+        let rawItems: [AppleMessageItem]
+        do {
+            rawItems = try read(AppleMessagesStore.discoverDefault(), limit)
+        } catch let err as AppleStoreError {
+            throw ICloudCLIError.fromStoreError(err, app: "Messages", listCommand: "icloud messages chats --limit 15")
+        }
+        let items = rawItems.map(ICloudMessageItem.from)
+        emitMessageSources(items)
+        let summary = ICloudFormatter.listSummary(count: items.count, singular: "message", limit: limit)
+        try CLIOutput.emit(
+            data: items,
+            summary: summary,
+            ids: items.map(\.id),
+            count: items.count,
+            parsed: parsed
+        ) {
+            guard !items.isEmpty else { return "No matches (0)." }
+            var lines = items.map { m in
+                "[\(m.id)] \(m.sender): \(m.text)"
+            }
+            lines.append(summary)
+            return lines.joined(separator: "\n")
         }
     }
 

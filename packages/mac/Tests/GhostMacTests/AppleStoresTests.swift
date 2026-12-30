@@ -415,6 +415,24 @@ final class AppleStoresTests: XCTestCase {
         XCTAssertTrue(histByID[1].isFromMe)
         XCTAssertTrue(histByID[1].isRead)
 
+        // `before` pages back from a message already read; the tapback never counts.
+        XCTAssertEqual(try store.readHistory(chat: "1", limit: 1).map(\.rowID), [11])
+        XCTAssertEqual(try store.readHistory(chat: "1", limit: 1, before: 11).map(\.rowID), [10])
+        XCTAssertEqual(try store.readHistory(chat: "1", limit: 1, before: 10), [])
+        XCTAssertThrowsError(try store.readHistory(chat: "1", limit: 1, before: 999))
+
+        // Search ignores case, reads text kept only in attributedBody, and covers one chat or all, newest first.
+        let found = try store.searchMessages(query: "pier 4")
+        XCTAssertEqual(found.map(\.rowID), [11])
+        XCTAssertEqual(found[0].chatGUID, "iMessage;-;+15551234567")
+        XCTAssertEqual(try store.searchMessages(query: "o").map(\.rowID), [11, 10])
+        XCTAssertEqual(try store.searchMessages(query: "i").map(\.rowID), [20, 11, 10])
+        XCTAssertEqual(try store.searchMessages(query: "i", limit: 1).map(\.rowID), [20])
+        XCTAssertEqual(try store.searchMessages(query: "i", chat: "1").map(\.rowID), [11, 10])
+        XCTAssertEqual(try store.searchMessages(query: "Liked"), [])
+
+        XCTAssertEqual(ICloudParsedArgs.parse(["history", "--chat", "1", "--before", "11"]).options["--before"], "11")
+
         // Unknown chat returns notFound.
         XCTAssertThrowsError(try store.readHistory(chat: "nonexistent-chat", limit: 10)) { error in
             guard case AppleStoreError.notFound = error else {

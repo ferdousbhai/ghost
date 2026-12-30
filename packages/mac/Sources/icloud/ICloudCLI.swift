@@ -214,7 +214,7 @@ struct ICloudCLI {
         let hint: String
         switch command.lowercased() {
         case "search", "find":
-            hint = "Try: icloud mail search \"<q>\" | icloud notes search \"<q>\" | icloud contacts search \"<q>\""
+            hint = "Try: icloud mail search \"<q>\" | icloud messages search \"<q>\" | icloud notes search \"<q>\" | icloud contacts search \"<q>\""
         case "status":
             hint = "Try: icloud auth status  or  icloud doctor"
         case "imessage", "sms", "chat", "chats":
@@ -250,7 +250,8 @@ struct ICloudCLI {
             print("""
             Usage:
               icloud messages chats [--limit N] [--quiet|--json]
-              icloud messages history --chat <id> [--limit N] [--quiet|--json]
+              icloud messages history --chat <id> [--limit N] [--before <message id>] [--quiet|--json]
+              icloud messages search "<q>" [--chat <id>] [--limit N] [--quiet|--json]
               icloud messages send --to <id> (-m|--text) "<msg>" --yes [--dry-run] [--quiet|--json]
               icloud messages open <id> [--quiet|--json]
             """)
@@ -298,7 +299,7 @@ struct ICloudCLI {
 
             Commands:
               icloud mail list|search|show|draft add|edit|delete --yes|open
-              icloud messages chats|history|send --yes|open
+              icloud messages chats|history|search|send --yes|open
               icloud calendar list|add|open
               icloud reminders list|add|edit|open
               icloud notes list|search|show|add|open

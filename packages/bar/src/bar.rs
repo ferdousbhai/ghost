@@ -764,13 +764,14 @@ enum Open {
 
 /// The apps whose `open` command takes one of their items and shows it in their window. `icloud`'s item is
 /// `<app>:<id>`, which `icloud open` takes whole.
-const OPENS: [&str; 6] = ["cloudmail", "icloud", "lastbook", "sigcli", "tgcli", "wacli"];
+const OPENS: [&str; 7] = ["cloudmail", "icloud", "lastbook", "sigcli", "smscli", "tgcli", "wacli"];
 
 fn draft_app_label(app: &str) -> &'static str {
     match app {
         "wacli" => "WhatsApp",
         "tgcli" => "Telegram",
         "sigcli" => "Signal",
+        "smscli" => "SMS",
         "cloudmail" => "Cloudmail",
         "icloud" => "iCloud Mail",
         _ => "App",
@@ -841,7 +842,7 @@ fn glyph(card: &Card) -> &'static str {
     match card.app.as_str() {
         "files" => "\u{f09ee}",
         "cloudmail" => "\u{f01f0}",
-        "wacli" | "tgcli" | "sigcli" => "\u{f0365}",
+        "wacli" | "tgcli" | "sigcli" | "smscli" => "\u{f0365}",
         "lastbook" => "\u{f14f7}",
         _ => "\u{f0349}",
     }

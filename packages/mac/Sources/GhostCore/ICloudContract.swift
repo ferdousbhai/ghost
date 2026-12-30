@@ -243,7 +243,7 @@ public struct ICloudParsedArgs: Equatable, Sendable {
     public static let defaultValueOptions: Set<String> = [
         "--limit", "--mailbox",
         "--to", "--subject", "--body", "--message", "-m",
-        "--chat", "--text",
+        "--chat", "--before", "--text",
         "--range", "--days", "--from", "--title", "--start", "--end", "--calendar", "--location", "--notes",
         "--list", "--due", "--due-before", "--due-after", "--priority",
         "--folder",
