@@ -67,7 +67,7 @@
     },
     {
       "id": "messages",
-      "need": "WhatsApp, Telegram and Signal in one window; every chat saved as a plain folder on your computer, with a Screener for people you don't know",
+      "need": "WhatsApp, Telegram, Signal and Android SMS in one window; every chat saved as a plain folder on your computer, with a Screener for people you don't know",
       "name": "Messages",
       "source": "https://github.com/ferdousbhai/messages-for-omarchy",
       "cli": "wacli",
