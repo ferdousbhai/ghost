@@ -47,6 +47,8 @@ The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUM
 | `superwhisper` (Linux) | **macOS 27 `SpeechAnalyzer`** | Native on-device ANE transcription in prompt bar | Feeds Ghost prompt directly | Built into macOS |
 | Mac app automations | **Shortcuts** | Built-in `shortcuts list` | Confirm before running `shortcuts run "<name>"` | Built into macOS |
 
+WhatsApp and Signal build on what [wacrawl](https://github.com/openclaw/wacrawl), [wa](https://github.com/evoleinik/wa) and [sigtop](https://github.com/tbvdm/sigtop) found out about the two apps' files. No code of theirs is in Ghost.
+
 ## Security and TCC boundaries
 
 1. **Loopback-only inference**: Always pass `--host 127.0.0.1 --port 9379` in Ghost's LaunchAgent / startup wrapper (`litert-lm` 0.21+ reads backend/context settings from `~/.litert-lm/config.json` or `--config`, not a `--backend` CLI flag), and `ghostd` probes `LITERT_LM_BASE_URL` (default `http://127.0.0.1:9379`) on loopback only unless explicitly overridden.
