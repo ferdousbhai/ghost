@@ -96,7 +96,7 @@ enum ProcessRunner {
     /// Opens a validated native macOS deep-link URL via `/usr/bin/open`.
     static func openURL(_ url: URL) throws {
         let allowedSchemes: Set<String> = [
-            "message", "messages", "mobilenotes", "x-apple-reminderkit", "ical", "file", "https", "whatsapp", "sgnl"
+            "message", "messages", "mobilenotes", "x-apple-reminderkit", "ical", "file", "https"
         ]
         guard let scheme = url.scheme?.lowercased(), allowedSchemes.contains(scheme) else {
             throw ICloudCLIError.usage(
@@ -146,10 +146,6 @@ struct ICloudCLI {
                 try AppleMailBridge.run(subargs: rest, parsed: parsed)
             case "messages":
                 try AppleMessagesBridge.run(subargs: rest, parsed: parsed)
-            case "whatsapp":
-                try AppleMessagesBridge.run(app: .whatsapp, subargs: rest, parsed: parsed)
-            case "signal":
-                try AppleMessagesBridge.run(app: .signal, subargs: rest, parsed: parsed)
             case "calendar":
                 try await AppleCalendarBridge.run(subargs: rest, parsed: parsed)
             case "reminders":
@@ -200,10 +196,6 @@ struct ICloudCLI {
             try AppleMailBridge.openItem(target: itemID, parsed: parsed)
         case "messages":
             try AppleMessagesBridge.openItem(target: itemID, parsed: parsed)
-        case "whatsapp":
-            try AppleMessagesBridge.openItem(app: .whatsapp, target: itemID, parsed: parsed)
-        case "signal":
-            try AppleMessagesBridge.openItem(app: .signal, target: itemID, parsed: parsed)
         case "calendar":
             try AppleCalendarBridge.openItem(id: itemID, parsed: parsed)
         case "reminders":
@@ -263,14 +255,6 @@ struct ICloudCLI {
               icloud messages send --to <id> (-m|--text) "<msg>" --yes [--dry-run] [--quiet|--json]
               icloud messages open <id> [--quiet|--json]
             """)
-        case "whatsapp", "signal":
-            print("""
-            Usage (read-only; nothing is sent or marked read):
-              icloud \(topic ?? "") chats [--limit N] [--quiet|--json]
-              icloud \(topic ?? "") history --chat <id|+number> [--limit N] [--before <message id>] [--quiet|--json]
-              icloud \(topic ?? "") search "<q>" [--chat <id|+number>] [--limit N] [--quiet|--json]
-              icloud \(topic ?? "") open <id> [--quiet|--json]
-            """)
         case "calendar":
             print("""
             Usage:
@@ -316,13 +300,11 @@ struct ICloudCLI {
             Commands:
               icloud mail list|search|show|draft add|edit|delete --yes|open
               icloud messages chats|history|search|send --yes|open
-              icloud whatsapp chats|history|search|open
-              icloud signal chats|history|search|open
               icloud calendar list|add|open
               icloud reminders list|add|edit|open
               icloud notes list|search|show|add|open
               icloud contacts list|search
-              icloud open <mail|messages|whatsapp|signal|calendar|reminders|notes>:<id>
+              icloud open <mail|messages|calendar|reminders|notes>:<id>
               icloud auth status
               icloud doctor
 

@@ -2,27 +2,28 @@ import Foundation
 import GhostCore
 
 enum AppleMessagesBridge {
-    static func run(app: MacChatApp = .messages, subargs: [String], parsed: ICloudParsedArgs) throws {
+    static func run(subargs: [String], parsed: ICloudParsedArgs) throws {
         guard let sub = subargs.first else {
             throw ICloudCLIError.usage(
-                message: "Missing \(app.rawValue) verb.",
-                hint: "Try: icloud \(app.rawValue) chats --limit 15"
+                message: "Missing messages verb.",
+                hint: "Try: icloud messages chats --limit 15"
             )
         }
         let args = Array(subargs.dropFirst())
 
         switch sub {
         case "chats":
-            try parsed.validateAllowed(options: ["--limit"], command: "\(app.rawValue) chats", helpCommand: "icloud \(app.rawValue) --help")
+            try parsed.validateAllowed(options: ["--limit"], command: "messages chats", helpCommand: "icloud messages --help")
             let limit = parsed.intOption("--limit", default: ICloudFormatter.defaultListLimit)
             let rawChats: [AppleMessageChat]
             do {
-                rawChats = try app.store().listChats(limit: limit)
+                let store = AppleMessagesStore.discoverDefault()
+                rawChats = try store.listChats(limit: limit)
             } catch let err as AppleStoreError {
-                throw app.error(from: err)
+                throw ICloudCLIError.fromStoreError(err, app: "Messages", listCommand: "icloud messages chats --limit 15")
             }
             let chats = rawChats.map(ICloudMessageChat.from)
-            emitChatSources(chats, app: app)
+            emitChatSources(chats)
             let summary = ICloudFormatter.listSummary(count: chats.count, singular: "chat", limit: limit)
             try CLIOutput.emit(
                 data: chats,
@@ -42,40 +43,40 @@ enum AppleMessagesBridge {
             }
 
         case "history":
-            try parsed.validateAllowed(options: ["--chat", "--limit", "--before"], command: "\(app.rawValue) history", helpCommand: "icloud \(app.rawValue) --help")
+            try parsed.validateAllowed(options: ["--chat", "--limit", "--before"], command: "messages history", helpCommand: "icloud messages --help")
             let chatID = (parsed.options["--chat"] ?? args.first)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard let chatID, !chatID.isEmpty else {
                 throw ICloudCLIError.usage(
-                    message: "Missing --chat <id> for '\(app.rawValue) history'.",
-                    hint: "Try: icloud \(app.rawValue) history --chat <id> --limit 20  (list chats with: icloud \(app.rawValue) chats)"
+                    message: "Missing --chat <id> for 'messages history'.",
+                    hint: "Try: icloud messages history --chat <id> --limit 20  (list chats with: icloud messages chats)"
                 )
             }
             let before = parsed.options["--before"].map { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             if case .some(.none) = before {
                 throw ICloudCLIError.usage(
                     message: "--before takes the id of a message in this chat.",
-                    hint: "Try: icloud \(app.rawValue) history --chat <id> --before <oldest message id you have>"
+                    hint: "Try: icloud messages history --chat <id> --before <oldest message id you have>"
                 )
             }
-            try emitMessages(app: app, limit: parsed.intOption("--limit", default: 20), parsed: parsed) { store, limit in
+            try emitMessages(limit: parsed.intOption("--limit", default: 20), parsed: parsed) { store, limit in
                 try store.readHistory(chat: chatID, limit: limit, before: before ?? nil)
             }
 
         case "search":
-            try parsed.validateAllowed(options: ["--chat", "--limit"], command: "\(app.rawValue) search", helpCommand: "icloud \(app.rawValue) --help")
+            try parsed.validateAllowed(options: ["--chat", "--limit"], command: "messages search", helpCommand: "icloud messages --help")
             let query = args.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !query.isEmpty else {
                 throw ICloudCLIError.usage(
-                    message: "Missing search query for '\(app.rawValue) search'.",
-                    hint: "Try: icloud \(app.rawValue) search \"<query>\" --limit 15"
+                    message: "Missing search query for 'messages search'.",
+                    hint: "Try: icloud messages search \"<query>\" --limit 15"
                 )
             }
-            try emitMessages(app: app, limit: parsed.intOption("--limit", default: ICloudFormatter.defaultListLimit), parsed: parsed) { store, limit in
+            try emitMessages(limit: parsed.intOption("--limit", default: ICloudFormatter.defaultListLimit), parsed: parsed) { store, limit in
                 try store.searchMessages(query: query, chat: parsed.options["--chat"], limit: limit)
             }
 
-        case "send" where app == .messages:
+        case "send":
             try parsed.validateAllowed(
                 flags: ["--yes", "--dry-run"],
                 options: ["--to", "--message", "-m", "--text", "--body"],
@@ -148,47 +149,44 @@ enum AppleMessagesBridge {
             }
 
         case "open":
-            try parsed.validateAllowed(command: "\(app.rawValue) open", helpCommand: "icloud \(app.rawValue) --help")
+            try parsed.validateAllowed(command: "messages open", helpCommand: "icloud messages --help")
             guard let target = args.first?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
                 throw ICloudCLIError.usage(
-                    message: "Missing chat id for '\(app.rawValue) open'.",
-                    hint: "Try: icloud \(app.rawValue) open <chat-id>"
+                    message: "Missing chat id for 'messages open'.",
+                    hint: "Try: icloud messages open <chat-id>"
                 )
             }
-            try openItem(app: app, target: target, parsed: parsed)
+            try openItem(target: target, parsed: parsed)
 
         default:
             let hint: String
             switch sub.lowercased() {
-            case "send":
-                hint = "icloud only reads \(app.title). The owner sends from the app."
             case "list", "ls":
-                hint = "Try: icloud \(app.rawValue) chats --limit 15"
+                hint = "Try: icloud messages chats --limit 15"
             case "find":
-                hint = "Try: icloud \(app.rawValue) search \"<q>\""
+                hint = "Try: icloud messages search \"<q>\""
             case "show", "read", "messages":
-                hint = "Try: icloud \(app.rawValue) history --chat <id> --limit 20"
+                hint = "Try: icloud messages history --chat <id> --limit 20"
             default:
-                hint = "Try: icloud \(app.rawValue) --help"
+                hint = "Try: icloud messages --help"
             }
-            throw ICloudCLIError.usage(message: "Unknown \(app.rawValue) verb '\(sub)'. Nothing was sent.", hint: hint)
+            throw ICloudCLIError.usage(message: "Unknown messages verb '\(sub)'. Nothing was sent.", hint: hint)
         }
     }
 
     private static func emitMessages(
-        app: MacChatApp,
         limit: Int,
         parsed: ICloudParsedArgs,
-        _ read: (any MacChatStore, Int) throws -> [AppleMessageItem]
+        _ read: (AppleMessagesStore, Int) throws -> [AppleMessageItem]
     ) throws {
         let rawItems: [AppleMessageItem]
         do {
-            rawItems = try read(app.store(), limit)
+            rawItems = try read(AppleMessagesStore.discoverDefault(), limit)
         } catch let err as AppleStoreError {
-            throw app.error(from: err)
+            throw ICloudCLIError.fromStoreError(err, app: "Messages", listCommand: "icloud messages chats --limit 15")
         }
         let items = rawItems.map(ICloudMessageItem.from)
-        emitMessageSources(items, app: app)
+        emitMessageSources(items)
         let summary = ICloudFormatter.listSummary(count: items.count, singular: "message", limit: limit)
         try CLIOutput.emit(
             data: items,
@@ -206,16 +204,16 @@ enum AppleMessagesBridge {
         }
     }
 
-    static func openItem(app: MacChatApp = .messages, target: String, parsed: ICloudParsedArgs) throws {
+    static func openItem(target: String, parsed: ICloudParsedArgs) throws {
         let url: URL
-        if app == .messages, target.hasPrefix("messages://"), let direct = URL(string: target) {
+        if target.hasPrefix("messages://"), let direct = URL(string: target) {
             url = direct
-        } else if let built = app.deepLink(chatIdentifier: target) {
+        } else if let built = MacDeepLink.messages(chatIdentifier: target) {
             url = built
         } else {
             throw ICloudCLIError.usage(
-                message: app == .messages ? "Invalid Messages chat identifier: \(target)" : "\(app.title) has no link to this chat: only one with a phone number can be opened.",
-                hint: "Try: icloud \(app.rawValue) chats --limit 15"
+                message: "Invalid Messages chat identifier: \(target)",
+                hint: "Try: icloud messages chats --limit 15"
             )
         }
         try ProcessRunner.openURL(url)
@@ -225,16 +223,11 @@ enum AppleMessagesBridge {
         }
     }
 
-    /// The id a source card is opened by. Signal links to a number, not to the id of a chat.
-    private static func sourceID(_ app: MacChatApp, _ id: String, _ identifier: String) -> String {
-        app == .signal ? identifier : id
-    }
-
-    private static func emitChatSources(_ chats: [ICloudMessageChat], app: MacChatApp) {
+    private static func emitChatSources(_ chats: [ICloudMessageChat]) {
         let entries = chats.compactMap { c -> GhostSourceEntry? in
             GhostSourceEntry(
                 app: "icloud",
-                id: "\(app.rawValue):\(sourceID(app, c.id, c.chatIdentifier))",
+                id: "messages:\(c.id)",
                 how: .listed,
                 title: c.name,
                 from: c.chatIdentifier.isEmpty ? c.id : c.chatIdentifier,
@@ -245,11 +238,11 @@ enum AppleMessagesBridge {
         GhostSourcesWriter.appendFromEnvironment(entries)
     }
 
-    private static func emitMessageSources(_ items: [ICloudMessageItem], app: MacChatApp) {
+    private static func emitMessageSources(_ items: [ICloudMessageItem]) {
         let entries = items.compactMap { m -> GhostSourceEntry? in
             GhostSourceEntry(
                 app: "icloud",
-                id: "\(app.rawValue):\(sourceID(app, m.chatID, m.chatIdentifier))",
+                id: "messages:\(m.chatID)",
                 how: .read,
                 title: m.sender,
                 from: m.chatIdentifier.isEmpty ? m.chatID : m.chatIdentifier,

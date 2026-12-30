@@ -30,8 +30,7 @@ let package = Package(
         ),
         .testTarget(
             name: "GhostMacTests",
-            dependencies: ["GhostCore"],
-            resources: [.copy("Fixtures")]
+            dependencies: ["GhostCore"]
         ),
     ],
     swiftLanguageModes: [.v5]

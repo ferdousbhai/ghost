@@ -59,9 +59,9 @@ public enum ICloudCLIError: Error, LocalizedError, Equatable, Sendable {
             return msg
         case .fdaRequired(let app, let detail):
             if let detail, !detail.isEmpty {
-                return "Cannot read the \(app) database (Full Disk Access required): \(detail)"
+                return "Cannot read Apple \(app) database (Full Disk Access required): \(detail)"
             }
-            return "Cannot read the \(app) database (Full Disk Access required)."
+            return "Cannot read Apple \(app) database (Full Disk Access required)."
         case .tccDenied(let app):
             return "\(app) access denied by macOS TCC."
         case .notFound(let msg, _):
@@ -106,8 +106,6 @@ public enum ICloudCLIError: Error, LocalizedError, Equatable, Sendable {
             return .notFound(message: msg, hint: "Try: \(listCommand)")
         case .passwordProtected:
             return .passwordProtected(message: "Note is password-protected.")
-        case .keyUnavailable(let msg):
-            return .executionFailed(message: msg, hint: "Run it again and choose Allow when macOS asks about \"Signal Safe Storage\"")
         case .queryFailed(let msg), .invalidGzip(let msg), .invalidProtobuf(let msg):
             return .executionFailed(message: msg, hint: "Try: icloud doctor")
         case .decompressionLimitExceeded(let limit):
@@ -1216,8 +1214,6 @@ public struct ICloudAuthStatus: Codable, Equatable, Sendable {
     public let mailDatabaseReadable: Bool
     public let notesDatabaseReadable: Bool
     public let messagesDatabaseReadable: Bool
-    public let whatsappDatabaseReadable: Bool
-    public let signalDatabaseReadable: Bool
     public let calendar: String
     public let reminders: String
     public let contacts: String
@@ -1229,8 +1225,6 @@ public struct ICloudAuthStatus: Codable, Equatable, Sendable {
         case mailDatabaseReadable = "mail_database_readable"
         case notesDatabaseReadable = "notes_database_readable"
         case messagesDatabaseReadable = "messages_database_readable"
-        case whatsappDatabaseReadable = "whatsapp_database_readable"
-        case signalDatabaseReadable = "signal_database_readable"
     }
 
     public init(
@@ -1240,8 +1234,6 @@ public struct ICloudAuthStatus: Codable, Equatable, Sendable {
         mailDatabaseReadable: Bool,
         notesDatabaseReadable: Bool,
         messagesDatabaseReadable: Bool,
-        whatsappDatabaseReadable: Bool = false,
-        signalDatabaseReadable: Bool = false,
         calendar: String,
         reminders: String,
         contacts: String
@@ -1252,8 +1244,6 @@ public struct ICloudAuthStatus: Codable, Equatable, Sendable {
         self.mailDatabaseReadable = mailDatabaseReadable
         self.notesDatabaseReadable = notesDatabaseReadable
         self.messagesDatabaseReadable = messagesDatabaseReadable
-        self.whatsappDatabaseReadable = whatsappDatabaseReadable
-        self.signalDatabaseReadable = signalDatabaseReadable
         self.calendar = calendar
         self.reminders = reminders
         self.contacts = contacts

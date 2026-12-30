@@ -37,9 +37,7 @@ The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUM
 |---|---|---|---|---|
 | `icloud-for-omarchy` (Mail) + `cloudmail` | **Apple Mail** | Read-only SQLite on `~/Library/Mail/V*/MailData/Envelope Index` + `.emlx` | AppleScript drafts (`draft add`), `edit --mailbox archive\|inbox`, `delete --yes` | `icloud mail` (+ official `gwscli` / `hey` / `cloudmail` if used) |
 | `messages-for-omarchy` (iMessage/SMS) | **Apple Messages** | Read-only SQLite on `~/Library/Messages/chat.db` (`?mode=ro` + `attributedBody` `NSKeyedArchiver`/`typedstream`) | Bounded Messages AppleScript `send --yes` after `ask_question` confirmation | `icloud messages` (single FDA binary) |
-| `messages-for-omarchy` (WhatsApp) | **WhatsApp for Mac** | Read-only SQLite on `~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite`; names from `ContactsV2.sqlite` | None: the owner sends from the app | `icloud whatsapp` |
-| `messages-for-omarchy` (Signal) | **Signal Desktop** | `~/Library/Application Support/Signal/sql/db.sqlite` (SQLCipher 4), decrypted in memory with CommonCrypto; the key comes from the Keychain after macOS asks the owner | None: the owner sends from the app | `icloud signal` |
-| `messages-for-omarchy` (Telegram) | Telegram for Mac | None: its local store is in a private format | None | Not covered |
+| `messages-for-omarchy` (WA/TG/Signal) | Native Mac apps or existing CLIs | Existing `wacli` / `tgcli` / `sigcli` (no GUI app to build) | Existing CLI draft/send flows | Reuse existing CLIs |
 | `icloud-for-omarchy` (Calendar & Reminders) | **Calendar & Reminders** | **EventKit** (instant, no Full Disk Access needed) | **EventKit** CRUD (`add`, reversible `edit --done\|--undone`) | `icloud calendar` & `icloud reminders` |
 | `icloud-for-omarchy` (Notes) | **Apple Notes** | Read-only SQLite + gzipped protobuf decode on `NoteStore.sqlite` | Bounded AppleScript `notes add` (never write `NoteStore.sqlite`) | `icloud notes` |
 | `recall-for-omarchy` | **Spotlight & Files** | Built-in `mdfind` / `mdls` (PDFs, Office, Mail, Notes, Photos OCR) | `edit_file` + `/usr/bin/trash`; `open` / `open -R` for source cards | Built into macOS |
@@ -47,12 +45,10 @@ The installer verifies `ghost-macos-arm64.tar.gz` against the release `SHA256SUM
 | `superwhisper` (Linux) | **macOS 27 `SpeechAnalyzer`** | Native on-device ANE transcription in prompt bar | Feeds Ghost prompt directly | Built into macOS |
 | Mac app automations | **Shortcuts** | Built-in `shortcuts list` | Confirm before running `shortcuts run "<name>"` | Built into macOS |
 
-WhatsApp and Signal build on what [wacrawl](https://github.com/openclaw/wacrawl), [wa](https://github.com/evoleinik/wa) and [sigtop](https://github.com/tbvdm/sigtop) found out about the two apps' files. No code of theirs is in Ghost.
-
 ## Security and TCC boundaries
 
 1. **Loopback-only inference**: Always pass `--host 127.0.0.1 --port 9379` in Ghost's LaunchAgent / startup wrapper (`litert-lm` 0.21+ reads backend/context settings from `~/.litert-lm/config.json` or `--config`, not a `--backend` CLI flag), and `ghostd` probes `LITERT_LM_BASE_URL` (default `http://127.0.0.1:9379`) on loopback only unless explicitly overridden.
-2. **Isolate Full Disk Access (FDA) from `bash`**: Do **not** grant Full Disk Access to `ghostd` or a general terminal inherited by `bash`. Hold ALL Full Disk Access (`Envelope Index`, `chat.db`, `NoteStore.sqlite`, WhatsApp's `ChatStorage.sqlite`), EventKit (Calendar, Reminders), Contacts, and bounded Automation TCC inside ONE signed Swift helper (`icloud`, matching `icloud-for-omarchy`'s verb/flag/JSON contract) with allowlisted read-only SQLite queries and `--yes`-gated writes, emitting `GHOST_SOURCES` JSONL (`app: "icloud"`, `id: "<subapp>:<id>"`) with native deep links (`message://`, `messages://`, `mobilenotes://`, `x-apple-reminderkit://`, `ical://`, `file://`).
+2. **Isolate Full Disk Access (FDA) from `bash`**: Do **not** grant Full Disk Access to `ghostd` or a general terminal inherited by `bash`. Hold ALL Full Disk Access (`Envelope Index`, `chat.db`, `NoteStore.sqlite`), EventKit (Calendar, Reminders), Contacts, and bounded Automation TCC inside ONE signed Swift helper (`icloud`, matching `icloud-for-omarchy`'s verb/flag/JSON contract) with allowlisted read-only SQLite queries and `--yes`-gated writes, emitting `GHOST_SOURCES` JSONL (`app: "icloud"`, `id: "<subapp>:<id>"`) with native deep links (`message://`, `messages://`, `mobilenotes://`, `x-apple-reminderkit://`, `ical://`, `file://`).
 3. **Never write Apple SQLite stores directly**: `chat.db`, `Envelope Index`, and `NoteStore.sqlite` are CloudKit/daemon-owned; direct SQLite writes corrupt sync state. All writes go through EventKit, App Intents, or bounded AppleScript/JXA behind `ask_question` confirmation.
 
 ## Shared Rust daemon seams (`ghostd` + `ghost`)
