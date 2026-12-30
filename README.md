@@ -65,7 +65,7 @@ Before each pass, `ghostd` sets `GHOST_SOURCES` to a private (`0600`) file path.
 {"app":"cloudmail","id":"msg-123","how":"read","title":"Ferry update","from":"Dana","at":1765000000000,"text":"Leaves at 09:10"}
 ```
 
-Fields: `app` (`"files"` is reserved for Ghost), `id`, `how` (`"read"` or `"listed"`), `title`, and optional `from`, `at` (unix ms), `text`. Local clients open `cloudmail`, `icloud` (`<subapp>:<id>`), `lastbook`, `sigcli`, `smscli`, `tgcli`, and `wacli` via `<app> open <id>`.
+Fields: `app` (`"files"` is reserved for Ghost), `id`, `how` (`"read"` or `"listed"`), `title`, and optional `from`, `at` (unix ms), `text`. Local clients open `cloudmail`, `gmsgcli`, `icloud` (`<subapp>:<id>`), `imsgcli`, `lastbook`, `sigcli`, `tgcli`, and `wacli` via `<app> open <id>`.
 
 ## License
 

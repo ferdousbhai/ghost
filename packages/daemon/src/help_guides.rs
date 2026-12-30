@@ -132,7 +132,7 @@ const PRODUCTS_AFTER: &[&str] = &[
     r"",
     r"Google (Gmail, Calendar, Tasks, Contacts, Drive, Docs, Sheets, Slides, Chat): `gwscli` (no Keep, Gmail attachments, filter/label delete, or contact edits: tell the owner so, and try no other tool.). HEY: `hey`. Own-domain mail: Cloudmail. Everything in iCloud (mail, calendar,",
     r"contacts, notes, reminders, photos, Find My, Drive): `icloud`; `icloud schema`",
-    r"lists every command. Chats: `wacli`, `tgcli`, `sigcli`, `smscli` (texts). GitHub: `gh` (`gh auth status`, `gh api 'notifications?participating=true'`, `gh issue/pr view`); confirm comments, reviews, merges, or closes.",
+    r"lists every command. Chats: `wacli`, `tgcli`, `sigcli`, `gmsgcli` (Android texts), `imsgcli` (iMessage). GitHub: `gh` (`gh auth status`, `gh api 'notifications?participating=true'`, `gh issue/pr view`); confirm comments, reviews, merges, or closes.",
     r"",
     r"On failure, inspect the product's skill, `--help`, or doctor/status command; check whether a change took effect before retrying elsewhere.",
     r"",

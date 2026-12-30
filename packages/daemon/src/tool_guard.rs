@@ -398,7 +398,9 @@ fn is_external_send_stage(head: &[String]) -> bool {
         "cloudmail" => {
             matches!(sub0, Some("send" | "compose" | "reply" | "forward")) || (matches!(sub0, Some("draft" | "drafts")) && sub1 == Some("send"))
         }
-        "wacli" | "tgcli" | "sigcli" | "smscli" => sub0 == Some("send") || (matches!(sub0, Some("draft" | "drafts")) && sub1 == Some("send")),
+        "wacli" | "tgcli" | "sigcli" | "gmsgcli" | "imsgcli" | "smscli" => {
+            sub0 == Some("send") || (matches!(sub0, Some("draft" | "drafts")) && sub1 == Some("send"))
+        }
         "omdrop" => sub0 == Some("send"),
         "icloud" => {
             (sub0 == Some("mail")
@@ -934,8 +936,9 @@ mod tests {
             "wacli draft send d-1",
             "tgcli draft send d-2",
             "sigcli draft send d-3",
-            "smscli draft send d-4",
-            "smscli send text --to +15551234567 --message 'On my way'",
+            "gmsgcli draft send d-4",
+            "smscli draft send d-4", // gmsgcli before its rename
+            "imsgcli send text --to +15551234567 --message 'On my way'",
         ] {
             let d = check_static("send to alice@example.com or +15551234567", "bash", &json!({"command": cmd}), &s.0, &s.0);
             assert!(matches!(d, GuardDecision::Confirm { code: "IRREVERSIBLE_MUTATION", .. }), "expected confirm for {cmd}, got {d:?}");
