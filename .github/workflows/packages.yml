@@ -2,7 +2,18 @@ name: Native packages
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'AGENTS.md'
+      - 'CONTRIBUTING.md'
+      - 'README.md'
+      - 'docs/**'
+      - 'dev/**'
+      - 'packages/web/**'
+      - '.claude/**'
   workflow_dispatch:
+concurrency:
+  group: native-packages-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -53,6 +64,9 @@ jobs:
   macos-daemon:
     runs-on: macos-latest
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
       - uses: actions/cache@v6
