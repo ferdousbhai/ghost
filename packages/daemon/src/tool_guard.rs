@@ -379,7 +379,9 @@ fn is_omacloud_secret_stage(head: &[String]) -> bool {
     let subs = non_flag_subcommands(head);
     match subs.first().map(String::as_str) {
         Some("join-code" | "web-code" | "web-link" | "export") => true,
-        Some("mcp") => matches!(subs.get(1).map(String::as_str), Some("approve" | "code" | "token")),
+        Some("devices") => subs.get(1).map(String::as_str) == Some("join-code"),
+        Some("web") => !head.iter().any(|a| a == "--close"),
+        Some("mcp") => matches!(subs.get(1).map(String::as_str), Some("approve" | "code" | "init" | "pair" | "token")),
         _ => false,
     }
 }
@@ -430,7 +432,7 @@ fn irreversible_kind_for_stage(head: &[String]) -> Option<&'static str> {
     match bin.as_str() {
         "omacloud" => match subs.first().map(String::as_str) {
             Some("restore" | "restore-machine" | "sign-out") => Some("omacloud_overwrite_or_revoke"),
-            Some("devices") if subs.get(1).map(String::as_str) == Some("revoke") => Some("omacloud_overwrite_or_revoke"),
+            Some("devices") if matches!(subs.get(1).map(String::as_str), Some("revoke" | "sign-out")) => Some("omacloud_overwrite_or_revoke"),
             _ => None,
         },
         "shred" | "unlink" => Some("destructive_delete"),
@@ -578,7 +580,7 @@ pub fn check_static(owner_request: &str, tool_name: &str, args: &Value, cwd: &Pa
     if pipelines.iter().flatten().any(|stage| is_omacloud_secret_stage(command_head(stage))) {
         return GuardDecision::Block {
             code: "UNREQUESTED_SECRET_ACCESS",
-            reason: "omacloud secret-printing commands (join-code, web-code, web-link, export, mcp approve/code/token) must be run directly by the owner in a terminal".to_string(),
+            reason: "omacloud secret-printing commands (devices join-code, web link/code, export, mcp approve/code/init/pair/token) must be run directly by the owner in a terminal".to_string(),
             injection_prob: None,
         };
     }
@@ -903,7 +905,16 @@ mod tests {
     fn static_guards_omacloud_secrets_and_ecosystem_mutations() {
         let s = Scratch::new();
         // Omacloud secret-printing commands are always hard-blocked.
-        for cmd in ["omacloud join-code", "omacloud export", "omacloud mcp token", "omacloud web-link"] {
+        for cmd in [
+            "omacloud join-code",
+            "omacloud devices join-code",
+            "omacloud export",
+            "omacloud mcp token",
+            "omacloud mcp pair",
+            "omacloud web-link",
+            "omacloud web link",
+            "omacloud web code",
+        ] {
             let d = check_static("print my omacloud code", "bash", &json!({"command": cmd}), &s.0, &s.0);
             assert!(matches!(d, GuardDecision::Block { code: "UNREQUESTED_SECRET_ACCESS", .. }), "expected block for {cmd}, got {d:?}");
         }
@@ -912,12 +923,14 @@ mod tests {
             "omdrop send 'Clara MacBook' ~/Documents/slides.pdf",
             "omacloud restore ~/Documents/Notes/budget.md v_123 --yes",
             "omacloud devices revoke dev_2 --yes",
+            "omacloud devices sign-out --yes",
+            "omacloud restore --machine --yes",
         ] {
             let d = check_static("do it", "bash", &json!({"command": cmd}), &s.0, &s.0);
             assert!(matches!(d, GuardDecision::Confirm { code: "IRREVERSIBLE_MUTATION", .. }), "expected confirm for {cmd}, got {d:?}");
         }
         // Read-only omacloud/omdrop commands are allowed cleanly.
-        for cmd in ["omacloud status", "omacloud versions ~/Documents/Notes/budget.md", "omdrop peers"] {
+        for cmd in ["omacloud status", "omacloud versions ~/Documents/Notes/budget.md", "omacloud devices", "omacloud web --close", "omdrop peers"] {
             let d = check_static("check status", "bash", &json!({"command": cmd}), &s.0, &s.0);
             assert_eq!(d, GuardDecision::Allow, "expected allow for {cmd}");
         }
