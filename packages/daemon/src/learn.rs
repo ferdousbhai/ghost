@@ -3,7 +3,7 @@
 //! Incrementally extracts high-signal owner corrections, pushback, style edits,
 //! scope cuts, why-probes, repeated `ask_question` choices, and decision-model
 //! override counts across Ghost's own conversation logs/archives, `decisions.jsonl`,
-//! `lanes_audit.jsonl`, `for-you/decision_audit.jsonl`, and any locally present
+//! `lanes_audit.jsonl`, `for-you/state.sqlite`, and any locally present
 //! coding-agent logs (Antigravity CLI, Claude Code, Codex).
 //!
 //! Strictly read-only by default: `$XDG_STATE_HOME/ghost/learn-cursor.json` is
@@ -28,7 +28,7 @@ use std::time::Instant;
 const CURSOR_VERSION: u64 = 1;
 const CURSOR_FILENAME: &str = "learn-cursor.json";
 const REJECTED_RULES_FILENAME: &str = "rejected_rules.jsonl";
-const FOR_YOU_AUDIT_FILENAME: &str = "decision_audit.jsonl";
+const FOR_YOU_STATE_SQLITE_FILENAME: &str = "state.sqlite";
 pub const DEFAULT_MAX_SIGNALS: usize = 40;
 pub const DEFAULT_MIN_SIGNALS: usize = 10;
 pub const HIGH_VOLUME_SIGNALS: usize = 40;
@@ -356,7 +356,6 @@ pub struct LearnPaths {
     pub ghost_data_dir: PathBuf,
     pub ghost_state_dir: PathBuf,
     pub for_you_data_dir: PathBuf,
-    pub for_you_state_dir: PathBuf,
     pub agy_dir: PathBuf,
     pub claude_dir: PathBuf,
     pub codex_dir: PathBuf,
@@ -371,7 +370,6 @@ impl LearnPaths {
             ghost_data_dir,
             ghost_state_dir: xdg_state.join("ghost"),
             for_you_data_dir: xdg_data.join("for-you"),
-            for_you_state_dir: xdg_state.join("for-you"),
             agy_dir: home.join(".gemini").join("antigravity-cli").join("brain"),
             claude_dir: home.join(".claude").join("projects"),
             codex_dir: home.join(".codex").join("sessions"),
@@ -1674,20 +1672,18 @@ fn is_for_you_override(obj: &Map<String, Value>) -> bool {
     obj.get("kept").and_then(Value::as_bool) == Some(true) && outcome != "done"
 }
 
-fn scan_for_you_audit(data_dir: &Path, state_dir: &Path, since_ms: i64) -> (usize, usize) {
-    let primary = data_dir.join(FOR_YOU_AUDIT_FILENAME);
-    let path = if primary.is_file() {
-        primary
-    } else {
-        let fallback = state_dir.join(FOR_YOU_AUDIT_FILENAME);
-        if fallback.is_file() { fallback } else { return (0, 0) }
-    };
-    let Ok(Some(raw)) = read_state_text(&path) else {
+fn scan_for_you_audit(data_dir: &Path, since_ms: i64) -> (usize, usize) {
+    let db_path = data_dir.join(FOR_YOU_STATE_SQLITE_FILENAME);
+    if !db_path.is_file() {
+        return (0, 0);
+    }
+    let Ok(rows) = crate::archive_index::query_readonly_text_column(&db_path, "SELECT json FROM decision_audit ORDER BY seq ASC") else {
         return (0, 0);
     };
+
     let mut total = 0usize;
     let mut overrides = 0usize;
-    for line in raw.lines() {
+    for line in &rows {
         let line = line.trim();
         if line.is_empty() {
             continue;
@@ -2451,9 +2447,9 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
     let (decisions_new, repeated_decisions) = scan_ghost_decisions(&paths.ghost_data_dir.join(DECISIONS_FILENAME), effective_since_ms);
     sources.ghost.decisions_new = decisions_new;
 
-    // 3. Override counts (Ghost lanes_audit + For you decision_audit)
+    // 3. Override counts (Ghost lanes_audit + For you state.sqlite decision_audit)
     let (ghost_lanes_total, ghost_lanes_overrides) = scan_ghost_lanes_audit(&paths.ghost_data_dir.join(LANES_AUDIT_FILENAME), effective_since_ms);
-    let (for_you_total, for_you_overrides) = scan_for_you_audit(&paths.for_you_data_dir, &paths.for_you_state_dir, effective_since_ms);
+    let (for_you_total, for_you_overrides) = scan_for_you_audit(&paths.for_you_data_dir, effective_since_ms);
     let pending_overrides_total = for_you_overrides + ghost_lanes_overrides;
     let audit = AuditSummary {
         threshold: OVERRIDE_THRESHOLD,
@@ -2543,7 +2539,6 @@ mod tests {
                 ghost_data_dir: root.join("data/ghost"),
                 ghost_state_dir: root.join("state/ghost"),
                 for_you_data_dir: root.join("data/for-you"),
-                for_you_state_dir: root.join("state/for-you"),
                 agy_dir: root.join("home/.gemini/antigravity-cli/brain"),
                 claude_dir: root.join("home/.claude/projects"),
                 codex_dir: root.join("home/.codex/sessions"),
@@ -2822,7 +2817,7 @@ mod tests {
     fn computes_override_totals_and_decision_flywheel_ready_threshold() {
         let s = Scratch::new();
         let lanes_path = s.paths.ghost_data_dir.join(LANES_AUDIT_FILENAME);
-        let fy_path = s.paths.for_you_data_dir.join(FOR_YOU_AUDIT_FILENAME);
+        let sqlite_path = s.paths.for_you_data_dir.join(FOR_YOU_STATE_SQLITE_FILENAME);
 
         // 5 Ghost lane overrides + 9 For you overrides = 14 -> NOT ready (< 15).
         let mut lane_lines = Vec::new();
@@ -2857,7 +2852,16 @@ mod tests {
         }
         // Normal kept+done row (NOT an override)
         fy_lines.push(json!({ "itemId": "ok1", "kept": true, "outcome": "done", "outcomeAt": "2026-12-18T11:00:00Z" }).to_string());
-        s.write(&fy_path, &(fy_lines.join("\n") + "\n"));
+        let write_fy_sqlite = |rows: &[String]| {
+            let _ = std::fs::remove_file(&sqlite_path);
+            let mut sql = String::from("CREATE TABLE decision_audit (seq INTEGER PRIMARY KEY AUTOINCREMENT, json TEXT NOT NULL);");
+            for line in rows {
+                let escaped = line.replace('\'', "''");
+                sql.push_str(&format!("INSERT INTO decision_audit (json) VALUES ('{escaped}');"));
+            }
+            crate::archive_index::write_test_sqlite(&sqlite_path, &sql).unwrap();
+        };
+        write_fy_sqlite(&fy_lines);
 
         let below = run_learn(&s.paths, &opts(base_now())).unwrap();
         assert_eq!(below.audit.ghost_lanes_overrides, 5);
@@ -2872,9 +2876,10 @@ mod tests {
 
         // Adding 1 more For you `undone` override crosses the 15 threshold!
         fy_lines.push(json!({ "itemId": "u1", "kept": false, "outcome": "undone", "outcomeAt": "2026-12-18T11:30:00Z" }).to_string());
-        s.write(&fy_path, &(fy_lines.join("\n") + "\n"));
+        write_fy_sqlite(&fy_lines);
 
         let ready = run_learn(&s.paths, &opts(base_now())).unwrap();
+        assert_eq!(ready.audit.for_you_total, 11);
         assert_eq!(ready.audit.for_you_overrides, 10);
         assert_eq!(ready.audit.pending_overrides_total, 15);
         assert!(ready.audit.decision_flywheel_ready);

@@ -25,6 +25,7 @@ const SCHEMA_VERSION: i64 = 1;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
+const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
@@ -144,6 +145,32 @@ impl Db {
         }
         let db = Self { raw };
         db.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;")?;
+        Ok(db)
+    }
+
+    fn open_readonly(path: &Path) -> io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "sqlite path is not a regular file"));
+        }
+        let c_path =
+            CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "sqlite path contains NUL"))?;
+        let mut raw: *mut Sqlite3 = std::ptr::null_mut();
+        // SAFETY: `c_path` is a valid NUL-terminated path; `raw` receives the handle on success or error.
+        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &raw mut raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, std::ptr::null()) };
+        if rc != SQLITE_OK || raw.is_null() {
+            let msg = if raw.is_null() {
+                format!("sqlite3_open_v2 failed ({rc})")
+            } else {
+                // SAFETY: `raw` is a valid sqlite3 handle returned by `sqlite3_open_v2`.
+                let err = unsafe { CStr::from_ptr(sqlite3_errmsg(raw)).to_string_lossy().into_owned() };
+                unsafe { sqlite3_close_v2(raw) };
+                err
+            };
+            return Err(io::Error::other(msg));
+        }
+        let db = Self { raw };
+        let _ = db.exec("PRAGMA busy_timeout = 5000; PRAGMA query_only = ON;");
         Ok(db)
     }
 
@@ -319,6 +346,23 @@ impl Stmt<'_> {
         }
         Some(self.col_text(col))
     }
+}
+
+/// Read the first text column of `sql` from an existing SQLite database in read-only mode.
+pub(crate) fn query_readonly_text_column(path: &Path, sql: &str) -> io::Result<Vec<String>> {
+    let db = Db::open_readonly(path)?;
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = Vec::new();
+    while stmt.step()? {
+        rows.push(stmt.col_text(0));
+    }
+    Ok(rows)
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_sqlite(path: &Path, sql: &str) -> io::Result<()> {
+    let db = Db::open_private(path)?;
+    db.exec(sql)
 }
 
 /// Scan `archive_dir` for valid `<id>.jsonl` session files and their `(bytes, mtime_ns)`.
