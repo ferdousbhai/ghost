@@ -427,7 +427,7 @@ dependencies = [
 
 [[package]]
 name = "ghost-bar"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "ghostd",
  "gtk4-layer-shell",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "ghostd"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "aes-gcm",
  "hkdf",
