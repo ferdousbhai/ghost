@@ -67,15 +67,18 @@
     },
     {
       "id": "messages",
-      "need": "WhatsApp, Telegram, Signal and Android SMS in one window; every chat saved as a plain folder on your computer, with a Screener for people you don't know",
+      "need": "WhatsApp, Telegram, Signal, Google Messages and iMessage saved as plain chat folders on your computer, with one window and a Screener on Omarchy",
       "name": "Messages",
       "source": "https://github.com/ferdousbhai/messages-for-omarchy",
       "cli": "wacli",
       "skill": "wacli",
-      "platforms": ["omarchy"],
+      "platforms": ["omarchy", "macos"],
       "install": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash",
       "alone": "curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash -s -- {package}",
-      "site": "/messages"
+      "install_macos": "curl -fsSL https://ferdousbhai.com/messages/install-macos.sh | bash",
+      "site": "/messages",
+      "note": "installs `wacli`, `tgcli`, `sigcli`, `gmsgcli`, `imsgcli` and `messages` (pass package names after `-s --` for a subset)",
+      "mac_note": "requires Apple Silicon (macOS 13+); installs `wacli`, `tgcli`, `sigcli`, `gmsgcli` and `imsgcli` into `~/.local/bin` with `LaunchAgents` (CLI-only on Mac; Messages app and bar widget are Linux-only)"
     },
     {
       "id": "cloudmail",
