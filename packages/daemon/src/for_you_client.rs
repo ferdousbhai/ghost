@@ -6,7 +6,7 @@
 //! 3. Proxy `/api/for-you*` and `/api/inbox` so `summonghost.com` keeps its For you drawer over
 //!    Ghost's single Tailscale Serve port.
 //!
-//! When `for-youd` is not installed or stopped, every call degrades cleanly without blocking turns.
+//! When `for-youd` is not installed or stopped, no turn is blocked, and the caller is told which it is.
 use crate::abort::Abort;
 use crate::env::{Env, var};
 use crate::error::GhostError;
@@ -103,14 +103,19 @@ impl ForYouClient {
         Self::call_endpoint(addr, &token, method, target, body, timeout, abort)
     }
 
-    /// Ask `for-youd` for curated `<for-you>` / `<inbox>` context to inject into a non-cloud turn.
-    pub fn turn_context(&self, prompt: &str, mark_reviewed: bool, abort: &Abort) -> Option<String> {
-        let payload = serde_json::to_vec(&json!({ "prompt": prompt, "markReviewed": mark_reviewed })).ok()?;
-        let (status, body) = self.call("POST", "/api/context", Some(&payload), CONTEXT_TIMEOUT, Some(abort)).ok()?;
+    /// Ask `for-youd` for curated `<for-you>` / `<inbox>` context to inject into a non-cloud turn. `None` when
+    /// there is nothing to say or For you is not installed; an error when it is and did not answer.
+    pub fn turn_context(&self, prompt: &str, mark_reviewed: bool, abort: &Abort) -> Result<Option<String>, String> {
+        let payload = json!({ "prompt": prompt, "markReviewed": mark_reviewed }).to_string();
+        let (status, body) = match self.call("POST", "/api/context", Some(payload.as_bytes()), CONTEXT_TIMEOUT, Some(abort)) {
+            Ok(answer) => answer,
+            Err(None) => return Ok(None),
+            Err(Some(error)) => return Err(error),
+        };
         if !(200..300).contains(&status) {
-            return None;
+            return Err(format!("for-youd answered {status}"));
         }
-        body.get("block").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+        Ok(body.get("block").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
     }
 
     /// Fire-and-forget notification telling `for-youd` to refresh pollers affected by a mutating CLI call.
@@ -129,38 +134,10 @@ impl ForYouClient {
     /// Pass through `/api/for-you*` and `/api/inbox` to `for-youd` so remote clients (`summonghost.com`)
     /// keep their For you drawer over Ghost's single Tailscale Serve port.
     pub fn proxy(&self, method: &str, target: &str, body: Option<&[u8]>, abort: &Abort) -> Result<(u16, Value), GhostError> {
-        match self.call(method, target, body, PROXY_TIMEOUT, Some(abort)) {
-            Ok((status, value)) => Ok((status, value)),
-            Err(_) => {
-                // Read-only views degrade to an empty snapshot when `for-youd` is not installed or stopped.
-                let path = target.split('?').next().unwrap_or(target);
-                if method == "GET" && path == "/api/for-you" {
-                    let is_refresh = target.contains("refresh=1") || target.contains("refresh=true");
-                    if !is_refresh {
-                        return Ok((
-                            200,
-                            json!({
-                                "updatedAt": Value::Null,
-                                "filtered": 0,
-                                "total": 0,
-                                "items": [],
-                                "recentActions": [],
-                                "unavailable": true,
-                            }),
-                        ));
-                    }
-                } else if method == "GET" && path == "/api/inbox" {
-                    return Ok((200, json!({ "watching": false, "items": [], "dropped": 0 })));
-                } else if method == "GET" && path == "/api/for-you/actions" {
-                    return Ok((200, json!({ "actions": [] })));
-                }
-                Err(GhostError::new(
-                    "for_you_unavailable",
-                    "for-youd is not running; install for-you (https://github.com/ferdousbhai/for-you) and start `for-youd.service`.",
-                    503,
-                ))
-            }
-        }
+        self.call(method, target, body, PROXY_TIMEOUT, Some(abort)).map_err(|error| match error {
+            None => GhostError::new("for_you_not_installed", "For you is not installed: https://github.com/ferdousbhai/for-you.", 503),
+            Some(_) => GhostError::new("for_you_unavailable", "For you is not running: start `for-youd.service`.", 503),
+        })
     }
 }
 
@@ -172,22 +149,20 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn degrades_gracefully_when_for_youd_is_absent_and_round_trips_when_running() {
+    fn says_when_for_youd_is_absent_and_round_trips_when_running() {
         let dir = std::env::temp_dir().join(format!("ghost-for-you-client-{}", crate::random::uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut env = Env::new();
         env.insert("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned());
         env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
 
-        // Offline / uninstalled: no token file -> turn_context is None, GET proxy returns empty snapshot, POST returns 503.
+        // Not installed: no token file. Nothing to say, and every route says so.
         let offline = ForYouClient::new(env.clone(), dir.clone());
-        assert_eq!(offline.turn_context("hello", false, &Abort::new()), None);
-        let (st, snap) = offline.proxy("GET", "/api/for-you", None, &Abort::new()).unwrap();
-        assert_eq!((st, snap["items"].as_array().unwrap().len(), snap["unavailable"].as_bool()), (200, 0, Some(true)));
-        let (st_in, inbox) = offline.proxy("GET", "/api/inbox", None, &Abort::new()).unwrap();
-        assert_eq!((st_in, inbox["watching"].as_bool()), (200, Some(false)));
-        let err = offline.proxy("POST", "/api/for-you/done", Some(b"{\"id\":\"x\"}"), &Abort::new()).unwrap_err();
-        assert_eq!((err.status, err.code.as_str()), (503, "for_you_unavailable"));
+        assert_eq!(offline.turn_context("hello", false, &Abort::new()), Ok(None));
+        for path in ["/api/for-you", "/api/inbox", "/api/for-you/actions"] {
+            let err = offline.proxy("GET", path, None, &Abort::new()).unwrap_err();
+            assert_eq!((err.status, err.code.as_str()), (503, "for_you_not_installed"));
+        }
 
         // Stand-in for-youd server with bearer auth.
         let token_path = dir.join("state/for-you/api-token");
@@ -214,7 +189,7 @@ mod tests {
 
         env.insert("FOR_YOU_PORT".into(), server.address.port().to_string());
         let online = ForYouClient::new(env, dir.clone());
-        let block = online.turn_context("check mail", false, &Abort::new());
+        let block = online.turn_context("check mail", false, &Abort::new()).unwrap();
         assert_eq!(block.as_deref(), Some("<for-you>\nmail · Hi\n</for-you>"));
 
         let (st2, feed) = online.proxy("GET", "/api/for-you", None, &Abort::new()).unwrap();
@@ -229,7 +204,11 @@ mod tests {
         }
         assert!(seen.lock().unwrap().iter().any(|entry| entry == "POST /api/wake"));
 
+        // Installed and stopped: an outage, not an empty list.
         server.close();
+        assert!(online.turn_context("check mail", false, &Abort::new()).is_err());
+        let err = online.proxy("GET", "/api/for-you", None, &Abort::new()).unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (503, "for_you_unavailable"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

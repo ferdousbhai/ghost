@@ -281,11 +281,9 @@ impl Push {
 
     fn read(&self) -> Result<Vec<Subscription>, String> {
         let Some(text) = read_text(&self.path).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
-        let document = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
-        Ok(document["subscriptions"]
-            .as_array()
-            .map(|entries| entries.iter().filter_map(|entry| Subscription::parse(entry).ok()).collect())
-            .unwrap_or_default())
+        let document = serde_json::from_str::<Value>(&text).map_err(|error| format!("{} is not valid JSON: {error}", self.path.display()))?;
+        let entries = document["subscriptions"].as_array().ok_or_else(|| format!("{} names no subscriptions.", self.path.display()))?;
+        Ok(entries.iter().filter_map(|entry| Subscription::parse(entry).ok()).collect())
     }
 
     fn write(&self, subscriptions: &[Subscription]) -> Result<(), String> {
@@ -346,7 +344,10 @@ impl Push {
     /// Send `payload` (built only when at least one device is subscribed) to every device,
     /// and drop the ones their push service says are gone. Does not wait on the network.
     pub fn notify_with(self: &Arc<Self>, payload: impl FnOnce() -> Value) {
-        let subscriptions = self.read().unwrap_or_default();
+        let subscriptions = self.read().unwrap_or_else(|error| {
+            self.logger.error("no push alert was sent", json!({ "error": error }));
+            Vec::new()
+        });
         if subscriptions.is_empty() {
             return;
         }

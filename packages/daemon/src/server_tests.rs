@@ -607,20 +607,18 @@ fn decision_model_choice_and_decide_route_work_with_batch_usage_and_live_turns()
 }
 
 #[test]
-fn for_you_and_inbox_routes_proxy_to_for_youd_and_degrade_when_offline() {
+fn for_you_and_inbox_routes_proxy_to_for_youd_and_say_when_it_is_absent() {
     use crate::http::Server;
     use std::net::{Ipv4Addr, SocketAddr};
 
-    // Offline `for-youd`: read routes return empty snapshots; mutations return 503 `for_you_unavailable`.
+    // No `for-youd` here: reads and writes alike say so.
     let offline = Daemon::start();
-    let feed = offline.get("/api/for-you");
-    assert_eq!((feed.status, feed.json()["items"].as_array().unwrap().len(), feed.json()["unavailable"].as_bool()), (200, 0, Some(true)));
-    let inbox = offline.get("/api/inbox");
-    assert_eq!((inbox.status, inbox.json()["watching"].as_bool()), (200, Some(false)));
-    let actions = offline.get("/api/for-you/actions");
-    assert_eq!((actions.status, actions.json()["actions"].as_array().unwrap().len()), (200, 0));
+    for path in ["/api/for-you", "/api/inbox", "/api/for-you/actions"] {
+        let answer = offline.get(path);
+        assert_eq!((answer.status, answer.code()), (503, "for_you_not_installed".to_string()));
+    }
     let done_err = offline.post("/api/for-you/done", &json!({ "id": "worker:ci-fix" }));
-    assert_eq!((done_err.status, done_err.code()), (503, "for_you_unavailable".to_string()));
+    assert_eq!((done_err.status, done_err.code()), (503, "for_you_not_installed".to_string()));
 
     // Stand-in `for-youd` server: `ghostd` forwards GET/POST routes cleanly with `for-youd`'s bearer token.
     let srv = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {

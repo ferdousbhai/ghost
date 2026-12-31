@@ -1689,6 +1689,7 @@ impl ConversationHost {
             if state.reserved {
                 return Err(GhostError::new("conversation_busy", "The ghost is already answering.", 409));
             }
+            state.lanes.check(&dir).map_err(|error| GhostError::new("lanes_unreadable", error, 500))?;
             let running_ids: std::collections::HashSet<String> = state.active.keys().cloned().collect();
             let viewing = pinned_lane.clone().or_else(|| opts.viewing_lane.clone()).or_else(|| state.foreground.clone());
             let candidates = state.lanes.candidates(&dir, &running_ids, viewing.as_deref(), now);
@@ -2086,7 +2087,10 @@ impl ConversationHost {
                         route: a.route,
                     })
                     .collect();
-                state.lanes.observe_start(&dir, lane, &text, route, &running_ids, now);
+                state
+                    .lanes
+                    .observe_start(&dir, lane, &text, route, &running_ids, now)
+                    .map_err(|error| GhostError::new("lanes_unwritable", error, 500))?;
                 state.lanes.parallel_threads_context(&dir, lane, route, &live_lanes, now)
             };
             // When standalone `for-youd` is running on loopback, ask it for curated `<for-you>`/`<inbox>` context.
@@ -2095,7 +2099,10 @@ impl ConversationHost {
             if !is_handoff
                 && origin.is_none()
                 && route != RoutePreference::Cloud
-                && let Some(arrived) = self.inner.for_you.turn_context(&text, mark_reviewed, abort)
+                && let Some(arrived) = self.inner.for_you.turn_context(&text, mark_reviewed, abort).unwrap_or_else(|error| {
+                    self.inner.logger.warn("this turn has no For you context", json!({ "error": error }));
+                    None
+                })
             {
                 self.append_entries(&[LogEntry::user_on_lane(arrived.clone(), Some(Origin::Inbox), lane)])?;
                 arrived_prefix = Some(arrived);

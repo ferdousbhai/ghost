@@ -966,7 +966,7 @@ async function readConversation(signal) {
   }
 }
 
-/** Curated For you drawer for the open machine; ignores 404 from older daemons. */
+/** Curated For you drawer for the open machine; hidden when it is not installed or the daemon is older. */
 async function loadForYou(host, signal, force) {
   lastForYouHost = host;
   lastForYouAt = Date.now();
@@ -979,7 +979,15 @@ async function loadForYou(host, signal, force) {
   } catch (error) {
     if (route === host) {
       if (force) show(error);
-      else {
+      else if (owner() && error.code === "for_you_unavailable") {
+        // An outage is said, not shown as nothing waiting.
+        const box = $("for-you");
+        box.hidden = false;
+        box.dataset.sig = "";
+        $("for-you-title").textContent = "For you is not running";
+        $("for-you-handle-all").hidden = true;
+        $("for-you-list").replaceChildren();
+      } else {
         $("for-you").hidden = true;
         $("for-you").dataset.sig = "";
       }

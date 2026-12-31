@@ -6,8 +6,8 @@
 //!
 //! Hardening borrowed from `#137`/`#139` (zero latency, zero new deps, zero user friction):
 //! 1. **Stateless / ephemeral CLI flags** on every invocation (no session files,
-//!    no saved memories, no slash commands, no MCP sprawl; automatic fallback if
-//!    an older CLI binary does not recognize an optional hardening flag):
+//!    no saved memories, no slash commands, no MCP sprawl). A CLI that rejects one
+//!    is an error; it is never run again without them:
 //!    - `agy`: `--print --output-format text --new-project --disable-slash-commands --sandbox`
 //!    - `claude`: `--print --output-format text --no-session-persistence --safe-mode --strict-mcp-config --disable-slash-commands --system-prompt ...`
 //!      (plus `--tools ""` when `--cwd` is unset; intentionally avoids `--bare` because
@@ -356,15 +356,6 @@ fn write_artifact_atomic(path: &Path, content: &str, overwrite: bool, env: &Env)
     Ok(())
 }
 
-fn looks_like_unknown_flag(stderr: &str) -> bool {
-    let low = stderr.to_ascii_lowercase();
-    low.contains("unknown option")
-        || low.contains("unknown flag")
-        || low.contains("unexpected argument")
-        || low.contains("flag provided but not defined")
-        || low.contains("unrecognized option")
-}
-
 fn looks_like_signed_out(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     [
@@ -391,23 +382,16 @@ fn cloud_child_env(base: &Env) -> Env {
     env
 }
 
-/// Build primary (fully hardened stateless/sandboxed) and fallback (compatible with older CLI versions)
-/// argument vectors for one cloud runtime. Never passes `--add-dir Documents`, `instructions.md`, or `--bare`.
-fn build_cloud_argv(
-    rt: RuntimeKind,
-    bin: &str,
-    exec_cwd: &Path,
-    isolated: bool,
-    agy_prompt: &str,
-    codex_out: Option<&Path>,
-) -> (Vec<String>, Vec<String>) {
+/// Build the hardened (stateless, sandboxed) argument vector for one cloud runtime. Never passes
+/// `--add-dir Documents`, `instructions.md`, or `--bare`.
+fn build_cloud_argv(rt: RuntimeKind, bin: &str, exec_cwd: &Path, isolated: bool, agy_prompt: &str, codex_out: Option<&Path>) -> Vec<String> {
     let sys_prompt = if isolated { ISOLATED_SYSTEM_PROMPT } else { REPO_SYSTEM_PROMPT };
     match rt {
         RuntimeKind::Agy => {
             // `agy --print=<prompt>` is a string flag (must attach the prompt via `=` after other flags).
             let mode = if isolated { "plan" } else { "accept-edits" };
             let print_flag = format!("--print={agy_prompt}");
-            let primary = vec![
+            vec![
                 bin.to_string(),
                 "--output-format".into(),
                 "text".into(),
@@ -416,15 +400,13 @@ fn build_cloud_argv(
                 "--sandbox".into(),
                 "--mode".into(),
                 mode.into(),
-                print_flag.clone(),
-            ];
-            let fallback = vec![bin.to_string(), "--output-format".into(), "text".into(), print_flag];
-            (primary, fallback)
+                print_flag,
+            ]
         }
         RuntimeKind::Claude => {
             // NOTE: `--safe-mode` disables CLAUDE.md, hooks, plugins, skills, and auto-memory while
             // preserving OAuth subscription auth (unlike `--bare`, which explicitly disables OAuth/keychain!).
-            let mut primary = vec![
+            let mut argv = vec![
                 bin.to_string(),
                 "--print".into(),
                 "--output-format".into(),
@@ -436,27 +418,16 @@ fn build_cloud_argv(
                 "--system-prompt".into(),
                 sys_prompt.into(),
             ];
-            let mut fallback = vec![
-                bin.to_string(),
-                "--print".into(),
-                "--output-format".into(),
-                "text".into(),
-                "--no-session-persistence".into(),
-                "--system-prompt".into(),
-                sys_prompt.into(),
-            ];
             if isolated {
-                primary.push("--tools".into());
-                primary.push(String::new());
-                fallback.push("--tools".into());
-                fallback.push(String::new());
+                argv.push("--tools".into());
+                argv.push(String::new());
             }
-            (primary, fallback)
+            argv
         }
         RuntimeKind::Codex => {
             let sandbox = if isolated { "read-only" } else { "workspace-write" };
             let cwd_str = exec_cwd.display().to_string();
-            let mut primary = vec![
+            let mut argv = vec![
                 bin.to_string(),
                 "exec".into(),
                 "--ephemeral".into(),
@@ -469,32 +440,16 @@ fn build_cloud_argv(
                 "-s".into(),
                 sandbox.into(),
                 "-C".into(),
-                cwd_str.clone(),
-            ];
-            let mut fallback = vec![
-                bin.to_string(),
-                "exec".into(),
-                "--ephemeral".into(),
-                "--skip-git-repo-check".into(),
-                "--color".into(),
-                "never".into(),
-                "-s".into(),
-                sandbox.into(),
-                "-C".into(),
                 cwd_str,
             ];
             if let Some(out) = codex_out {
-                let out_str = out.display().to_string();
-                primary.push("-o".into());
-                primary.push(out_str.clone());
-                fallback.push("-o".into());
-                fallback.push(out_str);
+                argv.push("-o".into());
+                argv.push(out.display().to_string());
             }
-            primary.push("-".into());
-            fallback.push("-".into());
-            (primary, fallback)
+            argv.push("-".into());
+            argv
         }
-        RuntimeKind::Local => (Vec::new(), Vec::new()),
+        RuntimeKind::Local => Vec::new(),
     }
 }
 
@@ -550,23 +505,8 @@ fn run_single_cloud_runtime(
         RuntimeKind::Local => None,
     };
 
-    let (primary_argv, fallback_argv) = build_cloud_argv(rt, &bin, exec_cwd, isolated, &combined_prompt, codex_tmp.as_ref().map(|t| t.0.as_path()));
-    let (mut code, mut timed_out, mut spawn_error, mut stdout, mut stderr) =
-        invoke_cloud_argv(&primary_argv, exec_cwd, stdin_payload, &child_env, abort);
-
-    // Graceful compatibility fallback if an older CLI rejects an optional hardening flag before producing output.
-    if spawn_error.is_none()
-        && !timed_out
-        && code != Some(0)
-        && stdout.trim().is_empty()
-        && looks_like_unknown_flag(&stderr)
-        && fallback_argv != primary_argv
-    {
-        if let Some(tmp) = &codex_tmp {
-            let _ = std::fs::remove_file(&tmp.0);
-        }
-        (code, timed_out, spawn_error, stdout, stderr) = invoke_cloud_argv(&fallback_argv, exec_cwd, stdin_payload, &child_env, abort);
-    }
+    let argv = build_cloud_argv(rt, &bin, exec_cwd, isolated, &combined_prompt, codex_tmp.as_ref().map(|t| t.0.as_path()));
+    let (code, timed_out, spawn_error, stdout, stderr) = invoke_cloud_argv(&argv, exec_cwd, stdin_payload, &child_env, abort);
 
     if let Some(err) = spawn_error {
         return Err(format!("Failed to start `{}`: {err}", rt.as_str()));
@@ -806,7 +746,7 @@ mod tests {
     #[test]
     fn cloud_argv_uses_stateless_sandboxed_flags_without_bare_oauth_break_or_documents_mount() {
         let cwd = Path::new("/tmp/repo");
-        let (claude_iso, _) = build_cloud_argv(RuntimeKind::Claude, "claude", cwd, true, "hi", None);
+        let claude_iso = build_cloud_argv(RuntimeKind::Claude, "claude", cwd, true, "hi", None);
         assert!(claude_iso.contains(&"--no-session-persistence".to_string()));
         assert!(claude_iso.contains(&"--safe-mode".to_string()));
         assert!(claude_iso.contains(&"--strict-mcp-config".to_string()));
@@ -815,12 +755,12 @@ mod tests {
         assert!(!claude_iso.contains(&"--bare".to_string()), "must not pass --bare which disables OAuth");
         assert!(!claude_iso.contains(&"--add-dir".to_string()), "must never mount ~/Documents");
 
-        let (claude_repo, _) = build_cloud_argv(RuntimeKind::Claude, "claude", cwd, false, "hi", None);
+        let claude_repo = build_cloud_argv(RuntimeKind::Claude, "claude", cwd, false, "hi", None);
         assert!(!claude_repo.contains(&"--tools".to_string()), "repo mode needs tools");
         assert!(!claude_repo.contains(&"--add-dir".to_string()));
 
         let out = Path::new("/tmp/codex-out.txt");
-        let (codex_iso, _) = build_cloud_argv(RuntimeKind::Codex, "codex", cwd, true, "hi", Some(out));
+        let codex_iso = build_cloud_argv(RuntimeKind::Codex, "codex", cwd, true, "hi", Some(out));
         assert!(codex_iso.contains(&"--ephemeral".to_string()));
         assert!(codex_iso.contains(&"--no-read-memories".to_string()));
         assert!(codex_iso.contains(&"--ignore-user-config".to_string()));
@@ -828,11 +768,11 @@ mod tests {
         assert!(codex_iso.contains(&"read-only".to_string()));
         assert!(!codex_iso.contains(&"danger-full-access".to_string()));
 
-        let (codex_repo, _) = build_cloud_argv(RuntimeKind::Codex, "codex", cwd, false, "hi", Some(out));
+        let codex_repo = build_cloud_argv(RuntimeKind::Codex, "codex", cwd, false, "hi", Some(out));
         assert!(codex_repo.contains(&"workspace-write".to_string()));
         assert!(!codex_repo.contains(&"danger-full-access".to_string()));
 
-        let (agy_iso, _) = build_cloud_argv(RuntimeKind::Agy, "agy", cwd, true, "-leading-dash prompt", None);
+        let agy_iso = build_cloud_argv(RuntimeKind::Agy, "agy", cwd, true, "-leading-dash prompt", None);
         assert!(agy_iso.contains(&"--new-project".to_string()));
         assert!(agy_iso.contains(&"--disable-slash-commands".to_string()));
         assert!(agy_iso.contains(&"--sandbox".to_string()));
@@ -841,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_offload_fails_over_agy_to_claude_to_codex_writes_artifact_and_falls_back_on_unknown_flag() {
+    fn cloud_offload_fails_over_agy_to_claude_to_codex_writes_artifact_and_never_drops_a_flag() {
         let s = Scratch::new();
         let repo = s.0.join("src/myrepo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -858,14 +798,14 @@ mod tests {
         // `claude` hits a live rate limit on turn -> fails over live to `codex`.
         let fake_claude = s.0.join("fake-claude");
         write_exec(&fake_claude, "#!/bin/sh\necho 'HTTP 429 rate limit exceeded' >&2\nexit 1\n");
-        // `codex` rejects `--ignore-rules` (simulating an older CLI) -> fallback succeeds and writes `-o <file>`.
+        // `codex` writes `-o <file>`; with a `reject` file beside it, it rejects `--ignore-rules`, as another version might.
         let fake_codex = s.0.join("fake-codex");
         write_exec(
             &fake_codex,
             r##"#!/usr/bin/env python3
 import os, sys
 args = sys.argv[1:]
-if "--ignore-rules" in args:
+if os.path.exists(os.path.join(os.path.dirname(__file__), "reject")):
     sys.stderr.write("error: unexpected argument '--ignore-rules' found\n")
     sys.exit(2)
 out_file = args[args.index("-o") + 1] if "-o" in args else None
@@ -908,7 +848,7 @@ else:
         assert!(dry.dry_run && dry.isolated && dry.runtime == RuntimeKind::Claude, "{dry:?}");
         assert!(!s.0.join("out/spec.md").exists());
 
-        // 2. Live isolated query + `--out` fails over claude (429) -> codex (with flag fallback) and writes artifact cleanly.
+        // 2. Live isolated query + `--out` fails over claude (429) -> codex and writes artifact cleanly.
         let out_file = s.0.join("out/spec.md");
         let res = run_cloud_offload(
             &CloudRequest {
@@ -975,5 +915,20 @@ else:
         let expected_cwd = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
         assert!(repo_res.text.contains(&format!("CWD={}", expected_cwd.display())), "{}", repo_res.text);
         assert!(!repo.join(".lanes").exists() && !repo.join(".codex-session").exists(), "repo must stay spotless");
+
+        // 5. A rejected flag is the answer: the CLI is not run again without it.
+        std::fs::write(s.0.join("reject"), "").unwrap();
+        let request = CloudRequest {
+            prompt: "Fix parser".into(),
+            cwd: Some(repo),
+            input_file: None,
+            out: None,
+            runtime: Some(RuntimeKind::Codex),
+            overwrite: false,
+            dry_run: false,
+            allow_sensitive: false,
+        };
+        let (_, err) = run_cloud_offload(&request, &env, &s.0, &s.0).unwrap_err();
+        assert!(err.contains("unexpected argument '--ignore-rules'"), "{err}");
     }
 }

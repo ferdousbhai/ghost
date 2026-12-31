@@ -390,6 +390,8 @@ fn valid_env_var_name(raw: &str) -> bool {
 struct StoredAccountsDoc {
     api_accounts: Vec<ApiAccount>,
     sub_accounts: Vec<StoredSubAccount>,
+    /// An entry did not read and is not listed here; writing this back would delete it.
+    skipped: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -402,21 +404,31 @@ struct StoredSubAccount {
     plan: Option<String>,
 }
 
-fn read_stored_accounts(env: &Env, home: &Path) -> StoredAccountsDoc {
+fn read_stored_accounts(env: &Env, home: &Path) -> Result<StoredAccountsDoc, String> {
     let path = accounts_file(env, home);
-    let Ok(Some(text)) = read_text(&path) else {
-        return StoredAccountsDoc::default();
+    let Some(text) = read_text(&path).map_err(|e| format!("Cannot read {}: {e}", path.display()))? else {
+        return Ok(StoredAccountsDoc::default());
     };
-    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
-        return StoredAccountsDoc::default();
-    };
+    let parsed: Value = serde_json::from_str(&text).map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
     let mut doc = StoredAccountsDoc::default();
     if let Some(arr) = parsed["apiAccounts"].as_array() {
         for item in arr {
-            let Some(id) = clean_opt_str(&item["id"]).filter(|s| is_valid_account_id(s)) else { continue };
-            let Some(provider) = clean_opt_str(&item["provider"]) else { continue };
-            let Some(protocol) = item["protocol"].as_str().and_then(ApiProtocol::parse) else { continue };
-            let Some(base_url) = clean_opt_str(&item["baseUrl"]).filter(|u| ParsedUrl::parse(u).is_ok()) else { continue };
+            let Some(id) = clean_opt_str(&item["id"]).filter(|s| is_valid_account_id(s)) else {
+                doc.skipped = true;
+                continue;
+            };
+            let Some(provider) = clean_opt_str(&item["provider"]) else {
+                doc.skipped = true;
+                continue;
+            };
+            let Some(protocol) = item["protocol"].as_str().and_then(ApiProtocol::parse) else {
+                doc.skipped = true;
+                continue;
+            };
+            let Some(base_url) = clean_opt_str(&item["baseUrl"]).filter(|u| ParsedUrl::parse(u).is_ok()) else {
+                doc.skipped = true;
+                continue;
+            };
             let label = clean_opt_str(&item["label"]).unwrap_or_else(|| id.clone());
             let default_model = clean_opt_str(&item["defaultModel"]);
             let context = item["context"].as_u64().filter(|n| *n >= 1_024);
@@ -429,9 +441,18 @@ fn read_stored_accounts(env: &Env, home: &Path) -> StoredAccountsDoc {
     }
     if let Some(arr) = parsed["subAccounts"].as_array() {
         for item in arr {
-            let Some(runtime) = item["runtime"].as_str().and_then(RuntimeKind::parse).filter(|r| r.is_cloud()) else { continue };
-            let Some(id) = clean_opt_str(&item["id"]).filter(|s| is_valid_account_id(s)) else { continue };
-            let Some(home_str) = clean_opt_str(&item["home"]) else { continue };
+            let Some(runtime) = item["runtime"].as_str().and_then(RuntimeKind::parse).filter(|r| r.is_cloud()) else {
+                doc.skipped = true;
+                continue;
+            };
+            let Some(id) = clean_opt_str(&item["id"]).filter(|s| is_valid_account_id(s)) else {
+                doc.skipped = true;
+                continue;
+            };
+            let Some(home_str) = clean_opt_str(&item["home"]) else {
+                doc.skipped = true;
+                continue;
+            };
             let label = clean_opt_str(&item["label"]).unwrap_or_else(|| id.clone());
             let email = clean_opt_str(&item["email"]);
             let plan = clean_opt_str(&item["plan"]);
@@ -441,7 +462,21 @@ fn read_stored_accounts(env: &Env, home: &Path) -> StoredAccountsDoc {
             doc.sub_accounts.push(StoredSubAccount { runtime, id, label, home: PathBuf::from(home_str), email, plan });
         }
     }
-    doc
+    Ok(doc)
+}
+
+/// The stored accounts, to be changed and written back; an error when part of the file would be lost by that.
+fn accounts_to_change(env: &Env, home: &Path) -> Result<StoredAccountsDoc, String> {
+    let doc = read_stored_accounts(env, home)?;
+    if doc.skipped {
+        return Err(format!("{} holds an account that does not read. Repair or remove that entry first.", accounts_file(env, home).display()));
+    }
+    Ok(doc)
+}
+
+/// What is wrong with the accounts file, if anything: accounts missing from the lists are in it.
+pub fn accounts_problem(env: &Env, home: &Path) -> Option<String> {
+    accounts_to_change(env, home).err()
 }
 
 fn write_stored_accounts(env: &Env, home: &Path, doc: &StoredAccountsDoc) -> Result<(), String> {
@@ -499,7 +534,7 @@ fn write_stored_accounts(env: &Env, home: &Path, doc: &StoredAccountsDoc) -> Res
 
 /// List all configured pure-Rust API-key accounts.
 pub fn list_api_accounts(env: &Env, home: &Path) -> Vec<ApiAccount> {
-    read_stored_accounts(env, home).api_accounts
+    read_stored_accounts(env, home).unwrap_or_default().api_accounts
 }
 
 /// Look up one configured API-key account by id.
@@ -566,7 +601,7 @@ pub fn save_api_account(env: &Env, home: &Path, input: SaveApiAccountInput) -> R
         }
     };
 
-    let mut doc = read_stored_accounts(env, home);
+    let mut doc = accounts_to_change(env, home)?;
     let id = match input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => {
             if !is_valid_account_id(explicit) {
@@ -658,7 +693,7 @@ pub fn remove_api_account(env: &Env, home: &Path, id: &str) -> Result<bool, Stri
         return Err(format!("Invalid account id \"{id}\"."));
     }
     let _guard = ACCOUNTS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut doc = read_stored_accounts(env, home);
+    let mut doc = accounts_to_change(env, home)?;
     let before = doc.api_accounts.len();
     doc.api_accounts.retain(|a| a.id != id);
     let key_path = api_key_file(env, home, id);
@@ -693,7 +728,7 @@ pub fn save_ghost_sub_account(env: &Env, home: &Path, input: SaveSubAccountInput
         return Err(format!("Invalid account id \"{id}\"."));
     }
     let _guard = ACCOUNTS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut doc = read_stored_accounts(env, home);
+    let mut doc = accounts_to_change(env, home)?;
     let clean_label = if label.trim().is_empty() { id.to_string() } else { label.trim().chars().take(64).collect() };
     let record = StoredSubAccount {
         runtime,
@@ -728,7 +763,7 @@ pub fn remove_ghost_sub_account(env: &Env, home: &Path, runtime: RuntimeKind, id
         return Err(format!("Invalid account id \"{id}\"."));
     }
     let _guard = ACCOUNTS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut doc = read_stored_accounts(env, home);
+    let mut doc = accounts_to_change(env, home)?;
     let Some(pos) = doc.sub_accounts.iter().position(|s| s.runtime == runtime && s.id == id) else {
         return Ok(false);
     };
@@ -834,7 +869,7 @@ pub fn list_sub_accounts(env: &Env, home: &Path, runtime: RuntimeKind) -> Vec<Su
         return Vec::new();
     }
     let mut accounts = omarchy_sub_accounts(env, home, runtime);
-    let stored = read_stored_accounts(env, home);
+    let stored = read_stored_accounts(env, home).unwrap_or_default();
     if accounts.is_empty() {
         // Check Omarchy usage file for an account name (e.g. `agy.json`'s `accountName`).
         let usage_path = base_dir(env, Base::State, home)
@@ -1071,5 +1106,22 @@ mod tests {
         assert!(remove_api_account(&env, &s.0, &saved.id).unwrap());
         assert!(!key_path.exists());
         assert!(list_api_accounts(&env, &s.0).is_empty());
+    }
+
+    #[test]
+    fn an_accounts_file_that_does_not_read_is_never_written_over() {
+        let s = Scratch::new();
+        let env = Env::from([("XDG_CONFIG_HOME".to_string(), s.0.join("config").to_string_lossy().into_owned())]);
+        let path = accounts_file(&env, &s.0);
+        ensure_private_dir(path.parent().unwrap()).unwrap();
+        for bad in ["{ cut", r#"{"apiAccounts":[{"id":"later","provider":"x","protocol":"not-yet-known","baseUrl":"https://example.com"}]}"#] {
+            std::fs::write(&path, bad).unwrap();
+            let sub = SaveSubAccountInput { runtime: RuntimeKind::Claude, id: "work", label: "", account_home: &s.0, email: None, plan: None };
+            assert!(save_ghost_sub_account(&env, &s.0, sub).is_err());
+            assert!(remove_api_account(&env, &s.0, "other").is_err());
+            assert!(remove_ghost_sub_account(&env, &s.0, RuntimeKind::Claude, "other").is_err());
+            assert!(accounts_problem(&env, &s.0).is_some());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
     }
 }

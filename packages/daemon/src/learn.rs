@@ -577,6 +577,8 @@ pub struct AuditSummary {
     pub ghost_lanes_total: usize,
     pub pending_overrides_total: usize,
     pub decision_flywheel_ready: bool,
+    /// Override sources that could not be read; the counts leave them out.
+    pub unavailable: Vec<String>,
 }
 
 impl AuditSummary {
@@ -589,6 +591,7 @@ impl AuditSummary {
             "ghostLanesTotal": self.ghost_lanes_total,
             "pendingOverridesTotal": self.pending_overrides_total,
             "decisionFlywheelReady": self.decision_flywheel_ready,
+            "unavailable": self.unavailable,
         })
     }
 }
@@ -753,6 +756,9 @@ impl LearnReport {
             "Overrides: {}/{} pending (for-you: {}, ghost lanes: {}) — {readiness}\n",
             self.audit.pending_overrides_total, self.audit.threshold, self.audit.for_you_overrides, self.audit.ghost_lanes_overrides,
         ));
+        for missing in &self.audit.unavailable {
+            out.push_str(&format!("Overrides not counted: {missing}\n"));
+        }
         if !self.rejected_rules.is_empty() {
             out.push_str(&format!("Rejected rules: {} stored\n", self.rejected_rules.len()));
         }
@@ -810,9 +816,9 @@ pub fn normalize_rule(rule: &str) -> String {
     text::clean_line(trimmed, usize::MAX)
 }
 
-pub fn load_rejected_rules(path: &Path) -> Vec<RejectedRule> {
-    let Ok(Some(raw)) = read_state_text(path) else {
-        return Vec::new();
+pub fn load_rejected_rules(path: &Path) -> Result<Vec<RejectedRule>, String> {
+    let Some(raw) = read_state_text(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))? else {
+        return Ok(Vec::new());
     };
     let mut seen = HashSet::new();
     let mut rules = Vec::new();
@@ -841,11 +847,11 @@ pub fn load_rejected_rules(path: &Path) -> Vec<RejectedRule> {
         let recorded_at = obj.get("recordedAt").or_else(|| obj.get("recorded_at")).and_then(Value::as_str).unwrap_or("").to_string();
         rules.push(RejectedRule { recorded_at, rule: rule.to_string(), normalized });
     }
-    rules
+    Ok(rules)
 }
 
 pub fn record_rejected_rules(path: &Path, raw_rules: &[String], now_ms: i64) -> Result<RejectReport, String> {
-    let mut existing = load_rejected_rules(path);
+    let mut existing = load_rejected_rules(path)?;
     let mut seen: HashSet<String> = existing.iter().map(|r| r.normalized.clone()).collect();
     let mut recorded = Vec::new();
     let mut skipped_duplicates = Vec::new();
@@ -921,11 +927,11 @@ struct LearnCursor {
     files: BTreeMap<String, FileCursor>,
 }
 
-fn load_cursor(path: &Path) -> Option<LearnCursor> {
-    let raw = read_text(path).ok().flatten()?;
-    let Value::Object(obj) = serde_json::from_str::<Value>(&raw).ok()? else {
-        return None;
-    };
+/// Where the last run ended; an error when that is written but does not read, as a guess would skip turns.
+fn load_cursor(path: &Path) -> Result<Option<LearnCursor>, String> {
+    let wrong = |why: String| format!("Cannot read {}: {why}. Move it away to look back over the default window.", path.display());
+    let Some(raw) = read_text(path).map_err(|e| wrong(e.to_string()))? else { return Ok(None) };
+    let obj = serde_json::from_str::<Map<String, Value>>(&raw).map_err(|e| wrong(e.to_string()))?;
     let last_run_ms = obj.get("lastRunAt").or_else(|| obj.get("last_run_at")).and_then(parse_timestamp_value);
     let mut files = BTreeMap::new();
     if let Some(map) = obj.get("files").and_then(Value::as_object) {
@@ -935,7 +941,7 @@ fn load_cursor(path: &Path) -> Option<LearnCursor> {
             }
         }
     }
-    Some(LearnCursor { last_run_ms, files })
+    Ok(Some(LearnCursor { last_run_ms, files }))
 }
 
 fn save_cursor(path: &Path, now_ms: i64, files: BTreeMap<String, FileCursor>) -> Result<(), String> {
@@ -1626,9 +1632,9 @@ fn scan_ghost_decisions(path: &Path, since_ms: i64) -> (usize, Vec<RepeatedDecis
 
 // ── Source 3: Override counts (Ghost lanes_audit + For you decision_audit) ──
 
-fn scan_ghost_lanes_audit(path: &Path, since_ms: i64) -> (usize, usize) {
-    let Ok(Some(raw)) = read_state_text(path) else {
-        return (0, 0);
+fn scan_ghost_lanes_audit(path: &Path, since_ms: i64) -> Result<(usize, usize), String> {
+    let Some(raw) = read_state_text(path).map_err(|e| format!("cannot read {}: {e}", path.display()))? else {
+        return Ok((0, 0));
     };
     let mut total = 0usize;
     let mut overrides = 0usize;
@@ -1659,7 +1665,7 @@ fn scan_ghost_lanes_audit(path: &Path, since_ms: i64) -> (usize, usize) {
         }
         overrides += 1;
     }
-    (total, overrides)
+    Ok((total, overrides))
 }
 
 fn is_for_you_override(obj: &Map<String, Value>) -> bool {
@@ -1672,14 +1678,15 @@ fn is_for_you_override(obj: &Map<String, Value>) -> bool {
     obj.get("kept").and_then(Value::as_bool) == Some(true) && outcome != "done"
 }
 
-fn scan_for_you_audit(data_dir: &Path, since_ms: i64) -> (usize, usize) {
+fn scan_for_you_audit(data_dir: &Path, since_ms: i64) -> Result<(usize, usize), String> {
     let db_path = data_dir.join(FOR_YOU_STATE_SQLITE_FILENAME);
     if !db_path.is_file() {
-        return (0, 0);
+        // No data at all: For you is not used here. Data without the database is an older for-you's.
+        let used = std::fs::read_dir(data_dir).is_ok_and(|mut entries| entries.next().is_some());
+        return if used { Err(format!("{} is missing", db_path.display())) } else { Ok((0, 0)) };
     }
-    let Ok(rows) = crate::archive_index::query_readonly_text_column(&db_path, "SELECT json FROM decision_audit ORDER BY seq ASC") else {
-        return (0, 0);
-    };
+    let rows = crate::archive_index::query_readonly_text_column(&db_path, "SELECT json FROM decision_audit ORDER BY seq ASC")
+        .map_err(|e| format!("cannot read {}: {e}", db_path.display()))?;
 
     let mut total = 0usize;
     let mut overrides = 0usize;
@@ -1707,7 +1714,7 @@ fn scan_for_you_audit(data_dir: &Path, since_ms: i64) -> (usize, usize) {
         }
         overrides += 1;
     }
-    (total, overrides)
+    Ok((total, overrides))
 }
 
 // ── Shared coding-agent file prep & signal emission ─────────────────────
@@ -2415,7 +2422,7 @@ fn scan_codex_file(
 pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnReport, String> {
     let started = Instant::now();
     let cursor_path = paths.cursor_file();
-    let cursor = load_cursor(&cursor_path);
+    let cursor = load_cursor(&cursor_path)?;
     let cursor_files = cursor.as_ref().map(|c| c.files.clone()).unwrap_or_default();
 
     let (effective_since_ms, use_cursor_offset) = match options.since_ms {
@@ -2448,8 +2455,16 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
     sources.ghost.decisions_new = decisions_new;
 
     // 3. Override counts (Ghost lanes_audit + For you state.sqlite decision_audit)
-    let (ghost_lanes_total, ghost_lanes_overrides) = scan_ghost_lanes_audit(&paths.ghost_data_dir.join(LANES_AUDIT_FILENAME), effective_since_ms);
-    let (for_you_total, for_you_overrides) = scan_for_you_audit(&paths.for_you_data_dir, effective_since_ms);
+    let mut unavailable = Vec::new();
+    let mut counted = |scan: Result<(usize, usize), String>| {
+        scan.unwrap_or_else(|error| {
+            unavailable.push(error);
+            (0, 0)
+        })
+    };
+    let (ghost_lanes_total, ghost_lanes_overrides) =
+        counted(scan_ghost_lanes_audit(&paths.ghost_data_dir.join(LANES_AUDIT_FILENAME), effective_since_ms));
+    let (for_you_total, for_you_overrides) = counted(scan_for_you_audit(&paths.for_you_data_dir, effective_since_ms));
     let pending_overrides_total = for_you_overrides + ghost_lanes_overrides;
     let audit = AuditSummary {
         threshold: OVERRIDE_THRESHOLD,
@@ -2459,6 +2474,7 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
         ghost_lanes_total,
         pending_overrides_total,
         decision_flywheel_ready: pending_overrides_total >= OVERRIDE_THRESHOLD,
+        unavailable,
     };
 
     // 4. Optional local coding-agent logs (silently skipped if absent)
@@ -2496,14 +2512,18 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
     }
     signals.sort_by(|a, b| a.ts_ms.cmp(&b.ts_ms).then_with(|| a.source.cmp(b.source)).then_with(|| a.session_id.cmp(&b.session_id)));
 
+    let rejected_rules = load_rejected_rules(&paths.rejected_rules_file())?;
     let cursor_written = if options.advance {
+        // Past the cursor they would never be counted.
+        if !audit.unavailable.is_empty() {
+            return Err(format!("Cursor not advanced, overrides were not counted: {}", audit.unavailable.join("; ")));
+        }
         save_cursor(&cursor_path, options.now_ms, new_cursor_files)?;
         true
     } else {
         false
     };
 
-    let rejected_rules = load_rejected_rules(&paths.rejected_rules_file());
     let world_signals = world_miner.finish(&paths.ghost_data_dir.join(WORLD_DIRNAME), options.now_ms, sources.ghost.turns_examined);
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -2814,6 +2834,18 @@ mod tests {
     }
 
     #[test]
+    fn a_cursor_or_rejected_rules_that_do_not_read_are_an_error_and_stay_as_they_were() {
+        let s = Scratch::new();
+        s.write(&s.paths.cursor_file(), "{ cut");
+        assert!(run_learn(&s.paths, &LearnOptions { advance: true, ..opts(base_now()) }).is_err());
+        assert_eq!(std::fs::read_to_string(s.paths.cursor_file()).unwrap(), "{ cut");
+        let rules = s.paths.rejected_rules_file();
+        std::fs::write(&rules, [0xff, 0xfe]).unwrap();
+        assert!(record_rejected_rules(&rules, &["Be brief".to_string()], base_now()).is_err());
+        assert_eq!(std::fs::read(&rules).unwrap(), [0xff, 0xfe]);
+    }
+
+    #[test]
     fn computes_override_totals_and_decision_flywheel_ready_threshold() {
         let s = Scratch::new();
         let lanes_path = s.paths.ghost_data_dir.join(LANES_AUDIT_FILENAME);
@@ -2861,6 +2893,15 @@ mod tests {
             }
             crate::archive_index::write_test_sqlite(&sqlite_path, &sql).unwrap();
         };
+        // An older for-you's data, or a database that does not read, is said, and the cursor stays.
+        for (name, body) in [("decision_audit.jsonl", "{}"), (FOR_YOU_STATE_SQLITE_FILENAME, "not a database")] {
+            s.write(&s.paths.for_you_data_dir.join(name), body);
+            let blind = run_learn(&s.paths, &opts(base_now())).unwrap();
+            assert_eq!((blind.audit.unavailable.len(), blind.audit.pending_overrides_total), (1, 5), "{name}");
+            assert!(blind.render_human().contains("Overrides not counted: "));
+            assert!(run_learn(&s.paths, &LearnOptions { advance: true, ..opts(base_now()) }).is_err());
+            assert!(!s.paths.cursor_file().exists());
+        }
         write_fy_sqlite(&fy_lines);
 
         let below = run_learn(&s.paths, &opts(base_now())).unwrap();

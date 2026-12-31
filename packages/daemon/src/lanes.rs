@@ -890,6 +890,8 @@ pub struct LaneStore {
     lanes: Vec<LaneRecord>,
     loaded_dir: Option<PathBuf>,
     next_seq: u64,
+    /// Why the sidecar could not be read. Until it can, no turn starts and nothing is written over it.
+    unreadable: Option<String>,
 }
 
 impl LaneStore {
@@ -915,41 +917,76 @@ impl LaneStore {
         }
         self.lanes.clear();
         self.next_seq = 1;
-        self.loaded_dir = Some(dir.to_path_buf());
-        let Ok(Some(text)) = crate::private_file::read_text(&Self::sidecar_path(dir)) else { return };
-        let Ok(parsed) = serde_json::from_str::<Value>(&text) else { return };
-        if let Some(seq) = parsed.get("nextSeq").and_then(Value::as_u64) {
-            self.next_seq = seq.max(1);
-        }
-        if let Some(arr) = parsed.get("lanes").and_then(Value::as_array) {
-            for item in arr {
-                if let Some(rec) = LaneRecord::from_json(item) {
-                    if let Some(n) = rec.id.strip_prefix('l').and_then(|s| s.parse::<u64>().ok()) {
-                        self.next_seq = self.next_seq.max(n);
-                    }
-                    self.lanes.push(rec);
-                }
+        self.loaded_dir = None;
+        self.unreadable = None;
+        match Self::read_sidecar(&Self::sidecar_path(dir)) {
+            Ok((lanes, next_seq)) => {
+                self.lanes = lanes;
+                self.next_seq = next_seq;
+                self.loaded_dir = Some(dir.to_path_buf());
             }
+            Err(error) => self.unreadable = Some(error),
         }
         let empty = HashSet::new();
         self.trim_storage(&empty, None);
     }
 
+    /// The stored lanes and the newest lane number. A file, lane or route that does not read is an error: taken
+    /// as absent it would lose which threads must stay local.
+    fn read_sidecar(path: &Path) -> Result<(Vec<LaneRecord>, u64), String> {
+        let wrong = |why: &str| {
+            format!("Cannot tell which threads are local-only: {} {why}. Repair it, or move it away to forget those marks.", path.display())
+        };
+        let Some(text) = crate::private_file::read_text(path).map_err(|error| wrong(&format!("does not read ({error})")))? else {
+            return Ok((Vec::new(), 1));
+        };
+        let parsed: Value = serde_json::from_str(&text).map_err(|error| wrong(&format!("is not valid JSON ({error})")))?;
+        let mut next_seq = parsed.get("nextSeq").and_then(Value::as_u64).unwrap_or(1).max(1);
+        let mut lanes = Vec::new();
+        for item in parsed.get("lanes").and_then(Value::as_array).ok_or_else(|| wrong("names no lanes"))? {
+            let rec = LaneRecord::from_json(item)
+                .filter(|rec| rec.route.is_some() || item.get("route").is_none_or(Value::is_null))
+                .ok_or_else(|| wrong("holds a lane that does not read"))?;
+            if let Some(n) = rec.id.strip_prefix('l').and_then(|s| s.parse::<u64>().ok()) {
+                next_seq = next_seq.max(n);
+            }
+            lanes.push(rec);
+        }
+        Ok((lanes, next_seq))
+    }
+
+    /// An error when what is stored for `dir` cannot be read, so no route is chosen without it.
+    pub fn check(&mut self, dir: &Path) -> Result<(), String> {
+        self.load_if_needed(dir);
+        self.unreadable.clone().map_or(Ok(()), Err)
+    }
+
     fn save(&self, dir: &Path) {
+        if let Err(error) = self.try_save(dir) {
+            eprintln!("ghostd: {error}");
+        }
+    }
+
+    fn try_save(&self, dir: &Path) -> Result<(), String> {
+        if let Some(error) = &self.unreadable {
+            return Err(error.clone());
+        }
         if !dir.exists() {
-            return;
+            return Ok(());
         }
         let body = json!({
             "nextSeq": self.next_seq,
             "lanes": self.lanes.iter().map(LaneRecord::to_json).collect::<Vec<_>>(),
         });
-        let _ = crate::private_file::write_json_atomic(&Self::sidecar_path(dir), &body);
+        let path = Self::sidecar_path(dir);
+        crate::private_file::write_json_atomic(&path, &body).map_err(|error| format!("Cannot save the threads in {}: {error}", path.display()))
     }
 
     pub fn clear(&mut self) {
         self.lanes.clear();
         self.loaded_dir = None;
         self.next_seq = 1;
+        self.unreadable = None;
     }
 
     /// Allocate the next unique lane id (`"l2"`, `"l3"`, ...; avoids existing & active ids).
@@ -965,8 +1002,17 @@ impl LaneStore {
         }
     }
 
-    /// Record the start of a user message on `lane`. Never evicts any lane in `running_ids`.
-    pub fn observe_start(&mut self, dir: &Path, lane: &str, user_text: &str, route: RoutePreference, running_ids: &HashSet<String>, now_ms: i64) {
+    /// Record the start of a user message on `lane`. Never evicts any lane in `running_ids`. An error when the
+    /// lane's route was not kept, so the turn is not run on a mark a restart would lose.
+    pub fn observe_start(
+        &mut self,
+        dir: &Path,
+        lane: &str,
+        user_text: &str,
+        route: RoutePreference,
+        running_ids: &HashSet<String>,
+        now_ms: i64,
+    ) -> Result<(), String> {
         self.load_if_needed(dir);
         let user_summary = compact_text(user_text, LAST_USER_MAX);
         let recorded_route = (route != RoutePreference::Auto).then_some(route);
@@ -1004,7 +1050,7 @@ impl LaneStore {
             });
         }
         self.trim_storage(running_ids, Some(lane));
-        self.save(dir);
+        self.try_save(dir)
     }
 
     /// Record the assistant's reply summary for `lane`.
@@ -2165,11 +2211,11 @@ mod tests {
 
         let mut store = LaneStore::default();
         let empty = HashSet::new();
-        store.observe_start(&dir, "main", "Refactor auth middleware", RoutePreference::Cloud, &empty, 1_000_000);
+        store.observe_start(&dir, "main", "Refactor auth middleware", RoutePreference::Cloud, &empty, 1_000_000).unwrap();
         store.observe_finish(&dir, "main", "Updated auth.rs and tests pass.", 1_010_000);
         let id2 = store.next_lane_id(&dir, &empty);
         assert_eq!(id2, "l2");
-        store.observe_start(&dir, &id2, "When is my flight to Tokyo?", RoutePreference::Local, &empty, 1_020_000);
+        store.observe_start(&dir, &id2, "When is my flight to Tokyo?", RoutePreference::Local, &empty, 1_020_000).unwrap();
         store.observe_finish(&dir, &id2, "ANA NH848 tomorrow 10:15 AM from SFO.", 1_025_000);
 
         // Reload from disk in a fresh store to prove persistence across restarts.
@@ -2188,7 +2234,7 @@ mod tests {
 
         // A brand-new non-Local parallel lane (`l3`) immediately sees existing open Cloud/Auto threads (`main`),
         // while withholding private `Local` lanes (`l2`).
-        store.observe_start(&dir, "l3", "Did the build pass?", RoutePreference::Auto, &empty, 1_028_000);
+        store.observe_start(&dir, "l3", "Did the build pass?", RoutePreference::Auto, &empty, 1_028_000).unwrap();
         let l3_ctx = store.parallel_threads_context(&dir, "l3", RoutePreference::Auto, &[], 1_028_000).unwrap();
         assert!(l3_ctx.contains("<parallel-threads>") && l3_ctx.contains("lane `l3`"), "{l3_ctx}");
         assert!(l3_ctx.contains("ghost show --lane <id>"), "{l3_ctx}");
@@ -2246,7 +2292,7 @@ mod tests {
         // Closed lanes never evict open lanes even when many threads are closed.
         for i in 0..30 {
             let cid = reloaded.next_lane_id(&dir, &empty);
-            reloaded.observe_start(&dir, &cid, &format!("Closed #{i}"), RoutePreference::Auto, &empty, days_later + i * 1000);
+            reloaded.observe_start(&dir, &cid, &format!("Closed #{i}"), RoutePreference::Auto, &empty, days_later + i * 1000).unwrap();
             reloaded.close_lane(&dir, &cid);
         }
         let open_ids: Vec<String> = reloaded.open_lanes(&dir, &empty).into_iter().map(|r| r.id).collect();
@@ -2643,7 +2689,7 @@ mod tests {
         let mut store = LaneStore::default();
         let empty = HashSet::new();
         let t0 = 100_000_000_i64;
-        store.observe_start(&dir, "main", "All set thread", RoutePreference::Local, &empty, t0);
+        store.observe_start(&dir, "main", "All set thread", RoutePreference::Local, &empty, t0).unwrap();
         assert!(store.claim_closure_check(&dir, "main").is_some());
         assert!(store.claim_closure_check(&dir, "main").is_none());
         assert!(store.mark_done_on_read(&dir, "main", t0, true));
@@ -2687,5 +2733,29 @@ mod tests {
         let cloud = q["route"]["criteria"]["cloud"].as_str().unwrap();
         assert!(cloud.contains("polished non-private artifacts"), "{cloud}");
         assert!(instr.contains("mixes private personal data") && instr.contains("artifact writing"), "{instr}");
+    }
+
+    #[test]
+    fn a_sidecar_that_does_not_read_stops_the_turn_and_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("ghost-lanes-unreadable-{}", crate::random::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = LaneStore::sidecar_path(&dir);
+        let empty = HashSet::new();
+        let mut store = LaneStore::default();
+        store.observe_start(&dir, "main", "My diagnosis", RoutePreference::Local, &empty, 1).unwrap();
+        let good = std::fs::read_to_string(&path).unwrap();
+        for bad in ["{ cut".to_string(), "{}".to_string(), good.replace("\"local\"", "\"lokal\""), good.replace("\"main\"", "\"\"")] {
+            assert_ne!(bad, good);
+            std::fs::write(&path, &bad).unwrap();
+            let mut store = LaneStore::default();
+            assert!(store.check(&dir).is_err(), "{bad}");
+            assert!(store.observe_start(&dir, "main", "Go on", RoutePreference::Auto, &empty, 2).is_err());
+            store.close_lane(&dir, "main");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+            // Repaired, it is read again without a restart.
+            std::fs::write(&path, &good).unwrap();
+            assert_eq!((store.check(&dir), store.lane_route(&dir, "main")), (Ok(()), Some(RoutePreference::Local)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

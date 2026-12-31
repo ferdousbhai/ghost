@@ -158,9 +158,7 @@ public final class GhostViewModel: ObservableObject {
                 self.latestSources = lastSources
             }
         }
-        if let fy {
-            self.forYou = fy
-        }
+        self.forYou = fy ?? ForYouSnapshot(unavailable: true)
     }
 
     public func selectLane(_ lane: String) {
@@ -423,9 +421,7 @@ public final class GhostViewModel: ObservableObject {
     public func refreshForYou(force: Bool = true) {
         guard let client else { return }
         Task {
-            if let snapshot = try? await client.fetchForYou(refresh: force) {
-                self.forYou = snapshot
-            }
+            self.forYou = (try? await client.fetchForYou(refresh: force)) ?? ForYouSnapshot(unavailable: true)
         }
     }
 

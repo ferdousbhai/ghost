@@ -173,6 +173,15 @@ fn devices_are_kept_privately_replaced_by_endpoint_and_dropped_when_their_servic
 
     assert_eq!(push.unsubscribe("https://fcm.googleapis.com/fcm/send/nobody"), Ok(false));
     assert_eq!(push.unsubscribe("https://fcm.googleapis.com/fcm/send/down"), Ok(true));
+
+    // A file that does not read is an error, not "no devices", and a new device does not replace it.
+    let good = std::fs::read_to_string(&path).unwrap();
+    for bad in ["{ cut", "{}"] {
+        std::fs::write(&path, bad).unwrap();
+        assert!(push.subscribe(subscription("https://fcm.googleapis.com/fcm/send/tablet")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+    }
+    std::fs::write(&path, good).unwrap();
     assert_eq!(push.unsubscribe("https://fcm.googleapis.com/fcm/send/phone"), Ok(true));
     assert!(!path.exists());
 }

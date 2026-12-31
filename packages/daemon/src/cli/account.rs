@@ -3,7 +3,7 @@
 use super::output::{Rendered, table};
 use super::{CliError, Context, EXIT_SUCCESS};
 use crate::accounts::{
-    API_PRESETS, ApiAccount, ApiProtocol, SaveApiAccountInput, SaveSubAccountInput, api_preset, find_api_account, find_sub_account,
+    API_PRESETS, ApiAccount, ApiProtocol, SaveApiAccountInput, SaveSubAccountInput, accounts_problem, api_preset, find_api_account, find_sub_account,
     is_valid_account_id, list_api_accounts, list_sub_accounts, prepare_ghost_sub_home, remove_api_account, remove_ghost_sub_account, resolve_api_key,
     save_api_account, save_ghost_sub_account, slugify_account_id,
 };
@@ -148,6 +148,9 @@ fn account_list(ctx: &mut Context) -> Result<i32, CliError> {
             json!({ "accounts": items })
         }
     };
+    if let Some(problem) = accounts_problem(ctx.runtime.env, ctx.runtime.home) {
+        let _ = writeln!(ctx.runtime.stderr, "ghost: {problem} Accounts in it are missing here.");
+    }
     ctx.emit(&body, || {
         let list = body["accounts"].as_array().map(Vec::as_slice).unwrap_or_default();
         if list.is_empty() {
