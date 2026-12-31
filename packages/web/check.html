@@ -44,7 +44,7 @@ for (const name of scripts) document.write(`<script type="module" src="public/js
 </script>
 <script type="module">
 import { authNoticeFromHash, billingNoticeFromHash, computeShortfallDollars, formatUsd, isTrainHash, previewQuote } from "./public/js/account.js";
-import { createDraftStore, createScrollGesture, fillGhost, formatModelBadge, wireCopyButton, wireJumpButton } from "./public/js/app.js";
+import { createDraftStore, createScrollGesture, fillGhost, formatModelBadge, openThreadsOf, wireCopyButton, wireJumpButton } from "./public/js/app.js";
 import { renderMarkdown } from "./public/js/markdown.js";
 import {
   collectWithdrawn, createErrorCollector, createSseWatcher, makeRequestId,
@@ -986,6 +986,30 @@ try {
   equal(sentPayloads.at(-1).errors[0].frame, "https://summonghost.com/js/app.js:9:2", "fallback ErrorEvent builds frame from filename:lineno:colno");
   await Promise.resolve();
   collector.dispose();
+
+  // Multi-thread pill ordering prioritizes asking -> unread -> active -> open and deduplicates by lane id.
+  const threads = openThreadsOf({
+    activeLanes: [
+      { lane: "l2", asked: "Refactor auth", doing: "Running tests", question: null },
+      { lane: "l3", asked: "Send from my Bali WhatsApp message now", question: { id: "q1", text: "Send?" } },
+    ],
+    unreadLanes: [{ lane: "main", title: "Daily review" }],
+    openLanes: [
+      { lane: "main", title: "Daily review", unread: true },
+      { lane: "l4", title: "Weekend hike", unread: false },
+    ],
+  });
+  same(
+    threads,
+    [
+      { lane: "l3", label: "Send from my Bali WhatsA…", working: false, urgent: true },
+      { lane: "main", label: "Daily review", working: false, urgent: true },
+      { lane: "l2", label: "Refactor auth", working: true, urgent: false },
+      { lane: "l4", label: "Weekend hike", working: false, urgent: false },
+    ],
+    "openThreadsOf ordering and truncation",
+  );
+  same(openThreadsOf(null), [], "openThreadsOf null");
 } catch (error) {
   failures.push(`web-ux: ${error.message}`);
 }

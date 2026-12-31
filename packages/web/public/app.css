@@ -180,6 +180,25 @@ main > * { max-width: 46rem; margin-inline: auto; }
 @keyframes float { 50% { transform: translateY(-5px); } }
 @media (prefers-reduced-motion: reduce) { .empty .glyph { animation: none; } }
 
+.lanes { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; padding: .45rem .9rem; border-bottom: 1px solid var(--line); background: var(--deep); }
+.lanes[hidden] { display: none; }
+.lane-pill, .lane-new {
+  display: inline-flex; align-items: center; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--dim); font-family: var(--mono); font-size: .74rem;
+  transition: border-color .14s, color .14s, background .14s;
+}
+.lane-pill:hover, .lane-new:hover { color: var(--strong); border-color: var(--faint); }
+.lane-pill.active, .lane-new.active { color: var(--strong); border-color: var(--amber); background: var(--amber-soft); }
+.lane-tab { display: inline-flex; align-items: center; gap: .35rem; padding: .2rem .45rem .2rem .65rem; color: inherit; max-width: 13rem; }
+.lane-pill.solo .lane-tab { padding-right: .65rem; }
+.lane-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lane-close { padding: .2rem .55rem .2rem .25rem; color: var(--faint); border-radius: 0 999px 999px 0; line-height: 1; }
+.lane-close:hover { color: var(--strong); }
+.lane-new { padding: .2rem .55rem; font-weight: 600; }
+.lane-dot { width: .42rem; height: .42rem; border-radius: 50%; background: var(--faint); flex: none; }
+.lane-dot.working { background: var(--amber); }
+.lane-dot.urgent { background: var(--rose); }
+
 .msg { width: auto; max-width: min(88%, 40rem); padding: .5rem .8rem; border: 1px solid var(--line); overflow-wrap: anywhere; }
 /* Guard off-screen skipping to browsers with scroll anchoring + clip-margin (avoids WebKit bug 321501). */
 @supports (overflow-anchor: auto) and (overflow-clip-margin: 1px) {

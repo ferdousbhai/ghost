@@ -79,8 +79,10 @@ pub(crate) struct FakeTurn {
     pub(crate) events: Vec<PassEvent>,
     /// Fail the pass after its events, with this message.
     pub(crate) fail: Option<String>,
-    /// Hold the turn until this is released, or the turn is stopped.
+    /// Hold the turn before its events until released, or the turn is stopped.
     pub(crate) gate: Option<Gate>,
+    /// Hold the turn after emitting `events` so in-flight `said`/`parts`/`doing` stay observable while running.
+    pub(crate) after_events_gate: Option<Gate>,
     /// Put this live ACP `ask_question` elicitation to the owner mid-turn and wait for their reply.
     pub(crate) elicit: Option<crate::turn::OwnerQuestion>,
     /// Optional sink capturing the [`ElicitationReply`] returned to this pass.
@@ -217,6 +219,9 @@ impl Answerer for Fake {
         }
         for event in turn.events {
             on_event(event);
+        }
+        if let Some(gate) = &turn.after_events_gate {
+            gate.hold(&input.abort)?;
         }
         for text in sent {
             on_event(PassEvent::Taken(text));

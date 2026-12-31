@@ -212,11 +212,11 @@ fn commands() -> Vec<Command> {
     vec![
         command(
             "say",
-            "say [text] [--lane <id>] [--follow-up] [--steer] [--aside] [--json] [-q]",
+            "say [text] [--lane <id>] [--follow-up] [--steer] [--no-wait] [--aside] [--json] [-q]",
             "Send a turn, target a thread with --lane, queue a follow-up, steer one into the running turn, or ask a parallel aside.",
             "ghost say \"What is on today?\"",
             (0, usize::MAX),
-            &["follow-up", "steer", "aside"],
+            &["follow-up", "steer", "no-wait", "aside"],
             &["lane"],
             say::say_command as Run,
         ),
@@ -232,11 +232,11 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "lane",
-            "lane [list [--all | --closed] | close <id> [--reopen | --no-handoff]] [--json] [-q]",
+            "lane [list [--all | --closed] | close <id> [--stop] [--reopen | --no-handoff]] [--json] [-q]",
             "List working, open, or closed threads, or close/reopen one (runs decision-gated handoff on close unless --no-handoff).",
             "ghost lane list",
             (0, 2),
-            &["all", "closed", "reopen", "no-handoff"],
+            &["all", "closed", "reopen", "no-handoff", "stop"],
             none,
             commands::lane_command,
         ),

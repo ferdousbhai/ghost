@@ -1135,7 +1135,7 @@ pub struct Bar {
     layout: fixed_width::FixedWidthLayout,
     panel: gtk::Box,
     /// Compact pill switcher at the top of the panel when 2+ parallel lanes have unread replies, questions, or live work.
-    lane_tabs: gtk::Box,
+    lane_tabs: gtk::FlowBox,
     lane_tabs_shown: RefCell<Vec<LaneTab>>,
     asked_scroll: gtk::ScrolledWindow,
     asked: gtk::Label,
@@ -1748,9 +1748,15 @@ impl Bar {
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 8);
         panel.add_css_class("bar-panel");
         panel.set_visible(false);
-        let lane_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        lane_tabs.add_css_class("bar-lanes");
-        lane_tabs.set_visible(false);
+        let lane_tabs = gtk::FlowBox::builder()
+            .css_classes(["bar-lanes"])
+            .selection_mode(gtk::SelectionMode::None)
+            .homogeneous(false)
+            .column_spacing(6)
+            .row_spacing(4)
+            .max_children_per_line(8)
+            .visible(false)
+            .build();
         let (asked, status) = (line("bar-asked"), line("bar-status"));
         let asked_scroll = scrolled(&asked, true);
         asked_scroll.set_max_content_height(ASKED_MAX);
@@ -2368,13 +2374,19 @@ impl Bar {
                 gdk::Key::s | gdk::Key::S if alt && !control && !shift && !super_mod && this.entry.get_visible() && this.capture_button.is_some() => {
                     this.capture_screen_attachment()
                 }
-                // Ctrl+Tab / Ctrl+Shift+Tab and Alt+Up / Alt+Down rotate across open/active conversation threads.
-                gdk::Key::Tab if control && !other && !this.has_question() => this.rotate_lane(if shift { -1 } else { 1 }),
-                gdk::Key::ISO_Left_Tab if control && !other && !this.has_question() => this.rotate_lane(-1),
-                gdk::Key::Up if alt && !control && !shift && !super_mod && !this.has_question() => this.rotate_lane(-1),
-                gdk::Key::Down if alt && !control && !shift && !super_mod && !this.has_question() => this.rotate_lane(1),
-                // Ctrl+N starts a fresh unpinned conversation composer.
-                gdk::Key::n | gdk::Key::N if control && !shift && !other && !this.has_question() => this.new_chat(),
+                // Alt+1..9 jump directly to thread 1..9 (matching Herdr).
+                _ if alt && !control && !shift && !super_mod && numbered.is_some() => this.select_lane_index(numbered.unwrap()),
+                // Ctrl+Tab / Ctrl+Shift+Tab, Ctrl+PageUp/PageDown, Alt+Arrows, and Alt+[/] rotate across threads.
+                gdk::Key::Tab if control && !other => this.rotate_lane(if shift { -1 } else { 1 }),
+                gdk::Key::ISO_Left_Tab if control && !other => this.rotate_lane(-1),
+                gdk::Key::Page_Up if control && !shift && !other => this.rotate_lane(-1),
+                gdk::Key::Page_Down if control && !shift && !other => this.rotate_lane(1),
+                gdk::Key::Up | gdk::Key::Left | gdk::Key::bracketleft if alt && !control && !shift && !super_mod => this.rotate_lane(-1),
+                gdk::Key::Down | gdk::Key::Right | gdk::Key::bracketright if alt && !control && !shift && !super_mod => this.rotate_lane(1),
+                // Ctrl+W / Ctrl+Shift+W closes the currently viewed conversation thread.
+                gdk::Key::w | gdk::Key::W if control && !other => this.close_viewed_lane(),
+                // Ctrl+N / Ctrl+T starts a fresh unpinned conversation composer.
+                gdk::Key::n | gdk::Key::N | gdk::Key::t | gdk::Key::T if control && !shift && !other => this.new_chat(),
                 // Backspace on an empty prompt pops the last attached image chip (matching agy).
                 gdk::Key::BackSpace
                     if !control
@@ -2406,6 +2418,23 @@ impl Bar {
             glib::Propagation::Stop
         });
         bar.window.add_controller(keys);
+        let tab_scroll = gtk::EventControllerScroll::new(
+            gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::HORIZONTAL | gtk::EventControllerScrollFlags::DISCRETE,
+        );
+        let this = bar.clone();
+        tab_scroll.connect_scroll(move |_, dx, dy| {
+            let delta = if dx.abs() > dy.abs() { dx } else { dy };
+            if delta > 0.0 {
+                this.rotate_lane(1);
+                glib::Propagation::Stop
+            } else if delta < 0.0 {
+                this.rotate_lane(-1);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        bar.lane_tabs.add_controller(tab_scroll);
         // A click off the bar puts it away, as Escape does: the clear screen around it is the bar's own surface.
         // Ignore clicks immediately after typing so a stray trackpad palm tap does not dismiss the bar mid-sentence.
         let off = gtk::GestureClick::new();
@@ -3690,8 +3719,15 @@ impl Bar {
         if *self.lane_tabs_shown.borrow() == tabs {
             return;
         }
-        omui::clear(&self.lane_tabs);
+        while let Some(child) = self.lane_tabs.first_child() {
+            self.lane_tabs.remove(&child);
+        }
         for tab in &tabs {
+            let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            pill.add_css_class("bar-lane-pill");
+            if tab.active {
+                pill.add_css_class("active");
+            }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let dot = gtk::Label::builder().label("●").css_classes(["bar-lane-dot"]).valign(gtk::Align::Center).build();
             if tab.urgent {
@@ -3715,12 +3751,35 @@ impl Bar {
                     this.select_lane(&lane_id);
                 }
             });
-            self.lane_tabs.append(&button);
+            let close_btn = gtk::Button::builder()
+                .label("\u{d7}")
+                .css_classes(["bar-lane-close"])
+                .tooltip_text("Close thread (Ctrl+W)")
+                .focus_on_click(false)
+                .build();
+            close_btn.update_property(&[Property::Label(&format!("Close {}", tab.label))]);
+            let (this, lane_id) = (Rc::downgrade(self), tab.lane.clone());
+            close_btn.connect_clicked(move |_| {
+                if let Some(this) = this.upgrade() {
+                    this.close_lane_ui(&lane_id);
+                }
+            });
+            let mid_click = gtk::GestureClick::builder().button(2).build();
+            let (this, lane_id) = (Rc::downgrade(self), tab.lane.clone());
+            mid_click.connect_released(move |_, _, _, _| {
+                if let Some(this) = this.upgrade() {
+                    this.close_lane_ui(&lane_id);
+                }
+            });
+            pill.add_controller(mid_click);
+            pill.append(&button);
+            pill.append(&close_btn);
+            self.lane_tabs.append(&pill);
         }
         if !tabs.is_empty() {
             let new_btn = gtk::Button::builder()
                 .label("+")
-                .css_classes(["bar-lane-tab", "bar-lane-new"])
+                .css_classes(["bar-lane-new"])
                 .tooltip_text("New conversation (Ctrl+N)")
                 .focus_on_click(false)
                 .build();
@@ -3735,6 +3794,102 @@ impl Bar {
         }
         self.lane_tabs.set_visible(!tabs.is_empty());
         *self.lane_tabs_shown.borrow_mut() = tabs;
+    }
+
+    /// Select thread by 0-based pill index (`Alt+1`..`Alt+9`).
+    fn select_lane_index(self: &Rc<Self>, index: usize) {
+        let current = self.viewing_lane();
+        let live_lane = self.live_lane.borrow().clone();
+        let order = rotatable_lanes(
+            &self.session_lanes.borrow(),
+            &self.active_lanes.borrow(),
+            &self.unread_lanes.borrow(),
+            &self.open_lanes.borrow(),
+            current.as_deref(),
+            live_lane.as_deref(),
+        );
+        if let Some(target) = order.get(index) {
+            self.select_lane(target);
+        }
+    }
+
+    /// Close the currently viewed conversation thread (`Ctrl+W` / `Ctrl+Shift+W`).
+    fn close_viewed_lane(self: &Rc<Self>) {
+        if let Some(lane) = self.viewing_lane() {
+            self.close_lane_ui(&lane);
+        }
+    }
+
+    /// Close `lane` (stopping it first on `ghostd` if still running) and move focus to the adjacent open thread,
+    /// or reset to a clean composer when no other thread remains open.
+    fn close_lane_ui(self: &Rc<Self>, lane: &str) {
+        let current = self.viewing_lane();
+        let live_lane = self.live_lane.borrow().clone();
+        let order = rotatable_lanes(
+            &self.session_lanes.borrow(),
+            &self.active_lanes.borrow(),
+            &self.unread_lanes.borrow(),
+            &self.open_lanes.borrow(),
+            current.as_deref(),
+            live_lane.as_deref(),
+        );
+        let closing_viewed = current.as_deref() == Some(lane);
+        let next_lane = if closing_viewed {
+            order
+                .iter()
+                .position(|id| id == lane)
+                .and_then(|idx| order.get(idx + 1).or_else(|| idx.checked_sub(1).and_then(|prev| order.get(prev))))
+                .cloned()
+        } else {
+            None
+        };
+
+        if live_lane.as_deref() == Some(lane) {
+            if let Some(ab) = self.live.borrow_mut().take() {
+                ab.abort();
+            }
+            *self.live_lane.borrow_mut() = None;
+        }
+        let was_running = {
+            let mut active = self.active_lanes.borrow_mut();
+            let before = active.len();
+            active.retain(|r| r.lane != lane);
+            active.len() < before
+        };
+        if was_running || live_lane.as_deref() == Some(lane) {
+            self.running_count.set(self.running_count.get().saturating_sub(1));
+        }
+        self.session_lanes.borrow_mut().retain(|id| id != lane);
+        self.unread_lanes.borrow_mut().retain(|u| u.lane != lane);
+        self.open_lanes.borrow_mut().retain(|o| o.lane != lane);
+
+        if closing_viewed {
+            if let Some(next) = next_lane {
+                self.select_lane(&next);
+            } else {
+                self.clear();
+                self.suppress_auto_show.set(true);
+                if !self.away.get() {
+                    self.entry.set_visible(true);
+                    self.entry.grab_focus_without_selecting();
+                }
+            }
+        } else {
+            self.render_lane_tabs();
+            self.shape();
+        }
+
+        let lane_owned = lane.to_string();
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let res = api::call("POST", "/api/conversation/lanes/close".to_string(), Some(json!({ "lane": lane_owned, "stop": true }))).await;
+            if let Err(err) = res {
+                this.note(&err, true);
+            }
+            if this.live.borrow().is_none() {
+                this.settle().await;
+            }
+        });
     }
 
     /// Rotate through open/active conversation threads via `Ctrl+Tab`/`Ctrl+Shift+Tab` or `Alt+Up`/`Alt+Down`.
@@ -4592,6 +4747,15 @@ impl Bar {
         *self.active_lanes.borrow_mut() = active_lanes.clone();
         *self.unread_lanes.borrow_mut() = unread_lanes.clone();
         *self.open_lanes.borrow_mut() = open_lanes.clone();
+        {
+            let live_now = self.live_lane.borrow().clone();
+            self.session_lanes.borrow_mut().retain(|id| {
+                live_now.as_deref() == Some(id.as_str())
+                    || active_lanes.iter().any(|r| r.lane == *id)
+                    || unread_lanes.iter().any(|u| u.lane == *id)
+                    || open_lanes.iter().any(|o| o.lane == *id)
+            });
+        }
         if self.window.is_visible() && !self.away.get() {
             let mut session = self.session_lanes.borrow_mut();
             for running in &active_lanes {

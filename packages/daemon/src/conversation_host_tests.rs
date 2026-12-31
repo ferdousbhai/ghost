@@ -205,6 +205,7 @@ fn a_turn_runs_in_the_conversation_directory_with_the_ghosts_persona() {
     // The owner's environment, and where the turn's commands say what they showed.
     let mut env = home.env();
     env.insert("GHOST_SOURCES".to_string(), home.conversation_dir().join(".sources.jsonl").to_string_lossy().into_owned());
+    env.insert("GHOST_LANE".to_string(), "main".to_string());
     assert_eq!(call.env, env);
     assert!(call.persona.contains("You are Casper, a letterpress printer."));
     assert!(call.persona.contains("## Ghost\n- Instructions: "));
@@ -2543,4 +2544,148 @@ fn shutdown_logs_active_lanes_distinguishes_abort_reasons_drains_log_flush_and_p
         assert_eq!(lane["failed"], json!(false), "shutdown abort on {lane_id} must leave failed == false: {lane}");
     }
     reopened.shut_down();
+}
+
+#[test]
+fn parallel_turns_see_live_sibling_context_and_lane_transcript_exposes_active_work() {
+    let home = Scratch::new();
+    let gate_main = Gate::default();
+    let fake = Fake::new(vec![
+        FakeTurn {
+            events: vec![
+                PassEvent::ToolStart {
+                    id: "t1".into(),
+                    name: "bash".into(),
+                    args: json!({ "command": "wacli send +628174194763 '3:30pm?'", "description": "Send WhatsApp" }),
+                },
+                PassEvent::ToolEnd { id: "t1".into(), is_error: false, output: "Sent 3EB0FAB1ED33FD6585A43F".into() },
+                PassEvent::Text { block: "0".into(), delta: "Sent to Made (Mover) Purnawan (+628174194763) and started a 2h watcher.".into() },
+                PassEvent::ToolStart {
+                    id: "t2".into(),
+                    name: "bash".into(),
+                    args: json!({ "command": "timeout 2h wacli watch --exit-on-first", "description": "Watch reply" }),
+                },
+            ],
+            after_events_gate: Some(gate_main.clone()),
+            ..FakeTurn::default()
+        },
+        says("Checked lane main: Made (+628174194763) was messaged for 3:30pm."),
+    ]);
+    let host = home.host(&fake);
+
+    // Start `main` and wait until its live streamed text and in-flight watcher tool are visible.
+    let (_ev_main, t_main) = start(&host, "ask him if he is available to do another round of moving boxes today at 3:30pm?");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let conv = host.conversation().unwrap();
+        if conv["activeLanes"][0]["said"].as_str().is_some_and(|s| s.contains("+628174194763")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for main live said");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // While `main` is still running, `read_transcript_for_lane` includes live `"active"` parts & streamed text.
+    let live_tx = host.read_transcript_for_lane(None, "main", Some(10), None, true).unwrap();
+    assert_eq!(live_tx["lane"], "main");
+    assert_eq!(live_tx["messages"].as_array().unwrap().len(), 1);
+    assert!(live_tx["active"]["said"].as_str().unwrap().contains("Made (Mover) Purnawan (+628174194763)"));
+    assert_eq!(live_tx["active"]["doing"], "Watch reply");
+    assert!(live_tx["active"]["parts"].as_array().unwrap().iter().any(|p| p["id"] == "t2" && p["running"] == true));
+
+    // A parallel aside (`? `) lands on `l2` with `GHOST_LANE=l2` and immediate `<parallel-threads>` awareness of `main`!
+    let l2_events = turn(&host, "? did we message the mover yet and from which number?");
+    assert_eq!(text(&l2_events), "Checked lane main: Made (+628174194763) was messaged for 3:30pm.");
+
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].lane, "l2");
+    assert_eq!(calls[1].env.get("GHOST_LANE").map(String::as_str), Some("l2"));
+    assert!(calls[1].prompt.contains("<parallel-threads>"), "{}", calls[1].prompt);
+    assert!(calls[1].prompt.contains("lane `l2`"), "{}", calls[1].prompt);
+    assert!(calls[1].prompt.contains("- [main] (working: Watch reply)"), "{}", calls[1].prompt);
+    assert!(calls[1].prompt.contains("Made (Mover) Purnawan (+628174194763)"), "{}", calls[1].prompt);
+    assert!(calls[1].prompt.contains("ghost show --lane <id>"), "{}", calls[1].prompt);
+    assert!(calls[1].prompt.contains("ghost say --lane <id> --steer --no-wait"), "{}", calls[1].prompt);
+
+    // `close_lane_with_stop` stops and drains a still-running lane (`main`) and marks it closed in one call!
+    assert_eq!(host.close_lane("main", false, false).unwrap_err().code, "lane_running");
+    assert!(host.close_lane_with_stop("main", false, false, true).unwrap());
+    t_main.join().unwrap();
+    let after_close = host.conversation_with_closed(true).unwrap();
+    assert_eq!(after_close["runningCount"], 0);
+    assert!(after_close["closedLanes"].as_array().unwrap().iter().any(|c| c["lane"] == "main"));
+}
+
+#[test]
+fn cross_lane_context_passing_enforces_local_to_cloud_privacy_boundary() {
+    let home = Scratch::new();
+    let gate_cloud = Gate::default();
+    let fake = Fake::new(vec![
+        says("Private passport details saved."),
+        FakeTurn { gate: Some(gate_cloud.clone()), ..says("Cloud coding turn.") },
+        says("Local follow-up."),
+    ]);
+    fake.set_local_available(true);
+    let host = home.host(&fake);
+    host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
+
+    // 1. Seed `main` as a private `Local` lane.
+    fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "llama.cpp/ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({ "ok": true, "answers": { "route": { "choice": "local", "confidence": 0.99 } } })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let _ = turn(&host, "Check my passport notes");
+
+    // 2. Start `l2` as a running `Cloud` lane.
+    fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
+        model: "llama.cpp/ghost-decision-0.8b".into(),
+        cloud: false,
+        results: vec![json!({
+            "ok": true,
+            "answers": {
+                "lane": { "choice": "new", "confidence": 0.99 },
+                "route": { "choice": "cloud", "confidence": 0.99 },
+            }
+        })],
+        usage: crate::turn::Usage::default(),
+    }));
+    let adm_l2 = host.admit_turn("Write Rust parser").unwrap();
+    let t_l2 = std::thread::spawn(move || adm_l2.run(Arc::new(|_| {})));
+    fake.wait_for_calls(2);
+
+    // 3. Queueing from `Local` lane `main` into running `Cloud` lane `l2` is refused with `privacy_boundary`!
+    let q_err = host.queue_message_from_lane("[From thread main] secret", Some("l2"), None, Some("main")).unwrap_err();
+    assert_eq!(q_err.code, "privacy_boundary");
+
+    // 4. Starting a turn from `Local` lane `main` onto settled `Cloud` lane `l2` is also refused with `privacy_boundary`,
+    //    whereas `Cloud` lane `l2` passing non-private context into `Local` lane `main` is allowed and stays `Local`.
+    gate_cloud.release();
+    t_l2.join().unwrap();
+    let admit_err = match host.admit_turn_with_options(
+        "[From thread main] secret",
+        TurnOptions { lane: Some("l2".into()), from_lane: Some("main".into()), ..TurnOptions::default() },
+        &Abort::new(),
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("expected privacy_boundary error"),
+    };
+    assert_eq!(admit_err.code, "privacy_boundary");
+
+    let cloud_to_local = match host
+        .admit_turn_with_options(
+            "[From thread l2] parser benchmark done",
+            TurnOptions { lane: Some("main".into()), from_lane: Some("l2".into()), ..TurnOptions::default() },
+            &Abort::new(),
+        )
+        .unwrap()
+    {
+        AdmitOutcome::Turn(a) => a,
+        _ => panic!("expected admitted turn"),
+    };
+    let ev = Seen::new();
+    cloud_to_local.run(emitter(&ev));
+    assert_eq!(fake.calls()[2].route, crate::turn::RoutePreference::Local);
 }

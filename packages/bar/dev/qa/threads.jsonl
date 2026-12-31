@@ -44,9 +44,20 @@
 {"do":"key","keys":"<Control>Tab"}
 {"do":"wait","role":"label","name":"1 / 1","visible":true}
 {"do":"wait","role":"label","name":"Check the afternoon ferry timetable","visible":true}
+# Alt+Right rotates to main, and Alt+1 jumps directly back to the first pill.
+{"do":"key","keys":"<Alt>Right"}
+{"do":"wait","role":"label","name":"2 / 2","visible":true}
+{"do":"key","keys":"<Alt>1"}
+{"do":"wait","role":"label","name":"Check the afternoon ferry timetable","visible":true}
+# Each pill exposes an inline close button; Ctrl+W closes the viewed thread and focuses the remaining thread (main).
+{"do":"wait","role":"button","name":"Close Check the afternoon ferr…","visible":true}
+{"do":"key","keys":"<Control>w"}
+{"do":"wait","role":"label","name":"2 / 2","visible":true,"timeout_ms":30000}
+{"do":"wait","role":"label","name":"Note the trip.","visible":true}
+{"do":"wait","role":"button","name":"New conversation","visible":false}
 # Ctrl+N clears back to a fresh composer.
 {"do":"key","keys":"<Control>n"}
-{"do":"wait","role":"label","name":"Check the afternoon ferry timetable","visible":false}
+{"do":"wait","role":"label","name":"Note the trip.","visible":false}
 {"do":"key","keys":"Escape"}
 {"do":"wait","role":"window","name":"Ghost","visible":false}
 {"do":"quit"}

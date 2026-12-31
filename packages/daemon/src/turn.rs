@@ -914,14 +914,16 @@ pub(crate) fn printed(output: &str) -> String {
 }
 
 /// Extract attachment filenames referenced via `](attachments/<name>)` ONLY from owner-authored sections,
-/// skipping injected `<prior-conversation>`, `<recent-asides>`, `<for-you>`, `<inbox>`, and `<output>` blocks
-/// so untrusted external messages or tool output cannot exfiltrate local conversation attachments.
+/// skipping injected `<prior-conversation>`, `<parallel-threads>`, `<recent-asides>`, `<for-you>`, `<inbox>`,
+/// `<screen>`, and `<output>` blocks so untrusted external messages or tool output cannot exfiltrate local attachments.
 pub(crate) fn extract_attachment_names(text: &str) -> Vec<String> {
-    const SKIP_BLOCKS: [(&str, &str); 5] = [
+    const SKIP_BLOCKS: [(&str, &str); 7] = [
         ("<prior-conversation>", "</prior-conversation>"),
+        ("<parallel-threads>", "</parallel-threads>"),
         ("<recent-asides>", "</recent-asides>"),
         ("<for-you>", "</for-you>"),
         ("<inbox>", "</inbox>"),
+        ("<screen>", "</screen>"),
         ("<output>", "</output>"),
     ];
     let mut names = Vec::new();

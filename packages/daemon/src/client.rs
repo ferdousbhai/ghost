@@ -355,7 +355,10 @@ impl Client {
                 _ if aborted() => return Ok(()),
                 Ok(Some(data)) if data.trim().is_empty() => {}
                 Ok(Some(data)) => {
-                    on_event(&serde_json::from_str(&data).map_err(|_| ClientError::Protocol("daemon sent invalid SSE JSON".to_string()))?)
+                    on_event(&serde_json::from_str(&data).map_err(|_| ClientError::Protocol("daemon sent invalid SSE JSON".to_string()))?);
+                    if aborted() {
+                        return Ok(());
+                    }
                 }
                 Ok(None) => return Ok(()),
                 Err(error) => return Err(self.unreachable(&error)),

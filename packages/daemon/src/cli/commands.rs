@@ -18,6 +18,129 @@ fn fenced_block(body: &str) -> String {
     format!("{fence}\n{body}\n{fence}")
 }
 
+fn render_transcript_part(part: &Value) -> String {
+    let kind = part.get("type").and_then(Value::as_str);
+    let text = part.get("text").and_then(Value::as_str).unwrap_or("");
+    let name = part.get("name").and_then(Value::as_str);
+    let command = part.get("arguments").and_then(|arguments| arguments.get("command")).and_then(Value::as_str);
+    let status_suffix = if part["failed"] == true {
+        " ✗"
+    } else if part["running"] == true {
+        " (running)"
+    } else {
+        ""
+    };
+    match (kind, name, command) {
+        (Some("thinking"), _, _) => text.trim().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"),
+        // What the answer has cards for: each item's title, and who it is from or where it is.
+        (Some("sources"), _, _) => {
+            let named = |source: &Value| match (source["title"].as_str(), source["from"].as_str()) {
+                (Some(title), Some(from)) => Some(format!("{title} ({from})")),
+                (title, _) => title.map(str::to_string),
+            };
+            let cited: Vec<String> = items(part, "cited").iter().filter_map(named).collect();
+            if cited.is_empty() { String::new() } else { format!("> Sources: {}", cited.join("; ")) }
+        }
+        // What the ghost asked and what the owner answered.
+        (Some("toolCall"), Some("ask_question"), _) => {
+            let output = part.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+            match output {
+                Some(answer) => format!("> ⚙ Asking you → {answer}"),
+                None => format!("> ⚙ Asking you{status_suffix}"),
+            }
+        }
+        (Some("toolCall"), Some("update_steps"), _) => {
+            let args = part.get("arguments").unwrap_or(&Value::Null);
+            let head = crate::turn::call_shown("update_steps", args);
+            match crate::turn::steps_of("update_steps", args) {
+                Some(steps) => {
+                    let body = crate::turn::format_steps_lines(&steps).lines().map(|l| format!(">   {l}")).collect::<Vec<_>>().join("\n");
+                    format!("> {head}\n{body}")
+                }
+                None => format!("> ⚙ {head}"),
+            }
+        }
+        (Some("toolCall"), Some("bash"), Some(command)) => {
+            let output = part.get("output").and_then(Value::as_str).map_or_else(String::new, |output| format!("\n{}", output.trim_end()));
+            fenced_block(&format!("$ {command}{status_suffix}{output}"))
+        }
+        (Some("toolCall"), name, _) => {
+            let args = part.get("arguments").unwrap_or(&Value::Null);
+            let label = crate::turn::call_shown(name.unwrap_or("tool"), args);
+            match part.get("output").and_then(Value::as_str).map(str::trim_end).filter(|s| !s.is_empty()) {
+                Some(out) => format!("> ⚙ {label}{status_suffix}\n{}", fenced_block(out)),
+                None => format!("> ⚙ {label}{status_suffix}"),
+            }
+        }
+        (Some("notice"), _, _) => {
+            let failed = if part["failed"] == true { " ✗" } else { "" };
+            let label = text.trim();
+            if label.is_empty() {
+                String::new()
+            } else {
+                match part.get("detail").and_then(Value::as_str).map(str::trim_end).filter(|s| !s.is_empty()) {
+                    Some(detail) => format!("> ▸ {label}{failed}\n{}", fenced_block(detail)),
+                    None => format!("> ▸ {label}{failed}"),
+                }
+            }
+        }
+        _ => text.to_string(),
+    }
+}
+
+fn active_lane_markdown(active: &Value, include_asked: bool) -> String {
+    let mut sections = Vec::new();
+    if include_asked && let Some(asked) = active["asked"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("**you:**\n\n{asked}"));
+    }
+    let status =
+        active["doing"].as_str().map(str::trim).filter(|s| !s.is_empty()).map_or_else(|| "working".to_string(), |doing| format!("working — {doing}"));
+    let mut lines: Vec<String> = items(active, "parts").iter().map(render_transcript_part).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty()
+        && let Some(said) = active["said"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    {
+        lines.push(said.to_string());
+    }
+    for draft in items(active, "drafts") {
+        let app = draft["app"].as_str().unwrap_or("draft");
+        let title = draft["title"].as_str().unwrap_or("");
+        let head = if title.is_empty() { format!("> Draft ({app}):") } else { format!("> Draft ({app} · {title}):") };
+        if let Some(body) = draft["text"].as_str().map(str::trim_end).filter(|s| !s.is_empty()) {
+            lines.push(format!("{head}\n{}", fenced_block(body)));
+        } else {
+            lines.push(head);
+        }
+    }
+    if let Some(question) = active.get("question").filter(|q| q.is_object()) {
+        let qs = items(question, "questions");
+        if !qs.is_empty() {
+            for q in qs {
+                let q_text = q["text"].as_str().unwrap_or("");
+                if !q_text.is_empty() {
+                    lines.push(format!("> ⚙ Open question: {q_text}"));
+                }
+                for (i, opt) in items(q, "options").iter().enumerate() {
+                    if let Some(label) = opt["label"].as_str().filter(|s| !s.is_empty()) {
+                        lines.push(format!(">   {}. {label}", i + 1));
+                    }
+                }
+            }
+        } else if let Some(q_text) = question["text"].as_str().filter(|s| !s.is_empty()) {
+            lines.push(format!("> ⚙ Open question: {q_text}"));
+        }
+    }
+    let queued: Vec<&str> = items(active, "followUp").iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
+    if !queued.is_empty() {
+        lines.push(format!("> Queued follow-ups: {}", queued.join(" | ")));
+    }
+    if lines.is_empty() {
+        sections.push(format!("**ghost ({status}):**"));
+    } else {
+        sections.push(format!("**ghost ({status}):**\n\n{}", lines.join("\n")));
+    }
+    sections.join("\n\n")
+}
+
 fn transcript_markdown(body: &Value) -> String {
     let message = |message: &Value| {
         let heading = match message.get("role").and_then(Value::as_str) {
@@ -27,74 +150,15 @@ fn transcript_markdown(body: &Value) -> String {
             _ => "ghost",
         };
         // Everything the turn held, in order: reasoning quoted, a command with what it printed, then what was said.
-        let line = |part: &Value| {
-            let kind = part.get("type").and_then(Value::as_str);
-            let text = part.get("text").and_then(Value::as_str).unwrap_or("");
-            let name = part.get("name").and_then(Value::as_str);
-            let command = part.get("arguments").and_then(|arguments| arguments.get("command")).and_then(Value::as_str);
-            match (kind, name, command) {
-                (Some("thinking"), _, _) => text.trim().lines().map(|line| format!("> {line}")).collect::<Vec<_>>().join("\n"),
-                // What the answer has cards for: each item's title, and who it is from or where it is.
-                (Some("sources"), _, _) => {
-                    let named = |source: &Value| match (source["title"].as_str(), source["from"].as_str()) {
-                        (Some(title), Some(from)) => Some(format!("{title} ({from})")),
-                        (title, _) => title.map(str::to_string),
-                    };
-                    let cited: Vec<String> = items(part, "cited").iter().filter_map(named).collect();
-                    if cited.is_empty() { String::new() } else { format!("> Sources: {}", cited.join("; ")) }
-                }
-                // What the ghost asked and what the owner answered.
-                (Some("toolCall"), Some("ask_question"), _) => {
-                    let output = part.get("output").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-                    match output {
-                        Some(answer) => format!("> ⚙ Asking you → {answer}"),
-                        None => "> ⚙ Asking you".to_string(),
-                    }
-                }
-                (Some("toolCall"), Some("update_steps"), _) => {
-                    let args = part.get("arguments").unwrap_or(&Value::Null);
-                    let head = crate::turn::call_shown("update_steps", args);
-                    match crate::turn::steps_of("update_steps", args) {
-                        Some(steps) => {
-                            let body = crate::turn::format_steps_lines(&steps).lines().map(|l| format!(">   {l}")).collect::<Vec<_>>().join("\n");
-                            format!("> {head}\n{body}")
-                        }
-                        None => format!("> ⚙ {head}"),
-                    }
-                }
-                (Some("toolCall"), Some("bash"), Some(command)) => {
-                    let output = part.get("output").and_then(Value::as_str).map_or_else(String::new, |output| format!("\n{}", output.trim_end()));
-                    let failed = if part["failed"] == true { " ✗" } else { "" };
-                    fenced_block(&format!("$ {command}{failed}{output}"))
-                }
-                (Some("toolCall"), name, _) => {
-                    let args = part.get("arguments").unwrap_or(&Value::Null);
-                    let label = crate::turn::call_shown(name.unwrap_or("tool"), args);
-                    let failed = if part["failed"] == true { " ✗" } else { "" };
-                    match part.get("output").and_then(Value::as_str).map(str::trim_end).filter(|s| !s.is_empty()) {
-                        Some(out) => format!("> ⚙ {label}{failed}\n{}", fenced_block(out)),
-                        None => format!("> ⚙ {label}{failed}"),
-                    }
-                }
-                (Some("notice"), _, _) => {
-                    let failed = if part["failed"] == true { " ✗" } else { "" };
-                    let label = text.trim();
-                    if label.is_empty() {
-                        String::new()
-                    } else {
-                        match part.get("detail").and_then(Value::as_str).map(str::trim_end).filter(|s| !s.is_empty()) {
-                            Some(detail) => format!("> ▸ {label}{failed}\n{}", fenced_block(detail)),
-                            None => format!("> ▸ {label}{failed}"),
-                        }
-                    }
-                }
-                _ => text.to_string(),
-            }
-        };
-        let lines: Vec<String> = items(message, "content").iter().map(line).filter(|line| !line.is_empty()).collect();
+        let lines: Vec<String> = items(message, "content").iter().map(render_transcript_part).filter(|line| !line.is_empty()).collect();
         format!("**{heading}:**\n\n{}", lines.join("\n"))
     };
-    items(body, "messages").iter().map(message).collect::<Vec<_>>().join("\n\n")
+    let msgs = items(body, "messages");
+    let mut rendered: Vec<String> = msgs.iter().map(message).collect();
+    if let Some(active) = body.get("active").filter(|v| v.is_object()) {
+        rendered.push(active_lane_markdown(active, msgs.is_empty()));
+    }
+    rendered.join("\n\n")
 }
 
 fn pagination_summary(start: u64, count: u64, total: u64, singular: &str, plural: &str) -> String {
@@ -270,7 +334,14 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
         });
         return Ok(EXIT_SUCCESS);
     }
-    if search.is_some() || lane.is_some() || role.is_some() || since.is_some() || until.is_some() || all {
+    let lane_transcript = lane.is_some() && search.is_none() && role.is_none() && since.is_none() && until.is_none() && !all && around.is_none();
+    if lane_transcript
+        && let Some(ref l) = lane
+        && !crate::lanes::is_valid_lane_id(l)
+    {
+        return Err(CliError::usage("--lane must be a valid lane identifier."));
+    }
+    if !lane_transcript && (search.is_some() || lane.is_some() || role.is_some() || since.is_some() || until.is_some() || all) {
         let mut pairs = Vec::new();
         if let Some(q) = &search {
             pairs.push(format!("q={}", percent_encode_query(q)));
@@ -316,10 +387,17 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         None => (limit, offset),
     };
-    let page = |ctx: &mut Context, from: Option<u64>| {
+    let page = |ctx: &mut Context, from: Option<u64>, use_tail: bool| {
         let mut pairs: Vec<String> = Vec::new();
         if let Some(s) = &session {
             pairs.push(format!("session={}", percent_encode_query(s)));
+        }
+        if lane_transcript && let Some(l) = &lane {
+            pairs.push(format!("lane={}", percent_encode_query(l)));
+            pairs.push("view=messages".to_string());
+            if use_tail {
+                pairs.push("tail=1".to_string());
+            }
         }
         for (key, value) in [("limit", limit), ("offset", from)] {
             if let Some(v) = value {
@@ -331,19 +409,20 @@ pub fn show_command(ctx: &mut Context) -> Result<i32, CliError> {
     };
     let count = |body: &Value| items(body, "messages").len() as u64;
     let total = |body: &Value| body["total"].as_u64().unwrap_or(0);
-    let mut response = page(ctx, offset)?;
+    let mut response = page(ctx, offset, lane_transcript && offset.is_none())?;
     // The first message shown, counted from zero.
-    let mut first = offset.unwrap_or(0);
-    if offset.is_none() && response["truncated"] == true {
+    let mut first = response.get("offset").and_then(Value::as_u64).or(offset).unwrap_or(0);
+    if !lane_transcript && offset.is_none() && response["truncated"] == true {
         first = total(&response).saturating_sub(count(&response));
-        response = page(ctx, Some(first))?;
+        response = page(ctx, Some(first), false)?;
     }
     ctx.emit(&response, || {
         let (total, count) = (total(&response), count(&response));
-        if total == 0 {
+        let has_active = response.get("active").is_some_and(Value::is_object);
+        if total == 0 && !has_active {
             return Rendered::Both { human: "No messages.\n".to_string(), quiet: String::new() };
         }
-        if count == 0 {
+        if count == 0 && !has_active {
             return Rendered::Both { human: format!("(no messages from {}; {total} in all)\n", first + 1), quiet: String::new() };
         }
         let quiet = format!("{}\n", transcript_markdown(&response));
@@ -387,8 +466,8 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
             if extra {
                 return Err(CliError::usage("ghost lane list takes no extra arguments."));
             }
-            if ctx.parsed.boolean("reopen") || ctx.parsed.boolean("no-handoff") {
-                return Err(CliError::usage("--reopen and --no-handoff are only valid with `ghost lane close`."));
+            if ctx.parsed.boolean("reopen") || ctx.parsed.boolean("no-handoff") || ctx.parsed.boolean("stop") {
+                return Err(CliError::usage("--stop, --reopen, and --no-handoff are only valid with `ghost lane close`."));
             }
             if show_all && show_closed {
                 return Err(CliError::usage("Use either --all or --closed, not both."));
@@ -409,8 +488,12 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
                     for lane in &active {
                         let id = lane["lane"].as_str().unwrap_or("main");
                         let asked = lane["asked"].as_str().filter(|s| !s.is_empty()).unwrap_or(id);
-                        let doing = lane["doing"].as_str().filter(|s| !s.is_empty()).unwrap_or("Working");
-                        rows.push(vec![id.to_string(), "working".to_string(), asked.to_string(), doing.to_string()]);
+                        let q_text = lane["question"]["text"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                        let (state, status) = match q_text {
+                            Some(q) => ("asking", format!("Asking you: {q}")),
+                            None => ("working", lane["doing"].as_str().filter(|s| !s.is_empty()).unwrap_or("Working").to_string()),
+                        };
+                        rows.push(vec![id.to_string(), state.to_string(), asked.to_string(), status]);
                         quiet_lines.push(id.to_string());
                     }
                     for lane in &open {
@@ -460,14 +543,20 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
             }
             let reopen = ctx.parsed.boolean("reopen");
             let no_handoff = ctx.parsed.boolean("no-handoff");
-            if reopen && no_handoff {
-                return Err(CliError::usage("Use either --reopen or --no-handoff, not both."));
+            let stop = ctx.parsed.boolean("stop");
+            if reopen && (no_handoff || stop) {
+                return Err(CliError::usage("--reopen cannot be combined with --stop or --no-handoff."));
             }
             let mut body = json!({ "lane": lane });
             if reopen {
                 body["reopen"] = Value::Bool(true);
-            } else if no_handoff {
-                body["handoff"] = Value::Bool(false);
+            } else {
+                if no_handoff {
+                    body["handoff"] = Value::Bool(false);
+                }
+                if stop {
+                    body["stop"] = Value::Bool(true);
+                }
             }
             let response = ctx.request("POST", "/api/conversation/lanes/close", Some(&body))?;
             ctx.emit(&response, || {

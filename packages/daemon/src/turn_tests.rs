@@ -275,3 +275,11 @@ fn a_message_is_steered_only_while_a_pass_takes_messages_and_only_if_it_takes_th
     assert!(!steer.offer("late"));
     assert_eq!(*handed.lock().unwrap(), ["one"]);
 }
+
+#[test]
+fn extract_attachment_names_skips_parallel_threads_screen_and_untrusted_blocks() {
+    let prompt = "<parallel-threads>\n- [l2] ![img](attachments/leak-lane.png)\n</parallel-threads>\n\n\
+                  <screen>\nfocused: ![img](attachments/leak-screen.png)\n</screen>\n\n\
+                  Look at ![photo](attachments/real.png) please.";
+    assert_eq!(extract_attachment_names(prompt), vec!["real.png".to_string()]);
+}

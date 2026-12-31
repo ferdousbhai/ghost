@@ -18,8 +18,24 @@
 .bar-panel.failed .bar-said { color: mix(@om_text, @om_danger, 0.35); }
 .bar-asked { color: @om_dim_text; }
 .bar-said { font-size: 1.08em; }
-/* Parallel chat lane switcher: shown only when 2+ lanes have unread replies, questions, or live work. */
+/* Parallel chat lane switcher: shown only when 2+ lanes are open, asking, or working. */
 .bar-lanes { margin-bottom: 2px; }
+.bar-lanes > flowboxchild { padding: 0; margin: 0; background: none; border: none; outline: none; }
+.bar-lane-pill, button.bar-lane-new {
+  background: alpha(@om_text, 0.04);
+  border: 1px solid alpha(@om_text, 0.09);
+  border-radius: 999px;
+  box-shadow: none;
+  color: @om_dim_text;
+  min-height: 0;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
+}
+.bar-lane-pill:hover, button.bar-lane-new:hover { color: @om_text; background: alpha(@om_text, 0.08); }
+.bar-lane-pill.active {
+  color: @om_text;
+  border-color: alpha(@om_accent, 0.65);
+  background: alpha(@om_accent, 0.12);
+}
 button.bar-lane-tab {
   background: alpha(@om_text, 0.04);
   border: 1px solid alpha(@om_text, 0.09);
@@ -28,8 +44,8 @@ button.bar-lane-tab {
   color: @om_dim_text;
   font-size: 0.84em;
   min-height: 0;
+  min-width: 0;
   padding: 3px 10px;
-  transition: background-color 140ms ease-out, border-color 140ms ease-out, color 140ms ease-out;
 }
 button.bar-lane-tab:hover { color: @om_text; background: alpha(@om_text, 0.08); }
 button.bar-lane-tab.active {
@@ -37,7 +53,29 @@ button.bar-lane-tab.active {
   border-color: alpha(@om_accent, 0.65);
   background: alpha(@om_accent, 0.12);
 }
+.bar-lane-pill > button.bar-lane-tab,
+.bar-lane-pill > button.bar-lane-tab:hover,
+.bar-lane-pill > button.bar-lane-tab.active {
+  background: none;
+  border: none;
+  color: inherit;
+  padding: 3px 4px 3px 10px;
+  border-radius: 999px 0 0 999px;
+}
+button.bar-lane-close {
+  background: none;
+  border: none;
+  box-shadow: none;
+  min-height: 0;
+  min-width: 0;
+  font-size: 0.84em;
+  padding: 2px 8px 2px 4px;
+  border-radius: 0 999px 999px 0;
+  color: alpha(@om_text, 0.42);
+}
+button.bar-lane-close:hover { color: @om_text; background: alpha(@om_text, 0.10); }
 button.bar-lane-new {
+  font-size: 0.84em;
   padding: 3px 9px;
   font-weight: 600;
 }

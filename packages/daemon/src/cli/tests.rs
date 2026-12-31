@@ -105,7 +105,7 @@ fn fake(handle: impl Fn(&Seen, Responder) + Send + Sync + 'static) -> Fake {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
     let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut request: Request, responder| {
-        let query: Vec<String> = ["index", "q", "all", "closed", "session", "lane", "role", "since", "until", "limit", "offset"]
+        let query: Vec<String> = ["index", "q", "all", "closed", "session", "lane", "view", "tail", "role", "since", "until", "limit", "offset"]
             .iter()
             .filter_map(|key| Some(format!("{key}={}", request.query(key)?)))
             .collect();
@@ -674,7 +674,7 @@ fn help_is_available_without_contacting_the_daemon_for_every_command() {
     let say = offline(&["say", "-h"], &[]);
     assert_eq!(
         say.stdout,
-        "Usage: ghost say [text] [--lane <id>] [--follow-up] [--steer] [--aside] [--json] [-q]\n\nSend a turn, target a thread with --lane, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n\nExample: ghost say \"What is on today?\"\n"
+        "Usage: ghost say [text] [--lane <id>] [--follow-up] [--steer] [--no-wait] [--aside] [--json] [-q]\n\nSend a turn, target a thread with --lane, queue a follow-up, steer one into the running turn, or ask a parallel aside.\n\nExample: ghost say \"What is on today?\"\n"
     );
     let new = offline(&["new", "--help"], &[]);
     assert_eq!(
@@ -2091,16 +2091,144 @@ fn lane_and_targeted_stop_cli_round_trip() {
     assert!(listed.stdout.contains("Refactor auth") && listed.stdout.contains("Flights"), "{}", listed.stdout);
     assert_eq!(daemon.run(&["stop", "--lane", "l2", "-q"]).code, 0);
     assert_eq!(daemon.run(&["lane", "close", "main", "-q"]).code, 0);
+    assert_eq!(daemon.run(&["lane", "close", "main", "--stop", "-q"]).code, 0);
     assert_eq!(daemon.run(&["lane", "close", "main", "--no-handoff", "-q"]).code, 0);
     assert_eq!(daemon.run(&["lane", "close", "main", "--reopen", "-q"]).code, 0);
     assert_eq!(daemon.run(&["lane", "close", "main", "--reopen", "--no-handoff"]).code, 2);
+    assert_eq!(daemon.run(&["lane", "close", "main", "--reopen", "--stop"]).code, 2);
     assert_eq!(daemon.run(&["lane", "handoff", "main"]).code, 2);
 
     let reqs = daemon.requests();
     assert!(reqs.contains(&sent("POST /api/conversation/stop", json!({ "lane": "l2" }))));
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main" }))));
+    assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "stop": true }))));
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "handoff": false }))));
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "reopen": true }))));
+}
+
+#[test]
+fn show_lane_renders_full_markdown_transcript_and_live_in_flight_work() {
+    let daemon = fake(|request, responder| match (request.line().as_str(), request.query.as_str()) {
+        ("GET /api/conversation/transcript", "lane=l2&view=messages&tail=1&limit=10") => responder.json(
+            200,
+            &json!({
+                "lane": "l2",
+                "total": 1,
+                "offset": 0,
+                "truncated": false,
+                "messages": [
+                    { "role": "user", "lane": "l2", "content": [{ "type": "text", "text": "Send from my Bali WhatsApp" }] }
+                ],
+                "active": {
+                    "lane": "l2",
+                    "asked": "Send from my Bali WhatsApp",
+                    "doing": "Asking you",
+                    "parts": [
+                        {
+                            "type": "toolCall",
+                            "id": "c1",
+                            "name": "bash",
+                            "arguments": { "command": "wacli chats --limit 5" },
+                            "output": "+628174194763 Made"
+                        },
+                        {
+                            "type": "toolCall",
+                            "id": "c2",
+                            "name": "ask_question",
+                            "arguments": {},
+                            "running": true
+                        }
+                    ],
+                    "drafts": [
+                        { "app": "wacli", "id": "d1", "title": "Made (+628174194763)", "text": "Available at 3:30pm?" }
+                    ],
+                    "question": {
+                        "id": "q1",
+                        "text": "Send this WhatsApp message?",
+                        "questions": [{
+                            "id": "q1",
+                            "text": "Send this WhatsApp message?",
+                            "options": [
+                                { "value": "1", "label": "(Recommended) Send as written" },
+                                { "value": "2", "label": "Cancel" }
+                            ]
+                        }]
+                    },
+                    "followUp": ["Also log it in Review.md"]
+                }
+            }),
+        ),
+        ("GET /api/conversation", "") => responder.json(
+            200,
+            &json!({
+                "activeLanes": [{
+                    "lane": "l2",
+                    "asked": "Send from my Bali WhatsApp",
+                    "doing": "Asking you",
+                    "question": { "id": "q1", "text": "Send this WhatsApp message?" }
+                }],
+                "openLanes": []
+            }),
+        ),
+        _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "No." } })),
+    });
+
+    let shown = daemon.run(&["show", "--lane", "l2", "--limit", "10"]);
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    assert!(shown.stdout.contains("**you:**\n\nSend from my Bali WhatsApp"), "{}", shown.stdout);
+    assert!(shown.stdout.contains("**ghost (working — Asking you):**"), "{}", shown.stdout);
+    assert!(shown.stdout.contains("$ wacli chats --limit 5\n+628174194763 Made"), "{}", shown.stdout);
+    assert!(shown.stdout.contains("> ⚙ Asking you (running)"), "{}", shown.stdout);
+    assert!(shown.stdout.contains("> Draft (wacli · Made (+628174194763)):") && shown.stdout.contains("Available at 3:30pm?"), "{}", shown.stdout);
+    assert!(shown.stdout.contains("> ⚙ Open question: Send this WhatsApp message?"), "{}", shown.stdout);
+    assert!(shown.stdout.contains(">   1. (Recommended) Send as written"), "{}", shown.stdout);
+    assert!(shown.stdout.contains("> Queued follow-ups: Also log it in Review.md"), "{}", shown.stdout);
+
+    // Invalid lane id fails cleanly offline with exit 2.
+    assert_eq!(daemon.run(&["show", "--lane", "bad lane"]).code, 2);
+
+    // `ghost lane` surfaces `asking` state and the open question text when a thread is paused on `ask_question`.
+    let listed = daemon.run(&["lane"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    assert!(listed.stdout.contains("asking") && listed.stdout.contains("Asking you: Send this WhatsApp message?"), "{}", listed.stdout);
+}
+
+#[test]
+fn say_cross_lane_passes_provenance_and_no_wait_detaches_on_start() {
+    let daemon = fake(|request, responder| match request.line().as_str() {
+        "POST /api/conversation/queue" => {
+            responder.json(409, &json!({ "error": { "code": "conversation_not_streaming", "message": "No turn is running." } }))
+        }
+        "POST /api/messages" => responder.json(200, &json!({ "started": true, "lane": "l2" })),
+        _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "No." } })),
+    });
+
+    // Self-lane synchronous call without `--follow-up` is rejected offline before deadlocking.
+    let self_call = daemon.run_env(&["say", "--lane", "l3", "oops"], &[("GHOST_LANE", "l3")]);
+    assert_eq!(self_call.code, 2, "{}", self_call.stderr);
+    assert!(self_call.stderr.contains("Already running on lane l3"), "{}", self_call.stderr);
+
+    // Cross-lane `--steer --no-wait` from `GHOST_LANE=l3` to idle `l2` attaches `[From thread l3]`, `fromLane`,
+    // falls back from queue to `/api/messages` with `queueIfBusy: true`, and returns immediately on `started`.
+    let passed = daemon.run_env(&["say", "--lane", "l2", "--steer", "--no-wait", "Mover number is +628174194763"], &[("GHOST_LANE", "l3")]);
+    assert_eq!(passed.code, 0, "{}", passed.stderr);
+    assert_eq!(passed.stdout, "Started on lane l2.\n");
+    assert_eq!(passed.stderr, "");
+
+    let reqs = daemon.requests();
+    assert!(reqs.contains(&sent(
+        "POST /api/conversation/queue",
+        json!({ "text": "[From thread l3] Mover number is +628174194763", "lane": "l2", "fromLane": "l3" }),
+    )));
+    assert!(reqs.contains(&sent(
+        "POST /api/messages",
+        json!({
+            "prompt": "[From thread l3] Mover number is +628174194763",
+            "lane": "l2",
+            "fromLane": "l3",
+            "queueIfBusy": true,
+        }),
+    )));
 }
 
 #[test]

@@ -243,6 +243,31 @@ fn queue_event(active: &ActiveLane) -> Value {
     event
 }
 
+fn active_lane_to_json(a: &ActiveLane) -> Value {
+    let mut entry = json!({
+        "lane": a.id,
+        "asked": a.asked,
+        "doing": a.doing,
+        "question": a.question.as_ref().map(|pending| pending.question.to_json()),
+        "followUp": a.follow_ups,
+        "steering": a.steering,
+    });
+    if !a.said.is_empty() {
+        entry["said"] = json!(a.said);
+    }
+    if !a.parts.is_empty() {
+        entry["parts"] = Value::Array(a.parts.clone());
+    }
+    if a.question.is_some() {
+        entry["questionSaid"] = json!(a.question_said);
+    }
+    if let Some(latest) = a.drafts.last() {
+        entry["draft"] = latest.to_json();
+        entry["drafts"] = Value::Array(a.drafts.iter().map(crate::sources::DraftCard::to_json).collect());
+    }
+    entry
+}
+
 /// Bounded in-memory `requestId` deduplication window for `POST /api/messages` and `POST /api/conversation/queue`.
 const REQUEST_DEDUP_CAP: usize = 64;
 const REQUEST_DEDUP_TTL: Duration = Duration::from_secs(5 * 60);
@@ -450,6 +475,10 @@ impl State {
             .filter_map(|a| a.question.as_ref().map(|q| (a.id.as_str(), q)))
             .max_by(|(_, a), (_, b)| a.question.asked_at.cmp(&b.question.asked_at))
     }
+
+    fn lane_effective_route(&mut self, dir: &Path, id: &str) -> Option<RoutePreference> {
+        self.active.get(id).map(|a| a.route).filter(|r| *r != RoutePreference::Auto).or_else(|| self.lanes.lane_route(dir, id))
+    }
 }
 
 type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
@@ -603,6 +632,8 @@ pub struct TurnOptions {
     pub audit_id: Option<String>,
     /// Optional idempotency key (`<= 64` printable ASCII chars) preventing retries from double-sending or forking lanes.
     pub request_id: Option<String>,
+    /// Optional originating sibling lane ID when a running Ghost thread passes context to another thread via `ghost say`.
+    pub from_lane: Option<String>,
 }
 
 /// Result of admitting a prompt: a new turn stream, an atomic follow-up queue on a running lane,
@@ -1778,6 +1809,21 @@ impl ConversationHost {
         }
 
         let abort = Abort::new();
+        let sender_is_local = opts.from_lane.as_deref().is_some_and(|from| {
+            let mut state = self.inner.state.lock().unwrap();
+            state.lane_effective_route(&dir, from) == Some(RoutePreference::Local)
+        });
+        let mut effective_route = decision.route;
+        if sender_is_local {
+            if effective_route == RoutePreference::Cloud || pinned_lane_route == Some(RoutePreference::Cloud) {
+                return Err(GhostError::new(
+                    "privacy_boundary",
+                    format!("Cannot pass context from local thread \"{}\" to a cloud thread.", opts.from_lane.as_deref().unwrap_or_default()),
+                    409,
+                ));
+            }
+            effective_route = RoutePreference::Local;
+        }
         let (admitted_lane, queued_emit) = {
             let mut state = self.inner.state.lock().unwrap();
             if let Some(ref req_id) = opts.request_id
@@ -1798,9 +1844,20 @@ impl ConversationHost {
                 crate::lanes::RouteOutcome::Ambiguous { .. } => unreachable!("handled above"),
             };
 
+            if sender_is_local && state.lane_effective_route(&dir, &lane_id) == Some(RoutePreference::Cloud) {
+                return Err(GhostError::new(
+                    "privacy_boundary",
+                    format!(
+                        "Cannot pass context from local thread \"{}\" to cloud thread \"{lane_id}\".",
+                        opts.from_lane.as_deref().unwrap_or_default()
+                    ),
+                    409,
+                ));
+            }
+
             // Privacy guard: never queue a `Local`-routed follow-up onto a running `Cloud` lane
             // (which would run it on the cloud lane's route). Start a fresh `Local` lane instead when room exists.
-            if decision.route == RoutePreference::Local && state.active.get(&lane_id).is_some_and(|a| a.route == RoutePreference::Cloud) {
+            if effective_route == RoutePreference::Local && state.active.get(&lane_id).is_some_and(|a| a.route == RoutePreference::Cloud) {
                 if state.active.len() < crate::lanes::MAX_RUNNING_LANES {
                     lane_id = state.lanes.next_lane_id(&dir, &running_ids);
                 } else {
@@ -1846,7 +1903,7 @@ impl ConversationHost {
                     ActiveLane {
                         id: lane_id.clone(),
                         asked: asked_label,
-                        route: decision.route,
+                        route: effective_route,
                         abort: abort.clone(),
                         is_command: false,
                         follow_ups: Vec::new(),
@@ -1901,7 +1958,7 @@ impl ConversationHost {
         Ok(AdmitOutcome::Turn(TurnAdmission {
             host: self.clone(),
             lane: admitted_lane,
-            route: decision.route,
+            route: effective_route,
             prompt: clean_prompt,
             screen: opts.screen,
             command: None,
@@ -2015,8 +2072,22 @@ impl ConversationHost {
                 let mut state = self.inner.state.lock().unwrap();
                 let now = clock::now_ms();
                 let running_ids: std::collections::HashSet<String> = state.active.keys().cloned().collect();
+                let mut active_list: Vec<&ActiveLane> = state.active.values().filter(|a| a.id != lane).collect();
+                active_list.sort_by_key(|a| std::cmp::Reverse(a.started_seq));
+                let live_lanes: Vec<crate::lanes::LiveLaneSnapshot> = active_list
+                    .into_iter()
+                    .map(|a| crate::lanes::LiveLaneSnapshot {
+                        id: a.id.clone(),
+                        asked: a.asked.clone(),
+                        doing: a.doing.clone(),
+                        said: a.said.clone(),
+                        question: a.question.as_ref().map(|p| p.question.text.clone()),
+                        drafts: a.drafts.iter().map(|d| format!("{}: {}", d.app, d.title)).collect(),
+                        route: a.route,
+                    })
+                    .collect();
                 state.lanes.observe_start(&dir, lane, &text, route, &running_ids, now);
-                state.lanes.other_lanes_context(&dir, lane, route, now)
+                state.lanes.parallel_threads_context(&dir, lane, route, &live_lanes, now)
             };
             // When standalone `for-youd` is running on loopback, ask it for curated `<for-you>`/`<inbox>` context.
             // Skip injecting personal context on turns explicitly privacy-split to `Cloud` or background handoffs.
@@ -2656,9 +2727,10 @@ impl ConversationHost {
             }
         }
         let mut env = self.inner.env.clone();
-        // Each lane's commands get an isolated sources file so parallel lanes never overwrite each other's cards.
+        // Each lane's commands get an isolated sources file and their lane id so parallel lanes never collide.
         crate::sources::start_file(sources_path);
         env.insert(crate::sources::VARIABLE.to_string(), sources_path.to_string_lossy().into_owned());
+        env.insert("GHOST_LANE".to_string(), lane.to_string());
         let steer = self.inner.state.lock().unwrap().active.get(lane).map(|active| active.steer.clone()).unwrap_or_default();
         let log = self.cached_log().ok().map(|(entries, _)| entries);
         let input =
@@ -2992,7 +3064,15 @@ impl ConversationHost {
 
     /// Queue text for after the current pass on `lane` (or the foreground active lane),
     /// deduplicating retries that carry a recently accepted `request_id`.
+    #[cfg(test)]
     pub fn queue_message_on_with_request_id(&self, text: &str, lane: Option<&str>, request_id: Option<&str>) -> Result<Value> {
+        self.queue_message_from_lane(text, lane, request_id, None)
+    }
+
+    /// Queue text for after the current pass on `lane` (or the foreground active lane), deduplicating
+    /// `request_id` retries and enforcing `Local -> Cloud` privacy when `from_lane` names a sibling lane.
+    pub fn queue_message_from_lane(&self, text: &str, lane: Option<&str>, request_id: Option<&str>, from_lane: Option<&str>) -> Result<Value> {
+        let dir = self.dir();
         let (response, emit, queue) = {
             let mut state = self.inner.state.lock().unwrap();
             if let Some(req_id) = request_id
@@ -3012,6 +3092,16 @@ impl ConversationHost {
                     }
                 },
             };
+            if let Some(sender) = from_lane
+                && state.lane_effective_route(&dir, sender) == Some(RoutePreference::Local)
+                && state.lane_effective_route(&dir, &target_id) != Some(RoutePreference::Local)
+            {
+                return Err(GhostError::new(
+                    "privacy_boundary",
+                    format!("Cannot pass context from local thread \"{sender}\" to non-local running thread \"{target_id}\"."),
+                    409,
+                ));
+            }
             let active = state.active.get_mut(&target_id).expect("checked active");
             if active.is_command {
                 return Err(GhostError::new("conversation_busy", "An owner command is running; send this when it ends.", 409));
@@ -3115,33 +3205,7 @@ impl ConversationHost {
             let closed_records = if include_closed { state.lanes.closed_lanes(&dir, &running_ids) } else { Vec::new() };
             let mut lanes: Vec<&ActiveLane> = state.active.values().collect();
             lanes.sort_by_key(|a| a.started_seq);
-            let active_lanes: Vec<Value> = lanes
-                .into_iter()
-                .map(|a| {
-                    let mut entry = json!({
-                        "lane": a.id,
-                        "asked": a.asked,
-                        "doing": a.doing,
-                        "question": a.question.as_ref().map(|pending| pending.question.to_json()),
-                        "followUp": a.follow_ups,
-                        "steering": a.steering,
-                    });
-                    if !a.said.is_empty() {
-                        entry["said"] = json!(a.said);
-                    }
-                    if !a.parts.is_empty() {
-                        entry["parts"] = Value::Array(a.parts.clone());
-                    }
-                    if a.question.is_some() {
-                        entry["questionSaid"] = json!(a.question_said);
-                    }
-                    if let Some(latest) = a.drafts.last() {
-                        entry["draft"] = latest.to_json();
-                        entry["drafts"] = Value::Array(a.drafts.iter().map(crate::sources::DraftCard::to_json).collect());
-                    }
-                    entry
-                })
-                .collect();
+            let active_lanes: Vec<Value> = lanes.into_iter().map(active_lane_to_json).collect();
             (
                 state.active.len(),
                 active_lanes,
@@ -3302,7 +3366,14 @@ impl ConversationHost {
     /// Closing also marks that lane read without deleting anything from `.conversation.jsonl`, and when
     /// `allow_handoff` is true, asks the decision model in the background whether unsaved durable notes
     /// or reminders should be flushed before retiring the thread.
+    #[cfg(test)]
     pub fn close_lane(&self, lane: &str, reopen: bool, allow_handoff: bool) -> Result<bool> {
+        self.close_lane_with_stop(lane, reopen, allow_handoff, false)
+    }
+
+    /// Close (or reopen) an open thread so it leaves (or returns to) the bar hover and automatic routing,
+    /// optionally aborting and draining a still-running lane first (`stop_if_running: true`).
+    pub fn close_lane_with_stop(&self, lane: &str, reopen: bool, allow_handoff: bool, stop_if_running: bool) -> Result<bool> {
         if !crate::lanes::is_valid_lane_id(lane) {
             return Err(GhostError::invalid("lane must be a valid lane identifier."));
         }
@@ -3317,6 +3388,16 @@ impl ConversationHost {
             }
             self.announce();
             return Ok(true);
+        }
+        if stop_if_running && self.inner.state.lock().unwrap().active.contains_key(lane) {
+            let _ = self.stop_turn_targeted(Some(lane), false);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut state = self.inner.state.lock().unwrap();
+            while state.active.contains_key(lane) {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
+                let (next, _) = self.inner.active_changed.wait_timeout(state, rem).unwrap();
+                state = next;
+            }
         }
         let (closed_in_store, handoff_record) = {
             let mut state = self.inner.state.lock().unwrap();
@@ -3846,12 +3927,20 @@ impl ConversationHost {
         } else {
             (crate::conversation_log::transcript_page_for_lane(&entries, lane, offset.unwrap_or(0), limit), None)
         };
+        let start_offset = tail_offset.unwrap_or_else(|| offset.unwrap_or(0));
+        let at_tail = start_offset.saturating_add(page.messages.len()) >= page.total;
         let mut obj = json!({
             "messages": page.messages.iter().map(|message| message.to_json()).collect::<Vec<_>>(),
             "total": page.total,
             "truncated": page.messages.len() < page.total,
             "lane": lane,
         });
+        if session.is_none_or(|s| s == "current")
+            && at_tail
+            && let Some(active) = self.inner.state.lock().unwrap().active.get(lane).map(active_lane_to_json)
+        {
+            obj["active"] = active;
+        }
         if let Some(start) = tail_offset {
             obj["offset"] = json!(start);
         }
@@ -4169,6 +4258,10 @@ impl ConversationHost {
 }
 
 impl TurnAdmission {
+    pub fn lane_id(&self) -> &str {
+        &self.lane
+    }
+
     /// Run the turn on this thread: every event but the last through `emit`,
     /// then exactly one terminal `done` or `error`.
     pub fn run(mut self, emit: Emit) {

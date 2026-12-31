@@ -345,6 +345,7 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     // Steering is a follow-up handed to the running turn at once, where what answers takes one mid-turn.
     let steer = ctx.parsed.boolean("steer");
     let follow_up = steer || ctx.parsed.boolean("follow-up");
+    let no_wait = ctx.parsed.boolean("no-wait");
     let aside = ctx.parsed.boolean("aside");
     let target_lane = match ctx.parsed.string("lane").map(str::trim).filter(|s| !s.is_empty()) {
         None => None,
@@ -357,32 +358,53 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     if target_lane.is_some() && aside {
         return Err(CliError::usage("--lane cannot be used with --aside."));
     }
-    let text = message_text(ctx)?;
-    if text.trim().is_empty() {
+    let caller_lane = crate::env::var(ctx.runtime.env, "GHOST_LANE").map(str::trim).filter(|s| crate::lanes::is_valid_lane_id(s)).map(str::to_string);
+    if let Some(ref from) = caller_lane
+        && !follow_up
+        && target_lane.as_deref() == Some(from.as_str())
+    {
+        return Err(CliError::usage(format!(
+            "Already running on lane {from}; pass --follow-up to queue for your next pass, or --lane <other-id> to message another thread."
+        )));
+    }
+    let raw_text = message_text(ctx)?;
+    if raw_text.trim().is_empty() {
         return Err(CliError::usage("Message text cannot be empty. Try: ghost say \"<message>\" (or pipe via stdin)"));
     }
+    let text = match (&caller_lane, &target_lane) {
+        (Some(from), Some(target)) if target != from && !raw_text.trim_start().starts_with("[From thread ") => {
+            format!("[From thread {from}] {}", raw_text.trim())
+        }
+        _ => raw_text,
+    };
     // The stream borrows the runtime for printing, so the client is this command's own from here.
     let (mut client, timeout) = (ctx.client()?.clone(), Some(ctx.timeout));
 
     let busy = |error: &ClientError| matches!(error, ClientError::Status { code: Some(code), .. } if code == "conversation_busy");
     // A follow-up is often a background command waking the ghost with nobody watching, so it is not lost to a
     // conversation that is between turns or running the owner's own command: it waits for it.
+    // Never spin-wait when called synchronously from inside a running Ghost turn (`caller_lane.is_some()`) or with `--no-wait`.
     let waited = std::time::Instant::now();
-    let patient = |error: &ClientError| follow_up && busy(error) && waited.elapsed() < FOLLOW_UP_PATIENCE;
+    let patient = |error: &ClientError| follow_up && !no_wait && caller_lane.is_none() && busy(error) && waited.elapsed() < FOLLOW_UP_PATIENCE;
 
-    let mut stopper = client.clone();
     let mut answer_client = client.clone();
     let active_lane: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(target_lane.clone()));
-    let stop_lane = active_lane.clone();
-    let watch = InterruptWatch::install(move || {
-        let body = match stop_lane.lock().unwrap().clone() {
-            Some(lane) => json!({ "lane": lane }),
-            None => json!({}),
-        };
-        let _ = stopper.request("POST", "/api/conversation/stop", Some(&body), timeout);
+    let watch = (!no_wait).then(|| {
+        let mut stopper = client.clone();
+        let stop_lane = active_lane.clone();
+        InterruptWatch::install(move || {
+            let body = match stop_lane.lock().unwrap().clone() {
+                Some(lane) => json!({ "lane": lane }),
+                None => json!({}),
+            };
+            let _ = stopper.request("POST", "/api/conversation/stop", Some(&body), timeout);
+        })
     });
+    let is_interrupted = || watch.as_ref().is_some_and(InterruptWatch::interrupted);
     let mut turn = Turn::default();
-    let interactive_confirm = ctx.runtime.stdin.is_tty
+    let interactive_confirm = !no_wait
+        && caller_lane.is_none()
+        && ctx.runtime.stdin.is_tty
         && ctx.runtime.stdout_is_tty
         && !ctx.parsed.boolean("json")
         && !ctx.parsed.boolean("quiet")
@@ -395,6 +417,12 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     if let Some(ref lane) = target_lane {
         req_body["lane"] = json!(lane);
     }
+    if let Some(ref from) = caller_lane {
+        req_body["fromLane"] = json!(from);
+    }
+    if no_wait && !aside {
+        req_body["queueIfBusy"] = json!(true);
+    }
     if interactive_confirm {
         req_body["confirmAmbiguous"] = json!(true);
     }
@@ -403,6 +431,9 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
             let mut queue_body = json!({ "text": text });
             if let Some(ref lane) = target_lane {
                 queue_body["lane"] = json!(lane);
+            }
+            if let Some(ref from) = caller_lane {
+                queue_body["fromLane"] = json!(from);
             }
             match client.request("POST", "/api/conversation/queue", Some(&queue_body), timeout) {
                 Ok(queued) => {
@@ -423,14 +454,26 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
                     return Ok(EXIT_SUCCESS);
                 }
                 // A follow-up with no turn running is the next turn: this is how a
-                // background command wakes the ghost that started it.
+                // background command or sibling thread wakes an idle thread.
                 Err(ClientError::Status { code: Some(code), .. }) if code == "conversation_not_streaming" => {}
-                Err(error) if patient(&error) && !watch.interrupted() => {
+                Err(error) if patient(&error) && !is_interrupted() => {
                     std::thread::sleep(FOLLOW_UP_RETRY);
                     continue;
                 }
                 Err(error) => return Err(error.into()),
             }
+        }
+        if no_wait {
+            let payload = client.request("POST", "/api/messages", Some(&req_body), timeout)?;
+            let human = if payload["queued"] == Value::Bool(true) {
+                "Queued.\n".to_string()
+            } else if let Some(lane) = payload["lane"].as_str() {
+                format!("Started on lane {lane}.\n")
+            } else {
+                "Started.\n".to_string()
+            };
+            ctx.emit(&payload, || Rendered::Secondary(human));
+            return Ok(EXIT_SUCCESS);
         }
         match client.stream("/api/messages", Some(&req_body), None, &mut |event| {
             if event.get("type").and_then(Value::as_str) == Some("start")
@@ -440,7 +483,7 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
             }
             turn.on_event(ctx, &mut answer_client, timeout, event);
         }) {
-            Err(error) if patient(&error) && !watch.interrupted() => std::thread::sleep(FOLLOW_UP_RETRY),
+            Err(error) if patient(&error) && !is_interrupted() => std::thread::sleep(FOLLOW_UP_RETRY),
             Ok(()) => {
                 if let Some(choose) = turn.choose_lane.take() {
                     let Some((picked_lane, audit_id)) = prompt_choose_lane_tty(ctx, &choose) else {
@@ -464,7 +507,7 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
             Err(error) => return Err(error.into()),
         }
     }
-    let interrupted = watch.interrupted();
+    let interrupted = is_interrupted();
     drop(watch);
     if turn.done.is_none() {
         ctx.err("ghost: turn stream ended without a terminal event\n");

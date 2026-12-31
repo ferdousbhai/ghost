@@ -924,15 +924,30 @@ impl Shared {
                     confirm_ambiguous: body.get("confirmAmbiguous").and_then(Value::as_bool).unwrap_or(false),
                     audit_id,
                     request_id,
+                    from_lane: optional_lane_field(&body, "fromLane")?,
                 };
                 let abort = caller_gone(responder);
                 match host.admit_turn_with_options(prompt, opts, &abort)? {
-                    AdmitOutcome::Turn(admission) => Ok(Reply::Stream(Box::new(Self::start_turn(admission)))),
-                    AdmitOutcome::Queued { lane, follow_up } => Ok(Reply::Stream(Box::new(move |responder| {
-                        if let Ok(mut stream) = responder.event_stream() {
-                            let _ = stream.write(&encode_sse(&json!({ "type": "queued", "lane": lane, "followUp": follow_up })));
+                    AdmitOutcome::Turn(admission) => {
+                        if wants_json {
+                            let lane = admission.lane_id().to_string();
+                            std::thread::spawn(move || admission.run(Arc::new(|_| {})));
+                            ok(json!({ "started": true, "lane": lane }))
+                        } else {
+                            Ok(Reply::Stream(Box::new(Self::start_turn(admission))))
                         }
-                    }))),
+                    }
+                    AdmitOutcome::Queued { lane, follow_up } => {
+                        if wants_json {
+                            ok(json!({ "queued": true, "lane": lane, "followUp": follow_up }))
+                        } else {
+                            Ok(Reply::Stream(Box::new(move |responder| {
+                                if let Ok(mut stream) = responder.event_stream() {
+                                    let _ = stream.write(&encode_sse(&json!({ "type": "queued", "lane": lane, "followUp": follow_up })));
+                                }
+                            })))
+                        }
+                    }
                     AdmitOutcome::ChooseLane { audit_id, recommended, options } => Ok(Reply::Stream(Box::new(move |responder| {
                         if let Ok(mut stream) = responder.event_stream() {
                             let _ = stream.write(&encode_sse(&json!({
@@ -1152,7 +1167,8 @@ impl Shared {
                 let lane = optional_lane_field(&body, "lane")?.ok_or_else(|| GhostError::invalid("\"lane\" must be a non-empty lane identifier."))?;
                 let reopen = body.get("reopen").and_then(Value::as_bool).unwrap_or(false);
                 let handoff = body.get("handoff").and_then(Value::as_bool).unwrap_or(true);
-                host.close_lane(&lane, reopen, handoff)?;
+                let stop = body.get("stop").and_then(Value::as_bool).unwrap_or(false);
+                host.close_lane_with_stop(&lane, reopen, handoff, stop)?;
                 ok(json!({ "ok": true, "lane": lane, "closed": !reopen }))
             }
             Route::Answer => {
@@ -1173,7 +1189,8 @@ impl Shared {
                 let text = text.ok_or_else(|| GhostError::invalid("\"text\" must be a non-empty string."))?;
                 let lane = optional_lane_field(&body, "lane")?;
                 let request_id = optional_request_id_field(&body)?;
-                ok(host.queue_message_on_with_request_id(text, lane.as_deref(), request_id.as_deref())?)
+                let from_lane = optional_lane_field(&body, "fromLane")?;
+                ok(host.queue_message_from_lane(text, lane.as_deref(), request_id.as_deref(), from_lane.as_deref())?)
             }
             Route::SteerPost => {
                 let body = context.body()?;

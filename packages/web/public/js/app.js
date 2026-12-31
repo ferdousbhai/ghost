@@ -660,12 +660,64 @@ const conv = () => machineOf(route)?.conv;
 /** The open machine's ghost, by name. */
 // The ghost has no name: it is the ghost on the machine the conversation is with.
 const machineName = () => { const machine = machineOf(route); return machine ? label(machine.host) : "Ghost"; };
+/** Selected thread filter on multi-thread conversations (`null` = All, `"new"` = fresh aside, or lane id). */
+let selectedLane = null;
+
+function truncateThreadLabel(raw) {
+  const clean = String(raw || "").trim().replace(/\s+/g, " ");
+  return clean.length > 24 ? clean.slice(0, 24).trimEnd() + "…" : clean;
+}
+
+/** Ordered list of active and open parallel threads from `GET /api/conversation`. */
+export function openThreadsOf(c, currentLane = null) {
+  if (!c || typeof c !== "object") return [];
+  const active = Array.isArray(c.activeLanes) ? c.activeLanes : [];
+  const unread = Array.isArray(c.unreadLanes) ? c.unreadLanes : [];
+  const open = Array.isArray(c.openLanes) ? c.openLanes : [];
+  const order = [];
+  const push = (id) => { if (id && !order.includes(id)) order.push(id); };
+  for (const r of active) if (r?.question) push(r.lane);
+  for (const u of unread) push(u?.lane);
+  for (const r of active) push(r?.lane);
+  for (const o of open) push(o?.lane);
+  if (currentLane && currentLane !== "new") push(currentLane);
+  return order.map((lane) => {
+    const r = active.find((x) => x?.lane === lane);
+    const u = unread.find((x) => x?.lane === lane);
+    const o = open.find((x) => x?.lane === lane);
+    const isRunning = !!r;
+    const asking = !!r?.question;
+    const isUrgent = asking || (!isRunning && !!(u || o?.unread || o?.failed));
+    const title = r?.asked || o?.title || u?.title || lane;
+    return {
+      lane,
+      label: truncateThreadLabel(title),
+      working: isRunning && !asking,
+      urgent: isUrgent,
+    };
+  });
+}
+
+const focusedLaneId = () => (selectedLane && selectedLane !== "new" ? selectedLane : null);
 const turnHere = () => !!turn && turn.host === route;
 /** This page's turn is here and its bubbles are on screen. */
-const liveHere = () => turnHere() && turn.shown;
-const runningHere = () => turnHere() || !!conv()?.running;
+const liveHere = () => turnHere() && turn.shown && (!focusedLaneId() || !turn.lane || turn.lane === focusedLaneId());
+const runningHere = () => {
+  const focus = focusedLaneId();
+  if (!focus) return turnHere() || !!conv()?.running;
+  if (turnHere() && (!turn.lane || turn.lane === focus)) return true;
+  const active = conv()?.activeLanes;
+  return Array.isArray(active) ? active.some((a) => a?.lane === focus) : false;
+};
 /** The ghost's live mid-turn question, while it waits for the owner's answer. */
-const openQuestion = () => (owner() ? (turnHere() ? turn.question : conv()?.question) : null) || null;
+const openQuestion = () => {
+  if (!owner()) return null;
+  const focus = focusedLaneId();
+  if (!focus) return (turnHere() ? turn.question : conv()?.question) || null;
+  if (turnHere() && turn.lane === focus && turn.question) return turn.question;
+  const active = conv()?.activeLanes;
+  return (Array.isArray(active) && active.find((a) => a?.lane === focus)?.question) || null;
+};
 /** Draft selections/inputs for the active question, keyed by question.id so redraws never reset taps. */
 let questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
 /** Active ambiguous-routing thread picker (`choose_lane`), when waiting for the owner to pick a conversation. */
@@ -768,6 +820,12 @@ function openChat() {
   liveSteps.replaceChildren();
   questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
   pendingChoose = null;
+  selectedLane = null;
+  if ($("lanes")) {
+    $("lanes").hidden = true;
+    $("lanes").dataset.sig = "";
+    $("lanes").replaceChildren();
+  }
   show("");
   clearTray();
   $("chat-tools").open = false;
@@ -1241,11 +1299,15 @@ function fillInbox(node, item) {
 
 const fill = { owner: fillOwner, inbox: fillInbox, ghost: fillGhost };
 
-let cachedPageMessages = null, cachedPageThread = [];
+let cachedPageMessages = null, cachedPageLane = null, cachedPageThread = [];
 function pageThread() {
-  if (cachedPageMessages !== page.messages) {
+  if (selectedLane === "new") return [];
+  const focus = focusedLaneId();
+  if (cachedPageMessages !== page.messages || cachedPageLane !== focus) {
     cachedPageMessages = page.messages;
-    cachedPageThread = thread(page.messages);
+    cachedPageLane = focus;
+    const msgs = focus ? page.messages.filter((m) => (m.lane || "main") === focus) : page.messages;
+    cachedPageThread = thread(msgs);
   }
   return cachedPageThread;
 }
@@ -1273,7 +1335,13 @@ function draw() {
   // Where the reader is now, not only where the last scroll event left them.
   const stick = following && atBottom();
   const settled = asking(pageThread(), openQuestion());
-  const live = liveHere() ? thread((turn.prior || []).concat(turn.messages)) : activeBubbles(conv()?.activeLanes);
+  const rawActive = conv()?.activeLanes;
+  const filteredActive = focusedLaneId() && Array.isArray(rawActive) ? rawActive.filter((a) => a?.lane === focusedLaneId()) : rawActive;
+  const live = selectedLane === "new"
+    ? []
+    : liveHere()
+      ? thread((turn.prior || []).concat(turn.messages).filter((m) => !focusedLaneId() || (m.lane || turn.lane || "main") === focusedLaneId()))
+      : activeBubbles(filteredActive);
   const items = settled.concat(live);
   // A turn that just ended comes back from the transcript under its own keys: what was open in it stays open.
   const ended = live.length ? [] : [...nodes].filter(([key]) => key.startsWith("live")).map(([, node]) => !!node.work?.open);
@@ -1395,6 +1463,12 @@ async function sendAnswer(host, payload) {
       if (conv()) conv().question = null;
       questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
   pendingChoose = null;
+  selectedLane = null;
+  if ($("lanes")) {
+    $("lanes").hidden = true;
+    $("lanes").dataset.sig = "";
+    $("lanes").replaceChildren();
+  }
       drawMeta();
     }
   } catch (error) {
@@ -1409,6 +1483,12 @@ function renderQuestion(question) {
   if (!question) {
     questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
   pendingChoose = null;
+  selectedLane = null;
+  if ($("lanes")) {
+    $("lanes").hidden = true;
+    $("lanes").dataset.sig = "";
+    $("lanes").replaceChildren();
+  }
     if (options.dataset.sig) {
       options.dataset.sig = "";
       options.replaceChildren();
@@ -1593,6 +1673,121 @@ function renderChooseLane(choice) {
   options.append(cancel);
 }
 
+function selectThread(lane) {
+  if (selectedLane === lane) return;
+  selectedLane = lane;
+  pendingChoose = null;
+  drawMeta();
+  draw();
+  toBottom({ force: true });
+  if (lane && lane !== "new" && route && owner()) {
+    const u = conv()?.unreadLanes?.find((x) => x?.lane === lane);
+    if (u?.updatedAt) {
+      api(route, "/conversation/read", { method: "PUT", body: { lane, readThrough: u.updatedAt } })
+        .then(() => loadConversation())
+        .catch(() => {});
+    }
+  }
+  prompt?.focus();
+}
+
+async function closeThread(host, lane) {
+  if (!host || !lane || !owner()) return;
+  const threads = openThreadsOf(conv(), focusedLaneId());
+  const idx = threads.findIndex((t) => t.lane === lane);
+  if (turnHere() && turn.lane === lane) {
+    turn.shown = false;
+    turn.abort?.abort();
+    turn = null;
+  }
+  if (selectedLane === lane) {
+    const next = threads[idx + 1] || threads[idx - 1];
+    selectedLane = next ? next.lane : null;
+  }
+  try {
+    await api(host, "/conversation/lanes/close", { method: "POST", body: { lane, stop: true } });
+    if (route === host) await loadConversation();
+  } catch (error) {
+    if (route === host) show(error);
+  }
+}
+
+function rotateThread(delta) {
+  const threads = openThreadsOf(conv(), focusedLaneId());
+  if (threads.length < 2) return false;
+  const curIdx = threads.findIndex((t) => t.lane === selectedLane);
+  const nextIdx = curIdx < 0 ? (delta < 0 ? threads.length - 1 : 0) : (curIdx + delta + threads.length) % threads.length;
+  selectThread(threads[nextIdx].lane);
+  return true;
+}
+
+function renderLanes() {
+  const bar = $("lanes");
+  if (!bar) return;
+  if (!owner() || !route) {
+    bar.hidden = true;
+    bar.dataset.sig = "";
+    return;
+  }
+  const threads = openThreadsOf(conv(), focusedLaneId());
+  if (threads.length < 2 && !selectedLane) {
+    bar.hidden = true;
+    bar.dataset.sig = "";
+    return;
+  }
+  const sig = JSON.stringify({ selectedLane, threads });
+  if (bar.dataset.sig === sig) return;
+  bar.dataset.sig = sig;
+  bar.replaceChildren();
+
+  const allPill = el("span", "lane-pill solo" + (selectedLane === null ? " active" : ""));
+  const allBtn = el("button", "lane-tab", "All");
+  allBtn.type = "button";
+  allBtn.setAttribute("role", "tab");
+  allBtn.setAttribute("aria-selected", String(selectedLane === null));
+  allBtn.onclick = () => selectThread(null);
+  allPill.append(allBtn);
+  bar.append(allPill);
+
+  for (const t of threads) {
+    const active = selectedLane === t.lane;
+    const pill = el("span", "lane-pill" + (active ? " active" : ""));
+    pill.onauxclick = (ev) => {
+      if (ev.button === 1) {
+        ev.preventDefault();
+        closeThread(route, t.lane);
+      }
+    };
+    const btn = el("button", "lane-tab");
+    btn.type = "button";
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", String(active));
+    const dot = el("span", "lane-dot" + (t.urgent ? " urgent" : t.working ? " working" : ""));
+    dot.setAttribute("aria-hidden", "true");
+    btn.append(dot, el("span", "lane-label", t.label));
+    btn.onclick = () => selectThread(t.lane);
+
+    const closeBtn = el("button", "lane-close", "×");
+    closeBtn.type = "button";
+    closeBtn.title = "Close thread (Alt+W)";
+    closeBtn.setAttribute("aria-label", `Close ${t.label}`);
+    closeBtn.onclick = (ev) => {
+      ev.stopPropagation();
+      closeThread(route, t.lane);
+    };
+    pill.append(btn, closeBtn);
+    bar.append(pill);
+  }
+
+  const newBtn = el("button", "lane-new" + (selectedLane === "new" ? " active" : ""), "+");
+  newBtn.type = "button";
+  newBtn.title = "New conversation (Alt+N)";
+  newBtn.setAttribute("aria-label", "New conversation");
+  newBtn.onclick = () => selectThread("new");
+  bar.append(newBtn);
+  bar.hidden = false;
+}
+
 /** The header, the ghost's open question, and what the composer offers. */
 function drawMeta() {
   const m = machineOf(route);
@@ -1608,6 +1803,7 @@ function drawMeta() {
   }
   document.title = machineName() + " · SummonGhost";
   $("chat-tools").hidden = !owner() || !c?.messageCount;
+  renderLanes();
   const question = openQuestion();
   if (pendingChoose && pendingChoose.host === route) {
     renderChooseLane(pendingChoose);
@@ -1678,10 +1874,53 @@ if (hasAppDom) {
     for (const menu of document.querySelectorAll("details.tools[open]")) if (!menu.contains(event.target)) menu.open = false;
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key !== "Escape") return;
-    for (const menu of document.querySelectorAll("details.tools[open]")) {
-      menu.open = false;
-      menu.querySelector("summary").focus();
+    if (event.key === "Escape") {
+      for (const menu of document.querySelectorAll("details.tools[open]")) {
+        menu.open = false;
+        menu.querySelector("summary").focus();
+      }
+      return;
+    }
+    if (!route || !owner() || isTrainHash(location.hash) || modelPicker?.open || restart?.open || confirmAdd?.open) return;
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      if (event.key >= "1" && event.key <= "9") {
+        const threads = openThreadsOf(conv(), focusedLaneId());
+        const target = threads[Number(event.key) - 1];
+        if (target) {
+          event.preventDefault();
+          selectThread(target.lane);
+        }
+        return;
+      }
+      if (event.key === "0") {
+        event.preventDefault();
+        selectThread(null);
+        return;
+      }
+      if (event.key === "ArrowLeft" || event.key === "[") {
+        if (rotateThread(-1)) event.preventDefault();
+        return;
+      }
+      if (event.key === "ArrowRight" || event.key === "]") {
+        if (rotateThread(1)) event.preventDefault();
+        return;
+      }
+      if (event.key === "w" || event.key === "W") {
+        const focus = focusedLaneId();
+        if (focus) {
+          event.preventDefault();
+          closeThread(route, focus);
+        }
+        return;
+      }
+      if (event.key === "n" || event.key === "N") {
+        event.preventDefault();
+        selectThread("new");
+        return;
+      }
+    }
+    if (event.ctrlKey && !event.altKey && !event.metaKey && event.key === "Tab") {
+      if (rotateThread(event.shiftKey ? -1 : 1)) event.preventDefault();
     }
   });
 }
@@ -2111,12 +2350,20 @@ async function submit() {
     const message = await compose(host);
     if (route !== host) return;
     pendingChoose = null;
-    const explicitAside = /^\?\s+\S/.test(message);
+    const explicitAside = selectedLane === "new" || /^\?\s+\S/.test(message);
+    const pinnedLane = !explicitAside ? focusedLaneId() : null;
     const queueIfBusy = runningHere() && !explicitAside;
-    const viewingLane = (turnHere() && turn.lane) || page.messages.at(-1)?.lane || "main";
+    const viewingLane = pinnedLane || (turnHere() && turn.lane) || page.messages.at(-1)?.lane || "main";
     const requestId = makeRequestId();
     try {
-      await send(host, message, unlock, { queueIfBusy, viewingLane, confirmAmbiguous: !explicitAside, requestId });
+      await send(host, message, unlock, {
+        aside: selectedLane === "new" ? true : undefined,
+        lane: pinnedLane || undefined,
+        queueIfBusy,
+        viewingLane,
+        confirmAmbiguous: !explicitAside && !pinnedLane,
+        requestId,
+      });
     } catch (error) {
       // A turn another device started, or all parallel slots are full: fall back to queueing.
       if (error.code !== "conversation_busy" || !(await queue(host, message))) throw error;
@@ -2194,7 +2441,7 @@ async function stop() {
   if (stopping) return;
   stopping = true;
   const host = route;
-  const lane = turnHere() && turn.lane ? turn.lane : null;
+  const lane = focusedLaneId() || (turnHere() && turn.lane ? turn.lane : null);
   try {
     let data = null;
     try {
@@ -2255,6 +2502,7 @@ async function send(host, message, unlock, opts = {}) {
       if (typeof ev.lane === "string" && ev.lane) {
         mine.lane = ev.lane;
         if (ev.lane !== "main" && mine.messages[0]) mine.messages[0].lane = ev.lane;
+        if (route === host && selectedLane === "new") selectedLane = ev.lane;
       }
       if (typeof ev.runningCount === "number" && ev.runningCount > 0) mine.runningCount = ev.runningCount;
     }
