@@ -2092,9 +2092,8 @@ fn lane_and_targeted_stop_cli_round_trip() {
     assert_eq!(daemon.run(&["stop", "--lane", "l2", "-q"]).code, 0);
     assert_eq!(daemon.run(&["lane", "close", "main", "-q"]).code, 0);
     assert_eq!(daemon.run(&["lane", "close", "main", "--stop", "-q"]).code, 0);
-    assert_eq!(daemon.run(&["lane", "close", "main", "--no-handoff", "-q"]).code, 0);
     assert_eq!(daemon.run(&["lane", "close", "main", "--reopen", "-q"]).code, 0);
-    assert_eq!(daemon.run(&["lane", "close", "main", "--reopen", "--no-handoff"]).code, 2);
+    assert_eq!(daemon.run(&["lane", "close", "main", "--no-handoff"]).code, 2);
     assert_eq!(daemon.run(&["lane", "close", "main", "--reopen", "--stop"]).code, 2);
     assert_eq!(daemon.run(&["lane", "handoff", "main"]).code, 2);
 
@@ -2102,7 +2101,6 @@ fn lane_and_targeted_stop_cli_round_trip() {
     assert!(reqs.contains(&sent("POST /api/conversation/stop", json!({ "lane": "l2" }))));
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main" }))));
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "stop": true }))));
-    assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "handoff": false }))));
     assert!(reqs.contains(&sent("POST /api/conversation/lanes/close", json!({ "lane": "main", "reopen": true }))));
 }
 

@@ -256,7 +256,7 @@ export function fold(messages, ev) {
     if (typeof ev.delta !== "string") return null;
     // A notice is told from reasoning by its words alone, and is never part of it.
     const trimmed = ev.delta.trimStart();
-    if (["Loading the local model", "Retrying", "Handing off"].some((start) => trimmed.startsWith(start)) || trimmed.includes("quota reached; switching to ")) return ev.delta.trim();
+    if (["Loading the local model", "Retrying"].some((start) => trimmed.startsWith(start)) || trimmed.includes("quota reached; switching to ")) return ev.delta.trim();
     const parts = said(), last = parts.at(-1);
     if (last?.type === "thinking") last.text += ev.delta;
     else parts.push({ type: "thinking", text: ev.delta.trimStart() });

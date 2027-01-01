@@ -1166,9 +1166,8 @@ impl Shared {
                 let body = context.body()?;
                 let lane = optional_lane_field(&body, "lane")?.ok_or_else(|| GhostError::invalid("\"lane\" must be a non-empty lane identifier."))?;
                 let reopen = body.get("reopen").and_then(Value::as_bool).unwrap_or(false);
-                let handoff = body.get("handoff").and_then(Value::as_bool).unwrap_or(true);
                 let stop = body.get("stop").and_then(Value::as_bool).unwrap_or(false);
-                host.close_lane_with_stop(&lane, reopen, handoff, stop)?;
+                host.close_lane_with_stop(&lane, reopen, stop)?;
                 ok(json!({ "ok": true, "lane": lane, "closed": !reopen }))
             }
             Route::Answer => {

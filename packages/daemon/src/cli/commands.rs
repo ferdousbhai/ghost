@@ -453,8 +453,8 @@ pub fn stop_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-/// `ghost lane [list [--all | --closed] | close <id> [--reopen | --no-handoff]]`: inspect working/open/closed threads,
-/// or close/reopen one (closing triggers a background decision-gated handoff unless `--no-handoff`).
+/// `ghost lane [list [--all | --closed] | close <id> [--stop] [--reopen]]`: inspect working/open/closed threads,
+/// or close/reopen one.
 pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
     let action = ctx.parsed.positionals.first().cloned().unwrap_or_else(|| "list".to_string());
     let target = ctx.parsed.positionals.get(1).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -466,8 +466,8 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
             if extra {
                 return Err(CliError::usage("ghost lane list takes no extra arguments."));
             }
-            if ctx.parsed.boolean("reopen") || ctx.parsed.boolean("no-handoff") || ctx.parsed.boolean("stop") {
-                return Err(CliError::usage("--stop, --reopen, and --no-handoff are only valid with `ghost lane close`."));
+            if ctx.parsed.boolean("reopen") || ctx.parsed.boolean("stop") {
+                return Err(CliError::usage("--stop and --reopen are only valid with `ghost lane close`."));
             }
             if show_all && show_closed {
                 return Err(CliError::usage("Use either --all or --closed, not both."));
@@ -542,21 +542,15 @@ pub fn lane_command(ctx: &mut Context) -> Result<i32, CliError> {
                 return Err(CliError::usage("lane must be a valid lane identifier."));
             }
             let reopen = ctx.parsed.boolean("reopen");
-            let no_handoff = ctx.parsed.boolean("no-handoff");
             let stop = ctx.parsed.boolean("stop");
-            if reopen && (no_handoff || stop) {
-                return Err(CliError::usage("--reopen cannot be combined with --stop or --no-handoff."));
+            if reopen && stop {
+                return Err(CliError::usage("--reopen cannot be combined with --stop."));
             }
             let mut body = json!({ "lane": lane });
             if reopen {
                 body["reopen"] = Value::Bool(true);
-            } else {
-                if no_handoff {
-                    body["handoff"] = Value::Bool(false);
-                }
-                if stop {
-                    body["stop"] = Value::Bool(true);
-                }
+            } else if stop {
+                body["stop"] = Value::Bool(true);
             }
             let response = ctx.request("POST", "/api/conversation/lanes/close", Some(&body))?;
             ctx.emit(&response, || {

@@ -443,6 +443,7 @@ fi
             vec!["stop", "--yes"],
             vec!["help", "no-such-topic"],
             vec!["lane", "handoff", "main"],
+            vec!["lane", "close", "main", "--no-handoff"],
             vec!["archive", "purge", "--yes"],
             vec!["instructions", "edit"],
             vec!["decide"],

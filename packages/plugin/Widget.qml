@@ -7,8 +7,8 @@
 //
 // Left click summons ghost-bar (opening directly to any unread reply, error,
 // or open question). Hovering when Ghost is working (1+ parallel runs), has an
-// open question, has open threads (unread or unexpired and not yet handed off),
-// or has an update ready opens the compact popover. Right click opens settings.
+// open question, has open threads, or has an update ready opens the compact
+// popover. Right click opens settings.
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -284,7 +284,7 @@ BarWidget {
 
   // The card, open or not; the shell closes it by close() on a click
   // anywhere else. `hoverPreview` shows the compact popover (working parallel
-  // runs, open questions, open/unhanded-off threads, and update notice).
+  // runs, open questions, open threads, and update notice).
   property bool popupOpen: false
   property bool hoverPreview: false
   readonly property bool hasHoverContent: fresh && (running || questionText !== "" || unread || failed || openLanesCount > 0 || restartNeeded)

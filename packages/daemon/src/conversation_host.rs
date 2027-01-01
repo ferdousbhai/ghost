@@ -591,7 +591,7 @@ struct Inner {
     lane_audit: Mutex<crate::lanes::LaneAuditStore>,
     /// Serializes appends/rotation/wipes of mode-0600 `decisions.jsonl` in ghost home.
     decisions_log: Mutex<()>,
-    /// Aborted on shutdown/drop so background decision handoff gates cancel immediately.
+    /// Aborted on shutdown/drop so running turns and questions distinguish daemon stop from manual Stop.
     shutdown_abort: Abort,
 }
 
@@ -647,11 +647,6 @@ pub enum AdmitOutcome {
 }
 
 /// An admitted turn on one lane: that lane stays active until `run` returns (or this is dropped).
-/// Wrap-up prompt used when the decision gate approves a background handoff on a closing or expiring lane.
-const HANDOFF_PROMPT: &str = "Wrap up and hand off this thread: save only clear, unsaved durable decisions, open items, deadlines, or preferences to the right file in Notes/ or Reminders/ (skip if nothing durable needs saving). Never ask questions. Reply in 1-2 short lines confirming what was saved or that nothing needed saving.";
-/// Maximum transcript characters passed to the decision model for handoff classification.
-const HANDOFF_DECISION_MAX_CHARS: usize = 3_000;
-
 pub struct TurnAdmission {
     host: ConversationHost,
     lane: String,
@@ -659,7 +654,6 @@ pub struct TurnAdmission {
     prompt: String,
     screen: Option<String>,
     command: Option<OwnerCommand>,
-    close_on_finish: bool,
     abort: Abort,
     active: bool,
 }
@@ -1425,7 +1419,8 @@ impl ConversationHost {
         publisher.changed.notify_all();
     }
 
-    /// Say how the ghost stands now: coalesced onto the background writer thread.
+    /// Say how the ghost stands now: coalesced onto the background writer thread (test helper).
+    #[cfg(test)]
     fn publish(&self) {
         self.schedule_publish(true);
     }
@@ -1546,18 +1541,6 @@ impl ConversationHost {
         self.doing(lane, Some(format!("{what}: {}", text::suffix(line, 200))));
     }
 
-    /// Warm an existing `agy acp` session in the background so tier, context window, and models populate immediately.
-    pub fn warm_answerer(&self) {
-        let Some(answerer) = self.inner.answerer.clone() else { return };
-        let host = self.clone();
-        std::thread::spawn(move || {
-            let Ok(persona) = host.render_persona() else { return };
-            answerer.warm_session(&host.dir(), &persona);
-            host.refresh_runtime_snapshot_now();
-            host.publish();
-        });
-    }
-
     /// Start the background runtime/decision/quota discovery loop and half-minute `state.json` heartbeat.
     pub fn keep_saying(&self) {
         self.start_runtime_refresh_loop();
@@ -1661,7 +1644,6 @@ impl ConversationHost {
                 prompt: prompt.to_string(),
                 screen: None,
                 command: Some(command),
-                close_on_finish: false,
                 abort,
                 active: true,
             }));
@@ -1963,7 +1945,6 @@ impl ConversationHost {
             prompt: clean_prompt,
             screen: opts.screen,
             command: None,
-            close_on_finish: false,
             abort,
             active: true,
         }))
@@ -1987,8 +1968,7 @@ impl ConversationHost {
             self.announce();
             return self.run_owner_command(command, emit, &admission.abort);
         }
-        let outcome =
-            self.run_passes(lane, admission.route, &admission.prompt, admission.screen.as_deref(), admission.close_on_finish, emit, &admission.abort);
+        let outcome = self.run_passes(lane, admission.route, &admission.prompt, admission.screen.as_deref(), emit, &admission.abort);
         let terminal = outcome.unwrap_or_else(|error| {
             self.inner.logger.error("turn failed", json!({ "error": error.message }));
             error_event(if admission.abort.is_aborted() { "aborted" } else { "error" }, &error.message)
@@ -2037,20 +2017,11 @@ impl ConversationHost {
 
     /// The passes of one turn on `lane`: the prompt, then each queued follow-up for that lane.
     #[allow(clippy::too_many_arguments)]
-    fn run_passes(
-        &self,
-        lane: &str,
-        route: RoutePreference,
-        prompt: &str,
-        screen: Option<&str>,
-        is_handoff: bool,
-        emit: &Emit,
-        abort: &Abort,
-    ) -> Result<Value> {
+    fn run_passes(&self, lane: &str, route: RoutePreference, prompt: &str, screen: Option<&str>, emit: &Emit, abort: &Abort) -> Result<Value> {
         let dir = self.dir();
         let mut blocks = 0usize;
         let mut terminal = json!({ "type": "done" });
-        let mark_reviewed = !is_handoff && prompt.contains("ghost help review");
+        let mark_reviewed = prompt.contains("ghost help review");
         let mut pending_screen = screen.map(format_screen_block);
         let mut next: Option<(String, Option<Origin>)> = Some((prompt.to_string(), None));
         while let Some((text, origin)) = next.take() {
@@ -2066,10 +2037,8 @@ impl ConversationHost {
             let wants_history = route == RoutePreference::Local
                 || (route == RoutePreference::Auto && self.inner.answerer.as_ref().is_some_and(|a| a.needs_history()));
             let history = if wants_history { self.prior_history(lane) } else { Vec::new() };
-            let commands_prefix = if is_handoff { String::new() } else { self.pending_owner_commands(lane) };
-            let other_lanes_prefix = if is_handoff {
-                None
-            } else {
+            let commands_prefix = self.pending_owner_commands(lane);
+            let other_lanes_prefix = {
                 let mut state = self.inner.state.lock().unwrap();
                 let now = clock::now_ms();
                 let running_ids: std::collections::HashSet<String> = state.active.keys().cloned().collect();
@@ -2094,10 +2063,9 @@ impl ConversationHost {
                 state.lanes.parallel_threads_context(&dir, lane, route, &live_lanes, now)
             };
             // When standalone `for-youd` is running on loopback, ask it for curated `<for-you>`/`<inbox>` context.
-            // Skip injecting personal context on turns explicitly privacy-split to `Cloud` or background handoffs.
+            // Skip injecting personal context on turns explicitly privacy-split to `Cloud`.
             let mut arrived_prefix: Option<String> = None;
-            if !is_handoff
-                && origin.is_none()
+            if origin.is_none()
                 && route != RoutePreference::Cloud
                 && let Some(arrived) = self.inner.for_you.turn_context(&text, mark_reviewed, abort).unwrap_or_else(|error| {
                     self.inner.logger.warn("this turn has no For you context", json!({ "error": error }));
@@ -2121,8 +2089,7 @@ impl ConversationHost {
             if let Some(arrived) = arrived_prefix {
                 pass_parts.push(arrived);
             }
-            if !is_handoff
-                && origin.is_none()
+            if origin.is_none()
                 && route != RoutePreference::Cloud
                 && let Some(screen_block) = pending_screen.take()
             {
@@ -2131,7 +2098,7 @@ impl ConversationHost {
             pass_parts.push(text.clone());
             let pass_prompt = pass_parts.join("\n\n");
 
-            let failure = self.run_turn_on_model(lane, route, &pass_prompt, history, is_handoff, emit, &mut blocks, abort)?;
+            let failure = self.run_turn_on_model(lane, route, &pass_prompt, history, emit, &mut blocks, abort)?;
             // A failed pass ends the turn only when nothing is queued behind it:
             // the owner's follow-ups were accepted and still run.
             let failed = failure.is_some();
@@ -2322,7 +2289,6 @@ impl ConversationHost {
         route: RoutePreference,
         prompt: &str,
         history: Vec<Value>,
-        is_handoff: bool,
         emit: &Emit,
         blocks: &mut usize,
         abort: &Abort,
@@ -2333,9 +2299,7 @@ impl ConversationHost {
         emit(json!({ "type": "pass" }));
         let dir = self.dir();
         let sources_path = crate::sources::lane_file(&dir, lane);
-        let elicit: crate::turn::Elicit = if is_handoff {
-            Arc::new(|_| crate::turn::ElicitationReply::Cancel)
-        } else {
+        let elicit: crate::turn::Elicit = {
             let host = self.clone();
             let elicit_lane = lane.to_string();
             let elicit_emit = emit.clone();
@@ -2373,9 +2337,7 @@ impl ConversationHost {
         }
         entries.push(LogEntry::Assistant { at, content: rest, error: result.error.clone(), lane: stored_lane });
         self.append_entries(&entries)?;
-        if !is_handoff {
-            self.inner.state.lock().unwrap().lanes.observe_finish(&dir, lane, &reply_text, clock::now_ms());
-        }
+        self.inner.state.lock().unwrap().lanes.observe_finish(&dir, lane, &reply_text, clock::now_ms());
         Ok(result.error.map(|message| error_event(if result.aborted { "aborted" } else { "error" }, &message)))
     }
 
@@ -3370,17 +3332,15 @@ impl ConversationHost {
     }
 
     /// Close (or reopen) an open thread so it leaves (or returns to) the bar hover and automatic routing.
-    /// Closing also marks that lane read without deleting anything from `.conversation.jsonl`, and when
-    /// `allow_handoff` is true, asks the decision model in the background whether unsaved durable notes
-    /// or reminders should be flushed before retiring the thread.
+    /// Closing also marks that lane read without deleting anything from `.conversation.jsonl`.
     #[cfg(test)]
-    pub fn close_lane(&self, lane: &str, reopen: bool, allow_handoff: bool) -> Result<bool> {
-        self.close_lane_with_stop(lane, reopen, allow_handoff, false)
+    pub fn close_lane(&self, lane: &str, reopen: bool) -> Result<bool> {
+        self.close_lane_with_stop(lane, reopen, false)
     }
 
     /// Close (or reopen) an open thread so it leaves (or returns to) the bar hover and automatic routing,
     /// optionally aborting and draining a still-running lane first (`stop_if_running: true`).
-    pub fn close_lane_with_stop(&self, lane: &str, reopen: bool, allow_handoff: bool, stop_if_running: bool) -> Result<bool> {
+    pub fn close_lane_with_stop(&self, lane: &str, reopen: bool, stop_if_running: bool) -> Result<bool> {
         if !crate::lanes::is_valid_lane_id(lane) {
             return Err(GhostError::invalid("lane must be a valid lane identifier."));
         }
@@ -3406,14 +3366,12 @@ impl ConversationHost {
                 state = next;
             }
         }
-        let (closed_in_store, handoff_record) = {
+        let closed_in_store = {
             let mut state = self.inner.state.lock().unwrap();
             if state.active.contains_key(lane) {
                 return Err(GhostError::new("lane_running", format!("Thread \"{lane}\" is still working; stop it first."), 409));
             }
-            let closed = state.lanes.close_lane(&dir, lane);
-            let claimed = if closed && allow_handoff { state.lanes.claim_handoff_check(&dir, lane) } else { None };
-            (closed, claimed)
+            state.lanes.close_lane(&dir, lane)
         };
         let in_log = self.cached_log().ok().is_some_and(|(_, log)| log.lanes.contains_key(lane));
         if !closed_in_store && !in_log {
@@ -3426,172 +3384,7 @@ impl ConversationHost {
         } else {
             self.announce();
         }
-        if let Some(rec) = handoff_record {
-            self.spawn_decision_handoff(rec, true);
-        }
         Ok(true)
-    }
-
-    fn is_lane_unread(&self, lane: &str) -> bool {
-        let Ok((_, log)) = self.cached_log() else { return false };
-        let read_state = self.cached_read_state();
-        log.lanes
-            .get(lane)
-            .is_some_and(|info| !info.updated_at.is_empty() && read_state.effective_read_at(lane).is_none_or(|r| info.updated_at.as_str() > r))
-    }
-
-    /// After a non-handoff turn finishes cleanly, ask the local decision model in the background whether
-    /// the thread reached an explicit wrap-up/closure (`P(closed) >= 0.90`). Never runs with a cloud
-    /// decision model (avoids unsolicited egress of private turns) and never closes while unread:
-    /// unread threads are flagged `done_on_read` and close automatically once the owner reads them.
-    fn spawn_closure_check(&self, lane: &str) {
-        if self.inner.answerer.is_none() {
-            return;
-        }
-        let Some(_deciding) = self.deciding().filter(|d| !d.cloud) else { return };
-        let dir = self.dir();
-        let rec = {
-            let mut state = self.inner.state.lock().unwrap();
-            if state.shutting_down || state.reserved || state.active.contains_key(lane) {
-                return;
-            }
-            if state.lanes.lane_record(&dir, lane).is_none() {
-                return;
-            }
-            match state.lanes.claim_closure_check(&dir, lane) {
-                Some(claimed) => claimed,
-                None => return,
-            }
-        };
-        let Some((transcript, written_docs)) = self.cached_log().ok().and_then(|(entries, _)| lane_handoff_evidence(&entries, &rec.id)) else {
-            return;
-        };
-        let host = self.clone();
-        let _ = std::thread::Builder::new().name("ghost-closure-gate".into()).spawn(move || {
-            let abort = host.inner.shutdown_abort.clone();
-            if abort.is_aborted() {
-                return;
-            }
-            let decision =
-                crate::lanes::decide_thread_completion(&transcript, &written_docs, &|req, a| host.decide(req, a).map_err(|e| e.message), &abort);
-            if !decision.close || abort.is_aborted() {
-                return;
-            }
-            let unread = host.is_lane_unread(&rec.id);
-            let dir = host.dir();
-            if unread {
-                let mut state = host.inner.state.lock().unwrap();
-                if !state.shutting_down && !state.reserved && !state.active.contains_key(&rec.id) {
-                    state.lanes.mark_done_on_read(&dir, &rec.id, rec.updated_at, decision.handoff);
-                }
-                return;
-            }
-            let closed_rec = {
-                let mut state = host.inner.state.lock().unwrap();
-                if state.shutting_down || state.reserved || state.active.contains_key(&rec.id) {
-                    return;
-                }
-                state.lanes.close_if_unchanged(&dir, &rec.id, rec.updated_at)
-            };
-            let Some(closed_rec) = closed_rec else { return };
-            host.announce();
-            if decision.handoff
-                && !abort.is_aborted()
-                && let Some(admission) = host.admit_handoff_turn(&closed_rec, true)
-            {
-                admission.run(Arc::new(|_| {}));
-            }
-        });
-    }
-
-    /// Run `lanes::decide_handoff` on a background thread and, if approved, launch a silent detached
-    /// wrap-up turn to flush unsaved durable items into `Notes/` or `Reminders/`.
-    fn spawn_decision_handoff(&self, rec: crate::lanes::LaneRecord, require_closed: bool) {
-        if self.inner.answerer.is_none() {
-            return;
-        }
-        let Some(deciding) = self.deciding() else { return };
-        // Privacy boundary: never send a `Local`-routed lane's transcript to a cloud decision model.
-        if rec.route == Some(RoutePreference::Local) && deciding.cloud {
-            return;
-        }
-        let Some((transcript, written_docs)) = self.cached_log().ok().and_then(|(entries, _)| lane_handoff_evidence(&entries, &rec.id)) else {
-            return;
-        };
-        let host = self.clone();
-        let _ = std::thread::Builder::new().name("ghost-handoff-gate".into()).spawn(move || {
-            let abort = host.inner.shutdown_abort.clone();
-            if abort.is_aborted() {
-                return;
-            }
-            let should_handoff =
-                crate::lanes::decide_handoff(&transcript, &written_docs, &|req, a| host.decide(req, a).map_err(|e| e.message), &abort);
-            if !should_handoff || abort.is_aborted() {
-                return;
-            }
-            if let Some(admission) = host.admit_handoff_turn(&rec, require_closed) {
-                admission.run(Arc::new(|_| {}));
-            }
-        });
-    }
-
-    /// Admit a silent background wrap-up turn for a lane approved by `decide_handoff`, aborting
-    /// cleanly if the lane changed, reopened, started running, or slots filled while deciding.
-    fn admit_handoff_turn(&self, rec: &crate::lanes::LaneRecord, require_closed: bool) -> Option<TurnAdmission> {
-        let dir = self.dir();
-        let abort = Abort::new();
-        let effective_route = rec.route.unwrap_or(RoutePreference::Auto);
-        let log_title = self.cached_log().ok().and_then(|(_, log)| log.lanes.get(&rec.id).map(|i| i.title.clone()));
-        let topic =
-            if !rec.first_user.is_empty() { rec.first_user.clone() } else { log_title.filter(|t| !t.is_empty()).unwrap_or_else(|| rec.id.clone()) };
-        {
-            let mut state = self.inner.state.lock().unwrap();
-            if state.shutting_down || state.reserved || state.active.contains_key(&rec.id) || state.active.len() >= crate::lanes::MAX_RUNNING_LANES {
-                return None;
-            }
-            let current = state.lanes.lane_record(&dir, &rec.id)?;
-            if current.updated_at != rec.updated_at || (require_closed && !current.closed) {
-                return None;
-            }
-            state.next_started = state.next_started.saturating_add(1);
-            let started_seq = state.next_started;
-            state.active.insert(
-                rec.id.clone(),
-                ActiveLane {
-                    id: rec.id.clone(),
-                    asked: crate::text::clean_line(&format!("Handing off: {topic}"), 60),
-                    route: effective_route,
-                    abort: abort.clone(),
-                    is_command: false,
-                    follow_ups: Vec::new(),
-                    steer: Default::default(),
-                    steering: Vec::new(),
-                    emit: None,
-                    question: None,
-                    shutdown_waiting_question: false,
-                    doing: Some("Handing off".to_string()),
-                    said: String::new(),
-                    question_said: String::new(),
-                    parts: Vec::new(),
-                    drafts: Vec::new(),
-                    started_seq,
-                },
-            );
-            if state.foreground.is_none() {
-                state.foreground = Some(rec.id.clone());
-            }
-        }
-        Some(TurnAdmission {
-            host: self.clone(),
-            lane: rec.id.clone(),
-            route: effective_route,
-            prompt: HANDOFF_PROMPT.to_string(),
-            screen: None,
-            command: None,
-            close_on_finish: true,
-            abort,
-            active: true,
-        })
     }
 
     /// The sidecars are written beside a log, never into a directory that has none.
@@ -3830,24 +3623,7 @@ impl ConversationHost {
             cache.stamp = file_stamp(&path).ok().flatten();
             cache.loaded = true;
         }
-        let auto_closed: Vec<(crate::lanes::LaneRecord, bool)> = {
-            let mut state = self.inner.state.lock().unwrap();
-            let running_ids: HashSet<String> = state.active.keys().cloned().collect();
-            state.lanes.take_done_on_read(&dir, lane, &running_ids)
-        };
         self.announce();
-        for (rec, should_handoff) in auto_closed {
-            if should_handoff {
-                let host = self.clone();
-                let _ = std::thread::Builder::new().name("ghost-read-handoff".into()).spawn(move || {
-                    if !host.inner.shutdown_abort.is_aborted()
-                        && let Some(admission) = host.admit_handoff_turn(&rec, true)
-                    {
-                        admission.run(Arc::new(|_| {}));
-                    }
-                });
-            }
-        }
         Ok(read_at)
     }
 
@@ -4276,14 +4052,9 @@ impl TurnAdmission {
         // A turn that failed outside its passes (its log could not be written) is still a turn that ended.
         let terminal = outcome.unwrap_or_else(|error| error_event(if self.abort.is_aborted() { "aborted" } else { "error" }, &error.message));
         emit(terminal.clone());
-        let is_handoff = self.close_on_finish;
         {
             let mut state = self.host.inner.state.lock().unwrap();
             state.active.remove(&self.lane);
-            if is_handoff {
-                let dir = self.host.dir();
-                state.lanes.close_lane(&dir, &self.lane);
-            }
             if state.foreground.as_deref() == Some(self.lane.as_str()) {
                 state.foreground = state.newest_active_id();
             }
@@ -4294,133 +4065,12 @@ impl TurnAdmission {
         let abort = self.abort.clone();
         let lane = self.lane.clone();
         host.wake_runtime_refresh();
-        if is_handoff {
-            if terminal["type"] != "done" && !abort.is_aborted() {
-                host.inner.logger.warn("background handoff failed", json!({ "lane": lane, "terminal": terminal }));
-            }
-            let _ = host.mark_read_for(Some(&lane), clock::now_ms());
-            return;
-        }
         host.announce();
-        if terminal["type"] == "done" && !abort.is_aborted() {
-            host.spawn_closure_check(&lane);
-        }
         // An alert observes a settled turn; a slow push service never holds the conversation busy.
         std::thread::spawn(move || {
             host.alert(&lane, &terminal, &abort);
         });
     }
-}
-
-/// Extract a relative `Notes/...` or `Reminders/...` path from a file path recorded in a tool call or change card.
-fn extract_doc_relpath(raw: &str) -> Option<String> {
-    let normalized = raw.trim().replace('\\', "/");
-    for prefix in ["Notes/", "Reminders/"] {
-        if let Some(rest) = normalized.strip_prefix(prefix)
-            && !rest.is_empty()
-        {
-            return Some(format!("{prefix}{rest}"));
-        }
-        let needle = format!("/{prefix}");
-        if let Some(at) = normalized.rfind(&needle) {
-            let tail = &normalized[at + 1..];
-            if tail.len() > prefix.len() {
-                return Some(tail.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Extract bounded recent turns and any already-written `Notes/` or `Reminders/` paths for `lane`
-/// to feed into [`crate::lanes::decide_handoff`]. Returns `None` when the lane has no completed
-/// assistant reply or its last user message is already a handoff prompt.
-fn lane_handoff_evidence(entries: &[Arc<LogEntry>], lane: &str) -> Option<(String, Vec<String>)> {
-    let primary = crate::lanes::is_primary(lane);
-    let mut turns: Vec<String> = Vec::new();
-    let mut written_docs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut has_completed_reply = false;
-    let mut last_user_text: Option<&str> = None;
-
-    for raw in entries {
-        let entry = raw.as_ref();
-        if entry.lane_id() != lane {
-            continue;
-        }
-        match entry {
-            LogEntry::User { text, origin: None, .. } | LogEntry::User { text, origin: Some(Origin::FollowUp), .. } => {
-                let clean = text.trim();
-                if !clean.is_empty() {
-                    last_user_text = Some(clean);
-                    turns.push(format!("Owner: {clean}"));
-                }
-            }
-            LogEntry::Command { command, output, excluded: false, .. } if primary => {
-                let snippet = text::prefix(output.trim(), 300);
-                turns.push(format!("Owner ran `$ {command}`:\n{snippet}"));
-            }
-            LogEntry::Assistant { content, error, .. } => {
-                let mut texts = Vec::new();
-                for part in content {
-                    match part {
-                        AssistantPart::Text { text } => {
-                            let clean = text.trim();
-                            if !clean.is_empty() {
-                                texts.push(clean);
-                            }
-                        }
-                        AssistantPart::Change { path, .. } => {
-                            if let Some(rel) = extract_doc_relpath(path) {
-                                written_docs.insert(rel);
-                            }
-                        }
-                        AssistantPart::ToolCall { name, arguments, failed, .. } if !failed => {
-                            if matches!(
-                                name.as_str(),
-                                "write_file" | "edit_file" | "write" | "edit" | "replace_file_content" | "multi_replace_file_content"
-                            ) && let Some(path) = arguments["path"]
-                                .as_str()
-                                .or_else(|| arguments["file_path"].as_str())
-                                .or_else(|| arguments["Path"].as_str())
-                                .or_else(|| arguments["TargetFile"].as_str())
-                                && let Some(rel) = extract_doc_relpath(path)
-                            {
-                                written_docs.insert(rel);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if error.is_none() && !texts.is_empty() {
-                    has_completed_reply = true;
-                }
-                if !texts.is_empty() {
-                    turns.push(format!("Ghost: {}", texts.join("\n")));
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if !has_completed_reply || last_user_text == Some(HANDOFF_PROMPT) || turns.is_empty() {
-        return None;
-    }
-
-    let mut kept = Vec::new();
-    let mut total = 0usize;
-    for chunk in turns.into_iter().rev() {
-        let len = text::len(&chunk) + 2;
-        if !kept.is_empty() && total + len > HANDOFF_DECISION_MAX_CHARS {
-            break;
-        }
-        total += len;
-        kept.push(chunk);
-    }
-    kept.reverse();
-    let joined = kept.join("\n\n");
-    let transcript =
-        if text::len(&joined) > HANDOFF_DECISION_MAX_CHARS { text::suffix(&joined, HANDOFF_DECISION_MAX_CHARS).to_string() } else { joined };
-    Some((transcript, written_docs.into_iter().collect()))
 }
 
 /// Identify polled `sources` CLIs mutated by a shell command (`gwscli`, `gh`, `hey`, `icloud`,

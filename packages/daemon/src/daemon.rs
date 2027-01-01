@@ -256,8 +256,6 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     });
     // The widget in the desktop's bar reads how the ghost stands from a file of its own.
     host.keep_saying();
-    // If an ACP session already exists on disk, warm it in the background so tier/context populate immediately.
-    host.warm_answerer();
     let summary = json!({
         "url": format!("http://127.0.0.1:{}", config.port),
         "home": config.home.to_string_lossy(),

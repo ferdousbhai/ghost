@@ -504,12 +504,11 @@ try {
     { type: "thinking", delta: "Loading the local model…" },
     { type: "thinking", delta: " The note" }, { type: "thinking", delta: " says." },
     { type: "thinking", delta: "\nRetrying, 1 of 3: 529 overloaded" },
-    { type: "thinking", delta: "Handing off: updating the notes and writing a handoff note…\n" },
     { type: "thinking", delta: "Claude quota reached; switching to Codex…" },
     { type: "tool_execution_start", id: "c1", toolName: "bash", arguments: { command: "cat note" } },
     { type: "tool_execution_update", id: "c1", summary: "ni" },
   ].map((ev) => fold(live, ev));
-  same(notices.filter(Boolean), ["Loading the local model…", "Retrying, 1 of 3: 529 overloaded", "Handing off: updating the notes and writing a handoff note…", "Claude quota reached; switching to Codex…"], "a notice is not reasoning, wherever it comes");
+  same(notices.filter(Boolean), ["Loading the local model…", "Retrying, 1 of 3: 529 overloaded", "Claude quota reached; switching to Codex…"], "a notice is not reasoning, wherever it comes");
   same(thread(live).at(-1).steps, [{ type: "thinking", text: "The note says." }, { type: "call", kind: "bash", asks: false, line: "$ cat note", output: "ni", running: true }], "a command while it runs");
   for (const ev of [
     { type: "tool_execution_end", id: "c1", toolName: "bash", isError: false, summary: "nine", output: "nine\n" },

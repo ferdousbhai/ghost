@@ -6015,13 +6015,12 @@ impl Bar {
                 self.dirty.set(true);
                 self.shape();
             }
-            // Status notices ("Loading the local model…", "Retrying", "Handing off", quota failover) stay in the
+            // Status notices ("Loading the local model…", "Retrying", quota failover) stay in the
             // transient status line; real reasoning folds into the collapsible inline work row.
             "thinking" => {
                 let notice = |text: &&str| {
                     let t = text.trim_start();
-                    ["Loading the local model", "Retrying", "Handing off"].iter().any(|start| t.starts_with(start))
-                        || t.contains("quota reached; switching to ")
+                    ["Loading the local model", "Retrying"].iter().any(|start| t.starts_with(start)) || t.contains("quota reached; switching to ")
                 };
                 if let Some(delta) = event["delta"].as_str().filter(|s| !s.is_empty()) {
                     if notice(&delta) {

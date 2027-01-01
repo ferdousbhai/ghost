@@ -104,6 +104,7 @@ pub fn list_agent_models(env: &Env, search: &[String]) -> Result<Vec<ListedAgent
 }
 
 /// Read the persisted `agy` ACP session id from `conversation/.agy-session` (primary lane), if valid.
+#[cfg(test)]
 pub fn read_session_id(conversation_dir: &Path) -> Option<String> {
     read_session_file(conversation_dir, SESSION_FILE)
 }
@@ -1133,24 +1134,6 @@ impl AgyBackend {
         })
     }
 
-    pub fn warm_session(&self, cwd: &Path, persona: &str, model_id: Option<&str>) {
-        let Some(agent) = find_agent(&self.env) else { return };
-        if read_session_id(cwd).is_none() || !cwd.is_dir() {
-            return;
-        }
-        let documents = documents_dir(&self.env, &self.owner_home);
-        let slot = self.clients.slot(crate::lanes::PRIMARY_LANE);
-        let mut guard = slot.lock().unwrap();
-        if let Ok((client, _)) =
-            Self::ensure_connected(&mut guard, crate::lanes::PRIMARY_LANE, &agent, cwd, &documents, None, &self.env, &self.meta, &self.idle_sink)
-        {
-            let ready = client.ensure_session(SESSION_FILE, persona, model_id, false, &self.meta, None).is_ok() && client.has_model_catalog;
-            if !ready {
-                *guard = None;
-            }
-        }
-    }
-
     pub fn reset_session(&self) {
         self.clients.for_each_clear(|client| client.close_session(true));
     }
@@ -1670,10 +1653,9 @@ for line in sys.stdin:
             elicit: Arc::new(|_| ElicitationReply::Cancel),
         };
 
-        // 1. Offline warm_session and turn: empty model catalog translates misleading `Unknown model ID` and retires the offline worker.
+        // 1. Offline turn: empty model catalog translates misleading `Unknown model ID` and retires the offline worker.
         std::fs::write(&mode_file, "offline").unwrap();
         write_session_file(&conv, SESSION_FILE, "s-offline");
-        backend.warm_session(&conv, "", Some("gemini-4-neon-xhigh"));
         let err = backend.turn(Some("gemini-4-neon-xhigh"), &input, &mut |_| {}).unwrap_err();
         assert_eq!(err, AGY_MODEL_LIST_UNREACHABLE);
 
@@ -1714,7 +1696,7 @@ for line in sys.stdin:
         assert!(!has_session_for(&conv, "l19"), "offline set_model failure must not persist an empty .agy-session file for a brand-new lane");
 
         let spawns: Vec<String> = std::fs::read_to_string(&spawn_log).unwrap().lines().map(str::to_string).collect();
-        assert_eq!(spawns, vec!["offline", "offline", "online", "offline"]);
+        assert_eq!(spawns, vec!["offline", "online", "offline"]);
         backend.shut_down();
     }
 

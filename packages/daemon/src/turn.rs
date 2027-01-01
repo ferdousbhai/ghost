@@ -1813,8 +1813,6 @@ pub trait Answerer: Send + Sync {
     fn accounts(&self) -> Vec<crate::accounts::AccountSummary> {
         Vec::new()
     }
-    /// Warm up an existing CLI session on disk so tier/context and prompt cache are ready.
-    fn warm_session(&self, _cwd: &Path, _persona: &str) {}
     /// Close any open session (called when starting over via `DELETE /api/conversation`).
     fn reset_session(&self) {}
     /// Shut down any persistent agent process cleanly (called on daemon shutdown).

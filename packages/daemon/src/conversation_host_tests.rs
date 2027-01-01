@@ -2224,7 +2224,7 @@ fn lanes_audit_captures_routing_overrides_and_wipes_on_delete_conversation() {
     assert_eq!(after_t2[0].chosen_lane, "new");
 
     // Immediately closing the newly auto-opened lane tags `override_lane` (`closed_new_lane`).
-    host.close_lane("l2", false, false).unwrap();
+    host.close_lane("l2", false).unwrap();
     let after_close = host.lane_decision_audit();
     assert_eq!(after_close[0].outcome.as_deref(), Some("override_lane"));
     assert_eq!(after_close[0].override_reason.as_deref(), Some("closed_new_lane"));
@@ -2609,8 +2609,8 @@ fn parallel_turns_see_live_sibling_context_and_lane_transcript_exposes_active_wo
     assert!(calls[1].prompt.contains("ghost say --lane <id> --steer --no-wait"), "{}", calls[1].prompt);
 
     // `close_lane_with_stop` stops and drains a still-running lane (`main`) and marks it closed in one call!
-    assert_eq!(host.close_lane("main", false, false).unwrap_err().code, "lane_running");
-    assert!(host.close_lane_with_stop("main", false, false, true).unwrap());
+    assert_eq!(host.close_lane("main", false).unwrap_err().code, "lane_running");
+    assert!(host.close_lane_with_stop("main", false, true).unwrap());
     t_main.join().unwrap();
     let after_close = host.conversation_with_closed(true).unwrap();
     assert_eq!(after_close["runningCount"], 0);

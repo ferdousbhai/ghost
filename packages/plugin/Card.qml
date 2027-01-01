@@ -1,6 +1,6 @@
 // What drops from the bar:
 // - Hover (`compact`): activity preview (open questions, parallel working runs,
-//   open/unhanded-off threads, and pending update notice).
+//   open threads, and pending update notice).
 // - Right click (`!compact`): settings not shown on left click (update/restart,
 //   model & fallback order, decision model, and remote reach).
 // Everything it shows comes from Widget.qml.

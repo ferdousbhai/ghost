@@ -1035,19 +1035,6 @@ impl Answerer for GhostAnswerer {
         self.build_snapshot().accounts
     }
 
-    fn warm_session(&self, cwd: &Path, persona: &str) {
-        let chosen = self.named.lock().unwrap().clone();
-        // Only warm `agy acp` if the active selection resolves to `agy`, avoiding idle subprocesses on other hosts.
-        let agy_model = match classify(chosen.as_deref()) {
-            ModelTarget::Default if matches!(self.default_candidates().first(), Some(Candidate::Sub { runtime: RuntimeKind::Agy, .. })) => Some(None),
-            ModelTarget::Sub { runtime: RuntimeKind::Agy, account_id: None, model_id } => Some(model_id),
-            _ => None,
-        };
-        if let Some(model_id) = agy_model {
-            self.agy.warm_session(cwd, persona, model_id);
-        }
-    }
-
     fn reset_session(&self) {
         self.agy.reset_session();
         self.claude.reset_session();
