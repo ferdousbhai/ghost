@@ -683,7 +683,6 @@ public enum GhostTurnEvent: Equatable, Sendable {
     case question(GhostQuestion)
     case sources(cited: [GhostSourceCard], also: [GhostSourceCard])
     case queued(lane: String, followUp: Int?)
-    case chooseLane(auditId: String, recommended: String?)
     case done(deduplicated: Bool)
     case error(reason: String?, message: String)
     case unknown(type: String)
@@ -747,11 +746,6 @@ public enum GhostTurnEvent: Equatable, Sendable {
             return .queued(
                 lane: (dict["lane"] as? String) ?? "main",
                 followUp: dict["followUp"] as? Int
-            )
-        case "choose_lane":
-            return .chooseLane(
-                auditId: (dict["auditId"] as? String) ?? "",
-                recommended: dict["recommended"] as? String
             )
         case "done":
             return .done(deduplicated: (dict["deduplicated"] as? Bool) ?? false)

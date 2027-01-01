@@ -25,14 +25,14 @@ Ghost's only desktop window: a single-instance GTK4 layer-shell prompt (`gtk4-la
 
 | Key | Action |
 |---|---|
-| `Enter` | Send prompt (while a turn runs, from here or another device, daemon routes it: queued behind the running turn it belongs to, which then shows it as a `Queued: …` row with a `Steer` button that sends it into that turn now (agy, Claude Code and Codex take it mid-turn; the local model when the turn ends), or an unrelated parallel aside; send failures return text to prompt). On an empty prompt, opens the changed document linked in the answer. |
+| `Enter` | Send prompt (while a turn runs on the active thread, queues behind it with a `Steer` button to send mid-turn on agy, Claude Code, and Codex; use `Shift+Enter`, leading `? `, or `Ctrl+N` for a parallel aside; send failures return text to prompt). On an empty prompt, opens the changed document linked in the answer. |
 | `Shift+Enter` or leading `? ` | Force a fresh parallel aside lane immediately without waiting on a running turn. |
 | `Escape` or click-away | Dismiss bar (shrinks to no-keyboard capsule mid-turn; hides when idle; click-away ignores stray taps within 500 ms of typing). Never stops a running turn. |
 | `Ctrl+C` | Copy selected text when a selection is active; otherwise stop running turn, clear prompt, or hide bar if prompt is empty. |
 | `Up` / `Down` (`Page Up` / `Page Down`) | Step through recent exchanges in the current thread. With an open question and empty prompt, arrow keys (`Left`/`Right` too) navigate options while page keys still browse history. |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Alt+Left` / `Alt+Right` (`Alt+[` / `Alt+]`), `Alt+Up` / `Alt+Down`, `Ctrl+PageUp` / `Ctrl+PageDown`, or `Alt+1`-`9` | Switch between parallel conversation threads (or scroll over the thread pills). |
 | `Ctrl+W` (`Ctrl+Shift+W`), pill `×`, or middle-click | Close a conversation thread (stops it first if still running). |
-| `Ctrl+N` / `Ctrl+T` or `+` | Start a fresh unpinned conversation thread. |
+| `Ctrl+N` / `Ctrl+T` or `+` | Start a fresh parallel conversation thread. |
 | `1`-`9` / `Space` | Pick single-select option or toggle multi-select option (`Enter` confirms multi-select) when prompt is empty. |
 | `Ctrl+Shift+C` | Copy current answer as raw Markdown. |
 | `Ctrl+Q` | Quit `ghost-bar`. |

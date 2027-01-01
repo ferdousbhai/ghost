@@ -6,7 +6,7 @@ Install Ghost on Omarchy or Apple Silicon macOS (15+) and start talking from `gh
 
 - **Omarchy** (no generic Arch/Hyprland support promise) or **Apple Silicon macOS (15+)** (see [docs/macos.md](macos.md)).
 - At least one conversational backend: run `ghost setup` to sign in with an existing cloud subscription (`agy`, `claude`, `codex`) and/or install the right local model for your machine (GPU `omarchy-local-ai` best, or multimodal Gemma 4 `ghost-agent-e2b` on 7+ GB RAM; see [Ghost Models](https://ferdousbhai.com/ghost-models)). Without one, `ghost-bar` offers your other tailnet ghosts, cloud sign-ins, and 1-click local setup.
-- Optional decision model for lane/privacy routing and runtime prompt-injection tool veto (`ghost decide model` / `ghost decide audit`; bulk item triage lives in `for-you decide`): local `ghost-decision-0.8b` (`774 MiB` CPU via `ghost setup --decision local`, delegating to `omarchy-local-ai` or a SHA-256-verified loopback `llama-server` fallback on `:9932`) or cloud Gemini Decision 2 (`ghost setup --decision google`, zero download, `GEMINI_API_KEY`).
+- Optional decision model for privacy-split `local`/`cloud` routing and runtime prompt-injection tool veto (`ghost decide model` / `ghost decide audit`; bulk item triage lives in `for-you decide`): local `ghost-decision-0.8b` (`774 MiB` CPU via `ghost setup --decision local`, delegating to `omarchy-local-ai` or a SHA-256-verified loopback `llama-server` fallback on `:9932`) or cloud Gemini Decision 2 (`ghost setup --decision google`, zero download, `GEMINI_API_KEY`).
 
 ## 1. Install the package
 
@@ -49,13 +49,13 @@ ghost status
 - On first start, `ghostd` mints a mode-`0600` bearer token at `~/.local/state/ghost/api-token` (`ghostd api-token` prints it; delete + restart to rotate) and seeds `~/.local/share/ghost/instructions.md`.
 - Bind `ghost-bar` in `~/.config/hypr/bindings.lua`, e.g. `o.bind("ALT + G", "Ghost", "ghost-bar")`.
 
-For cross-app **For you** triage (watchers, pollers, bar inbox widget, 1-click reversible actions, Undo ledger) and guided setup, install standalone [for-you](https://github.com/ferdousbhai/for-you) and run `for-you setup` (or `for-you setup --import-ghost` if migrating an existing `~/.config/ghost/config.json`). When `for-youd` is running on loopback, `ghostd` automatically reads curated `<for-you>` context on non-cloud turns and proxies `/api/for-you*` for `summonghost.com`.
+For cross-app **For you** triage (watchers, pollers, bar inbox widget, 1-click reversible actions, Undo ledger) and guided setup, install standalone [for-you](https://github.com/ferdousbhai/for-you) and run `for-you setup` (or `for-you setup --import-ghost` if migrating an existing `~/.config/ghost/config.json`). When `for-youd` is running on loopback, `ghostd` wakes affected pollers after mutating CLI calls and proxies `/api/for-you*` for `summonghost.com`; Ghost queries `for-you` via CLI on demand.
 
 ## 3. Models and decision engine
 
 - **Guided setup**: run `ghost setup` anytime (interactive wizard, or `--status`, `--plan`, `--yes`, `--local`, `--decision <local|google|none>`, `--remove-local`). Local installs prefer `omarchy-local-ai` when the recipe is in your catalog and fall back cleanly to a SHA-256-verified direct Hugging Face download under `~/.local/share/ghost/models/` served on loopback (`ghost-local-agent.service` `:9931` / `ghost-decision.service` `:9932`). Remove local units and weights anytime with `ghost setup --remove-local`.
 - **Conversational turns**: automatic default walks `modelOrder` (default `local -> agy -> claude -> codex`), skipping runtimes exhausted in Omarchy usage state and failing over live on quota rejections. Inspect/pin with `ghost model list`, `ghost model <target>` (`local`, `local/<recipe>`, `llama.cpp/<id>`, `agy`, `claude`, `codex`, `<runtime>/<id>`, or `default`), `ghost model order ...`, or the bar widget right-click menu.
-- **Decision model (lane/privacy routing, tool veto, `ghost decide model` / `audit`)**: independent of `model`; never falls back to cloud silently. Bulk/item classification lives in `for-you decide`.
+- **Decision model (privacy routing, tool veto, `ghost decide model` / `audit`)**: independent of `model`; never falls back to cloud silently. Bulk/item classification lives in `for-you decide`.
   - Local (default): run `ghost setup --decision local` (or `omarchy models use ghost-decision-0.8b`; both `ghostd` and `for-youd` auto-discover it from `omarchy-local-ai`'s `status.json`, or from `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`).
   - Cloud alternative (works anywhere, no `omarchy-local-ai` required): set `GEMINI_API_KEY` (or mode-`0600` `~/.config/ghost/gemini-api-key` / `~/.config/for-you/gemini-api-key`) and run `ghost setup --decision google` (or `ghost decide model google/gemini-decision-2`).
   - List reachable models with `ghost decide model list`.

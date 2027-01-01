@@ -720,8 +720,6 @@ const openQuestion = () => {
 };
 /** Draft selections/inputs for the active question, keyed by question.id so redraws never reset taps. */
 let questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
-/** Active ambiguous-routing thread picker (`choose_lane`), when waiting for the owner to pick a conversation. */
-let pendingChoose = null;
 /** The reader is at the newest message, so the thread follows what arrives; scrolled up, it stays put. */
 let following = true;
 let pendingBottom = false;
@@ -819,7 +817,6 @@ function openChat() {
   liveSteps.hidden = true;
   liveSteps.replaceChildren();
   questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
-  pendingChoose = null;
   selectedLane = null;
   if ($("lanes")) {
     $("lanes").hidden = true;
@@ -1470,7 +1467,6 @@ async function sendAnswer(host, payload) {
       if (turnHere()) turn.question = null;
       if (conv()) conv().question = null;
       questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
-  pendingChoose = null;
   selectedLane = null;
   if ($("lanes")) {
     $("lanes").hidden = true;
@@ -1490,7 +1486,6 @@ function renderQuestion(question) {
   box.hidden = !question;
   if (!question) {
     questionDraft = { id: null, selections: new Map(), others: new Map(), submitting: false };
-  pendingChoose = null;
   selectedLane = null;
   if ($("lanes")) {
     $("lanes").hidden = true;
@@ -1616,75 +1611,9 @@ function renderQuestion(question) {
   options.append(submitAll);
 }
 
-function renderChooseLane(choice) {
-  const box = $("question"), textEl = $("question-text"), options = $("question-options");
-  box.hidden = false;
-  textEl.textContent = "Which conversation?";
-  textEl.hidden = false;
-  const sig = JSON.stringify({ choose: choice.host, auditId: choice.auditId, options: choice.options });
-  if (options.dataset.sig === sig) return;
-  options.dataset.sig = sig;
-  options.className = "question-options";
-  options.replaceChildren();
-  for (const [index, opt] of (choice.options || []).entries()) {
-    const btn = el("button", index === 0 ? "recommended" : "", opt.title || opt.lane);
-    const subParts = [];
-    if (opt.lane !== "new") {
-      if (opt.running) subParts.push("Working");
-      else if (opt.failed) subParts.push("Failed");
-      else if (opt.unread) subParts.push("Unread");
-      if (opt.preview) subParts.push(opt.preview);
-    }
-    if (subParts.length) btn.append(el("small", "", subParts.join(" · ")));
-    btn.type = "button";
-    btn.onclick = () => {
-      if (sending || route !== choice.host) return;
-      const picked = pendingChoose;
-      pendingChoose = null;
-      options.dataset.sig = "";
-      drawMeta();
-      sending = true;
-      let unlocked = false;
-      const unlock = () => {
-        if (unlocked) return;
-        unlocked = true;
-        sending = false;
-        refresh();
-      };
-      show("");
-      refresh();
-      const isNew = opt.lane === "new";
-      send(picked.host, picked.prompt, unlock, {
-        aside: isNew,
-        lane: isNew ? undefined : opt.lane,
-        auditId: picked.auditId || undefined,
-        queueIfBusy: !isNew && runningHere(),
-      })
-        .catch(show)
-        .finally(unlock);
-    };
-    options.append(btn);
-  }
-  const cancel = el("button", "", "Cancel");
-  cancel.type = "button";
-  cancel.onclick = () => {
-    const cancelled = pendingChoose;
-    pendingChoose = null;
-    options.dataset.sig = "";
-    if (cancelled && route === cancelled.host && !prompt.value.trim()) {
-      prompt.value = cancelled.prompt;
-      grow();
-      prompt.focus();
-    }
-    drawMeta();
-  };
-  options.append(cancel);
-}
-
 function selectThread(lane) {
   if (selectedLane === lane) return;
   selectedLane = lane;
-  pendingChoose = null;
   drawMeta();
   draw();
   toBottom({ force: true });
@@ -1813,14 +1742,8 @@ function drawMeta() {
   $("chat-tools").hidden = !owner() || !c?.messageCount;
   renderLanes();
   const question = openQuestion();
-  if (pendingChoose && pendingChoose.host === route) {
-    renderChooseLane(pendingChoose);
-  } else {
-    renderQuestion(question);
-  }
-  prompt.placeholder = (pendingChoose && pendingChoose.host === route)
-    ? "Pick a conversation above"
-    : question ? "Type something" : runningHere() ? "Message or follow up" : m.cloud ? "Message (cloud model)" : "Message";
+  renderQuestion(question);
+  prompt.placeholder = question ? "Type something" : runningHere() ? "Message or follow up" : m.cloud ? "Message (cloud model)" : "Message";
   if (!turnHere()) {
     if (c?.running) {
       if (Array.isArray(c.activeLanes)) {
@@ -2357,7 +2280,6 @@ async function submit() {
     }
     const message = await compose(host);
     if (route !== host) return;
-    pendingChoose = null;
     const explicitAside = selectedLane === "new" || /^\?\s+\S/.test(message);
     const pinnedLane = !explicitAside ? focusedLaneId() : null;
     const queueIfBusy = runningHere() && !explicitAside;
@@ -2369,7 +2291,6 @@ async function submit() {
         lane: pinnedLane || undefined,
         queueIfBusy,
         viewingLane,
-        confirmAmbiguous: !explicitAside && !pinnedLane,
         requestId,
       });
     } catch (error) {
@@ -2488,8 +2409,6 @@ async function send(host, message, unlock, opts = {}) {
   const body = { prompt: message, requestId: opts.requestId || makeRequestId() };
   if (opts.aside) body.aside = true;
   if (opts.lane) body.lane = opts.lane;
-  if (opts.auditId) body.auditId = opts.auditId;
-  if (opts.confirmAmbiguous && !opts.aside && !opts.lane && !opts.auditId) body.confirmAmbiguous = true;
   if (opts.viewingLane) body.viewingLane = opts.viewingLane;
   if (opts.queueIfBusy) body.queueIfBusy = true;
   let response;
@@ -2549,30 +2468,10 @@ async function send(host, message, unlock, opts = {}) {
   };
   const iter = turnEvents(response);
   let queuedOnly = false;
-  let choseOnly = false;
-  const handleChooseLane = (ev) => {
-    choseOnly = true;
-    clearComposer();
-    if (route === host) {
-      pendingChoose = {
-        host,
-        prompt: message,
-        auditId: typeof ev.auditId === "string" ? ev.auditId : "",
-        options: Array.isArray(ev.options) ? ev.options : [],
-      };
-      if (turn === mine) turn = null;
-      draw();
-      drawMeta();
-    }
-  };
   try {
     if (previous) {
       const first = await iter.next();
       if (first.done) return;
-      if (first.value.type === "choose_lane") {
-        handleChooseLane(first.value);
-        return;
-      }
       if (first.value.type === "queued") {
         queuedOnly = true;
         clearComposer();
@@ -2599,10 +2498,6 @@ async function send(host, message, unlock, opts = {}) {
       if (mine.shown) drawMeta();
     }
     for await (const ev of iter) {
-      if (ev.type === "choose_lane") {
-        handleChooseLane(ev);
-        return;
-      }
       if (ev.type === "queued") {
         queuedOnly = true;
         if (route === host) showQueue(ev.followUp || [], ev.steering || [], ev.lane);
@@ -2617,13 +2512,13 @@ async function send(host, message, unlock, opts = {}) {
     if (turn === mine) {
       turn = null;
       if (route === host) {
-        if (queuedOnly || choseOnly) draw();
+        if (queuedOnly) draw();
         else showQueue([]);
         refresh();
       }
     }
   }
-  if (queuedOnly || choseOnly || (turn && turn !== mine)) return;
+  if (queuedOnly || (turn && turn !== mine)) return;
   if (route === host) await loadConversation();
   else {
     const m = machineOf(host);

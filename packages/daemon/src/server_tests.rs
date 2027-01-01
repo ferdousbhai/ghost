@@ -1991,7 +1991,7 @@ fn refuses_a_subscription_that_is_not_a_browsers_push_service_or_has_bad_keys() 
 }
 
 #[test]
-fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_running_count() {
+fn explicit_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_running_count() {
     let gate_main = Gate::default();
     let gate_l2 = Gate::default();
     let gate_l3 = Gate::default();
@@ -2010,14 +2010,8 @@ fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_runn
     daemon.fake.wait_for_calls(1);
     assert_eq!(daemon.conversation()["runningCount"], 1);
 
-    // 2. While "main" is running, decision model picks "new" -> runs immediately in parallel on "l2"!
-    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-2".into(),
-        cloud: true,
-        results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "new", "confidence": 0.99 } } })],
-        usage: crate::turn::Usage::default(),
-    }));
-    let aside_resp = daemon.open_turn(&json!({ "prompt": "When is my flight to Tokyo?", "queueIfBusy": true }));
+    // 2. While "main" is running, explicit `aside: true` runs immediately in parallel on "l2"!
+    let aside_resp = daemon.open_turn(&json!({ "prompt": "When is my flight to Tokyo?", "aside": true }));
     daemon.fake.wait_for_calls(2);
     let mid = daemon.conversation();
     assert_eq!(mid["runningCount"], 2);
@@ -2031,30 +2025,18 @@ fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_runn
     assert!(aside_events.iter().any(|e| e["delta"] == "NH848 tomorrow 10:15 AM."));
     wait_for(|| (daemon.conversation()["runningCount"] == 1).then_some(()));
 
-    // 3. Follow-up to the aside ("What terminal?"): decision model routes back to idle "l2"!
-    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-2".into(),
-        cloud: true,
-        results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "l2", "confidence": 0.98 } } })],
-        usage: crate::turn::Usage::default(),
-    }));
+    // 3. Follow-up viewing idle "l2" continues "l2" directly without calling the decision model.
     let followup_l2 = daemon.post_turn(&json!({ "prompt": "What terminal?", "viewingLane": "l2", "queueIfBusy": true }));
     assert_eq!(followup_l2.events()[0]["lane"], "l2");
     assert!(followup_l2.events().iter().any(|e| e["delta"] == "Terminal G."));
 
-    // 4. Explicit `? ` aside starts "l3" in parallel without calling the decision model, while "main" still runs.
+    // 4. Explicit `? ` aside starts "l3" in parallel while "main" still runs.
     let l3_resp = daemon.open_turn(&json!({ "prompt": "? Weather in Tokyo" }));
     daemon.fake.wait_for_calls(4);
     assert_eq!(daemon.conversation()["runningCount"], 2);
 
-    // 5. Follow-up routed to running "main" with `queueIfBusy: true` emits one `queued` SSE event!
-    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "google/gemini-decision-2".into(),
-        cloud: true,
-        results: vec![json!({ "ok": true, "answers": { "lane": { "choice": "main", "confidence": 0.97 } } })],
-        usage: crate::turn::Usage::default(),
-    }));
-    let queued_resp = daemon.post_turn(&json!({ "prompt": "Also check token expiry", "queueIfBusy": true }));
+    // 5. Follow-up targeting running "main" with `queueIfBusy: true` emits one `queued` SSE event!
+    let queued_resp = daemon.post_turn(&json!({ "prompt": "Also check token expiry", "lane": "main", "queueIfBusy": true }));
     assert_eq!(queued_resp.events(), vec![json!({ "type": "queued", "lane": "main", "followUp": ["Also check token expiry"] })]);
 
     // 6. Targeted stop on "l3" stops ONLY "l3", leaving "main" running!
@@ -2072,7 +2054,8 @@ fn decision_routed_parallel_lanes_run_concurrently_queue_follow_ups_and_cap_runn
     assert!(main_events.iter().any(|e| e["delta"] == "Token expiry checked."));
     daemon.wait_settled();
 
-    // Verify exact lanes passed to the answerer and projected onto the unified transcript.
+    // Verify exact lanes passed to the answerer (with 0 decision calls) and projected onto the unified transcript.
+    assert_eq!(daemon.fake.decision_calls(), 0, "explicit parallel lanes must not invoke decision model");
     let lanes: Vec<String> = daemon.fake.calls().into_iter().map(|c| c.lane).collect();
     assert_eq!(lanes, vec!["main", "l2", "l2", "l3", "main"]);
     let transcript = daemon.get("/api/conversation/transcript").json();
@@ -2226,11 +2209,12 @@ fn open_threads_stay_visible_until_closed_and_close_never_starts_handoff() {
 }
 
 #[test]
-fn turns_stay_open_until_closed_respect_privacy_and_ambiguous_routing_returns_choose_lane() {
+fn turns_stay_open_until_closed_respect_privacy_and_closed_main_opens_new_lane() {
     let daemon = Daemon::answering(vec![
         says("Local tax deadline is Jan 15."),
         says("Glad everything is all set!"),
         says("Pushed your Kyoto hotel back a day."),
+        says("Fresh thread after closing main."),
     ]);
     daemon.fake.set_local_available(true);
 
@@ -2263,7 +2247,7 @@ fn turns_stay_open_until_closed_respect_privacy_and_ambiguous_routing_returns_ch
     );
     daemon.wait_settled();
     std::thread::sleep(std::time::Duration::from_millis(40));
-    assert_eq!(daemon.fake.decision_calls(), before_dec + 1, "only routing calls the decision model");
+    assert_eq!(daemon.fake.decision_calls(), before_dec + 1, "only privacy routing calls the decision model");
     assert_eq!(daemon.put("/api/conversation/read", &json!({ "lane": "l2" })).status, 200);
     std::thread::sleep(std::time::Duration::from_millis(40));
     assert_eq!(daemon.fake.calls().len(), 2, "reading a lane must not launch a handoff turn");
@@ -2273,57 +2257,45 @@ fn turns_stay_open_until_closed_respect_privacy_and_ambiguous_routing_returns_ch
     assert_eq!(open_ids, vec!["l2", "main"]);
     assert!(conv_after["closedLanes"].as_array().unwrap().is_empty());
 
-    // 3. Send an ambiguous prompt with `confirmAmbiguous: true` -> receives `choose_lane` without admitting a turn!
-    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "ghost-decision-0.8b".into(),
-        cloud: false,
-        results: vec![json!({
-            "ok": true,
-            "answers": {
-                "lane": { "choice": "main", "probabilities": { "main": 0.54, "l2": 0.39, "new": 0.07 }, "confidence": 0.54 },
-                "route": { "choice": "local", "probabilities": { "local": 0.90, "cloud": 0.10 }, "confidence": 0.90 }
-            }
-        })],
-        usage: crate::turn::Usage::default(),
-    }));
-    let ambig_evs = daemon.post_turn(&json!({ "prompt": "Push it back a day", "confirmAmbiguous": true })).events();
-    assert_eq!(ambig_evs.len(), 1);
-    assert_eq!(ambig_evs[0]["type"], "choose_lane");
-    assert_eq!(ambig_evs[0]["recommended"], "main");
-    let audit_id = ambig_evs[0]["auditId"].as_str().unwrap().to_string();
-    assert!(!audit_id.is_empty());
-    assert_eq!(daemon.fake.calls().len(), 2, "ambiguous choose_lane must not start a turn");
-
-    // Re-submit with explicit `lane: "l2"` and `auditId` -> starts turn on `l2` and resolves audit entry!
-    let chosen_evs = daemon.post_turn(&json!({ "prompt": "Push it back a day", "lane": "l2", "auditId": audit_id })).events();
+    // 3. Explicit lane pin continues `l2` directly without any `choose_lane` disambiguation (and sticky Local skips decision model).
+    let before_l2_dec = daemon.fake.decision_calls();
+    let chosen_evs = daemon.post_turn(&json!({ "prompt": "Push it back a day", "lane": "l2" })).events();
     assert_eq!(chosen_evs.first().unwrap()["lane"], "l2");
     assert_eq!(chosen_evs.last(), Some(&json!({ "type": "done" })));
+    assert_eq!(daemon.fake.decision_calls(), before_l2_dec, "sticky Local lane must skip decision call");
     daemon.wait_settled();
-    let audit = daemon.get("/api/decide/audit").json();
-    let resolved = audit["entries"].as_array().unwrap().iter().find(|e| e["id"] == audit_id).expect("audit entry");
-    assert_eq!(resolved["outcome"], "override_lane");
-    assert_eq!(resolved["override_target"], "l2");
 
     // Single-lane transcript fetch (`view=messages&lane=l2&tail=1`) returns full renderable messages strictly for `l2`.
     let l2_tx = daemon.get("/api/conversation/transcript?lane=l2&view=messages&tail=1&limit=10").json();
     assert_eq!(l2_tx["lane"], "l2");
     let msgs = l2_tx["messages"].as_array().unwrap();
     assert!(msgs.len() >= 4 && msgs.iter().all(|m| m["lane"] == "l2"));
+
+    // 4. Closing all open threads (`main` + `l2`) and sending a fresh unpinned prompt opens `l3` instead of reopening `main`.
+    assert_eq!(daemon.post("/api/conversation/lanes/close", &json!({ "lane": "main" })).status, 200);
+    assert_eq!(daemon.post("/api/conversation/lanes/close", &json!({ "lane": "l2" })).status, 200);
+    let fresh_evs = daemon.post_turn(&turn_body("Start something fresh")).events();
+    assert_eq!(fresh_evs.first().unwrap()["lane"], "l3");
+    assert_eq!(fresh_evs.last(), Some(&json!({ "type": "done" })));
 }
 
 #[test]
 fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_default_mode() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let daemon =
         Daemon::answering(vec![says("Passport is in Notes."), says("Here is the lock-free ring buffer."), says("Your passport expires in 2030.")]);
     daemon.fake.set_local_available(true);
     daemon.host.choose_decision(Some("llama.cpp/ghost-decision-0.8b".into()));
 
-    // Stand-in `for-youd` serving a personal `<for-you>` item so we verify local turns receive it
-    // while privacy-split Cloud turns withhold it completely.
+    // Stand-in `for-youd`: turns must NEVER auto-call `POST /api/context` (Ghost queries `for-you` via CLI on demand).
+    let context_calls = Arc::new(AtomicUsize::new(0));
+    let seen_ctx = context_calls.clone();
     let for_you_srv = crate::http::Server::start(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
         let _ = req.read_optional_body(64 * 1024);
         match (req.method.as_str(), req.path.as_str()) {
             ("POST", "/api/context") => {
+                seen_ctx.fetch_add(1, Ordering::SeqCst);
                 res.json(200, &json!({ "block": "<for-you>\ntax · Private tax receipt · Account 9988\n</for-you>", "source": "for-you" }))
             }
             _ => res.json(404, &json!({ "error": { "code": "not_found", "message": "missing" } })),
@@ -2335,7 +2307,7 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     std::fs::create_dir_all(for_you_cfg.parent().unwrap()).unwrap();
     std::fs::write(&for_you_cfg, json!({ "port": for_you_srv.address.port() }).to_string()).unwrap();
 
-    // 1. Confidential personal data question routes to Local on Turn 1.
+    // 1. Confidential personal data question routes to Local on Turn 1 (`main`).
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
         model: "llama.cpp/ghost-decision-0.8b".into(),
         cloud: false,
@@ -2345,35 +2317,22 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     let r1 = daemon.post_turn(&turn_body("Look up my passport number in my notes"));
     assert!(r1.events().iter().any(|e| e["delta"] == "Passport is in Notes."));
 
-    // 2. Unrelated coding question routes to a new lane + Cloud in ONE decision call.
+    // 2. Explicit new coding thread (`aside: true`) routes to Cloud without seeing private local lane summaries.
     daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
         model: "llama.cpp/ghost-decision-0.8b".into(),
         cloud: false,
         results: vec![json!({
             "ok": true,
             "answers": {
-                "lane": { "choice": "new", "confidence": 0.98 },
                 "route": { "choice": "cloud", "confidence": 0.99 },
             }
         })],
         usage: crate::turn::Usage::default(),
     }));
-    let r2 = daemon.post_turn(&turn_body("Write a lock-free ring buffer in Rust"));
+    let r2 = daemon.post_turn(&json!({ "prompt": "Write a lock-free ring buffer in Rust", "aside": true }));
     assert!(r2.events().iter().any(|e| e["delta"] == "Here is the lock-free ring buffer."));
 
-    // 3. Follow-up on the private `main` lane stays sticky Local even when the classifier suggests Cloud.
-    daemon.fake.set_decision_reply(Ok(crate::decision::DecisionResponse {
-        model: "llama.cpp/ghost-decision-0.8b".into(),
-        cloud: false,
-        results: vec![json!({
-            "ok": true,
-            "answers": {
-                "lane": { "choice": "main", "confidence": 0.99 },
-                "route": { "choice": "cloud", "confidence": 0.95 },
-            }
-        })],
-        usage: crate::turn::Usage::default(),
-    }));
+    // 3. Follow-up on the private `main` lane stays sticky Local without escalating to Cloud.
     let r3 = daemon.post_turn(&json!({ "prompt": "When does it expire?", "viewingLane": "main" }));
     assert!(r3.events().iter().any(|e| e["delta"] == "Your passport expires in 2030."));
 
@@ -2382,10 +2341,10 @@ fn decision_routes_private_questions_to_local_and_coding_questions_to_cloud_in_d
     assert_eq!((calls[0].lane.as_str(), calls[0].route), ("main", crate::turn::RoutePreference::Local));
     assert_eq!((calls[1].lane.as_str(), calls[1].route), ("l2", crate::turn::RoutePreference::Cloud));
     assert_eq!((calls[2].lane.as_str(), calls[2].route), ("main", crate::turn::RoutePreference::Local));
-    // Privacy boundary: the local turn got `<for-you>`, while the cloud coding turn received NEITHER the private local lane summary NOR personal `<for-you>` items.
-    assert!(calls[0].prompt.contains("Private tax receipt") && calls[0].prompt.contains("<for-you>"), "{}", calls[0].prompt);
+    // Privacy boundary & no auto-injection: 0 `/api/context` calls, and the cloud coding turn never sees private local lane summaries.
+    assert_eq!(context_calls.load(Ordering::SeqCst), 0, "turns must not auto-inject for-youd context");
+    assert!(!calls[0].prompt.contains("<for-you>"), "{}", calls[0].prompt);
     assert!(!calls[1].prompt.contains("passport") && !calls[1].prompt.contains("Passport"), "{}", calls[1].prompt);
-    assert!(!calls[1].prompt.contains("Private tax receipt") && !calls[1].prompt.contains("<for-you>"), "{}", calls[1].prompt);
     for_you_srv.close();
 }
 

@@ -2242,22 +2242,6 @@ fn say_lane_disambiguation_and_lane_list_closed_filters() {
         ),
         ("POST /api/messages", _) => {
             let body = request.body.as_ref().unwrap();
-            if body.get("confirmAmbiguous").and_then(Value::as_bool) == Some(true) && body.get("lane").is_none() && body.get("aside").is_none() {
-                events(
-                    responder,
-                    &[json!({
-                        "type": "choose_lane",
-                        "auditId": "aud-1",
-                        "recommended": "l2",
-                        "options": [
-                            { "lane": "l2", "title": "Active thread", "preview": "Still open", "probability": 0.55 },
-                            { "lane": "main", "title": "Flights", "preview": "ANA", "probability": 0.35 },
-                            { "lane": "new", "title": "New conversation", "probability": 0.10 }
-                        ]
-                    })],
-                );
-                return;
-            }
             events(
                 responder,
                 &[
@@ -2280,23 +2264,20 @@ fn say_lane_disambiguation_and_lane_list_closed_filters() {
     assert!(all_lanes.stdout.contains("Active thread") && all_lanes.stdout.contains("Old flights"), "{}", all_lanes.stdout);
     assert_eq!(daemon.run(&["lane", "list", "--all", "--closed"]).code, 2);
 
-    // `ghost say --lane l2` targets the lane directly without `confirmAmbiguous`.
+    // `ghost say --lane l2` targets the lane directly; plain TTY `ghost say` sends directly without `confirmAmbiguous`.
     let pinned = daemon.run(&["say", "--lane", "l2", "check this"]);
     assert_eq!(pinned.code, 0, "{}", pinned.stderr);
     assert_eq!(pinned.stdout, "Picked!\n");
     assert_eq!(daemon.run(&["say", "--lane", "l2", "--aside", "nope"]).code, 2);
 
-    // Interactive TTY `ghost say` handles `choose_lane` and resends with picked lane + auditId.
-    let tty_in = Stdin { reader: Box::new(Cursor::new("2\n".to_string())), is_tty: true };
-    let disambig = run_with_tty(&["say", "what about tomorrow?"], &daemon.env, &daemon.dir, tty_in);
-    assert_eq!(disambig.code, 0, "{}", disambig.stderr);
-    assert_eq!(disambig.stdout, "Picked!\n");
-    assert!(disambig.stderr.contains("Which conversation?"), "{}", disambig.stderr);
+    let tty_in = Stdin { reader: Box::new(Cursor::new(String::new())), is_tty: true };
+    let plain = run_with_tty(&["say", "what about tomorrow?"], &daemon.env, &daemon.dir, tty_in);
+    assert_eq!(plain.code, 0, "{}", plain.stderr);
+    assert_eq!(plain.stdout, "Picked!\n");
 
     let reqs = daemon.requests();
     assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "check this", "lane": "l2" }))));
-    assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "what about tomorrow?", "confirmAmbiguous": true }))));
-    assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "what about tomorrow?", "lane": "main", "auditId": "aud-1" }))));
+    assert!(reqs.contains(&sent("POST /api/messages", json!({ "prompt": "what about tomorrow?" }))));
 }
 
 #[test]

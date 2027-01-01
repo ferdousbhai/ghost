@@ -603,7 +603,7 @@ public final class GhostViewModel: ObservableObject {
             errorMessage = message
         case .done:
             break
-        case .textStart, .queued, .chooseLane, .unknown:
+        case .textStart, .queued, .unknown:
             break
         }
     }

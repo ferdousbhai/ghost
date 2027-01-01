@@ -1,11 +1,11 @@
 //! Thin loopback HTTP bridge to a standalone `for-youd` daemon (`https://github.com/ferdousbhai/for-you`).
 //!
 //! When `for-youd` is running on this machine, `ghostd` uses it to:
-//! 1. Fetch curated `<for-you>` (or fallback `<inbox>`) context for non-cloud turns (`POST /api/context`).
-//! 2. Wake affected source pollers immediately after mutating CLI tool calls (`POST /api/wake`).
-//! 3. Proxy `/api/for-you*` and `/api/inbox` so `summonghost.com` keeps its For you drawer over
+//! 1. Wake affected source pollers immediately after mutating CLI tool calls (`POST /api/wake`).
+//! 2. Proxy `/api/for-you*` and `/api/inbox` so `summonghost.com` keeps its For you drawer over
 //!    Ghost's single Tailscale Serve port.
 //!
+//! Ghost queries `for-you` via CLI on demand rather than auto-injecting context on every turn.
 //! When `for-youd` is not installed or stopped, no turn is blocked, and the caller is told which it is.
 use crate::abort::Abort;
 use crate::env::{Env, var};
@@ -19,7 +19,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const DEFAULT_FOR_YOU_PORT: u16 = 7719;
-const CONTEXT_TIMEOUT: Duration = Duration::from_secs(8);
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 const WAKE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
@@ -103,21 +102,6 @@ impl ForYouClient {
         Self::call_endpoint(addr, &token, method, target, body, timeout, abort)
     }
 
-    /// Ask `for-youd` for curated `<for-you>` / `<inbox>` context to inject into a non-cloud turn. `None` when
-    /// there is nothing to say or For you is not installed; an error when it is and did not answer.
-    pub fn turn_context(&self, prompt: &str, mark_reviewed: bool, abort: &Abort) -> Result<Option<String>, String> {
-        let payload = json!({ "prompt": prompt, "markReviewed": mark_reviewed }).to_string();
-        let (status, body) = match self.call("POST", "/api/context", Some(payload.as_bytes()), CONTEXT_TIMEOUT, Some(abort)) {
-            Ok(answer) => answer,
-            Err(None) => return Ok(None),
-            Err(Some(error)) => return Err(error),
-        };
-        if !(200..300).contains(&status) {
-            return Err(format!("for-youd answered {status}"));
-        }
-        Ok(body.get("block").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string))
-    }
-
     /// Fire-and-forget notification telling `for-youd` to refresh pollers affected by a mutating CLI call.
     pub fn wake(&self, app: Option<&str>, subcommand: Option<&str>) {
         let Some((addr, token)) = self.resolve_endpoint() else {
@@ -156,9 +140,8 @@ mod tests {
         env.insert("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned());
         env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
 
-        // Not installed: no token file. Nothing to say, and every route says so.
+        // Not installed: no token file. Every proxy route reports it cleanly.
         let offline = ForYouClient::new(env.clone(), dir.clone());
-        assert_eq!(offline.turn_context("hello", false, &Abort::new()), Ok(None));
         for path in ["/api/for-you", "/api/inbox", "/api/for-you/actions"] {
             let err = offline.proxy("GET", path, None, &Abort::new()).unwrap_err();
             assert_eq!((err.status, err.code.as_str()), (503, "for_you_not_installed"));
@@ -172,14 +155,9 @@ mod tests {
         let seen_ref = seen.clone();
         let server = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
             assert_eq!(req.header("authorization"), Some(expected_auth.as_str()));
-            let raw = req.read_optional_body(64 * 1024).unwrap_or_default();
+            let _ = req.read_optional_body(64 * 1024).unwrap_or_default();
             seen_ref.lock().unwrap().push(format!("{} {}", req.method, req.path));
             match (req.method.as_str(), req.path.as_str()) {
-                ("POST", "/api/context") => {
-                    let body: Value = serde_json::from_slice(&raw).unwrap();
-                    assert_eq!(body["prompt"], "check mail");
-                    res.json(200, &json!({ "block": "<for-you>\nmail · Hi\n</for-you>", "source": "for-you" }));
-                }
                 ("POST", "/api/wake") => res.json(200, &json!({ "ok": true })),
                 ("GET", "/api/for-you") => res.json(200, &json!({ "items": [{ "id": "m1", "title": "Hi" }], "recentActions": [] })),
                 _ => res.json(404, &json!({ "error": { "code": "not_found", "message": "missing" } })),
@@ -189,8 +167,6 @@ mod tests {
 
         env.insert("FOR_YOU_PORT".into(), server.address.port().to_string());
         let online = ForYouClient::new(env, dir.clone());
-        let block = online.turn_context("check mail", false, &Abort::new()).unwrap();
-        assert_eq!(block.as_deref(), Some("<for-you>\nmail · Hi\n</for-you>"));
 
         let (st2, feed) = online.proxy("GET", "/api/for-you", None, &Abort::new()).unwrap();
         assert_eq!((st2, feed["items"][0]["id"].as_str()), (200, Some("m1")));
@@ -206,7 +182,6 @@ mod tests {
 
         // Installed and stopped: an outage, not an empty list.
         server.close();
-        assert!(online.turn_context("check mail", false, &Abort::new()).is_err());
         let err = online.proxy("GET", "/api/for-you", None, &Abort::new()).unwrap_err();
         assert_eq!((err.status, err.code.as_str()), (503, "for_you_unavailable"));
         let _ = std::fs::remove_dir_all(&dir);

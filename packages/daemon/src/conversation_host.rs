@@ -283,7 +283,6 @@ enum RequestDedupValue {
     Queue(Value),
     MessageTurn { lane: String },
     MessageQueued { lane: String, follow_up: Vec<String> },
-    MessageChooseLane { audit_id: String, recommended: String, options: Vec<Value> },
 }
 
 struct RequestDedupRecord {
@@ -311,7 +310,6 @@ impl WithdrawnFollowUps {
 pub enum DuplicateMessage {
     Turn { lane: String, running: bool },
     Queued { lane: String, follow_up: Vec<String> },
-    ChooseLane { audit_id: String, recommended: String, options: Vec<Value> },
 }
 
 struct CoalescedSlot {
@@ -427,9 +425,6 @@ impl State {
                 Some(DuplicateMessage::Turn { lane, running })
             }
             RequestDedupValue::MessageQueued { lane, follow_up } => Some(DuplicateMessage::Queued { lane, follow_up }),
-            RequestDedupValue::MessageChooseLane { audit_id, recommended, options } => {
-                Some(DuplicateMessage::ChooseLane { audit_id, recommended, options })
-            }
             RequestDedupValue::Queue(_) => None,
         }
     }
@@ -511,12 +506,13 @@ struct ReadMarkCache {
 const PUBLISH_DEBOUNCE: Duration = Duration::from_millis(120);
 /// Keep `state.json` fresh every half minute so the bar widget detects a gone daemon.
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-/// Periodic background refresh cadence for runtime/decision/quota discovery.
-const RUNTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+/// On-demand staleness window for cached runtime/decision/quota discovery snapshots (no idle poll timer).
+const RUNTIME_STALE_AFTER: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct RuntimeCacheState {
     snapshot: Option<Arc<RuntimeSnapshot>>,
+    loaded_at: Option<Instant>,
     dirty_gen: u64,
     loaded_gen: u64,
     probing: bool,
@@ -613,23 +609,18 @@ pub struct ConversationHost {
 /// Options when submitting a prompt to `POST /api/messages`.
 #[derive(Default, Clone, Debug)]
 pub struct TurnOptions {
-    /// Force a brand-new parallel lane without consulting the decision router.
+    /// Force a brand-new parallel lane.
     pub aside: bool,
-    /// Explicitly pin this prompt to a specific lane without consulting the decision router for lane choice
-    /// (e.g. when the owner browsed Up/Down to a past response or clicked a lane tab). Overridden by `aside`.
+    /// Explicitly pin this prompt to a specific lane (e.g. when the owner browsed Up/Down to a past
+    /// response or clicked a lane tab). Overridden by `aside`.
     pub lane: Option<String>,
-    /// Hint naming the lane currently displayed on screen (for short follow-up disambiguation).
+    /// Hint naming the lane currently displayed on screen.
     pub viewing_lane: Option<String>,
-    /// If the routed lane is already running, queue atomically onto that lane instead of returning 409.
+    /// If the target lane is already running, queue atomically onto that lane instead of returning 409.
     pub queue_if_busy: bool,
     /// Optional desktop `<screen>` metadata captured when the owner submitted from the local bar
     /// (window titles + geometry only; never pixels; skipped on privacy-split Cloud turns).
     pub screen: Option<String>,
-    /// When true (interactive clients), ambiguous automatic lane routing returns `AdmitOutcome::ChooseLane`
-    /// instead of silently guessing below `AUTO_ROUTE_MIN_PROB`.
-    pub confirm_ambiguous: bool,
-    /// Audit ID from a prior `ChooseLane` response, so the owner's explicit pick resolves that audit record.
-    pub audit_id: Option<String>,
     /// Optional idempotency key (`<= 64` printable ASCII chars) preventing retries from double-sending or forking lanes.
     pub request_id: Option<String>,
     /// Optional originating sibling lane ID when a running Ghost thread passes context to another thread via `ghost say`.
@@ -637,12 +628,10 @@ pub struct TurnOptions {
 }
 
 /// Result of admitting a prompt: a new turn stream, an atomic follow-up queue on a running lane,
-/// an interactive thread disambiguation request when automatic routing is ambiguous, or an
-/// idempotent duplicate hit from the bounded `requestId` ring.
+/// or an idempotent duplicate hit from the bounded `requestId` ring.
 pub enum AdmitOutcome {
     Turn(TurnAdmission),
     Queued { lane: String, follow_up: Vec<String> },
-    ChooseLane { audit_id: String, recommended: String, options: Vec<Value> },
     Duplicate(DuplicateMessage),
 }
 
@@ -1042,18 +1031,21 @@ impl ConversationHost {
         self.inner.answerer.as_ref().map_or_else(RuntimeSnapshot::default, |a| a.snapshot())
     }
 
-    /// Return the latest cached runtime/decision/quota discovery snapshot without running probes on hot paths.
-    /// Cold-populates once (singleflight) if no background refresh has completed yet.
+    /// Return the latest cached runtime/decision/quota discovery snapshot, refreshing on demand
+    /// (singleflight) when cold, dirty, or older than `RUNTIME_STALE_AFTER` — zero idle polling.
     pub fn runtime_snapshot(&self) -> Arc<RuntimeSnapshot> {
         let cache = &self.inner.runtime_cache;
         let target_gen = {
             let mut state = cache.state.lock().unwrap();
             loop {
-                if let Some(snap) = &state.snapshot {
-                    return snap.clone();
+                let fresh = state.snapshot.is_some()
+                    && state.dirty_gen <= state.loaded_gen
+                    && state.loaded_at.is_some_and(|at| at.elapsed() < RUNTIME_STALE_AFTER);
+                if fresh {
+                    return state.snapshot.clone().unwrap();
                 }
                 if state.stopped {
-                    return Arc::new(RuntimeSnapshot::default());
+                    return state.snapshot.clone().unwrap_or_else(|| Arc::new(RuntimeSnapshot::default()));
                 }
                 if state.probing {
                     state = cache.changed.wait(state).unwrap();
@@ -1073,15 +1065,23 @@ impl ConversationHost {
         }
         let _reset = ProbeReset(cache);
         let snap = Arc::new(self.probe_runtime_snapshot());
-        let mut state = cache.state.lock().unwrap();
-        state.snapshot = Some(snap.clone());
-        state.loaded_gen = state.loaded_gen.max(target_gen);
+        let (changed, worker_started) = {
+            let mut state = cache.state.lock().unwrap();
+            let changed = state.snapshot.as_ref().is_none_or(|prev| prev.as_ref() != snap.as_ref());
+            state.snapshot = Some(snap.clone());
+            state.loaded_at = Some(Instant::now());
+            state.loaded_gen = state.loaded_gen.max(target_gen);
+            (changed, state.worker_started)
+        };
+        if changed && worker_started {
+            self.schedule_publish(true);
+        }
         snap
     }
 
     /// Non-blocking runtime snapshot for the background `state.json` writer: uses the cached `Arc<RuntimeSnapshot>`
-    /// when warm, falls back to default while an initial background probe is still in flight, and populates once
-    /// when no background probe loop was started (e.g. unit tests without `keep_saying()`).
+    /// without probing on idle heartbeats, falling back to default while an initial background probe is in flight,
+    /// and populating once when no background worker was started (e.g. unit tests without `keep_saying()`).
     fn runtime_snapshot_for_publish(&self) -> Arc<RuntimeSnapshot> {
         let (cached, worker_started) = {
             let state = self.inner.runtime_cache.state.lock().unwrap();
@@ -1122,10 +1122,11 @@ impl ConversationHost {
         let snap = Arc::new(self.probe_runtime_snapshot());
         let mut state = cache.state.lock().unwrap();
         state.snapshot = Some(snap);
+        state.loaded_at = Some(Instant::now());
         state.loaded_gen = state.loaded_gen.max(target_gen);
     }
 
-    /// Non-blocking dirty-wake of the background runtime/decision/quota discovery loop (e.g. on turn end).
+    /// Non-blocking dirty-wake of the event-driven background runtime/decision/quota refresh worker (e.g. on turn end).
     fn wake_runtime_refresh(&self) {
         let cache = &self.inner.runtime_cache;
         let mut state = cache.state.lock().unwrap();
@@ -1133,8 +1134,8 @@ impl ConversationHost {
         cache.changed.notify_all();
     }
 
-    /// Start the single background coalesced runtime/decision/quota probe loop (idempotent).
-    fn start_runtime_refresh_loop(&self) {
+    /// Start the single event-driven runtime/decision/quota refresh worker (idempotent; parks silently while idle).
+    fn start_runtime_refresh_worker(&self) {
         let cache = self.inner.runtime_cache.clone();
         {
             let mut state = cache.state.lock().unwrap();
@@ -1145,7 +1146,6 @@ impl ConversationHost {
         }
         let weak: Weak<Inner> = Arc::downgrade(&self.inner);
         std::thread::spawn(move || {
-            let mut last_probe: Option<Instant> = None;
             loop {
                 let target_gen = {
                     let mut state = cache.state.lock().unwrap();
@@ -1153,20 +1153,12 @@ impl ConversationHost {
                         if state.stopped || weak.strong_count() == 0 {
                             return;
                         }
-                        let due = state.snapshot.is_none()
-                            || state.dirty_gen > state.loaded_gen
-                            || last_probe.is_none_or(|at| at.elapsed() >= RUNTIME_REFRESH_INTERVAL);
+                        let due = state.snapshot.is_none() || state.dirty_gen > state.loaded_gen;
                         if due && !state.probing {
                             state.probing = true;
                             break state.dirty_gen;
                         }
-                        let wait = if state.probing {
-                            Duration::from_millis(50)
-                        } else {
-                            last_probe.map_or(Duration::ZERO, |at| RUNTIME_REFRESH_INTERVAL.saturating_sub(at.elapsed()))
-                        };
-                        let (next, _) = cache.changed.wait_timeout(state, wait.max(Duration::from_millis(1))).unwrap();
-                        state = next;
+                        state = cache.changed.wait(state).unwrap();
                     }
                 };
                 let Some(inner) = weak.upgrade() else {
@@ -1177,11 +1169,11 @@ impl ConversationHost {
                 };
                 let host = ConversationHost { inner };
                 let snap = Arc::new(host.probe_runtime_snapshot());
-                last_probe = Some(Instant::now());
                 let changed = {
                     let mut state = cache.state.lock().unwrap();
                     let changed = state.snapshot.as_ref().is_none_or(|prev| prev.as_ref() != snap.as_ref());
                     state.snapshot = Some(snap);
+                    state.loaded_at = Some(Instant::now());
                     state.loaded_gen = state.loaded_gen.max(target_gen);
                     state.probing = false;
                     cache.changed.notify_all();
@@ -1541,9 +1533,9 @@ impl ConversationHost {
         self.doing(lane, Some(format!("{what}: {}", text::suffix(line, 200))));
     }
 
-    /// Start the background runtime/decision/quota discovery loop and half-minute `state.json` heartbeat.
+    /// Start the event-driven runtime/decision/quota discovery worker and half-minute `state.json` heartbeat.
     pub fn keep_saying(&self) {
-        self.start_runtime_refresh_loop();
+        self.start_runtime_refresh_worker();
         if self.state_path().is_none() {
             return;
         }
@@ -1582,7 +1574,6 @@ impl ConversationHost {
         match self.admit_turn_with_options(prompt, TurnOptions::default(), &Abort::new())? {
             AdmitOutcome::Turn(admission) => Ok(admission),
             AdmitOutcome::Queued { .. } => unreachable!("queue_if_busy is false"),
-            AdmitOutcome::ChooseLane { .. } => unreachable!("confirm_ambiguous is false"),
             AdmitOutcome::Duplicate(_) => unreachable!("request_id is None"),
         }
     }
@@ -1658,7 +1649,7 @@ impl ConversationHost {
         let dir = self.dir();
         let now = clock::now_ms();
         let pinned_lane = (!force_new).then(|| opts.lane.clone()).flatten();
-        let (candidates, viewing_hint, pinned_lane_route) = {
+        let (candidates, viewing_hint, pinned_lane_route, primary_closed) = {
             let mut state = self.inner.state.lock().unwrap();
             if let Some(ref req_id) = opts.request_id
                 && let Some(dup) = state.duplicate_message_outcome(req_id, Instant::now())
@@ -1676,17 +1667,9 @@ impl ConversationHost {
             let viewing = pinned_lane.clone().or_else(|| opts.viewing_lane.clone()).or_else(|| state.foreground.clone());
             let candidates = state.lanes.candidates(&dir, &running_ids, viewing.as_deref(), now);
             let pinned_route = pinned_lane.as_deref().and_then(|id| state.lanes.lane_route(&dir, id));
-            (candidates, viewing, pinned_route)
+            let primary_closed = state.lanes.is_closed(&dir, crate::lanes::PRIMARY_LANE);
+            (candidates, viewing, pinned_route, primary_closed)
         };
-        if opts.audit_id.is_none() && (force_new || pinned_lane.is_some()) {
-            self.inner.lane_audit.lock().unwrap().observe_explicit_resend(
-                &self.inner.ghost.lanes_audit_file(),
-                &clean_prompt,
-                force_new,
-                pinned_lane.as_deref(),
-                now,
-            );
-        }
 
         let snap = self.runtime_snapshot();
         let has_decision = snap.deciding.is_some();
@@ -1704,92 +1687,13 @@ impl ConversationHost {
                 pinned_lane_route,
                 viewing_lane: viewing_hint.as_deref(),
                 candidates: &candidates,
+                primary_closed,
                 has_decision_model: has_decision,
                 can_route_runtime,
-                confirm_ambiguous: opts.confirm_ambiguous,
             },
             &|req, a| self.decide_internal(req, a),
             caller_abort,
         );
-
-        if let crate::lanes::RouteOutcome::Ambiguous { recommended, options } = decision.lane {
-            if let Some(ref req_id) = opts.request_id
-                && let Some(dup) = self.inner.state.lock().unwrap().duplicate_message_outcome(req_id, Instant::now())
-            {
-                return Ok(AdmitOutcome::Duplicate(dup));
-            }
-            let audit_lane = if recommended != "new" && crate::lanes::is_valid_lane_id(&recommended) {
-                recommended.clone()
-            } else {
-                crate::lanes::PRIMARY_LANE.to_string()
-            };
-            let audit_id = audit_trace
-                .map(|trace| self.inner.lane_audit.lock().unwrap().record(&self.inner.ghost.lanes_audit_file(), trace, audit_lane, clock::now_ms()))
-                .unwrap_or_default();
-            let (_, log) = self.cached_log().unwrap_or_else(|_| (Arc::from([]), LogState::default()));
-            let read_state = self.cached_read_state();
-            let active_asked: HashMap<String, (String, Option<String>)> = {
-                let state = self.inner.state.lock().unwrap();
-                state.active.iter().map(|(id, a)| (id.clone(), (a.asked.clone(), a.doing.clone()))).collect()
-            };
-            let enriched: Vec<Value> = options
-                .into_iter()
-                .map(|opt| {
-                    if opt.lane == "new" {
-                        return json!({
-                            "lane": "new",
-                            "title": "New conversation",
-                            "probability": opt.probability,
-                        });
-                    }
-                    let cand = candidates.iter().find(|c| c.id == opt.lane);
-                    let log_info = log.lanes.get(&opt.lane);
-                    let active_info = active_asked.get(&opt.lane);
-                    let title = cand
-                        .filter(|c| !c.first_user.is_empty())
-                        .map(|c| c.first_user.as_str())
-                        .or_else(|| log_info.filter(|i| !i.title.is_empty()).map(|i| i.title.as_str()))
-                        .or_else(|| active_info.filter(|(a, _)| !a.is_empty()).map(|(a, _)| a.as_str()))
-                        .unwrap_or(opt.lane.as_str());
-                    let preview = active_info
-                        .and_then(|(_, doing)| doing.as_deref())
-                        .or_else(|| cand.filter(|c| !c.last_assistant.is_empty()).map(|c| c.last_assistant.as_str()))
-                        .or_else(|| log_info.filter(|i| !i.preview.is_empty()).map(|i| i.preview.as_str()))
-                        .or_else(|| cand.filter(|c| !c.last_user.is_empty()).map(|c| c.last_user.as_str()))
-                        .unwrap_or("");
-                    let running = active_info.is_some() || cand.is_some_and(|c| c.running);
-                    let unread = !running
-                        && log_info.is_some_and(|i| {
-                            !i.updated_at.is_empty() && read_state.effective_read_at(&opt.lane).is_none_or(|r| i.updated_at.as_str() > r)
-                        });
-                    let failed = log_info.is_some_and(|i| i.failed);
-                    let age_secs = cand.map_or(0, |c| c.age_secs);
-                    json!({
-                        "lane": opt.lane,
-                        "title": title,
-                        "preview": preview,
-                        "running": running,
-                        "unread": unread,
-                        "failed": failed,
-                        "ageSecs": age_secs,
-                        "probability": opt.probability,
-                    })
-                })
-                .collect();
-            if let Some(req_id) = opts.request_id {
-                let mut state = self.inner.state.lock().unwrap();
-                if let Some(dup) = state.duplicate_message_outcome(&req_id, Instant::now()) {
-                    return Ok(AdmitOutcome::Duplicate(dup));
-                }
-                state.record_request_dedup(
-                    RequestDedupKind::Messages,
-                    req_id,
-                    RequestDedupValue::MessageChooseLane { audit_id: audit_id.clone(), recommended: recommended.clone(), options: enriched.clone() },
-                    Instant::now(),
-                );
-            }
-            return Ok(AdmitOutcome::ChooseLane { audit_id, recommended, options: enriched });
-        }
 
         let abort = Abort::new();
         let sender_is_local = opts.from_lane.as_deref().is_some_and(|from| {
@@ -1824,7 +1728,6 @@ impl ConversationHost {
             let mut lane_id = match decision.lane {
                 crate::lanes::RouteOutcome::New => state.lanes.next_lane_id(&dir, &running_ids),
                 crate::lanes::RouteOutcome::Existing(id) => id,
-                crate::lanes::RouteOutcome::Ambiguous { .. } => unreachable!("handled above"),
             };
 
             if sender_is_local && state.lane_effective_route(&dir, &lane_id) == Some(RoutePreference::Cloud) {
@@ -1915,17 +1818,6 @@ impl ConversationHost {
                 (lane_id, None)
             }
         };
-
-        if let Some(ref aid) = opts.audit_id {
-            let chosen_target = if force_new { "new" } else { pinned_lane.as_deref().unwrap_or(&admitted_lane) };
-            self.inner.lane_audit.lock().unwrap().resolve_disambiguation(
-                &self.inner.ghost.lanes_audit_file(),
-                aid,
-                chosen_target,
-                &admitted_lane,
-                clock::now_ms(),
-            );
-        }
 
         if let Some(trace) = audit_trace {
             self.inner.lane_audit.lock().unwrap().record(&self.inner.ghost.lanes_audit_file(), trace, admitted_lane.clone(), clock::now_ms());
@@ -2021,7 +1913,6 @@ impl ConversationHost {
         let dir = self.dir();
         let mut blocks = 0usize;
         let mut terminal = json!({ "type": "done" });
-        let mark_reviewed = prompt.contains("ghost help review");
         let mut pending_screen = screen.map(format_screen_block);
         let mut next: Option<(String, Option<Origin>)> = Some((prompt.to_string(), None));
         while let Some((text, origin)) = next.take() {
@@ -2062,19 +1953,6 @@ impl ConversationHost {
                     .map_err(|error| GhostError::new("lanes_unwritable", error, 500))?;
                 state.lanes.parallel_threads_context(&dir, lane, route, &live_lanes, now)
             };
-            // When standalone `for-youd` is running on loopback, ask it for curated `<for-you>`/`<inbox>` context.
-            // Skip injecting personal context on turns explicitly privacy-split to `Cloud`.
-            let mut arrived_prefix: Option<String> = None;
-            if origin.is_none()
-                && route != RoutePreference::Cloud
-                && let Some(arrived) = self.inner.for_you.turn_context(&text, mark_reviewed, abort).unwrap_or_else(|error| {
-                    self.inner.logger.warn("this turn has no For you context", json!({ "error": error }));
-                    None
-                })
-            {
-                self.append_entries(&[LogEntry::user_on_lane(arrived.clone(), Some(Origin::Inbox), lane)])?;
-                arrived_prefix = Some(arrived);
-            }
             self.append_entries(&[LogEntry::user_on_lane(text.clone(), origin, lane)])?;
             // Other clients learn the turn is running with its prompt already readable.
             self.announce();
@@ -2085,9 +1963,6 @@ impl ConversationHost {
             }
             if let Some(other_lanes) = other_lanes_prefix {
                 pass_parts.push(other_lanes);
-            }
-            if let Some(arrived) = arrived_prefix {
-                pass_parts.push(arrived);
             }
             if origin.is_none()
                 && route != RoutePreference::Cloud
@@ -3009,13 +2884,6 @@ impl ConversationHost {
             }
             (targets, withdrawn, queue_events)
         };
-        let now = clock::now_ms();
-        {
-            let mut audit = self.inner.lane_audit.lock().unwrap();
-            for (id, _) in &targets {
-                audit.observe_stop(id, now);
-            }
-        }
         for (emit, event) in queue_events {
             emit(event);
         }
@@ -3378,7 +3246,6 @@ impl ConversationHost {
             return Err(GhostError::not_found(format!("Thread \"{lane}\" was not found.")));
         }
         let now = clock::now_ms();
-        self.inner.lane_audit.lock().unwrap().observe_close_lane(&self.inner.ghost.lanes_audit_file(), lane, now);
         if log_path(&dir).exists() {
             let _ = self.mark_read_for(Some(lane), now);
         } else {

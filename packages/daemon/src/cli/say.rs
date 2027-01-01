@@ -174,8 +174,6 @@ struct Turn {
     done: Option<bool>,
     /// Reasoning as it streams, printed whole when something else follows it.
     thinking: String,
-    /// Interactive disambiguation request returned when automatic lane routing was ambiguous.
-    choose_lane: Option<Value>,
 }
 
 impl Turn {
@@ -186,10 +184,6 @@ impl Turn {
             self.pass_started = true;
         } else if kind == "tool_execution_start" && !self.pass_started {
             self.owner_command = true;
-        }
-        if kind == "choose_lane" {
-            self.choose_lane = Some(event.clone());
-            return;
         }
         if kind == "error" {
             self.done = Some(false);
@@ -299,44 +293,6 @@ impl Turn {
     }
 }
 
-fn prompt_choose_lane_tty(ctx: &mut Context, event: &Value) -> Option<(Option<String>, String)> {
-    let options = event.get("options").and_then(Value::as_array)?;
-    if options.is_empty() {
-        return None;
-    }
-    let audit_id = event.get("auditId").and_then(Value::as_str).unwrap_or_default().to_string();
-    ctx.err("\nWhich conversation?\n");
-    for (idx, opt) in options.iter().enumerate() {
-        let lane = opt["lane"].as_str().unwrap_or("");
-        let title = opt["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(lane);
-        let preview = opt["preview"].as_str().map(str::trim).filter(|s| !s.is_empty());
-        match preview {
-            Some(p) => ctx.err(&format!("  {}. {title} — {p}\n", idx + 1)),
-            None => ctx.err(&format!("  {}. {title}\n", idx + 1)),
-        }
-    }
-    ctx.err("Conversation (number, Enter for 1, n for new, q to cancel): ");
-    let typed = typed_line(&mut ctx.runtime.stdin.reader);
-    let trimmed = typed.trim();
-    if trimmed.eq_ignore_ascii_case("q") || trimmed.eq_ignore_ascii_case("cancel") {
-        return None;
-    }
-    let chosen_lane = if trimmed.is_empty() {
-        options[0]["lane"].as_str().unwrap_or("new").to_string()
-    } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("new") {
-        "new".to_string()
-    } else if let Ok(n) = trimmed.parse::<usize>()
-        && n >= 1
-        && n <= options.len()
-    {
-        options[n - 1]["lane"].as_str().unwrap_or("new").to_string()
-    } else {
-        let found = options.iter().find(|o| o["lane"].as_str() == Some(trimmed))?;
-        found["lane"].as_str().unwrap_or("new").to_string()
-    };
-    Some(((chosen_lane != "new").then_some(chosen_lane), audit_id))
-}
-
 /// How long a follow-up waits for a conversation that is busy with something it cannot join.
 const FOLLOW_UP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(600);
 const FOLLOW_UP_RETRY: std::time::Duration = std::time::Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
@@ -402,14 +358,6 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     });
     let is_interrupted = || watch.as_ref().is_some_and(InterruptWatch::interrupted);
     let mut turn = Turn::default();
-    let interactive_confirm = !no_wait
-        && caller_lane.is_none()
-        && ctx.runtime.stdin.is_tty
-        && ctx.runtime.stdout_is_tty
-        && !ctx.parsed.boolean("json")
-        && !ctx.parsed.boolean("quiet")
-        && !aside
-        && target_lane.is_none();
     let mut req_body = json!({ "prompt": text });
     if aside {
         req_body["aside"] = json!(true);
@@ -422,9 +370,6 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
     if no_wait && !aside {
         req_body["queueIfBusy"] = json!(true);
-    }
-    if interactive_confirm {
-        req_body["confirmAmbiguous"] = json!(true);
     }
     loop {
         if follow_up {
@@ -484,26 +429,7 @@ pub fn say_command(ctx: &mut Context) -> Result<i32, CliError> {
             turn.on_event(ctx, &mut answer_client, timeout, event);
         }) {
             Err(error) if patient(&error) && !is_interrupted() => std::thread::sleep(FOLLOW_UP_RETRY),
-            Ok(()) => {
-                if let Some(choose) = turn.choose_lane.take() {
-                    let Some((picked_lane, audit_id)) = prompt_choose_lane_tty(ctx, &choose) else {
-                        ctx.err("Cancelled.\n");
-                        return Ok(EXIT_SUCCESS);
-                    };
-                    req_body = json!({ "prompt": text });
-                    if let Some(lane) = picked_lane {
-                        req_body["lane"] = json!(lane);
-                    } else {
-                        req_body["aside"] = json!(true);
-                    }
-                    if !audit_id.is_empty() {
-                        req_body["auditId"] = json!(audit_id);
-                    }
-                    turn = Turn::default();
-                    continue;
-                }
-                break;
-            }
+            Ok(()) => break,
             Err(error) => return Err(error.into()),
         }
     }

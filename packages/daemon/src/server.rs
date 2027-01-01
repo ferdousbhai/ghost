@@ -899,20 +899,6 @@ impl Shared {
                     }
                     Some(_) => return Err(GhostError::invalid("\"screen\" must be a string.")),
                 };
-                let audit_id = match body.get("auditId") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => {
-                        let trimmed = s.trim();
-                        if trimmed.is_empty() {
-                            None
-                        } else if trimmed.len() <= 64 && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
-                            Some(trimmed.to_string())
-                        } else {
-                            return Err(GhostError::invalid("\"auditId\" must be a valid audit identifier."));
-                        }
-                    }
-                    Some(_) => return Err(GhostError::invalid("\"auditId\" must be a string.")),
-                };
                 let request_id = optional_request_id_field(&body)?;
                 let wants_json = accepts_json_only(&context.request);
                 let opts = TurnOptions {
@@ -921,8 +907,6 @@ impl Shared {
                     viewing_lane: optional_lane_field(&body, "viewingLane")?,
                     queue_if_busy: body.get("queueIfBusy").and_then(Value::as_bool).unwrap_or(false),
                     screen,
-                    confirm_ambiguous: body.get("confirmAmbiguous").and_then(Value::as_bool).unwrap_or(false),
-                    audit_id,
                     request_id,
                     from_lane: optional_lane_field(&body, "fromLane")?,
                 };
@@ -948,16 +932,6 @@ impl Shared {
                             })))
                         }
                     }
-                    AdmitOutcome::ChooseLane { audit_id, recommended, options } => Ok(Reply::Stream(Box::new(move |responder| {
-                        if let Ok(mut stream) = responder.event_stream() {
-                            let _ = stream.write(&encode_sse(&json!({
-                                "type": "choose_lane",
-                                "auditId": audit_id,
-                                "recommended": recommended,
-                                "options": options,
-                            })));
-                        }
-                    }))),
                     AdmitOutcome::Duplicate(dup) => match dup {
                         DuplicateMessage::Turn { lane, running } => {
                             if wants_json {
@@ -986,29 +960,6 @@ impl Shared {
                                             "type": "queued",
                                             "lane": lane,
                                             "followUp": follow_up,
-                                            "deduplicated": true,
-                                        })));
-                                    }
-                                })))
-                            }
-                        }
-                        DuplicateMessage::ChooseLane { audit_id, recommended, options } => {
-                            if wants_json {
-                                ok(json!({
-                                    "deduplicated": true,
-                                    "chooseLane": true,
-                                    "auditId": audit_id,
-                                    "recommended": recommended,
-                                    "options": options,
-                                }))
-                            } else {
-                                Ok(Reply::Stream(Box::new(move |responder| {
-                                    if let Ok(mut stream) = responder.event_stream() {
-                                        let _ = stream.write(&encode_sse(&json!({
-                                            "type": "choose_lane",
-                                            "auditId": audit_id,
-                                            "recommended": recommended,
-                                            "options": options,
                                             "deduplicated": true,
                                         })));
                                     }
