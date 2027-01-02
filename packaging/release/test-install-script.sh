@@ -171,6 +171,47 @@ run "0.8.1-1" "0.8.1-1" "" tamper-recipe
 [[ $result != 0 ]]
 ! grep -q '^makepkg' "$work/actions" || exit 1
 
+# omarchy-install-ai-ghost detects an installed/active for-you instead of asking to install it again.
+menu_bin="packaging/omarchy/bin/omarchy-install-ai-ghost"
+bash -n "$menu_bin"
+menu_work="$work/menu"
+mkdir -p "$menu_work/bin" "$menu_work/home" "$menu_work/config" "$menu_work/runtime"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$menu_work/bin/omarchy-pkg-add"
+printf '#!/usr/bin/env bash\nif [[ "$*" == "--user is-active --quiet for-youd.service" ]]; then [[ "${TEST_FOR_YOU_ACTIVE:-0}" == 1 ]]; exit $?; fi\nexit 0\n' > "$menu_work/bin/systemctl"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$menu_work/bin/pgrep"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$menu_work/bin/ghost"
+chmod +x "$menu_work/bin/"*
+for command in bash cat dirname grep ln mkdir rm; do
+  ln -s "$(command -v "$command")" "$menu_work/bin/$command"
+done
+run_menu() {
+  PATH="$menu_work/bin" HOME="$menu_work/home" XDG_CONFIG_HOME="$menu_work/config" XDG_RUNTIME_DIR="$menu_work/runtime" \
+    GHOST_SKIP_SETUP=1 TEST_FOR_YOU_ACTIVE="${1:-0}" bash "$menu_bin" > "$menu_work/out"
+}
+
+run_menu 0
+grep -Fq 'Optional: install for-you' "$menu_work/out"
+
+mkdir -p "$menu_work/home/.local/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$menu_work/home/.local/bin/for-you"
+chmod +x "$menu_work/home/.local/bin/for-you"
+run_menu 0
+! grep -Fq 'Optional: install for-you' "$menu_work/out" || exit 1
+grep -Fq 'Cross-app For you triage:  for-you setup' "$menu_work/out"
+
+mkdir -p "$menu_work/config/for-you"
+printf '{}\n' > "$menu_work/config/for-you/config.json"
+run_menu 0
+! grep -Fq 'for-you setup' "$menu_work/out" || exit 1
+! grep -Fq 'Optional: install for-you' "$menu_work/out" || exit 1
+
+rm -rf "$menu_work/config/for-you" "$menu_work/home/.local/bin/for-you"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$menu_work/bin/for-you"
+chmod +x "$menu_work/bin/for-you"
+run_menu 1
+! grep -Fq 'for-you setup' "$menu_work/out" || exit 1
+! grep -Fq 'Optional: install for-you' "$menu_work/out" || exit 1
+
 # --- Apple Silicon macOS (Darwin arm64 / x86_64) installer tests ---
 mac_work="$(mktemp -d)"
 trap 'chmod -R u+w "$mac_work" 2>/dev/null || true; rm -rf -- "$work" "$mac_work"' EXIT

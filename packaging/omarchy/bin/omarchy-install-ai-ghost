@@ -65,5 +65,24 @@ echo ""
 echo "Talk to your ghost from a terminal:  ghost say \"hello\"   (what answers: ghost model)"
 echo "Is your ghost on another of your machines? Summon the bar, or run:  ghost use"
 
-echo ""
-echo "Optional: install for-you (https://github.com/ferdousbhai/for-you) and run  for-you setup  for cross-app For you triage."
+for_you_installed=0
+if command -v for-you >/dev/null 2>&1 || [[ -n ${HOME:-} && -x $HOME/.local/bin/for-you ]]; then
+  for_you_installed=1
+fi
+for_you_ready=0
+for_you_cfg_dir=${XDG_CONFIG_HOME:-${HOME:+$HOME/.config}}
+if [[ -n ${for_you_cfg_dir:-} && -f $for_you_cfg_dir/for-you/config.json ]]; then
+  for_you_ready=1
+elif [[ -n ${XDG_RUNTIME_DIR:-} && -f $XDG_RUNTIME_DIR/for-you/state.json ]]; then
+  for_you_ready=1
+elif command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet for-youd.service >/dev/null 2>&1; then
+  for_you_ready=1
+fi
+
+if (( ! for_you_installed )); then
+  echo ""
+  echo "Optional: install for-you (https://github.com/ferdousbhai/for-you) and run  for-you setup  for cross-app For you triage."
+elif (( ! for_you_ready )); then
+  echo ""
+  echo "Cross-app For you triage:  for-you setup"
+fi
