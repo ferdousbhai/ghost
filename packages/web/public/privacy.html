@@ -7,31 +7,31 @@
 <link rel="icon" href="/icons/ghost.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/app.css">
 <title>Privacy Policy · SummonGhost</title>
-<meta name="description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and Google Cloud training.">
+<meta name="description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and For you memory.">
 <link rel="canonical" href="https://summonghost.com/privacy">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SummonGhost">
 <meta property="og:title" content="Privacy Policy · SummonGhost">
-<meta property="og:description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and Google Cloud training.">
+<meta property="og:description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and For you memory.">
 <meta property="og:url" content="https://summonghost.com/privacy">
 <meta property="og:image" content="https://summonghost.com/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="SummonGhost: talk to your ghosts over Tailscale and train custom Ghost models on Google Cloud.">
+<meta property="og:image:alt" content="SummonGhost: talk to your ghosts over Tailscale.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Privacy Policy · SummonGhost">
-<meta name="twitter:description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and Google Cloud training.">
+<meta name="twitter:description" content="SummonGhost privacy policy: direct Tailscale chat with zero server chat storage, plus optional Google Sign-In for synced machine lists and For you memory.">
 <meta name="twitter:image" content="https://summonghost.com/og-card.png">
-<meta name="twitter:image:alt" content="SummonGhost: talk to your ghosts over Tailscale and train custom Ghost models on Google Cloud.">
+<meta name="twitter:image:alt" content="SummonGhost: talk to your ghosts over Tailscale.">
 </head>
 <body class="page">
 <header><a href="/"><svg class="glyph" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8zM9 10h.01M15 10h.01"/></svg><span>SummonGhost</span></a></header>
 <article>
 <h1>Privacy Policy</h1>
-<p class="updated">Updated December 19, 2026</p>
+<p class="updated">Updated January 2, 2027</p>
 <h2>Who we are</h2>
-<p>SummonGhost, Inc. ("we") publishes summonghost.com, a web app for talking to Ghost on your own computers over Tailscale and managing optional Google Cloud training runs.</p>
+<p>SummonGhost, Inc. ("we") publishes summonghost.com, a web app for talking to Ghost on your own computers over Tailscale and syncing optional For you memory updates across your devices.</p>
 <h2>Without signing in</h2>
 <p>You do not need an account to chat with your ghosts. Without signing in, we collect nothing: no account, no cookies, no analytics, and no third-party scripts. Your machine list stays in this browser's storage.</p>
 <h2>Where chat data goes</h2>
@@ -41,13 +41,13 @@
 <h2>Optional Google Sign-In</h2>
 <p>If you choose to sign in with Google, we store:</p>
 <ul>
-<li>Your Google account subject ID, verified email address, display name, hashed HttpOnly session cookie (valid 30 days or until sign-out), hashed API keys you create, and your prepaid credit ledger.</li>
+<li>Your Google account subject ID, verified email address, display name, hashed HttpOnly session cookie (valid 30 days or until sign-out), hashed API keys you create, and your subscription or billing status.</li>
 <li>Your synced list of Tailscale <code>.ts.net</code> machine hostnames and removed hostnames, so your device list follows you across browsers. Conversation text and push signing keys are never uploaded.</li>
-<li>Training shards (<code>.jsonl</code>) you explicitly upload, run status logs, evaluation reports, LoRA checkpoints, and the trained <code>.gguf</code> weights produced for your runs.</li>
+<li>For you memory preferences, up to three short update summary lines reported by your device, and up to your 10 most recent personal memory updates so your devices can sync and undo updates.</li>
 </ul>
 <h2>Cloudflare, Google Cloud, and Stripe</h2>
-<p>Account records, credit ledger entries, and run metadata are stored in Cloudflare D1; uploaded training shards (auto-deleted after 7 days) and finished model weights and LoRA checkpoints (auto-deleted after 30 days) are stored in Cloudflare R2. When you start a hosted training run, an isolated ephemeral Google Cloud Compute Engine GPU VM downloads your shard, trains your model, uploads the resulting <code>.gguf</code> and LoRA checkpoint back to R2, and is deleted immediately on completion or cancellation. Deleting a run deletes its shard, logs, checkpoint, and model file immediately.</p>
-<p>Prepaid credit purchases are processed by Stripe under Stripe's privacy policy. We never receive or store your full card number.</p>
+<p>Account records and memory metadata are stored in Cloudflare D1; personal memory updates (up to the 10 most recent per account) are stored in Cloudflare R2. When your computer runs a memory update, an isolated ephemeral Google Cloud Compute Engine instance processes your override batch, deletes the uploaded override batch immediately when the run ends, and deletes the compute instance on completion or cancellation.</p>
+<p>Subscriptions and payments are processed by Stripe under Stripe's privacy policy. We never receive or store your full card number.</p>
 <p>Cloudflare handles web requests (including IP addresses) to serve and protect the site under its privacy policy. We do not run third-party analytics or ad trackers.</p>
 <h2>Alerts</h2>
 <p>If you turn alerts on, this browser creates a signing key and push subscription and hands them only to your own machines over Tailscale. Your machines send encrypted alerts directly through your browser's push service. The signing key stays in this browser until you turn alerts off.</p>

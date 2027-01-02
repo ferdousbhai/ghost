@@ -2205,10 +2205,19 @@ fn lanes_audit_captures_privacy_route_overrides_and_wipes_on_delete_conversation
     assert_eq!(after_t2[0].lane_id, "l2");
     assert_eq!(after_t2[0].chosen_route, "local");
 
-    // `ghost new --yes` (`delete_conversation`) wipes `lanes_audit.jsonl`.
+    let overrides_path = home.ghost().decision_overrides_file();
+    let calibration_path = home.ghost().decision_calibration_file();
+    assert!(overrides_path.exists(), "decision_overrides.jsonl must persist route overrides");
+    assert!(calibration_path.exists(), "decision_calibration.json must be fitted immediately on override");
+    assert_eq!(std::fs::metadata(&overrides_path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(&calibration_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // `ghost new --yes` (`delete_conversation`) preserves personal judgment files across conversation resets!
     host.delete_conversation().unwrap();
-    assert!(!audit_path.exists());
-    assert!(host.lane_decision_audit().is_empty());
+    assert!(audit_path.exists(), "lanes_audit.jsonl must survive ghost new --yes");
+    assert!(overrides_path.exists(), "decision_overrides.jsonl must survive ghost new --yes");
+    assert!(calibration_path.exists(), "decision_calibration.json must survive ghost new --yes");
+    assert_eq!(host.lane_decision_audit().len(), 2);
 }
 
 #[test]
@@ -2308,9 +2317,9 @@ fn answer_question_logs_compact_metadata_to_decisions_jsonl_rotates_and_wipes_on
     assert_eq!(r3["other"], Value::Null);
     assert_eq!(r3["cancelled"], true);
 
-    // `ghost new --yes` (`delete_conversation`) wipes `decisions.jsonl`.
+    // `ghost new --yes` (`delete_conversation`) preserves `decisions.jsonl` across conversation resets.
     host.delete_conversation().unwrap();
-    assert!(!decisions_path.exists());
+    assert!(decisions_path.exists(), "decisions.jsonl must survive ghost new --yes");
 }
 
 #[test]
@@ -2642,4 +2651,144 @@ fn cross_lane_context_passing_enforces_local_to_cloud_privacy_boundary() {
     let ev = Seen::new();
     cloud_to_local.run(emitter(&ev));
     assert_eq!(fake.calls()[2].route, crate::turn::RoutePreference::Local);
+}
+
+#[test]
+fn ask_ghost_prefill_notifies_for_youd_handled_and_overnight_consolidation_appends_quiet_notice() {
+    use crate::http::Server;
+    use crate::token::ensure_api_token;
+    use sha2::{Digest, Sha256};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let home = Scratch::new();
+    let token_path = home.root.join("state/for-you/api-token");
+    let (fy_token, _) = ensure_api_token(&token_path).unwrap();
+    let expected_fy_auth = format!("Bearer {fy_token}");
+    let seen_fy: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+    let seen_fy_srv = seen_fy.clone();
+    let fy_srv = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+        assert_eq!(req.header("authorization"), Some(expected_fy_auth.as_str()));
+        let body: Value = serde_json::from_slice(&req.read_optional_body(64 * 1024).unwrap()).unwrap_or(Value::Null);
+        seen_fy_srv.lock().unwrap().push((format!("{} {}", req.method, req.path), body));
+        res.json(200, &json!({ "ok": true }));
+    })
+    .unwrap();
+
+    // Mock `SUMMONGHOST_ORIGIN` server for idle overnight consolidation.
+    let lora_bytes = b"GGUF\x03\x00\x00\x00overnight-lora".to_vec();
+    let digest = Sha256::digest(&lora_bytes);
+    let mut lora_sha = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut lora_sha, "{b:02x}");
+    }
+    let sha_srv = lora_sha.clone();
+    let bytes_srv = lora_bytes.clone();
+    let remote_overnight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let remote_overnight_srv = remote_overnight.clone();
+    let sg_srv = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+        let _ = req.read_optional_body(1024 * 1024);
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/training/runs") => res.json(
+                201,
+                &json!({
+                    "run": {
+                        "id": "run_overnight_1",
+                        "status": "succeeded",
+                        "promotionPassed": true,
+                        "artifactSha256": sha_srv,
+                        "baseRevision": crate::setup::GHOST_DECISION_08B.rev
+                    }
+                }),
+            ),
+            ("GET", "/api/training/runs/run_overnight_1/download") => {
+                res.bytes(200, &[("content-type", "application/octet-stream")], &bytes_srv);
+            }
+            ("GET", "/api/account/memory") => {
+                let on = remote_overnight_srv.load(std::sync::atomic::Ordering::Relaxed);
+                res.json(200, &json!({ "ok": true, "updateOvernight": on }))
+            }
+            ("PUT", "/api/account/memory") => res.json(200, &json!({ "ok": true })),
+            _ => res.empty(404),
+        }
+    })
+    .unwrap();
+
+    let fake = Fake::new(replies(&["Drafted reply for item mail-42."]));
+    let mut opts = home.options(Some(fake.clone()));
+    opts.env.insert("XDG_STATE_HOME".into(), home.root.join("state").display().to_string());
+    opts.env.insert("XDG_CONFIG_HOME".into(), home.root.join("config").display().to_string());
+    opts.env.insert("GHOST_HOME".into(), home.ghost().dir().display().to_string());
+    opts.env.insert("FOR_YOU_PORT".into(), fy_srv.address.port().to_string());
+    opts.env.insert("SUMMONGHOST_ORIGIN".into(), format!("http://{}", sg_srv.address));
+    opts.env.insert("SUMMONGHOST_API_KEY".into(), "sg_live_overnight_key".into());
+    opts.env.insert("GHOST_LEARN_SKIP_RELOAD".into(), "1".into());
+    opts.env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
+    let test_env = opts.env.clone();
+    let host = ConversationHost::new(opts);
+
+    // 1. Submitting an "Ask Ghost" prompt notifies `for-youd` (`/api/for-you/act` `action: "handle"`).
+    turn(&host, "Regarding For you item mail-42: Draft a short reply");
+    for _ in 0..40 {
+        if !seen_fy.lock().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let calls = seen_fy.lock().unwrap();
+        assert!(
+            calls.iter().any(|(route, body)| route == "POST /api/for-you/act" && body["id"] == "mail-42" && body["action"] == "handle"),
+            "expected POST /api/for-you/act handle call, got {calls:?}"
+        );
+    }
+
+    // 2. Seed 25 overrides and run idle overnight check -> appends quiet collapsible `Notice` in timeline!
+    for i in 0..25 {
+        crate::lanes::append_or_update_override(
+            &home.ghost().decision_overrides_file(),
+            &crate::lanes::LaneAuditEntry {
+                id: format!("ov{i:03}"),
+                at: 1_765_000_000_000 + i * 1_000,
+                lane_id: "main".into(),
+                prompt: format!("Check private notes #{i}"),
+                candidates: Vec::new(),
+                force_new: false,
+                can_route_runtime: true,
+                need_lane: false,
+                need_route: true,
+                model: Some("ghost-decision-0.8b".into()),
+                lane_probs: None,
+                route_probs: Some(std::collections::BTreeMap::from([("cloud".into(), 0.81), ("local".into(), 0.19)])),
+                chosen_lane: "main".into(),
+                chosen_route: "cloud".into(),
+                outcome: Some("override_route".into()),
+                override_reason: Some("model_switch:local".into()),
+                override_target: Some("local".into()),
+                outcome_at: Some(1_765_000_005_000 + i * 1_000),
+                consolidated_run_id: None,
+            },
+        );
+    }
+
+    // When `summonghost.com` `GET /api/account/memory` reports `updateOvernight: false`, overnight consolidation
+    // must skip AND sync local `learn-state.json` to `false`.
+    assert!(host.check_idle_overnight_consolidation(1_765_400_000_000, true).is_none());
+    assert!(!crate::learn_decision::learn_status(&test_env, &home.root).update_overnight);
+
+    // Re-enable overnight updates on both `summonghost.com` and locally, then verify overnight consolidation runs.
+    remote_overnight.store(true, std::sync::atomic::Ordering::Relaxed);
+    crate::learn_decision::set_update_overnight(&test_env, &home.root, true).unwrap();
+
+    let report = host.check_idle_overnight_consolidation(1_765_500_000_000, true).expect("overnight consolidation should run");
+    assert_eq!(report.run_id, "run_overnight_1");
+    let transcript = host.read_transcript(None, None).unwrap();
+    let msgs = transcript["messages"].as_array().unwrap();
+    let last_msg = msgs.last().unwrap();
+    assert_eq!(last_msg["role"], "assistant");
+    assert_eq!(last_msg["content"][0]["type"], "notice");
+    assert!(last_msg["content"][0]["text"].as_str().unwrap().starts_with("Updated For you · "));
+
+    fy_srv.close();
+    sg_srv.close();
 }

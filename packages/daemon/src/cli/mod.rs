@@ -291,6 +291,16 @@ fn commands() -> Vec<Command> {
             commands::instructions_command,
         ),
         command(
+            "learn",
+            "learn [undo | instructions] [--now] [--undo] [--force] [--key <key>] [--overnight <on|off>] [--json] [-q]",
+            "Inspect, run, or undo For you & routing memory updates, link an account key, or toggle overnight updates.",
+            "ghost learn",
+            (0, 1),
+            &["now", "undo", "force"],
+            &["key", "overnight"],
+            commands::learn_command,
+        ),
+        command(
             "status",
             "status [--conversation] [--json] [-q]",
             "Check the daemon, and say what the conversation is doing.",
@@ -423,7 +433,7 @@ fn suggest_command(verb: &str, commands: &[Command]) -> String {
         "reset" | "clear" => "ghost new --yes".to_string(),
         "reply" => "ghost answer \"<choice>\"".to_string(),
         "persona" | "rules" => "ghost instructions show".to_string(),
-        "learn" => "ghost instructions learn --json".to_string(),
+        "train" | "memory" | "consolidate" => "ghost learn".to_string(),
         "doctor" | "health" | "info" | "ping" | "check" => "ghost status".to_string(),
         "models" => "ghost model list".to_string(),
         "accounts" | "key" | "keys" | "apikey" | "provider" | "providers" => "ghost account list".to_string(),
@@ -620,6 +630,9 @@ pub(crate) fn validate_cli_invocation(argv: &[String]) -> Result<(), String> {
         }
         ("instructions", Some(sub)) if !matches!(sub, "show" | "set" | "learn") => {
             return Err(format!("Unknown instructions action: {sub}"));
+        }
+        ("learn", Some(sub)) if !matches!(sub, "undo" | "instructions") => {
+            return Err(format!("Unknown learn action: {sub}"));
         }
         ("account", Some(sub)) if !matches!(sub, "list" | "add" | "remove") => {
             return Err(format!("Unknown account action: {sub}"));

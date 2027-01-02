@@ -271,6 +271,40 @@ fn active_lane_to_json(a: &ActiveLane) -> Value {
 /// Bounded in-memory `requestId` deduplication window for `POST /api/messages` and `POST /api/conversation/queue`.
 const REQUEST_DEDUP_CAP: usize = 64;
 const REQUEST_DEDUP_TTL: Duration = Duration::from_secs(5 * 60);
+/// Bounded deduplication ring for `POST /api/for-you/immediate` alerts so retries never double-push.
+const IMMEDIATE_DEDUP_CAP: usize = 256;
+/// Active immediate For you items surfaced in `$XDG_RUNTIME_DIR/ghost/state.json`.
+const IMMEDIATE_ACTIVE_CAP: usize = 16;
+const IMMEDIATE_ACTIVE_TTL_MS: i64 = 15 * 60 * 1_000;
+
+#[derive(Clone, Debug)]
+struct ImmediateAlertRecord {
+    id: String,
+    source: String,
+    kind: String,
+    from: String,
+    title: String,
+    line: String,
+    due: Value,
+    starts_in_minutes: Option<i64>,
+    at_ms: i64,
+}
+
+impl ImmediateAlertRecord {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "source": self.source,
+            "kind": self.kind,
+            "from": self.from,
+            "title": self.title,
+            "line": self.line,
+            "due": self.due,
+            "startsInMinutes": self.starts_in_minutes,
+            "immediate": true,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RequestDedupKind {
@@ -392,6 +426,10 @@ struct State {
     last_progress_emit: Option<Instant>,
     /// Bounded 64-entry / 5-minute TTL deduplication ring for `requestId` retries.
     request_dedup: VecDeque<RequestDedupRecord>,
+    /// Bounded 256-entry deduplication ring for `POST /api/for-you/immediate` alerts.
+    immediate_dedup: VecDeque<String>,
+    /// Recent immediate For you alerts surfaced in `state.json` (cleared on handle or after 15m).
+    immediate_alerts: VecDeque<ImmediateAlertRecord>,
 }
 
 impl State {
@@ -585,7 +623,13 @@ struct Inner {
     for_you: crate::for_you_client::ForYouClient,
     /// Mode-0600 200-entry lane/privacy routing audit ring buffer (`lanes_audit.jsonl`).
     lane_audit: Mutex<crate::lanes::LaneAuditStore>,
-    /// Serializes appends/rotation/wipes of mode-0600 `decisions.jsonl` in ghost home.
+    /// Cached Layer-1 Empirical-Bayes route calibrator (`decision_calibration.json`).
+    route_calibrator: Mutex<Option<crate::lanes::RouteCalibrator>>,
+    /// Timestamp (`ms`) of the most recent owner turn activity for idle overnight checks.
+    last_turn_at_ms: std::sync::atomic::AtomicI64,
+    /// Guard ensuring at most one overnight consolidation worker runs at a time.
+    consolidation_running: std::sync::atomic::AtomicBool,
+    /// Serializes appends/rotation of mode-0600 `decisions.jsonl` in ghost home.
     decisions_log: Mutex<()>,
     /// Aborted on shutdown/drop so running turns and questions distinguish daemon stop from manual Stop.
     shutdown_abort: Abort,
@@ -766,6 +810,7 @@ impl ConversationHost {
     pub fn new(options: ConversationHostOptions) -> Self {
         let env = options.env;
         let for_you = crate::for_you_client::ForYouClient::new(env.clone(), options.owner_home.clone());
+        let initial_calibrator = crate::lanes::RouteCalibrator::load(&options.ghost.decision_calibration_file());
         let host = Self {
             inner: Arc::new(Inner {
                 ghost: options.ghost,
@@ -787,6 +832,9 @@ impl ConversationHost {
                 watch: Mutex::new(None),
                 for_you,
                 lane_audit: Mutex::new(crate::lanes::LaneAuditStore::default()),
+                route_calibrator: Mutex::new(initial_calibrator),
+                last_turn_at_ms: std::sync::atomic::AtomicI64::new(0),
+                consolidation_running: std::sync::atomic::AtomicBool::new(false),
                 decisions_log: Mutex::new(()),
                 shutdown_abort: Abort::new(),
             }),
@@ -1304,6 +1352,14 @@ impl ConversationHost {
         let accounts: Vec<Value> = snap.accounts.iter().map(crate::accounts::AccountSummary::to_json).collect();
         let decision_model = crate::turn::model_json(snap.deciding.clone());
         let restart_needed = self.inner.running_source.as_ref().is_some_and(crate::running_source::replaced_since_start);
+        let (for_you_immediate_count, for_you_immediate) = {
+            let now_ms = clock::now_ms();
+            let mut state = self.inner.state.lock().unwrap();
+            while state.immediate_alerts.front().is_some_and(|a| now_ms.saturating_sub(a.at_ms) >= IMMEDIATE_ACTIVE_TTL_MS) {
+                state.immediate_alerts.pop_front();
+            }
+            (state.immediate_alerts.len(), state.immediate_alerts.back().map(ImmediateAlertRecord::to_json))
+        };
         let said = json!({
             "at": clock::now_ms() / 1000,
             "model": model,
@@ -1322,6 +1378,8 @@ impl ConversationHost {
             "lanesRev": lanes_rev,
             "failed": failed,
             "restartNeeded": restart_needed,
+            "forYouImmediateCount": for_you_immediate_count,
+            "forYouImmediate": for_you_immediate,
         });
         let _file = self.inner.state_file.lock().unwrap();
         if self.inner.state.lock().unwrap().shutting_down {
@@ -1536,6 +1594,7 @@ impl ConversationHost {
     /// Start the event-driven runtime/decision/quota discovery worker and half-minute `state.json` heartbeat.
     pub fn keep_saying(&self) {
         self.start_runtime_refresh_worker();
+        self.start_overnight_consolidation_worker();
         if self.state_path().is_none() {
             return;
         }
@@ -1679,7 +1738,8 @@ impl ConversationHost {
             && snap.model.as_ref().is_some_and(|a| a.chosen.is_none())
             && snap.runtimes.iter().any(|r| r.id == crate::quota::RuntimeKind::Local && r.available)
             && snap.runtimes.iter().any(|r| r.id.is_cloud() && r.available && !r.exhausted);
-        let (decision, audit_trace) = crate::lanes::route_prompt_audited(
+        let calibrator = self.inner.route_calibrator.lock().unwrap().clone();
+        let (decision, audit_trace) = crate::lanes::route_prompt_audited_calibrated(
             crate::lanes::RouteInput {
                 prompt: &clean_prompt,
                 force_new,
@@ -1691,6 +1751,7 @@ impl ConversationHost {
                 has_decision_model: has_decision,
                 can_route_runtime,
             },
+            calibrator.as_ref(),
             &|req, a| self.decide_internal(req, a),
             caller_abort,
         );
@@ -1953,6 +2014,13 @@ impl ConversationHost {
                     .map_err(|error| GhostError::new("lanes_unwritable", error, 500))?;
                 state.lanes.parallel_threads_context(&dir, lane, route, &live_lanes, now)
             };
+            self.inner.last_turn_at_ms.store(clock::now_ms(), std::sync::atomic::Ordering::Relaxed);
+            if origin.is_none()
+                && let Some(item_id) = extract_for_you_item_id(&text)
+            {
+                self.inner.state.lock().unwrap().immediate_alerts.retain(|a| a.id != item_id);
+                self.inner.for_you.notify_handled(&item_id);
+            }
             self.append_entries(&[LogEntry::user_on_lane(text.clone(), origin, lane)])?;
             // Other clients learn the turn is running with its prompt already readable.
             self.announce();
@@ -2065,9 +2133,135 @@ impl ConversationHost {
         }
         self.refresh_runtime_snapshot_now();
         if let Some(target_route) = switched_route_target(chosen.as_deref(), self.answering().as_ref()) {
-            self.inner.lane_audit.lock().unwrap().observe_model_switch(&self.inner.ghost.lanes_audit_file(), target_route, clock::now_ms());
+            let now_ms = clock::now_ms();
+            let audit_file = self.inner.ghost.lanes_audit_file();
+            let overrides_file = self.inner.ghost.decision_overrides_file();
+            let switched = {
+                let mut audit = self.inner.lane_audit.lock().unwrap();
+                let hit = audit.observe_model_switch_with_overrides(&audit_file, Some(&overrides_file), target_route, now_ms);
+                hit.is_some().then(|| audit.entries(&audit_file))
+            };
+            if let Some(audit_entries) = switched {
+                self.refit_route_calibrator(&audit_entries, now_ms);
+            }
         }
         self.announce();
+    }
+
+    fn refit_route_calibrator(&self, audit_entries: &[crate::lanes::LaneAuditEntry], now_ms: i64) {
+        let overrides = crate::lanes::read_decision_overrides(&self.inner.ghost.decision_overrides_file());
+        let decisions_raw = {
+            let _guard = self.inner.decisions_log.lock().unwrap();
+            crate::private_file::read_state_text(&self.inner.ghost.decisions_file()).ok().flatten()
+        };
+        let fitted = crate::lanes::RouteCalibrator::fit(audit_entries, &overrides, decisions_raw.as_deref(), now_ms);
+        fitted.save_with_backup(&self.inner.ghost.decision_calibration_file(), Some(&self.inner.ghost.decision_calibration_prev_file()));
+        *self.inner.route_calibrator.lock().unwrap() = Some(fitted);
+    }
+
+    /// Reload `decision_calibration.json` into memory after `ghost learn --now` or `ghost learn undo`.
+    pub fn reload_route_calibrator(&self) {
+        let loaded = crate::lanes::RouteCalibrator::load(&self.inner.ghost.decision_calibration_file());
+        *self.inner.route_calibrator.lock().unwrap() = loaded;
+        self.refresh_runtime_snapshot_now();
+        self.announce();
+    }
+
+    /// Append one quiet collapsible `AssistantPart::Notice` line in the Ghost conversation timeline
+    /// after a personal `ghost-decision-0.8b` consolidation completes.
+    pub fn append_consolidation_notice(&self, headline: &str, detail: Option<String>) {
+        if headline.trim().is_empty() {
+            return;
+        }
+        let dir = self.dir();
+        let now_ms = clock::now_ms();
+        let mut entries = Vec::with_capacity(2);
+        if !log_path(&dir).exists() {
+            entries.push(new_conversation_entry(now_ms));
+        }
+        entries.push(LogEntry::Assistant {
+            at: clock::iso(now_ms),
+            content: vec![AssistantPart::Notice { text: headline.to_string(), detail, failed: false }],
+            error: None,
+            lane: None,
+        });
+        if self.append_entries(&entries).is_ok() {
+            self.announce();
+        }
+    }
+
+    fn start_overnight_consolidation_worker(&self) {
+        let weak = Arc::downgrade(&self.inner);
+        let stop = self.inner.shutdown_abort.clone();
+        let _ = std::thread::Builder::new().name("ghost-overnight-learn".into()).spawn(move || {
+            const CHECK_INTERVAL: Duration = Duration::from_secs(15 * 60);
+            while !stop.wait(CHECK_INTERVAL) {
+                let Some(inner) = weak.upgrade() else { break };
+                let host = ConversationHost { inner };
+                let _ = host.check_idle_overnight_consolidation(clock::now_ms(), false);
+            }
+        });
+    }
+
+    /// Run one idle overnight consolidation check when `update_overnight` is enabled, an account key is linked,
+    /// the conversation is idle during overnight hours (`01:00..05:59` local time unless `ignore_clock_window`),
+    /// and `>= 25` unconsolidated overrides have accumulated.
+    pub fn check_idle_overnight_consolidation(&self, now_ms: i64, ignore_clock_window: bool) -> Option<crate::learn_decision::ConsolidationReport> {
+        {
+            let state = self.inner.state.lock().unwrap();
+            if state.shutting_down || state.reserved || !state.active.is_empty() {
+                return None;
+            }
+        }
+        let last_turn = self.inner.last_turn_at_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if !ignore_clock_window && last_turn > 0 && now_ms.saturating_sub(last_turn) < 15 * 60 * 1_000 {
+            return None;
+        }
+        if !ignore_clock_window && !is_local_overnight_hour(now_ms) {
+            return None;
+        }
+        let paths = crate::learn_decision::ConsolidationPaths::discover(&self.inner.env, &self.inner.owner_home);
+        let learn_state = crate::learn_decision::LearnState::load(&paths.learn_state_file());
+        if !learn_state.update_overnight {
+            return None;
+        }
+        if !ignore_clock_window && learn_state.last_attempt_at > 0 && now_ms.saturating_sub(learn_state.last_attempt_at) < 18 * 3_600_000 {
+            return None;
+        }
+        crate::learn_decision::discover_summonghost_api_key(&self.inner.env, &self.inner.owner_home)?;
+        let overrides = crate::learn_decision::collect_synergistic_overrides(&paths, &learn_state);
+        let pending = overrides.iter().filter(|o| !o.consolidated).count();
+        if pending < crate::learn_decision::MIN_CONSOLIDATION_OVERRIDES {
+            return None;
+        }
+        if !crate::learn_decision::check_remote_overnight_enabled(&self.inner.env, &self.inner.owner_home) {
+            return None;
+        }
+        if self.inner.consolidation_running.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return None;
+        }
+        struct RunningReset<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for RunningReset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _reset = RunningReset(&self.inner.consolidation_running);
+        match crate::learn_decision::run_consolidation(&self.inner.env, &self.inner.owner_home, false, now_ms) {
+            Ok(report) => {
+                self.reload_route_calibrator();
+                self.append_consolidation_notice(&report.notice_headline, Some(report.notice_detail.clone()));
+                self.inner.logger.info(
+                    "completed overnight consolidation",
+                    json!({ "runId": report.run_id, "scoreAfter": report.score_after, "examTotal": report.exam_total }),
+                );
+                Some(report)
+            }
+            Err(err) => {
+                self.inner.logger.warn("overnight consolidation skipped", json!({ "reason": err }));
+                None
+            }
+        }
     }
 
     /// Recent lane/privacy routing audit entries (newest first, capped at 200).
@@ -2602,6 +2796,136 @@ impl ConversationHost {
             return Ok(PassResult { content, error: Some(self.abort_message(lane).to_string()), aborted: true, taken });
         }
         Ok(PassResult { content, error, aborted: false, taken })
+    }
+
+    /// Accept a newly `immediate` For you item from sibling `for-youd` (`POST /api/for-you/immediate`),
+    /// deduplicating in a 256-entry ring, sending an encrypted RFC 8291/8292 Web Push to paired phones,
+    /// broadcasting `for_you_immediate` over `/api/events` SSE, and updating `state.json`.
+    pub fn report_for_you_immediate(&self, body: &Map<String, Value>) -> Result<Value> {
+        let id = body
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+            .ok_or_else(|| GhostError::invalid("\"id\" must be a non-empty string (<= 256 chars)."))?
+            .to_string();
+        let clean_opt = |key: &str, max_chars: usize| -> Result<String> {
+            match body.get(key) {
+                None | Some(Value::Null) => Ok(String::new()),
+                Some(Value::String(s)) => Ok(compact_metadata_text(s, max_chars)),
+                Some(_) => Err(GhostError::invalid(format!("\"{key}\" must be a string."))),
+            }
+        };
+        let source = clean_opt("source", 64)?;
+        let kind = clean_opt("kind", 64)?;
+        let from = clean_opt("from", 120)?;
+        let title = clean_opt("title", 200)?;
+        let line = clean_opt("line", 280)?;
+        let due = match body.get("due") {
+            None | Some(Value::Null) => Value::Null,
+            Some(Value::String(s)) => json!(compact_metadata_text(s, 96)),
+            Some(Value::Number(n)) => Value::Number(n.clone()),
+            Some(_) => return Err(GhostError::invalid("\"due\" must be a string, number, or null.")),
+        };
+        let starts_in_minutes = match body.get("startsInMinutes").or_else(|| body.get("starts_in_minutes")) {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => n
+                .as_i64()
+                .or_else(|| n.as_f64().map(|f| f.round() as i64))
+                .ok_or_else(|| GhostError::invalid("\"startsInMinutes\" must be an integer."))
+                .map(Some)?,
+            Some(_) => return Err(GhostError::invalid("\"startsInMinutes\" must be an integer or null.")),
+        };
+
+        let due_part = match &due {
+            Value::Null => String::new(),
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        };
+        let window_part = match starts_in_minutes {
+            Some(m) if (-10..=20).contains(&m) => "imminent",
+            Some(m) if m > 20 => "future",
+            Some(_) => "past",
+            None => "",
+        };
+        let content_part = if due_part.is_empty() && window_part.is_empty() { format!("{title}\x1f{line}") } else { title.clone() };
+        let dedup_key = format!("{id}\x1f{due_part}\x1f{window_part}\x1f{content_part}");
+
+        let now_ms = clock::now_ms();
+        let record = ImmediateAlertRecord {
+            id: id.clone(),
+            source: source.clone(),
+            kind: kind.clone(),
+            from: from.clone(),
+            title: title.clone(),
+            line: line.clone(),
+            due: due.clone(),
+            starts_in_minutes,
+            at_ms: now_ms,
+        };
+        let item_json = record.to_json();
+
+        let (rev, listeners) = {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.shutting_down {
+                return Err(GhostError::new("shutting_down", "ghostd is shutting down.", 503));
+            }
+            if state.immediate_dedup.iter().any(|existing| existing == &dedup_key) {
+                return Ok(json!({ "ok": true, "deduplicated": true }));
+            }
+            state.immediate_dedup.push_back(dedup_key);
+            while state.immediate_dedup.len() > IMMEDIATE_DEDUP_CAP {
+                state.immediate_dedup.pop_front();
+            }
+            while state.immediate_alerts.front().is_some_and(|a| now_ms.saturating_sub(a.at_ms) >= IMMEDIATE_ACTIVE_TTL_MS) {
+                state.immediate_alerts.pop_front();
+            }
+            state.immediate_alerts.retain(|a| a.id != id);
+            state.immediate_alerts.push_back(record);
+            while state.immediate_alerts.len() > IMMEDIATE_ACTIVE_CAP {
+                state.immediate_alerts.pop_front();
+            }
+            state.lanes_rev = state.lanes_rev.saturating_add(1);
+            (state.lanes_rev, state.listeners.iter().map(|l| l.listen.clone()).collect::<Vec<_>>())
+        };
+
+        self.schedule_publish(true);
+
+        let sse_event = json!({
+            "type": "for_you_immediate",
+            "rev": rev,
+            "updatedAt": clock::iso(now_ms),
+            "item": item_json,
+        });
+        for listen in listeners {
+            listen(&sse_event);
+        }
+
+        if !self.inner.shutdown_abort.is_aborted() {
+            let fallback_title = self.alert_title();
+            self.inner.push.notify_with(move || {
+                let push_title = if !title.is_empty() {
+                    title
+                } else if !from.is_empty() {
+                    from.clone()
+                } else {
+                    fallback_title
+                };
+                let push_body = if !line.is_empty() { line } else { push_title.clone() };
+                json!({
+                    "kind": "for-you-immediate",
+                    "id": id,
+                    "source": source,
+                    "from": from,
+                    "title": push_title,
+                    "body": push_body,
+                    "url": "/#for-you",
+                })
+            });
+        }
+
+        Ok(json!({ "ok": true, "deduplicated": false }))
     }
 
     /// The owner's devices that get an alert when a turn ends.
@@ -3246,6 +3570,14 @@ impl ConversationHost {
             return Err(GhostError::not_found(format!("Thread \"{lane}\" was not found.")));
         }
         let now = clock::now_ms();
+        let fallback_open = {
+            let mut state = self.inner.state.lock().unwrap();
+            let running_ids: HashSet<String> = state.active.keys().cloned().collect();
+            state.lanes.open_lanes(&dir, &running_ids).first().map(|r| r.id.clone()).unwrap_or_else(|| crate::lanes::PRIMARY_LANE.to_string())
+        };
+        let audit_file = self.inner.ghost.lanes_audit_file();
+        let ov_file = self.inner.ghost.decision_overrides_file();
+        let _ = self.inner.lane_audit.lock().unwrap().observe_lane_closed_override(&audit_file, Some(&ov_file), lane, &fallback_open, now);
         if log_path(&dir).exists() {
             let _ = self.mark_read_for(Some(lane), now);
         } else {
@@ -3344,7 +3676,7 @@ impl ConversationHost {
     }
 
     /// Append compact metadata-only records for a resolved `ask_question` to mode-`0600` `decisions.jsonl`
-    /// in ghost home (bounded/rotated to `MAX_DECISIONS_LOG_ENTRIES`, wiped on `ghost new --yes`).
+    /// in ghost home (bounded/rotated to `MAX_DECISIONS_LOG_ENTRIES`, preserved across `ghost new --yes`).
     /// Never writes drafts, surrounding prose, or raw mail/chat bodies.
     fn record_question_decision(&self, lane: &str, question: &OwnerQuestion, resolved: &ElicitationReply) {
         let at = clock::now_iso();
@@ -3831,11 +4163,9 @@ impl ConversationHost {
             state.foreground = None;
             state.request_dedup.clear();
         }
-        let _ = self.inner.lane_audit.lock().unwrap().clear(&self.inner.ghost.lanes_audit_file());
-        {
-            let _guard = self.inner.decisions_log.lock().unwrap();
-            let _ = std::fs::remove_file(self.inner.ghost.decisions_file());
-        }
+        // Personal judgment history (`lanes_audit.jsonl`, `decisions.jsonl`, `decision_overrides.jsonl`,
+        // and `decision_calibration.json`) lives in ghost home alongside `world/` and `archive/` and is
+        // intentionally preserved across `ghost new --yes` conversation resets.
         *self.inner.log_cache.lock().unwrap() = LogCache::default();
         *self.inner.read_mark.lock().unwrap() = ReadMarkCache::default();
         self.inner.logger.info("trashed the conversation", json!({ "archivedSession": archived }));
@@ -4010,10 +4340,40 @@ fn mutated_source_apps(cmd: &str) -> Vec<(&'static str, Option<&'static str>)> {
             {
                 push(("cloudmail", None));
             }
+            "for-you" if matches!(sub, "done" | "dismiss" | "snooze" | "act" | "undo") => {
+                push(("for-you", None));
+            }
+            "wacli" | "tgcli" | "sigcli" | "gmsgcli" | "imsgcli" if sub == "send" => {
+                push(("messages", None));
+            }
             _ => {}
         }
     }
     found
+}
+
+/// Extract `<id>` from an `"Ask Ghost"` prefilled prompt (`"Regarding For you item <id>: ..."`).
+fn extract_for_you_item_id(prompt: &str) -> Option<String> {
+    const PREFIX: &str = "regarding for you item ";
+    let trimmed = prompt.trim_start();
+    if trimmed.len() <= PREFIX.len() || !trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+        return None;
+    }
+    let rest = trimmed[PREFIX.len()..].trim_start();
+    let end = rest.find(|c: char| c == ':' || c.is_whitespace()).unwrap_or(rest.len());
+    let candidate = rest[..end].trim();
+    (!candidate.is_empty()
+        && candidate.len() <= 128
+        && candidate.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')))
+    .then(|| candidate.to_string())
+}
+
+fn is_local_overnight_hour(now_ms: i64) -> bool {
+    let secs = (now_ms / 1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` writes into stack-owned `tm` without mutating global state.
+    let ok = unsafe { !libc::localtime_r(&raw const secs, &raw mut tm).is_null() };
+    ok && (1..=5).contains(&tm.tm_hour)
 }
 
 #[cfg(test)]

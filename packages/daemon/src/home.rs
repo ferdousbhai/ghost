@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 pub(crate) const INSTRUCTIONS_FILENAME: &str = "instructions.md";
 pub(crate) const LANES_AUDIT_FILENAME: &str = "lanes_audit.jsonl";
 pub(crate) const DECISIONS_FILENAME: &str = "decisions.jsonl";
+pub(crate) const DECISION_OVERRIDES_FILENAME: &str = "decision_overrides.jsonl";
+pub(crate) const DECISION_CALIBRATION_FILENAME: &str = "decision_calibration.json";
+pub(crate) const DECISION_CALIBRATION_PREV_FILENAME: &str = "decision_calibration.prev.json";
 pub(crate) const WORLD_DIRNAME: &str = "world";
 pub(crate) const MAX_INSTRUCTIONS_BODY_LENGTH: usize = 20_000;
 /// The instructions a new ghost home starts with.
@@ -87,6 +90,21 @@ impl Home {
     /// Mode-0600 bounded log of resolved `ask_question` metadata records.
     pub(crate) fn decisions_file(&self) -> PathBuf {
         self.dir.join(DECISIONS_FILENAME)
+    }
+
+    /// Mode-0600 10,000-entry persistent log of lane/privacy overrides surviving the 200-entry audit ring buffer.
+    pub(crate) fn decision_overrides_file(&self) -> PathBuf {
+        self.dir.join(DECISION_OVERRIDES_FILENAME)
+    }
+
+    /// Mode-0600 Layer-1 Empirical-Bayes calibration parameters (`decision_calibration.json`).
+    pub(crate) fn decision_calibration_file(&self) -> PathBuf {
+        self.dir.join(DECISION_CALIBRATION_FILENAME)
+    }
+
+    /// Mode-0600 previous Layer-1 calibration snapshot for `<1 s` `ghost learn undo`.
+    pub(crate) fn decision_calibration_prev_file(&self) -> PathBuf {
+        self.dir.join(DECISION_CALIBRATION_PREV_FILENAME)
     }
 
     /// The instructions, or None when the home has none. `enforce_limit: false`

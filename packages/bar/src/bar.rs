@@ -3078,15 +3078,7 @@ impl Bar {
             self.switcher_list.append(&wrap);
         };
 
-        // 1. Local model row when available.
-        if let Some(runtimes) = ghost["runtimes"].as_array()
-            && let Some(local) = runtimes.iter().find(|r| r["id"] == "local" && r["available"] == true)
-        {
-            let active = chosen.as_deref() == Some("local") || (chosen.is_none() && local["active"] == true);
-            append_row("local".to_string(), "Local".to_string(), None, "On this machine".to_string(), active, None);
-        }
-
-        // 2. Subscription and API-key accounts.
+        // 1. Frontier subscription and API-key accounts.
         let mut any_account = false;
         if let Some(accounts) = ghost["accounts"].as_array() {
             for acct in accounts {
@@ -3122,7 +3114,7 @@ impl Bar {
             }
         }
 
-        // 3. Fallback provider rows when talking to an older daemon that does not emit `accounts[]`.
+        // 2. Fallback provider rows when talking to an older daemon that does not emit `accounts[]`.
         if !any_account && let Some(runtimes) = ghost["runtimes"].as_array() {
             for rt in runtimes {
                 let id = rt["id"].as_str().unwrap_or_default();
@@ -3141,6 +3133,14 @@ impl Bar {
                 };
                 append_row(id.to_string(), provider_display_name(id), None, meta, active, None);
             }
+        }
+
+        // 3. Local model row when available (privacy-routed / offline fallback).
+        if let Some(runtimes) = ghost["runtimes"].as_array()
+            && let Some(local) = runtimes.iter().find(|r| r["id"] == "local" && r["available"] == true)
+        {
+            let active = chosen.as_deref() == Some("local") || (chosen.is_none() && local["active"] == true);
+            append_row("local".to_string(), "Local".to_string(), None, "On this machine".to_string(), active, None);
         }
 
         // 4. On local Omarchy desktops, offer 1-click `+ Claude`, `+ Codex`, `+ Gemini` subscription account login.

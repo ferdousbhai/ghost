@@ -359,6 +359,39 @@ pub(crate) fn query_readonly_text_column(path: &Path, sql: &str) -> io::Result<V
     Ok(rows)
 }
 
+/// Inspect column names of `table` in an existing SQLite database in read-only mode.
+/// Returns an empty list when `table` does not exist.
+pub(crate) fn sqlite_table_columns(path: &Path, table: &str) -> io::Result<Vec<String>> {
+    if table.is_empty() || !table.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid sqlite table identifier"));
+    }
+    let db = Db::open_readonly(path)?;
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table});"))?;
+    let mut cols = Vec::new();
+    while stmt.step()? {
+        let name = stmt.col_text(1);
+        if !name.is_empty() {
+            cols.push(name);
+        }
+    }
+    Ok(cols)
+}
+
+/// Read `col_count` columns from `sql` on an existing SQLite database in read-only mode.
+pub(crate) fn query_readonly_rows(path: &Path, sql: &str, col_count: usize) -> io::Result<Vec<Vec<Option<String>>>> {
+    let db = Db::open_readonly(path)?;
+    let mut stmt = db.prepare(sql)?;
+    let mut rows = Vec::new();
+    while stmt.step()? {
+        let mut row = Vec::with_capacity(col_count);
+        for idx in 0..col_count {
+            row.push(stmt.col_opt_text(idx as c_int));
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 #[cfg(test)]
 pub(crate) fn write_test_sqlite(path: &Path, sql: &str) -> io::Result<()> {
     let db = Db::open_private(path)?;

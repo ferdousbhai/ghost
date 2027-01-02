@@ -739,6 +739,158 @@ pub fn instructions_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
 }
 
+/// `ghost learn [undo | instructions] [--now] [--undo] [--force] [--key <key>] [--overnight <on|off>]`.
+/// Works both offline (directly on local files/SQLite) and via `ghostd` (`/api/learn`, which also appends
+/// the quiet timeline notice and reloads the daemon's cached calibrator when running).
+pub fn learn_command(ctx: &mut Context) -> Result<i32, CliError> {
+    let sub = ctx.parsed.positionals.first().map(String::as_str);
+    if sub == Some("instructions") {
+        if ctx.parsed.boolean("now")
+            || ctx.parsed.boolean("undo")
+            || ctx.parsed.boolean("force")
+            || ctx.parsed.string("key").is_some()
+            || ctx.parsed.string("overnight").is_some()
+        {
+            return Err(CliError::usage("Use `ghost instructions learn` flags (`--since`, `--advance`, `--reject`) for symbolic rule mining."));
+        }
+        return instructions_learn_subcommand(ctx);
+    }
+    if let Some(other) = sub
+        && other != "undo"
+    {
+        return Err(CliError::usage(format!("Unknown `ghost learn` action \"{other}\". Try: ghost learn, ghost learn --now, or ghost learn undo")));
+    }
+
+    let want_undo = sub == Some("undo") || ctx.parsed.boolean("undo");
+    let want_now = ctx.parsed.boolean("now");
+    let force = ctx.parsed.boolean("force");
+    let key_opt = ctx.parsed.string("key").map(str::to_string);
+    let overnight_opt = ctx.parsed.string("overnight").map(str::to_string);
+
+    let actions_count = usize::from(want_undo) + usize::from(want_now) + usize::from(key_opt.is_some()) + usize::from(overnight_opt.is_some());
+    if actions_count > 1 {
+        return Err(CliError::usage("Choose one action at a time: `--now`, `undo`, `--key <key>`, or `--overnight <on|off>`."));
+    }
+    if force && !want_now {
+        return Err(CliError::usage("`--force` is only valid with `ghost learn --now`."));
+    }
+
+    let is_remote = ctx.client().ok().and_then(|c| c.machine()).is_some();
+
+    if let Some(raw_key) = key_opt {
+        if is_remote {
+            let body = ctx.request("POST", "/api/learn", Some(&json!({ "action": "key", "key": raw_key })))?;
+            ctx.emit(&body, || Rendered::Secondary("Saved account key.\n".to_string()));
+            return Ok(EXIT_SUCCESS);
+        }
+        let path = crate::learn_decision::save_summonghost_api_key(ctx.runtime.env, ctx.runtime.home, &raw_key).map_err(CliError::usage)?;
+        let status = crate::learn_decision::learn_status(ctx.runtime.env, ctx.runtime.home);
+        let payload = json!({ "ok": true, "path": path.display().to_string(), "status": status.to_json() });
+        ctx.emit(&payload, || Rendered::Secondary(format!("Saved account key to {} (mode 0600).\n", path.display())));
+        return Ok(EXIT_SUCCESS);
+    }
+
+    if let Some(raw_toggle) = overnight_opt {
+        let enabled = match raw_toggle.trim().to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" | "yes" => true,
+            "off" | "false" | "0" | "no" => false,
+            _ => return Err(CliError::usage("--overnight must be `on` or `off`.")),
+        };
+        if is_remote {
+            let body = ctx.request("POST", "/api/learn", Some(&json!({ "action": "overnight", "enabled": enabled })))?;
+            ctx.emit(&body, || Rendered::Secondary(format!("Update overnight: {}.\n", if enabled { "on" } else { "off" })));
+            return Ok(EXIT_SUCCESS);
+        }
+        let status = crate::learn_decision::set_update_overnight(ctx.runtime.env, ctx.runtime.home, enabled).map_err(CliError::failure)?;
+        let payload = status.to_json();
+        ctx.emit(&payload, || Rendered::Secondary(format!("Update overnight: {}.\n", if enabled { "on" } else { "off" })));
+        return Ok(EXIT_SUCCESS);
+    }
+
+    if want_undo {
+        if is_remote {
+            let body = ctx.request("POST", "/api/learn", Some(&json!({ "action": "undo" })))?;
+            ctx.emit(&body, || Rendered::Secondary("Restored previous For you memory.\n".to_string()));
+            return Ok(EXIT_SUCCESS);
+        }
+        // Prefer local daemon when reachable so its in-memory calibrator reloads simultaneously.
+        if let Ok(body) = ctx.request("POST", "/api/learn", Some(&json!({ "action": "undo" }))) {
+            let msg = if body.get("restoredRunId").is_some_and(|v| !v.is_null()) {
+                "Restored previous For you memory.\n"
+            } else {
+                "Reverted For you memory to base model.\n"
+            };
+            ctx.emit(&body, || Rendered::Secondary(msg.to_string()));
+            return Ok(EXIT_SUCCESS);
+        }
+        let report =
+            crate::learn_decision::undo_consolidation(ctx.runtime.env, ctx.runtime.home, crate::clock::now_ms()).map_err(CliError::failure)?;
+        let payload = report.to_json();
+        ctx.emit(&payload, || Rendered::Secondary(report.render_human()));
+        return Ok(EXIT_SUCCESS);
+    }
+
+    if want_now {
+        let prev_timeout = ctx.timeout;
+        ctx.timeout = std::time::Duration::from_secs(45 * 60);
+        let daemon_res = ctx.request("POST", "/api/learn", Some(&json!({ "action": "now", "force": force })));
+        ctx.timeout = prev_timeout;
+        match daemon_res {
+            Ok(body) => {
+                let headline = body["noticeHeadline"].as_str().unwrap_or("Updated For you");
+                let receipts: Vec<&str> = body["receipts"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                let mut human = format!("{headline}\n");
+                for r in &receipts {
+                    human.push_str(&format!("  • {r}\n"));
+                }
+                human.push_str("Undo anytime: `ghost learn undo`\n");
+                let run_id = body["runId"].as_str().unwrap_or("").to_string();
+                ctx.emit(&body, || Rendered::Both { human, quiet: format!("{run_id}\n") });
+                return Ok(EXIT_SUCCESS);
+            }
+            Err(err) if is_remote || err.exit_code != super::EXIT_UNREACHABLE => return Err(err),
+            Err(_) => {}
+        }
+        let report =
+            crate::learn_decision::run_consolidation(ctx.runtime.env, ctx.runtime.home, force, crate::clock::now_ms()).map_err(CliError::failure)?;
+        // Also append the quiet collapsible notice to `.conversation.jsonl` if a conversation exists offline.
+        let conv_dir = crate::home::resolve_home_dir(ctx.runtime.env, ctx.runtime.home).join("conversation");
+        if conv_dir.join(crate::conversation_log::LOG_FILENAME).is_file() {
+            let entry = crate::conversation_log::LogEntry::Assistant {
+                at: crate::clock::now_iso(),
+                content: vec![crate::conversation_log::AssistantPart::Notice {
+                    text: report.notice_headline.clone(),
+                    detail: Some(report.notice_detail.clone()),
+                    failed: false,
+                }],
+                error: None,
+                lane: None,
+            };
+            let _ = crate::conversation_log::append_log(&conv_dir, &[entry]);
+        }
+        let payload = report.to_json();
+        let human = report.render_human();
+        let quiet = format!("{}\n", report.run_id);
+        ctx.emit(&payload, || Rendered::Both { human, quiet });
+        return Ok(EXIT_SUCCESS);
+    }
+
+    if is_remote {
+        let body = ctx.request("GET", "/api/learn", None)?;
+        let pending = body["pendingOverrides"].as_u64().unwrap_or(0);
+        let threshold = body["threshold"].as_u64().unwrap_or(25);
+        ctx.emit(&body, || Rendered::Both { human: format!("Pending calls: {pending}/{threshold}\n"), quiet: format!("{pending}\n") });
+        return Ok(EXIT_SUCCESS);
+    }
+
+    let status = crate::learn_decision::learn_status(ctx.runtime.env, ctx.runtime.home);
+    let payload = status.to_json();
+    let human = status.render_human();
+    let quiet = format!("{}\n", status.pending_overrides);
+    ctx.emit(&payload, || Rendered::Both { human, quiet });
+    Ok(EXIT_SUCCESS)
+}
+
 /// Pass-through execution for `ghost world run <name> [args...]`, forwarding all skill flags unchanged.
 pub fn world_run_passthrough(name: &str, args: &[String], runtime: &mut super::CliRuntime) -> Result<i32, CliError> {
     let world_dir = crate::world::resolve_world_dir(runtime.env, runtime.home);
@@ -1324,7 +1476,7 @@ fn model_order_command(ctx: &mut Context) -> Result<i32, CliError> {
     let args = &ctx.parsed.positionals[1..];
     if args.is_empty() {
         let about = ctx.request("GET", "/api/ghost", None)?;
-        let order = about.get("modelOrder").cloned().unwrap_or_else(|| json!(["local", "agy", "claude", "codex"]));
+        let order = about.get("modelOrder").cloned().unwrap_or_else(|| json!(["agy", "claude", "codex", "local"]));
         let runtimes = about.get("runtimes").cloned().unwrap_or_else(|| json!([]));
         let accounts = about.get("accounts").cloned().unwrap_or_else(|| json!([]));
         let body = json!({

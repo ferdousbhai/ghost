@@ -4,7 +4,7 @@
  * messaging app shows its chats. The route lives in the hash, `#/<host>`, so
  * the back button walks out.
  */
-import { initAccount, isTrainHash, pushCloudMachines, renderTrainView } from "./account.js";
+import { initAccount, isAccountHash, isLegacyTrainHash, pushCloudMachines, renderAccountSheet, syncAccountHash } from "./account.js";
 import { renderMarkdown } from "./markdown.js";
 import {
   api, base, collectWithdrawn, createErrorCollector, createSseWatcher,
@@ -174,6 +174,17 @@ export function wireCopyButton(
   };
 }
 
+/** Matches `#for-you` or `#/for-you` deep links from immediate Web Push alerts. */
+export function isForYouHash(hash) {
+  return /^#\/?for-you(?:[/?]|$)/.test(String(hash || ""));
+}
+
+/** Sorts `immediate === true` For you items to the top while preserving relative priority order. */
+export function sortForYouItems(items) {
+  if (!Array.isArray(items)) return [];
+  return [...items].sort((a, b) => Number(b?.immediate === true) - Number(a?.immediate === true));
+}
+
 /** Short label for the active model/account pill in the chat header. */
 export function formatModelBadge(about) {
   const model = about?.model;
@@ -333,6 +344,10 @@ function refreshMachine(m) {
       if (m.role === "owner") discover(m).catch(() => {});
       // A machine reached as owner hears of this device, when alerts are on here.
       if (m.role === "owner") push.sync(m.host).catch(() => {});
+      if (wantOpenForYou && !route && m.role === "owner") {
+        history.replaceState(null, "", "/" + link(m.host));
+        applyRoute();
+      }
     } catch (error) {
       m.status = error.kind === "unreachable" ? "offline" : "error";
       m.error = error;
@@ -573,17 +588,41 @@ if (hasAppDom) {
 let route = null;
 /** A machine a link named that this browser does not list. */
 let stray = null;
+/** Pending `/#for-you` deep link from an immediate notification tap. */
+let wantOpenForYou = false;
+
+function pickForYouHost() {
+  if (route && machineOf(route)) return route;
+  return (
+    machines.find((m) => m.role === "owner" && m.status === "online")?.host
+    || machines.find((m) => m.role === "owner")?.host
+    || machines.find((m) => m.ghost)?.host
+    || machines[0]?.host
+    || null
+  );
+}
 
 function applyRoute() {
-  if (isTrainHash(location.hash)) {
-    const wasChat = !!route;
-    route = null;
+  if (isForYouHash(location.hash)) {
     stray = null;
-    document.body.dataset.view = "train";
-    document.title = "Custom training · SummonGhost";
-    if (wasChat) openChat();
+    wantOpenForYou = true;
+    const target = pickForYouHost();
+    if (target) {
+      history.replaceState(null, "", "/" + link(target));
+    } else {
+      document.body.dataset.view = "home";
+      $("placeholder-text").textContent = machines.length ? "Pick a machine." : "Add a machine to begin.";
+      renderHome();
+      renderAccountSheet();
+      return;
+    }
+  }
+  if (syncAccountHash()) {
+    stray = null;
+    document.body.dataset.view = route ? "chat" : "home";
+    $("placeholder-text").textContent = machines.length ? "Pick a machine." : "Add a machine to begin.";
     renderHome();
-    renderTrainView();
+    renderAccountSheet();
     return;
   }
   const asked = routeHost(location.hash);
@@ -605,8 +644,15 @@ function applyRoute() {
     $("add-error").textContent = "";
   }
   renderHome();
-  renderTrainView();
-  if (!changed) return;
+  renderAccountSheet();
+  if (!changed) {
+    if (wantOpenForYou && route) {
+      wantOpenForYou = false;
+      $("for-you").open = true;
+      if (owner()) loadForYou(route, null, false);
+    }
+    return;
+  }
   openChat();
   // Back at the list: each chat's last word may have changed since it was drawn.
   if (!route) refreshAll();
@@ -826,6 +872,7 @@ function openChat() {
   show("");
   clearTray();
   $("chat-tools").open = false;
+  clearDismissToast();
   $("for-you").hidden = true;
   $("for-you").open = false;
   $("for-you").dataset.sig = "";
@@ -861,6 +908,12 @@ function watch() {
       show(error);
       throw error;
     }),
+    onForYouImmediate: () => {
+      if (route && owner()) {
+        $("for-you").open = true;
+        loadForYou(route, null, false);
+      }
+    },
     onStatus: setConnStatus,
   });
 }
@@ -985,6 +1038,7 @@ async function loadForYou(host, signal, force) {
         $("for-you-handle-all").hidden = true;
         $("for-you-list").replaceChildren();
       } else {
+        clearDismissToast();
         $("for-you").hidden = true;
         $("for-you").dataset.sig = "";
       }
@@ -992,29 +1046,87 @@ async function loadForYou(host, signal, force) {
   }
 }
 
+let dismissToast = null;
+
+function clearDismissToast() {
+  if (dismissToast?.timer) clearTimeout(dismissToast.timer);
+  dismissToast = null;
+}
+
+function showDismissToast(host, item) {
+  clearDismissToast();
+  const timer = setTimeout(() => {
+    if (dismissToast?.id === item.id && dismissToast?.host === host) {
+      dismissToast = null;
+      if (route === host) loadForYou(host, null, false);
+    }
+  }, 6000);
+  dismissToast = { host, id: item.id, title: item.title || item.id, timer };
+}
+
 function renderForYou(host, data) {
   const box = $("for-you"), list = $("for-you-list"), title = $("for-you-title");
-  const items = Array.isArray(data?.items) ? data.items : [];
+  const activeToast = dismissToast && dismissToast.host === host ? dismissToast : null;
+  const items = sortForYouItems(
+    (Array.isArray(data?.items) ? data.items : []).filter((it) => !activeToast || it?.id !== activeToast.id),
+  );
   const recentActions = Array.isArray(data?.recentActions) ? data.recentActions : [];
-  if (!owner() || (!items.length && !recentActions.length)) {
+  if (!owner() || (!items.length && !recentActions.length && !activeToast)) {
     box.hidden = true;
+    box.classList.remove("has-immediate");
     box.dataset.sig = "";
     box.dataset.host = "";
     list.replaceChildren();
     return;
   }
+  const immediateCount = items.filter((it) => it?.immediate === true).length;
   const filtered = Number(data?.filteredCount) || 0;
-  const sig = JSON.stringify({ items, recentActions, filtered });
-  if (!box.hidden && box.dataset.host === host && box.dataset.sig === sig) return;
+  const sig = JSON.stringify({ items, recentActions, filtered, toastId: activeToast?.id || "" });
+  if (!box.hidden && box.dataset.host === host && box.dataset.sig === sig) {
+    if (wantOpenForYou) {
+      wantOpenForYou = false;
+      box.open = true;
+    }
+    return;
+  }
   box.dataset.host = host;
   box.dataset.sig = sig;
-  title.textContent = `For you · ${items.length}` + (filtered > 0 ? ` (${filtered} filtered)` : "");
+  box.classList.toggle("has-immediate", immediateCount > 0);
+  if (wantOpenForYou || immediateCount > 0) {
+    if (wantOpenForYou) wantOpenForYou = false;
+    box.open = true;
+  }
+  title.textContent = `For you · ${items.length}`
+    + (immediateCount > 0 ? ` · ${immediateCount} now` : "")
+    + (filtered > 0 ? ` (${filtered} filtered)` : "");
   $("for-you-handle-all").hidden = items.length === 0;
-  const nodes = items.map((item) => {
-    const row = el("div", "fy-item");
+  const nodes = [];
+  if (activeToast) {
+    const toastRow = el("div", "fy-act-row fy-toast");
+    toastRow.setAttribute("role", "status");
+    const info = el("div", "fy-body");
+    info.append(el("span", "fy-sub", `Dismissed · ${activeToast.title}`));
+    const btns = el("div", "fy-actions");
+    const undo = el("button", "fy-pill", "Undo");
+    undo.type = "button";
+    undo.onclick = () => {
+      const targetId = activeToast.id;
+      clearDismissToast();
+      api(host, "/for-you/dismiss", { method: "POST", body: { id: targetId, undo: true } })
+        .catch(show)
+        .finally(() => loadForYou(host, null, false));
+    };
+    btns.append(undo);
+    toastRow.append(info, btns);
+    nodes.push(toastRow);
+  }
+  for (const item of items) {
+    const isImmediate = item.immediate === true;
+    const row = el("div", "fy-item" + (isImmediate ? " fy-immediate" : ""));
     const body = el("button", "fy-body");
     body.type = "button";
     const head = el("div", "fy-head");
+    if (isImmediate) head.append(el("span", "tag tag-now", "Now"));
     const badge = item.kind === "inbox" || item.kind === "source" ? `${item.action} · ${item.source}` : `${item.kind} · ${item.source}`;
     head.append(el("span", "tag", badge), el("span", "fy-title", item.title || ""));
     body.append(head);
@@ -1028,6 +1140,20 @@ function renderForYou(host, data) {
       prompt.focus();
     };
     const actions = el("div", "fy-actions");
+    if (isImmediate) {
+      const notUrgent = el("button", "fy-pill", "Not urgent");
+      notUrgent.type = "button";
+      notUrgent.setAttribute("aria-label", "Not urgent");
+      notUrgent.onclick = () => {
+        item.immediate = false;
+        box.dataset.sig = "";
+        renderForYou(host, data);
+        api(host, "/for-you/act", { method: "POST", body: { id: item.id, action: "not_urgent" } })
+          .catch(show)
+          .finally(() => loadForYou(host, null, false));
+      };
+      actions.append(notUrgent);
+    }
     const snooze = el("button", "fy-btn", "Zz");
     snooze.type = "button";
     snooze.setAttribute("aria-label", "Snooze 24h");
@@ -1061,6 +1187,21 @@ function renderForYou(host, data) {
         .finally(() => loadForYou(host, null, false));
     };
     actions.append(done);
+    const dismiss = el("button", "fy-btn fy-dismiss", "✕");
+    dismiss.type = "button";
+    dismiss.setAttribute("aria-label", "Dismiss");
+    dismiss.onclick = () => {
+      row.remove();
+      showDismissToast(host, item);
+      renderForYou(host, data);
+      api(host, "/for-you/dismiss", { method: "POST", body: { id: item.id } })
+        .catch((err) => {
+          clearDismissToast();
+          show(err);
+        })
+        .finally(() => loadForYou(host, null, false));
+    };
+    actions.append(dismiss);
     if (item.open?.kind === "url" && typeof item.open.url === "string" && /^https:\/\/[^\s]+$/.test(item.open.url)) {
       const link = el("a", "fy-btn", "↗");
       link.href = item.open.url;
@@ -1070,8 +1211,8 @@ function renderForYou(host, data) {
       actions.append(link);
     }
     row.append(body, actions);
-    return row;
-  });
+    nodes.push(row);
+  }
   if (recentActions.length) {
     const handled = el("details", "fy-handled");
     handled.append(el("summary", "", `Handled · ${recentActions.length}`));
@@ -1812,7 +1953,7 @@ if (hasAppDom) {
       }
       return;
     }
-    if (!route || !owner() || isTrainHash(location.hash) || modelPicker?.open || restart?.open || confirmAdd?.open) return;
+    if (!route || !owner() || isAccountHash(location.hash) || isLegacyTrainHash(location.hash) || $("account-sheet")?.open || modelPicker?.open || restart?.open || confirmAdd?.open) return;
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
       if (event.key >= "1" && event.key <= "9") {
         const threads = openThreadsOf(conv(), focusedLaneId());

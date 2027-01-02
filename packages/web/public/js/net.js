@@ -185,6 +185,9 @@ export function shouldSkipSseRev(rawData, lastRev, loaded) {
   } else if (typeof rawData === "string") {
     try { data = JSON.parse(rawData); } catch { return { rev: null, skip: false }; }
   }
+  if (data && (data.type === "for_you_immediate" || data.type === "for-you-immediate")) {
+    return { rev: null, skip: false, immediate: true, payload: data };
+  }
   const rev = data && typeof data.rev === "number" && Number.isFinite(data.rev) ? data.rev : null;
   if (rev === null) return { rev: null, skip: false };
   return { rev, skip: Boolean(loaded && typeof lastRev === "number" && rev <= lastRev) };
@@ -205,6 +208,7 @@ export function createSseWatcher({
   isVisible = () => typeof document === "undefined" || document.visibilityState === "visible",
   isOnline = () => typeof navigator === "undefined" || navigator.onLine !== false,
   onReload = () => {},
+  onForYouImmediate = () => {},
   onStatus = () => {},
   silenceMs = SSE_SILENCE_MS,
   errorDebounceMs = SSE_ERROR_DEBOUNCE_MS,
@@ -291,13 +295,31 @@ export function createSseWatcher({
       stale = false;
       resetWatchdog();
     });
+    const onNamedImmediate = (event) => {
+      if (closed || source !== s) return;
+      stale = false;
+      resetWatchdog();
+      let payload = null;
+      if (typeof event?.data === "string" && event.data) {
+        try { payload = JSON.parse(event.data); } catch {}
+      }
+      try { onForYouImmediate(payload); } catch {}
+    };
+    if (typeof s.addEventListener === "function") {
+      s.addEventListener("for_you_immediate", onNamedImmediate);
+      s.addEventListener("for-you-immediate", onNamedImmediate);
+    }
     s.onmessage = (event) => {
       if (closed || source !== s) return;
       stale = false;
       resetWatchdog();
-      const { rev, skip } = shouldSkipSseRev(event?.data, lastRev, isLoaded());
-      if (skip) return;
-      if (rev !== null) lastRev = rev;
+      const parsed = shouldSkipSseRev(event?.data, lastRev, isLoaded());
+      if (parsed.immediate) {
+        try { onForYouImmediate(parsed.payload); } catch {}
+        return;
+      }
+      if (parsed.skip) return;
+      if (parsed.rev !== null) lastRev = parsed.rev;
       triggerReload();
     };
     s.onerror = () => {

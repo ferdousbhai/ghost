@@ -392,12 +392,12 @@ fn names_the_machines_one_ghost() {
     // With whether it has a model to answer on, and where its notes are, the owner's to read, edit and delete.
     let notes = daemon.ghost_dir.parent().unwrap().join(".owner").join("Documents").join("Notes");
     let model = json!({ "where": "cloud", "name": "agy", "chosen": null });
-    let model_order = json!(["local", "agy", "claude", "codex"]);
+    let model_order = json!(["agy", "claude", "codex", "local"]);
     let runtimes = json!([
-        { "id": "local", "available": false, "active": false, "exhausted": false, "signedOut": false },
         { "id": "agy", "available": true, "active": true, "exhausted": false, "signedOut": false },
         { "id": "claude", "available": false, "active": false, "exhausted": false, "signedOut": false },
         { "id": "codex", "available": false, "active": false, "exhausted": false, "signedOut": false },
+        { "id": "local", "available": false, "active": false, "exhausted": false, "signedOut": false },
     ]);
     // And what the model was asked since ghostd started: nothing yet.
     let usage = json!({ "requests": 0, "input": 0, "cacheRead": 0, "cacheWrite": 0, "output": 0, "cost": 0.0 });
@@ -468,7 +468,7 @@ fn the_owner_sets_and_resets_model_order_and_invalid_orders_are_refused() {
     std::fs::write(&config, json!({ "port": 7000, "modelOrder": ["claude", "agy"] }).to_string()).unwrap();
     let reset = daemon.put(route, &json!({ "order": "default" }));
     assert_eq!(reset.status, 200);
-    assert_eq!(reset.json()["modelOrder"], json!(["local", "agy", "claude", "codex"]));
+    assert_eq!(reset.json()["modelOrder"], json!(["agy", "claude", "codex", "local"]));
     assert_eq!(saved(), Some(json!({ "port": 7000 })));
 
     for refused in [json!({ "order": [] }), json!({ "order": ["agy", "agy"] }), json!({ "order": ["bogus"] }), json!({})] {
@@ -1184,6 +1184,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/for-you/actions", &["GET"]),
     ("/api/for-you/dismiss", &["POST"]),
     ("/api/for-you/snooze", &["POST"]),
+    ("/api/for-you/immediate", &["POST"]),
     ("/api/remote/whoami", &["GET"]),
     ("/api/remote/machines", &["GET"]),
     ("/api/remote", &["GET"]),
@@ -1194,6 +1195,7 @@ const ROUTE_TABLE: &[(&str, &[&str])] = &[
     ("/api/ghost", &["GET"]),
     ("/api/ghost/models", &["GET"]),
     ("/api/instructions", &["GET", "PUT"]),
+    ("/api/learn", &["GET", "POST"]),
     ("/api/ghost/model", &["PUT"]),
     ("/api/ghost/model-order", &["PUT"]),
     ("/api/ghost/decision-model", &["PUT"]),
@@ -2908,4 +2910,82 @@ fn client_errors_endpoint_requires_auth_dedups_logs_once_and_surfaces_in_status(
     // Invalid payload is refused with 400.
     let bad = daemon.call("POST", "/api/client-errors", &[("authorization", &auth), JSON], Some(br#"{"errors":"bad"}"#));
     assert_eq!((bad.status, bad.code().as_str()), (400, "invalid_request"));
+}
+
+#[test]
+fn for_you_immediate_endpoint_requires_auth_deduplicates_dispatches_web_push_and_broadcasts_sse() {
+    let daemon = guarded();
+    let auth = bearer(&token());
+
+    // 1. Unauthenticated POST is rejected with 401; missing `id` is rejected with 400.
+    assert_eq!(daemon.post("/api/for-you/immediate", &json!({ "id": "wa-1" })).status, 401);
+    let bad = daemon.call("POST", "/api/for-you/immediate", &[("authorization", &auth), JSON], Some(br#"{"title":"missing id"}"#));
+    assert_eq!((bad.status, bad.code().as_str()), (400, "invalid_request"));
+
+    // 2. Subscribe paired phone for RFC 8291/8292 Web Push and open `/api/events` SSE stream.
+    let sub = daemon.call("PUT", "/api/push/subscription", &[("authorization", &auth), JSON], Some(device("phone").to_string().as_bytes()));
+    assert_eq!(sub.status, 200);
+    let sse_sub = daemon.host.subscribe_coalesced();
+
+    // 3. Courier at door on WhatsApp -> dispatches `for-you-immediate` Web Push + `for_you_immediate` SSE!
+    let courier = json!({
+        "id": "wa:courier-99",
+        "source": "whatsapp",
+        "kind": "message",
+        "from": "DHL Courier",
+        "title": "Package at your front gate",
+        "line": "Outside with parcel — please buzz me in",
+        "due": null,
+        "startsInMinutes": null
+    });
+    let r1 = daemon.call("POST", "/api/for-you/immediate", &[("authorization", &auth), JSON], Some(courier.to_string().as_bytes()));
+    assert_eq!((r1.status, r1.json()), (200, json!({ "ok": true, "deduplicated": false })));
+
+    let sse_ev = sse_sub.recv_timeout(Duration::from_secs(2)).unwrap().expect("expected SSE event");
+    assert_eq!(sse_ev["type"], "for_you_immediate");
+    assert_eq!(sse_ev["item"]["id"], "wa:courier-99");
+    assert_eq!(sse_ev["item"]["immediate"], true);
+
+    let pushed = wait_for(|| Some(daemon.pushed.lock().unwrap().clone()).filter(|p| p.len() == 1));
+    assert_eq!(
+        pushed[0],
+        (
+            "https://fcm.googleapis.com/fcm/send/phone".to_string(),
+            json!({
+                "kind": "for-you-immediate",
+                "id": "wa:courier-99",
+                "source": "whatsapp",
+                "from": "DHL Courier",
+                "title": "Package at your front gate",
+                "body": "Outside with parcel — please buzz me in",
+                "url": "/#for-you",
+            })
+        )
+    );
+
+    // 4. Duplicate retry of the same WhatsApp courier alert is deduplicated (zero double-push).
+    let r1_dup = daemon.call("POST", "/api/for-you/immediate", &[("authorization", &auth), JSON], Some(courier.to_string().as_bytes()));
+    assert_eq!((r1_dup.status, r1_dup.json()), (200, json!({ "ok": true, "deduplicated": true })));
+    assert_eq!(daemon.pushed.lock().unwrap().len(), 1);
+
+    // 5. Imminent meeting in 10 minutes -> pushes once; retry 1 minute later (`startsInMinutes: 9`, same `due`) deduplicates!
+    let meeting_10 = json!({
+        "id": "cal:board-sync",
+        "source": "calendar",
+        "kind": "event",
+        "from": "Board Calendar",
+        "title": "Board review",
+        "line": "Starts in 10m",
+        "due": "2027-01-02T14:30:00Z",
+        "startsInMinutes": 10
+    });
+    let r2 = daemon.call("POST", "/api/for-you/immediate", &[("authorization", &auth), JSON], Some(meeting_10.to_string().as_bytes()));
+    assert_eq!((r2.status, r2.json()), (200, json!({ "ok": true, "deduplicated": false })));
+    let _ = wait_for(|| Some(daemon.pushed.lock().unwrap().clone()).filter(|p| p.len() == 2));
+
+    let mut meeting_9 = meeting_10.clone();
+    meeting_9["startsInMinutes"] = json!(9);
+    let r2_dup = daemon.call("POST", "/api/for-you/immediate", &[("authorization", &auth), JSON], Some(meeting_9.to_string().as_bytes()));
+    assert_eq!((r2_dup.status, r2_dup.json()), (200, json!({ "ok": true, "deduplicated": true })));
+    assert_eq!(daemon.pushed.lock().unwrap().len(), 2);
 }

@@ -115,6 +115,29 @@ impl ForYouClient {
         });
     }
 
+    /// Fire-and-forget notification when the owner handles a For you item through Ghost ("Ask Ghost").
+    /// Notifies `POST /api/for-you/act` (`action: "handle"`) so `for-youd` records `outcome = "handled"`,
+    /// falling back to `POST /api/wake` if `for-youd` runs an older action schema.
+    pub fn notify_handled(&self, item_id: &str) {
+        let id = item_id.trim();
+        if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')) {
+            return;
+        }
+        let Some((addr, token)) = self.resolve_endpoint() else {
+            return;
+        };
+        let id = id.to_string();
+        std::thread::spawn(move || {
+            let act_payload = serde_json::to_vec(&json!({ "id": id, "action": "handle" })).unwrap_or_default();
+            let ok = Self::call_endpoint(addr, &token, "POST", "/api/for-you/act", Some(&act_payload), WAKE_TIMEOUT, None)
+                .is_ok_and(|(status, _)| (200..300).contains(&status));
+            if !ok {
+                let wake_payload = serde_json::to_vec(&json!({ "app": "for-you", "subcommand": "handle", "id": id })).unwrap_or_default();
+                let _ = Self::call_endpoint(addr, &token, "POST", "/api/wake", Some(&wake_payload), WAKE_TIMEOUT, None);
+            }
+        });
+    }
+
     /// Pass through `/api/for-you*` and `/api/inbox` to `for-youd` so remote clients (`summonghost.com`)
     /// keep their For you drawer over Ghost's single Tailscale Serve port.
     pub fn proxy(&self, method: &str, target: &str, body: Option<&[u8]>, abort: &Abort) -> Result<(u16, Value), GhostError> {

@@ -1,22 +1,22 @@
 /**
- * Tinker-style prepaid credit ledger and Stripe Checkout integration.
- * Pure REST + Web Crypto HMAC-SHA256 webhook verification (zero npm deps).
- *
- * Invariants:
- * - Zero free hosted compute: every non-house user must have prepaid balance >= quote.
- * - Atomic reserve (`WHERE credit_cents >= ?`) prevents double-spend races.
- * - Atomic idempotent settle (`WHERE settled_at IS NULL`) prevents double-refunds.
- * - Idempotent webhook credit (`external_ref UNIQUE`) prevents double-credits.
+ * Outcome-gated billing:
+ * - For you memory subscription ($5/mo or $49/yr) via Stripe Checkout + idempotent webhooks.
+ * - Earned First Awakening: 1 free update after >=25 distinct overrides, marked used ONLY on `succeeded`.
+ * - Legacy prepaid credit ledger: reserves $1.50 (150 cents), charges ONLY on `succeeded`,
+ *   and refunds 100% ($0 charged) on `failed`, `failed_gate`, `preempted`, `launch_failed`, or `cancelled`.
+ * - Pure REST + Web Crypto HMAC-SHA256 webhook verification (zero npm deps).
  */
-import { apiError, assertSameOriginIfCookie, isHouseUser, json } from "./auth.js";
+import { apiError, assertSameOriginIfCookie, canonicalOrigin, isHouseUser, isSubscriptionActive, json } from "./auth.js";
 import { randomHex, timingSafeEqual } from "./crypto.js";
 import {
   computeFinalCharge,
+  CREDIT_RUN_PRICE_CENTS,
   formatTopupLabel,
   MAX_TOPUP_CENTS,
   MIN_TOPUP_CENTS,
   parseTopupCents,
   QUICK_TOPUP_DOLLARS,
+  SUBSCRIPTION_PLANS,
 } from "./validate.js";
 
 const STRIPE_API = "https://api.stripe.com/v1";
@@ -60,7 +60,7 @@ export async function getUserCreditCents(env, userId) {
   return Number(row?.credit_cents) || 0;
 }
 
-/** Atomically reserves prepaid credits before launching a cloud training run. */
+/** Atomically reserves prepaid credits before launching a credit-backed run. */
 export async function reserveCredits(env, userId, amountCents, runId, note = "") {
   const now = Date.now();
   const upd = await env.DB.prepare(
@@ -78,20 +78,20 @@ export async function reserveCredits(env, userId, amountCents, runId, note = "")
 }
 
 /**
- * Idempotently settles a run's credit reservation once it finishes, fails, or cancels.
- * Refunds `reserved_cents - billed_cents` cleanly to the user's prepaid balance.
+ * Idempotently settles a run once it reaches a terminal outcome:
+ * - Marks `first_awakening_used = 1` ONLY when `billing_mode === "first_awakening"` AND `outcome === "succeeded"`.
+ * - For legacy credit runs, bills $1.50 (150 cents) ONLY on `succeeded` and refunds 100% otherwise.
  */
-export async function settleRunCredits(env, run, { outcome, actualTokens = 0, minCents = 0, vmBooted = false, note = "" }) {
+export async function settleRunCredits(env, run, { outcome, actualTokens = 0, minCents = CREDIT_RUN_PRICE_CENTS, note = "" }) {
   if (!run?.id || run.settled_at) return { settled: false, billedCents: run?.billed_cents || 0, refundCents: 0 };
-  const billedCents = run.is_house
+  const billingMode = run.billing_mode || (run.is_house ? "house" : "credits");
+  const reserved = Number(run.reserved_cents) || 0;
+  const billedCents = (run.is_house || billingMode !== "credits")
     ? 0
     : computeFinalCharge({
-      actualTokens,
-      rateCentsPerM: Number(run.rate_cents_per_m) || 0,
       minCents,
-      reservedCents: Number(run.reserved_cents) || 0,
+      reservedCents: reserved,
       outcome,
-      vmBooted,
     });
   const now = Date.now();
   const claim = await env.DB.prepare(
@@ -100,8 +100,14 @@ export async function settleRunCredits(env, run, { outcome, actualTokens = 0, mi
   if (!claim?.meta?.changes) {
     return { settled: false, billedCents, refundCents: 0 };
   }
-  const reserved = Number(run.reserved_cents) || 0;
-  const refundCents = run.is_house ? 0 : Math.max(0, reserved - billedCents);
+
+  if (billingMode === "first_awakening" && outcome === "succeeded") {
+    await env.DB.prepare(
+      "UPDATE users SET first_awakening_used = 1, updated_at = ?1 WHERE id = ?2",
+    ).bind(now, run.user_id).run();
+  }
+
+  const refundCents = (run.is_house || billingMode !== "credits") ? 0 : Math.max(0, reserved - billedCents);
   if (refundCents > 0) {
     await env.DB.prepare(
       "UPDATE users SET credit_cents = credit_cents + ?1, updated_at = ?2 WHERE id = ?3",
@@ -116,7 +122,7 @@ export async function settleRunCredits(env, run, { outcome, actualTokens = 0, mi
       refundCents,
       balanceAfter,
       run.id,
-      (note || `Settlement refund (${outcome})`).slice(0, 200),
+      (note || `Full refund (${outcome})`).slice(0, 200),
       now,
     ).run();
   }
@@ -151,7 +157,9 @@ export async function addCredits(env, { userId, amountCents, kind, externalRef, 
 }
 
 export async function handleGetBilling(user, env) {
-  const balanceCents = await getUserCreditCents(env, user.id);
+  const now = Date.now();
+  const row = await env.DB.prepare("SELECT * FROM users WHERE id = ?1").bind(user.id).first();
+  const balanceCents = Number(row?.credit_cents ?? user.creditCents) || 0;
   const res = await env.DB.prepare(
     "SELECT id, kind, amount_cents, balance_after_cents, run_id, note, created_at FROM credit_ledger WHERE user_id = ?1 ORDER BY created_at DESC LIMIT 30",
   ).bind(user.id).all();
@@ -159,6 +167,12 @@ export async function handleGetBilling(user, env) {
     creditCents: balanceCents,
     isHouse: isHouseUser(env, user),
     stripeConfigured: isStripeConfigured(env),
+    firstAwakeningUsed: Boolean(row?.first_awakening_used ?? user.firstAwakeningUsed),
+    subscriptionActive: isSubscriptionActive(row || user, now),
+    subscriptionPlan: row?.subscription_plan || user.subscriptionPlan || "",
+    subscriptionStatus: row?.subscription_status || user.subscriptionStatus || "",
+    subscriptionPeriodEnd: Number(row?.subscription_period_end ?? user.subscriptionPeriodEnd) || 0,
+    plans: Object.values(SUBSCRIPTION_PLANS),
     minTopupCents: MIN_TOPUP_CENTS,
     maxTopupCents: MAX_TOPUP_CENTS,
     quickTopupDollars: QUICK_TOPUP_DOLLARS,
@@ -174,8 +188,75 @@ export async function handleGetBilling(user, env) {
   });
 }
 
+/** Starts a Stripe Subscription Checkout session ($5/mo or $49/yr). */
+export async function handleCreateSubscription(request, user, env, fetchImpl = fetch) {
+  const csrf = assertSameOriginIfCookie(request, user, env);
+  if (csrf) return csrf;
+  if (!env?.STRIPE_SECRET_KEY) {
+    return apiError(503, "stripe_unconfigured", "Stripe Checkout is not active yet. Check back shortly.");
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return apiError(400, "invalid_json", "Request body must be JSON.");
+  }
+  const planId = typeof body?.plan === "string" ? body.plan.trim().toLowerCase() : "";
+  const plan = Object.prototype.hasOwnProperty.call(SUBSCRIPTION_PLANS, planId)
+    ? SUBSCRIPTION_PLANS[planId]
+    : null;
+  if (!plan) {
+    return apiError(400, "invalid_plan", 'Choose "monthly" ($5/mo) or "annual" ($49/yr).');
+  }
+
+  const origin = canonicalOrigin(request, env);
+  const userRow = await env.DB.prepare("SELECT * FROM users WHERE id = ?1").bind(user.id).first();
+  const existingCustomer = userRow?.stripe_customer_id || user.stripeCustomerId || "";
+
+  const params = new URLSearchParams({
+    mode: "subscription",
+    client_reference_id: user.id,
+    success_url: `${origin}/#account?billing=success`,
+    cancel_url: `${origin}/#account?billing=cancelled`,
+    "line_items[0][price_data][currency]": "usd",
+    "line_items[0][price_data][unit_amount]": String(plan.amountCents),
+    "line_items[0][price_data][recurring][interval]": plan.interval,
+    "line_items[0][price_data][product_data][name]": plan.productName,
+    "line_items[0][quantity]": "1",
+    "metadata[user_id]": user.id,
+    "metadata[plan]": plan.id,
+    "subscription_data[metadata][user_id]": user.id,
+    "subscription_data[metadata][plan]": plan.id,
+  });
+  if (existingCustomer) {
+    params.set("customer", existingCustomer);
+  } else {
+    params.set("customer_email", user.email);
+  }
+
+  const stripeRes = await fetchImpl(`${STRIPE_API}/checkout/sessions`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${env.STRIPE_SECRET_KEY}`,
+      "content-type": "application/x-www-form-urlencoded",
+    },
+    body: params,
+  });
+  const data = await stripeRes.json().catch(() => null);
+  if (!stripeRes.ok || !data?.url) {
+    return apiError(502, "stripe_error", data?.error?.message || "Could not start Stripe Checkout.");
+  }
+  return json({
+    url: data.url,
+    sessionId: data.id,
+    plan: plan.id,
+    amountCents: plan.amountCents,
+  });
+}
+
+/** Legacy prepaid credit top-up Checkout session. */
 export async function handleCreateCheckout(request, user, env, fetchImpl = fetch) {
-  const csrf = assertSameOriginIfCookie(request, user);
+  const csrf = assertSameOriginIfCookie(request, user, env);
   if (csrf) return csrf;
   if (!env?.STRIPE_SECRET_KEY) {
     return apiError(503, "stripe_unconfigured", "Stripe Checkout is not active yet. Check back shortly.");
@@ -191,17 +272,16 @@ export async function handleCreateCheckout(request, user, env, fetchImpl = fetch
   const amountCents = parsed.amountCents;
   const label = formatTopupLabel(amountCents);
 
-  const origin = new URL(request.url).origin;
+  const origin = canonicalOrigin(request, env);
   const params = new URLSearchParams({
     mode: "payment",
     customer_email: user.email,
     client_reference_id: user.id,
-    success_url: `${origin}/#/train?billing=success`,
-    cancel_url: `${origin}/#/train?billing=cancelled`,
+    success_url: `${origin}/#account?billing=success`,
+    cancel_url: `${origin}/#account?billing=cancelled`,
     "line_items[0][price_data][currency]": "usd",
     "line_items[0][price_data][unit_amount]": String(amountCents),
-    "line_items[0][price_data][product_data][name]": `Ghost Training Credits (${label})`,
-    "line_items[0][price_data][product_data][description]": "Prepaid token credits for Ghost LoRA training on Google Cloud L4 GPUs.",
+    "line_items[0][price_data][product_data][name]": `For you memory credits (${label})`,
     "line_items[0][quantity]": "1",
     "metadata[user_id]": user.id,
     "metadata[amount_cents]": String(amountCents),
@@ -225,6 +305,100 @@ export async function handleCreateCheckout(request, user, env, fetchImpl = fetch
   return json({ url: data.url, sessionId: data.id, amountCents });
 }
 
+function normalizeEpochMs(value) {
+  const n = Math.floor(Number(value) || 0);
+  if (n <= 0) return 0;
+  return n < 1e11 ? n * 1000 : n;
+}
+
+function inferSubscriptionPlan(obj) {
+  const metaPlan = String(
+    obj?.metadata?.plan
+    || obj?.subscription_details?.metadata?.plan
+    || "",
+  ).toLowerCase();
+  if (metaPlan === "monthly" || metaPlan === "annual") return metaPlan;
+
+  const interval = String(
+    obj?.items?.data?.[0]?.price?.recurring?.interval
+    || obj?.items?.data?.[0]?.plan?.interval
+    || obj?.plan?.interval
+    || obj?.lines?.data?.[0]?.price?.recurring?.interval
+    || obj?.lines?.data?.[0]?.plan?.interval
+    || "",
+  ).toLowerCase();
+  if (interval === "year") return "annual";
+  if (interval === "month") return "monthly";
+
+  const amount = Number(
+    obj?.amount_total
+    ?? obj?.amount_paid
+    ?? obj?.items?.data?.[0]?.price?.unit_amount
+    ?? obj?.plan?.amount
+    ?? 0,
+  );
+  if (amount === 4900) return "annual";
+  if (amount === 500) return "monthly";
+  return "";
+}
+
+function defaultPeriodMsForPlan(plan) {
+  return plan === "annual" ? 365 * 24 * 60 * 60 * 1000 : 31 * 24 * 60 * 60 * 1000;
+}
+
+async function resolveStripeUser(env, obj) {
+  const userId = String(
+    obj?.metadata?.user_id
+    || obj?.subscription_details?.metadata?.user_id
+    || obj?.client_reference_id
+    || "",
+  ).trim();
+  if (userId) {
+    const byId = await env.DB.prepare("SELECT * FROM users WHERE id = ?1").bind(userId).first();
+    if (byId) return byId;
+  }
+  const subId = typeof obj?.subscription === "string"
+    ? obj.subscription
+    : (typeof obj?.id === "string" && obj.id.startsWith("sub_") ? obj.id : "");
+  if (subId) {
+    const bySub = await env.DB.prepare("SELECT * FROM users WHERE stripe_subscription_id = ?1").bind(subId).first();
+    if (bySub) return bySub;
+  }
+  const customerId = typeof obj?.customer === "string" ? obj.customer : (obj?.customer?.id || "");
+  if (customerId) {
+    const byCust = await env.DB.prepare("SELECT * FROM users WHERE stripe_customer_id = ?1").bind(customerId).first();
+    if (byCust) return byCust;
+  }
+  const email = String(obj?.customer_email || "").trim().toLowerCase();
+  if (email) {
+    const byEmail = await env.DB.prepare("SELECT * FROM users WHERE email = ?1").bind(email).first();
+    if (byEmail) return byEmail;
+  }
+  return null;
+}
+
+async function saveUserSubscription(env, userRow, next) {
+  const now = Date.now();
+  await env.DB.prepare(
+    `UPDATE users
+     SET stripe_customer_id = ?1,
+         stripe_subscription_id = ?2,
+         subscription_plan = ?3,
+         subscription_status = ?4,
+         subscription_period_end = ?5,
+         updated_at = ?6
+     WHERE id = ?7`,
+  ).bind(
+    next.customerId ?? userRow.stripe_customer_id ?? "",
+    next.subscriptionId ?? userRow.stripe_subscription_id ?? "",
+    next.plan ?? userRow.subscription_plan ?? "",
+    next.status ?? userRow.subscription_status ?? "",
+    Math.max(0, Math.floor(Number(next.periodEnd ?? userRow.subscription_period_end ?? 0))),
+    now,
+    userRow.id,
+  ).run();
+}
+
 export async function handleStripeWebhook(request, env) {
   if (!env?.STRIPE_WEBHOOK_SECRET) {
     return apiError(503, "stripe_unconfigured", "Stripe webhook secret is not configured.");
@@ -239,11 +413,36 @@ export async function handleStripeWebhook(request, env) {
   try { event = JSON.parse(rawBody); } catch {
     return apiError(400, "invalid_json", "Webhook body is not JSON.");
   }
-  if (event?.type === "checkout.session.completed") {
-    const sess = event.data?.object;
-    if (sess?.payment_status === "paid") {
-      const userId = String(sess.metadata?.user_id || sess.client_reference_id || "");
-      const amountCents = Math.floor(Number(sess.metadata?.amount_cents || sess.metadata?.credit_cents || sess.amount_total || 0));
+
+  const type = String(event?.type || "");
+  const obj = event?.data?.object;
+
+  if (type === "checkout.session.completed" && obj) {
+    if (obj.mode === "subscription") {
+      const target = await resolveStripeUser(env, obj);
+      if (target) {
+        const customerId = typeof obj.customer === "string" ? obj.customer : (obj.customer?.id || target.stripe_customer_id || "");
+        const subscriptionId = typeof obj.subscription === "string" ? obj.subscription : (obj.subscription?.id || target.stripe_subscription_id || "");
+        const plan = inferSubscriptionPlan(obj) || target.subscription_plan || "monthly";
+        const explicitEnd = normalizeEpochMs(obj.current_period_end);
+        const periodEnd = Math.max(
+          Number(target.subscription_period_end) || 0,
+          explicitEnd || (Date.now() + defaultPeriodMsForPlan(plan)),
+        );
+        const status = (obj.payment_status === "paid" || obj.status === "complete")
+          ? "active"
+          : (target.subscription_status || "active");
+        await saveUserSubscription(env, target, {
+          customerId,
+          subscriptionId,
+          plan,
+          status,
+          periodEnd,
+        });
+      }
+    } else if (obj.payment_status === "paid") {
+      const userId = String(obj.metadata?.user_id || obj.client_reference_id || "");
+      const amountCents = Math.floor(Number(obj.metadata?.amount_cents || obj.metadata?.credit_cents || obj.amount_total || 0));
       if (userId && Number.isSafeInteger(amountCents) && amountCents > 0) {
         const userExists = await env.DB.prepare("SELECT id FROM users WHERE id = ?1").bind(userId).first();
         if (userExists) {
@@ -251,19 +450,68 @@ export async function handleStripeWebhook(request, env) {
             userId,
             amountCents,
             kind: "topup",
-            externalRef: `stripe:${sess.id}`,
+            externalRef: `stripe:${obj.id}`,
             note: `Stripe credit top-up (${formatTopupLabel(amountCents)})`,
           });
         }
       }
     }
+  } else if (type === "invoice.paid" && obj) {
+    const target = await resolveStripeUser(env, obj);
+    if (target) {
+      const customerId = typeof obj.customer === "string" ? obj.customer : (target.stripe_customer_id || "");
+      const subscriptionId = typeof obj.subscription === "string" ? obj.subscription : (target.stripe_subscription_id || "");
+      const plan = inferSubscriptionPlan(obj) || target.subscription_plan || "monthly";
+      const linePeriodEnd = normalizeEpochMs(obj.lines?.data?.[0]?.period?.end || obj.period_end);
+      const periodEnd = linePeriodEnd
+        || Number(target.subscription_period_end)
+        || (Date.now() + defaultPeriodMsForPlan(plan));
+      await saveUserSubscription(env, target, {
+        customerId,
+        subscriptionId,
+        plan,
+        status: "active",
+        periodEnd,
+      });
+    }
+  } else if (type === "customer.subscription.updated" && obj) {
+    const target = await resolveStripeUser(env, obj);
+    if (target) {
+      const customerId = typeof obj.customer === "string" ? obj.customer : (target.stripe_customer_id || "");
+      const subscriptionId = typeof obj.id === "string" ? obj.id : (target.stripe_subscription_id || "");
+      const plan = inferSubscriptionPlan(obj) || target.subscription_plan || "monthly";
+      const status = String(obj.status || target.subscription_status || "");
+      const periodEnd = normalizeEpochMs(obj.current_period_end) || Number(target.subscription_period_end) || 0;
+      await saveUserSubscription(env, target, {
+        customerId,
+        subscriptionId,
+        plan,
+        status,
+        periodEnd,
+      });
+    }
+  } else if (type === "customer.subscription.deleted" && obj) {
+    const target = await resolveStripeUser(env, obj);
+    if (target) {
+      const customerId = typeof obj.customer === "string" ? obj.customer : (target.stripe_customer_id || "");
+      const subscriptionId = typeof obj.id === "string" ? obj.id : (target.stripe_subscription_id || "");
+      const endedAt = normalizeEpochMs(obj.ended_at || obj.canceled_at || obj.current_period_end);
+      await saveUserSubscription(env, target, {
+        customerId,
+        subscriptionId,
+        plan: inferSubscriptionPlan(obj) || target.subscription_plan || "",
+        status: "canceled",
+        periodEnd: endedAt || Number(target.subscription_period_end) || 0,
+      });
+    }
   }
+
   return json({ received: true });
 }
 
 /** House/owner-only manual credit grant endpoint for promo or support credits. */
 export async function handleAdminGrantCredits(request, user, env) {
-  const csrf = assertSameOriginIfCookie(request, user);
+  const csrf = assertSameOriginIfCookie(request, user, env);
   if (csrf) return csrf;
   if (!isHouseUser(env, user)) {
     return apiError(403, "forbidden", "Admin access required.");

@@ -13,7 +13,7 @@
 use crate::clock;
 use crate::conversation_log::{AssistantPart, LOG_FILENAME, LogEntry, Origin, archive_session_path, list_archived_session_ids, parse_entry};
 use crate::env::Env;
-use crate::home::{DECISIONS_FILENAME, LANES_AUDIT_FILENAME, WORLD_DIRNAME, resolve_home_dir};
+use crate::home::{DECISION_OVERRIDES_FILENAME, DECISIONS_FILENAME, LANES_AUDIT_FILENAME, WORLD_DIRNAME, resolve_home_dir};
 use crate::private_file::{ensure_private_dir, read_state_text, read_text, write_json_atomic, write_text_atomic};
 use crate::text;
 use crate::xdg::{Base, base_dir};
@@ -1632,26 +1632,35 @@ fn scan_ghost_decisions(path: &Path, since_ms: i64) -> (usize, Vec<RepeatedDecis
 
 // ── Source 3: Override counts (Ghost lanes_audit + For you decision_audit) ──
 
-fn scan_ghost_lanes_audit(path: &Path, since_ms: i64) -> Result<(usize, usize), String> {
-    let Some(raw) = read_state_text(path).map_err(|e| format!("cannot read {}: {e}", path.display()))? else {
+fn scan_ghost_lanes_audit(path: &Path, overrides_path: &Path, since_ms: i64) -> Result<(usize, usize), String> {
+    let raw_audit = read_state_text(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let raw_overrides = read_state_text(overrides_path).map_err(|e| format!("cannot read {}: {e}", overrides_path.display()))?;
+    if raw_audit.is_none() && raw_overrides.is_none() {
         return Ok((0, 0));
-    };
+    }
     let mut total = 0usize;
     let mut overrides = 0usize;
-    for line in raw.lines() {
+    let mut seen_ids = HashSet::new();
+    let mut count_line = |line: &str, count_in_total: bool| {
         let line = line.trim();
         if line.is_empty() {
-            continue;
+            return;
         }
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
-            continue;
+            return;
         };
-        total += 1;
+        if count_in_total {
+            total += 1;
+        }
+        let id = obj.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
         let need_lane = obj.get("need_lane").and_then(Value::as_bool).unwrap_or(true);
         let need_route = obj.get("need_route").and_then(Value::as_bool).unwrap_or(true);
         let has_outcome = obj.get("outcome").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
         if !(need_lane || need_route) || !has_outcome {
-            continue;
+            return;
+        }
+        if !id.is_empty() && !seen_ids.insert(id.to_string()) {
+            return;
         }
         let eff_ts = obj
             .get("outcome_at")
@@ -1661,9 +1670,19 @@ fn scan_ghost_lanes_audit(path: &Path, since_ms: i64) -> Result<(usize, usize), 
         if let Some(ts) = eff_ts
             && ts < since_ms
         {
-            continue;
+            return;
         }
         overrides += 1;
+    };
+    if let Some(ref raw) = raw_audit {
+        for line in raw.lines() {
+            count_line(line, true);
+        }
+    }
+    if let Some(ref raw) = raw_overrides {
+        for line in raw.lines() {
+            count_line(line, false);
+        }
     }
     Ok((total, overrides))
 }
@@ -1672,7 +1691,7 @@ fn is_for_you_override(obj: &Map<String, Value>) -> bool {
     let Some(outcome) = obj.get("outcome").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) else {
         return false;
     };
-    if outcome == "undone" || outcome.starts_with("manual_") {
+    if matches!(outcome, "undone" | "snoozed" | "handled" | "ask_ghost" | "auto_done" | "urgent" | "not_urgent") || outcome.starts_with("manual_") {
         return true;
     }
     obj.get("kept").and_then(Value::as_bool) == Some(true) && outcome != "done"
@@ -1690,6 +1709,7 @@ fn scan_for_you_audit(data_dir: &Path, since_ms: i64) -> Result<(usize, usize), 
 
     let mut total = 0usize;
     let mut overrides = 0usize;
+    let mut seen_fps = HashSet::new();
     for line in &rows {
         let line = line.trim();
         if line.is_empty() {
@@ -1701,6 +1721,9 @@ fn scan_for_you_audit(data_dir: &Path, since_ms: i64) -> Result<(usize, usize), 
         total += 1;
         if !is_for_you_override(&obj) {
             continue;
+        }
+        if let Some(fp) = obj.get("fingerprint").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            seen_fps.insert(fp.to_string());
         }
         let eff_ts = obj
             .get("outcomeAt")
@@ -1714,6 +1737,36 @@ fn scan_for_you_audit(data_dir: &Path, since_ms: i64) -> Result<(usize, usize), 
         }
         overrides += 1;
     }
+
+    if let Ok(cols) = crate::archive_index::sqlite_table_columns(&db_path, "decision_overrides")
+        && !cols.is_empty()
+        && cols.iter().any(|c| c.eq_ignore_ascii_case("fingerprint"))
+        && cols.iter().any(|c| c.eq_ignore_ascii_case("outcome"))
+    {
+        let has_at = cols.iter().any(|c| c.eq_ignore_ascii_case("at"));
+        let sql = if has_at {
+            "SELECT fingerprint, outcome, CAST(at AS TEXT) FROM decision_overrides"
+        } else {
+            "SELECT fingerprint, outcome, NULL FROM decision_overrides"
+        };
+        if let Ok(ov_rows) = crate::archive_index::query_readonly_rows(&db_path, sql, 3) {
+            for r in ov_rows {
+                let fp = r.first().and_then(Option::as_deref).unwrap_or("").trim();
+                let outcome = r.get(1).and_then(Option::as_deref).unwrap_or("").trim();
+                if fp.is_empty() || outcome.is_empty() || !seen_fps.insert(fp.to_string()) {
+                    continue;
+                }
+                if let Some(ts_str) = r.get(2).and_then(Option::as_deref)
+                    && let Some(ts) = parse_timestamp_value(&Value::String(ts_str.to_string()))
+                    && ts < since_ms
+                {
+                    continue;
+                }
+                overrides += 1;
+            }
+        }
+    }
+
     Ok((total, overrides))
 }
 
@@ -2462,8 +2515,11 @@ pub fn run_learn(paths: &LearnPaths, options: &LearnOptions) -> Result<LearnRepo
             (0, 0)
         })
     };
-    let (ghost_lanes_total, ghost_lanes_overrides) =
-        counted(scan_ghost_lanes_audit(&paths.ghost_data_dir.join(LANES_AUDIT_FILENAME), effective_since_ms));
+    let (ghost_lanes_total, ghost_lanes_overrides) = counted(scan_ghost_lanes_audit(
+        &paths.ghost_data_dir.join(LANES_AUDIT_FILENAME),
+        &paths.ghost_data_dir.join(DECISION_OVERRIDES_FILENAME),
+        effective_since_ms,
+    ));
     let (for_you_total, for_you_overrides) = counted(scan_for_you_audit(&paths.for_you_data_dir, effective_since_ms));
     let pending_overrides_total = for_you_overrides + ghost_lanes_overrides;
     let audit = AuditSummary {

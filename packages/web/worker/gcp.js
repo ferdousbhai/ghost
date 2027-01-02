@@ -2,15 +2,19 @@
  * Ephemeral Google Cloud Compute Engine L4 GPU VM orchestration via REST API.
  * Uses pure Web Crypto RS256 Service Account JWT signing (zero npm dependencies).
  *
- * Tinker-style checkpointing & metering:
- * - Optional parent LoRA checkpoint is downloaded and merged into the base weights
- *   before training so weekly flywheel runs continue from the previous checkpoint.
- * - Reports exact tokenizer-counted `actualTokens` back to the Worker for settlement.
- * - Streams both quantized `.gguf` and compact `lora.tar.gz` checkpoint to R2.
+ * Ghost Decision 0.8B consolidation pipeline:
+ * - Trains a fresh `r=8, alpha=16` LoRA overlay against the locked upstream champion
+ *   (no parent_lora chain-merging).
+ * - Mixes user overrides (`<=20%` epoch cap) with the 6,700-row offline base replay
+ *   via `ghost-models/decision/build_hosted_dataset.py` (with `build_dataset.py` fallback).
+ * - Runs `train.py --epochs 3 --lora-only --gpu-eval --promote-gate`.
+ * - If `train.py` exits code `2` (failed `promote.py` safety/regression gate), reports
+ *   terminal status `"failed_gate"` and never uploads weights.
+ * - Uploads `ghost-decision-0.8b-lora.gguf` (~10.8 MiB) + `training_report.json`.
  * - The ephemeral VM receives zero GCP IAM permissions (`serviceAccounts: []`).
  */
 import { signGcpJwt } from "./crypto.js";
-import { GPU_TIERS, MODELS } from "./validate.js";
+import { DECISION_ARTIFACT_FILENAME, GPU_TIERS, MODELS } from "./validate.js";
 
 const COMPUTE_SCOPE = "https://www.googleapis.com/auth/compute";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -55,21 +59,16 @@ export function buildStartupScript({
   apiOrigin,
   runId,
   runToken,
-  targetModel,
-  baseModel,
-  quantization,
+  targetModel = "ghost-decision-0.8b",
   epochs = 3,
   hasShard = true,
-  hasParentCheckpoint = false,
 }) {
   const recipe = MODELS[targetModel];
   if (!recipe) throw new Error(`Unknown model recipe: ${targetModel}`);
-  const q = (quantization || recipe.defaultQuant).replace(/[^A-Za-z0-9_,-]/g, "");
   const repoUrl = recipe.repoUrl;
   const repoSubdir = String(recipe.repoSubdir || "").replace(/[^A-Za-z0-9._/-]/g, "");
-  const safeBase = String(baseModel || recipe.baseModel).replace(/[^A-Za-z0-9._/-]/g, "");
   const safeEpochs = Math.max(1, Math.min(5, Math.round(Number(epochs) || 3)));
-  const isDecision = targetModel === "ghost-decision-0.8b";
+  const artifactFilename = recipe.artifactFilename || DECISION_ARTIFACT_FILENAME;
 
   return `#!/usr/bin/env bash
 set -euo pipefail
@@ -80,12 +79,10 @@ exec > >(tee -a "$LOG") 2>&1
 API_ORIGIN=${JSON.stringify(apiOrigin)}
 RUN_ID=${JSON.stringify(runId)}
 RUN_TOKEN=${JSON.stringify(runToken)}
-TARGET_MODEL=${JSON.stringify(targetModel)}
-BASE_MODEL=${JSON.stringify(safeBase)}
-QUANT=${JSON.stringify(q)}
+TARGET_MODEL=${JSON.stringify(recipe.id)}
+ARTIFACT_FILENAME=${JSON.stringify(artifactFilename)}
 EPOCHS=${safeEpochs}
 HAS_SHARD=${hasShard ? "1" : "0"}
-HAS_PARENT=${hasParentCheckpoint ? "1" : "0"}
 REPO_URL=${JSON.stringify(repoUrl)}
 REPO_SUBDIR=${JSON.stringify(repoSubdir)}
 WORK="/opt/summonghost-run"
@@ -120,152 +117,81 @@ on_exit() {
   if [[ "$DONE" -eq 0 ]]; then
     local tail_err
     tail_err="$(tail -n 30 "$LOG" 2>/dev/null || true)"
-    report "failed" 0 "Training stopped with exit code $rc" "$tail_err"
+    report "failed" 0 "Consolidation stopped with exit code $rc" "$tail_err"
   fi
 }
 trap on_exit EXIT
 
-report "provisioning" 5 "VM booted; verifying L4 GPU and Python environment"
+report "provisioning" 5 "Preparing isolated environment"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader || true
 command -v cmake >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build build-essential libcurl4-openssl-dev)
 PIP_BREAK_SYSTEM_PACKAGES=1 python3 -m pip install -q --upgrade 'transformers>=5.17' 'jinja2>=3.1.6' peft accelerate safetensors sentencepiece gguf huggingface-hub tokenizers
 
-report "provisioning" 12 "Cloning training recipe"
+report "provisioning" 14 "Fetching Ghost Decision 0.8B recipe"
 git clone --depth 1 "$REPO_URL" "$WORK/repo"
 
 if [[ "$HAS_SHARD" -eq 1 ]]; then
-  report "provisioning" 18 "Downloading validated training shard"
+  report "provisioning" 20 "Fetching override batch"
   curl -fsSL -H "Authorization: Bearer $RUN_TOKEN" \
     "$API_ORIGIN/api/training/runs/$RUN_ID/shard" \
     -o "$WORK/custom_shard.jsonl"
 fi
 
-EFFECTIVE_BASE="$BASE_MODEL"
-if [[ "$HAS_PARENT" -eq 1 ]]; then
-  report "provisioning" 22 "Downloading parent LoRA checkpoint to resume from"
-  mkdir -p "$WORK/parent_lora" "$WORK/merged_base"
-  curl -fsSL -H "Authorization: Bearer $RUN_TOKEN" \
-    "$API_ORIGIN/api/training/runs/$RUN_ID/parent-checkpoint" \
-    -o "$WORK/parent_lora.tar.gz"
-  tar -xzf "$WORK/parent_lora.tar.gz" -C "$WORK/parent_lora"
-  python3 - "$BASE_MODEL" "$WORK/parent_lora" "$WORK/merged_base" <<'PY'
-import pathlib, sys, torch, transformers
-from peft import PeftModel
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
-base_id, lora_root, out_dir = sys.argv[1:4]
-adapters = list(pathlib.Path(lora_root).rglob("adapter_config.json"))
-if not adapters:
-    raise RuntimeError("Parent checkpoint archive missing adapter_config.json")
-lora_dir = str(adapters[0].parent)
-tok = AutoTokenizer.from_pretrained(base_id)
-cfg = AutoConfig.from_pretrained(base_id)
-archs = list(getattr(cfg, "architectures", None) or [])
-is_mm = any("ConditionalGeneration" in a for a in archs) or hasattr(cfg, "vision_config") or hasattr(cfg, "audio_config")
-loader = AutoModelForCausalLM
-if is_mm:
-    for attr in ("AutoModelForMultimodalLM", "AutoModelForImageTextToText"):
-        if hasattr(transformers, attr):
-            loader = getattr(transformers, attr)
-            break
-model = loader.from_pretrained(base_id, dtype=torch.bfloat16, device_map="cpu", use_kernels=False)
-model = PeftModel.from_pretrained(model, lora_dir).merge_and_unload()
-model.save_pretrained(out_dir, safe_serialization=True)
-tok.save_pretrained(out_dir)
-PY
-  EFFECTIVE_BASE="$WORK/merged_base"
+report "training" 28 "Building offline base replay + override dataset"
+if [[ -f "$RECIPE_DIR/build_hosted_dataset.py" ]]; then
+  python3 "$RECIPE_DIR/build_hosted_dataset.py" \
+    --extra-shard "$WORK/custom_shard.jsonl" \
+    --out-dir "$WORK/data"
+else
+  python3 "$RECIPE_DIR/build_dataset.py" \
+    --offline-distilled \
+    --extra-shard "$WORK/custom_shard.jsonl" \
+    --out-dir "$WORK/data"
 fi
 
-report "training" 28 "Splitting dataset and metering exact training tokens"
-ACTUAL_TOKENS="$(python3 - "$WORK/custom_shard.jsonl" "$WORK/data" "$EFFECTIVE_BASE" "$EPOCHS" <<'PY'
-import json, pathlib, random, sys
-from transformers import AutoTokenizer
-src, out_dir, base_id, epochs = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3], int(sys.argv[4])
-out_dir.mkdir(parents=True, exist_ok=True)
-rows = [ln.strip() for ln in src.read_text().splitlines() if ln.strip()]
-rng = random.Random(42)
-rng.shuffle(rows)
-n_val = max(2, len(rows) // 10)
-val_rows, tr_rows = rows[:n_val], rows[n_val:]
-(out_dir / "val.jsonl").write_text("\\n".join(val_rows) + "\\n")
-(out_dir / "train.jsonl").write_text("\\n".join(tr_rows) + "\\n")
-tok = AutoTokenizer.from_pretrained(base_id)
-total = 0
-for ln in tr_rows:
-    obj = json.loads(ln)
-    if isinstance(obj.get("messages"), list):
-        txt = "\\n".join(str(m.get("content", "")) for m in obj["messages"] if isinstance(m, dict))
-    else:
-        txt = json.dumps(obj, ensure_ascii=False)
-    total += len(tok.encode(txt, add_special_tokens=False))
-print(max(1000, total * epochs))
-PY
-)"
-
-if [[ "${isDecision ? "1" : "0"}" -eq 1 ]]; then
-  report "training" 38 "Fine-tuning Ghost Decision 0.8B ($ACTUAL_TOKENS train tokens)"
-  PYTORCH_ALLOC_CONF=expandable_segments:True PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$RECIPE_DIR/train.py" \
-    --base-repo "$EFFECTIVE_BASE" \
+report "training" 40 "Training fresh r=8, alpha=16 adapter and running safety gate"
+TRAIN_RC=0
+PYTORCH_ALLOC_CONF=expandable_segments:True PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+  python3 -u "$RECIPE_DIR/train.py" \
     --work-dir "$RECIPE_DIR" \
     --data-dir "$WORK/data" \
     --out-dir "$WORK/out" \
-    --epochs "$EPOCHS"
-  GGUF="$(find "$WORK/out" -maxdepth 2 -name '*Q8_0*.gguf' | head -n 1)"
-  LORA_TGZ="$(find "$WORK/out" -maxdepth 2 -name '*lora*.tar.gz' | head -n 1 || true)"
-  REPORT_JSON="$(find "$WORK/out" -maxdepth 2 -name '*report*.json' | head -n 1 || true)"
-else
-  report "training" 38 "Fine-tuning $TARGET_MODEL LoRA ($ACTUAL_TOKENS train tokens)"
-  PYTORCH_ALLOC_CONF=expandable_segments:True PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python3 -u "$RECIPE_DIR/train.py" \
-    --base-model "$EFFECTIVE_BASE" \
-    --slug "$TARGET_MODEL" \
-    --work-dir "$WORK/work" \
-    --data-dir "$WORK/data" \
-    --out-dir "$WORK/out" \
     --epochs "$EPOCHS" \
-    --quants "$QUANT" \
-    --skip-gguf \
-    --skip-baseline-eval
-  report "training" 74 "Exporting $TARGET_MODEL GGUF ($QUANT) in isolated process"
-  python3 -u "$RECIPE_DIR/train.py" \
-    --base-model "$EFFECTIVE_BASE" \
-    --slug "$TARGET_MODEL" \
-    --work-dir "$WORK/work" \
-    --data-dir "$WORK/data" \
-    --out-dir "$WORK/out" \
-    --quants "$QUANT" \
-    --export-mmproj \
-    --export-only
-  GGUF="$(find "$WORK/out" -maxdepth 2 -name "${targetModel}-${q}.gguf" | head -n 1)"
-  if [[ -z "$GGUF" ]]; then
-    GGUF="$(find "$WORK/out" -maxdepth 2 -name '*.gguf' ! -name 'mmproj-*' | head -n 1)"
-  fi
-  LORA_TGZ="$(find "$WORK/out" -maxdepth 2 -name '*lora*.tar.gz' | head -n 1 || true)"
-  REPORT_JSON="$WORK/out/training_report.json"
+    --lora-only \
+    --gpu-eval \
+    --promote-gate || TRAIN_RC=$?
+
+REPORT_JSON="$WORK/out/training_report.json"
+if [[ ! -f "$REPORT_JSON" ]]; then
+  REPORT_JSON="$(find "$WORK/out" -maxdepth 2 -name '*report*.json' | head -n 1 || true)"
 fi
 
-[[ -n "\${GGUF:-}" && -s "$GGUF" ]] || { echo "No output GGUF produced" >&2; exit 1; }
+if [[ "$TRAIN_RC" -eq 2 ]]; then
+  DONE=1
+  report "failed_gate" 100 "Candidate update did not pass safety and regression gate" "Promotion gate exited with code 2" "\${REPORT_JSON:-}"
+  exit 0
+elif [[ "$TRAIN_RC" -ne 0 ]]; then
+  exit "$TRAIN_RC"
+fi
+
+GGUF="$WORK/out/$ARTIFACT_FILENAME"
+if [[ ! -s "$GGUF" ]]; then
+  GGUF="$(find "$WORK/out" -maxdepth 2 -name '*lora*.gguf' | head -n 1 || true)"
+fi
+[[ -n "\${GGUF:-}" && -s "$GGUF" ]] || { echo "No ghost-decision-0.8b-lora.gguf produced" >&2; exit 1; }
 SHA="$(sha256sum "$GGUF" | awk '{print $1}')"
-FNAME="$(basename "$GGUF")"
 
-if [[ -n "\${LORA_TGZ:-}" && -s "$LORA_TGZ" ]]; then
-  report "uploading" 84 "Saving LoRA checkpoint to Cloudflare R2"
-  curl -fsS -X PUT \
-    -H "Authorization: Bearer $RUN_TOKEN" \
-    -H "Content-Type: application/gzip" \
-    --upload-file "$LORA_TGZ" \
-    "$API_ORIGIN/api/training/runs/$RUN_ID/checkpoint" >/dev/null || true
-fi
-
-report "uploading" 90 "Uploading $FNAME to Cloudflare R2"
+report "uploading" 90 "Uploading verified $ARTIFACT_FILENAME"
 curl -fsS -X PUT \
   -H "Authorization: Bearer $RUN_TOKEN" \
   -H "Content-Type: application/octet-stream" \
-  -H "X-Artifact-Filename: $FNAME" \
+  -H "X-Artifact-Filename: $ARTIFACT_FILENAME" \
   -H "X-Artifact-Sha256: $SHA" \
   --upload-file "$GGUF" \
   "$API_ORIGIN/api/training/runs/$RUN_ID/artifact" >/dev/null
 
 DONE=1
-report "succeeded" 100 "Training complete; GGUF and LoRA checkpoint ready" "" "\${REPORT_JSON:-}"
+report "succeeded" 100 "Verified memory update ready" "" "\${REPORT_JSON:-}"
 `;
 }
 
@@ -282,7 +208,7 @@ export async function launchTrainingVm(env, spec, fetchImpl = fetch) {
     onHostMaintenance: "TERMINATE",
     automaticRestart: false,
     provisioningModel: tier.spot ? "SPOT" : "STANDARD",
-    maxRunDuration: { seconds: "10800" },
+    maxRunDuration: { seconds: "7200" },
   };
   if (tier.spot) {
     scheduling.instanceTerminationAction = "DELETE";

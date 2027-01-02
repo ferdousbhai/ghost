@@ -62,12 +62,40 @@ self.addEventListener("fetch", (event) => {
 const TAILNET_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\.ts\.net(?::\d{1,5})?$/;
 
 /**
- * An alert as it is shown: `{ title, body, url }` from one of the owner's
- * machines, its link restricted strictly to `/` or `/#/<tailnet-host>` on this
- * origin (never `#add=` or arbitrary paths). The tag is the machine the link
- * names, so a machine's newer alert replaces its own older one.
+ * An alert as it is shown:
+ * - Immediate For you interrupts (`kind === "for-you-immediate"`, e.g. courier
+ *   at the door or meeting in 10 minutes) open `/#for-you` with
+ *   `tag: "for-you-immediate:<id>"`, `renotify: true`, `requireInteraction: true`.
+ * - Turn-completion alerts (`{ title, body, url }`) restrict their link strictly
+ *   to `/` or `/#/<tailnet-host>` on this origin (never `#add=` or arbitrary paths)
+ *   and tag by machine so newer alerts replace older ones from the same machine.
  */
 function shown(alert, origin) {
+  if (alert?.kind === "for-you-immediate") {
+    const rawFrom = typeof alert.from === "string" ? alert.from.trim() : "";
+    const rawTitle = typeof alert.title === "string" ? alert.title.trim() : "";
+    const rawSource = typeof alert.source === "string" ? alert.source.trim() : "";
+    let title = "For you";
+    if (rawFrom && rawTitle && !rawTitle.toLowerCase().startsWith(rawFrom.toLowerCase())) {
+      title = `${rawFrom} · ${rawTitle}`;
+    } else if (rawTitle) {
+      title = rawTitle;
+    } else if (rawFrom) {
+      title = rawFrom;
+    } else if (rawSource) {
+      title = `For you · ${rawSource}`;
+    }
+    const body = String(alert.body ?? alert.line ?? "").trim();
+    const id = typeof alert.id === "string" ? alert.id.trim() : "";
+    return {
+      title,
+      body,
+      url: origin + "/#for-you",
+      tag: "for-you-immediate:" + id,
+      renotify: true,
+      requireInteraction: true,
+    };
+  }
   let host = "";
   let url = origin + "/";
   if (typeof alert?.url === "string") {
@@ -96,14 +124,18 @@ function samePage(a, b) {
   }
 }
 
-// A ghost finished a turn. The chat the owner is looking at needs no alert.
+// A ghost finished a turn, or For you raised an immediate time-critical interrupt.
 self.addEventListener("push", (event) => {
   let alert = {};
   try { alert = event.data.json(); } catch {}
-  const { title, body, url, tag } = shown(alert, self.location.origin);
+  const { title, body, url, tag, renotify, requireInteraction } = shown(alert, self.location.origin);
+  const immediate = alert?.kind === "for-you-immediate";
   event.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((open) => {
-    if (open.some((client) => client.focused && samePage(client.url, url))) return;
-    return self.registration.showNotification(title, { body, tag, icon: "/icons/icon-192.png", badge: "/icons/icon-192.png", data: { url } });
+    if (!immediate && open.some((client) => client.focused && samePage(client.url, url))) return;
+    const opts = { body, tag, icon: "/icons/icon-192.png", badge: "/icons/icon-192.png", data: { url } };
+    if (renotify) opts.renotify = true;
+    if (requireInteraction) opts.requireInteraction = true;
+    return self.registration.showNotification(title, opts);
   }));
 });
 

@@ -1,9 +1,9 @@
 /**
- * Tinker-style API keys (`sg_live_...`) so local Ghost / for-you / training
- * scripts can authenticate to SummonGhost without browser cookies.
+ * API keys (`sg_live_...`) so local `for-you learn` and `ghost learn` CLIs
+ * can authenticate to SummonGhost without browser cookies.
  * Keys are stored as SHA-256 hashes only; raw keys are returned once on creation.
  */
-import { apiError, assertSameOriginIfCookie, json } from "./auth.js";
+import { apiError, assertSameOriginIfCookie, json, mapUserRow } from "./auth.js";
 import { randomHex, randomToken, sha256Hex } from "./crypto.js";
 
 const MAX_KEYS_PER_USER = 10;
@@ -16,7 +16,7 @@ export async function getApiKeyUser(request, env, now = Date.now()) {
   if (!match) return null;
   const keyHash = await sha256Hex(match[1]);
   const row = await env.DB.prepare(
-    `SELECT k.id AS key_id, u.id, u.email, u.name, u.credit_cents
+    `SELECT k.id AS key_id, u.*
      FROM api_keys k
      JOIN users u ON u.id = k.user_id
      WHERE k.key_hash = ?1`,
@@ -26,13 +26,7 @@ export async function getApiKeyUser(request, env, now = Date.now()) {
     .bind(now, row.key_id)
     .run()
     .catch(() => {});
-  return {
-    id: row.id,
-    email: row.email,
-    name: row.name || "",
-    creditCents: Number(row.credit_cents) || 0,
-    authMethod: "api_key",
-  };
+  return mapUserRow(row, "api_key");
 }
 
 export async function handleListKeys(user, env) {
@@ -50,7 +44,7 @@ export async function handleListKeys(user, env) {
 }
 
 export async function handleCreateKey(request, user, env) {
-  const csrf = assertSameOriginIfCookie(request, user);
+  const csrf = assertSameOriginIfCookie(request, user, env);
   if (csrf) return csrf;
   let body = {};
   try { body = await request.json(); } catch {}
@@ -80,7 +74,7 @@ export async function handleCreateKey(request, user, env) {
 }
 
 export async function handleDeleteKey(keyId, request, user, env) {
-  const csrf = assertSameOriginIfCookie(request, user);
+  const csrf = assertSameOriginIfCookie(request, user, env);
   if (csrf) return csrf;
   const res = await env.DB.prepare(
     "DELETE FROM api_keys WHERE id = ?1 AND user_id = ?2",

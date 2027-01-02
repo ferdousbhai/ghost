@@ -1,15 +1,21 @@
 /**
- * Shared validation for tailnet hostnames, training recipes, 90%-margin
- * token pricing quotes, and uploaded shards.
+ * Shared validation for tailnet hostnames, Ghost Decision 0.8B memory
+ * consolidation shards, outcome-gated billing, and account memory summaries.
  */
 
 export const MAX_MACHINES = 64;
 export const MAX_FORGOTTEN = 128;
 export const MAX_SHARD_BYTES = 15 * 1024 * 1024;
 export const MAX_SHARD_ROWS = 20000;
-export const MAX_ARTIFACT_BYTES = 8 * 1024 * 1024 * 1024;
+export const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
 export const MAX_CHECKPOINT_BYTES = 1024 * 1024 * 1024;
-export const VM_BOOT_FEE_CENTS = 25;
+
+export const LOCKED_BASE_REVISION = "538d9c86bae4a89ed9b413226da9ce9cedd714b6";
+export const DECISION_ARTIFACT_FILENAME = "ghost-decision-0.8b-lora.gguf";
+export const FIRST_AWAKENING_MIN_ROWS = 25;
+export const CREDIT_RUN_PRICE_CENTS = 150;
+export const MAX_SUBSCRIPTION_RUNS_PER_30D = 8;
+export const MAX_RETAINED_ARTIFACTS_PER_USER = 10;
 
 export const ALLOWED_GCP_ZONES = [
   "asia-southeast1-a",
@@ -26,7 +32,25 @@ export const ALLOWED_GCP_ZONES = [
   "europe-west4-b",
 ];
 
-/** Custom prepaid credit top-up bounds ($5-$500) and quick-fill presets for Stripe Checkout. */
+/** Subscription plans for For you memory ($5/month or $49/year). */
+export const SUBSCRIPTION_PLANS = {
+  monthly: {
+    id: "monthly",
+    amountCents: 500,
+    interval: "month",
+    productName: "For you memory (Monthly)",
+    label: "$5/month",
+  },
+  annual: {
+    id: "annual",
+    amountCents: 4900,
+    interval: "year",
+    productName: "For you memory (Annual)",
+    label: "$49/year",
+  },
+};
+
+/** Legacy prepaid credit top-up bounds ($5-$500) kept for existing credit callers. */
 export const MIN_TOPUP_CENTS = 500;
 export const MAX_TOPUP_CENTS = 50000;
 export const QUICK_TOPUP_DOLLARS = [5, 20, 50];
@@ -90,77 +114,63 @@ export function parseTopupCents(body) {
 }
 
 /**
- * Per-1M train token rates calibrated for >=90% gross margin over ephemeral
- * GCP L4 Spot/Standard compute + 30-day R2 artifact/checkpoint storage.
+ * Hosted per-customer weight consolidation targets ONLY `ghost-decision-0.8b`.
+ * `ghost-agent-e2b` stays 100% general/upstream.
  */
 export const MODELS = {
   "ghost-decision-0.8b": {
     id: "ghost-decision-0.8b",
     name: "Ghost Decision 0.8B",
-    summary: "CPU triage, lane routing, privacy split, and tool veto (~774 MiB Q8_0).",
+    summary: "Local CPU triage, lane routing, privacy split, and tool veto.",
     baseModel: "labqoat/qev-0.8b",
+    baseRevision: LOCKED_BASE_REVISION,
+    artifactFilename: DECISION_ARTIFACT_FILENAME,
     repoUrl: "https://github.com/ferdousbhai/ghost-models.git",
     repoSubdir: "decision",
     defaultQuant: "Q8_0",
-    allowedQuants: ["Q8_0"],
-    rateCentsPerM: 150,
-    minCents: 150,
-    estMinutes: 18,
-    installHint: "mv <file.gguf> ~/.local/share/ghost/decision/ghost-decision-0.8b-Q8_0.gguf && systemctl --user restart ghost-decision.service",
-  },
-  "ghost-agent-e2b": {
-    id: "ghost-agent-e2b",
-    name: "Ghost Agent E2B (Gemma 4)",
-    summary: "Multimodal 3-tool local assistant (~3.17 GiB Q4_K_M + frozen mmproj; 3.11 GiB LiteRT-LM on macOS ANE).",
-    baseModel: "google/gemma-4-E2B-it",
-    repoUrl: "https://github.com/ferdousbhai/ghost-models.git",
-    repoSubdir: "agent",
-    defaultQuant: "Q4_K_M",
-    allowedQuants: ["Q4_K_M", "Q4_0"],
-    rateCentsPerM: 350,
-    minCents: 350,
-    estMinutes: 40,
-    installHint: "mkdir -p ~/.local/share/ghost/models && mv <file.gguf> ~/.local/share/ghost/models/",
+    allowedQuants: ["Q8_0", "F16"],
+    creditPriceCents: CREDIT_RUN_PRICE_CENTS,
+    rateCentsPerM: CREDIT_RUN_PRICE_CENTS,
+    minCents: CREDIT_RUN_PRICE_CENTS,
+    estMinutes: 12,
+    installHint: "for-you learn --now   # or: ghost learn --now",
   },
 };
 
 export const GPU_TIERS = {
-  "l4-spot": { id: "l4-spot", label: "GCP L4 Spot (1x rate)", spot: true, multiplier: 1.0 },
-  "l4-standard": { id: "l4-standard", label: "GCP L4 Dedicated (1.5x rate)", spot: false, multiplier: 1.5 },
+  "l4-spot": { id: "l4-spot", label: "GCP L4 Spot", spot: true, multiplier: 1.0 },
+  "l4-standard": { id: "l4-standard", label: "GCP L4 Dedicated", spot: false, multiplier: 1.0 },
 };
 
-/** Computes Tinker-style token quote and upfront credit reservation in integer USD cents. */
-export function estimateRunQuote({ targetModel, gpuTier = "l4-spot", shardBytes = 0, epochs = 3 }) {
+/** Flat $1.50 (150 cents) fallback credit reservation for legacy credit-backed runs. */
+export function estimateRunQuote({ targetModel, shardBytes = 0, epochs = 3 }) {
   const recipe = MODELS[targetModel];
   if (!recipe) throw new Error(`Unknown model: ${targetModel}`);
-  const tier = GPU_TIERS[gpuTier] || GPU_TIERS["l4-spot"];
   const clampedEpochs = Math.max(1, Math.min(5, Math.round(Number(epochs) || 3)));
   const bytes = Math.max(0, Math.floor(Number(shardBytes) || 0));
-  // ~4 UTF-8 bytes per token on English/JSONL ChatML; includes 1.15x safety margin for tokenizer overhead.
   const estimatedTokens = Math.max(1000, Math.ceil((bytes / 4) * 1.15) * clampedEpochs);
-  const rateCentsPerM = Math.round(recipe.rateCentsPerM * tier.multiplier);
-  const minCents = Math.round(recipe.minCents * tier.multiplier);
-  const tokenCents = Math.ceil((estimatedTokens / 1_000_000) * rateCentsPerM);
-  const reservedCents = Math.max(minCents, tokenCents);
-  return { epochs: clampedEpochs, estimatedTokens, rateCentsPerM, minCents, reservedCents };
+  return {
+    epochs: clampedEpochs,
+    estimatedTokens,
+    rateCentsPerM: recipe.creditPriceCents,
+    minCents: recipe.creditPriceCents,
+    reservedCents: recipe.creditPriceCents,
+  };
 }
 
 /**
- * Computes final settled charge (always <= reservedCents).
- * - Launch failure before boot or GCP Spot preemption: $0 (100% refunded).
- * - User cancel or user-data failure after VM booted: covers actual tokens trained, min $0.25 boot fee.
- * - Succeeded run: actual tokens billed at quoted rate (at least model minCents, capped at reservedCents).
+ * Outcome-gated settlement for legacy prepaid credit runs:
+ * - Charges flat $1.50 (150 cents) ONLY when `outcome === "succeeded"`.
+ * - Charges $0 (100% refund) on `failed`, `failed_gate`, `preempted`, `launch_failed`, or `cancelled`.
  */
-export function computeFinalCharge({ actualTokens = 0, rateCentsPerM = 0, minCents = 0, reservedCents = 0, outcome, vmBooted = false }) {
-  if (reservedCents <= 0) return 0;
-  if (outcome === "launch_failed" || outcome === "preempted") return 0;
-  const tok = Math.max(0, Math.floor(Number(actualTokens) || 0));
-  const tokenCents = tok > 0 ? Math.ceil((tok / 1_000_000) * rateCentsPerM) : 0;
+export function computeFinalCharge({ minCents = CREDIT_RUN_PRICE_CENTS, reservedCents = 0, outcome }) {
+  const reserved = Math.max(0, Math.floor(Number(reservedCents) || 0));
+  if (reserved <= 0) return 0;
   if (outcome === "succeeded") {
-    return Math.min(reservedCents, Math.max(minCents, tokenCents));
+    const target = Math.max(0, Math.floor(Number(minCents) || CREDIT_RUN_PRICE_CENTS));
+    return Math.min(reserved, target || CREDIT_RUN_PRICE_CENTS);
   }
-  if (!vmBooted) return 0;
-  return Math.min(reservedCents, Math.max(VM_BOOT_FEE_CENTS, tokenCents));
+  return 0;
 }
 
 /** Exact same 4+ label .ts.net[:port] normalization as public/js/net.js. */
@@ -221,23 +231,52 @@ const SECRET_PATTERNS = [
   { name: "private key block", re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
   { name: "Google API key", re: /\bAIza[0-9A-Za-z_-]{35,}\b/ },
   { name: "OpenAI/Anthropic key", re: /\bsk-(?:proj-|ant-)?[0-9A-Za-z_-]{20,}\b/ },
-  { name: "GitHub token", re: /\bgh[pousr]_[0-9A-Za-z]{30,}\b/ },
+  { name: "Stripe secret key", re: /\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b/ },
+  { name: "SummonGhost API key", re: /\bsg_live_[0-9A-Za-z_-]{16,}\b/ },
+  { name: "GitHub token", re: /\b(?:gh[pousr]_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{22,})\b/ },
   { name: "AWS access key", re: /\bAKIA[0-9A-Z]{16}\b/ },
   { name: "Slack token", re: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/ },
-  { name: "US SSN", re: /\b\d{3}-\d{2}-\d{4}\b/ },
 ];
 
-const EMAIL_RE = /\b[a-zA-Z0-9._%+-]+@([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b/g;
-const SAFE_EMAIL_DOMAINS = new Set([
-  "example.com",
-  "example.org",
-  "example.net",
-  "test.example",
-  "local.test",
-]);
+const FOR_YOU_TASKS = new Set(["ambient", "relevance", "dedup", "tool_veto"]);
 
-/** Validates UTF-8 JSONL shard format and blocks obvious unredacted keys or personal emails. */
-export function validateTrainingShard(text, targetModel) {
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonEmptyPlainObject(value) {
+  return isPlainObject(value) && Object.keys(value).length >= 1;
+}
+
+function isValidDecisionState(value) {
+  if (typeof value === "string") return value.trim().length > 0;
+  return isPlainObject(value);
+}
+
+function stableJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(value[k])}`).join(",")}}`;
+}
+
+/**
+ * Validates UTF-8 JSONL shard format for `ghost-decision-0.8b`:
+ * - Blocks raw credentials/API keys/private keys (allows real email domains).
+ * - Accepts ONLY valid `ghost-decision-0.8b` rows:
+ *   (a) Canonical System One rows: `{ state (string|object), questions (non-empty dict), targets (non-empty dict) }`
+ *   (b) `for-you` override rows: `task|track in {ambient,relevance,dedup,tool_veto}` with `{ state, targets }`
+ *   (c) `ghost` lanes rows: `task|track === "lanes"` with `{ prompt (string), candidates (Array), targets }`
+ * - Rejects ChatML `messages`-only agent rows and `Array` `questions`.
+ * - Counts `distinctRows` by unique `id`/`fingerprint` AND canonical content signature.
+ */
+export function validateTrainingShard(text, targetModel = "ghost-decision-0.8b") {
+  if (targetModel && !MODELS[targetModel]) {
+    return {
+      ok: false,
+      error: `Unsupported targetModel "${targetModel}". Only ghost-decision-0.8b is supported.`,
+    };
+  }
   const bytes = new TextEncoder().encode(text).byteLength;
   if (bytes === 0) return { ok: false, error: "Shard file is empty." };
   if (bytes > MAX_SHARD_BYTES) {
@@ -245,6 +284,10 @@ export function validateTrainingShard(text, targetModel) {
   }
   const lines = String(text).split(/\r?\n/);
   let rows = 0;
+  let distinctRows = 0;
+  const seenIds = new Set();
+  const seenContent = new Set();
+
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i].trim();
     if (!raw) continue;
@@ -258,48 +301,122 @@ export function validateTrainingShard(text, targetModel) {
     } catch {
       return { ok: false, error: `Line ${i + 1}: invalid JSON.` };
     }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    if (!isPlainObject(parsed)) {
       return { ok: false, error: `Line ${i + 1}: each JSONL row must be an object.` };
     }
-    if (String(targetModel || "").startsWith("ghost-agent")) {
-      if (!Array.isArray(parsed.messages) || parsed.messages.length < 2) {
-        return { ok: false, error: `Line ${i + 1}: ghost-agent rows need a "messages" array with at least 2 turns.` };
-      }
-      const hasAssistant = parsed.messages.some((m) => m && m.role === "assistant");
-      if (!hasAssistant) {
-        return { ok: false, error: `Line ${i + 1}: "messages" must include at least one assistant turn.` };
-      }
-    } else {
-      const okDecision = (typeof parsed.state === "string" && Array.isArray(parsed.questions) && parsed.targets && typeof parsed.targets === "object")
-        || Array.isArray(parsed.messages)
-        || (typeof parsed.prompt === "string" && parsed.prompt.length > 0)
-        || (typeof parsed.input === "string" && parsed.input.length > 0);
-      if (!okDecision) {
-        return { ok: false, error: `Line ${i + 1}: ghost-decision rows need {state, questions, targets} (from ghost-decision) or "messages"/"prompt".` };
-      }
-    }
+
     for (const pat of SECRET_PATTERNS) {
       if (pat.re.test(raw)) {
         return { ok: false, error: `Line ${i + 1}: blocked potential ${pat.name}. Scrub secrets before uploading.` };
       }
     }
-    EMAIL_RE.lastIndex = 0;
-    let m;
-    while ((m = EMAIL_RE.exec(raw)) !== null) {
-      const domain = m[1].toLowerCase();
-      if (!SAFE_EMAIL_DOMAINS.has(domain) && !domain.endsWith(".example") && !domain.endsWith(".example.com")) {
-        return {
-          ok: false,
-          error: `Line ${i + 1}: blocked non-synthetic email domain (${domain}). Replace personal emails with @example.com first.`,
-        };
-      }
+
+    if (parsed.questions !== undefined && !isNonEmptyPlainObject(parsed.questions)) {
+      return {
+        ok: false,
+        error: `Line ${i + 1}: "questions" must be a non-empty JSON object (not an Array).`,
+      };
+    }
+
+    const hasTargets = isNonEmptyPlainObject(parsed.targets);
+    const taskOrTrack = String(parsed.task || parsed.track || "");
+
+    const isCanonical = isValidDecisionState(parsed.state)
+      && isNonEmptyPlainObject(parsed.questions)
+      && hasTargets;
+    const isForYouOverride = FOR_YOU_TASKS.has(taskOrTrack)
+      && isValidDecisionState(parsed.state)
+      && hasTargets;
+    const isLanesOverride = taskOrTrack === "lanes"
+      && typeof parsed.prompt === "string"
+      && parsed.prompt.trim().length > 0
+      && Array.isArray(parsed.candidates)
+      && hasTargets;
+
+    if (!isCanonical && !isForYouOverride && !isLanesOverride) {
+      return {
+        ok: false,
+        error: `Line ${i + 1}: invalid ghost-decision-0.8b row (expected canonical {state, questions, targets}, for-you override {task, state, targets}, or lanes override {task:"lanes", prompt, candidates, targets}).`,
+      };
+    }
+
+    const rawId = typeof parsed.id === "string" && parsed.id.trim()
+      ? parsed.id.trim()
+      : (typeof parsed.fingerprint === "string" && parsed.fingerprint.trim()
+        ? parsed.fingerprint.trim()
+        : (typeof parsed.source_id === "string" && parsed.source_id.trim() ? parsed.source_id.trim() : ""));
+    const contentSig = stableJson({
+      track: taskOrTrack,
+      state: parsed.state ?? null,
+      prompt: parsed.prompt ?? null,
+      candidates: parsed.candidates ?? null,
+      targets: parsed.targets,
+    });
+
+    const dupId = rawId !== "" && seenIds.has(rawId);
+    const dupContent = seenContent.has(contentSig);
+    if (rawId !== "") seenIds.add(rawId);
+    seenContent.add(contentSig);
+    if (!dupId && !dupContent) {
+      distinctRows++;
     }
   }
+
   if (rows === 0) return { ok: false, error: "Shard contains no JSONL rows." };
-  return { ok: true, rows, bytes };
+  return { ok: true, rows, distinctRows, bytes };
 }
 
-export function sanitizeFilename(name, fallback = "model.gguf", ext = ".gguf") {
+/** Normalizes and merges a device-reported `For you memory` summary object. */
+export function sanitizeMemorySummary(incoming, previous = {}) {
+  const prev = isPlainObject(previous) ? previous : {};
+  const src = isPlainObject(incoming) ? incoming : {};
+
+  const nonNegIntOr = (val, fallback) => {
+    if (val === undefined) return fallback;
+    if (val === null) return null;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return Math.min(1_000_000, Math.floor(n));
+  };
+
+  let lastUpdatedAt = typeof prev.lastUpdatedAt === "number" && prev.lastUpdatedAt >= 0 ? prev.lastUpdatedAt : 0;
+  if (src.lastUpdatedAt !== undefined) {
+    if (typeof src.lastUpdatedAt === "number" && Number.isFinite(src.lastUpdatedAt) && src.lastUpdatedAt >= 0) {
+      lastUpdatedAt = Math.floor(src.lastUpdatedAt);
+    } else if (typeof src.lastUpdatedAt === "string" && src.lastUpdatedAt.trim()) {
+      const parsedTs = Date.parse(src.lastUpdatedAt.trim());
+      if (Number.isFinite(parsedTs) && parsedTs >= 0) lastUpdatedAt = parsedTs;
+    }
+  }
+
+  const cleanRunId = (val, fallback) => {
+    if (val === undefined) return fallback;
+    if (val === null) return "";
+    return String(val).trim().replace(/[^A-Za-z0-9_.-]/g, "").slice(0, 64);
+  };
+
+  let receipts = Array.isArray(prev.receipts) ? prev.receipts : [];
+  if (Array.isArray(src.receipts)) {
+    receipts = src.receipts
+      .filter((item) => typeof item === "string")
+      .map((item) => item.trim().replace(/\s+/g, " ").slice(0, 140))
+      .filter(Boolean)
+      .slice(0, 3);
+  }
+
+  return {
+    pendingOverrides: nonNegIntOr(src.pendingOverrides, typeof prev.pendingOverrides === "number" ? prev.pendingOverrides : 0) ?? 0,
+    lastUpdatedAt,
+    activeRunId: cleanRunId(src.activeRunId, typeof prev.activeRunId === "string" ? prev.activeRunId : ""),
+    previousRunId: cleanRunId(src.previousRunId, typeof prev.previousRunId === "string" ? prev.previousRunId : ""),
+    scoreBefore: nonNegIntOr(src.scoreBefore, typeof prev.scoreBefore === "number" ? prev.scoreBefore : null),
+    scoreAfter: nonNegIntOr(src.scoreAfter, typeof prev.scoreAfter === "number" ? prev.scoreAfter : null),
+    examTotal: nonNegIntOr(src.examTotal, typeof prev.examTotal === "number" ? prev.examTotal : null),
+    receipts,
+  };
+}
+
+export function sanitizeFilename(name, fallback = DECISION_ARTIFACT_FILENAME, ext = ".gguf") {
   const base = String(name || "").split(/[\\/]/).pop() || fallback;
   const clean = base.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
   return clean && clean.endsWith(ext) ? clean : fallback;

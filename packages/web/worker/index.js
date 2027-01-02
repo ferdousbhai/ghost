@@ -2,13 +2,14 @@
  * SummonGhost Cloudflare Worker entrypoint.
  *
  * Serves static assets for all page routes (logged-out Tailscale chat never hits
- * this script) and handles optional Google OAuth, synced machine lists, Tinker-style
- * prepaid billing (Stripe Checkout + D1 ledger), `SG_API_KEY` CLI auth, and
- * Google Cloud LoRA training runs under /auth/* and /api/*.
+ * this script) and handles optional Google OAuth, synced machine lists, For you
+ * memory state (`/api/account/memory`), Stripe subscription + outcome-gated
+ * billing, `SG_API_KEY` CLI auth, and Ghost Decision 0.8B consolidation runs.
  */
 import {
   apiError,
   authenticateUser,
+  ensureSchema,
   handleAuthCallback,
   handleAuthGoogle,
   handleAuthLogout,
@@ -18,11 +19,13 @@ import {
 import {
   handleAdminGrantCredits,
   handleCreateCheckout,
+  handleCreateSubscription,
   handleGetBilling,
   handleStripeWebhook,
 } from "./billing.js";
 import { handleCreateKey, handleDeleteKey, handleListKeys } from "./keys.js";
 import { handleGetMachines, handlePutMachines } from "./machines.js";
+import { handleGetMemory, handlePutMemory } from "./memory.js";
 import {
   handleCancelRun,
   handleCreateRun,
@@ -32,7 +35,6 @@ import {
   handleGetRun,
   handleListRuns,
   handleVmCallback,
-  handleVmGetParentCheckpoint,
   handleVmGetShard,
   handleVmPutArtifact,
   handleVmPutCheckpoint,
@@ -42,6 +44,7 @@ const RUN_ID_RE = /^run_[0-9a-f]{12,32}$/;
 const KEY_ID_RE = /^key_[0-9a-f]{10,32}$/;
 
 async function routeApi(request, env, ctx, fetchImpl = fetch) {
+  await ensureSchema(env);
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method.toUpperCase();
@@ -51,19 +54,20 @@ async function routeApi(request, env, ctx, fetchImpl = fetch) {
   if (path === "/auth/google/callback" && method === "GET") return handleAuthCallback(request, env, fetchImpl);
   if (path === "/auth/logout" && method === "POST") return handleAuthLogout(request, env);
 
-  // Stripe webhook (verified via Stripe-Signature HMAC-SHA256)
-  if (path === "/api/billing/webhook" && method === "POST") return handleStripeWebhook(request, env);
+  // Stripe webhook (verified via Stripe-Signature HMAC-SHA256; accepts both canonical paths)
+  if ((path === "/api/billing/stripe-webhook" || path === "/api/billing/webhook") && method === "POST") {
+    return handleStripeWebhook(request, env);
+  }
 
   // Current account & capability probe (works signed out, cookie, or SG_API_KEY)
   if (path === "/api/me" && method === "GET") return handleMe(request, env);
 
   // Ephemeral GCP VM run-token-authenticated endpoints
-  const vmMatch = /^\/api\/training\/runs\/([^/]+)\/(shard|parent-checkpoint|callback|artifact|checkpoint)$/.exec(path);
+  const vmMatch = /^\/api\/training\/runs\/([^/]+)\/(shard|callback|artifact|checkpoint)$/.exec(path);
   if (vmMatch) {
     const [, runId, action] = vmMatch;
     if (!RUN_ID_RE.test(runId)) return apiError(400, "invalid_id", "Invalid training run id.");
     if (action === "shard" && method === "GET") return handleVmGetShard(runId, request, env);
-    if (action === "parent-checkpoint" && method === "GET") return handleVmGetParentCheckpoint(runId, request, env);
     if (action === "callback" && method === "POST") return handleVmCallback(runId, request, env, ctx, fetchImpl);
     if (action === "artifact" && method === "PUT") return handleVmPutArtifact(runId, request, env);
     if (action === "checkpoint" && method === "PUT") return handleVmPutCheckpoint(runId, request, env);
@@ -83,7 +87,14 @@ async function routeApi(request, env, ctx, fetchImpl = fetch) {
     return apiError(405, "method_not_allowed", "Method not allowed.");
   }
 
+  if (path === "/api/account/memory") {
+    if (method === "GET") return handleGetMemory(user, env);
+    if (method === "PUT") return handlePutMemory(request, user, env);
+    return apiError(405, "method_not_allowed", "Method not allowed.");
+  }
+
   if (path === "/api/billing" && method === "GET") return handleGetBilling(user, env);
+  if (path === "/api/billing/subscribe" && method === "POST") return handleCreateSubscription(request, user, env, fetchImpl);
   if (path === "/api/billing/checkout" && method === "POST") return handleCreateCheckout(request, user, env, fetchImpl);
   if (path === "/api/admin/credits" && method === "POST") return handleAdminGrantCredits(request, user, env);
 

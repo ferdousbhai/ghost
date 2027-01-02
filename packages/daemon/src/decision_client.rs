@@ -567,7 +567,7 @@ fn parse_noul_answers(label: &str, raw_answers: &Value, questions: &Map<String, 
     for (id, question) in questions {
         let answer = obj.get(id).and_then(Value::as_object).ok_or_else(|| format!("{label} did not return an answer for {id}."))?;
         match question["type"].as_str().unwrap_or("") {
-            "bool" => {
+            "bool" | "noul" => {
                 let noul = answer
                     .get("noul")
                     .and_then(Value::as_f64)
@@ -686,7 +686,7 @@ fn classify_google_item(
 fn system_one_wire_questions(questions: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     for (id, q) in questions {
-        if q["type"].as_str() == Some("bool") {
+        if matches!(q["type"].as_str(), Some("bool" | "noul")) {
             let mut criteria = Map::new();
             if let Some(t) = q["criteria"]["true"].as_str().filter(|s| !s.trim().is_empty()) {
                 criteria.insert("true".to_string(), json!(t));

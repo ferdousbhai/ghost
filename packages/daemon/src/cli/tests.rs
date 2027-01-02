@@ -714,6 +714,7 @@ fn prints_the_usage_screen_with_no_verb() {
             "new",
             "answer",
             "instructions",
+            "learn",
             "status",
             "use",
             "model",
@@ -1655,18 +1656,18 @@ fn model_order_lists_sets_and_resets_runtime_priority() {
                 "owner": "dous",
                 "machine": "casper",
                 "model": { "where": "cloud", "runtime": "agy", "name": "Gemini 4", "chosen": null },
-                "modelOrder": ["local", "agy", "claude", "codex"],
+                "modelOrder": ["agy", "claude", "codex", "local"],
                 "runtimes": [
-                    { "id": "local", "available": false, "active": false, "exhausted": false },
                     { "id": "agy", "available": true, "active": true, "exhausted": false, "remainingPercent": 58, "tier": "Google AI Ultra" },
                     { "id": "claude", "available": true, "active": false, "exhausted": true, "remainingPercent": 0, "tier": "Max 20x" },
-                    { "id": "codex", "available": true, "active": false, "exhausted": false, "remainingPercent": 100, "tier": "Free" }
+                    { "id": "codex", "available": true, "active": false, "exhausted": false, "remainingPercent": 100, "tier": "Free" },
+                    { "id": "local", "available": false, "active": false, "exhausted": false }
                 ]
             }),
         ),
         "PUT /api/ghost/model-order" => {
             let body = request.body.clone().unwrap_or(Value::Null);
-            let order = if body["order"] == "default" { json!(["local", "agy", "claude", "codex"]) } else { body["order"].clone() };
+            let order = if body["order"] == "default" { json!(["agy", "claude", "codex", "local"]) } else { body["order"].clone() };
             responder.json(200, &json!({ "modelOrder": order, "model": { "where": "cloud", "name": "Claude", "chosen": null }, "runtimes": [] }))
         }
         _ => responder.json(404, &json!({ "error": { "code": "not_found", "message": "Not found." } })),
@@ -1676,7 +1677,7 @@ fn model_order_lists_sets_and_resets_runtime_priority() {
     assert_eq!(listed.code, 0, "{}", listed.stderr);
     assert!(listed.stdout.contains("active, 58% left, Google AI Ultra"), "{}", listed.stdout);
     assert!(listed.stdout.contains("quota exhausted, Max 20x"), "{}", listed.stdout);
-    assert_eq!(daemon.run(&["model", "order", "-q"]).stdout, "local\nagy\nclaude\ncodex\n");
+    assert_eq!(daemon.run(&["model", "order", "-q"]).stdout, "agy\nclaude\ncodex\nlocal\n");
 
     let set = daemon.run(&["model", "order", "claude", "agy", "codex", "local"]);
     assert_eq!((set.code, set.stdout.as_str()), (0, "Model order set to claude → agy → codex → local.\n"), "{}", set.stderr);
@@ -1689,7 +1690,7 @@ fn model_order_lists_sets_and_resets_runtime_priority() {
     assert_eq!((comma.code, comma.stdout.as_str()), (0, "Model order set to codex → claude.\n"), "{}", comma.stderr);
 
     let reset = daemon.run(&["model", "order", "default"]);
-    assert_eq!((reset.code, reset.stdout.as_str()), (0, "Model order set to local → agy → claude → codex.\n"), "{}", reset.stderr);
+    assert_eq!((reset.code, reset.stdout.as_str()), (0, "Model order set to agy → claude → codex → local.\n"), "{}", reset.stderr);
     assert_eq!(daemon.requests().last(), Some(&("PUT /api/ghost/model-order".to_string(), Some(json!({ "order": "default" })))));
 
     // Invalid or duplicate runtimes fail before contacting the daemon.
@@ -2050,10 +2051,15 @@ fn decide_audit_cli_summarizes_exports_overrides_only_mode_0600_and_clears() {
     let lines: Vec<Value> = std::fs::read_to_string(&export_ov).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["task"], "lanes");
+    assert_eq!(lines[0]["track"], "lanes");
+    assert!(lines[0]["state"].is_string());
+    assert!(lines[0]["questions"]["lane"].is_object());
+    assert!(lines[0]["questions"]["route"].is_object());
     assert_eq!(lines[0]["owner_outcome"], "override_lane");
     assert_eq!(lines[0]["label_source"], "owner_override");
-    assert_eq!(lines[0]["targets"]["lane"]["choice"], "new");
-    assert_eq!(lines[0]["targets"]["route"]["choice"], "cloud");
+    assert_eq!(lines[0]["targets"]["lane"]["new"], 0.9);
+    assert_eq!(lines[0]["targets"]["route"]["cloud"], 0.91);
+    assert_eq!(lines[0]["targets"]["route"]["local"], 0.09);
 
     // Exporting without --overrides-only includes all routed entries.
     let export_all = daemon.dir.join("lanes-all.jsonl");
@@ -2653,4 +2659,119 @@ fn account_cli_lists_switches_adds_interactively_and_removes_api_accounts() {
     let removed = daemon.run(&["account", "remove", "api:anthropic", "--yes"]);
     assert_eq!(removed.code, 0, "{}", removed.stderr);
     assert!(removed.stdout.contains("Removed API account api:anthropic"), "{}", removed.stdout);
+}
+
+#[test]
+fn ghost_learn_cli_status_key_overnight_now_and_undo_round_trip() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = scratch();
+    let nobody = refusing();
+    let mut env = scratch_env(&dir, nobody.port);
+    env.insert("XDG_CONFIG_HOME".into(), dir.join("config").display().to_string());
+    env.insert("XDG_DATA_HOME".into(), dir.join("data").display().to_string());
+    env.insert("XDG_STATE_HOME".into(), dir.join("state").display().to_string());
+    env.insert("GHOST_LEARN_POLL_MS".into(), "10".into());
+    env.insert("GHOST_LEARN_SKIP_RELOAD".into(), "1".into());
+    env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
+
+    // 1. Save key (`0600` inside `$XDG_CONFIG_HOME/summonghost/api-key`) without echoing it.
+    let saved_key = run_with(&["learn", "--key", "sg_live_cli_secret_777"], &env, &dir, terminal());
+    assert_eq!(saved_key.code, 0, "{}", saved_key.stderr);
+    assert!(!saved_key.stdout.contains("sg_live_cli_secret_777"), "key must not echo to stdout");
+    let key_file = dir.join("config/summonghost/api-key");
+    assert_eq!(std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // 2. Toggle overnight updates and inspect `ghost learn --json`.
+    let off = run_with(&["learn", "--overnight", "off"], &env, &dir, terminal());
+    assert_eq!((off.code, off.stdout.as_str()), (0, "Update overnight: off.\n"));
+    let st = run_with(&["learn", "--json"], &env, &dir, terminal());
+    assert_eq!(st.code, 0, "{}", st.stderr);
+    let st_val: Value = serde_json::from_str(&st.stdout).unwrap();
+    assert_eq!(st_val["updateOvernight"], false);
+    assert_eq!(st_val["apiKeyConfigured"], true);
+    assert_eq!(st_val["pendingOverrides"], 0);
+
+    // 3. Seed 25 Ghost overrides, run `ghost learn --now` against mock `SUMMONGHOST_ORIGIN`, then `ghost learn undo`.
+    let ghost_home = crate::home::resolve_home_dir(&env, &dir);
+    let ov_file = ghost_home.join("decision_overrides.jsonl");
+    let recent_base_ms = crate::clock::now_ms().saturating_sub(60_000);
+    for i in 0..25 {
+        crate::lanes::append_or_update_override(
+            &ov_file,
+            &crate::lanes::LaneAuditEntry {
+                id: format!("cliov{i:03}"),
+                at: recent_base_ms + i * 100,
+                lane_id: "main".into(),
+                prompt: format!("Check personal tax notes #{i}"),
+                candidates: Vec::new(),
+                force_new: false,
+                can_route_runtime: true,
+                need_lane: false,
+                need_route: true,
+                model: Some("ghost-decision-0.8b".into()),
+                lane_probs: None,
+                route_probs: Some(std::collections::BTreeMap::from([("cloud".into(), 0.82), ("local".into(), 0.18)])),
+                chosen_lane: "main".into(),
+                chosen_route: "cloud".into(),
+                outcome: Some("override_route".into()),
+                override_reason: Some("model_switch:local".into()),
+                override_target: Some("local".into()),
+                outcome_at: Some(recent_base_ms + 50 + i * 100),
+                consolidated_run_id: None,
+            },
+        );
+    }
+
+    let lora = b"GGUF\x03\x00\x00\x00cli-lora".to_vec();
+    let digest = Sha256::digest(&lora);
+    let mut sha = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut sha, "{b:02x}");
+    }
+    let sha_srv = sha.clone();
+    let lora_srv = lora.clone();
+    let sg_srv = crate::http::Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, res| {
+        assert_eq!(req.header("authorization"), Some("Bearer sg_live_cli_secret_777"));
+        let _ = req.read_optional_body(1024 * 1024);
+        match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/api/training/runs") => res.json(
+                201,
+                &json!({
+                    "run": {
+                        "id": "run_cli_1",
+                        "status": "succeeded",
+                        "promotionPassed": true,
+                        "artifactSha256": sha_srv,
+                        "baseRevision": crate::setup::GHOST_DECISION_08B.rev
+                    }
+                }),
+            ),
+            ("GET", "/api/training/runs/run_cli_1/download") => res.bytes(200, &[("content-type", "application/octet-stream")], &lora_srv),
+            ("PUT", "/api/account/memory") => res.json(200, &json!({ "ok": true })),
+            _ => res.empty(404),
+        }
+    })
+    .unwrap();
+    env.insert("SUMMONGHOST_ORIGIN".into(), format!("http://{}", sg_srv.address));
+
+    let now_res = run_with(&["learn", "--now"], &env, &dir, terminal());
+    assert_eq!(now_res.code, 0, "{}", now_res.stderr);
+    assert!(now_res.stdout.contains("Updated For you"), "{}", now_res.stdout);
+    assert!(now_res.stdout.contains("Routes private notes & finance turns locally"), "{}", now_res.stdout);
+
+    let undo_res = run_with(&["learn", "undo"], &env, &dir, terminal());
+    assert_eq!(undo_res.code, 0, "{}", undo_res.stderr);
+    assert!(undo_res.stdout.contains("Reverted For you memory to base model."), "{}", undo_res.stdout);
+
+    // `ghost learn instructions` aliases cleanly to symbolic `ghost instructions learn`.
+    let sym = run_with(&["learn", "instructions", "--json"], &env, &dir, terminal());
+    assert_eq!(sym.code, 0, "{}", sym.stderr);
+    let sym_val: Value = serde_json::from_str(&sym.stdout).unwrap();
+    assert_eq!(sym_val["audit"]["ghostLanesOverrides"], 25);
+
+    sg_srv.close();
+    std::fs::remove_dir_all(dir).unwrap();
 }

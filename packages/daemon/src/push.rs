@@ -218,12 +218,13 @@ pub fn send(subscription: &Subscription, payload: &Value) -> Sent {
         Err(message) => return Sent::Failed(message),
     };
     let ttl = TTL_SECONDS.to_string();
+    let urgency = if payload.get("kind").and_then(Value::as_str) == Some("for-you-immediate") { "high" } else { "normal" };
     let headers = [
         ("authorization", authorization.as_str()),
         ("ttl", ttl.as_str()),
         ("content-encoding", "aes128gcm"),
         ("content-type", "application/octet-stream"),
-        ("urgency", "normal"),
+        ("urgency", urgency),
     ];
     match http_send(ClientRequest {
         address: Address::Named { host: &host, port: 443, tls: true },

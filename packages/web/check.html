@@ -43,8 +43,16 @@ check(scripts.length > 0, "no scripts listed");
 for (const name of scripts) document.write(`<script type="module" src="public/js/${name}"><\/script>`);
 </script>
 <script type="module">
-import { authNoticeFromHash, billingNoticeFromHash, computeShortfallDollars, formatUsd, isTrainHash, previewQuote } from "./public/js/account.js";
-import { createDraftStore, createScrollGesture, fillGhost, formatModelBadge, openThreadsOf, wireCopyButton, wireJumpButton } from "./public/js/app.js";
+import {
+  authNoticeFromHash,
+  billingNoticeFromHash,
+  formatMemoryProgress,
+  formatUsd,
+  isAccountHash,
+  isLegacyTrainHash,
+  rewriteLegacyTrainHash,
+} from "./public/js/account.js";
+import { createDraftStore, createScrollGesture, fillGhost, formatModelBadge, isForYouHash, openThreadsOf, sortForYouItems, wireCopyButton, wireJumpButton } from "./public/js/app.js";
 import { renderMarkdown } from "./public/js/markdown.js";
 import {
   collectWithdrawn, createErrorCollector, createSseWatcher, makeRequestId,
@@ -123,10 +131,128 @@ try {
   same(shown({ title: "x", url: origin + "/#add=evil.tail9.ts.net" }, origin), { title: "x", body: "", url: origin + "/", tag: "ghost" }, "an alert cannot trigger #add=");
   same(shown({ title: "x", url: origin + "/#/bad.ts.net" }, origin), { title: "x", body: "", url: origin + "/", tag: "ghost" }, "an alert rejects 3-label host");
   same(shown(null, origin), { title: "Ghost", body: "", url: origin + "/", tag: "ghost" }, "an alert with nothing in it");
+  same(
+    shown({
+      kind: "for-you-immediate",
+      id: "wacli:courier-1",
+      source: "wacli",
+      from: "DHL Courier",
+      title: "At your front gate",
+      body: "Outside with parcel, please pick up",
+      url: "/#for-you",
+    }, origin),
+    {
+      title: "DHL Courier · At your front gate",
+      body: "Outside with parcel, please pick up",
+      url: origin + "/#for-you",
+      tag: "for-you-immediate:wacli:courier-1",
+      renotify: true,
+      requireInteraction: true,
+    },
+    "immediate For you push alert sets tag, renotify, requireInteraction, and /#for-you url",
+  );
+  same(
+    shown({
+      kind: "for-you-immediate",
+      id: "cal:board-sync",
+      source: "icloud",
+      from: "",
+      title: "Board review",
+      line: "Starts in 10 minutes",
+      url: "https://evil.example/#steal",
+    }, origin),
+    {
+      title: "Board review",
+      body: "Starts in 10 minutes",
+      url: origin + "/#for-you",
+      tag: "for-you-immediate:cal:board-sync",
+      renotify: true,
+      requireInteraction: true,
+    },
+    "immediate For you push alert ignores untrusted url and falls back to line body",
+  );
 
+  // Service worker push + notificationclick dispatch for `for-you-immediate` (always shows notification with renotify + requireInteraction, and focuses/navigates to /#for-you).
+  {
+    const swListeners = new Map();
+    const shownNotifications = [];
+    let navigatedTo = "";
+    let focusedCount = 0;
+    const fakeSelf = {
+      location: { origin },
+      addEventListener(type, fn) { swListeners.set(type, fn); },
+      clients: {
+        async matchAll() {
+          return [{
+            url: origin + "/#/desk.tail1.ts.net",
+            focused: true,
+            async focus() { focusedCount++; return this; },
+            async navigate(u) { navigatedTo = u; return this; },
+          }];
+        },
+        async openWindow(u) { navigatedTo = u; },
+      },
+      registration: {
+        async showNotification(title, opts) { shownNotifications.push({ title, opts }); },
+      },
+    };
+    new Function("self", worker)(fakeSelf);
+    const pushWaits = [];
+    swListeners.get("push")({
+      data: {
+        json: () => ({
+          kind: "for-you-immediate",
+          id: "wacli:parcel",
+          from: "Courier",
+          title: "At door",
+          body: "Parcel waiting",
+          url: "/#for-you",
+        }),
+      },
+      waitUntil: (p) => pushWaits.push(p),
+    });
+    await Promise.all(pushWaits);
+    equal(shownNotifications.length, 1, "SW always shows immediate For you push even when tab is open");
+    equal(shownNotifications[0].title, "Courier · At door", "SW immediate push title");
+    equal(shownNotifications[0].opts.tag, "for-you-immediate:wacli:parcel", "SW immediate push tag");
+    equal(shownNotifications[0].opts.renotify, true, "SW immediate push renotify: true");
+    equal(shownNotifications[0].opts.requireInteraction, true, "SW immediate push requireInteraction: true");
+    equal(shownNotifications[0].opts.data.url, origin + "/#for-you", "SW immediate push target url");
+
+    const clickWaits = [];
+    let closedNotif = false;
+    swListeners.get("notificationclick")({
+      notification: {
+        data: shownNotifications[0].opts.data,
+        close() { closedNotif = true; },
+      },
+      waitUntil: (p) => clickWaits.push(p),
+    });
+    await Promise.all(clickWaits);
+    equal(closedNotif, true, "SW closes notification on tap");
+    equal(navigatedTo, origin + "/#for-you", "SW navigates open app client to /#for-you");
+    equal(focusedCount, 1, "SW focuses app client after navigating to /#for-you");
+  }
+
+  // For you immediate sorting, deep-link hash matching, and Not urgent demotion action.
+  equal(isForYouHash("#for-you"), true, "isForYouHash plain");
+  equal(isForYouHash("#/for-you"), true, "isForYouHash slash");
+  equal(isForYouHash("#/desk.tail1.ts.net"), false, "isForYouHash rejects host");
+  same(
+    sortForYouItems([
+      { id: "normal-1", title: "PR review" },
+      { id: "imm-1", title: "Courier at door", immediate: true },
+      { id: "normal-2", title: "Invoice", immediate: false },
+      { id: "imm-2", title: "Meeting in 10m", immediate: true },
+    ]).map((x) => x.id),
+    ["imm-1", "imm-2", "normal-1", "normal-2"],
+    "sortForYouItems pins immediate===true items to top while preserving relative order",
+  );
   // Verify app.js never double-stringifies JSON bodies into api(), confirms #add=, and pins discover() tailnet.
   const appSrc = read("public/js/app.js");
   check(appSrc !== null, "public/js/app.js is missing");
+  check(appSrc.includes('action: "not_urgent"') && appSrc.includes("tag-now") && appSrc.includes("onForYouImmediate"),
+    "app.js wires Now badge, Not urgent demotion, and SSE for_you_immediate live refresh");
   check(!/api\([^;]*body:\s*JSON\.stringify\(/.test(appSrc), "api() must receive plain objects, never pre-stringified JSON");
   check(!/api\([^;]*body:\s*"\{\}"/.test(appSrc), "api() must receive {} object, not \"{}\" string");
   check(appSrc.includes("confirmAdd.showModal()"), "#add= requires explicit confirmation dialog");
@@ -239,24 +365,49 @@ try {
     await Promise.all(envUncached.waitPromises);
   }
 
-  // HTML + CSS checks: always-mounted aria-live connection pill, floating ↓ button, WebKit-guarded content-visibility, and live custom training console.
+  // HTML + CSS + Clean-Copy checks: always-mounted aria-live connection pill, floating ↓ button, WebKit-guarded content-visibility, subtractive For you memory sheet, and zero ML nouns.
   const htmlSrc = read("public/index.html");
   const cssSrc = read("public/app.css");
   const accountSrc = read("public/js/account.js");
-  check(htmlSrc !== null && cssSrc !== null && accountSrc !== null, "public/index.html, public/app.css, and public/js/account.js exist");
+  const privacySrc = read("public/privacy.html");
+  const termsSrc = read("public/terms.html");
+  check(htmlSrc !== null && cssSrc !== null && accountSrc !== null && privacySrc !== null && termsSrc !== null, "public HTML, CSS, and account.js exist");
   check(/<output[^>]*id="conn-status"[^>]*aria-live="polite"/.test(htmlSrc), "index.html mounts <output id=conn-status aria-live=polite>");
   check(!/<output[^>]*id="conn-status"[^>]*\bhidden\b/.test(htmlSrc), "conn-status output stays mounted (not hidden attr)");
   check(/<button[^>]*id="jump-bottom"/.test(htmlSrc), "index.html includes #jump-bottom button");
   check(/<button[^>]*id="chat-model"/.test(htmlSrc), "index.html includes #chat-model switcher button");
   check(/<dialog[^>]*id="model-picker"/.test(htmlSrc), "index.html includes #model-picker dialog");
   check(appSrc.includes('"/ghost/model"') && appSrc.includes('"/accounts/api"'), "app.js wires provider/account/API switcher endpoints");
+  check(appSrc.includes('"/for-you/dismiss"') && appSrc.includes('aria-label", "Dismiss"') && appSrc.includes("undo: true"), "app.js wires quiet ✕ Dismiss + Undo toast on #for-you cards");
   equal(formatModelBadge({ model: { name: "claude/claude-opus-4-6", account: "Main", auth: "sub" } }), "claude-opus-4-6", "main sub hides redundant Main");
   equal(formatModelBadge({ model: { name: "claude/claude-opus-4-6", account: "SummonGhost", auth: "sub" } }), "claude-opus-4-6 · SummonGhost", "secondary sub shows account label");
   equal(formatModelBadge({ model: { name: "claude-sonnet-4-6", account: "Work", auth: "api" } }), "claude-sonnet-4-6 · Work · API", "API key badge shows account + API");
   equal(formatModelBadge({ model: { name: "Anthropic", account: "Anthropic", auth: "api" } }), "Anthropic · API", "API key badge avoids repeating identical name");
-  check(!htmlSrc.includes("train-coming-soon") && !htmlSrc.includes("Coming soon"), "index.html restores live custom training view");
-  check(htmlSrc.includes('id="train-signed-out"') && htmlSrc.includes('id="train-signed-in"') && htmlSrc.includes('id="billing-card"') && htmlSrc.includes('id="billing-topup"') && htmlSrc.includes('id="topup-amount"') && htmlSrc.includes('id="topup-submit"') && htmlSrc.includes('id="topup-quick"') && htmlSrc.includes('id="train-form"') && htmlSrc.includes('id="train-topup-run"') && htmlSrc.includes('id="keys-card"') && htmlSrc.includes('id="train-runs"'), "index.html mounts full custom training console with custom top-up controls");
-  check(htmlSrc.includes("Prepaid credits from $5 ($5-$500)"), "index.html shows $5-$500 custom top-up copy");
+
+  // Subtractive UI: #/train ML console and sidebar link are completely removed; Account sheet mounts For you memory.
+  check(!htmlSrc.includes('id="train-entry"') && !htmlSrc.includes('id="train-form"') && !htmlSrc.includes('id="train"'), "index.html removes #/train sidebar link and 8-knob ML console");
+  check(
+    htmlSrc.includes('id="account-sheet"')
+    && htmlSrc.includes('id="memory-card"')
+    && htmlSrc.includes('id="memory-progress"')
+    && htmlSrc.includes('id="memory-receipts"')
+    && htmlSrc.includes('id="memory-overnight"')
+    && htmlSrc.includes('id="memory-undo"')
+    && htmlSrc.includes('id="subscribe-monthly"')
+    && htmlSrc.includes('id="subscribe-annual"')
+    && htmlSrc.includes('id="keys-card"'),
+    "index.html mounts Account dialog with For you memory section, subscription CTAs, Undo button, and API keys",
+  );
+  check(htmlSrc.includes("$5/month") && htmlSrc.includes("$49/year · Save 18%"), "index.html shows $5/month and $49/year (Save 18%) subscription options");
+  check(/<button[^>]*id="memory-undo"[^>]*\bhidden\b/.test(htmlSrc), "Undo last update button is hidden by default until previousRunId exists");
+
+  // Zero ML nouns in user-facing HTML and account UI copy.
+  const mlJargonRe = /\b(LoRA|GGUF|Q8_0|shards?|epochs?|L4|tokens?)\b/i;
+  check(!mlJargonRe.test(htmlSrc), "index.html contains zero ML jargon nouns");
+  check(!mlJargonRe.test(accountSrc), "account.js contains zero ML jargon nouns");
+  check(!mlJargonRe.test(privacySrc), "privacy.html contains zero ML jargon nouns");
+  check(!mlJargonRe.test(termsSrc), "terms.html contains zero ML jargon nouns");
+
   check(!/\bstyle="/.test(htmlSrc), "index.html has zero inline style attributes");
   check(!accountSrc.includes("STRIPE_SECRET_KEY") && !accountSrc.includes("Stripe Checkout not configured yet"), "account.js omits disabled Stripe setup notices");
   check(/@supports\s*\(overflow-anchor:\s*auto\)\s*and\s*\(overflow-clip-margin:\s*1px\)[\s\S]*\.msg[\s\S]*content-visibility:\s*auto[\s\S]*contain-intrinsic-size:\s*auto\s+96px/.test(cssSrc),
@@ -286,21 +437,35 @@ try {
   same(readded.machines.map((m) => m.host), ["old.tail1.ts.net"], "mergeMachines keeps host re-added locally after remote deletion");
   same(readded.forgotten, [], "mergeMachines clears forgotten when host is active");
 
-  // Train route hash matching, OAuth/billing notices, and client-side quote preview.
-  equal(isTrainHash("#/train"), true, "isTrainHash plain");
-  equal(isTrainHash("#/train?auth=cancelled"), true, "isTrainHash with query");
-  equal(isTrainHash("#/desk.tail1.ts.net"), false, "isTrainHash rejects machine host");
-  check(authNoticeFromHash("#/train?auth=unconfigured").includes("GOOGLE_CLIENT_ID"), "authNoticeFromHash explains unconfigured OAuth");
-  equal(authNoticeFromHash("#/train"), "", "authNoticeFromHash empty without query");
-  check(billingNoticeFromHash("#/train?billing=success").includes("Payment completed"), "billingNoticeFromHash handles Stripe return");
+  // Legacy #/train hash redirect, #account route matching, OAuth/billing notices, and plain-English For you memory progress.
+  equal(isLegacyTrainHash("#/train"), true, "isLegacyTrainHash plain");
+  equal(isLegacyTrainHash("#/train?auth=cancelled"), true, "isLegacyTrainHash with query");
+  equal(isLegacyTrainHash("#/desk.tail1.ts.net"), false, "isLegacyTrainHash rejects machine host");
+  equal(rewriteLegacyTrainHash("#/train"), "#account", "rewriteLegacyTrainHash plain");
+  equal(rewriteLegacyTrainHash("#/train?billing=success"), "#account?billing=success", "rewriteLegacyTrainHash preserves query");
+  equal(rewriteLegacyTrainHash("#/desk.tail1.ts.net"), null, "rewriteLegacyTrainHash ignores machine route");
+  equal(isAccountHash("#account"), true, "isAccountHash plain");
+  equal(isAccountHash("#account?billing=success"), true, "isAccountHash with query");
+  equal(isAccountHash("#/desk.tail1.ts.net"), false, "isAccountHash rejects machine host");
+  check(authNoticeFromHash("#account?auth=unconfigured").includes("not configured"), "authNoticeFromHash explains unconfigured OAuth");
+  equal(authNoticeFromHash("#account"), "", "authNoticeFromHash empty without query");
+  check(billingNoticeFromHash("#account?billing=success").includes("Subscription active"), "billingNoticeFromHash handles Stripe return");
   equal(formatUsd(425), "$4.25", "formatUsd");
-  const q = previewQuote({ model: { rateCentsPerM: 400, minCents: 400 }, tier: { multiplier: 1.5 }, shardBytes: 100000, epochs: 3 });
-  equal(q.reservedCents, 600, "previewQuote applies 1.5x Dedicated multiplier and minimum");
-  equal(computeShortfallDollars(150, 0), 5, "computeShortfallDollars enforces $5 Stripe minimum");
-  equal(computeShortfallDollars(400, 0), 5, "computeShortfallDollars rounds $4 shortfall up to $5 min");
-  equal(computeShortfallDollars(1850, 200), 17, "computeShortfallDollars ceils fractional dollar shortfall");
-  equal(computeShortfallDollars(400, 400), 0, "computeShortfallDollars returns 0 when balance covers quote");
-  equal(computeShortfallDollars(400, 600), 0, "computeShortfallDollars returns 0 when balance exceeds quote");
+  equal(
+    formatMemoryProgress({ firstAwakeningUsed: false, summary: { pendingOverrides: 14 } }),
+    "14 / 25 calls learned toward your first free update",
+    "formatMemoryProgress toward first free update",
+  );
+  equal(
+    formatMemoryProgress({ firstAwakeningUsed: true, summary: { scoreBefore: 15, scoreAfter: 21, examTotal: 23 } }),
+    "Updated · 21/23 on your recent calls (+6)",
+    "formatMemoryProgress with exam gain",
+  );
+  equal(
+    formatMemoryProgress({ firstAwakeningUsed: true, summary: { pendingOverrides: 4 } }),
+    "Updated · 4 new calls learned",
+    "formatMemoryProgress post-update pending count",
+  );
 } catch (error) {
   failures.push(`sw.js: ${error.message}`);
 }
@@ -671,6 +836,7 @@ try {
   };
   let loaded = true, visible = true, online = true, reloads = 0;
   const statuses = [];
+  const immediateEvents = [];
   const watcher = createSseWatcher({
     url: "https://desk.tail1.ts.net/api/events",
     createSource,
@@ -678,6 +844,7 @@ try {
     isVisible: () => visible,
     isOnline: () => online,
     onReload: () => { reloads++; },
+    onForYouImmediate: (ev) => { immediateEvents.push(ev); },
     onStatus: (s) => { statuses.push(s); },
     setTimer: clk.setTimer,
     clearTimer: clk.clearTimer,
@@ -697,6 +864,14 @@ try {
   loaded = true;
   sources[0].message('{"rev":11,"messageCount":2}');
   equal(reloads, 3, "newer rev reloads");
+
+  // SSE for_you_immediate bypasses rev dedup and handles both unnamed JSON messages and named events.
+  sources[0].message('{"type":"for_you_immediate","rev":11,"item":{"id":"imm-1"}}');
+  sources[0].emit("for_you_immediate", { data: '{"item":{"id":"imm-2"}}' });
+  equal(immediateEvents.length, 2, "SSE dispatches both unnamed and named for_you_immediate events");
+  equal(immediateEvents[0]?.item?.id, "imm-1", "unnamed SSE for_you_immediate payload");
+  equal(immediateEvents[1]?.item?.id, "imm-2", "named SSE for_you_immediate payload");
+  equal(reloads, 3, "for_you_immediate refreshes For you without redundant transcript reload");
 
   // Ping resets 35 s silence watchdog without triggering reload.
   clk.advance(20_000);

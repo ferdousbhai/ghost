@@ -1080,7 +1080,7 @@ mod tests {
     }
 
     #[test]
-    fn default_prefers_local_over_agy_and_falls_back_to_agy_when_no_local_exists() {
+    fn default_prefers_frontier_agy_over_local_and_falls_back_to_local_when_cloud_unavailable() {
         let local_server = Server::start("127.0.0.1:0".parse().unwrap(), |_req, responder| {
             let mut stream = responder.event_stream().unwrap();
             stream.write("data: {\"choices\":[{\"delta\":{\"content\":\"from-local\"}}]}\n\ndata: [DONE]\n\n").unwrap();
@@ -1106,11 +1106,20 @@ mod tests {
         let local = LocalBackend::new(env.clone(), scratch.0.clone()).with_engine(scratch.engine(0));
         let answerer = GhostAnswerer::new(env.clone(), scratch.0.clone(), None, None, None).with_local(local);
 
+        // Frontier-first default prefers `agy` over `local` when both are available.
         let ans = answerer.answering().unwrap();
-        assert!(!ans.cloud);
-        assert_eq!(ans.runtime.as_deref(), Some("local"));
-        assert_eq!(ans.name.as_deref(), Some("QWEN"));
+        assert!(ans.cloud);
+        assert_eq!(ans.runtime.as_deref(), Some("agy"));
         assert_eq!(ans.chosen, None);
+        assert!(!answerer.needs_history());
+
+        // Explicit pin (`ghost model local`) selects `local` and runs locally.
+        answerer.choose_model(Some("local".into()));
+        let pinned_local = answerer.answering().unwrap();
+        assert!(!pinned_local.cloud);
+        assert_eq!(pinned_local.runtime.as_deref(), Some("local"));
+        assert_eq!(pinned_local.name.as_deref(), Some("QWEN"));
+        assert_eq!(pinned_local.chosen.as_deref(), Some("local"));
         assert!(answerer.needs_history());
 
         let conv = scratch.0.join("conversation");
@@ -1138,25 +1147,23 @@ mod tests {
             .unwrap();
         assert_eq!(said, "from-local");
 
-        answerer.choose_model(Some("agy".into()));
-        let agy_ans = answerer.answering().unwrap();
-        assert!(agy_ans.cloud);
-        assert_eq!(agy_ans.runtime.as_deref(), Some("agy"));
-        assert_eq!(agy_ans.chosen.as_deref(), Some("agy"));
-        assert!(!answerer.needs_history());
+        // When cloud runtimes are unavailable/offline, automatic default falls back to `local` as last resort.
+        std::fs::remove_file(&fake_agy).unwrap();
+        answerer.choose_model(None);
+        let offline_fallback = answerer.answering().unwrap();
+        assert!(!offline_fallback.cloud);
+        assert_eq!(offline_fallback.runtime.as_deref(), Some("local"));
+        assert_eq!(offline_fallback.name.as_deref(), Some("QWEN"));
+        assert_eq!(offline_fallback.chosen, None);
+        assert!(answerer.needs_history());
 
+        // If `local` is explicitly pinned when no local model is ready, fail closed without silently escalating to cloud.
+        write_exec(&fake_agy, "#!/bin/sh\nif [ \"$1\" = models ]; then printf 'gemini-4\\tGemini 4\\n'; exit 0; fi\nexit 1\n");
         std::fs::remove_file(scratch.0.join(".local/state/omarchy/agent-local/status.json")).unwrap();
         answerer.choose_model(Some("local".into()));
         assert_eq!(answerer.answering(), None);
         let err = answerer.turn(&input, &mut |_| {}).unwrap_err();
         assert!(err.contains("No local model is ready"), "{err}");
-
-        answerer.choose_model(None);
-        let fallback = answerer.answering().unwrap();
-        assert!(fallback.cloud);
-        assert_eq!(fallback.runtime.as_deref(), Some("agy"));
-        assert_eq!(fallback.chosen, None);
-        assert!(!answerer.needs_history());
 
         local_server.close();
     }
@@ -1614,7 +1621,8 @@ for line in sys.stdin:
             ("PATH".into(), std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())),
         ]);
         let answerer = GhostAnswerer::new(env.clone(), scratch.0.clone(), None, None, None);
-        assert_eq!(answerer.answering().unwrap().runtime.as_deref(), Some("local"));
+        // Frontier-first default selects `codex` ahead of `local`.
+        assert_eq!(answerer.answering().unwrap().runtime.as_deref(), Some("codex"));
 
         let conv = scratch.0.join("conv");
         std::fs::create_dir_all(&conv).unwrap();
@@ -1643,7 +1651,13 @@ for line in sys.stdin:
             said
         };
 
-        // 1. Coding/complex query (`RoutePreference::Cloud`) jumps straight to cloud even while `local` is idle and first in `modelOrder`.
+        // 0. Even under frontier-first default (`codex` active), privacy-routed `RoutePreference::Local` strictly runs locally!
+        assert_eq!(ask("l1", RoutePreference::Local), "FROM_LOCAL");
+        assert_eq!(ask("l1c", RoutePreference::Auto), "FROM_CLOUD_CODEX");
+
+        // 1. With custom local-first `modelOrder`, `RoutePreference::Cloud` jumps straight to cloud even while `local` is idle and first.
+        answerer.choose_model_order(Some(vec![OrderEntry::Local, OrderEntry::Runtime(RuntimeKind::Codex)]));
+        assert_eq!(answerer.answering().unwrap().runtime.as_deref(), Some("local"));
         assert_eq!(ask("l2", RoutePreference::Cloud), "FROM_CLOUD_CODEX");
 
         // 2. While another lane occupies `local`:

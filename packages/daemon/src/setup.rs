@@ -1250,8 +1250,95 @@ fn quote_systemd_arg(arg: &str) -> String {
     }
 }
 
+/// Verification result for a personal `ghost-decision-0.8b` `--lora` GGUF overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecisionLoraCheck {
+    Active { gguf_path: PathBuf, sha256: String, base_revision: String, run_id: Option<String> },
+    Absent,
+    DetachedBaseUpdated { adapter_base_revision: String, current_base_revision: String },
+    InvalidChecksum { reason: String },
+}
+
+impl DecisionLoraCheck {
+    pub fn active_path(&self) -> Option<&Path> {
+        match self {
+            Self::Active { gguf_path, .. } => Some(gguf_path.as_path()),
+            _ => None,
+        }
+    }
+}
+
+/// Candidate adapter directories for standalone `:9932` `ghost-decision-0.8b`:
+/// checks `$XDG_DATA_HOME/ghost-decision/adapters` first, then falls back to
+/// `$XDG_STATE_HOME/omarchy/agent-local/adapters/ghost-decision-0.8b`.
+pub fn decision_adapter_dirs(env: &Env, home: &Path) -> [PathBuf; 2] {
+    [
+        base_dir(env, Base::Data, home).join("ghost-decision/adapters"),
+        base_dir(env, Base::State, home).join("omarchy/agent-local/adapters/ghost-decision-0.8b"),
+    ]
+}
+
+/// Verify an optional `active.gguf` + `active.json` LoRA overlay against `expected_base_rev`
+/// (`GHOST_DECISION_08B.rev`). Auto-detaches cleanly when `base_revision` changed or `sha256` / GGUF
+/// magic is invalid so `llama-server` always boots safely on the locked base weights.
+pub fn resolve_verified_decision_lora(env: &Env, home: &Path, expected_base_rev: &str) -> DecisionLoraCheck {
+    let dirs = decision_adapter_dirs(env, home);
+    let Some(dir) = dirs.iter().find(|d| d.join("active.gguf").exists() || d.join("active.json").exists()) else {
+        return DecisionLoraCheck::Absent;
+    };
+    let gguf_path = dir.join("active.gguf");
+    let meta_path = dir.join("active.json");
+    if !gguf_path.is_file() {
+        return DecisionLoraCheck::Absent;
+    }
+    let Ok(meta_raw) = std::fs::read_to_string(&meta_path) else {
+        return DecisionLoraCheck::InvalidChecksum { reason: "active.json missing".to_string() };
+    };
+    let Ok(meta) = serde_json::from_str::<Value>(&meta_raw) else {
+        return DecisionLoraCheck::InvalidChecksum { reason: "active.json is not valid JSON".to_string() };
+    };
+    let base_rev = meta.get("base_revision").or_else(|| meta.get("baseRevision")).and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if !base_rev.is_empty() && !expected_base_rev.is_empty() && !base_rev.eq_ignore_ascii_case(expected_base_rev) {
+        return DecisionLoraCheck::DetachedBaseUpdated {
+            adapter_base_revision: base_rev.to_string(),
+            current_base_revision: expected_base_rev.to_string(),
+        };
+    }
+
+    let mut header = [0u8; 4];
+    let has_gguf_magic = File::open(&gguf_path).and_then(|mut f| f.read_exact(&mut header)).is_ok() && &header == b"GGUF";
+    if !has_gguf_magic {
+        return DecisionLoraCheck::InvalidChecksum { reason: "active.gguf missing GGUF header magic".to_string() };
+    }
+
+    let Ok((size, actual_sha)) = file_sha256_hex(&gguf_path) else {
+        return DecisionLoraCheck::InvalidChecksum { reason: "cannot hash active.gguf".to_string() };
+    };
+    if size <= 4 {
+        return DecisionLoraCheck::InvalidChecksum { reason: "active.gguf is empty".to_string() };
+    }
+    let expected_sha = meta.get("sha256").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    if !expected_sha.is_empty() && !actual_sha.eq_ignore_ascii_case(expected_sha) {
+        return DecisionLoraCheck::InvalidChecksum { reason: format!("SHA-256 mismatch: got {actual_sha}, expected {expected_sha}") };
+    }
+    let resolved = std::fs::canonicalize(&gguf_path).unwrap_or(gguf_path);
+    let run_id =
+        meta.get("run_id").or_else(|| meta.get("runId")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    DecisionLoraCheck::Active {
+        gguf_path: resolved,
+        sha256: actual_sha,
+        base_revision: if base_rev.is_empty() { expected_base_rev.to_string() } else { base_rev.to_string() },
+        run_id,
+    }
+}
+
 /// Render a hardened loopback-only user systemd unit for a pinned Ghost Model.
 pub fn render_systemd_unit(model: &PinnedModel, llama_server: &Path, model_dir: &Path, has_gpu: bool) -> String {
+    render_systemd_unit_with_lora(model, llama_server, model_dir, has_gpu, None)
+}
+
+/// Render a hardened loopback-only user systemd unit for a pinned Ghost Model with an optional verified `--lora` path.
+pub fn render_systemd_unit_with_lora(model: &PinnedModel, llama_server: &Path, model_dir: &Path, has_gpu: bool, lora_path: Option<&Path>) -> String {
     let gguf = model.files.iter().find(|f| !f.is_mmproj).expect("pinned model has GGUF");
     let mmproj = model.files.iter().find(|f| f.is_mmproj);
     let gguf_path = model_dir.join(gguf.filename);
@@ -1273,6 +1360,9 @@ pub fn render_systemd_unit(model: &PinnedModel, llama_server: &Path, model_dir: 
 
     if model.kind == "decision" {
         args.extend(["-ngl".into(), "0".into(), "-t".into(), "6".into()]);
+        if let Some(lora) = lora_path {
+            args.extend(["--lora".into(), lora.to_string_lossy().into_owned()]);
+        }
     } else {
         // Keep Gemma 4 default thinking enabled (`--jinja`, never `--reasoning-budget 0`).
         let ngl = if has_gpu { "99" } else { "0" };
@@ -1440,6 +1530,10 @@ fn install_direct_pinned(
         );
         if model.kind == "decision" {
             cmd.push_str(" -ngl 0 -t 6");
+            let lora_check = resolve_verified_decision_lora(env, home, model.rev);
+            if let Some(lora) = lora_check.active_path() {
+                cmd.push_str(&format!(" --lora {}", quote_systemd_arg(&lora.to_string_lossy())));
+            }
         } else {
             cmd.push_str(" --jinja --flash-attn on --parallel 1 --cache-type-k q8_0 --cache-type-v q8_0 -ngl 99");
             if let Some(proj) = model.files.iter().find(|f| f.is_mmproj) {
@@ -1482,7 +1576,9 @@ fn install_direct_pinned(
     }
 
     ensure_private_dir(&unit_dir).map_err(|e| format!("Cannot create {}: {e}", unit_dir.display()))?;
-    let unit_text = render_systemd_unit(model, llama_server, &model_dir, status.hardware.has_gpu);
+    let lora_check = (model.kind == "decision").then(|| resolve_verified_decision_lora(env, home, model.rev));
+    let lora_path = lora_check.as_ref().and_then(DecisionLoraCheck::active_path);
+    let unit_text = render_systemd_unit_with_lora(model, llama_server, &model_dir, status.hardware.has_gpu, lora_path);
     write_text_atomic(&unit_path, &unit_text).map_err(|e| format!("Cannot write {}: {e}", unit_path.display()))?;
 
     if which("systemctl", env).is_some() {
@@ -1510,6 +1606,58 @@ fn try_bootstrap_macos_launch_agent(env: &Env, home: &Path, plist_name: &str) ->
     let domain = format!("gui/{}", unsafe { libc::geteuid() });
     let plist_str = plist_path.to_string_lossy();
     run_interactive_or_captured("launchctl", &["bootstrap", &domain, &plist_str], env, false).is_ok()
+}
+
+fn should_reload_omarchy_decision_status(raw_status: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw_status) else {
+        return false;
+    };
+    let Some(unit) = parsed.get("models").and_then(|m| m.get(GHOST_DECISION_08B.id)).and_then(|entry| entry.get("unit")).and_then(Value::as_str)
+    else {
+        return false;
+    };
+    let unit = unit.trim();
+    !unit.is_empty() && !matches!(unit, "inactive" | "installing" | "removing")
+}
+
+/// Reload the local `ghost-decision-0.8b` server after an adapter install or undo.
+/// Never touches host services during tests or when `GHOST_LEARN_SKIP_RELOAD=1` is set.
+pub fn reload_decision_runtime(env: &Env, home: &Path) {
+    if cfg!(test) || matches!(var(env, "GHOST_LEARN_SKIP_RELOAD").map(str::trim), Some("1" | "true")) {
+        return;
+    }
+    if is_managed_unit_present(env, home, LOCAL_DECISION_UNIT)
+        && let Some(llama_server) = find_llama_server(env, home)
+    {
+        let model_dir = managed_models_dir(env, home).join(GHOST_DECISION_08B.id);
+        let lora_check = resolve_verified_decision_lora(env, home, GHOST_DECISION_08B.rev);
+        let unit_text = render_systemd_unit_with_lora(&GHOST_DECISION_08B, &llama_server, &model_dir, false, lora_check.active_path());
+        let unit_path = systemd_user_dir(env, home).join(LOCAL_DECISION_UNIT);
+        if write_text_atomic(&unit_path, &unit_text).is_ok() && which("systemctl", env).is_some() {
+            let _ = run_command("systemctl", &["--user", "daemon-reload"], env, Duration::from_secs(10));
+            let _ = run_command("systemctl", &["--user", "restart", LOCAL_DECISION_UNIT], env, Duration::from_secs(15));
+            let _ = wait_for_loopback_health(LOCAL_DECISION_PORT, Duration::from_secs(10));
+        }
+        return;
+    }
+    let status_file = base_dir(env, Base::State, home).join("omarchy/agent-local/status.json");
+    if let Ok(raw) = std::fs::read_to_string(&status_file)
+        && should_reload_omarchy_decision_status(&raw)
+    {
+        let bin = if which("omarchy-local-ai", env).is_some() {
+            Some("omarchy-local-ai")
+        } else if which("omarchy-models", env).is_some() {
+            Some("omarchy-models")
+        } else {
+            None
+        };
+        if let Some(binary) = bin {
+            let ok = run_command(binary, &["restart", GHOST_DECISION_08B.id], env, Duration::from_secs(20)).is_ok_and(|r| r.code == 0);
+            if !ok {
+                let _ = run_command(binary, &["start", GHOST_DECISION_08B.id], env, Duration::from_secs(20));
+            }
+        }
+    }
 }
 
 /// Remove ONLY Ghost-managed fallback systemd units and downloaded weights under `$XDG_DATA_HOME/ghost/models/`.
@@ -2010,6 +2158,76 @@ mod tests {
         std::fs::write(fake_app.join("Contents/Library/LaunchAgents").join(MACOS_LITERT_PLIST), "<plist/>").unwrap();
         assert_eq!(find_ghost_app(&dir, Platform::MacOs).as_deref(), Some(fake_app.as_path()));
         assert!(macos_launch_agent_installed(&dir, Some(&fake_app), MACOS_LITERT_PLIST));
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn standalone_decision_lora_verifies_sha256_and_base_revision_and_auto_detaches_on_mismatch() {
+        let dir = std::env::temp_dir().join(format!("ghost-setup-lora-{}", crate::random::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut env = Env::new();
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").display().to_string());
+        env.insert("XDG_STATE_HOME".into(), dir.join("state").display().to_string());
+
+        assert_eq!(resolve_verified_decision_lora(&env, &dir, GHOST_DECISION_08B.rev), DecisionLoraCheck::Absent);
+
+        // 1. Valid fallback `$XDG_STATE_HOME/omarchy/agent-local/adapters/ghost-decision-0.8b/active.gguf`.
+        let omarchy_dir = dir.join("state/omarchy/agent-local/adapters/ghost-decision-0.8b");
+        std::fs::create_dir_all(&omarchy_dir).unwrap();
+        let gguf_bytes = b"GGUF\x03\x00\x00\x00personal-decision-lora-payload";
+        let omarchy_gguf = omarchy_dir.join("active.gguf");
+        std::fs::write(&omarchy_gguf, gguf_bytes).unwrap();
+        let (_, sha) = file_sha256_hex(&omarchy_gguf).unwrap();
+        std::fs::write(
+            omarchy_dir.join("active.json"),
+            json!({ "sha256": sha, "base_revision": GHOST_DECISION_08B.rev, "run_id": "run_omarchy_1" }).to_string(),
+        )
+        .unwrap();
+
+        let check = resolve_verified_decision_lora(&env, &dir, GHOST_DECISION_08B.rev);
+        let active_path = check.active_path().expect("valid fallback adapter must activate");
+        let unit = render_systemd_unit_with_lora(
+            &GHOST_DECISION_08B,
+            Path::new("/usr/bin/llama-server"),
+            Path::new("/home/u/.local/share/ghost/models/ghost-decision-0.8b"),
+            false,
+            Some(active_path),
+        );
+        assert!(unit.contains(&format!("--lora {}", active_path.display())), "{unit}");
+
+        // 2. Primary `$XDG_DATA_HOME/ghost-decision/adapters/active.gguf` takes precedence when present.
+        let primary_dir = dir.join("data/ghost-decision/adapters");
+        std::fs::create_dir_all(&primary_dir).unwrap();
+        let primary_gguf = primary_dir.join("active.gguf");
+        std::fs::write(&primary_gguf, gguf_bytes).unwrap();
+        std::fs::write(
+            primary_dir.join("active.json"),
+            json!({ "sha256": sha, "base_revision": GHOST_DECISION_08B.rev, "run_id": "run_primary_1" }).to_string(),
+        )
+        .unwrap();
+        match resolve_verified_decision_lora(&env, &dir, GHOST_DECISION_08B.rev) {
+            DecisionLoraCheck::Active { run_id, .. } => assert_eq!(run_id.as_deref(), Some("run_primary_1")),
+            other => panic!("expected primary Active, got {other:?}"),
+        }
+
+        // 3. Base revision bump auto-detaches cleanly (`--lora` omitted).
+        assert!(matches!(
+            resolve_verified_decision_lora(&env, &dir, "1111111111111111111111111111111111111111"),
+            DecisionLoraCheck::DetachedBaseUpdated { .. }
+        ));
+
+        // 4. Checksum mismatch auto-detaches cleanly.
+        std::fs::write(primary_dir.join("active.gguf"), b"GGUF\x03\x00\x00\x00tampered").unwrap();
+        assert!(matches!(resolve_verified_decision_lora(&env, &dir, GHOST_DECISION_08B.rev), DecisionLoraCheck::InvalidChecksum { .. }));
+
+        // 5. Omarchy `status.json` reload guard skips `inactive` / `installing` / `removing` / absent recipes.
+        assert!(!should_reload_omarchy_decision_status("{}"));
+        assert!(!should_reload_omarchy_decision_status(r#"{"models":{"ghost-decision-0.8b":{"unit":"inactive"}}}"#));
+        assert!(!should_reload_omarchy_decision_status(r#"{"models":{"ghost-decision-0.8b":{"unit":"installing"}}}"#));
+        assert!(!should_reload_omarchy_decision_status(r#"{"models":{"ghost-decision-0.8b":{"unit":"removing"}}}"#));
+        assert!(should_reload_omarchy_decision_status(r#"{"models":{"ghost-decision-0.8b":{"unit":"active"}}}"#));
+        assert!(should_reload_omarchy_decision_status(r#"{"models":{"ghost-decision-0.8b":{"unit":"failed"}}}"#));
 
         std::fs::remove_dir_all(dir).unwrap();
     }

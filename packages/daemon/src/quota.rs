@@ -81,12 +81,12 @@ impl OrderEntry {
     }
 }
 
-/// Default automatic fallback priority: local first, then Omarchy's cloud CLIs.
-pub const DEFAULT_ORDER: [RuntimeKind; 4] = [RuntimeKind::Local, RuntimeKind::Agy, RuntimeKind::Claude, RuntimeKind::Codex];
+/// Default automatic fallback priority: frontier cloud CLIs first, then local as offline / last-resort fallback.
+pub const DEFAULT_ORDER: [RuntimeKind; 4] = [RuntimeKind::Agy, RuntimeKind::Claude, RuntimeKind::Codex, RuntimeKind::Local];
 
-/// Default `modelOrder` as [`OrderEntry`] values (`["local", "agy", "claude", "codex"]`; API keys stay opt-in).
+/// Default `modelOrder` as [`OrderEntry`] values (`["agy", "claude", "codex", "local"]`; API keys stay opt-in).
 pub fn default_order_entries() -> Vec<OrderEntry> {
-    vec![OrderEntry::Local, OrderEntry::Runtime(RuntimeKind::Agy), OrderEntry::Runtime(RuntimeKind::Claude), OrderEntry::Runtime(RuntimeKind::Codex)]
+    vec![OrderEntry::Runtime(RuntimeKind::Agy), OrderEntry::Runtime(RuntimeKind::Claude), OrderEntry::Runtime(RuntimeKind::Codex), OrderEntry::Local]
 }
 
 /// Default cooldown when a live turn hits a rate-limit error with no explicit `resetsAt`.

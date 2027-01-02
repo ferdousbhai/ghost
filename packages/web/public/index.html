@@ -6,23 +6,23 @@
 <meta name="theme-color" content="#e1e2e7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#16161e" media="(prefers-color-scheme: dark)">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Talk to Ghost on your own computers over Tailscale, and fine-tune local routing and tool-calling GGUF models on Google Cloud.">
+<meta name="description" content="Talk to Ghost on your own computers over Tailscale.">
 <link rel="canonical" href="https://summonghost.com/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SummonGhost">
 <meta property="og:title" content="SummonGhost">
-<meta property="og:description" content="Talk to Ghost on your own computers over Tailscale, and fine-tune local routing and tool-calling GGUF models on Google Cloud.">
+<meta property="og:description" content="Talk to Ghost on your own computers over Tailscale.">
 <meta property="og:url" content="https://summonghost.com/">
 <meta property="og:image" content="https://summonghost.com/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="SummonGhost: talk to Ghost over Tailscale and fine-tune local GGUF models on Google Cloud.">
+<meta property="og:image:alt" content="SummonGhost: talk to Ghost on your own computers over Tailscale.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="SummonGhost">
-<meta name="twitter:description" content="Talk to Ghost on your own computers over Tailscale, and fine-tune local routing and tool-calling GGUF models on Google Cloud.">
+<meta name="twitter:description" content="Talk to Ghost on your own computers over Tailscale.">
 <meta name="twitter:image" content="https://summonghost.com/og-card.png">
-<meta name="twitter:image:alt" content="SummonGhost: talk to Ghost over Tailscale and fine-tune local GGUF models on Google Cloud.">
+<meta name="twitter:image:alt" content="SummonGhost: talk to Ghost on your own computers over Tailscale.">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="SummonGhost">
@@ -42,7 +42,6 @@
   <symbol id="i-send" viewBox="0 0 24 24"><path d="m3 3 3 9-3 9 19-9z"/><path d="M6 12h16"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
-  <symbol id="i-train" viewBox="0 0 24 24"><path d="M4 17 10 11 14 15 20 7"/><path d="M16 7h4v4"/></symbol>
 </svg>
 
 <div id="banner" role="status"></div>
@@ -51,20 +50,16 @@
   <header>
     <svg class="glyph"><use href="#i-ghost"/></svg>
     <h1>SummonGhost</h1>
-    <a id="account-signin" class="account-btn" href="/auth/google?next=%2F">Sign in</a>
-    <details id="account-menu" class="tools" hidden>
-      <summary aria-label="Account menu"><span id="account-avatar" class="account-avatar"></span></summary>
-      <div>
-        <div id="account-email" class="menu-email"></div>
-        <button id="account-logout" type="button">Sign out</button>
-      </div>
-    </details>
+    <a id="account-signin" class="account-btn" href="/auth/google?next=%2F%23account">Sign in</a>
+    <button id="account-open" class="account-trigger" type="button" aria-label="Account" hidden>
+      <span id="account-avatar" class="account-avatar"></span>
+    </button>
     <button id="add-toggle" class="round small" type="button" aria-label="Add a machine" title="Add a machine"><svg class="icon"><use href="#i-plus"/></svg></button>
   </header>
   <div class="scroll">
     <div id="first-run" hidden>
       <h2>Your ghost on each machine, from anywhere on your tailnet</h2>
-      <p>SummonGhost talks straight to Ghost on your own computers over Tailscale. No account is needed for chat; sign in with Google to sync machines or fine-tune local Ghost models.</p>
+      <p>SummonGhost talks straight to Ghost on your own computers over Tailscale.</p>
       <ol>
         <li>On a computer with Ghost, run <code>tailscale serve --bg --https=443 http://127.0.0.1:7717</code>.</li>
         <li>Open the link that <code>ghost status</code> then prints, or type the machine's name below.</li>
@@ -81,15 +76,6 @@
       <p id="add-error" class="error" role="status"></p>
     </form>
     <div id="machines"></div>
-    <div class="side-section">
-      <a id="train-entry" class="chat-row train-row" href="#/train">
-        <span class="avatar"><svg class="glyph"><use href="#i-train"/></svg></span>
-        <span class="row-text">
-          <span class="row-top"><span class="row-name">Custom training</span></span>
-          <span class="row-bottom"><span id="train-entry-sub" class="row-last">Google Cloud L4</span></span>
-        </span>
-      </a>
-    </div>
     <div id="alerts" class="alerts" hidden><button id="alerts-toggle" class="pill" type="button"></button><p id="alerts-note" class="faint" role="status"></p></div>
     <footer class="legal"><a href="/privacy">Privacy</a> · <a href="/terms">Terms</a></footer>
   </div>
@@ -136,146 +122,69 @@
   </form>
 </section>
 
-<section id="train" class="pane main" aria-label="Custom training">
-  <header>
-    <a id="train-back" class="round small back" href="#/" aria-label="Machines"><svg class="icon"><use href="#i-back"/></svg></a>
-    <span class="avatar small"><svg class="glyph"><use href="#i-train"/></svg></span>
-    <div class="titles"><div class="chat-title">Custom training</div><div id="train-sub" class="sub">Google Cloud L4</div></div>
-    <button id="train-refresh" class="for-you-btn" type="button" hidden>Refresh</button>
-  </header>
-  <div class="scroll train-scroll">
-    <div id="train-signed-out" class="train-card">
-      <h2>Fine-tune local Ghost models</h2>
-      <p>Train LoRA adapters and export GGUF weights on isolated NVIDIA L4 GPUs for structured triage, routing, and 3-tool calling. Built for labeled routing and tool-call datasets rather than general chat style.</p>
-      <div class="table-wrap">
-        <table class="tradeoff-table">
-          <thead>
-            <tr><th>Model</th><th>Artifacts (30d)</th><th>Rate / 1M tok (Spot / Ded.)</th></tr>
-          </thead>
-          <tbody>
-            <tr><td><strong>Ghost Decision 0.8B</strong><div class="sub">Triage, routing, tool veto</div></td><td>Q8_0 GGUF + LoRA</td><td>$1.50 / $2.25</td></tr>
-            <tr><td><strong>Ghost Agent E2B</strong><div class="sub">Multimodal 3-tool (Gemma 4)</div></td><td>Q4_K_M or Q4_0 + LoRA</td><td>$3.50 / $5.25</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <p id="train-billing-foot" class="faint">Prepaid credits from $5 ($5-$500) with a 1M token minimum per run; unused reserve is refunded on settle.</p>
-      <div class="train-cta">
-        <a id="train-signin" class="pill" href="/auth/google?next=%2F%23%2Ftrain">Sign in with Google</a>
-        <a class="pill quiet" href="https://github.com/ferdousbhai/ghost-models" target="_blank" rel="noopener noreferrer">Open-source recipes</a>
-      </div>
-      <p id="train-auth-note" class="error" role="status"></p>
-    </div>
-
-    <div id="train-signed-in" hidden>
-      <div id="billing-card" class="train-card">
-        <div class="billing-head">
-          <div>
-            <h2>Prepaid credits</h2>
-            <div id="billing-balance" class="balance-amount">$0.00</div>
-          </div>
-          <form id="billing-topup" class="topup-form" hidden>
-            <div class="topup-controls">
-              <div class="topup-input-wrap">
-                <span class="topup-prefix" aria-hidden="true">$</span>
-                <input id="topup-amount" name="amountDollars" type="number" min="5" max="500" step="1" value="5" inputmode="numeric" aria-label="Top-up amount in USD" required>
-              </div>
-              <button id="topup-submit" class="pill" type="submit">Add $5</button>
-            </div>
-            <div id="topup-quick" class="topup-quick" role="group" aria-label="Quick top-up amounts"></div>
-          </form>
-        </div>
-        <p id="billing-note" class="faint" role="status"></p>
-        <p id="billing-error" class="error" role="status"></p>
-        <details id="billing-ledger-wrap" class="work">
-          <summary>Credit ledger</summary>
-          <div id="billing-ledger" class="run-events"></div>
-        </details>
-      </div>
-
-      <form id="train-form" class="train-card">
-        <h2>New LoRA training run</h2>
-        <div class="field-grid">
-          <label class="field">
-            <span>Model</span>
-            <select id="train-model" name="targetModel"></select>
-          </label>
-          <label class="field">
-            <span>Quantization</span>
-            <select id="train-quant" name="quantization"></select>
-          </label>
-          <label class="field">
-            <span>GPU</span>
-            <select id="train-tier" name="gpuTier"></select>
-          </label>
-          <label class="field">
-            <span>Epochs</span>
-            <select id="train-epochs" name="epochs">
-              <option value="1">1</option>
-              <option value="2">2</option>
-              <option value="3" selected>3</option>
-              <option value="4">4</option>
-              <option value="5">5</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>GCP Zone</span>
-            <select id="train-zone" name="gcpZone"></select>
-          </label>
-          <label class="field">
-            <span>Resume LoRA checkpoint</span>
-            <select id="train-parent" name="parentRunId">
-              <option value="">Base model (fresh LoRA)</option>
-            </select>
-          </label>
-        </div>
-        <p id="train-model-hint" class="faint"></p>
-        <label class="field">
-          <span>Label</span>
-          <input id="train-label" name="label" maxlength="80" placeholder="triage-v1">
-        </label>
-        <label class="field">
-          <span>Scrubbed .jsonl shard</span>
-          <input id="train-shard" name="shard" type="file" accept=".jsonl,.ndjson,application/jsonl,text/plain" required>
-        </label>
-        <p id="train-shard-meta" class="sub"></p>
-        <p id="train-quote" class="quote-line" hidden></p>
-        <div class="train-cta">
-          <button id="train-submit" class="pill" type="submit">Launch on Google Cloud L4</button>
-          <button id="train-topup-run" class="pill" type="button" hidden>Top up $5 to run</button>
-        </div>
-        <p id="train-error" class="error" role="status"></p>
-      </form>
-
-      <details id="keys-card" class="train-card keys-details">
-        <summary>API keys (<code>SG_API_KEY</code>)</summary>
-        <form id="key-form" class="add-row">
-          <input id="key-name" maxlength="60" placeholder="laptop-cli" aria-label="API key name">
-          <button id="key-create" class="pill" type="submit">Create key</button>
-        </form>
-        <div id="key-secret-box" hidden>
-          <p class="faint">Copy this key now; it is not shown again.</p>
-          <div class="run-head">
-            <pre class="cmd-box"><code id="key-secret-val"></code></pre>
-            <button id="key-secret-copy" class="for-you-btn" type="button">Copy</button>
-          </div>
-        </div>
-        <p id="key-error" class="error" role="status"></p>
-        <div id="key-list" class="run-events"></div>
-        <pre class="cmd-box"><code>export SG_API_KEY="sg_live_..."
-curl -H "Authorization: Bearer $SG_API_KEY" https://summonghost.com/api/training/runs</code></pre>
-      </details>
-
-      <div class="runs-wrap">
-        <h2 class="section-heading">Runs &amp; checkpoints</h2>
-        <div id="train-runs"></div>
-      </div>
-    </div>
-  </div>
-</section>
-
 <section id="placeholder" class="pane main" aria-hidden="true">
   <div class="empty"><svg class="glyph"><use href="#i-ghost"/></svg><span id="placeholder-text">Pick a machine.</span></div>
 </section>
+
+<dialog id="account-sheet" class="model-dialog account-dialog" aria-labelledby="account-title">
+  <div class="model-dialog-head">
+    <h2 id="account-title">Account</h2>
+    <button id="account-close" class="round small" type="button" aria-label="Close">×</button>
+  </div>
+
+  <div id="account-signed-out" class="account-stack">
+    <p>Sync your machines across browsers and keep For you learning overnight.</p>
+    <div class="train-cta">
+      <a id="account-google" class="pill" href="/auth/google?next=%2F%23account">Sign in with Google</a>
+    </div>
+    <p id="account-auth-note" class="error" role="status"></p>
+  </div>
+
+  <div id="account-signed-in" class="account-stack" hidden>
+    <div class="account-bar">
+      <span id="account-email" class="account-email"></span>
+      <button id="account-logout" class="for-you-btn" type="button">Sign out</button>
+    </div>
+
+    <section id="memory-card" class="memory-card" aria-labelledby="memory-heading">
+      <div class="memory-head">
+        <h3 id="memory-heading">For you memory</h3>
+        <button id="memory-undo" class="for-you-btn" type="button" hidden>Undo last update</button>
+      </div>
+      <p id="memory-progress" class="memory-progress"></p>
+      <ul id="memory-receipts" class="memory-receipts" hidden></ul>
+      <label class="memory-toggle" for="memory-overnight">
+        <span>Update overnight</span>
+        <input id="memory-overnight" type="checkbox" checked>
+      </label>
+      <div id="memory-plan-active" class="sub" hidden></div>
+      <div id="memory-subscribe" class="train-cta" hidden>
+        <button id="subscribe-monthly" class="pill" type="button">$5/month</button>
+        <button id="subscribe-annual" class="pill quiet" type="button">$49/year · Save 18%</button>
+      </div>
+      <p id="memory-note" class="faint" role="status"></p>
+      <p id="memory-error" class="error" role="status"></p>
+    </section>
+
+    <details id="keys-card" class="keys-details">
+      <summary>API keys</summary>
+      <form id="key-form" class="add-row">
+        <input id="key-name" maxlength="60" placeholder="laptop" aria-label="API key name">
+        <button id="key-create" class="pill" type="submit">Create key</button>
+      </form>
+      <div id="key-secret-box" hidden>
+        <p class="faint">Shown once.</p>
+        <div class="run-head">
+          <pre class="cmd-box"><code id="key-secret-val"></code></pre>
+          <button id="key-secret-copy" class="for-you-btn" type="button">Copy</button>
+        </div>
+      </div>
+      <p id="key-error" class="error" role="status"></p>
+      <div id="key-list" class="run-events"></div>
+      <pre class="cmd-box"><code>for-you learn --key sg_live_...</code></pre>
+    </details>
+  </div>
+</dialog>
 
 <dialog id="restart" aria-labelledby="restart-title" aria-describedby="restart-text">
   <h2 id="restart-title"></h2>

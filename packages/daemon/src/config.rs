@@ -90,7 +90,7 @@ pub struct DaemonConfig {
     /// None means automatic default walking `model_order` by available quota.
     pub model: Option<String>,
     /// Automatic fallback priority order (`"modelOrder"`: non-empty unique list of `local|agy|claude|codex|<rt>@<acct>|api:<id>`);
-    /// None means default `["local", "agy", "claude", "codex"]`.
+    /// None means default `["agy", "claude", "codex", "local"]`.
     pub model_order: Option<Vec<crate::quota::OrderEntry>>,
     /// The decision model the owner named (`"decisionModel": "<provider>/<model>"`, including `"llama.cpp/<model>"`);
     /// None means local automatic resolution (`llama.cpp` router).

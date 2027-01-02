@@ -33,6 +33,7 @@ pub mod http;
 mod identity;
 mod lanes;
 mod learn;
+mod learn_decision;
 mod local_turn;
 mod log;
 mod omarchy_engine;

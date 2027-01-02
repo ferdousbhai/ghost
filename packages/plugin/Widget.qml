@@ -46,12 +46,12 @@ BarWidget {
   property bool fresh: false
   // Last parsed state.json payload excluding its heartbeat timestamp (`at`), so 30s heartbeats skip QML re-bindings.
   property string lastStateBody: ""
-  // Accept providers (`local`, `agy`, `claude`, `codex`), specific sub accounts (`claude@summonghost`),
+  // Accept providers (`agy`, `claude`, `codex`, `local`), specific sub accounts (`claude@summonghost`),
   // and opt-in API accounts (`api:anthropic`).
-  readonly property var validRuntimes: ["local", "agy", "claude", "codex"]
-  property var modelOrder: ["local", "agy", "claude", "codex"]
-  property string modelOrderSig: "local,agy,claude,codex"
-  readonly property bool customOrder: modelOrderSig !== "local,agy,claude,codex"
+  readonly property var validRuntimes: ["agy", "claude", "codex", "local"]
+  property var modelOrder: ["agy", "claude", "codex", "local"]
+  property string modelOrderSig: "agy,claude,codex,local"
+  readonly property bool customOrder: modelOrderSig !== "agy,claude,codex,local"
   property var runtimes: []
   property string runtimesSig: "[]"
   property var accounts: []
@@ -110,7 +110,7 @@ BarWidget {
       var oid = String(rawOrder[i] || "")
       if (isValidOrderTarget(oid) && nextOrder.indexOf(oid) === -1) nextOrder.push(oid)
     }
-    if (nextOrder.length === 0) nextOrder = ["local", "agy", "claude", "codex"]
+    if (nextOrder.length === 0) nextOrder = ["agy", "claude", "codex", "local"]
     var nextOrderSig = nextOrder.join(",")
     if (nextOrderSig !== root.modelOrderSig) {
       root.modelOrderSig = nextOrderSig

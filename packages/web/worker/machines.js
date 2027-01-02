@@ -20,7 +20,7 @@ export async function handleGetMachines(user, env) {
 }
 
 export async function handlePutMachines(request, user, env) {
-  const csrf = assertSameOriginIfCookie(request, user);
+  const csrf = assertSameOriginIfCookie(request, user, env);
   if (csrf) return csrf;
   let body;
   try {

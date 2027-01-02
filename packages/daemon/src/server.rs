@@ -186,11 +186,14 @@ enum Route {
     SubAccountDelete(String),
     InstructionsGet,
     InstructionsPut,
+    LearnGet,
+    LearnPost,
     Decide,
     DecideAuditGet,
     DecideAuditDelete,
     Messages,
     Events,
+    ForYouImmediate,
     ForYouProxy,
     Conversation,
     ConversationDelete,
@@ -266,6 +269,7 @@ routes! {
     ["api", "accounts", "api", :id] => { "DELETE" => Matched::ApiAccountDelete(id) },
     ["api", "accounts", "sub", :target] => { "DELETE" => Matched::SubAccountDelete(target) },
     ["api", "instructions"] => { "GET" => Matched::Found(Route::InstructionsGet), "PUT" => Matched::Found(Route::InstructionsPut) },
+    ["api", "learn"] => { "GET" => Matched::Found(Route::LearnGet), "POST" => Matched::Found(Route::LearnPost) },
     ["api", "decide"] => { "POST" => Matched::Found(Route::Decide) },
     ["api", "decide", "audit"] => { "GET" => Matched::Found(Route::DecideAuditGet), "DELETE" => Matched::Found(Route::DecideAuditDelete) },
     ["api", "messages"] => { "POST" => Matched::Found(Route::Messages) },
@@ -279,6 +283,7 @@ routes! {
     ["api", "for-you", "actions"] => { "GET" => Matched::Found(Route::ForYouProxy) },
     ["api", "for-you", "dismiss"] => { "POST" => Matched::Found(Route::ForYouProxy) },
     ["api", "for-you", "snooze"] => { "POST" => Matched::Found(Route::ForYouProxy) },
+    ["api", "for-you", "immediate"] => { "POST" => Matched::Found(Route::ForYouImmediate) },
     ["api", "conversation"] => { "GET" => Matched::Found(Route::Conversation), "DELETE" => Matched::Found(Route::ConversationDelete) },
     ["api", "conversation", "read"] => { "PUT" => Matched::Found(Route::Read) },
     ["api", "conversation", "attachments"] => { "POST" => Matched::Found(Route::AttachmentSave) },
@@ -863,6 +868,46 @@ impl Shared {
                 options.ghost.write_instructions(string_field(&body, "body")?)?;
                 ok(json!({ "ok": true, "limit": MAX_INSTRUCTIONS_BODY_LENGTH }))
             }
+            Route::LearnGet => {
+                let status = crate::learn_decision::learn_status(&options.env, &options.home);
+                ok(status.to_json())
+            }
+            Route::LearnPost => {
+                let body = context.body()?;
+                let action = body.get("action").and_then(Value::as_str).unwrap_or("").trim();
+                let now_ms = crate::clock::now_ms();
+                match action {
+                    "now" => {
+                        let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+                        let report = crate::learn_decision::run_consolidation(&options.env, &options.home, force, now_ms)
+                            .map_err(|msg| GhostError::new("learn_failed", msg, 409))?;
+                        host.reload_route_calibrator();
+                        host.append_consolidation_notice(&report.notice_headline, Some(report.notice_detail.clone()));
+                        ok(report.to_json())
+                    }
+                    "undo" => {
+                        let report = crate::learn_decision::undo_consolidation(&options.env, &options.home, now_ms)
+                            .map_err(|msg| GhostError::new("learn_undo_failed", msg, 409))?;
+                        host.reload_route_calibrator();
+                        ok(report.to_json())
+                    }
+                    "key" => {
+                        let raw_key = string_field(&body, "key")?;
+                        let saved =
+                            crate::learn_decision::save_summonghost_api_key(&options.env, &options.home, raw_key).map_err(GhostError::invalid)?;
+                        let status = crate::learn_decision::learn_status(&options.env, &options.home);
+                        ok(json!({ "ok": true, "path": saved.display().to_string(), "status": status.to_json() }))
+                    }
+                    "overnight" => {
+                        let enabled =
+                            body.get("enabled").and_then(Value::as_bool).ok_or_else(|| GhostError::invalid("\"enabled\" must be a boolean."))?;
+                        let status =
+                            crate::learn_decision::set_update_overnight(&options.env, &options.home, enabled).map_err(GhostError::internal)?;
+                        ok(status.to_json())
+                    }
+                    _ => Err(GhostError::invalid("\"action\" must be \"now\", \"undo\", \"key\", or \"overnight\".")),
+                }
+            }
             Route::Decide => {
                 let body = context.body_limited(crate::decision::MAX_DECIDE_BODY_BYTES)?;
                 let request = crate::decision::parse_request(&body).map_err(GhostError::invalid)?;
@@ -968,6 +1013,10 @@ impl Shared {
                         }
                     },
                 }
+            }
+            Route::ForYouImmediate => {
+                let body = context.body()?;
+                ok(host.report_for_you_immediate(&body)?)
             }
             // Pass through `/api/for-you*` and `/api/inbox` to standalone `for-youd` so remote clients
             // (`summonghost.com`) keep their For you drawer over Ghost's single Tailscale Serve port.

@@ -58,6 +58,92 @@ const BASH_EMPTY_OUTPUT: &str = "(no output)";
 const BASH_TRUNCATION_HINT: &str = "Output truncated; narrow with `--limit`, `rg`, or `head`";
 const LOCAL_CLOUD_OFFLOAD_LINE: &str =
     "- Hard coding/artifacts: `ghost cloud [--cwd <repo>|--out <file>] \"...\"` (strip personal names/details first).";
+/// Maximum character length of a tail-appended `world/map.json` quirk hint on the user turn message.
+const MAX_WORLD_HINT_CHARS: usize = 120;
+
+fn prompt_mentions_binary(prompt_lower: &str, bin_lower: &str) -> bool {
+    if bin_lower.is_empty() {
+        return false;
+    }
+    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let bytes = prompt_lower.as_bytes();
+    for (at, _) in prompt_lower.match_indices(bin_lower) {
+        let before_ok = at == 0 || !is_word_byte(bytes[at - 1]);
+        let end = at + bin_lower.len();
+        let after_ok = end >= bytes.len() || !is_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Tail-append matched `world/map.json` binary quirks (`<= 120` chars) onto the user turn message
+/// rather than mutating the static system prompt prefix, keeping `llama-server`'s KV prefix cache warm.
+pub(crate) fn append_world_quirk_hint(prompt: &str, cwd: &Path, owner_home: &Path) -> String {
+    let candidates = [
+        cwd.parent().map(|p| p.join(crate::home::WORLD_DIRNAME)),
+        Some(cwd.join(crate::home::WORLD_DIRNAME)),
+        Some(owner_home.join(".local/share/ghost").join(crate::home::WORLD_DIRNAME)),
+    ];
+    let Some(map) = candidates
+        .into_iter()
+        .flatten()
+        .find(|dir| crate::world::map_path(dir).is_file())
+        .and_then(|dir| crate::world::read_map(&dir).ok().flatten())
+    else {
+        return prompt.to_string();
+    };
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut collect_obj = |obj: &serde_json::Map<String, Value>| {
+        for (bin, val) in obj {
+            let b = bin.trim();
+            if b.is_empty() || pairs.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(b)) {
+                continue;
+            }
+            let quirk = match val {
+                Value::String(s) => Some(s.as_str()),
+                Value::Object(m) => {
+                    m.get("quirk").or_else(|| m.get("note")).or_else(|| m.get("fix")).or_else(|| m.get("hint")).and_then(Value::as_str)
+                }
+                _ => None,
+            };
+            if let Some(q) = quirk.map(str::trim).filter(|s| !s.is_empty()) {
+                let clean: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
+                pairs.push((b.to_string(), clean));
+            }
+        }
+    };
+    if let Some(quirks) = map.get("quirks").and_then(Value::as_object) {
+        collect_obj(quirks);
+    }
+    if let Some(apps) = map.get("apps").and_then(Value::as_object) {
+        collect_obj(apps);
+    }
+    if pairs.is_empty() {
+        return prompt.to_string();
+    }
+
+    let prompt_lower = prompt.to_ascii_lowercase();
+    let matched: Vec<String> = pairs
+        .into_iter()
+        .filter(|(bin, _)| prompt_mentions_binary(&prompt_lower, &bin.to_ascii_lowercase()))
+        .map(|(bin, quirk)| format!("{bin}: {quirk}"))
+        .collect();
+    if matched.is_empty() {
+        return prompt.to_string();
+    }
+
+    const PREFIX: &str = "[world hint: ";
+    const SUFFIX: &str = "]";
+    let body = matched.join("; ");
+    let max_body = MAX_WORLD_HINT_CHARS.saturating_sub(PREFIX.len() + SUFFIX.len());
+    let bounded_body =
+        if crate::text::len(&body) > max_body { format!("{}…", crate::text::prefix(&body, max_body.saturating_sub(1))) } else { body };
+    let hint = format!("{PREFIX}{bounded_body}{SUFFIX}");
+    format!("{prompt}\n\n{hint}")
+}
 
 /// Which local model source a turn targets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -527,7 +613,8 @@ pub(crate) fn run_tool_loop(
     };
     let mut budget = history_char_budget(endpoint.context, &local_persona);
     let mut messages = input.history.clone();
-    messages.push(json!({ "role": "user", "content": input.prompt }));
+    let user_prompt = if cloud_api { input.prompt.clone() } else { append_world_quirk_hint(&input.prompt, &input.cwd, owner_home) };
+    messages.push(json!({ "role": "user", "content": user_prompt }));
     // Trim history to the context budget *before* reading and base64-encoding any image attachments.
     let before = messages.len();
     messages = newest(messages, budget);
@@ -4017,5 +4104,80 @@ mod tests {
         assert!(msgs[1].contains("[Loop warning: this exact bash call already failed (2x)"), "2nd failure must nudge: {}", msgs[1]);
         assert!(!msgs[2].contains("[Loop warning:"), "1st empty bash should not warn yet: {}", msgs[2]);
         assert!(msgs[3].contains("[Loop warning: this exact command already returned no results (2x)"), "2nd empty bash must nudge: {}", msgs[3]);
+    }
+
+    #[test]
+    fn world_map_quirks_tail_append_under_120_chars_preserving_static_system_kv_prefix_and_tool_guard() {
+        let scratch = Scratch::new();
+        let ghost_home = scratch.0.join("ghost");
+        let conv_dir = ghost_home.join("conversation");
+        let world_dir = ghost_home.join("world");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        let long_quirk = "use `hey move --to feed` instead of `hey archive` whenever clearing newsletters from the Imbox because archive is unsupported on older builds and will exit 2";
+        crate::world::write_map(
+            &world_dir,
+            &json!({
+                "quirks": {
+                    "hey": long_quirk,
+                    "gwscli": "pass --format=json on calendar queries"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Direct unit check on <= 120 char bound and selective matching.
+        let hinted = append_world_quirk_hint("Triage my hey inbox", &conv_dir, &scratch.0);
+        let (_, tail) = hinted.split_once("\n\n").expect("matched quirk should tail-append");
+        assert!(tail.starts_with("[world hint: hey: ") && tail.ends_with(']'), "{tail}");
+        assert!(crate::text::len(tail) <= MAX_WORLD_HINT_CHARS, "hint exceeded 120 chars ({}): {tail}", crate::text::len(tail));
+        assert!(!tail.contains("gwscli"), "unmatched binary quirk must not be appended: {tail}");
+        assert_eq!(append_world_quirk_hint("Explain Rust lifetimes", &conv_dir, &scratch.0), "Explain Rust lifetimes");
+
+        // End-to-end check: system prompt message stays 100% byte-identical across turns (warm KV cache),
+        // and `tool_guard::DEFAULT_INJECTION_THRESHOLD` remains untouched at 0.72.
+        assert_eq!(crate::tool_guard::DEFAULT_INJECTION_THRESHOLD, 0.72);
+        let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen_srv = seen_requests.clone();
+        let server = Server::start("127.0.0.1:0".parse().unwrap(), move |mut req, responder| {
+            let body: Value = serde_json::from_slice(&req.read_body(1 << 20).unwrap()).unwrap();
+            seen_srv.lock().unwrap().push(body);
+            let mut stream = responder.event_stream().unwrap();
+            stream.write(&sse(&[json!({ "choices": [{ "delta": { "content": "ok" } }] })])).unwrap();
+        })
+        .unwrap();
+
+        let endpoint = LocalEndpoint {
+            url: format!("http://{}/v1", server.address),
+            api_key: None,
+            model_id: "ghost-agent-e2b".into(),
+            name: "Ghost Agent E2B".into(),
+            context: 16_384,
+        };
+        for prompt in ["Triage my hey inbox", "Explain Rust lifetimes"] {
+            let input = PassInput {
+                prompt: prompt.into(),
+                lane: "main".into(),
+                route: crate::turn::RoutePreference::Local,
+                history: Vec::new(),
+                log: None,
+                persona: "Static Ghost persona.".into(),
+                cwd: conv_dir.clone(),
+                env: Env::from([("PATH".into(), "/usr/bin:/bin".into())]),
+                steer: Default::default(),
+                abort: Abort::new(),
+                elicit: Arc::new(|_| ElicitationReply::Cancel),
+            };
+            run_local_loop(&endpoint, &scratch.0, &input, &mut |_| {}).unwrap();
+        }
+        server.close();
+
+        let reqs = seen_requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["messages"][0], reqs[1]["messages"][0], "system prompt prefix must stay byte-identical across turns");
+        let user0 = reqs[0]["messages"][1]["content"].as_str().unwrap();
+        let user1 = reqs[1]["messages"][1]["content"].as_str().unwrap();
+        assert!(user0.contains("[world hint: hey:"), "{user0}");
+        assert_eq!(user1, "Explain Rust lifetimes");
     }
 }
